@@ -4,80 +4,71 @@ use crate::{
     Command, Error, ServerStore,
     jobs::{receipt, record_receipt},
 };
-use ritornel_contract::{Id, PlaybackMoveParams, Receipt};
+use ritornel_contract::{Id, PlaybackMoveParams, QueueEntryId, Receipt};
 use serde::{Deserialize, Serialize};
 
 /// A load that may have reached the destination and whose source still needs release.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(from = "KeptMove", into = "KeptMove")]
 pub struct PendingMove {
+    #[serde(with = "kept")]
     pub movement: PlaybackMoveParams,
     pub attempt: Id,
     /// When the load attempt was journaled, as Unix milliseconds. Zero for
     /// journals recorded before this field existed, in which case
     /// [`ServerStore::pending_moves`] falls back to `command_receipt.created_at_ms`.
+    #[serde(default)]
     pub created_at_ms: i64,
 }
 
-/// A [`PendingMove`] as `server_setting` keeps it: bare IDs under the names
-/// it has always had, so a move journaled before an upgrade is still owed.
+/// A move as it is kept: bare IDs under the names it has always had, so a
+/// move journaled before an upgrade is still owed, and each player step's
+/// fingerprint, taken over these bytes, still matches its receipt.
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct KeptMove {
-    movement: KeptMovement,
-    attempt: Id,
-    #[serde(default)]
-    created_at_ms: i64,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct KeptMovement {
+pub(crate) struct KeptMovement {
     idempotency_key: Id,
     from: Id,
     to: Id,
     entry_id: Id,
 }
 
-impl From<KeptMove> for PendingMove {
-    fn from(kept: KeptMove) -> Self {
-        let KeptMovement {
-            idempotency_key,
-            from,
-            to,
-            entry_id,
-        } = kept.movement;
+impl From<PlaybackMoveParams> for KeptMovement {
+    fn from(m: PlaybackMoveParams) -> Self {
         Self {
-            movement: PlaybackMoveParams {
-                command_id: idempotency_key.into(),
-                from: from.into(),
-                to: to.into(),
-                entry_id: entry_id.into(),
-            },
-            attempt: kept.attempt,
-            created_at_ms: kept.created_at_ms,
+            idempotency_key: m.command_id.into(),
+            from: m.from.into(),
+            to: m.to.into(),
+            entry_id: m.entry_id.into(),
         }
     }
 }
 
-impl From<PendingMove> for KeptMove {
-    fn from(pending: PendingMove) -> Self {
-        let PlaybackMoveParams {
-            command_id,
-            from,
-            to,
-            entry_id,
-        } = pending.movement;
+impl From<KeptMovement> for PlaybackMoveParams {
+    fn from(m: KeptMovement) -> Self {
         Self {
-            movement: KeptMovement {
-                idempotency_key: command_id.into(),
-                from: from.into(),
-                to: to.into(),
-                entry_id: entry_id.into(),
-            },
-            attempt: pending.attempt,
-            created_at_ms: pending.created_at_ms,
+            command_id: m.idempotency_key.into(),
+            from: m.from.into(),
+            to: m.to.into(),
+            entry_id: m.entry_id.into(),
         }
+    }
+}
+
+mod kept {
+    use super::{KeptMovement, PlaybackMoveParams};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        m: &PlaybackMoveParams,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        KeptMovement::from(*m).serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<PlaybackMoveParams, D::Error> {
+        KeptMovement::deserialize(d).map(Into::into)
     }
 }
 
@@ -131,6 +122,29 @@ impl ServerStore {
             )?;
             Ok(result)
         })
+    }
+
+    /// What a move's receipt says. The request is not checked against it: a
+    /// receipt kept before an upgrade fingerprinted it in the words of its
+    /// time, and names its command bare.
+    pub fn move_receipt(&self, movement: PlaybackMoveParams) -> Result<Option<Receipt>, Error> {
+        use rusqlite::OptionalExtension;
+        let saved: Option<String> = self.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT result_json FROM command_receipt
+                     WHERE command_uuid = ?1 AND method = 'playback.move'",
+                    [movement.command_id.as_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })?;
+        Ok(saved.and_then(|json| {
+            let mut value: serde_json::Value = serde_json::from_str(&json).ok()?;
+            let named = serde_json::to_value(movement.command_id).ok()?;
+            value.as_object_mut()?.insert("commandId".to_owned(), named);
+            serde_json::from_value(value).ok()
+        }))
     }
 
     pub fn pending_moves(&self) -> Result<Vec<PendingMove>, Error> {
@@ -240,6 +254,31 @@ impl ServerStore {
                 .map(|s| serde_json::from_str(&s).map_err(Error::from))
                 .transpose()
         })
+    }
+
+    /// Where the queue stood when `take` took it from `player`: its current
+    /// entry and its revision. A snapshot kept before an upgrade names the
+    /// entry bare.
+    pub(crate) fn taken_at(&self, player: Id, take: Id) -> Result<Option<(Id, u64)>, Error> {
+        use rusqlite::OptionalExtension;
+        let saved: Option<String> = self.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key=?1",
+                    [take_key(player, take)],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        Ok(saved.and_then(|json| {
+            let value: serde_json::Value = serde_json::from_str(&json).ok()?;
+            let snapshot = value.get("snapshot")?;
+            let entry = snapshot.get("entryId")?.as_str()?;
+            let entry = (entry.parse::<QueueEntryId>().map(Id::from))
+                .or_else(|_| entry.parse::<Id>())
+                .ok()?;
+            Some((entry, snapshot.get("queueRevision")?.as_u64()?))
+        }))
     }
 }
 

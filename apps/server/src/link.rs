@@ -597,15 +597,17 @@ pub(crate) async fn reach(
 /// The contract range a peer's descriptor or link request says it speaks,
 /// read from its JSON alone, for one of another version whose other fields
 /// this server cannot read. One that names no floor has its own version as
-/// its floor, as releases before floors did.
+/// its floor, as releases before floors did. A floor that is not a number,
+/// or above the version, is no range.
 pub(crate) fn advertised_range(body: &[u8]) -> Option<ContractRange> {
     let raw: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let number = |field: &str| u32::try_from(raw.get(field)?.as_u64()?).ok();
-    let version = number("contractVersion")?;
-    Some(ContractRange::new(
-        version,
-        number("minContractVersion").unwrap_or(version),
-    ))
+    let number = |value: &serde_json::Value| u32::try_from(value.as_u64()?).ok();
+    let version = number(raw.get("contractVersion")?)?;
+    let min = match raw.get("minContractVersion") {
+        Some(min) => number(min)?,
+        None => version,
+    };
+    Some(ContractRange::new(version, min)).filter(|range| range.is_valid())
 }
 
 /// What a satellite is told when it and its hub have no overlapping contract
@@ -693,6 +695,12 @@ mod tests {
         let range = advertised_range(v12.to_string().as_bytes()).unwrap();
         assert_eq!((range.version, range.min), (12, 12));
         assert_eq!(advertised_range(b"<html>"), None);
+        for unreadable in [
+            serde_json::json!({ "contractVersion": 14, "minContractVersion": "bad" }),
+            serde_json::json!({ "contractVersion": 14, "minContractVersion": 15 }),
+        ] {
+            assert_eq!(advertised_range(unreadable.to_string().as_bytes()), None);
+        }
     }
 
     #[test]

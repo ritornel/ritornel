@@ -425,13 +425,7 @@ impl Core {
     }
 
     fn move_receipt(&self, m: PlaybackMoveParams) -> Result<Option<Receipt>, RpcError> {
-        let command = Command {
-            id: m.command_id.into(),
-            fingerprint: fingerprint::<PlaybackMove>(&m)?,
-        };
-        Ok(self
-            .move_store(|s| s.stored_result(command))?
-            .and_then(|s| serde_json::from_str(&s).ok()))
+        self.move_store(|s| s.move_receipt(m))
     }
 
     fn transfer(&self, m: PlaybackMoveParams, deadline: Instant) -> Result<Receipt, RpcError> {
@@ -593,7 +587,11 @@ impl Core {
             // move (`try_clear_prior`).
             if let Err(e) = result {
                 if permanent(&e) {
-                    tracing::warn!(movement = %m.command_id, reason = %e.message, "ending a refused handoff");
+                    tracing::warn!(
+                        movement = %m.command_id,
+                        reason = %e.message,
+                        "ending a refused handoff"
+                    );
                     pending |= self.forget_pending(journal).is_err();
                 } else {
                     pending = true;

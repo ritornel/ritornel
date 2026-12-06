@@ -134,22 +134,32 @@ fn handoff_recovery_keeps_its_evidence_past_the_retry_window() {
 fn move_journaled_before_upgrade_is_still_owed() {
     let clock = Arc::new(FixedClock::at(T0));
     let store = store(&clock);
-    let legacy = serde_json::json!({
-        "movement": {
-            "idempotencyKey": id(1).to_string(),
-            "from": id(20).to_string(),
-            "to": id(21).to_string(),
-            "entryId": id(22).to_string(),
-        },
-        "attempt": id(10).to_string(),
-        "createdAtMs": T0,
-    });
+    // The journal and receipt as contract 14 wrote them, its fingerprint
+    // taken over the movement in that contract's words.
+    let movement = format!(
+        r#"{{"idempotencyKey":"{}","from":"{}","to":"{}","entryId":"{}"}}"#,
+        id(1),
+        id(20),
+        id(21),
+        id(22)
+    );
+    let journal = format!(
+        r#"{{"movement":{movement},"attempt":"{}","created_at_ms":{T0}}}"#,
+        id(10)
+    );
+    let receipt = format!(r#"{{"commandId":"{}","status":"done"}}"#, id(1));
+    let moved = Command {
+        id: id(1),
+        fingerprint: Fingerprint::of("playback.move", movement.as_bytes()),
+    };
+    let rows = [
+        (format!("move.{}", id(1)), journal.clone()),
+        (format!("move.{}", id(2)), "{\"movement\":7}".to_owned()),
+    ];
     store
-        .transact(move |tx, _, _| {
-            for (key, value) in [
-                (format!("move.{}", id(1)), legacy.to_string()),
-                (format!("move.{}", id(2)), "{\"movement\":7}".to_owned()),
-            ] {
+        .transact(move |tx, now, _| {
+            crate::jobs::record_receipt(tx, &moved, "playback.move", &receipt, now)?;
+            for (key, value) in rows {
                 tx.execute(
                     "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
                     (key, value),
@@ -163,7 +173,47 @@ fn move_journaled_before_upgrade_is_still_owed() {
     let pending = moves[0];
     assert_eq!(Id::from(pending.movement.command_id), id(1));
     assert_eq!(Id::from(pending.movement.to), id(21));
-    assert_eq!(pending.attempt, id(10));
+    assert_eq!((pending.attempt, pending.created_at_ms), (id(10), T0));
+    // It is written now as it was then, so each player step's fingerprint,
+    // taken over the movement as kept, still matches its receipt.
+    assert_eq!(serde_json::to_string(&pending).unwrap(), journal);
+    let receipt = store.move_receipt(pending.movement).unwrap().unwrap();
+    assert_eq!(receipt.command_id, pending.movement.command_id);
+    assert_eq!(receipt.status, ritornel_contract::ReceiptStatus::Done);
     store.forget_move(pending).unwrap();
     assert!(store.pending_moves().unwrap().is_empty());
+}
+
+#[test]
+fn take_kept_before_upgrade_reads_where_it_stood() {
+    let clock = Arc::new(FixedClock::at(T0));
+    let store = store(&clock);
+    let entry = ritornel_contract::QueueEntryId::from(id(22));
+    let rows = [
+        (
+            2,
+            format!(
+                r#"{{"step":"taken","snapshot":{{"entryId":"{}","queueRevision":3}}}}"#,
+                id(22)
+            ),
+        ),
+        (
+            3,
+            format!(r#"{{"step":"taken","snapshot":{{"entryId":"{entry}","queueRevision":4}}}}"#),
+        ),
+    ];
+    store
+        .transact(move |tx, _, _| {
+            for (take, value) in rows {
+                tx.execute(
+                    "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
+                    (format!("handoff.take.{}.{}", id(1), id(take)), value),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.taken_at(id(1), id(2)).unwrap(), Some((id(22), 3)));
+    assert_eq!(store.taken_at(id(1), id(3)).unwrap(), Some((id(22), 4)));
+    assert_eq!(store.taken_at(id(1), id(4)).unwrap(), None);
 }

@@ -5747,7 +5747,9 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
         drop(controller);
         hub.stop().await.unwrap();
 
-        // Age the confirmed `Done` journal far past STALE_MOVE_AGE_MS.
+        // Age the confirmed `Done` journal far past STALE_MOVE_AGE_MS, and
+        // keep its receipt as contract 14 did: the command named bare, the
+        // fingerprint taken over the movement in that contract's words.
         {
             let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
             let raw: String = db
@@ -5768,6 +5770,26 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
                 ),
             )
             .unwrap();
+            let entry = entry_id.as_str().unwrap();
+            let entry = Id::from(entry.parse::<ritornel_contract::QueueEntryId>().unwrap());
+            let movement = format!(
+                r#"{{"idempotencyKey":"{}","from":"{}","to":"{}","entryId":"{}"}}"#,
+                move_key, desk_id, hub_id, entry
+            );
+            let fingerprint =
+                ritornel_engine::Fingerprint::of("playback.move", movement.as_bytes());
+            let kept = db
+                .execute(
+                    "UPDATE command_receipt SET request_fingerprint = ?2, result_json = ?3
+                     WHERE command_uuid = ?1 AND method = 'playback.move'",
+                    (
+                        move_key.as_bytes(),
+                        fingerprint.as_bytes(),
+                        format!(r#"{{"commandId":"{move_key}","status":"done"}}"#),
+                    ),
+                )
+                .unwrap();
+            assert_eq!(kept, 1);
         }
 
         // Restart hub while `desk` remains offline.
@@ -6115,19 +6137,38 @@ async fn legacy_hello_refuses_as_unsupported_and_malformed_link_preserves_invite
         assert_eq!(error.data.details["contractVersion"], CONTRACT_VERSION);
 
         // A malformed `POST /v1/link` body over TLS (here missing
-        // `minContractVersion`) returns 400 Bad Request without burning the
+        // `minContractVersion`, or with a floor that is not a number or is
+        // above its version) returns 400 Bad Request without burning the
         // invite, and one advertising only versions below the floor 409.
         let link = invite(&hub, &hub_client).await;
         let parsed = InviteLink::parse(&link).unwrap();
-        for (version, status) in [(CONTRACT_VERSION, 400), (MIN_CONTRACT_VERSION - 1, 409)] {
-            let malformed_body = serde_json::json!({
+        let below = MIN_CONTRACT_VERSION - 1;
+        for (range, status) in [
+            (
+                serde_json::json!({ "contractVersion": CONTRACT_VERSION }),
+                400,
+            ),
+            (serde_json::json!({ "contractVersion": below }), 409),
+            (
+                serde_json::json!({ "contractVersion": below, "minContractVersion": "bad" }),
+                400,
+            ),
+            (
+                serde_json::json!({ "contractVersion": below, "minContractVersion": below + 1 }),
+                400,
+            ),
+        ] {
+            let mut malformed_body = serde_json::json!({
                 "secret": hex::encode(&parsed.secret),
                 "serverId": ServerId::from(key()),
                 "name": "malformed-sat",
                 "publicKey": hex::encode(&[0x44u8; 32]),
                 "proof": hex::encode(&[0x55u8; 64]),
-                "contractVersion": version,
             });
+            malformed_body
+                .as_object_mut()
+                .unwrap()
+                .extend(range.as_object().unwrap().clone());
             let answer = ritornel_client::post_over(
                 tls(&hub).await,
                 hub.endpoint(),

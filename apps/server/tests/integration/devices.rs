@@ -5685,7 +5685,10 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
                 DeviceRow::Track(_) => None,
             })
             .collect();
-        assert_eq!(art_by_title.get("Moss Arcade"), Some(&Some(portrait_id.into())));
+        assert_eq!(
+            art_by_title.get("Moss Arcade"),
+            Some(&Some(portrait_id.into()))
+        );
         assert_eq!(
             art_by_title.get("Cinder Loop"),
             Some(&Some(cinder_cover_id.into()))
@@ -5713,8 +5716,14 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
                 DeviceMusicRow::Track(_) => None,
             })
             .collect();
-        assert_eq!(music_art.get("Moss Arcade"), Some(&Some(portrait_id.into())));
-        assert_eq!(music_art.get("Cinder Loop"), Some(&Some(cinder_cover_id.into())));
+        assert_eq!(
+            music_art.get("Moss Arcade"),
+            Some(&Some(portrait_id.into()))
+        );
+        assert_eq!(
+            music_art.get("Cinder Loop"),
+            Some(&Some(cinder_cover_id.into()))
+        );
     })
     .await;
 }

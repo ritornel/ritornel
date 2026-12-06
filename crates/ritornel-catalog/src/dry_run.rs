@@ -3,65 +3,50 @@
 //! written. No call offers it; it is a diagnostic for tests and tools.
 
 use ritornel_contract::{FileFacts, Nearest, RecordingId, ReleaseId};
-use serde::{Deserialize, Serialize};
 
 /// The policy one dry run decides by: a named policy, and values to put in
 /// place of its own. A value left out is the named policy's.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PolicyOverrides {
     /// The named policy, 1, 2 or 3. Left out, it is the one scans resolve by.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
     /// A tags-and-duration match binds at this distance or less: 0 to 1.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_max: Option<f64>,
     /// And only if the runner-up is at least this much further: 0 to 1.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_gap: Option<f64>,
     /// A new recording is marked for review if a candidate scored under
     /// this: 0 to 1.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_below: Option<f64>,
     /// A difference in duration costs nothing up to this, in milliseconds:
     /// at most a minute.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_grace_ms: Option<u64>,
     /// Whether candidate text has its accents taken off before it is
     /// compared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_accents: Option<bool>,
     /// Whether sibling folders of one album whose track numbers collide,
     /// which share no title and no year, and whose names each give a disc,
     /// are discs of one release.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discs_from_folders: Option<bool>,
     /// Whether a trailing "Disc 2" or "CD 2" in an album title is the
     /// disc number.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disc_from_album_title: Option<bool>,
     /// Whether a match on tags and length alone may bind a file to a
     /// recording on another album.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags_bind_across_albums: Option<bool>,
     /// When they may not, the largest difference in length, in
     /// milliseconds, at which they still may: at most a minute, and 0 for
     /// none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub across_albums_within_ms: Option<u64>,
     /// Whether two different tracks of one release are never one recording
     /// by tags.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracks_of_one_release_differ: Option<bool>,
     /// Which list of version markers: 1 or 2.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_list: Option<u64>,
 }
 
 /// The policy a dry run decided by: a named policy with any values put in
 /// its place.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PolicyValues {
     /// The named policy the values are, or are a variant of: the resolver
     /// version its decisions record.
@@ -96,22 +81,18 @@ pub struct PolicyValues {
 }
 
 /// The params of a policy dry run, which no call offers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DryRunParams {
     /// What to decide by: the policy scans use, unless it names another
     /// or puts values in place of its own.
-    #[serde(default)]
     pub policy: PolicyOverrides,
     /// Whether to list every item that is not unchanged. Without it the
     /// answer is counts alone.
-    #[serde(default)]
     pub detail: bool,
 }
 
 /// What the dry run says of one item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemOutcome {
     /// The result is the assignment it has.
     Unchanged,
@@ -127,57 +108,45 @@ pub enum ItemOutcome {
 
 /// One side of a dry run's comparison: what an item is bound to, and how
 /// that was decided.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Binding {
     /// The recording, after redirects. Left out for one the run would
     /// create.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_id: Option<RecordingId>,
     /// How it was decided: `user`, `same_audio`, `identifier`,
     /// `tags_duration` or `new`. Left out where nothing was decided.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     /// The distance it was decided at: 0 for an exact method.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
     /// Whether it is marked for review.
     pub needs_review: bool,
     /// The release it is on. Left out for a loose track, and for one the
     /// run would create.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_id: Option<ReleaseId>,
     /// That release's title.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_title: Option<String>,
     /// The disc it is on there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disc: Option<u64>,
     /// The candidate it was nearest to, for a decision by tags.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nearest: Option<Nearest>,
 }
 
 /// One item that the dry run does not find unchanged.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ItemChange {
     /// What the run says of it.
     pub outcome: ItemOutcome,
     /// The file.
     pub file: FileFacts,
     /// What it is bound to now.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<Binding>,
     /// What the run would bind it to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Binding>,
 }
 
 /// The result of a policy dry run: the resolver run again over the stored
 /// revisions, compared with the assignments in force. Nothing is written.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DryRun {
     /// The policy it decided by.
     pub policy: PolicyValues,
