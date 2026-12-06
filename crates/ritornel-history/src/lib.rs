@@ -15,25 +15,39 @@
 
 use std::ops::Deref;
 
-pub mod delivery_store;
+// Rust visibility cannot be selected with cfg_attr. Keep one definition for
+// helpers used by both history and cross-crate tests.
+macro_rules! test_helper {
+    ($(#[$attr:meta])* $kind:ident $($rest:tt)*) => {
+        #[cfg(feature = "test-helpers")]
+        $(#[$attr])*
+        pub $kind $($rest)*
+
+        #[cfg(not(feature = "test-helpers"))]
+        $(#[$attr])*
+        pub(crate) $kind $($rest)*
+    };
+}
+
+mod delivery_store;
 #[cfg(feature = "portable-sync")]
-pub mod device_counter;
+mod device_counter;
 #[cfg(feature = "portable-sync")]
-pub mod device_log;
-pub mod export;
-pub mod history_facts;
-pub mod history_heard;
-pub mod history_pages;
+mod device_log;
+mod export;
+mod history_facts;
+mod history_heard;
+mod history_pages;
 mod history_projector;
 #[cfg(test)]
 mod history_schema_tests;
-pub mod history_store;
-pub mod history_stream;
-pub mod history_streams;
-pub mod import_store;
-pub mod ratings;
-pub mod record_health;
-pub mod stream_import;
+mod history_store;
+mod history_stream;
+mod history_streams;
+mod import_store;
+mod ratings;
+mod record_health;
+mod stream_import;
 #[cfg(test)]
 mod testing;
 
@@ -59,21 +73,24 @@ impl Deref for History<'_> {
 
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, RECHECK_AFTER_MS, SEND_WITHIN_MS,
-    Settled,
+    Settled, hold_sending,
 };
 #[cfg(feature = "portable-sync")]
 pub use device_counter::{
     COUNTER_INGEST_METHOD, CounterEntry, DeviceCounterIngested, DeviceCounterRead, LatestCounter,
-    MAX_PLAUSIBLE_DELTA,
+    MAX_PLAUSIBLE_DELTA, seed_written_snapshot,
 };
 #[cfg(feature = "portable-sync")]
 pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, Exported};
+pub use history_heard::find_names_again;
 pub use history_pages::Today;
+#[cfg(feature = "portable-sync")]
+pub use history_store::rederive_endpoint_plays;
 pub use history_store::{
     CorrectionTargets, INGEST_METHOD, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, ListenRecord,
     ListenRow, ListenerZones, Observations, PlayCursor, PlayRow, Rebuilt, SendStamps,
-    ZonePeriodRow,
+    ZonePeriodRow, catalog_changed, zone_periods,
 };
 pub use import_store::{
     Doubtful, ImportReport, LOVES_METHOD, LoveRow, MATCH_METHOD, SERVICES, ServiceAccount,
@@ -85,6 +102,20 @@ pub use record_health::{
     record_dismissal, session_refused,
 };
 pub use stream_import::{APPLY_METHOD, StoredRun, UNDO_METHOD};
+
+/// Internal test hooks used by cross-crate tests.
+#[cfg(feature = "test-helpers")]
+pub mod test_helpers {
+    pub use crate::delivery_store::{ALREADY_SCROBBLED, HELD_SETTING, SEND_AGAIN};
+    pub use crate::history_store::{
+        derived_history, exclude, ingest_listen_by, ingest_listen_unread, rebind,
+        rebuild_history_between, rebuild_history_by, rederive_delivery,
+    };
+    pub use crate::import_store::{
+        DUPLICATE_NOTE, LOVED_NOW, catalog_recordings, match_account_in_write,
+        match_subjects_in_write, provider_key,
+    };
+}
 
 pub(crate) use ritornel_store::{
     Client, Error, Id, InvalidationSet, JobCancel, WriteRequest, Written, library_store,

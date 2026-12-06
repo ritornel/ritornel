@@ -2669,7 +2669,7 @@ fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_ad
         )
     };
     assert_eq!(bound(&rig), "-");
-    let plays = rig.library.history().derived_history().unwrap();
+    let plays = ritornel_history::test_helpers::derived_history(&rig.library.history()).unwrap();
 
     // The scan that adds it binds both, with no sync of Last.fm: the
     // scrobble's play and the stream's both name the song.
@@ -2681,7 +2681,9 @@ fn a_record_bought_later_has_its_scrobbles_and_streams_bound_by_the_scan_that_ad
         "2"
     );
     assert_eq!(
-        rig.library.history().derived_history().unwrap().len(),
+        ritornel_history::test_helpers::derived_history(&rig.library.history())
+            .unwrap()
+            .len(),
         plays.len()
     );
 }

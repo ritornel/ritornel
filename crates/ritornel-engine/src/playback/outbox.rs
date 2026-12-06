@@ -13,9 +13,9 @@
 use crate::playback::listen::Ranges;
 use crate::playback::store::Staged;
 use crate::{Clock, Error, LibraryStore, ServerStore};
-use ritornel_history::history_store::{Ingested, LISTEN_RECORD_VERSION, ListenRecord};
+use ritornel_history::{Ingested, LISTEN_RECORD_VERSION, ListenRecord};
 
-pub use ritornel_history::history_store::SendStamps;
+pub use ritornel_history::SendStamps;
 
 /// The most deliveries one pass makes.
 const PER_PASS: u32 = 100;

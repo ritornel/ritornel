@@ -8,7 +8,7 @@ use ritornel_contract::{SyncDeviceDelivery, SyncDeviceNotSent};
 use ritornel_device::ClockPair;
 use ritornel_device_rockbox::RockboxDriver;
 use ritornel_domain::history::PlayRule;
-use ritornel_history::delivery_store::hold_sending;
+use ritornel_history::hold_sending;
 use rusqlite::types::ValueRef;
 
 use crate::playback::tests::{ALBUM, catalog};
@@ -243,12 +243,16 @@ impl Rig {
 
     /// A rebuild finds nothing to change.
     fn stands(&self) {
-        let before = self.library.history().derived_history().unwrap();
+        let before =
+            ritornel_history::test_helpers::derived_history(&self.library.history()).unwrap();
         self.library
             .history()
             .rebuild_history(request(), false, |_| String::new())
             .unwrap();
-        assert_eq!(self.library.history().derived_history().unwrap(), before);
+        assert_eq!(
+            ritornel_history::test_helpers::derived_history(&self.library.history()).unwrap(),
+            before
+        );
     }
 
     /// The service lists a scrobble of `title` at `at_ms`.
@@ -946,7 +950,7 @@ fn the_settings_and_the_window_are_asked_again_when_a_play_is_sent() {
     assert_eq!(at.plan(), 0);
     assert_eq!(
         at.withdrawn(),
-        [ritornel_history::delivery_store::ALREADY_SCROBBLED]
+        [ritornel_history::test_helpers::ALREADY_SCROBBLED]
     );
 }
 
@@ -1101,7 +1105,7 @@ fn a_play_set_aside_is_not_said_to_be_on_its_way_and_a_merged_records_cover_is_s
                     [],
                     |row| row.get(0),
                 )?;
-                ritornel_history::history_store::exclude(
+                ritornel_history::test_helpers::exclude(
                     write,
                     &[line],
                     "not mine",
@@ -1261,7 +1265,7 @@ fn a_zone_set_later_dates_the_plays_again_and_a_correction_moves_one_by_its_inst
         at.stands();
         at.library
             .write(request(), |write| {
-                ritornel_history::history_store::rebind(write)?;
+                ritornel_history::test_helpers::rebind(write)?;
                 Ok(String::new())
             })
             .unwrap();
@@ -1739,7 +1743,7 @@ fn single_overlapping_lifetime_matches_even_with_wrong_clock_and_redates_on_cloc
                 [],
                 |row| row.get(0),
             )?;
-            ritornel_history::history_store::rederive_endpoint_plays(write, endpoint)?;
+            ritornel_history::rederive_endpoint_plays(write, endpoint)?;
             Ok(String::new())
         })
         .unwrap();

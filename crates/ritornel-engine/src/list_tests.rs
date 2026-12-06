@@ -969,7 +969,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
     // The matcher reads only what a file reaches.
     let recordings = rig
         .library
-        .read(ritornel_history::import_store::catalog_recordings)
+        .read(ritornel_history::test_helpers::catalog_recordings)
         .unwrap();
     assert!(!recordings.is_empty());
     for recording in &recordings {

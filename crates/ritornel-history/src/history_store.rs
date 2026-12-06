@@ -1112,13 +1112,14 @@ fn link_plays(
     Ok(())
 }
 
-/// Derives again what a change to a delivery can move: whether an import
-/// is the echo of its listen depends on the delivery's state and on the
-/// names the service took it under. With no import of that second on that
-/// account there is nothing to move.
-#[doc(hidden)]
-pub fn rederive_delivery(write: &Write<'_>, delivery: i64) -> Result<(), Error> {
-    rederive_delivery_by(write, delivery, PlayRule::CURRENT)
+test_helper! {
+    /// Derives again what a change to a delivery can move: whether an import
+    /// is the echo of its listen depends on the delivery's state and on the
+    /// names the service took it under. With no import of that second on that
+    /// account there is nothing to move.
+    fn rederive_delivery(write: &Write<'_>, delivery: i64) -> Result<(), Error> {
+        rederive_delivery_by(write, delivery, PlayRule::CURRENT)
+    }
 }
 
 /// As [`rederive_delivery`], under `rule`.
@@ -1502,53 +1503,54 @@ fn insert_correction(
     Ok(correction)
 }
 
-/// Sets aside each of `targets`, observations of the account's history,
-/// with an `exclude` correction of its own on the manual endpoint, which
-/// says `note` and whose payload names its `reason` where it has one, and
-/// derives their plays again by `rule`. Nothing is removed, and a
-/// correction is revoked as any other is.
-#[doc(hidden)]
-pub fn exclude(
-    write: &Write<'_>,
-    targets: &[i64],
-    note: &str,
-    reason: Option<&str>,
-    rule: PlayRule,
-) -> Result<(), Error> {
-    if targets.is_empty() {
-        return Ok(());
+test_helper! {
+    /// Sets aside each of `targets`, observations of the account's history,
+    /// with an `exclude` correction of its own on the manual endpoint, which
+    /// says `note` and whose payload names its `reason` where it has one, and
+    /// derives their plays again by `rule`. Nothing is removed, and a
+    /// correction is revoked as any other is.
+    fn exclude(
+        write: &Write<'_>,
+        targets: &[i64],
+        note: &str,
+        reason: Option<&str>,
+        rule: PlayRule,
+    ) -> Result<(), Error> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let connection = write.connection();
+        let manual: i64 = connection
+            .query_row(
+                "SELECT id FROM history_endpoint WHERE kind = 'manual'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Corrupt("a library with no manual endpoint"))?;
+        let payload = serde_json::json!({ "verb": "exclude", "reason": reason, "note": note });
+        for target in targets {
+            let listener: i64 = connection.query_row(
+                "SELECT listener_id FROM history_observation WHERE id = ?1",
+                [target],
+                |row| row.get(0),
+            )?;
+            let adjustment = Adjustment {
+                verb: "exclude",
+                note: Some(note),
+                ..Adjustment::default()
+            };
+            let key = write.new_id()?;
+            insert_correction(
+                write,
+                (manual, key, listener),
+                &payload,
+                &adjustment,
+                &[*target],
+            )?;
+        }
+        rederive(write, &targets.iter().copied().collect(), rule)
     }
-    let connection = write.connection();
-    let manual: i64 = connection
-        .query_row(
-            "SELECT id FROM history_endpoint WHERE kind = 'manual'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or(Error::Corrupt("a library with no manual endpoint"))?;
-    let payload = serde_json::json!({ "verb": "exclude", "reason": reason, "note": note });
-    for target in targets {
-        let listener: i64 = connection.query_row(
-            "SELECT listener_id FROM history_observation WHERE id = ?1",
-            [target],
-            |row| row.get(0),
-        )?;
-        let adjustment = Adjustment {
-            verb: "exclude",
-            note: Some(note),
-            ..Adjustment::default()
-        };
-        let key = write.new_id()?;
-        insert_correction(
-            write,
-            (manual, key, listener),
-            &payload,
-            &adjustment,
-            &[*target],
-        )?;
-    }
-    rederive(write, &targets.iter().copied().collect(), rule)
 }
 
 /// Revokes the correction `correction`, an observation's row, with a
@@ -1824,12 +1826,13 @@ pub fn catalog_changed(write: &Write<'_>, inputs: Option<&HistoryInputs>) -> Res
     Ok(())
 }
 
-/// Derives again the plays whose binding has moved, in the transaction that
-/// moves bindings: the resolver's, through [`catalog_changed`], and the
-/// matcher's.
-#[doc(hidden)]
-pub fn rebind(write: &Write<'_>) -> Result<(), Error> {
-    rebind_items(write, None)
+test_helper! {
+    /// Derives again the plays whose binding has moved, in the transaction that
+    /// moves bindings: the resolver's, through [`catalog_changed`], and the
+    /// matcher's.
+    fn rebind(write: &Write<'_>) -> Result<(), Error> {
+        rebind_items(write, None)
+    }
 }
 
 /// As [`rebind`], of the plays of these source items alone when given.
@@ -2295,31 +2298,6 @@ impl crate::History<'_> {
         }
     }
 
-    /// As [`ingest_listen`](Self::ingest_listen), judged by `rule`.
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)]
-    pub fn ingest_listen_by(
-        &self,
-        record: &ListenRecord,
-        stamps: SendStamps,
-        rule: PlayRule,
-    ) -> Result<Ingested, Error> {
-        self.ingest_listen_with(record, stamps, rule, None, None, true)
-    }
-
-    /// As [`ingest_listen_by`](Self::ingest_listen_by), for a listen sent
-    /// again that raced past the read answering it.
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)]
-    pub fn ingest_listen_unread(
-        &self,
-        record: &ListenRecord,
-        stamps: SendStamps,
-        rule: PlayRule,
-    ) -> Result<Ingested, Error> {
-        self.ingest_listen_with(record, stamps, rule, None, None, false)
-    }
-
     /// The payload this library holds of the listen `record` is of.
     fn stored_payload(&self, record: &ListenRecord) -> Result<Option<String>, Error> {
         let (player, key) = (record.played_by(), record.listen_id);
@@ -2413,42 +2391,6 @@ impl crate::History<'_> {
         receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
     ) -> Result<String, Error> {
         self.rebuild_history_with_rule(request, dry_run, PlayRule::CURRENT, receipt)
-    }
-
-    /// As [`rebuild_history`](Self::rebuild_history), under `rule`.
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)]
-    pub fn rebuild_history_by(
-        &self,
-        request: WriteRequest,
-        dry_run: bool,
-        rule: PlayRule,
-        receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
-    ) -> Result<String, Error> {
-        self.rebuild_history_with_rule(request, dry_run, rule, receipt)
-    }
-
-    /// As [`rebuild_history_by`](Self::rebuild_history_by), kept, running
-    /// `between` after each attempt's snapshot.
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)]
-    pub fn rebuild_history_between(
-        &self,
-        request: WriteRequest,
-        rule: PlayRule,
-        receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
-        between: impl Fn(&Self, usize) -> Result<(), Error>,
-    ) -> Result<String, Error> {
-        use crate::history_projector::Phase;
-        self.project_history(
-            request,
-            rule,
-            receipt,
-            move |history, attempt, phase| match phase {
-                Phase::AfterSnapshot => between(history, attempt),
-                Phase::AfterBatches => Ok(()),
-            },
-        )
     }
 
     fn rebuild_history_with_rule(
@@ -2607,11 +2549,6 @@ impl crate::History<'_> {
             Ok(receipt(count_changed(&before, &derived(connection)?)))
         })?;
         Ok(written.result_json)
-    }
-
-    /// The derived tables as a rebuild compares them.
-    pub fn derived_history(&self) -> Result<Vec<String>, Error> {
-        self.read(derived)
     }
 
     /// Whether any play was derived under an earlier rule or grouper, or a
@@ -2981,4 +2918,67 @@ pub(crate) fn count_changed(before: &[String], after: &[String]) -> i64 {
     ids.into_iter()
         .filter(|id| before.get(*id) != after.get(*id))
         .count() as i64
+}
+
+/// The derived tables as a rebuild compares them.
+#[cfg(feature = "test-helpers")]
+pub fn derived_history(history: &crate::History<'_>) -> Result<Vec<String>, Error> {
+    history.read(derived)
+}
+
+/// As [`History::ingest_listen`](crate::History::ingest_listen), judged by `rule`.
+#[cfg(feature = "test-helpers")]
+pub fn ingest_listen_by(
+    history: &crate::History<'_>,
+    record: &ListenRecord,
+    stamps: SendStamps,
+    rule: PlayRule,
+) -> Result<Ingested, Error> {
+    history.ingest_listen_with(record, stamps, rule, None, None, true)
+}
+
+/// As [`ingest_listen_by`], for a listen sent again that raced past the read
+/// answering it.
+#[cfg(feature = "test-helpers")]
+pub fn ingest_listen_unread(
+    history: &crate::History<'_>,
+    record: &ListenRecord,
+    stamps: SendStamps,
+    rule: PlayRule,
+) -> Result<Ingested, Error> {
+    history.ingest_listen_with(record, stamps, rule, None, None, false)
+}
+
+/// As [`History::rebuild_history`](crate::History::rebuild_history), under `rule`.
+#[cfg(feature = "test-helpers")]
+pub fn rebuild_history_by(
+    history: &crate::History<'_>,
+    request: WriteRequest,
+    dry_run: bool,
+    rule: PlayRule,
+    receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
+) -> Result<String, Error> {
+    history.rebuild_history_with_rule(request, dry_run, rule, receipt)
+}
+
+/// As [`rebuild_history_by`], kept, running `between` after each attempt's
+/// snapshot.
+#[cfg(feature = "test-helpers")]
+pub fn rebuild_history_between(
+    history: &crate::History<'_>,
+    request: WriteRequest,
+    rule: PlayRule,
+    receipt: impl Fn(Rebuilt) -> String + Send + Sync + 'static,
+    between: impl Fn(&crate::History<'_>, usize) -> Result<(), Error>,
+) -> Result<String, Error> {
+    use crate::history_projector::Phase;
+    history.project_history(
+        request,
+        rule,
+        receipt,
+        move |history, attempt, phase| match phase {
+            Phase::AfterSnapshot => between(history, attempt),
+            Phase::AfterBatches => Ok(()),
+        },
+    )
 }

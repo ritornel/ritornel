@@ -11,7 +11,10 @@ mod external;
 use std::sync::Arc;
 
 use ritornel_domain::history::PlayRule;
-use ritornel_history::history_store::{exclude, rebind, rederive_delivery};
+use ritornel_history::test_helpers::{
+    derived_history, exclude, ingest_listen_by, ingest_listen_unread, rebind,
+    rebuild_history_between, rebuild_history_by, rederive_delivery,
+};
 
 use crate::Clock;
 use crate::playback::tests::{ALBUM, catalog};
@@ -195,38 +198,30 @@ impl Library {
 
     fn send(&self, record: &ListenRecord, rule: PlayRule) -> Ingested {
         let stamps = self.stamps(record);
-        self.library
-            .history()
-            .ingest_listen_by(record, stamps, rule)
-            .unwrap()
+        ingest_listen_by(&self.library.history(), record, stamps, rule).unwrap()
     }
 
     /// As [`send`](Self::send), racing past the read that answers a listen
     /// sent again.
     fn send_unread(&self, record: &ListenRecord) -> Ingested {
         let stamps = self.stamps(record);
-        self.library
-            .history()
-            .ingest_listen_unread(record, stamps, PlayRule::CURRENT)
-            .unwrap()
+        ingest_listen_unread(&self.library.history(), record, stamps, PlayRule::CURRENT).unwrap()
     }
 
     fn rebuild(&self, rule: PlayRule, dry_run: bool) -> Rebuilt {
         let mut found = None;
-        let answer = self
-            .library
-            .history()
-            .rebuild_history_by(
-                WriteRequest {
-                    method: "history.rebuild",
-                    command: None,
-                    client: None,
-                },
-                dry_run,
-                rule,
-                |rebuilt| format!("{} {} {}", rebuilt.before, rebuilt.after, rebuilt.changed),
-            )
-            .unwrap();
+        let answer = rebuild_history_by(
+            &self.library.history(),
+            WriteRequest {
+                method: "history.rebuild",
+                command: None,
+                client: None,
+            },
+            dry_run,
+            rule,
+            |rebuilt| format!("{} {} {}", rebuilt.before, rebuilt.after, rebuilt.changed),
+        )
+        .unwrap();
         let numbers: Vec<i64> = answer.split(' ').map(|n| n.parse().unwrap()).collect();
         found.get_or_insert(Rebuilt {
             before: numbers[0],
@@ -316,7 +311,7 @@ fn a_full_rebuild_equals_what_ingest_derived_on_every_fixture() {
                 "{name}"
             );
         }
-        let incremental = at.library.history().derived_history().unwrap();
+        let incremental = derived_history(&at.library.history()).unwrap();
         assert!(!incremental.is_empty(), "{name}");
         // A dry run finds nothing to change, and writes nothing.
         let revision = at.library.meta().unwrap().revision;
@@ -330,7 +325,7 @@ fn a_full_rebuild_equals_what_ingest_derived_on_every_fixture() {
         let rebuilt = at.rebuild(PlayRule::CURRENT, false);
         assert_eq!(rebuilt.changed, 0, "{name}");
         assert_eq!(
-            at.library.history().derived_history().unwrap(),
+            derived_history(&at.library.history()).unwrap(),
             incremental,
             "{name}"
         );
@@ -372,7 +367,7 @@ fn after_the_rule_is_bumped_a_rebuild_equals_ingest_under_the_new_rule() {
     for listen in everything(&bumped) {
         bumped.send(&listen, PlayRule::CURRENT);
     }
-    let before = bumped.library.history().derived_history().unwrap();
+    let before = derived_history(&bumped.library.history()).unwrap();
     let dry = bumped.rebuild(v2, true);
     assert!(dry.changed > 0);
     let rebuilt = bumped.rebuild(v2, false);
@@ -393,8 +388,8 @@ fn after_the_rule_is_bumped_a_rebuild_equals_ingest_under_the_new_rule() {
         fresh.send(&listen, v2);
     }
     assert_eq!(
-        bumped.library.history().derived_history().unwrap(),
-        fresh.library.history().derived_history().unwrap()
+        derived_history(&bumped.library.history()).unwrap(),
+        derived_history(&fresh.library.history()).unwrap()
     );
 }
 
@@ -496,9 +491,9 @@ fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play_that_binds
     assert_eq!(play.appearance, Some(appearance));
     assert_eq!(play.title.as_deref(), Some("Salt Road"));
     // And a rebuild agrees.
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 0);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -830,7 +825,7 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
     assert!(moved_to.is_some());
     assert_eq!(title.as_deref(), Some("Another Name Entirely"));
     // What the resolver's transaction left is what a rebuild derives.
-    let incremental = rig.library.history().derived_history().unwrap();
+    let incremental = derived_history(&rig.library.history()).unwrap();
     rig.library
         .history()
         .rebuild_history(
@@ -845,7 +840,7 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
         .map(|changed| assert_eq!(changed, "0"))
         .unwrap();
     assert_eq!(
-        rig.library.history().derived_history().unwrap(),
+        derived_history(&rig.library.history()).unwrap(),
         incremental
     );
 }
@@ -1125,7 +1120,7 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
     assert_eq!(shape, [(Some(240_000), 1), (Some(300_000), 2)]);
 
     // And a rebuild derives exactly what ingest did.
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     at.library
         .history()
         .rebuild_history(
@@ -1139,7 +1134,7 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
         )
         .map(|changed| assert_eq!(changed, "0"))
         .unwrap();
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -1288,9 +1283,9 @@ fn a_counted_listen_is_recorded_before_it_is_sent_once_and_its_echo_joins_its_pl
         plays_before + 1
     );
 
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 
     // A Spotify stream at the same moment is never joined to the echo of a
     // listen of this library's own: the two are two players. The other
@@ -1580,9 +1575,9 @@ fn an_echo_imported_while_its_scrobble_was_sending_joins_its_play_once_the_answe
         .unwrap();
     // The answer names the echo: it joins the play, and counts once.
     assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -3302,25 +3297,23 @@ fn rebuild_leaves_play_continued_after_its_snapshot_to_its_last_write() {
         let revision = at.library.meta().unwrap().revision;
         // The resumed half arrives after the rebuild's snapshot, before its
         // batches.
-        let rebuilt = at
-            .library
-            .history()
-            .rebuild_history_between(
-                WriteRequest {
-                    method: "history.rebuild",
-                    command: None,
-                    client: None,
-                },
-                rule,
-                |rebuilt| rebuilt.changed.to_string(),
-                |_, attempt| {
-                    if attempt == 1 {
-                        at.send(&resumed, PlayRule::CURRENT);
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
+        let rebuilt = rebuild_history_between(
+            &at.library.history(),
+            WriteRequest {
+                method: "history.rebuild",
+                command: None,
+                client: None,
+            },
+            rule,
+            |rebuilt| rebuilt.changed.to_string(),
+            |_, attempt| {
+                if attempt == 1 {
+                    at.send(&resumed, PlayRule::CURRENT);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(rebuilt, changed.to_string(), "{rule:?}");
         assert_eq!(text(&at), format!("{id}/{}/2", rule.version));
         // The mark, the listen and the last write: no batch wrote.
@@ -3350,25 +3343,23 @@ fn rebuild_counts_play_forked_after_its_snapshot_in_its_last_write() {
         at.send(&resumed, PlayRule::CURRENT);
         assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
         let revision = at.library.meta().unwrap().revision;
-        let rebuilt = at
-            .library
-            .history()
-            .rebuild_history_between(
-                WriteRequest {
-                    method: "history.rebuild",
-                    command: None,
-                    client: None,
-                },
-                rule,
-                |rebuilt| rebuilt.changed.to_string(),
-                |_, attempt| {
-                    if attempt == 1 {
-                        at.send(&earlier, PlayRule::CURRENT);
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
+        let rebuilt = rebuild_history_between(
+            &at.library.history(),
+            WriteRequest {
+                method: "history.rebuild",
+                command: None,
+                client: None,
+            },
+            rule,
+            |rebuilt| rebuilt.changed.to_string(),
+            |_, attempt| {
+                if attempt == 1 {
+                    at.send(&earlier, PlayRule::CURRENT);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(rebuilt, changed.to_string(), "{rule:?}");
         let plays = "SELECT group_concat(play, ' ') FROM (
                        SELECT (SELECT group_concat(observation_id, '+') FROM (
@@ -3592,7 +3583,7 @@ fn after_a_restore_the_import_finds_the_plays_the_service_took_and_only_those() 
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), start)?;
+                ritornel_history::hold_sending(write.connection(), start)?;
                 Ok(String::new())
             },
         )
@@ -3626,9 +3617,9 @@ fn after_a_restore_the_import_finds_the_plays_the_service_took_and_only_those() 
         );
     }
     assert_eq!(sent, [start / 1000 + 1, (start + 10 * MINUTE) / 1000]);
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -3665,7 +3656,7 @@ fn after_a_restore_a_play_whose_names_the_service_corrected_is_not_sent_again() 
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), start)?;
+                ritornel_history::hold_sending(write.connection(), start)?;
                 Ok(String::new())
             },
         )
@@ -3754,9 +3745,9 @@ fn after_a_restore_a_play_whose_names_the_service_corrected_is_not_sent_again() 
     at.send(&at.listen(4, 1, late, 250_000), PlayRule::CURRENT);
     assert_eq!(played(b"late"), 1, "the late listen joins its echo");
     assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 0);
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -4291,11 +4282,11 @@ fn metadata_edit_refreshes_never_attempted_delivery_but_withdraws_attempted_deli
         at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
         2
     );
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     let dry = at.rebuild(PlayRule::CURRENT, true);
     assert_eq!(dry.changed, 0);
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -4345,7 +4336,7 @@ fn restore_reconciliation_covers_unplanned_listens_outbox_arrivals_interrupted_s
                 client: None,
             },
             move |write| {
-                assert!(ritornel_history::delivery_store::hold_sending(
+                assert!(ritornel_history::hold_sending(
                     write.connection(),
                     backup_at
                 )?);
@@ -4461,9 +4452,9 @@ fn restore_reconciliation_covers_unplanned_listens_outbox_arrivals_interrupted_s
             ("unknown".to_owned(), 1),
         ]
     );
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -4517,7 +4508,7 @@ fn restore_reconciliation_matches_unplanned_without_prior_plan_and_edited_never_
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
             },
         )
@@ -4566,9 +4557,9 @@ fn restore_reconciliation_matches_unplanned_without_prior_plan_and_edited_never_
             .unwrap()
             .is_empty()
     );
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -4715,7 +4706,7 @@ fn equal_second_distinct_listens_pair_echoes_one_to_one_without_duplicates() {
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
             },
         )
@@ -4757,11 +4748,11 @@ fn equal_second_distinct_listens_pair_echoes_one_to_one_without_duplicates() {
             .unwrap()
             .is_empty()
     );
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     let dry = at.rebuild(PlayRule::CURRENT, true);
     assert_eq!(dry.changed, 0);
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -4924,9 +4915,9 @@ fn restore_holds_are_isolated_per_account_and_expand_legacy_global_hold() {
         at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
         2
     );
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -5021,7 +5012,7 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
                 client: None,
             },
             move |write| {
-                assert!(ritornel_history::delivery_store::hold_sending(
+                assert!(ritornel_history::hold_sending(
                     write.connection(),
                     backup_at
                 )?);
@@ -5092,11 +5083,11 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
         at.library.history().delivery_counts(account).unwrap(),
         [("accepted".to_owned(), 2)]
     );
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     let dry = at.rebuild(PlayRule::CURRENT, true);
     assert_eq!(dry.changed, 0);
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -5215,7 +5206,7 @@ fn restore_matching_maximizes_equal_second_pairs_when_one_pending_delivery_was_e
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
             },
         )
@@ -5256,11 +5247,11 @@ fn restore_matching_maximizes_equal_second_pairs_when_one_pending_delivery_was_e
             .unwrap()
             .is_empty()
     );
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     let dry = at.rebuild(PlayRule::CURRENT, true);
     assert_eq!(dry.changed, 0);
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -5285,7 +5276,7 @@ fn satellite_listen_arriving_after_release_hold_reconciles_without_duplicates() 
                 client: None,
             },
             move |write| {
-                assert!(ritornel_history::delivery_store::hold_sending(
+                assert!(ritornel_history::hold_sending(
                     write.connection(),
                     backup_at
                 )?);
@@ -5332,62 +5323,58 @@ fn satellite_listen_arriving_after_release_hold_reconciles_without_duplicates() 
     // 4. `sat_new` (played AFTER `reconciled_at` -> outside restore window)
     let sat_exact = at.listen(0xd1, 0, start, 200_000);
     at.clock.set(reconciled_at + 5 * MINUTE);
-    at.library
-        .history()
-        .ingest_listen_by(
-            &sat_exact,
-            SendStamps {
-                sent_at_ms: reconciled_at + 5 * MINUTE,
-                sent_mono_ms: sat_exact.started_mono_ms + (reconciled_at + 5 * MINUTE - start),
-                sent_boot: BOOT,
-            },
-            PlayRule::CURRENT,
-        )
-        .unwrap();
+    ingest_listen_by(
+        &at.library.history(),
+        &sat_exact,
+        SendStamps {
+            sent_at_ms: reconciled_at + 5 * MINUTE,
+            sent_mono_ms: sat_exact.started_mono_ms + (reconciled_at + 5 * MINUTE - start),
+            sent_boot: BOOT,
+        },
+        PlayRule::CURRENT,
+    )
+    .unwrap();
 
     let sat_skewed = at.listen(0xd2, 1, (start_s + 23) * 1000, 250_000);
-    at.library
-        .history()
-        .ingest_listen_by(
-            &sat_skewed,
-            SendStamps {
-                sent_at_ms: reconciled_at + 5 * MINUTE + 3_000,
-                sent_mono_ms: 10_000,
-                sent_boot: Id::from_bytes([0xde; 16]),
-            },
-            PlayRule::CURRENT,
-        )
-        .unwrap();
+    ingest_listen_by(
+        &at.library.history(),
+        &sat_skewed,
+        SendStamps {
+            sent_at_ms: reconciled_at + 5 * MINUTE + 3_000,
+            sent_mono_ms: 10_000,
+            sent_boot: Id::from_bytes([0xde; 16]),
+        },
+        PlayRule::CURRENT,
+    )
+    .unwrap();
 
     let sat_unsent = at.listen(0xd3, 0, start + 40_000, 200_000);
-    at.library
-        .history()
-        .ingest_listen_by(
-            &sat_unsent,
-            SendStamps {
-                sent_at_ms: reconciled_at + 5 * MINUTE,
-                sent_mono_ms: sat_unsent.started_mono_ms
-                    + (reconciled_at + 5 * MINUTE - (start + 40_000)),
-                sent_boot: BOOT,
-            },
-            PlayRule::CURRENT,
-        )
-        .unwrap();
+    ingest_listen_by(
+        &at.library.history(),
+        &sat_unsent,
+        SendStamps {
+            sent_at_ms: reconciled_at + 5 * MINUTE,
+            sent_mono_ms: sat_unsent.started_mono_ms
+                + (reconciled_at + 5 * MINUTE - (start + 40_000)),
+            sent_boot: BOOT,
+        },
+        PlayRule::CURRENT,
+    )
+    .unwrap();
 
     let sat_new = at.listen(0xd4, 1, reconciled_at + 60_000, 250_000);
     at.clock.set(reconciled_at + 6 * MINUTE);
-    at.library
-        .history()
-        .ingest_listen_by(
-            &sat_new,
-            SendStamps {
-                sent_at_ms: reconciled_at + 6 * MINUTE,
-                sent_mono_ms: sat_new.started_mono_ms + 5 * MINUTE,
-                sent_boot: BOOT,
-            },
-            PlayRule::CURRENT,
-        )
-        .unwrap();
+    ingest_listen_by(
+        &at.library.history(),
+        &sat_new,
+        SendStamps {
+            sent_at_ms: reconciled_at + 6 * MINUTE,
+            sent_mono_ms: sat_new.started_mono_ms + 5 * MINUTE,
+            sent_boot: BOOT,
+        },
+        PlayRule::CURRENT,
+    )
+    .unwrap();
 
     // `sat_exact` and `sat_skewed` reconciled immediately on ingest -> 4 plays
     // total (not 6!), and only `sat_unsent` and `sat_new` are planned/sent.
@@ -5415,11 +5402,11 @@ fn satellite_listen_arriving_after_release_hold_reconciles_without_duplicates() 
         due.iter().map(|d| d.timestamp_s).collect::<Vec<_>>(),
         [(start + 40_000) / 1000, (reconciled_at + 60_000) / 1000]
     );
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     let dry = at.rebuild(PlayRule::CURRENT, true);
     assert_eq!(dry.changed, 0);
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -5484,7 +5471,7 @@ fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), backup_at)?;
+                ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
             },
         )
@@ -5548,11 +5535,11 @@ fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
         at.count("SELECT count(*) FROM play_event WHERE counts = 1 AND excluded = 0"),
         1
     );
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     let dry = at.rebuild(PlayRule::CURRENT, true);
     assert_eq!(dry.changed, 0);
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -6093,9 +6080,9 @@ fn a_scrobble_never_answered_whose_echo_comes_back_is_accepted_and_never_sent_ag
         [("accepted".to_owned(), 1)]
     );
     assert_eq!(unknown_lost(&at), 0);
-    let incremental = at.library.history().derived_history().unwrap();
+    let incremental = derived_history(&at.library.history()).unwrap();
     at.rebuild(PlayRule::CURRENT, false);
-    assert_eq!(at.library.history().derived_history().unwrap(), incremental);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
 }
 
 #[test]
@@ -6181,10 +6168,7 @@ fn a_scrobble_never_answered_is_not_sent_again_past_the_window_or_while_held() {
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(
-                    write.connection(),
-                    start + 2 * HOUR,
-                )?;
+                ritornel_history::hold_sending(write.connection(), start + 2 * HOUR)?;
                 Ok(String::new())
             },
         )
@@ -6307,7 +6291,7 @@ fn hold(at: &Library, taken_at_ms: i64) {
                 client: None,
             },
             move |write| {
-                ritornel_history::delivery_store::hold_sending(write.connection(), taken_at_ms)?;
+                ritornel_history::hold_sending(write.connection(), taken_at_ms)?;
                 Ok(String::new())
             },
         )
@@ -6350,7 +6334,7 @@ fn restored_deliveries_wait_for_plays_to_rebuild() {
             sent_mono_ms: record.started_mono_ms + (sent_at - record.started_at_ms),
             sent_boot: BOOT,
         };
-        history.ingest_listen_by(record, stamps, PlayRule::CURRENT)
+        ingest_listen_by(&history, record, stamps, PlayRule::CURRENT)
     };
     pending(true);
     let now = crate::Clock::now_ms(&*at.clock);
@@ -6396,7 +6380,7 @@ fn a_scrobble_to_be_sent_again_when_a_backup_was_taken_is_not_sent_by_the_librar
                     |write| {
                         write.connection().execute(
                             "UPDATE history_delivery SET detail = ?1",
-                            [ritornel_history::delivery_store::SEND_AGAIN],
+                            [ritornel_history::test_helpers::SEND_AGAIN],
                         )?;
                         Ok(String::new())
                     },

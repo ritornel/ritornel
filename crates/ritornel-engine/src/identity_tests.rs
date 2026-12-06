@@ -1821,18 +1821,17 @@ fn where_edit_rating_and_play_land_after_recording_split() {
             output_name: None,
             platform: None,
         };
-        rig.library
-            .history()
-            .ingest_listen_by(
-                &record,
-                crate::SendStamps {
-                    sent_at_ms: start + sent_delay,
-                    sent_mono_ms: 1_000_000 + idx * 600_000 + sent_delay,
-                    sent_boot: boot,
-                },
-                ritornel_domain::history::PlayRule::V1,
-            )
-            .unwrap();
+        ritornel_history::test_helpers::ingest_listen_by(
+            &rig.library.history(),
+            &record,
+            crate::SendStamps {
+                sent_at_ms: start + sent_delay,
+                sent_mono_ms: 1_000_000 + idx * 600_000 + sent_delay,
+                sent_boot: boot,
+            },
+            ritornel_domain::history::PlayRule::V1,
+        )
+        .unwrap();
     }
     let first_obs: (crate::Id, Vec<u8>) = rig
         .library
@@ -2148,18 +2147,17 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         output_name: None,
         platform: None,
     };
-    rig.library
-        .history()
-        .ingest_listen_by(
-            &listen,
-            crate::SendStamps {
-                sent_at_ms: start + 240_000,
-                sent_mono_ms: 1_240_000,
-                sent_boot: boot,
-            },
-            ritornel_domain::history::PlayRule::V1,
-        )
-        .unwrap();
+    ritornel_history::test_helpers::ingest_listen_by(
+        &rig.library.history(),
+        &listen,
+        crate::SendStamps {
+            sent_at_ms: start + 240_000,
+            sent_mono_ms: 1_240_000,
+            sent_boot: boot,
+        },
+        ritornel_domain::history::PlayRule::V1,
+    )
+    .unwrap();
 
     // 1. Release split: change track 2's release MBID and album so it splits
     //    onto a new release L2 (in a separate group G2).
@@ -3265,7 +3263,7 @@ fn history_hook_hears_only_what_history_reads() {
     rig.library
         .on_history_input_change(Arc::new(move |write, inputs| {
             seen.lock().unwrap().push(inputs.cloned());
-            ritornel_history::history_store::catalog_changed(write, inputs)
+            ritornel_history::catalog_changed(write, inputs)
         }));
     let drain = || -> Vec<Option<HistoryInputs>> { heard.lock().unwrap().drain(..).collect() };
     rig.put(FLAC, "a.flac");

@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
-use ritornel_history::import_store::{
-    DUPLICATE_NOTE, match_account_in_write, match_subjects_in_write, provider_key,
+use ritornel_history::test_helpers::{
+    DUPLICATE_NOTE, derived_history, match_account_in_write, match_subjects_in_write, provider_key,
+    rebuild_history_by,
 };
 use ritornel_source::{Batch, Identifiers, ImportRecord, Love, Span, TrackText};
 
@@ -512,7 +513,7 @@ fn a_full_read_never_leaves_fewer_counted_than_the_source_lists() {
                 client: None,
             },
             move |write| {
-                ritornel_history::history_store::exclude(
+                ritornel_history::test_helpers::exclude(
                     write,
                     &[first],
                     "the owner's",
@@ -637,7 +638,7 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
             .len(),
         2
     );
-    let derived = rig.library.history().derived_history().unwrap();
+    let derived = derived_history(&rig.library.history()).unwrap();
     rig.library
         .history()
         .rebuild_history(
@@ -650,7 +651,7 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
             |_| String::new(),
         )
         .unwrap();
-    assert_eq!(rig.library.history().derived_history().unwrap(), derived);
+    assert_eq!(derived_history(&rig.library.history()).unwrap(), derived);
     let refused = rig.library.history().set_zone_periods(
         WriteRequest {
             method: "history.setZones",
@@ -787,7 +788,7 @@ impl Rig {
                         "UPDATE source_item SET current_recording_id = ?2 WHERE id = ?1",
                         (item, recording),
                     )?;
-                    ritornel_history::history_store::rebind(write)?;
+                    ritornel_history::test_helpers::rebind(write)?;
                     Ok(String::new())
                 },
             )
@@ -1540,7 +1541,7 @@ fn a_streams_track_binds_as_a_scrobble_of_its_names_does_and_is_held_back_off_it
             elsewhere,
         ],
     );
-    let plays = rig.library.history().derived_history().unwrap();
+    let plays = derived_history(&rig.library.history()).unwrap();
     // Applying judged the run's tracks in its own write.
     assert_eq!(rig.library.history().match_library().unwrap(), 0);
     // The stream's Paper Kites is bound where the scrobble of the same
@@ -1571,7 +1572,7 @@ fn a_streams_track_binds_as_a_scrobble_of_its_names_does_and_is_held_back_off_it
         ),
         recording_of("scrobble_subject", "Paper Kites")
     );
-    assert_eq!(rig.library.history().derived_history().unwrap(), plays);
+    assert_eq!(derived_history(&rig.library.history()).unwrap(), plays);
     // Judged again with nothing changed, nothing is written.
     let revision = rig.revision();
     assert_eq!(rig.library.history().match_library().unwrap(), 0);
@@ -1665,7 +1666,7 @@ fn an_apply_reports_what_it_did_as_the_dry_run_would_and_a_second_reports_nothin
 fn a_run_is_stored_once_in_one_write_and_undone_by_a_row_of_its_ledger() {
     let rig = rig();
     rig.ingest(&first_batch());
-    let plays = rig.library.history().derived_history().unwrap();
+    let plays = derived_history(&rig.library.history()).unwrap();
     let archive = vec![
         stream(T0 - 3 * HOUR + 2000, 200_000, "Paper Kites"),
         stream(T0 - 2 * HOUR, 180_000, "Lanternfish"),
@@ -1684,7 +1685,7 @@ fn a_run_is_stored_once_in_one_write_and_undone_by_a_row_of_its_ledger() {
         (3, 3, true)
     );
     assert_eq!(rig.one(observations), "3");
-    assert_ne!(rig.library.history().derived_history().unwrap(), plays);
+    assert_ne!(derived_history(&rig.library.history()).unwrap(), plays);
     assert_eq!(
         rig.one("SELECT count(*) FROM play_event_observation WHERE joined_by = 'start'"),
         "2"
@@ -1737,7 +1738,7 @@ fn a_run_is_stored_once_in_one_write_and_undone_by_a_row_of_its_ledger() {
     assert_eq!(in_force(&rig), "0");
     assert_eq!(rig.one(observations), "5", "nothing is removed");
     // With every run undone, every play is as it was, IDs included.
-    assert_eq!(rig.library.history().derived_history().unwrap(), plays);
+    assert_eq!(derived_history(&rig.library.history()).unwrap(), plays);
     assert_eq!(
         rig.library
             .history()
@@ -2489,19 +2490,18 @@ fn heard_by_id(rig: &Rig) -> Vec<String> {
 
 /// Derives every play again by `rule`, and says how many changed.
 fn rebuild_by(rig: &Rig, rule: ritornel_domain::history::PlayRule) -> Result<i64, Error> {
-    rig.library
-        .history()
-        .rebuild_history_by(
-            WriteRequest {
-                method: "history.rebuild",
-                command: None,
-                client: None,
-            },
-            false,
-            rule,
-            |rebuilt| rebuilt.changed.to_string(),
-        )
-        .map(|changed| changed.parse().unwrap())
+    rebuild_history_by(
+        &rig.library.history(),
+        WriteRequest {
+            method: "history.rebuild",
+            command: None,
+            client: None,
+        },
+        false,
+        rule,
+        |rebuilt| rebuilt.changed.to_string(),
+    )
+    .map(|changed| changed.parse().unwrap())
 }
 
 #[test]
