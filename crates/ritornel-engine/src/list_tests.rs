@@ -1650,6 +1650,7 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
                     "iv",
                     "abc",
                     "dont stop",
+                    "thewall",
                 ] {
                     for sql in ritornel_catalog::list::song_search_sql_for(q) {
                         let steps = explain(conn, sql, true);
@@ -1733,6 +1734,8 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                     ("Dorian", "Opening", "The Boy"),
                     ("Trio K", "Alphabet", "A.B.C."),
                     ("Rival Band", "Night Run", "Don't Stop"),
+                    ("Mora", "Brick", "The Wall"),
+                    ("Vex", "Static", "!!! Hello"),
                 ]) {
                     let (aid, apid) = alloc("artist")?;
                     let match_name = ritornel_domain::normalize::normalize(artist_name);
@@ -1850,6 +1853,7 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         "th",
         "abc",
         "dont stop",
+        "thewall",
     ] {
         let mut hub = library.store.search(query_text, 10).unwrap();
         let rep = ritornel_catalog::Catalog::search_connection(&replica, query_text, 10).unwrap();
@@ -1894,6 +1898,8 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     has_song("th", "The Boy");
     has_song("abc", "A.B.C.");
     has_song("dont stop", "Don't Stop");
+    has_song("thewall", "The Wall");
+    has_song("!!!", "!!! Hello");
     let abcd = ritornel_catalog::Catalog::search_connection(&replica, "abcd", 10).unwrap();
     assert_eq!(abcd.artists[0].name.as_deref(), Some("AB/CD"));
     let pine = ritornel_catalog::Catalog::search_connection(&replica, "Pine", 10).unwrap();

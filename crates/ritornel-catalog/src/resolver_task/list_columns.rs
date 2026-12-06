@@ -24,29 +24,6 @@ pub(super) struct ProjectedRows<'a> {
     pub(super) dirty_tiles: &'a HashSet<i64>,
 }
 
-struct LiveRel<'a> {
-    id: i64,
-    title: &'a str,
-    credit_id: Option<i64>,
-    year: Option<i64>,
-    added_at_ms: Option<i64>,
-}
-
-struct LiveApp<'a> {
-    id: i64,
-    recording_id: i64,
-    release_id: Option<i64>,
-    title: &'a str,
-}
-
-struct RelTileInfo {
-    group_id: i64,
-    expanded: bool,
-    filed_artist: String,
-    plain_title: String,
-    sort_year: Option<i64>,
-}
-
 pub(super) fn project(
     conn: &CatalogProjection<'_>,
     rev: i64,
@@ -76,14 +53,15 @@ pub(super) fn project(
             .then(|| {
                 ids.first()
                     .and_then(|aid| artist_sort.get(aid))
-                    .and_then(|s| *s)
+                    .copied()
+                    .flatten()
             })
             .flatten();
         credit_filed.insert(cid, fold::filed_text(&c.text, sort));
         credit_artists.insert(cid, ids);
     }
 
-    let mut live_apps = Vec::new();
+    let mut live_apps: Vec<(i64, i64, Option<i64>, &str)> = Vec::new();
     let mut rel_added: HashMap<i64, i64> = HashMap::new();
     let mut rel_track_artists: HashMap<i64, HashSet<i64>> = HashMap::new();
     for (o, &app_id) in res.appearances.iter().zip(rows.appearances) {
@@ -108,15 +86,16 @@ pub(super) fn project(
                 rel_track_artists.entry(rid).or_default().extend(artists);
             }
         }
-        live_apps.push(LiveApp {
-            id: app_id,
+        live_apps.push((
+            app_id,
             recording_id,
             release_id,
-            title: o.title.as_deref().unwrap_or_default(),
-        });
+            o.title.as_deref().unwrap_or_default(),
+        ));
     }
 
-    let mut group_members: HashMap<i64, Vec<LiveRel<'_>>> = HashMap::new();
+    type GroupMember<'a> = (i64, &'a str, Option<i64>, Option<i64>, Option<i64>);
+    let mut group_members: HashMap<i64, Vec<GroupMember<'_>>> = HashMap::new();
     for (o, &rel_id) in res.releases.iter().zip(rows.releases) {
         if !after_live.contains_key(&(Kind::Release, EntityKey::from_raw(rel_id))) {
             continue;
@@ -125,18 +104,18 @@ pub(super) fn project(
             continue;
         };
         let credit_id = o.credit.and_then(|i| rows.credits.get(i).copied());
-        group_members.entry(group_id).or_default().push(LiveRel {
-            id: rel_id,
-            title: o.title.as_deref().unwrap_or_default(),
+        group_members.entry(group_id).or_default().push((
+            rel_id,
+            o.title.as_deref().unwrap_or_default(),
             credit_id,
-            year: o.year,
-            added_at_ms: rel_added.get(&rel_id).copied(),
-        });
+            o.year,
+            rel_added.get(&rel_id).copied(),
+        ));
     }
 
     let mut listed_artists: HashSet<i64> = HashSet::new();
     let mut live_rels: HashSet<i64> = HashSet::new();
-    let mut rel_tile_info: HashMap<i64, RelTileInfo> = HashMap::new();
+    let mut rel_tile_info: HashMap<i64, (i64, bool, String, String, Option<i64>)> = HashMap::new();
     let mut shown_by_group: HashMap<i64, i64> = HashMap::new();
     let mut desired_shelves: HashMap<(i64, i64), (i64, Option<i64>, String)> = HashMap::new();
 
@@ -158,52 +137,47 @@ pub(super) fn project(
         let display_rel = grp
             .display_release
             .and_then(|i| rows.releases.get(i).copied());
-        let shown_id = if expanded {
-            None
-        } else {
-            let id = display_rel
-                .filter(|d| members.iter().any(|m| m.id == *d))
-                .or_else(|| {
-                    members
-                        .iter()
-                        .min_by_key(|m| (m.year.is_none(), m.year, m.id))
-                        .map(|m| m.id)
-                });
-            if let Some(id) = id {
-                shown_by_group.insert(group_id, id);
-            }
-            id
-        };
-        let group_added = members.iter().filter_map(|m| m.added_at_ms).min();
+        let shown_id = (!expanded)
+            .then(|| {
+                display_rel
+                    .filter(|d| members.iter().any(|m| m.0 == *d))
+                    .or_else(|| {
+                        members
+                            .iter()
+                            .min_by_key(|m| (m.3.is_none(), m.3, m.0))
+                            .map(|m| m.0)
+                    })
+            })
+            .flatten();
+        if let Some(id) = shown_id {
+            shown_by_group.insert(group_id, id);
+        }
+        let group_added = members.iter().filter_map(|m| m.4).min();
         let mut group_track_artists: HashSet<i64> = HashSet::new();
         if !expanded {
             for m in members {
-                if let Some(set) = rel_track_artists.get(&m.id) {
-                    group_track_artists.extend(set);
-                }
+                group_track_artists.extend(rel_track_artists.get(&m.0).into_iter().flatten());
             }
         }
         let primary = discography::record_type(grp.primary_type.as_deref());
 
-        for m in members {
-            live_rels.insert(m.id);
-            let tile_key = if expanded { -m.id } else { group_id };
-            let listed = expanded || shown_id == Some(m.id);
+        for &(mid, mtitle, mcredit, myear, madded) in members {
+            live_rels.insert(mid);
+            let tile_key = if expanded { -mid } else { group_id };
+            let listed = expanded || shown_id == Some(mid);
             let sort_year = if expanded {
-                m.year
+                myear
             } else {
-                grp.first_year.or(m.year)
+                grp.first_year.or(myear)
             };
-            let added_at_ms = if expanded { m.added_at_ms } else { group_added };
-            let filed_artist = m
-                .credit_id
+            let added_at_ms = if expanded { madded } else { group_added };
+            let filed_artist = mcredit
                 .and_then(|cid| credit_filed.get(&cid).cloned())
                 .unwrap_or_else(|| "~".to_owned());
-            let filed_title = fold::filed_text(m.title, None);
-            let plain_title = fold::sort_text(m.title, None);
-
-            update_rel.execute((
-                m.id,
+            let filed_title = fold::filed_text(mtitle, None);
+            let plain_title = fold::sort_text(mtitle, None);
+            let rel_params = (
+                mid,
                 tile_key,
                 i64::from(listed),
                 &filed_artist,
@@ -212,41 +186,32 @@ pub(super) fn project(
                 sort_year,
                 added_at_ms,
                 rev,
-            ))?;
+            );
+            update_rel.execute(rel_params)?;
             rel_tile_info.insert(
-                m.id,
-                RelTileInfo {
-                    group_id,
-                    expanded,
-                    filed_artist,
-                    plain_title,
-                    sort_year,
-                },
+                mid,
+                (group_id, expanded, filed_artist, plain_title, sort_year),
             );
 
-            if let Some(artists) = m.credit_id.and_then(|cid| credit_artists.get(&cid)) {
+            let rel_artists = mcredit.and_then(|cid| credit_artists.get(&cid));
+            if let Some(artists) = rel_artists {
                 listed_artists.extend(artists);
                 if listed {
                     let s = discography::shelf(primary, &grp.secondary_types, true) as i64;
                     for &aid in artists {
-                        let key = (aid, tile_key);
-                        desired_shelves.insert(key, (s, sort_year, filed_title.clone()));
+                        desired_shelves
+                            .insert((aid, tile_key), (s, sort_year, filed_title.clone()));
                     }
                 }
             }
             if listed {
-                let shown_artists: HashSet<i64> = m
-                    .credit_id
-                    .and_then(|cid| credit_artists.get(&cid))
-                    .map(|v| v.iter().copied().collect())
-                    .unwrap_or_default();
-                let appears: &HashSet<i64> = if expanded {
-                    rel_track_artists.get(&m.id).unwrap_or(&group_track_artists)
+                let appears = if expanded {
+                    rel_track_artists.get(&mid).unwrap_or(&group_track_artists)
                 } else {
                     &group_track_artists
                 };
                 for &aid in appears {
-                    if !shown_artists.contains(&aid) {
+                    if rel_artists.is_none_or(|a| !a.contains(&aid)) {
                         desired_shelves
                             .entry((aid, tile_key))
                             .or_insert_with(|| (4, sort_year, filed_title.clone()));
@@ -263,10 +228,8 @@ pub(super) fn project(
         "SELECT id FROM release WHERE listed <> 0 OR tile_key IS NOT NULL",
         rows.departed_releases,
         &live_rels,
-        "UPDATE release
-         SET tile_key = NULL, listed = 0, filed_artist = NULL, filed_title = NULL,
-             plain_title = NULL, sort_year = NULL, added_at_ms = NULL, rev = ?2
-         WHERE id = ?1",
+        "UPDATE release SET tile_key = NULL, listed = 0, filed_artist = NULL, filed_title = NULL,
+           plain_title = NULL, sort_year = NULL, added_at_ms = NULL, rev = ?2 WHERE id = ?1",
     )?;
 
     let mut live_artist_ids: HashSet<i64> = HashSet::with_capacity(res.artists.len());
@@ -291,13 +254,13 @@ pub(super) fn project(
     )?;
 
     let mut shown_recordings: HashSet<(i64, i64)> = HashSet::new();
-    for app in &live_apps {
-        if let Some(rid) = app.release_id
-            && let Some(info) = rel_tile_info.get(&rid)
-            && !info.expanded
-            && shown_by_group.get(&info.group_id) == Some(&rid)
+    for &(.., app_rec, rid_opt, _) in &live_apps {
+        if let Some(rid) = rid_opt
+            && let Some((group_id, expanded, ..)) = rel_tile_info.get(&rid)
+            && !expanded
+            && shown_by_group.get(group_id) == Some(&rid)
         {
-            shown_recordings.insert((info.group_id, app.recording_id));
+            shown_recordings.insert((*group_id, app_rec));
         }
     }
 
@@ -310,27 +273,18 @@ pub(super) fn project(
            AND (listed IS NOT ?2 OR filed_title IS NOT ?3 OR filed_album_artist IS NOT ?4
                 OR album_year IS NOT ?5 OR album_title IS NOT ?6 OR plays IS NULL)",
     )?;
-    for app in &live_apps {
-        live_app_ids.insert(app.id);
-        let filed_title = fold::filed_text(app.title, None);
-        let (listed, filed_album_artist, album_year, album_title) = match app
-            .release_id
+    for &(app_id, app_rec, app_rel, app_title) in &live_apps {
+        live_app_ids.insert(app_id);
+        let filed_title = fold::filed_text(app_title, None);
+        let (listed, filed_album_artist, album_year, album_title) = app_rel
             .and_then(|rid| rel_tile_info.get(&rid).map(|info| (rid, info)))
-        {
-            Some((rid, info)) => {
-                let is_shown = info.expanded || shown_by_group.get(&info.group_id) == Some(&rid);
-                let ok = is_shown || !shown_recordings.contains(&(info.group_id, app.recording_id));
-                (
-                    i64::from(ok),
-                    Some(info.filed_artist.as_str()),
-                    info.sort_year,
-                    Some(info.plain_title.as_str()),
-                )
-            }
-            None => (1, None, None, None),
-        };
+            .map_or((1, None, None, None), |(rid, (gid, exp, fa, pt, sy))| {
+                let is_shown = *exp || shown_by_group.get(gid) == Some(&rid);
+                let ok = is_shown || !shown_recordings.contains(&(*gid, app_rec));
+                (i64::from(ok), Some(fa.as_str()), *sy, Some(pt.as_str()))
+            });
         update_track.execute((
-            app.id,
+            app_id,
             listed,
             &filed_title,
             filed_album_artist,
@@ -346,10 +300,8 @@ pub(super) fn project(
         "SELECT id FROM track WHERE listed <> 0 OR filed_title IS NOT NULL",
         rows.departed_tracks,
         &live_app_ids,
-        "UPDATE track
-         SET listed = 0, filed_title = NULL, filed_album_artist = NULL,
-             album_year = NULL, album_title = NULL, rev = ?2
-         WHERE id = ?1",
+        "UPDATE track SET listed = 0, filed_title = NULL, filed_album_artist = NULL,
+           album_year = NULL, album_title = NULL, rev = ?2 WHERE id = ?1",
     )?;
     sync_shelves(conn, rev, &desired_shelves, rows)?;
 
@@ -368,7 +320,9 @@ fn clear_stale(
     let stale: Vec<i64> = if full_sync {
         let mut stmt = conn.prepare_cached(scan_sql)?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-        rows.filter_map(|r| r.ok().filter(|id| !live.contains(id)))
+        rows.collect::<Result<Vec<i64>, _>>()?
+            .into_iter()
+            .filter(|id| !live.contains(id))
             .collect()
     } else {
         departed
@@ -402,14 +356,17 @@ fn sync_shelves(
         "SELECT artist_id, tile_key, shelf, year, filed_title FROM artist_tile_shelf {filter}"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
-    let map =
-        |r: &rusqlite::Row<'_>| Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?, r.get(4)?)));
     let existing: HashMap<(i64, i64), (i64, Option<i64>, String)> = if rows.full_sync {
-        stmt.query_map([], map)?.collect::<Result<_, _>>()?
+        stmt.query_map([], |r| {
+            Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?, r.get(4)?)))
+        })?
+        .collect::<Result<_, _>>()?
     } else {
         let tiles: Vec<i64> = rows.dirty_tiles.iter().copied().collect();
-        stmt.query_map([serde_json::to_string(&tiles)?], map)?
-            .collect::<Result<_, _>>()?
+        stmt.query_map([serde_json::to_string(&tiles)?], |r| {
+            Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?, r.get(4)?)))
+        })?
+        .collect::<Result<_, _>>()?
     };
     let mut del = conn
         .prepare_cached("DELETE FROM artist_tile_shelf WHERE artist_id = ?1 AND tile_key = ?2")?;

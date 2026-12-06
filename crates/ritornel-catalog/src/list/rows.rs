@@ -137,14 +137,16 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
            AND coalesce(sca.successor_id, acn.artist_id) IN ({})",
         &live,
         |row| {
-            let artist: i64 = row.get(0)?;
-            let release: i64 = row.get(1)?;
-            let group: i64 = row.get(2)?;
-            let presentation: Option<String> = row.get(3)?;
-            let display: Option<i64> = row.get(4)?;
-            let year: Option<i64> = row.get(5)?;
-            let title: Option<String> = row.get(6)?;
-            let art: Option<[u8; 16]> = row.get(7)?;
+            let (artist, release, group, presentation, display, year, title, art) = (
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<[u8; 16]>>(7)?,
+            );
             let tile = if presentation.as_deref() == Some("expanded") {
                 -release
             } else {

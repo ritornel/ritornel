@@ -3415,7 +3415,7 @@ mod tests {
         }
 
         #[test]
-        fn history_projection_authorizer_blocks_durable_and_allows_derived_history() {
+        fn history_projection_authorizer_permits_only_derived_history() {
             let store = in_memory(&Arc::new(FixedClock::at(T0)));
             store
                 .start_history_rebuild(request("history.rebuild.start", None), None)

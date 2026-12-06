@@ -100,8 +100,8 @@ const REPLICA_TABLES: &[(&str, &str)] = &[
     ("entity_successor", "entity_id, kind, successor_id, rev"),
     (
         "listener_recording_state",
-        "listener_id, recording_id, plays, last_played_at_ms, last_played_date_ymd, rating, \
-         loved_sources, updated_at_revision, rev",
+        "listener_id, recording_id, plays, last_played_at_ms, last_played_date_ymd, \
+         rating, loved_sources, updated_at_revision, rev",
     ),
     (
         "album_play_totals",
@@ -190,11 +190,11 @@ impl LibraryStore {
         }
 
         replica.pragma_update(None, "foreign_keys", true)?;
-        let fk_violation: Option<String> = replica
-            .prepare("PRAGMA foreign_key_check")?
-            .query_row([], |row| crate::sql_row::RowCursor::new(row, 4)?.next_col())
-            .optional()?;
-        if fk_violation.is_some() {
+        if replica
+            .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
+            .optional()?
+            .is_some()
+        {
             return Err(Error::Corrupt("replica snapshot failed foreign key check"));
         }
 
@@ -214,6 +214,10 @@ impl LibraryStore {
             return Err(Error::Corrupt("the replica failed SQLite's quick check"));
         }
         std::fs::hard_link(&staged, to).map_err(Error::Io)?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(Error::Io)?;
         drop(cleanup);
         Ok(())
     }
@@ -304,6 +308,10 @@ pub fn sync_replica_totals(
     let mut update_track = tx.prepare_cached(
         "UPDATE track SET plays = ?1
          WHERE plays IS NOT ?1
+           AND NOT EXISTS (
+             SELECT 1 FROM entity_successor
+             WHERE kind = 'recording' AND entity_id = ?2
+           )
            AND (recording_id = ?2
              OR recording_id IN (
                SELECT entity_id FROM entity_successor
@@ -311,7 +319,7 @@ pub fn sync_replica_totals(
              ))",
     )?;
     for r in recordings {
-        let changed = upsert_rec.execute((
+        let params = (
             r.listener_id,
             r.recording_id,
             r.plays,
@@ -321,8 +329,8 @@ pub fn sync_replica_totals(
             r.loved_sources,
             r.updated_at_revision,
             r.rev,
-        ))?;
-        if changed > 0 && r.listener_id == active_listener_id {
+        );
+        if upsert_rec.execute(params)? > 0 && r.listener_id == active_listener_id {
             update_track.execute((r.plays, r.recording_id))?;
         }
     }
@@ -345,7 +353,7 @@ pub fn sync_replica_totals(
     let mut update_release =
         tx.prepare_cached("UPDATE release SET plays = ?1 WHERE tile_key = ?2")?;
     for a in albums {
-        let changed = upsert_album.execute((
+        let p = (
             a.listener_id,
             a.tile_key,
             a.plays,
@@ -353,8 +361,8 @@ pub fn sync_replica_totals(
             a.last_played_date_ymd,
             a.updated_at_revision,
             a.rev,
-        ))?;
-        if changed > 0 && a.listener_id == active_listener_id {
+        );
+        if upsert_album.execute(p)? > 0 && a.listener_id == active_listener_id {
             update_release.execute((a.plays, a.tile_key))?;
         }
     }
@@ -376,7 +384,7 @@ mod tests {
     use crate::{InvalidationSet, Role, ServerIdentity, WriteRequest};
 
     #[test]
-    fn sync_replica_totals_rejects_stale_revisions_and_advances_watermark() {
+    fn sync_replica_totals_applies_deltas() {
         let mut replica = Connection::open_in_memory().unwrap();
         replica.execute_batch(REPLICA_SCHEMA).unwrap();
         replica
@@ -519,6 +527,14 @@ mod tests {
             ..rec20
         };
         sync_replica_totals(&mut replica, 1, 25, &[rec25], &[]).unwrap();
+        let tombstone_merged = ReplicaRecordingState {
+            recording_id: 11,
+            plays: 0,
+            updated_at_revision: 26,
+            rev: 26,
+            ..rec20
+        };
+        sync_replica_totals(&mut replica, 1, 26, &[tombstone_merged], &[]).unwrap();
         let pred_track_plays: i64 = replica
             .query_row(
                 "SELECT plays FROM track WHERE id = 31",
@@ -530,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn export_catalog_replica_refuses_mid_rebuild_and_cleans_staging() {
+    fn export_catalog_replica_refuses_mid_rebuild() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("library.db");
         let server = ServerIdentity {

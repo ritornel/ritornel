@@ -642,6 +642,55 @@ fn device_log_object_source_item_and_import_run_triggers_hold() {
         dev_err.contains("endpoint cannot change"),
         "unexpected device endpoint error: {dev_err}"
     );
+    let rep_dev_err = lib
+        .execute(
+            "INSERT OR REPLACE INTO device
+               (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
+                id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
+                log_clock, created_at_ms, rev)
+             VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'ipod', 'new', 3, '{}',
+                     0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 2)",
+            [],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        rep_dev_err.contains("endpoint cannot change"),
+        "unexpected device replace error: {rep_dev_err}"
+    );
+    // A device with only a device_counter_snapshot (no history_observation) is also locked.
+    lib.execute_batch(
+        "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
+           VALUES (4, randomblob(16), 'device_log', 'ipod4', 1);
+         INSERT INTO device
+           (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
+            id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
+            log_clock, created_at_ms, rev)
+           VALUES (2, randomblob(16), 'player', 'rockbox', 1, 'ipod2', 'new', 4, '{}',
+                   0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 1);
+         INSERT INTO device_epoch
+           (id, device_id, number, root_uuid, started_at_ms, rev)
+           VALUES (2, 2, 1, randomblob(16), 100, 1);
+         INSERT INTO device_object
+           (id, device_id, epoch_id, track_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash,
+            written_at_ms, rev)
+           VALUES (2, 2, 2, 2, 1, 1, 'b.flac', zeroblob(32), 100, zeroblob(32), zeroblob(32),
+                   100, 1);
+         INSERT INTO device_counter_snapshot
+           (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
+            play_count, rating, rev)
+           VALUES (1, 4, NULL, 2, 'b.flac', 'written', 100, 0, 0, 1);",
+    )
+    .unwrap();
+    let snap_err = lib
+        .execute("UPDATE device SET endpoint_id = 3 WHERE id = 2", [])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        snap_err.contains("endpoint cannot change"),
+        "unexpected device snapshot error: {snap_err}"
+    );
 
     // import_run moves only one way: 'applied' -> 'undone', never back.
     lib.execute(

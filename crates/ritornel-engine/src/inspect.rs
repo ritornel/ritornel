@@ -87,24 +87,9 @@ fn query_vec<T, P: rusqlite::Params>(
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-fn opt_u64(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<u64>> {
-    Ok(row.get::<_, Option<i64>>(idx)?.map(unsigned))
-}
-
-fn opt_u32(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<u32>> {
-    Ok(row.get::<_, Option<i64>>(idx)?.map(unsigned_u32))
-}
-
-fn count_sql(connection: &Connection, sql: &str) -> Result<u64, Error> {
-    Ok(unsigned(connection.query_row(sql, [], |r| r.get(0))?))
-}
-
 fn parse_json_or_string(raw: &str) -> Value {
     if raw.len() > MAX_PARSED_JSON_BYTES {
-        return json!({
-            "truncatedBytes": raw.len(),
-            "preview": truncate_text(raw.to_owned()),
-        });
+        return json!({ "truncatedBytes": raw.len(), "preview": truncate_text(raw.to_owned()) });
     }
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(truncate_text(raw.to_owned())))
 }
@@ -131,22 +116,21 @@ impl LibraryStore {
     /// Reads queue and conflict counts from `library.db`.
     pub fn queue_depths(&self) -> Result<LibraryQueueDepths, Error> {
         self.snapshot_read(|connection| {
-            let (pending, refused, unknown): (i64, i64, i64) = connection.query_row(
-                "SELECT count(CASE WHEN state = 'pending' THEN 1 END),
+            let (pending, refused, unknown, conflicts): (i64, i64, i64, i64) = connection
+                .query_row(
+                    "SELECT count(CASE WHEN state = 'pending' THEN 1 END),
                         count(CASE WHEN state = 'refused' THEN 1 END),
-                        count(CASE WHEN state = 'unknown' THEN 1 END)
+                        count(CASE WHEN state = 'unknown' THEN 1 END),
+                        (SELECT COUNT(*) FROM history_ingest_conflict)
                  FROM history_delivery",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
             Ok(LibraryQueueDepths {
                 history_delivery_pending: unsigned(pending),
                 history_delivery_refused: unsigned(refused),
                 history_delivery_unknown: unsigned(unknown),
-                history_ingest_conflicts: count_sql(
-                    connection,
-                    "SELECT COUNT(*) FROM history_ingest_conflict",
-                )?,
+                history_ingest_conflicts: unsigned(conflicts),
             })
         })
     }
@@ -160,8 +144,14 @@ impl LibraryStore {
         let limit = i64::from(clamp_limit(limit)?);
         let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         self.snapshot_read(move |connection| {
-            let current_rev = count_sql(connection, "SELECT rev FROM library_meta WHERE id = 1")?;
-            let total = count_sql(connection, "SELECT COUNT(*) FROM library_revision")?;
+            let (current_rev, total): (i64, i64) = connection.query_row(
+                "SELECT (SELECT rev FROM library_meta WHERE id = 1),
+                        (SELECT COUNT(*) FROM library_revision)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let current_rev = unsigned(current_rev);
+            let total = unsigned(total);
             let revisions = query_vec(
                 connection,
                 "SELECT rev, command_uuid, method, actor_session_uuid, actor_kind,
@@ -197,8 +187,19 @@ impl LibraryStore {
         let limit = i64::from(clamp_limit(limit)?);
         let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         self.snapshot_read(move |connection| {
-            let ingest_conflicts_total =
-                count_sql(connection, "SELECT COUNT(*) FROM history_ingest_conflict")?;
+            let stuck_where = concat!(
+                "state IN ('refused', 'unknown', 'sending') ",
+                "OR (state = 'pending' AND attempts > 0)"
+            );
+            let (conflicts_raw, stuck_raw): (i64, i64) = connection.query_row(
+                &format!(
+                    "SELECT (SELECT COUNT(*) FROM history_ingest_conflict),
+                            (SELECT COUNT(*) FROM history_delivery WHERE {stuck_where})"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let ingest_conflicts_total = unsigned(conflicts_raw);
             let ingest_conflicts = query_vec(
                 connection,
                 "SELECT c.id, e.name, e.kind, c.external_key, c.existing_observation_id,
@@ -222,14 +223,7 @@ impl LibraryStore {
                     })
                 },
             )?;
-            let stuck_where = concat!(
-                "state IN ('refused', 'unknown', 'sending') ",
-                "OR (state = 'pending' AND attempts > 0)"
-            );
-            let stuck_deliveries_total = count_sql(
-                connection,
-                &format!("SELECT COUNT(*) FROM history_delivery WHERE {stuck_where}"),
-            )?;
+            let stuck_deliveries_total = unsigned(stuck_raw);
             let stuck_deliveries = query_vec(
                 connection,
                 &format!(
@@ -372,17 +366,18 @@ impl LibraryStore {
                 }
             };
 
-            let mut source_items = Vec::with_capacity(source_item_ids.len());
-            for si_id in source_item_ids {
-                if let Some(item) = load_inspected_source_item(
-                    connection,
-                    si_id,
-                    this_server_id,
-                    local_roots.as_ref(),
-                )? {
-                    source_items.push(item);
-                }
-            }
+            let source_items = source_item_ids
+                .into_iter()
+                .filter_map(|si_id| {
+                    load_inspected_source_item(
+                        connection,
+                        si_id,
+                        this_server_id,
+                        local_roots.as_ref(),
+                    )
+                    .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(Some(EntityProvenance {
                 entity: OpsEntityParams::of(kind, id),
                 canonical: canonical_id.map(|cid| OpsEntityParams::of(kind, cid)),
@@ -434,8 +429,8 @@ impl LibraryStore {
                                 zone_basis: row.get(12)?,
                                 calendar_basis: row.get(13)?,
                                 evidence_class: row.get(14)?,
-                                ms_played: opt_u64(row, 15)?,
-                                track_duration_ms: opt_u64(row, 16)?,
+                                ms_played: row.get::<_, Option<i64>>(15)?.map(unsigned),
+                                track_duration_ms: row.get::<_, Option<i64>>(16)?.map(unsigned),
                                 outcome: row.get(17)?,
                                 counts: row.get::<_, i64>(18)? != 0,
                                 count_basis: row.get(19)?,
@@ -469,12 +464,12 @@ impl LibraryStore {
                     let source_key: Vec<u8> = row.get(6)?;
                     let kind: String = row.get(3)?;
                     let payload_json: String = row.get(10)?;
-                    let said: Said = match kind.as_str() {
-                        "capture" | "scrobble_import" | "stream_import" => {
-                            serde_json::from_str(&payload_json).unwrap_or_default()
-                        }
-                        _ => Said::default(),
-                    };
+                    let said: Said = matches!(
+                        kind.as_str(),
+                        "capture" | "scrobble_import" | "stream_import"
+                    )
+                    .then(|| serde_json::from_str(&payload_json).unwrap_or_default())
+                    .unwrap_or_default();
                     Ok(InspectedObservation {
                         id: row.get(0)?,
                         endpoint_name: row.get(1)?,
@@ -608,17 +603,16 @@ fn load_inspected_source_item(
                 let server_id = srv_pid.as_deref().and_then(id_from_blob);
                 let root_name: Option<String> = row.get(6)?;
                 let rel_path: String = row.get(7)?;
-                let abs_path = match (local_roots, server_id, root_name.as_deref()) {
-                    (Some(roots), Some(srv), Some(root)) if srv == this_server_id => {
-                        roots.get(root).map(|base| {
-                            Path::new(base)
-                                .join(&rel_path)
-                                .to_string_lossy()
-                                .into_owned()
-                        })
-                    }
-                    _ => None,
-                };
+                let abs_path = local_roots
+                    .zip(server_id.filter(|&srv| srv == this_server_id))
+                    .zip(root_name.as_deref())
+                    .and_then(|((roots, _), root)| roots.get(root))
+                    .map(|base| {
+                        Path::new(base)
+                            .join(&rel_path)
+                            .to_string_lossy()
+                            .into_owned()
+                    });
                 Ok((
                     row.get::<_, Option<i64>>(8)?,
                     InspectedSourceItem {
@@ -631,7 +625,7 @@ fn load_inspected_source_item(
                         root_name,
                         rel_path,
                         abs_path,
-                        size_bytes: opt_u64(row, 9)?,
+                        size_bytes: row.get::<_, Option<i64>>(9)?.map(unsigned),
                         mtime_ms: row.get(10)?,
                         missing_since_ms: row.get(11)?,
                         retired_at_ms: row.get(12)?,
@@ -683,7 +677,7 @@ fn load_inspected_source_item(
                 [rev_id],
                 |row| {
                     Ok(InspectedAudioAsset {
-                        audio_asset_id: (id_from_column(row, 0)?).into(),
+                        audio_asset_id: id_from_column(row, 0)?.into(),
                         hash_scheme: unsigned_u32(row.get(1)?),
                         audio_hash: hex::encode(&row.get::<_, Vec<u8>>(2)?),
                         flac_md5: row
@@ -693,8 +687,8 @@ fn load_inspected_source_item(
                         codec: row.get(4)?,
                         sample_rate_hz: unsigned_u32(row.get(5)?),
                         channel_layout: row.get(6)?,
-                        bit_depth: opt_u32(row, 7)?,
-                        bitrate_kbps: opt_u32(row, 8)?,
+                        bit_depth: row.get::<_, Option<i64>>(7)?.map(unsigned_u32),
+                        bitrate_kbps: row.get::<_, Option<i64>>(8)?.map(unsigned_u32),
                         lossless: row.get::<_, i64>(9)? != 0,
                         duration_ms: unsigned(row.get(10)?),
                     })
@@ -725,13 +719,6 @@ fn load_inspected_source_item(
         }
     }
 
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct ExcludeDecision {
-        recording_id: i64,
-        source_item_id: i64,
-        reason: Option<String>,
-    }
     let mut stmt = connection.prepare(
         "SELECT d.id, coalesce(d.actor_kind, d.decision_origin), d.record,
                 d.decided_at_ms, d.actor_session_uuid
@@ -744,19 +731,23 @@ fn load_inspected_source_item(
         connection.prepare_cached("SELECT public_uuid FROM recording WHERE id = ?1")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let record_json: String = row.get(2)?;
-        if let Ok(dec) = serde_json::from_str::<ExcludeDecision>(&record_json)
-            && dec.source_item_id == si_id
-            && let Some(rec_pid) = rec_stmt
-                .query_row([dec.recording_id], |r| r.get::<_, [u8; 16]>(0))
-                .optional()?
+        let dec: Value = serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or(Value::Null);
+        let Some(rec_id) = (dec.get("sourceItemId").and_then(Value::as_i64) == Some(si_id))
+            .then(|| dec.get("recordingId").and_then(Value::as_i64))
+            .flatten()
+        else {
+            continue;
+        };
+        if let Some(rec_pid) = rec_stmt
+            .query_row([rec_id], |r| r.get::<_, [u8; 16]>(0))
+            .optional()?
         {
             item.exclusions.push(InspectedIdentityExclusion {
                 id: row.get(0)?,
                 recording_id: Id::from_bytes(rec_pid).into(),
                 actor_kind: row.get(1)?,
                 actor_session_id: opt_id(row, 4)?,
-                reason: dec.reason,
+                reason: dec.get("reason").and_then(Value::as_str).map(str::to_owned),
                 created_at_ms: row.get(3)?,
             });
             if item.exclusions.len() >= limit {

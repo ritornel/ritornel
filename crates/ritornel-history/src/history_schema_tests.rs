@@ -128,11 +128,23 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
              INSERT INTO entity (id, kind, public_uuid, rev)
              SELECT 10000 + n, 'recording', randomblob(16), 1 FROM seq;
              WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT 20000 + n, 'release_group', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT 30000 + n, 'release', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
              INSERT INTO recording (id, public_uuid, rev)
              SELECT 10000 + n, randomblob(16), 1 FROM seq;
              WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
-             INSERT INTO track (id, public_uuid, recording_id, rev)
-             SELECT n, randomblob(16), 10000 + n, 1 FROM seq;",
+             INSERT INTO release_group (id, public_uuid, rev)
+             SELECT 20000 + n, randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO release (id, public_uuid, release_group_id, tile_key, rev)
+             SELECT 30000 + n, randomblob(16), 20000 + n, 20000 + n, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
+             SELECT n, randomblob(16), 10000 + n, 30000 + n, 'song', 1 FROM seq;",
         )
         .unwrap();
     for analyzed in [false, true] {
@@ -161,6 +173,15 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
         assert!(
             member_steps.iter().any(|s| s.contains("play_members")),
             "play_members unused (analyzed={analyzed}): {member_steps:?}"
+        );
+        let tile_steps = plan(&connection, crate::totals::AFFECTED_TILES_SQL);
+        assert!(
+            tile_steps.iter().any(|s| s.contains("track_recording")),
+            "track_recording unused (analyzed={analyzed}): {tile_steps:?}"
+        );
+        assert!(
+            tile_steps.iter().all(|s| !s.contains("release_tile")),
+            "affected tile lookup walked release_tile (analyzed={analyzed}): {tile_steps:?}"
         );
     }
 }

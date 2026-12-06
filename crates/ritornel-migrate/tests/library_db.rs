@@ -365,6 +365,7 @@ fn schema(db: &Connection) -> Vec<String> {
                 name.as_str(),
                 "device_counter_snapshot_of_its_read"
                     | "device_endpoint_unchanged_after_observation"
+                    | "device_no_delete_after_history"
                     | "history_endpoint_device_stays"
                     | "history_endpoint_device_log_stays"
                     | "history_endpoint_device_counter_stays"

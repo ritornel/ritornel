@@ -199,6 +199,7 @@ test_helper! {
         pub(super) appearances: HashMap<TrackKey, AppearanceShown>,
         pub(crate) successors: HashMap<EntityKey, EntityKey>,
         pub(super) live_members: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
+        pub(super) stale_projected: Vec<(Kind, EntityKey)>,
         pub(super) unrecorded_empties: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
         pub(super) search: HashMap<TrackKey, (String, String, String)>,
         pub(super) versions: Text,
@@ -514,10 +515,12 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     )?
     .into_iter()
     .collect();
-    for (id, rec, rel, disp) in rows(
+    let mut projected_live = Vec::new();
+    for (id, rec, rel, disp, live) in rows(
         connection,
         "SELECT id, recording_id, release_id, display_title, display_artist_credit_id,
-                display_disc_number, display_track_number, display_duration_ms, display_added_at_ms
+                display_disc_number, display_track_number, display_duration_ms, display_added_at_ms,
+                (filed_title IS NOT NULL OR listed <> 0)
          FROM track",
         |r| {
             Ok((
@@ -532,16 +535,21 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
                     r.get(7)?,
                     r.get(8)?,
                 ),
+                r.get::<_, bool>(9)?,
             ))
         },
     )? {
         library.appearances.insert(id, (rec, rel));
         shown.appearances.insert(id, disp);
+        if live {
+            projected_live.push((Kind::TrackAppearance, EntityKey::from_raw(id.raw())));
+        }
     }
-    for (id, group, disp) in rows(
+    for (id, group, disp, live) in rows(
         connection,
         "SELECT id, release_group_id, display_title, display_artist_credit_id,
-                display_date, display_year, display_image_id
+                display_date, display_year, display_image_id,
+                (tile_key IS NOT NULL OR listed <> 0)
          FROM release",
         |r| {
             let group = ReleaseGroupKey::from_raw(r.get(1)?);
@@ -556,6 +564,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
                     r.get(5)?,
                     r.get::<_, Option<i64>>(6)?.map(ImageKey::from_raw),
                 ),
+                r.get::<_, bool>(7)?,
             ))
         },
     )? {
@@ -567,6 +576,9 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
             },
         );
         shown.releases.insert(id, disp);
+        if live {
+            projected_live.push((Kind::Release, EntityKey::from_raw(id.raw())));
+        }
     }
     for (id, disp) in rows(
         connection,
@@ -718,6 +730,8 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         load_entity_members(connection, &library.emptied_memory)?;
     shown.live_members = live_members;
     shown.unrecorded_empties = unrecorded_empties;
+    projected_live.retain(|key| !shown.live_members.contains_key(key));
+    shown.stale_projected = projected_live;
 
     shown.successors = rows(
         connection,
@@ -1253,6 +1267,7 @@ impl ResidentCatalog {
         }
 
         self.shown.live_members = patch.after_live;
+        self.shown.stale_projected.clear();
         self.shown.unrecorded_empties.clear();
         let push_unique = |vec: &mut Vec<SourceItemKey>, item: SourceItemKey| {
             if !vec.contains(&item) {

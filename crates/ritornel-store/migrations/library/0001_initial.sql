@@ -1121,13 +1121,36 @@ END;
 CREATE TRIGGER device_endpoint_unchanged_after_observation
 BEFORE UPDATE OF endpoint_id ON device
 WHEN NEW.endpoint_id IS NOT OLD.endpoint_id
-  AND EXISTS (
-    SELECT 1 FROM device_object so
-    JOIN history_observation ho ON ho.device_object_id = so.id
-    WHERE so.device_id = NEW.id
+  AND (
+    EXISTS (
+      SELECT 1 FROM device_object so
+      WHERE so.device_id = NEW.id
+        AND (EXISTS (SELECT 1 FROM history_observation ho WHERE ho.device_object_id = so.id)
+          OR EXISTS (SELECT 1 FROM device_counter_snapshot dcs WHERE dcs.device_object_id = so.id))
+    )
+    OR (OLD.endpoint_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM device_counter_snapshot dcs WHERE dcs.endpoint_id = OLD.endpoint_id))
+    OR (OLD.endpoint_id IS NOT NULL AND NEW.endpoint_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM device_read dr WHERE dr.endpoint_id = OLD.endpoint_id))
   )
 BEGIN
-  SELECT RAISE(ABORT, 'a device endpoint cannot change once observations reference its files');
+  SELECT RAISE(ABORT, 'a device endpoint cannot change once observations or device reads reference it');
+END;
+
+CREATE TRIGGER device_no_delete_after_history
+BEFORE DELETE ON device
+WHEN EXISTS (
+    SELECT 1 FROM device_object so
+    WHERE so.device_id = OLD.id
+      AND (EXISTS (SELECT 1 FROM history_observation ho WHERE ho.device_object_id = so.id)
+        OR EXISTS (SELECT 1 FROM device_counter_snapshot dcs WHERE dcs.device_object_id = so.id))
+  )
+  OR (OLD.endpoint_id IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM device_read dr WHERE dr.endpoint_id = OLD.endpoint_id)
+    OR EXISTS (SELECT 1 FROM device_counter_snapshot dcs WHERE dcs.endpoint_id = OLD.endpoint_id)
+  ))
+BEGIN
+  SELECT RAISE(ABORT, 'a device endpoint cannot change once observations or device reads reference it');
 END;
 
 CREATE TRIGGER history_endpoint_device_stays
