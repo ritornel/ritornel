@@ -361,12 +361,15 @@ fn a_first_scan_records_every_file_and_resolves_the_ones_it_can_read() {
     assert_eq!(
         rig.one("SELECT value_json FROM library_setting"),
         format!(
-            r#"{{"extractor":{},"resolver":{},"normalizer":{},"catalog":{}}}"#,
+            r#"{{"extractor":{},"resolver":{},"catalog":{}}}"#,
             ritornel_domain::EXTRACTOR_VERSION,
             ritornel_domain::RESOLVER_VERSION,
-            ritornel_domain::NORMALIZER_VERSION,
             ritornel_domain::CATALOG_VERSION
         )
+    );
+    assert_eq!(
+        rig.one("SELECT normalizer_version FROM library_meta WHERE id = 1"),
+        ritornel_domain::NORMALIZER_VERSION.to_string()
     );
     // Every row a scan wrote is stamped with the revision that wrote it.
     assert_eq!(
@@ -2763,7 +2766,7 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
             .library
             .read(move |db| {
                 Ok(db.query_row(
-                    "SELECT si.public_id, sr.revision_no FROM source_item si
+                    "SELECT si.public_uuid, sr.revision_no FROM source_item si
                      JOIN source_item_revision sr ON sr.id = si.current_revision_id
                      WHERE si.provider_key = ?1",
                     [path],
@@ -2800,7 +2803,7 @@ fn an_asset_taken_for_lossless_under_an_earlier_rule_is_ranked_by_its_codec() {
     rig.scan();
     let (appearance, root): ([u8; 16], PathBuf) = (
         rig.library
-            .read(|db| Ok(db.query_row("SELECT public_id FROM track", [], |row| row.get(0))?))
+            .read(|db| Ok(db.query_row("SELECT public_uuid FROM track", [], |row| row.get(0))?))
             .unwrap(),
         rig.root(),
     );

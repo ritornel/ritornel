@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -30,51 +30,11 @@ use crate::sql_row::SelectSpec;
 use crate::sqlite::{self, Location, Reader, Writer};
 use crate::{Clock, Entropy, Error, Id, ServerIdentity, new_id};
 
-/// Whether a file reaches the appearance with this alias: a current
-/// assignment of a file that is not retired names it. A song or a record
-/// no file reaches any more, because its files were retagged onto another
-/// the library has, keeps its rows for whatever named them (a listen, a
-/// rating, a playlist entry), and is on no wall, in no search and in no
-/// queue until a file reaches it again. A file that is missing still
-/// reaches what it reached. Each is one lookup by
-/// `placement_track`, so a window of rows costs a lookup a
-/// row. Nothing redirects an appearance or a release yet; merging them,
-/// which keeps each file's assignment where it was, must follow redirects
-/// here.
-#[macro_export]
-macro_rules! reached {
-    ($ta:literal) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM placement asg
-               JOIN source_item si ON si.id = asg.source_item_id
-              WHERE asg.track_id = ",
-            $ta,
-            ".id AND si.item_kind = 'file'
-                AND si.retired_at_ms IS NULL)"
-        )
-    };
-}
+/// Current derived catalog/history schema version expected by this build.
+pub const DERIVED_SCHEMA_VERSION: i64 = 1;
 
-/// Whether a file reaches the release with this alias: one of its songs
-/// is [`reached!`], found by `track_release`.
-#[macro_export]
-macro_rules! reached_release {
-    ($r:literal) => {
-        concat!(
-            "EXISTS (SELECT 1 FROM track y WHERE y.release_id = ",
-            $r,
-            ".id AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = y.id) AND ",
-            $crate::reached!("y"),
-            ")"
-        )
-    };
-}
-
-/// [`reached!`] of the appearance `ta`, for reads across catalog and history.
-pub const REACHED_TA: &str = reached!("ta");
-
-/// [`reached_release!`] of the release `r`, for reads across catalog and history.
-pub const REACHED_RELEASE_R: &str = reached_release!("r");
+/// Current canonical normalizer version expected by this build.
+pub const NORMALIZER_VERSION: i64 = 3;
 
 /// What the endpoint of a server's own player is called.
 pub const OWN_PLAYER: &str = "player";
@@ -88,7 +48,7 @@ pub fn add_player_endpoint(
 ) -> Result<i64, Error> {
     let connection = write.connection();
     connection.execute(
-        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_uuid)
+        "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev, player_uuid)
          VALUES (?1, 'player', ?2, ?3, ?4, ?5)",
         (
             write.new_id()?.as_bytes(),
@@ -250,9 +210,8 @@ pub struct Committed {
 pub type CommitHook = Arc<dyn Fn(Committed) + Send + Sync>;
 
 /// Runs inside the write transaction whenever a write marks history inputs as
-/// changed via [`Write::advance_history_input_revision`], right after
-/// `library_meta.history_input_revision` advances: with what a catalog
-/// projection changed, or `None` when anything may have.
+/// changed, right after `library_meta.history_input_revision` advances: with
+/// what a catalog projection changed, or `None` when anything may have.
 pub type HistoryInputHook =
     Arc<dyn Fn(&Write<'_>, Option<&HistoryInputs>) -> Result<(), Error> + Send + Sync>;
 
@@ -269,6 +228,10 @@ pub struct LibraryMeta {
     pub hub_epoch: i64,
     /// The library revision: the number of the last write.
     pub revision: i64,
+    /// Derived schema version recorded in `library_meta`.
+    pub derived_schema_version: i64,
+    /// Normalizer version recorded in `library_meta`.
+    pub normalizer_version: i64,
 }
 
 /// An entity row allocated in `entity` before a catalog projection runs.
@@ -324,6 +287,8 @@ pub struct CatalogDurableDelta {
     pub emptied_memory_inserts: Vec<(&'static str, i64, i64)>,
     /// Updated `identity.versions` setting JSON, if it changed.
     pub versions_json: Option<String>,
+    /// Updated `normalizer_version` in `library_meta`, if it changed.
+    pub normalizer_version: Option<i64>,
     /// Library invalidation domains touched by this projection.
     pub touched: InvalidationSet,
     /// What changed of the catalog that history derivation reads.
@@ -390,6 +355,33 @@ impl CatalogProjection<'_> {
     /// The library revision stamped on projected rows.
     pub fn rev(&self) -> i64 {
         self.rev
+    }
+}
+
+/// What [`LibraryStore::commit_history_projection`] passes into the
+/// authorizer-guarded history projection closure.
+#[derive(Debug)]
+pub struct HistoryProjection<'a> {
+    connection: &'a Connection,
+    rev: i64,
+    now_ms: i64,
+}
+
+impl HistoryProjection<'_> {
+    /// The guarded writer connection (blocking writes to all durable tables
+    /// and non-`plays` catalog tables).
+    pub fn connection(&self) -> &Connection {
+        self.connection
+    }
+
+    /// The library revision stamped on projected rows.
+    pub fn rev(&self) -> i64 {
+        self.rev
+    }
+
+    /// The hub wall-clock timestamp for this write transaction.
+    pub fn now_ms(&self) -> i64 {
+        self.now_ms
     }
 }
 
@@ -521,16 +513,6 @@ impl Write<'_> {
         self.catalog_changed.set(true);
     }
 
-    /// Marks that this write changed catalog or identity inputs to history
-    /// derivation (bindings, display projection, or entity successors):
-    /// advances `library_meta.history_input_revision` to `rev` and invokes
-    /// the store's [`HistoryInputHook`] inside the same transaction.
-    /// Ratings, history corrections, and listener time zones still update
-    /// derived history directly until the batched history projector lands.
-    pub fn advance_history_input_revision(&self) {
-        self.history_input_changed.set(true);
-    }
-
     /// The stored result of `command` if it was carried out before, read
     /// inside this write's transaction.
     pub fn stored_receipt(&self, command: &Command) -> Result<Option<Written>, Error> {
@@ -576,10 +558,13 @@ sql_row! {
 
 sql_row! {
     struct LibraryMetaRow {
-        library_id: [u8; 16],
+        library_uuid: [u8; 16],
         hub_epoch: i64,
         rev: i64,
-        hub_pid: Option<[u8; 16]> = "(SELECT public_id FROM server WHERE server.id = library_meta.hub_server_id)",
+        derived_schema_version: i64,
+        normalizer_version: i64,
+        hub_pid: Option<[u8; 16]> =
+            "(SELECT public_uuid FROM server WHERE server.id = library_meta.hub_server_id)",
     }
 }
 
@@ -717,34 +702,43 @@ impl LibraryStore {
                 let migrated = migrate::run(connection, migrate::LIBRARY, &*clock)?;
                 let now_ms = clock.now_ms();
                 let library_id = new_id(now_ms, &*entropy)?;
-                let transaction =
-                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let tx = ImmediateTx::begin(connection)?;
                 // The registry row and the pointer are what make this
                 // server the one that may write, so they go in ahead of
                 // the write that every other row of revision 1 is part of.
                 // The pointer's counter starts at 0 and that write takes 1.
-                transaction.execute(
-                    "INSERT INTO server (public_id, name, created_at_ms, rev) VALUES (?1, ?2, ?3, 1)",
+                tx.conn.execute(
+                    "INSERT INTO server (public_uuid, name, created_at_ms, rev)
+                     VALUES (?1, ?2, ?3, 1)",
                     (hub.as_bytes(), &name, now_ms),
                 )?;
-                let hub_row = transaction.last_insert_rowid();
-                transaction.execute(
+                let hub_row = tx.conn.last_insert_rowid();
+                tx.conn.execute(
                     "INSERT INTO library_meta
-                       (id, library_id, hub_server_id, hub_epoch, rev, created_at_ms)
-                     VALUES (1, ?1, ?2, 1, 0, ?3)",
-                    (library_id.as_bytes(), hub_row, now_ms),
+                       (id, library_uuid, hub_server_id, hub_epoch, rev,
+                        derived_schema_version, normalizer_version, created_at_ms)
+                     VALUES (1, ?1, ?2, 1, 0, ?3, ?4, ?5)",
+                    (
+                        library_id.as_bytes(),
+                        hub_row,
+                        DERIVED_SCHEMA_VERSION,
+                        NORMALIZER_VERSION,
+                        now_ms,
+                    ),
                 )?;
                 let (written, _, _) =
-                    write_in(&transaction, hub, &request, now_ms, &*entropy, None, |write| {
+                    write_in(tx.conn, hub, &request, now_ms, &*entropy, None, |write| {
                         first_rows(write, hub_row)?;
                         Ok(receipt(&LibraryMeta {
                             library_id,
                             hub: Some(hub),
                             hub_epoch: 1,
                             revision: write.rev(),
+                            derived_schema_version: DERIVED_SCHEMA_VERSION,
+                            normalizer_version: NORMALIZER_VERSION,
                         }))
                     })?;
-                transaction.commit()?;
+                tx.commit()?;
                 Ok((migrated, library_id, written))
             })?
         };
@@ -793,6 +787,7 @@ impl LibraryStore {
                 if meta.hub != Some(server_id) {
                     return Err(not_the_hub(&meta, server_id));
                 }
+                check_runtime_versions(&meta)?;
                 let migrated = migrate::run(connection, migrate::LIBRARY, &*clock)?;
                 Ok((migrated, meta.library_id))
             })?
@@ -831,6 +826,7 @@ impl LibraryStore {
         if meta.hub != Some(server_id) {
             return Err(not_the_hub(&meta, server_id));
         }
+        check_runtime_versions(&meta)?;
         Ok(meta)
     }
 
@@ -917,13 +913,12 @@ impl LibraryStore {
             .get("history input hook lock poisoned")?;
         let write_revs = Arc::clone(&self.write_revs);
         self.writer.call(move |connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = ImmediateTx::begin(connection)?;
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
             let (written, shown, scope) = write_in(
-                &transaction,
+                tx.conn,
                 hub,
                 &request,
                 clock.now_ms(),
@@ -937,7 +932,7 @@ impl LibraryStore {
             if !written.replayed {
                 write_revs.record(scope, written.revision);
             }
-            transaction.commit()?;
+            tx.commit()?;
             // The one place a write is known to have committed. A replayed
             // command wrote nothing, so there is nothing to tell. Catch any
             // hook panic here so a durable commit is never reported as failed.
@@ -1041,7 +1036,7 @@ impl LibraryStore {
             }
 
             let (output, mut delta) = {
-                let guard = CatalogAuthorizerGuard::install(tx.conn)?;
+                let guard = CatalogAuthorizerGuard::install_catalog(tx.conn)?;
                 let projection = CatalogProjection {
                     connection: guard.connection,
                     rev,
@@ -1049,33 +1044,31 @@ impl LibraryStore {
                 project(&projection, &allocated)?
             };
 
-            apply_catalog_durable_delta(tx.conn, rev, &delta)?;
+            let moved_recordings = apply_catalog_durable_delta(tx.conn, rev, &delta)?;
             let history = &mut delta.history;
             history.everything |= delta.align_source_items;
             history
                 .source_items
                 .extend(delta.bindings.iter().map(|b| b.source_item_id));
+            history.entities.extend(moved_recordings);
             tx.conn.execute(
                 "UPDATE library_meta SET projected_catalog_revision = ?1 WHERE id = 1",
                 [current_catalog_rev],
             )?;
-            let write = Write {
-                connection: tx.conn,
-                rev,
-                now_ms,
-                entropy: &*entropy,
-                nothing_shown: Cell::new(false),
-                touched: Cell::new(Some(delta.touched)),
-                catalog_changed: Cell::new(false),
-                history_input_changed: Cell::new(!delta.history.is_empty()),
-                scope: Cell::new(WriteScope::NonCatalog),
-            };
-            flush_history_input(
-                &write,
+            let touched = flush_history_input(
+                tx.conn,
+                HistoryHookWrite {
+                    rev,
+                    now_ms,
+                    entropy: &*entropy,
+                    nothing_shown: false,
+                    touched: Some(delta.touched),
+                    scope: WriteScope::NonCatalog,
+                    changed: !delta.history.is_empty(),
+                },
                 on_history_input_change.as_ref(),
                 Some(&delta.history),
             )?;
-            let touched = write.touched();
             let shown = !touched.is_empty();
             let result_json = std::mem::take(&mut delta.result_json);
             record_revision(
@@ -1113,6 +1106,104 @@ impl LibraryStore {
                 output: Some(output),
                 delta: Some(delta),
             })
+        })
+    }
+
+    /// Sets `library_meta.history_rebuild_pending = 1` in store-owned code
+    /// unless `if_no_receipt` has already been committed.
+    pub fn start_history_rebuild(
+        &self,
+        request: WriteRequest,
+        if_no_receipt: Option<Command>,
+    ) -> Result<(), Error> {
+        let written = self.write(request, move |write| {
+            write.mark_non_catalog();
+            write.changes_nothing_shown();
+            if let Some(command) = &if_no_receipt
+                && write.stored_receipt(command)?.is_some()
+            {
+                return Err(Error::Unchanged);
+            }
+            write.connection().execute(
+                "UPDATE library_meta SET history_rebuild_pending = 1 WHERE id = 1",
+                [],
+            )?;
+            Ok(String::new())
+        });
+        written.map(|_| ())
+    }
+
+    /// Runs `work` inside one write transaction under the history-projection
+    /// `SQLITE_DENY` authorizer (blocking all durable tables including
+    /// `library_meta` and all non-`plays` catalog tables), optionally updates
+    /// `library_meta.history_rebuild_pending` in store-owned code after the
+    /// authorizer drops, and records `library_revision`.
+    pub fn commit_history_projection<F>(
+        &self,
+        request: WriteRequest,
+        clear_pending: bool,
+        touched: InvalidationSet,
+        work: F,
+    ) -> Result<Written, Error>
+    where
+        F: FnOnce(&HistoryProjection<'_>) -> Result<String, Error> + Send + 'static,
+    {
+        let (clock, hub) = (Arc::clone(&self.clock), self.hub);
+        let on_commit = self.on_commit.get("commit hook lock poisoned")?;
+        self.writer.call(move |connection| {
+            let tx = ImmediateTx::begin(connection)?;
+            if let Some(command) = &request.command
+                && let Some(written) = stored_receipt(tx.conn, command)?
+            {
+                return Ok(written);
+            }
+            let (rev, catalog_revision) = take_revision(tx.conn, hub)?;
+            let now_ms = clock.now_ms();
+            let result_json = {
+                let guard = AuthorizerGuard::install(tx.conn, history_projection_authorizer)?;
+                let projection = HistoryProjection {
+                    connection: guard.connection,
+                    rev,
+                    now_ms,
+                };
+                work(&projection)?
+            };
+            if clear_pending {
+                tx.conn.execute(
+                    "UPDATE library_meta SET history_rebuild_pending = 0 WHERE id = 1",
+                    [],
+                )?;
+            }
+            record_revision(
+                tx.conn,
+                rev,
+                catalog_revision,
+                now_ms,
+                &request,
+                &result_json,
+            )?;
+            tx.commit()?;
+            let shown = !touched.is_empty();
+            let written = Written {
+                revision: rev,
+                catalog_revision,
+                result_json,
+                replayed: false,
+                touched,
+            };
+            if let Some(hook) = on_commit {
+                fire_commit_hook(
+                    &hook,
+                    Committed {
+                        revision: written.revision,
+                        catalog_revision: written.catalog_revision,
+                        method: request.method,
+                        shown,
+                        touched: written.touched,
+                    },
+                );
+            }
+            Ok(written)
         })
     }
 
@@ -1177,7 +1268,7 @@ impl LibraryStore {
         self.read(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT public_id FROM listener ORDER BY id LIMIT 1",
+                    "SELECT public_uuid FROM listener ORDER BY id LIMIT 1",
                     [],
                     sql_row::scalar::<[u8; 16]>,
                 )
@@ -1314,26 +1405,37 @@ impl Drop for ImmediateTx<'_> {
     }
 }
 
-/// RAII guard installing the catalog-projection `SQLITE_DENY` authorizer and
-/// flushing the prepared statement cache on entry and exit (including unwinds).
-struct CatalogAuthorizerGuard<'a> {
+/// RAII guard installing a projection `SQLITE_DENY` authorizer and flushing
+/// the prepared statement cache on entry and exit (including unwinds).
+struct AuthorizerGuard<'a> {
     connection: &'a mut Connection,
 }
 
-impl<'a> CatalogAuthorizerGuard<'a> {
-    fn install(connection: &'a mut Connection) -> Result<Self, Error> {
-        connection.authorizer(Some(catalog_projection_authorizer))?;
+impl<'a> AuthorizerGuard<'a> {
+    fn install(
+        connection: &'a mut Connection,
+        authorizer: fn(AuthContext<'_>) -> Authorization,
+    ) -> Result<Self, Error> {
+        connection.authorizer(Some(authorizer))?;
         connection.flush_prepared_statement_cache();
         Ok(Self { connection })
     }
 }
 
-impl Drop for CatalogAuthorizerGuard<'_> {
+impl Drop for AuthorizerGuard<'_> {
     fn drop(&mut self) {
         let _ = self
             .connection
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         self.connection.flush_prepared_statement_cache();
+    }
+}
+
+type CatalogAuthorizerGuard<'a> = AuthorizerGuard<'a>;
+
+impl<'a> CatalogAuthorizerGuard<'a> {
+    fn install_catalog(connection: &'a mut Connection) -> Result<Self, Error> {
+        Self::install(connection, catalog_projection_authorizer)
     }
 }
 
@@ -1378,11 +1480,48 @@ fn catalog_projection_authorizer(ctx: AuthContext<'_>) -> Authorization {
     }
 }
 
+fn is_history_projection_table(name: &str) -> bool {
+    library_table(name).is_some_and(|entry| entry.role == LibraryTableRole::DerivedHistory)
+}
+
+/// SQLite `SQLITE_DENY` authorizer installed while history projection SQL runs.
+///
+/// Allows writes to `derived_history` tables plus `UPDATE` of `plays` and
+/// `rev` on `track` and `release` on `main`; denies every durable table (including
+/// `library_meta`), all other `derived_catalog` tables/columns, `PRAGMA`,
+/// `ATTACH`, transactions/savepoints, and DDL.
+fn history_projection_authorizer(ctx: AuthContext<'_>) -> Authorization {
+    let on_main = ctx.database_name.is_none_or(|db| db == "main");
+    match ctx.action {
+        AuthAction::Select
+        | AuthAction::Read { .. }
+        | AuthAction::Function { .. }
+        | AuthAction::Recursive => Authorization::Allow,
+        AuthAction::Insert { table_name } | AuthAction::Delete { table_name }
+            if on_main && is_history_projection_table(table_name) =>
+        {
+            Authorization::Allow
+        }
+        AuthAction::Update {
+            table_name,
+            column_name,
+        } if on_main
+            && (is_history_projection_table(table_name)
+                || (matches!(table_name, "track" | "release")
+                    && matches!(column_name, "plays" | "rev"))) =>
+        {
+            Authorization::Allow
+        }
+        _ => Authorization::Deny,
+    }
+}
+
 fn apply_catalog_durable_delta(
     connection: &Connection,
     rev: i64,
     delta: &CatalogDurableDelta,
-) -> Result<(), Error> {
+) -> Result<Vec<i64>, Error> {
+    let mut moved_recordings = Vec::new();
     for (artist_id, old_value) in &delta.stale_artist_key_deletes {
         connection
             .prepare_cached(
@@ -1401,6 +1540,22 @@ fn apply_catalog_durable_delta(
             .execute((kind, value, artist_id, normalizer_version, rev))?;
     }
     for binding in &delta.bindings {
+        if let Some(old_rec) = connection
+            .prepare_cached(
+                "SELECT coalesce(s.successor_id, a.recording_id)
+                 FROM placement a
+                 LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
+                 WHERE a.source_item_id = ?1",
+            )?
+            .query_row([binding.source_item_id], sql_row::scalar::<i64>)
+            .optional()?
+            && old_rec != binding.effective_recording_id
+        {
+            moved_recordings.push(old_rec);
+            moved_recordings.push(binding.effective_recording_id);
+        } else if !moved_recordings.contains(&binding.effective_recording_id) {
+            moved_recordings.push(binding.effective_recording_id);
+        }
         connection
             .prepare_cached(
                 "INSERT INTO placement
@@ -1474,7 +1629,14 @@ fn apply_catalog_durable_delta(
             (versions_json, rev),
         )?;
     }
-    Ok(())
+    if let Some(normalizer_version) = delta.normalizer_version {
+        connection.execute(
+            "UPDATE library_meta SET normalizer_version = ?1, derived_schema_version = ?2
+             WHERE id = 1",
+            (normalizer_version, DERIVED_SCHEMA_VERSION),
+        )?;
+    }
+    Ok(moved_recordings)
 }
 
 fn fire_commit_hook(hook: &CommitHook, committed: Committed) {
@@ -1561,7 +1723,7 @@ fn take_revision(connection: &Connection, hub: Id) -> Result<(i64, i64), Error> 
     let step: Option<RevisionStepRow> = connection
         .query_row(
             "UPDATE library_meta SET rev = rev + 1
-             WHERE id = 1 AND hub_server_id = (SELECT id FROM server WHERE public_id = ?1)
+             WHERE id = 1 AND hub_server_id = (SELECT id FROM server WHERE public_uuid = ?1)
              RETURNING rev, catalog_revision",
             [hub.as_bytes()],
             RevisionStepRow::decode,
@@ -1576,26 +1738,58 @@ fn take_revision(connection: &Connection, hub: Id) -> Result<(i64, i64), Error> 
     }
 }
 
+struct HistoryHookWrite<'a> {
+    rev: i64,
+    now_ms: i64,
+    entropy: &'a dyn Entropy,
+    nothing_shown: bool,
+    touched: Option<InvalidationSet>,
+    scope: WriteScope,
+    changed: bool,
+}
+
 fn flush_history_input(
-    write: &Write<'_>,
+    connection: &mut Connection,
+    mut meta: HistoryHookWrite<'_>,
     on_history_input_change: Option<&HistoryInputHook>,
     inputs: Option<&HistoryInputs>,
-) -> Result<(), Error> {
-    if !write.history_input_changed.get() {
-        return Ok(());
+) -> Result<InvalidationSet, Error> {
+    if meta.changed {
+        connection.execute(
+            "UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1",
+            [meta.rev],
+        )?;
+        if let Some(hook) = on_history_input_change {
+            // Flush any buffered FTS5 `search_text` updates from catalog projection before
+            // installing the history-only authorizer (statement savepoints inside `UPDATE`
+            // otherwise trigger `fts5SavepointMethod` under `history_projection_authorizer`).
+            connection.execute_batch("SAVEPOINT _fts5_flush; RELEASE _fts5_flush;")?;
+            let guard = AuthorizerGuard::install(connection, history_projection_authorizer)?;
+            let write = Write {
+                connection: guard.connection,
+                rev: meta.rev,
+                now_ms: meta.now_ms,
+                entropy: meta.entropy,
+                nothing_shown: Cell::new(meta.nothing_shown),
+                touched: Cell::new(meta.touched),
+                catalog_changed: Cell::new(false),
+                history_input_changed: Cell::new(true),
+                scope: Cell::new(meta.scope),
+            };
+            hook(&write, inputs)?;
+            meta.touched = write.touched.get();
+            meta.nothing_shown = write.nothing_shown.get();
+        }
     }
-    write.connection().execute(
-        "UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1",
-        [write.rev()],
-    )?;
-    if let Some(hook) = on_history_input_change {
-        hook(write, inputs)?;
-    }
-    Ok(())
+    Ok(if meta.nothing_shown {
+        InvalidationSet::NONE
+    } else {
+        meta.touched.unwrap_or(InvalidationSet::ALL_VISIBLE)
+    })
 }
 
 fn write_in(
-    transaction: &Transaction<'_>,
+    connection: &mut Connection,
     hub: Id,
     request: &WriteRequest,
     now_ms: i64,
@@ -1604,37 +1798,59 @@ fn write_in(
     work: impl FnOnce(&Write<'_>) -> Result<String, Error>,
 ) -> Result<(Written, bool, WriteScope), Error> {
     if let Some(command) = &request.command
-        && let Some(written) = stored_receipt(transaction, command)?
+        && let Some(written) = stored_receipt(connection, command)?
     {
         return Ok((written, false, WriteScope::NonCatalog));
     }
 
-    let (rev, mut catalog_revision) = take_revision(transaction, hub)?;
-    let write = Write {
-        connection: transaction,
-        rev,
-        now_ms,
-        entropy,
-        nothing_shown: Cell::new(false),
-        touched: Cell::new(None),
-        catalog_changed: Cell::new(false),
-        history_input_changed: Cell::new(false),
-        scope: Cell::new(WriteScope::Arbitrary),
+    let (rev, mut catalog_revision) = take_revision(connection, hub)?;
+    let (result_json, nothing_shown, touched, catalog_changed, changed, scope) = {
+        let write = Write {
+            connection,
+            rev,
+            now_ms,
+            entropy,
+            nothing_shown: Cell::new(false),
+            touched: Cell::new(None),
+            catalog_changed: Cell::new(false),
+            history_input_changed: Cell::new(false),
+            scope: Cell::new(WriteScope::Arbitrary),
+        };
+        let result_json = work(&write)?;
+        (
+            result_json,
+            write.nothing_shown.get(),
+            write.touched.get(),
+            write.catalog_changed.get(),
+            write.history_input_changed.get(),
+            write.scope.get(),
+        )
     };
-    let result_json = work(&write)?;
-    if write.catalog_changed.get() {
-        transaction.execute(
+    if catalog_changed {
+        connection.execute(
             "UPDATE library_meta SET catalog_revision = ?1 WHERE id = 1",
             [rev],
         )?;
         catalog_revision = rev;
     }
-    flush_history_input(&write, on_history_input_change, None)?;
-    let touched = write.touched();
+    let touched = flush_history_input(
+        connection,
+        HistoryHookWrite {
+            rev,
+            now_ms,
+            entropy,
+            nothing_shown,
+            touched,
+            scope,
+            changed,
+        },
+        on_history_input_change,
+        None,
+    )?;
     let shown = !touched.is_empty();
 
     record_revision(
-        transaction,
+        connection,
         rev,
         catalog_revision,
         now_ms,
@@ -1650,7 +1866,7 @@ fn write_in(
             touched,
         },
         shown,
-        write.scope.get(),
+        scope,
     ))
 }
 
@@ -1660,17 +1876,17 @@ fn write_in(
 fn first_rows(write: &Write<'_>, hub_row: i64) -> Result<(), Error> {
     let (connection, rev) = (write.connection(), write.rev());
     connection.execute(
-        "INSERT INTO listener (public_id, name, rev) VALUES (?1, ?2, ?3)",
+        "INSERT INTO listener (public_uuid, name, rev) VALUES (?1, ?2, ?3)",
         (write.new_id()?.as_bytes(), DEFAULT_LISTENER, rev),
     )?;
     let hub: [u8; 16] = connection.query_row(
-        "SELECT public_id FROM server WHERE id = ?1",
+        "SELECT public_uuid FROM server WHERE id = ?1",
         [hub_row],
         sql_row::scalar,
     )?;
     add_player_endpoint(write, hub_row, Id::from_bytes(hub), OWN_PLAYER)?;
     connection.execute(
-        "INSERT INTO history_endpoint (public_id, kind, name, rev)
+        "INSERT INTO history_endpoint (public_uuid, kind, name, rev)
          VALUES (?1, 'manual', 'corrections', ?2)",
         (write.new_id()?.as_bytes(), rev),
     )?;
@@ -1693,13 +1909,31 @@ fn read_meta(connection: &Connection) -> Result<Option<LibraryMeta>, Error> {
     Ok(
         LibraryMetaRow::query_optional(connection, "FROM library_meta WHERE id = 1", [])?.map(
             |row| LibraryMeta {
-                library_id: Id::from_bytes(row.library_id),
+                library_id: Id::from_bytes(row.library_uuid),
                 hub_epoch: row.hub_epoch,
                 revision: row.rev,
                 hub: row.hub_pid.map(Id::from_bytes),
+                derived_schema_version: row.derived_schema_version,
+                normalizer_version: row.normalizer_version,
             },
         ),
     )
+}
+
+fn check_runtime_versions(meta: &LibraryMeta) -> Result<(), Error> {
+    if meta.derived_schema_version > DERIVED_SCHEMA_VERSION {
+        return Err(Error::NewerSchema {
+            found: meta.derived_schema_version,
+            known: DERIVED_SCHEMA_VERSION,
+        });
+    }
+    if meta.normalizer_version > NORMALIZER_VERSION {
+        return Err(Error::NewerSchema {
+            found: meta.normalizer_version,
+            known: NORMALIZER_VERSION,
+        });
+    }
+    Ok(())
 }
 
 fn not_the_hub(meta: &LibraryMeta, server_id: Id) -> Error {
@@ -1900,6 +2134,8 @@ mod tests {
                 hub: Some(id(0x11)),
                 hub_epoch: 1,
                 revision: 1,
+                derived_schema_version: DERIVED_SCHEMA_VERSION,
+                normalizer_version: NORMALIZER_VERSION,
             }
         );
         assert_eq!(
@@ -1916,7 +2152,7 @@ mod tests {
         assert_eq!(
             rows(
                 &store,
-                "SELECT hex(public_id), name, created_at_ms FROM server"
+                "SELECT hex(public_uuid), name, created_at_ms FROM server"
             ),
             [format!("{}|desk|{T0}", "11".repeat(16))]
         );
@@ -2248,7 +2484,7 @@ mod tests {
 
         tamper(
             &store,
-            "INSERT INTO server (public_id, name, created_at_ms, rev)
+            "INSERT INTO server (public_uuid, name, created_at_ms, rev)
              VALUES (x'22222222222222222222222222222222', 'attic', 0, 1);
              UPDATE library_meta SET hub_server_id = 2",
         );
@@ -2511,6 +2747,34 @@ mod tests {
     }
 
     #[test]
+    fn library_with_newer_derived_or_normalizer_version_is_rejected() {
+        for (column, current) in [
+            ("derived_schema_version", DERIVED_SCHEMA_VERSION),
+            ("normalizer_version", NORMALIZER_VERSION),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = library_db(&dir);
+            create_on_disk(&path).unwrap().0.close().unwrap();
+            let future = current + 1;
+            tamper_file(
+                &path,
+                &format!("UPDATE library_meta SET {column} = {future} WHERE id = 1"),
+            );
+            tamper_file(&path, "PRAGMA journal_mode = DELETE");
+            let before = std::fs::read(&path).unwrap();
+            let refused = open_on_disk(&path, id(0x11));
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::NewerSchema { found, known }) if (found, known) == (future, current)
+                ),
+                "{column}: {refused:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
     fn the_library_a_real_server_creates_names_that_server() {
         let clock = Arc::new(FixedClock::at(T0));
         let entropy = Arc::new(CountingEntropy::default());
@@ -2709,7 +2973,7 @@ mod tests {
             // A rehearsed write rolls back and does not advance persisted `history_input_revision`.
             let rehearsed = store
                 .rehearse(|write| {
-                    write.advance_history_input_revision();
+                    write.history_input_changed.set(true);
                     Ok(write.rev())
                 })
                 .unwrap();
@@ -2722,7 +2986,7 @@ mod tests {
             let changed = store
                 .write(request("test.catalog", None), |write| {
                     write.touch(InvalidationSet::METADATA);
-                    write.advance_history_input_revision();
+                    write.history_input_changed.set(true);
                     set("catalog")(write)
                 })
                 .unwrap();
@@ -2737,7 +3001,7 @@ mod tests {
             // If the hook fails, the whole write rolls back cleanly.
             store.on_history_input_change(Arc::new(|_, _| Err(Error::Invalid("hook failed"))));
             let failed = store.write(request("test.fail", None), |write| {
-                write.advance_history_input_revision();
+                write.history_input_changed.set(true);
                 set("rolled_back")(write)
             });
             assert!(matches!(failed, Err(Error::Invalid("hook failed"))));
@@ -2864,12 +3128,12 @@ mod tests {
                                 &format!("DELETE {name}"),
                             );
                         }
-                        assert!(
-                            durable_checked >= 46,
+                        assert_eq!(
+                            durable_checked, 43,
                             "checked {durable_checked} durable tables"
                         );
-                        assert!(
-                            history_checked >= 6,
+                        assert_eq!(
+                            history_checked, 7,
                             "checked {history_checked} history tables"
                         );
 
@@ -2903,7 +3167,8 @@ mod tests {
                         projection
                             .execute(
                                 "INSERT INTO artist
-                                   (id, public_id, display_name, display_sort_name, match_name, rev)
+                                   (id, public_uuid, display_name, display_sort_name,
+                                    match_name, rev)
                                  VALUES (?1, ?2, 'Band', 'Band', 'band', ?3)",
                                 (art.id, art.public_id.as_bytes(), rev),
                             )
@@ -2927,7 +3192,7 @@ mod tests {
                         projection
                             .execute(
                                 "INSERT INTO recording
-                                   (id, public_id, display_title, display_artist_credit_id, rev)
+                                   (id, public_uuid, display_title, display_artist_credit_id, rev)
                                  VALUES (?1, ?2, 'Song', ?3, ?4)",
                                 (rec.id, rec.public_id.as_bytes(), credit_id, rev),
                             )
@@ -2935,7 +3200,7 @@ mod tests {
                         projection
                             .execute(
                                 "INSERT INTO release_group
-                                   (id, public_id, display_primary_type, rev)
+                                   (id, public_uuid, display_primary_type, rev)
                                  VALUES (?1, ?2, 'album', ?3)",
                                 (rg.id, rg.public_id.as_bytes(), rev),
                             )
@@ -2943,7 +3208,7 @@ mod tests {
                         projection
                             .execute(
                                 "INSERT INTO release
-                                   (id, public_id, release_group_id, display_title,
+                                   (id, public_uuid, release_group_id, display_title,
                                     display_artist_credit_id, rev)
                                  VALUES (?1, ?2, ?3, 'Album', ?4, ?5)",
                                 (rel.id, rel.public_id.as_bytes(), rg.id, credit_id, rev),
@@ -2952,7 +3217,7 @@ mod tests {
                         projection
                             .execute(
                                 "INSERT INTO track
-                                   (id, public_id, recording_id, release_id, display_title,
+                                   (id, public_uuid, recording_id, release_id, display_title,
                                     display_artist_credit_id, rev)
                                  VALUES (?1, ?2, ?3, ?4, 'Song', ?5, ?6)",
                                 (
@@ -3126,6 +3391,81 @@ mod tests {
             let meta = store.meta().unwrap();
             assert_eq!(meta.revision, 5);
             assert_eq!(catalog_watermarks(&store), (5, 2));
+        }
+
+        #[test]
+        fn history_projection_authorizer_permits_only_derived_history() {
+            let store = in_memory(&Arc::new(FixedClock::at(T0)));
+            store
+                .start_history_rebuild(request("history.rebuild.start", None), None)
+                .unwrap();
+
+            let probes: Vec<(&'static str, LibraryTableRole, String, String)> = store
+                .read(|conn| {
+                    Ok(crate::LIBRARY_TABLES
+                        .iter()
+                        .filter(|entry| entry.role != LibraryTableRole::DerivedHistory)
+                        .map(|entry| {
+                            (
+                                entry.name,
+                                entry.role,
+                                insert_stmt_for(conn, entry.name),
+                                update_stmt_for(conn, entry.name),
+                            )
+                        })
+                        .collect())
+                })
+                .unwrap();
+
+            store
+                .commit_history_projection(
+                    request("history.rebuild.finish", None),
+                    true,
+                    InvalidationSet::STATS,
+                    move |projection| {
+                        let conn = projection.connection();
+                        let mut durable_checked = 0usize;
+                        let mut catalog_checked = 0usize;
+                        for (name, role, ins, upd) in &probes {
+                            if role.is_durable() {
+                                durable_checked += 1;
+                            } else {
+                                catalog_checked += 1;
+                            }
+                            assert_auth_denied(conn.execute(ins, []), &format!("INSERT {name}"));
+                            assert_auth_denied(conn.execute(upd, []), &format!("UPDATE {name}"));
+                            assert_auth_denied(
+                                conn.execute(&format!("DELETE FROM \"{name}\" WHERE 0"), []),
+                                &format!("DELETE {name}"),
+                            );
+                        }
+                        assert_eq!(durable_checked, 43);
+                        assert_eq!(catalog_checked, 10);
+                        assert_auth_denied(
+                            conn.execute("PRAGMA foreign_keys = OFF", []),
+                            "PRAGMA foreign_keys",
+                        );
+                        conn.execute("UPDATE track SET plays = 0, rev = 0 WHERE 0", [])
+                            .expect("UPDATE track.plays/rev");
+                        conn.execute("UPDATE release SET plays = 0, rev = 0 WHERE 0", [])
+                            .expect("UPDATE release.plays/rev");
+                        conn.execute("DELETE FROM play_event WHERE 0", [])
+                            .expect("DELETE play_event");
+                        Ok("{}".to_owned())
+                    },
+                )
+                .unwrap();
+
+            let pending: bool = store
+                .read(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT history_rebuild_pending FROM library_meta WHERE id = 1",
+                        [],
+                        sql_row::scalar,
+                    )?)
+                })
+                .unwrap();
+            assert!(!pending);
         }
     }
 }

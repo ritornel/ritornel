@@ -62,7 +62,7 @@ const REMAPS: &[(&str, &str, i64, bool)] = &[
     ("play_event", "recording_id", 2, false),
     ("play_event", "appearance_id", 5, false),
     ("history_adjustment", "recording_id", 2, false),
-    ("history_adjustment", "appearance_id", 5, false),
+    ("history_adjustment", "track_id", 5, false),
     ("heard_artist", "artist_id", 1, true),
     ("heard_artist", "library_artist_id", 1, false),
     ("heard_album", "release_group_id", 3, true),
@@ -132,6 +132,13 @@ const DISCARDS: &[(&str, &str)] = &[
     (
         "evidence_disc_item",
         "evidence_disc_id id position rev source_item_id",
+    ),
+    ("listener_zone_period", "rev"),
+    ("history_cursor", "id rev"),
+    ("import_run_event", "rev"),
+    (
+        "play_event_album",
+        "id listener_id counted local_date event_at_utc_ms rev",
     ),
 ];
 
@@ -248,6 +255,31 @@ fn legacy_table(table: &str) -> &str {
 
 fn legacy_column<'a>(table: &str, col: &'a str) -> &'a str {
     match (table, col) {
+        ("curation_decision" | "entity" | "source", "public_uuid") => "public_uuid",
+        (
+            "history_observation",
+            "public_uuid"
+            | "external_key"
+            | "continues_external_key"
+            | "device_object_id"
+            | "captured_at_ms"
+            | "received_at_ms"
+            | "sent_at_ms"
+            | "local_date_ymd",
+        ) => col,
+        (
+            "history_adjustment",
+            "track_id" | "actor_session_uuid" | "target_from_ms" | "target_to_ms",
+        ) => col,
+        (_, "public_uuid") => "public_id",
+        (_, "library_uuid") => "library_id",
+        (_, "captured_at_ms") => "captured_at_utc_ms",
+        ("history_ingest_conflict", "received_at_ms") => "received_at_utc_ms",
+        (_, "sent_at_ms") => "sent_at_utc_ms",
+        (_, "target_from_ms") => "target_from_utc_ms",
+        (_, "target_to_ms") => "target_to_utc_ms",
+        (_, "event_at_ms") => "event_at_utc_ms",
+        (_, "local_date_ymd") => "local_date",
         (_, "device_id") => "target_id",
         (_, "device_object_id") => "sync_object_id",
         (_, "track_id") if table != "placement" => "appearance_id",
@@ -264,7 +296,7 @@ fn legacy_column<'a>(table: &str, col: &'a str) -> &'a str {
         (_, "root_uuid") => "root_pid",
         (_, "rule_uuid") => "rule_pid",
         ("sync_run", "command_uuid") => "command_id",
-        ("history_adjustment" | "listener_rating", "actor_session_uuid") => "actor_session_pid",
+        ("listener_rating", "actor_session_uuid") => "actor_session_pid",
         _ => col,
     }
 }
@@ -294,6 +326,20 @@ pub(super) fn projection(
         WHERE n.artist_credit_id=t.{id})"
         )
     };
+    if version.is_some()
+        && matches!(
+            table,
+            "artist_tile_shelf" | "listener_recording_state" | "album_play_totals"
+        )
+    {
+        let cols = layout
+            .columns
+            .iter()
+            .map(|c| format!("NULL AS \"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Ok(format!("SELECT {cols} WHERE 0"));
+    }
     let mut columns = Vec::new();
     for (i, col) in layout.columns.iter().enumerate() {
         let col = if version.is_some() {
@@ -306,6 +352,56 @@ pub(super) fn projection(
                 if version.is_some() =>
             {
                 "1".into()
+            }
+            ("artist", "listed") if version.is_some() => "0".into(),
+            ("artist", "filed_name") if version.is_some() => "NULL".into(),
+            ("release", "listed" | "plays") if version.is_some() => "0".into(),
+            (
+                "release",
+                "tile_key" | "filed_artist" | "filed_title" | "plain_title" | "sort_year"
+                | "added_at_ms",
+            ) if version.is_some() => "NULL".into(),
+            ("track_appearance", "listed") if version.is_some() => "0".into(),
+            (
+                "track_appearance",
+                "filed_title" | "filed_album_artist" | "album_year" | "album_title" | "plays",
+            ) if version.is_some() => "NULL".into(),
+            ("listener", "zone_periods_json") if version.is_some() => {
+                "canonical_record((SELECT json_group_array(json_object(
+                    'zone', z.zone_name, 'fromMs', z.valid_from_ms, 'toMs', z.valid_to_ms
+                 ) ORDER BY z.valid_from_ms IS NOT NULL, z.valid_from_ms, z.zone_name, z.id)
+                 FROM listener_zone_period z WHERE z.listener_id=t.id))"
+                    .into()
+            }
+            ("listener", "zone_periods_json") => "canonical_record(t.zone_periods_json)".into(),
+            ("history_endpoint", "cursor_json") if version.is_some() => {
+                "(SELECT c.cursor_json FROM history_cursor c WHERE c.endpoint_id=t.id)".into()
+            }
+            ("history_endpoint", "cursor_updated_at_ms") if version.is_some() => {
+                "(SELECT c.updated_at_ms FROM history_cursor c WHERE c.endpoint_id=t.id)".into()
+            }
+            ("import_run", "state") if version.is_some() => {
+                "coalesce((SELECT e.state FROM import_run_event e
+                  WHERE e.run_id=t.id ORDER BY e.id DESC LIMIT 1),'applied')"
+                    .into()
+            }
+            ("import_run", "applied_at_ms") if version.is_some() => {
+                "coalesce((SELECT e.at_ms FROM import_run_event e
+                  WHERE e.run_id=t.id AND e.state='applied' ORDER BY e.id ASC LIMIT 1),
+                  t.created_at_ms)"
+                    .into()
+            }
+            ("import_run", "undone_at_ms") if version.is_some() => {
+                "(SELECT CASE WHEN e.state='undone' THEN e.at_ms END FROM import_run_event e
+                  WHERE e.run_id=t.id ORDER BY e.id DESC LIMIT 1)"
+                    .into()
+            }
+            ("play_event", "heard_album_id") if version.is_some() => {
+                "(SELECT a.heard_album_id FROM play_event_album a WHERE a.play_event_id=t.id)"
+                    .into()
+            }
+            ("play_event", "album_spelling") if version.is_some() => {
+                "(SELECT a.spelling FROM play_event_album a WHERE a.play_event_id=t.id)".into()
             }
             ("picture", "dominant_color") if version.is_some() => "NULL".into(),
             ("sync_object", "replaces_object_id") if version.is_some() => {
@@ -333,7 +429,7 @@ pub(super) fn projection(
                 "legacy_record(t.kind,t.payload_json,t.fields)".into()
             }
             ("history_observation", "record") => {
-                "CASE WHEN t.kind IN ('listen','correction') THEN t.record
+                "CASE WHEN t.kind IN ('capture','correction') THEN t.record
                  ELSE canonical_record(t.record) END"
                     .into()
             }
@@ -625,6 +721,17 @@ pub(super) fn compare(
             SELECT 1 FROM sidecar s WHERE NOT EXISTS (SELECT 1 FROM sidecar_revision r
             WHERE r.sidecar_id=s.id AND r.id=s.current_revision_id))",
         ),
+        (
+            "device_log observations agree with their device object",
+            "SELECT NOT EXISTS (
+            SELECT 1 FROM observation_device_log d
+            JOIN history_observation o ON o.id=d.observation_id
+            LEFT JOIN sync_object s ON s.id=d.sync_object_id
+            LEFT JOIN sync_target st ON st.id=s.target_id
+            WHERE d.sync_object_id IS NOT NULL
+              AND (o.source_item_id IS NULL OR o.source_item_id IS NOT s.source_item_id
+                   OR st.endpoint_id IS NOT o.endpoint_id))",
+        ),
     ] {
         report.checks.insert(
             format!("library.{name}"),
@@ -767,8 +874,8 @@ fn domain_is_ours_by_kind() -> &'static BTreeMap<&'static str, bool> {
         let endpoint = EndpointKey::from_raw(1);
         let source_item = SourceItemKey::from_raw(1);
         let kinds = [
-            (ObservationKey::from_raw(1), "listen"),
-            (ObservationKey::from_raw(2), "import"),
+            (ObservationKey::from_raw(1), "capture"),
+            (ObservationKey::from_raw(2), "scrobble_import"),
             (ObservationKey::from_raw(3), "stream_import"),
             (ObservationKey::from_raw(4), "device_log"),
             (ObservationKey::from_raw(5), "device_counter"),

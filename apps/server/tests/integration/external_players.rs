@@ -309,7 +309,7 @@ async fn listens(data_dir: &Path, count: usize) -> Vec<Listen1> {
                 "SELECT o.external_key, e.player_uuid, e.name, o.record, o.continues_external_key
                  FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
-                 WHERE o.kind = 'listen'
+                 WHERE o.kind = 'capture'
                  ORDER BY o.played_at_ms, o.id",
             )
             .unwrap();
@@ -324,7 +324,7 @@ async fn listens(data_dir: &Path, count: usize) -> Vec<Listen1> {
                     player: row.get(1)?,
                     endpoint: row.get(2)?,
                     title: db.query_row(
-                        "SELECT display_title FROM track WHERE public_id = ?1",
+                        "SELECT display_title FROM track WHERE public_uuid = ?1",
                         [appearance.as_bytes()],
                         |row| row.get(0),
                     )?,

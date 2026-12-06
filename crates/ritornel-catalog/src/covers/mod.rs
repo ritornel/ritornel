@@ -473,7 +473,7 @@ impl Catalog {
             Ok(db
                 .query_row(
                     "SELECT dominant_color >> 8, dominant_color & 255 FROM image
-                     WHERE public_id = ?1 AND dominant_color IS NOT NULL",
+                     WHERE public_uuid = ?1 AND dominant_color IS NOT NULL",
                     [art.as_bytes()],
                     |row| {
                         Ok(DominantColor {
@@ -496,7 +496,7 @@ impl Catalog {
         match self.write(request, move |write| {
             let changed = write.connection().execute(
                 "UPDATE image SET dominant_color = (?2 << 8) | ?3, rev = ?4
-                 WHERE public_id = ?1 AND dominant_color IS NULL",
+                 WHERE public_uuid = ?1 AND dominant_color IS NULL",
                 (art.as_bytes(), color.hue, color.saturation, write.rev()),
             )?;
             if changed == 0 {
@@ -540,7 +540,7 @@ impl Catalog {
                  FROM image p
                  JOIN artist_image ap ON ap.image_id = p.id
                  JOIN source f ON f.id = ap.folder_id
-                 WHERE p.public_id = ?1
+                 WHERE p.public_uuid = ?1
                  ORDER BY ap.id
                  LIMIT 8",
             )?;
@@ -561,7 +561,7 @@ impl Catalog {
                  JOIN source_item si ON si.current_revision_id = sr.id AND si.id = sr.source_item_id
                  JOIN source src ON src.id = si.source_instance_id
                  JOIN source lr ON lr.id = src.root_id
-                 WHERE p.public_id = ?1
+                 WHERE p.public_uuid = ?1
                    AND si.retired_at_ms IS NULL
                    AND si.missing_since_ms IS NULL
                  ORDER BY rp.source_kind DESC, rp.id",

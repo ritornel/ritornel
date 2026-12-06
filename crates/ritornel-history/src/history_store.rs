@@ -242,8 +242,8 @@ fn play_id(endpoint: &[u8; 16], source_key: &[u8]) -> [u8; 16] {
 }
 
 const LISTEN_COLUMNS: &str = "o.id, o.endpoint_id, o.external_key, o.listener_id, o.source_item_id,
-    o.received_at_utc_ms, o.sent_mono_ms, o.sent_boot_id, o.clock_skew_ms, o.zone_name, o.record
-    FROM history_observation o WHERE o.kind = 'listen'";
+    o.received_at_ms, o.sent_mono_ms, o.sent_boot_id, o.clock_skew_ms, o.zone_name, o.record
+    FROM history_observation o WHERE o.kind = 'capture'";
 
 /// The record of an observation, read as its kind's type.
 pub(crate) fn record_of<T: serde::de::DeserializeOwned>(
@@ -496,19 +496,26 @@ pub(crate) fn bindings(
 
 /// Every correction, with its targets, window and recording override.
 pub(crate) const CORRECTIONS: &str = "SELECT c.observation_id, c.verb, c.target_endpoint_id,
-        c.target_from_utc_ms, c.target_to_utc_ms, c.verb = 'set_recording',
+        c.target_from_ms, c.target_to_ms, c.verb = 'set_recording',
         coalesce(sr.successor_id, c.recording_id),
         CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                   = coalesce(sr.successor_id, c.recording_id)
              THEN ta_canon.id ELSE NULL END,
         c.source_item_id, t.target_observation_id
     FROM history_adjustment c
+    LEFT JOIN history_adjustment_target t ON t.adjustment_id = c.observation_id
     LEFT JOIN entity_successor sr ON sr.entity_id = c.recording_id
     LEFT JOIN entity_successor sta ON sta.entity_id = c.track_id
     LEFT JOIN track ta_canon ON ta_canon.id = coalesce(sta.successor_id, c.track_id)
     LEFT JOIN entity_successor sr_ta ON sr_ta.entity_id = ta_canon.recording_id
-    LEFT JOIN history_adjustment_target t ON t.adjustment_id = c.observation_id
     ORDER BY c.observation_id, t.target_observation_id";
+
+pub(crate) const PLAY_LISTEN_MEMBERS: &str = "SELECT o.external_key, o.zone_name, o.record,
+        peo.role = 'primary', o.played_at_ms, o.id
+    FROM play_event_observation peo
+    JOIN history_observation o ON o.id = peo.observation_id AND o.kind = 'capture'
+    WHERE peo.play_event_id = ?1
+    ORDER BY peo.role, peo.observation_id";
 
 /// Every correction, with its targets, window and recording override.
 pub(crate) fn corrections(connection: &Connection) -> Result<Vec<Correction>, Error> {
@@ -568,20 +575,36 @@ pub(crate) fn corrections(connection: &Connection) -> Result<Vec<Correction>, Er
     Ok(by_id.into_values().collect())
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoredZonePeriod {
+    pub(crate) zone: String,
+    pub(crate) from_ms: Option<i64>,
+    pub(crate) to_ms: Option<i64>,
+}
+
+pub(crate) fn parse_zone_periods(json_text: &str) -> Result<Vec<StoredZonePeriod>, Error> {
+    Ok(serde_json::from_str(json_text)?)
+}
+
 /// Every listener's zone periods.
 pub fn zone_periods(connection: &Connection) -> Result<Vec<TimeZonePeriod>, Error> {
-    let mut statement = connection.prepare_cached(
-        "SELECT listener_id, zone_name, valid_from_ms, valid_to_ms FROM listener_zone_period",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok(TimeZonePeriod {
-            listener: ListenerKey::from_raw(row.get(0)?),
-            zone: row.get(1)?,
-            from_ms: row.get(2)?,
-            to_ms: row.get(3)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut statement = connection.prepare_cached("SELECT id, zone_periods_json FROM listener")?;
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let listener = ListenerKey::from_raw(row.get(0)?);
+        let json_text: String = row.get(1)?;
+        for p in parse_zone_periods(&json_text)? {
+            out.push(TimeZonePeriod {
+                listener,
+                zone: p.zone,
+                from_ms: p.from_ms,
+                to_ms: p.to_ms,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// The states of a delivery that can have reached its destination, and so
@@ -694,7 +717,7 @@ fn echoes_of(connection: &Connection, listen: i64) -> Result<Vec<i64>, Error> {
 
 /// The scrobbles of an endpoint at an instant.
 pub(crate) const SCROBBLES_AT: &str = "SELECT id, record FROM history_observation
-    WHERE kind = 'import' AND endpoint_id = ?1 AND played_at_ms = ?2";
+    WHERE kind = 'scrobble_import' AND endpoint_id = ?1 AND played_at_ms = ?2";
 
 /// The scrobbles `endpoint` dates at `at_ms`, each with its record.
 pub(crate) fn scrobbles_at(
@@ -710,7 +733,7 @@ pub(crate) fn scrobbles_at(
 }
 
 const IMPORT_COLUMNS: &str = "o.id, o.endpoint_id, o.listener_id, o.source_item_id, o.record,
-    o.external_key FROM history_observation o WHERE o.kind = 'import'";
+    o.external_key FROM history_observation o WHERE o.kind = 'scrobble_import'";
 
 /// The reason an exclusion of a phantom duplicate of an earlier shifted
 /// paged read names.
@@ -837,12 +860,12 @@ pub(crate) const CONTINUATION: [&str; 2] = [
      JOIN history_endpoint ep ON ep.kind = 'player'
      JOIN history_observation p ON p.endpoint_id = ep.id
                                AND p.external_key = o.continues_external_key
-                               AND +p.kind = 'listen'
+                               AND +p.kind = 'capture'
                                AND (p.endpoint_id = o.endpoint_id OR p.listener_id = o.listener_id)
      WHERE o.id = ?1",
     "SELECT m.id FROM history_observation o
      JOIN history_observation m ON m.continues_external_key = o.external_key
-                               AND m.kind = 'listen'
+                               AND m.kind = 'capture'
                                AND (m.endpoint_id = o.endpoint_id OR m.listener_id = o.listener_id)
      WHERE o.id = ?1",
 ];
@@ -877,7 +900,7 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
                 ))
             })?;
     let mut near = Vec::new();
-    if what == "import" {
+    if what == "scrobble_import" {
         let scrobble: ScrobbleRecord = serde_json::from_str(&record)?;
         near.extend(echo_candidates(
             connection,
@@ -902,7 +925,7 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
             }
         }
         near.extend(echoes_of(connection, at)?);
-    } else if what == "listen" {
+    } else if what == "capture" {
         for sql in CONTINUATION {
             let joined: Vec<i64> = connection
                 .prepare_cached(sql)?
@@ -924,12 +947,13 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
 
 /// Drops the plays these observations support, and every link to them,
 /// which `heard` tidies when it finishes.
+/// Drops every derived play holding any observation in `observations`,
+/// returning `(listener_id, recording_id)` pairs from dropped plays.
 fn drop_plays_of(
-    write: &Write<'_>,
+    connection: &Connection,
     observations: &BTreeSet<i64>,
     heard: &mut crate::history_heard::Linker<'_>,
-) -> Result<(), Error> {
-    let connection = write.connection();
+) -> Result<Vec<(i64, i64)>, Error> {
     let mut plays = BTreeSet::new();
     let mut find = connection.prepare_cached(
         "SELECT play_event_id FROM play_event_observation WHERE observation_id = ?1",
@@ -940,6 +964,17 @@ fn drop_plays_of(
             .collect::<Result<_, _>>()?;
         plays.extend(found);
     }
+    let mut dropped_keys = Vec::new();
+    if !plays.is_empty() {
+        let json = serde_json::to_string(&plays.iter().copied().collect::<Vec<_>>())?;
+        let mut stmt = connection.prepare_cached(
+            "SELECT DISTINCT listener_id, recording_id FROM play_event
+             WHERE id IN (SELECT value FROM json_each(?1)) AND recording_id IS NOT NULL",
+        )?;
+        for row in stmt.query_map([json], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            dropped_keys.push(row?);
+        }
+    }
     heard.unlink(&plays)?;
     for play in plays {
         connection
@@ -949,7 +984,20 @@ fn drop_plays_of(
             .prepare_cached("DELETE FROM play_event WHERE id = ?1")?
             .execute([play])?;
     }
-    Ok(())
+    Ok(dropped_keys)
+}
+
+/// Computes the deterministic 16-byte `history_observation.public_uuid` for
+/// `(endpoint, external_key)`.
+pub(crate) fn obs_uuid(
+    connection: &Connection,
+    endpoint: i64,
+    external_key: &[u8],
+) -> Result<[u8; 16], Error> {
+    let ep_uuid: [u8; 16] = connection
+        .prepare_cached("SELECT public_uuid FROM history_endpoint WHERE id = ?1")?
+        .query_row([endpoint], |row| row.get(0))?;
+    Ok(ritornel_store::observation_uuid(ep_uuid, external_key))
 }
 
 /// The endpoint's public ID and the source key of an observation, which a
@@ -957,26 +1005,19 @@ fn drop_plays_of(
 fn keys(connection: &Connection, observation: i64) -> Result<([u8; 16], Vec<u8>), Error> {
     Ok(connection
         .prepare_cached(
-            "SELECT e.public_id, o.external_key FROM history_observation o
+            "SELECT e.public_uuid, o.external_key FROM history_observation o
              JOIN history_endpoint e ON e.id = o.endpoint_id WHERE o.id = ?1",
         )?
         .query_row([observation], |row| Ok((row.get(0)?, row.get(1)?)))?)
 }
 
-/// Writes derived plays.
-fn insert_plays(write: &Write<'_>, plays: &[Play]) -> Result<(), Error> {
-    let mut heard = crate::history_heard::Linker::new(write.connection(), write.rev());
-    link_plays(write, plays, &mut heard)?;
-    heard.finish()
-}
-
 /// The columns of `play_event` a play is written with, in order, but `rev`.
-pub(crate) const PLAY_COLUMNS: &str = "public_id, listener_id, recording_id, track_id,
-    source_item_id, event_at_utc_ms, time_anchor, clock_basis, time_precision_ms, zone_name,
-    zone_basis, utc_offset_minutes, local_date, month_day, local_hour, local_dow, calendar_basis,
-    evidence_class, ms_played, track_duration_ms, outcome, counts, count_basis, play_rule_version,
-    grouper_version, excluded, context_kind, context_ref, shuffle, not_before_ms, not_after_ms,
-    is_ours";
+pub(crate) const PLAY_COLUMNS: &str = "public_uuid, listener_id, recording_id, track_id,
+    source_item_id, event_at_ms, time_anchor, clock_basis, time_precision_ms, zone_name,
+    zone_basis, utc_offset_minutes, local_date_ymd, month_day, local_hour, local_dow,
+    calendar_basis, evidence_class, ms_played, track_duration_ms, outcome, counts, count_basis,
+    play_rule_version, grouper_version, excluded, context_kind, context_ref, shuffle,
+    not_before_ms, not_after_ms, is_ours";
 
 /// A play as its rows are written: [`PLAY_COLUMNS`] and its observations,
 /// the first first, each with its role and what joined it.
@@ -1052,11 +1093,11 @@ pub(crate) fn play_rows_of(connection: &Connection, play: &Play) -> Result<PlayR
 
 /// Writes one play's rows and links it, with `heard`.
 pub(crate) fn insert_play(
-    write: &Write<'_>,
+    connection: &Connection,
+    rev: i64,
     rows: &PlayRows,
     heard: &mut crate::history_heard::Linker<'_>,
 ) -> Result<(), Error> {
-    let connection = write.connection();
     connection
         .prepare_cached(&format!(
             "INSERT INTO play_event ({PLAY_COLUMNS}, rev)
@@ -1064,7 +1105,7 @@ pub(crate) fn insert_play(
             "?, ".repeat(rows.values.len())
         ))?
         .execute(rusqlite::params_from_iter(
-            rows.values.iter().chain([&Value::Integer(write.rev())]),
+            rows.values.iter().chain([&Value::Integer(rev)]),
         ))?;
     let event = connection.last_insert_rowid();
     link_play(rows, event, heard)?;
@@ -1075,7 +1116,7 @@ pub(crate) fn insert_play(
                    (play_event_id, observation_id, role, joined_by, rev)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
-            .execute((event, observation, role, joined_by, write.rev()))?;
+            .execute((event, observation, role, joined_by, rev))?;
     }
     Ok(())
 }
@@ -1106,13 +1147,14 @@ pub(crate) fn link_play(
 
 /// Writes derived plays and links them, with `heard`, which the caller
 /// finishes.
-fn link_plays(
-    write: &Write<'_>,
+fn link_plays_conn(
+    connection: &Connection,
+    rev: i64,
     plays: &[Play],
     heard: &mut crate::history_heard::Linker<'_>,
 ) -> Result<(), Error> {
     for play in plays.iter().filter(|play| !play.observations.is_empty()) {
-        insert_play(write, &play_rows_of(write.connection(), play)?, heard)?;
+        insert_play(connection, rev, &play_rows_of(connection, play)?, heard)?;
     }
     Ok(())
 }
@@ -1188,6 +1230,13 @@ pub(crate) fn rederive(
 /// so that a rebuild under way derives every play again rather than keep
 /// what it worked out before.
 pub(crate) fn inputs_changed(write: &Write<'_>) -> Result<(), Error> {
+    let current: i64 = write
+        .connection()
+        .prepare_cached("SELECT history_input_revision FROM library_meta WHERE id = 1")?
+        .query_row([], |row| row.get(0))?;
+    if current == write.rev() {
+        return Ok(());
+    }
     write
         .connection()
         .prepare_cached("UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1")?
@@ -1203,7 +1252,7 @@ pub(crate) fn rederive_new(
     rule: PlayRule,
 ) -> Result<(), Error> {
     let around = around(write.connection(), observations)?;
-    rederive_around(write, &around, rule)
+    rederive_around(write.connection(), write.rev(), &around, rule)
 }
 
 /// These observations, and every one chained to them or sharing a play
@@ -1245,15 +1294,25 @@ pub(crate) fn around(
 /// Drops the plays of `around`, observations [`around`] returned, and
 /// derives theirs again by `rule`.
 pub(crate) fn rederive_around(
-    write: &Write<'_>,
+    connection: &Connection,
+    rev: i64,
     around: &BTreeSet<i64>,
     rule: PlayRule,
 ) -> Result<(), Error> {
-    let connection = write.connection();
+    rederive_around_sync(connection, rev, around, rule, true)
+}
+
+pub(crate) fn rederive_around_sync(
+    connection: &Connection,
+    rev: i64,
+    around: &BTreeSet<i64>,
+    rule: PlayRule,
+    sync_totals: bool,
+) -> Result<(), Error> {
     // One linker drops the plays' links and makes the new ones, so that a
     // row the old plays and the new share is never dropped and made again.
-    let mut heard = crate::history_heard::Linker::new(connection, write.rev());
-    drop_plays_of(write, around, &mut heard)?;
+    let mut heard = crate::history_heard::Linker::new(connection, rev);
+    let dropped_keys = drop_plays_of(connection, around, &mut heard)?;
     let listens = listens(connection, Some(around))?;
     let imports = imports(connection, Some(around))?;
     let lines = device_lines(connection, Some(around))?;
@@ -1283,8 +1342,12 @@ pub(crate) fn rederive_around(
         lengths: &crate::history_streams::lengths(connection, &tracks)?,
         streams: &streams,
     });
-    link_plays(write, &plays, &mut heard)?;
-    heard.finish()
+    link_plays_conn(connection, rev, &plays, &mut heard)?;
+    heard.finish()?;
+    if sync_totals {
+        crate::totals::sync_for_plays(connection, rev, &dropped_keys, &plays)?;
+    }
+    Ok(())
 }
 
 /// Every play, derived from scratch, as the rows a rebuild would write.
@@ -1316,11 +1379,26 @@ pub(crate) fn derive_every_play(write: &Write<'_>) -> Result<(), Error> {
 /// Drops every play and derives each again by `rule`, in the write.
 pub(crate) fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<(), Error> {
     inputs_changed(write)?;
-    let connection = write.connection();
+    derive_every_play_conn(write.connection(), write.rev(), rule, true)
+}
+
+pub(crate) fn derive_every_play_conn(
+    connection: &Connection,
+    rev: i64,
+    rule: PlayRule,
+    sync_totals: bool,
+) -> Result<(), Error> {
     crate::history_heard::clear(connection)?;
     connection.execute("DELETE FROM play_event_observation", [])?;
     connection.execute("DELETE FROM play_event", [])?;
-    insert_plays(write, &derive_all(connection, rule)?)
+    let plays = derive_all(connection, rule)?;
+    let mut heard = crate::history_heard::Linker::new(connection, rev);
+    link_plays_conn(connection, rev, &plays, &mut heard)?;
+    heard.finish()?;
+    if sync_totals {
+        crate::totals::sync_all(connection, rev)?;
+    }
+    Ok(())
 }
 
 /// The derived tables, one line per play with its observations and links,
@@ -1339,10 +1417,10 @@ pub(crate) fn derived_where(
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<String>, Error> {
     let mut statement = connection.prepare_cached(&format!(
-        "SELECT hex(pe.public_id), pe.listener_id, pe.recording_id, pe.track_id,
-                pe.source_item_id, pe.event_at_utc_ms, pe.time_anchor, pe.clock_basis,
+        "SELECT hex(pe.public_uuid), pe.listener_id, pe.recording_id, pe.track_id,
+                pe.source_item_id, pe.event_at_ms, pe.time_anchor, pe.clock_basis,
                 pe.time_precision_ms, pe.zone_name, pe.zone_basis, pe.utc_offset_minutes,
-                pe.local_date, pe.month_day, pe.local_hour, pe.local_dow, pe.calendar_basis,
+                pe.local_date_ymd, pe.month_day, pe.local_hour, pe.local_dow, pe.calendar_basis,
                 pe.not_before_ms, pe.not_after_ms, pe.evidence_class, pe.ms_played,
                 pe.track_duration_ms, pe.outcome, pe.counts, pe.count_basis,
                 pe.play_rule_version, pe.grouper_version, pe.excluded, pe.context_kind,
@@ -1355,18 +1433,19 @@ pub(crate) fn derived_where(
                  FROM (SELECT concat_ws(':', iif(h.artist_id IS NULL, 'n' || h.name_key,
                                                  'a' || h.artist_id),
                                         quote(l.spelling), l.listener_id, l.counted,
-                                        quote(l.local_date), quote(l.event_at_utc_ms)) AS link
+                                        quote(l.local_date_ymd), quote(l.event_at_ms)) AS link
                        FROM play_event_artist l JOIN heard_artist h ON h.id = l.heard_artist_id
                        WHERE l.play_event_id = pe.id)),
                 (SELECT concat_ws(':', iif(h.release_group_id IS NULL,
                                            'n' || a.name_key || '/' || h.name_key,
                                            'r' || h.release_group_id),
-                                  quote(l.spelling), l.listener_id, l.counted,
-                                  quote(l.local_date), quote(l.event_at_utc_ms))
-                 FROM play_event_album l JOIN heard_album h ON h.id = l.heard_album_id
+                                  quote(pe.album_spelling), pe.listener_id,
+                                  pe.counts = 1 AND pe.excluded = 0,
+                                  quote(pe.local_date_ymd), quote(pe.event_at_ms))
+                 FROM heard_album h
                  LEFT JOIN heard_artist a ON a.id = h.heard_artist_id
-                 WHERE l.play_event_id = pe.id)
-         FROM play_event pe {clause} ORDER BY pe.public_id"
+                 WHERE h.id = pe.heard_album_id)
+         FROM play_event pe {clause} ORDER BY pe.public_uuid"
     ))?;
     let columns = statement.column_count();
     let rows = statement.query_map(params, |row| {
@@ -1422,7 +1501,7 @@ fn window_where(
 /// lies inside the window.
 fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i64>, Error> {
     let (reported, mut params) = window_where(window, "o.played_at_ms", "o.played_at_ms");
-    let (dated, dated_params) = window_where(window, "pe.event_at_utc_ms", "pe.event_at_utc_ms");
+    let (dated, dated_params) = window_where(window, "pe.event_at_ms", "pe.event_at_ms");
     let (bounded, bounded_params) = window_where(
         window,
         "pe.not_before_ms",
@@ -1432,7 +1511,7 @@ fn window_observations(connection: &Connection, window: Window) -> Result<Vec<i6
     params.extend(bounded_params);
     let mut statement = connection.prepare(&format!(
         "SELECT o.id FROM history_observation o
-         WHERE o.kind IN ('listen', 'import', 'stream_import') AND {reported}
+         WHERE o.kind IN ('capture', 'scrobble_import', 'stream_import') AND {reported}
          UNION ALL
          SELECT o.id FROM history_observation o
          JOIN play_event_observation peo ON peo.observation_id = o.id
@@ -1473,28 +1552,30 @@ fn insert_correction(
     // it yet, such as a window a rebuild under way has not derived.
     inputs_changed(write)?;
     let connection = write.connection();
+    let obs_id = obs_uuid(connection, manual, key.as_bytes())?;
     connection
         .prepare_cached(
             "INSERT INTO history_observation
-               (endpoint_id, external_key, kind, listener_id, captured_at_utc_ms,
-                received_at_utc_ms, zone_basis, record_version, record, rev)
-             VALUES (?1, ?2, 'correction', ?3, ?4, ?4, 'none', ?5, ?6, ?7)",
+               (public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
+                received_at_ms, zone_basis, ingested_at_revision, record_version, record, rev)
+             VALUES (?1, ?2, ?3, 'correction', ?4, ?5, ?5, 'none', ?6, ?7, ?8, ?6)",
         )?
         .execute(rusqlite::params![
+            obs_id,
             manual,
             key.as_bytes(),
             listener,
             write.now_ms(),
+            write.rev(),
             RECORD_VERSION,
             record.to_string(),
-            write.rev(),
         ])?;
     let correction = connection.last_insert_rowid();
     let window = adjustment.window;
     connection
         .prepare_cached(
             "INSERT INTO history_adjustment
-               (observation_id, verb, target_endpoint_id, target_from_utc_ms, target_to_utc_ms,
+               (observation_id, verb, target_endpoint_id, target_from_ms, target_to_ms,
                 recording_id, track_id, source_item_id, note, actor_session_uuid, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
@@ -1669,7 +1750,7 @@ pub(crate) const SCOPED_PLAY_CANDIDATES: &str = "WITH t AS (
         CROSS JOIN play_event_observation x ON x.observation_id = yo.id
     )
     SELECT pe.id, pe.recording_id, pe.track_id,
-           pe.source_item_id, pe.event_at_utc_ms, pe.not_before_ms, pe.not_after_ms,
+           pe.source_item_id, pe.event_at_ms, pe.not_before_ms, pe.not_after_ms,
            o.id, o.kind, peo.role, peo.joined_by,
            o.endpoint_id, o.source_item_id, o.played_at_ms
     FROM t
@@ -1772,7 +1853,7 @@ fn stale_bindings(connection: &Connection, items: Option<&str>) -> Result<BTreeS
         SCOPED_PLAY_CANDIDATES
     } else {
         "SELECT pe.id, pe.recording_id, pe.track_id, pe.source_item_id,
-                pe.event_at_utc_ms, pe.not_before_ms, pe.not_after_ms,
+                pe.event_at_ms, pe.not_before_ms, pe.not_after_ms,
                 o.id, o.kind, peo.role, peo.joined_by,
                 o.endpoint_id, o.source_item_id, o.played_at_ms
          FROM play_event pe
@@ -1855,25 +1936,25 @@ fn stale_bindings(connection: &Connection, items: Option<&str>) -> Result<BTreeS
 /// source items' new bindings, and what each play was heard as follows the
 /// catalog. Only what `inputs` says changed, when they are given.
 pub fn catalog_changed(write: &Write<'_>, inputs: Option<&HistoryInputs>) -> Result<(), Error> {
-    let inputs = inputs.filter(|inputs| !inputs.everything);
-    rebind_items(write, inputs.map(|inputs| inputs.source_items.as_slice()))?;
-    if crate::history_heard::catalog_changed(write.connection(), write.rev(), inputs)? {
+    let scoped = inputs.filter(|inputs| !inputs.everything);
+    rebind_items(write, scoped.map(|inputs| inputs.source_items.as_slice()))?;
+    if crate::history_heard::catalog_changed(write.connection(), write.rev(), scoped)? {
         write.touch(crate::InvalidationSet::STATS);
     }
+    crate::totals::sync_for_catalog_change(write.connection(), write.rev(), scoped)?;
     Ok(())
 }
 
-test_helper! {
-    /// Derives again the plays whose binding has moved, in the transaction that
-    /// moves bindings: the resolver's, through [`catalog_changed`], and the
-    /// matcher's.
-    fn rebind(write: &Write<'_>) -> Result<(), Error> {
-        rebind_items(write, None)
-    }
+/// Derives again the plays whose binding has moved, in the transaction that
+/// moves bindings: the resolver's, through [`catalog_changed`], and the
+/// matcher's.
+#[cfg(feature = "test-helpers")]
+pub fn rebind(write: &Write<'_>) -> Result<(), Error> {
+    rebind_items(write, None)
 }
 
 /// As [`rebind`], of the plays of these source items alone when given.
-fn rebind_items(write: &Write<'_>, items: Option<&[i64]>) -> Result<(), Error> {
+pub(crate) fn rebind_items(write: &Write<'_>, items: Option<&[i64]>) -> Result<(), Error> {
     let connection = write.connection();
     if items.is_some_and(<[i64]>::is_empty) {
         return Ok(());
@@ -1902,7 +1983,7 @@ fn player_endpoint(
 ) -> Result<Option<(i64, Id, String)>, Error> {
     Ok(connection
         .prepare_cached(
-            "SELECT e.id, s.public_id, e.name FROM history_endpoint e
+            "SELECT e.id, s.public_uuid, e.name FROM history_endpoint e
              JOIN server s ON s.id = e.server_id
              WHERE e.kind = 'player' AND e.player_uuid = ?1",
         )?
@@ -1916,7 +1997,7 @@ fn player_endpoint(
 fn server_row(connection: &Connection, server: Id) -> Result<Option<i64>, Error> {
     Ok(connection
         .query_row(
-            "SELECT id FROM server WHERE public_id = ?1",
+            "SELECT id FROM server WHERE public_uuid = ?1",
             [server.as_bytes()],
             |row| row.get(0),
         )
@@ -1998,7 +2079,7 @@ fn ingest(
         connection.execute(
             "INSERT INTO history_ingest_conflict
                (endpoint_id, external_key, existing_observation_id, payload_json,
-                received_at_utc_ms, rev)
+                received_at_ms, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             (
                 endpoint,
@@ -2017,7 +2098,7 @@ fn ingest(
             .optional()?)
     };
     let source_item = one(
-        "SELECT id FROM source_item WHERE public_id = ?1",
+        "SELECT id FROM source_item WHERE public_uuid = ?1",
         &record.source_item,
     )?
     .ok_or(Error::BadListen("its source item is not in this library"))?;
@@ -2032,7 +2113,7 @@ fn ingest(
         ));
     }
     let listener = one(
-        "SELECT id FROM listener WHERE public_id = ?1",
+        "SELECT id FROM listener WHERE public_uuid = ?1",
         &record.listener,
     )?
     .ok_or(Error::BadListen("its listener is not in this library"))?;
@@ -2070,15 +2151,17 @@ fn ingest(
         .zone
         .as_deref()
         .and_then(|zone| derive::local_time(record.started_at_ms, zone));
+    let obs_id = obs_uuid(connection, endpoint, record.listen_id.as_bytes())?;
     connection.execute(
         "INSERT INTO history_observation
-           (endpoint_id, external_key, kind, source_item_id, listener_id, captured_at_utc_ms,
-            received_at_utc_ms, sent_at_utc_ms, sent_mono_ms, sent_boot_id, clock_skew_ms,
-            zone_name, zone_basis, utc_offset_minutes, local_date, local_hour, played_at_ms,
-            continues_external_key, record_version, record, rev)
-         VALUES (?1, ?2, 'listen', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17, ?18, ?19, ?20)",
+           (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, sent_at_ms, sent_mono_ms, sent_boot_id, clock_skew_ms,
+            zone_name, zone_basis, utc_offset_minutes, local_date_ymd, local_hour, played_at_ms,
+            continues_external_key, ingested_at_revision, record_version, record, rev)
+         VALUES (?1, ?2, ?3, 'capture', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                 ?17, ?18, ?19, ?20, ?21, ?19)",
         rusqlite::params![
+            obs_id,
             endpoint,
             record.listen_id.as_bytes(),
             source_item,
@@ -2100,9 +2183,9 @@ fn ingest(
             local.map(|local| local.hour),
             record.started_at_ms,
             record.continues.as_ref().map(Id::as_bytes),
+            write.rev(),
             CAPTURE_RECORD_VERSION,
             payload,
-            write.rev(),
         ],
     )?;
     let observation = connection.last_insert_rowid();
@@ -2127,8 +2210,8 @@ fn play_rows(
     // A play that is not bound shows the appearance its first listen
     // queued, and one another service reported shows what it named.
     let mut statement = connection.prepare(&format!(
-        "SELECT pe.id, pe.public_id, pe.event_at_utc_ms, pe.local_date, pe.local_hour,
-                pe.zone_name, pe.utc_offset_minutes, pe.clock_basis, ta.public_id, r.public_id,
+        "SELECT pe.id, pe.public_uuid, pe.event_at_ms, pe.local_date_ymd, pe.local_hour,
+                pe.zone_name, pe.utc_offset_minutes, pe.clock_basis, ta.public_uuid, r.public_uuid,
                 coalesce(shown.display_title, r.display_title), ac.display_text,
                 rel.display_title, pe.ms_played, pe.track_duration_ms, pe.outcome, pe.counts,
                 pe.excluded, po.kind, po.record
@@ -2150,7 +2233,7 @@ fn play_rows(
         "SELECT ta.display_title, ac.display_text, rel.display_title FROM track ta
          LEFT JOIN artist_credit ac ON ac.id = ta.display_artist_credit_id
          LEFT JOIN release rel ON rel.id = ta.release_id
-         WHERE ta.public_id = ?1",
+         WHERE ta.public_uuid = ?1",
     )?;
     let mut found: Vec<(i64, PlayRow)> = Vec::new();
     let mut rows = statement.query(params)?;
@@ -2180,7 +2263,7 @@ fn play_rows(
         };
         let kind: Option<String> = row.get(18)?;
         let shown = match kind.as_deref() {
-            Some("listen") if play.recording.is_none() && play.title.is_none() => {
+            Some("capture") if play.recording.is_none() && play.title.is_none() => {
                 let record: ListenRecord = record_of(row, 19)?;
                 queued
                     .query_row([record.appearance.as_bytes()], |row| {
@@ -2188,7 +2271,7 @@ fn play_rows(
                     })
                     .optional()?
             }
-            Some("import" | "stream_import") => {
+            Some("scrobble_import" | "stream_import") => {
                 let named: Named = record_of(row, 19)?;
                 Some((named.title, named.artist, named.album))
             }
@@ -2201,33 +2284,38 @@ fn play_rows(
         }
         found.push((row.get(0)?, play));
     }
-    let mut behind = connection.prepare_cached(
-        "SELECT o.external_key, o.zone_name, o.record
-         FROM play_event_observation peo
-         JOIN history_observation o ON o.id = peo.observation_id AND o.kind = 'listen'
-         WHERE peo.play_event_id = ?1
-         ORDER BY peo.role = 'primary' DESC, o.played_at_ms, o.id",
-    )?;
+    let mut behind = connection.prepare_cached(PLAY_LISTEN_MEMBERS)?;
     let mut plays = Vec::with_capacity(found.len());
     for (event, mut play) in found {
-        play.listens = behind
+        let mut ordered: Vec<_> = behind
             .query_map([event], |row| {
                 let record: ListenRecord = record_of(row, 2)?;
                 let key: Vec<u8> = row.get(0)?;
-                Ok(ListenRow {
-                    listen_id: <[u8; 16]>::try_from(key).map_or(record.listen_id, Id::from_bytes),
-                    started_at_ms: record.started_at_ms,
-                    ended_at_ms: record.ended_at_ms,
-                    start_reason: record.start_reason,
-                    end_reason: record.end_reason,
-                    start_position_ms: record.start_position_ms,
-                    end_position_ms: record.end_position_ms,
-                    ms_played: record.ms_played,
-                    continues: record.continues,
-                    zone: row.get(1)?,
-                })
+                let primary: bool = row.get(3)?;
+                let played_at_ms: Option<i64> = row.get(4)?;
+                let obs_id: i64 = row.get(5)?;
+                Ok((
+                    (!primary, played_at_ms, obs_id),
+                    ListenRow {
+                        listen_id: <[u8; 16]>::try_from(key)
+                            .map_or(record.listen_id, Id::from_bytes),
+                        started_at_ms: record.started_at_ms,
+                        ended_at_ms: record.ended_at_ms,
+                        start_reason: record.start_reason,
+                        end_reason: record.end_reason,
+                        start_position_ms: record.start_position_ms,
+                        end_position_ms: record.end_position_ms,
+                        ms_played: record.ms_played,
+                        continues: record.continues,
+                        zone: row.get(1)?,
+                    },
+                ))
             })?
             .collect::<Result<_, _>>()?;
+        if ordered.len() > 1 {
+            ordered.sort_by_key(|(k, _)| *k);
+        }
+        play.listens = ordered.into_iter().map(|(_, r)| r).collect();
         plays.push(play);
     }
     Ok(plays)
@@ -2492,27 +2580,29 @@ impl crate::History<'_> {
     /// their revision.
     pub fn zone_periods_of(&self, listener: Id) -> Result<ListenerZones, Error> {
         self.read(move |connection| {
-            // One statement, so that the periods and their revision are as of
-            // one commit.
-            let mut statement = connection.prepare(
-                "SELECT l.zones_rev, p.zone_name, p.valid_from_ms, p.valid_to_ms
-                 FROM listener l LEFT JOIN listener_zone_period p ON p.listener_id = l.id
-                 WHERE l.public_id = ?1
-                 ORDER BY p.valid_from_ms IS NOT NULL, p.valid_from_ms, p.id",
+            let row: (i64, String) = connection.query_row(
+                "SELECT zones_rev, zone_periods_json FROM listener WHERE public_uuid = ?1",
+                [listener.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let mut zones = ListenerZones::default();
-            let mut rows = statement.query([listener.as_bytes()])?;
-            while let Some(row) = rows.next()? {
-                zones.revision = row.get(0)?;
-                if let Some(zone) = row.get(1)? {
-                    zones.periods.push(ZonePeriodRow {
-                        zone,
-                        from_ms: row.get(2)?,
-                        to_ms: row.get(3)?,
-                    });
-                }
-            }
-            Ok(zones)
+            let mut periods: Vec<ZonePeriodRow> = parse_zone_periods(&row.1)?
+                .into_iter()
+                .map(|p| ZonePeriodRow {
+                    zone: p.zone,
+                    from_ms: p.from_ms,
+                    to_ms: p.to_ms,
+                })
+                .collect();
+            periods.sort_by(|a, b| {
+                a.from_ms
+                    .is_some()
+                    .cmp(&b.from_ms.is_some())
+                    .then(a.from_ms.cmp(&b.from_ms))
+            });
+            Ok(ListenerZones {
+                revision: row.0,
+                periods,
+            })
         })
     }
 
@@ -2567,7 +2657,7 @@ impl crate::History<'_> {
             let connection = write.connection();
             let (listener, current): (i64, i64) = connection
                 .query_row(
-                    "SELECT id, zones_rev FROM listener WHERE public_id = ?1",
+                    "SELECT id, zones_rev FROM listener WHERE public_uuid = ?1",
                     [listener.as_bytes()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -2576,28 +2666,28 @@ impl crate::History<'_> {
             if expected.is_some_and(|expected| expected != current) {
                 return Err(Error::StaleZones { current });
             }
+            let mut stored: Vec<StoredZonePeriod> = periods
+                .iter()
+                .map(|p| StoredZonePeriod {
+                    zone: p.zone.clone(),
+                    from_ms: p.from_ms,
+                    to_ms: p.to_ms,
+                })
+                .collect();
+            stored.sort_by(|a, b| {
+                a.from_ms
+                    .is_some()
+                    .cmp(&b.from_ms.is_some())
+                    .then(a.from_ms.cmp(&b.from_ms))
+                    .then(a.zone.cmp(&b.zone))
+            });
+            let json = serde_json::to_string(&stored)?;
             connection.execute(
-                "DELETE FROM listener_zone_period WHERE listener_id = ?1",
-                [listener],
+                "UPDATE listener
+                 SET zone_periods_json = ?1, zones_rev = ?2, rev = ?2
+                 WHERE id = ?3",
+                (json, write.rev(), listener),
             )?;
-            connection.execute(
-                "UPDATE listener SET zones_rev = ?1, rev = ?1 WHERE id = ?2",
-                (write.rev(), listener),
-            )?;
-            for period in &periods {
-                connection.execute(
-                    "INSERT INTO listener_zone_period
-                       (listener_id, zone_name, valid_from_ms, valid_to_ms, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    (
-                        listener,
-                        &period.zone,
-                        period.from_ms,
-                        period.to_ms,
-                        write.rev(),
-                    ),
-                )?;
-            }
             let before = derived(connection)?;
             derive_every_play(write)?;
             Ok(receipt(count_changed(&before, &derived(connection)?)))
@@ -2635,14 +2725,14 @@ impl crate::History<'_> {
         self.read_snapshot(|connection| {
             play_rows(
                 connection,
-                "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_id = ?1)
+                "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
                    AND (?2 IS NULL
                         OR (?3 IS NOT NULL
-                            AND (pe.event_at_utc_ms < ?3
-                                 OR (pe.event_at_utc_ms = ?3 AND pe.public_id < ?2)
-                                 OR pe.event_at_utc_ms IS NULL))
-                        OR (?3 IS NULL AND pe.event_at_utc_ms IS NULL AND pe.public_id < ?2))
-                 ORDER BY pe.event_at_utc_ms DESC, pe.public_id DESC LIMIT ?4",
+                            AND (pe.event_at_ms < ?3
+                                 OR (pe.event_at_ms = ?3 AND pe.public_uuid < ?2)
+                                 OR pe.event_at_ms IS NULL))
+                        OR (?3 IS NULL AND pe.event_at_ms IS NULL AND pe.public_uuid < ?2))
+                 ORDER BY pe.event_at_ms DESC, pe.public_uuid DESC LIMIT ?4",
                 &[&listener.as_bytes().as_slice(), &id, &at, &limit],
             )
         })
@@ -2656,10 +2746,10 @@ impl crate::History<'_> {
     pub fn play_counts(&self, listener: Id) -> Result<Vec<(Id, i64, Option<i64>)>, Error> {
         self.read(move |connection| {
             let mut statement = connection.prepare_cached(
-                "SELECT r.public_id, counted.plays, counted.last FROM
-                   (SELECT recording_id, count(*) AS plays, max(event_at_utc_ms) AS last
+                "SELECT r.public_uuid, counted.plays, counted.last FROM
+                   (SELECT recording_id, count(*) AS plays, max(event_at_ms) AS last
                     FROM play_event
-                    WHERE listener_id = (SELECT id FROM listener WHERE public_id = ?1)
+                    WHERE listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
                       AND counts = 1 AND excluded = 0 AND recording_id IS NOT NULL
                     GROUP BY recording_id) counted
                  JOIN recording r ON r.id = counted.recording_id",
@@ -2677,9 +2767,9 @@ impl crate::History<'_> {
     pub fn artist_plays_by_year(&self, listener: Id, artist: Id) -> Result<Vec<(i64, i64)>, Error> {
         self.read(move |connection| {
             let mut statement = connection.prepare_cached(
-                "SELECT pe.local_date / 10000 AS year, count(*) FROM play_event pe
-                 WHERE pe.listener_id = (SELECT id FROM listener WHERE public_id = ?1)
-                   AND pe.counts = 1 AND pe.excluded = 0 AND pe.local_date IS NOT NULL
+                "SELECT pe.local_date_ymd / 10000 AS year, count(*) FROM play_event pe
+                 WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
+                   AND pe.counts = 1 AND pe.excluded = 0 AND pe.local_date_ymd IS NOT NULL
                    AND pe.recording_id IN (
                      SELECT r.id FROM artist a
                      LEFT JOIN entity_successor sa ON sa.entity_id = a.id
@@ -2688,7 +2778,7 @@ impl crate::History<'_> {
                      WHERE coalesce(sa.successor_id, a.id) = (
                        SELECT coalesce(sa2.successor_id, a2.id) FROM artist a2
                        LEFT JOIN entity_successor sa2 ON sa2.entity_id = a2.id
-                       WHERE a2.public_id = ?2
+                       WHERE a2.public_uuid = ?2
                      )
                        AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id))
                  GROUP BY year ORDER BY year",
@@ -2706,9 +2796,9 @@ impl crate::History<'_> {
         self.read_snapshot(|connection| {
             play_rows(
                 connection,
-                "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_id = ?1)
+                "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
                    AND pe.month_day = ?2 AND pe.counts = 1 AND pe.excluded = 0
-                 ORDER BY pe.local_date DESC, pe.event_at_utc_ms DESC",
+                 ORDER BY pe.local_date_ymd DESC, pe.event_at_ms DESC",
                 &[&listener.as_bytes().as_slice(), &month_day],
             )
         })
@@ -2782,7 +2872,7 @@ impl crate::History<'_> {
                         .query_row(
                             "SELECT r.id, coalesce(s.successor_id, r.id) FROM recording r
                              LEFT JOIN entity_successor s ON s.entity_id = r.id
-                             WHERE r.public_id = ?1",
+                             WHERE r.public_uuid = ?1",
                             [id.as_bytes()],
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
@@ -2800,7 +2890,7 @@ impl crate::History<'_> {
                                         coalesce(s.successor_id, ta.recording_id)
                                  FROM track ta
                                  LEFT JOIN entity_successor s ON s.entity_id = ta.recording_id
-                                 WHERE ta.public_id = ?1",
+                                 WHERE ta.public_uuid = ?1",
                                 [app_id.as_bytes()],
                                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                             )
@@ -2829,7 +2919,7 @@ impl crate::History<'_> {
                     let mut find = connection.prepare_cached(
                         "SELECT o.id, o.kind FROM history_observation o
                          JOIN history_endpoint e ON e.id = o.endpoint_id
-                         WHERE e.public_id = ?1 AND o.external_key = ?2",
+                         WHERE e.public_uuid = ?1 AND o.external_key = ?2",
                     )?;
                     for (endpoint_id, source_key) in list {
                         let found: Option<(i64, String)> = find
@@ -2859,7 +2949,7 @@ impl crate::History<'_> {
                 } => {
                     let endpoint_row: i64 = connection
                         .query_row(
-                            "SELECT id FROM history_endpoint WHERE public_id = ?1",
+                            "SELECT id FROM history_endpoint WHERE public_uuid = ?1",
                             [endpoint.as_bytes()],
                             |row| row.get(0),
                         )
@@ -2869,7 +2959,7 @@ impl crate::History<'_> {
                         Some(item_id) => Some(
                             connection
                                 .query_row(
-                                    "SELECT id FROM source_item WHERE public_id = ?1",
+                                    "SELECT id FROM source_item WHERE public_uuid = ?1",
                                     [item_id.as_bytes()],
                                     |row| row.get(0),
                                 )

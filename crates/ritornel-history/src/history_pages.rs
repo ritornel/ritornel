@@ -299,7 +299,7 @@ pub(crate) fn date(yyyymmdd: i64) -> String {
 pub(crate) fn listener_key(connection: &Connection, listener: Id) -> Result<i64, Error> {
     let key: Option<i64> = connection
         .query_row(
-            "SELECT id FROM listener WHERE public_id = ?1",
+            "SELECT id FROM listener WHERE public_uuid = ?1",
             [listener.as_bytes()],
             |row| row.get(0),
         )
@@ -336,10 +336,10 @@ fn history_of(
     // index of plays by time, the oldest first.
     let began: Option<i64> = connection
         .prepare_cached(
-            "SELECT event_at_utc_ms FROM play_event
-             WHERE listener_id = ?1 AND event_at_utc_ms IS NOT NULL
+            "SELECT event_at_ms FROM play_event
+             WHERE listener_id = ?1 AND event_at_ms IS NOT NULL
                AND counts = 1 AND excluded = 0
-             ORDER BY event_at_utc_ms LIMIT 1",
+             ORDER BY event_at_ms LIMIT 1",
         )?
         .query_row([listener], |row| row.get(0))
         .optional()?;
@@ -378,22 +378,22 @@ fn span(connection: &Connection, listener: i64, today: Today) -> Result<Option<Y
     let (first, last): (Option<i64>, Option<i64>) = connection
         .prepare_cached(
             "SELECT
-               (SELECT min(pe.local_date) FROM play_event pe,
-                  (SELECT event_at_utc_ms AS at FROM play_event
+               (SELECT min(pe.local_date_ymd) FROM play_event pe,
+                  (SELECT event_at_ms AS at FROM play_event
                    WHERE listener_id = ?1 AND counts = 1 AND excluded = 0
-                     AND local_date IS NOT NULL AND event_at_utc_ms <= ?3
-                   ORDER BY event_at_utc_ms LIMIT 1) began
+                     AND local_date_ymd IS NOT NULL AND event_at_ms <= ?3
+                   ORDER BY event_at_ms LIMIT 1) began
                 WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
-                  AND pe.local_date IS NOT NULL
-                  AND pe.event_at_utc_ms BETWEEN began.at AND min(began.at + ?2, ?3)),
-               (SELECT max(pe.local_date) FROM play_event pe,
-                  (SELECT event_at_utc_ms AS at FROM play_event
+                  AND pe.local_date_ymd IS NOT NULL
+                  AND pe.event_at_ms BETWEEN began.at AND min(began.at + ?2, ?3)),
+               (SELECT max(pe.local_date_ymd) FROM play_event pe,
+                  (SELECT event_at_ms AS at FROM play_event
                    WHERE listener_id = ?1 AND counts = 1 AND excluded = 0
-                     AND local_date IS NOT NULL AND event_at_utc_ms <= ?3
-                   ORDER BY event_at_utc_ms DESC LIMIT 1) latest
+                     AND local_date_ymd IS NOT NULL AND event_at_ms <= ?3
+                   ORDER BY event_at_ms DESC LIMIT 1) latest
                 WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
-                  AND pe.local_date IS NOT NULL
-                  AND pe.event_at_utc_ms BETWEEN latest.at - ?2 AND latest.at)",
+                  AND pe.local_date_ymd IS NOT NULL
+                  AND pe.event_at_ms BETWEEN latest.at - ?2 AND latest.at)",
         )?
         .query_row(params![listener, ZONES_APART_MS, today.now_ms], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -449,7 +449,7 @@ WITH credits AS MATERIALIZED (
   SELECT acn.artist_credit_id FROM artist_credit_name acn
   LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
   WHERE coalesce(sa.successor_id, acn.artist_id) = ?2)
-SELECT pe.event_at_utc_ms, pe.local_date, rel.release_group_id
+SELECT pe.event_at_ms, pe.local_date_ymd, rel.release_group_id
 FROM play_event pe
 JOIN recording song ON song.id = pe.recording_id
 LEFT JOIN track ta ON ta.id = pe.track_id
@@ -478,7 +478,7 @@ WITH heard AS (
   SELECT ta.id, ta.recording_id FROM release rel
   JOIN track ta ON ta.release_id = rel.id
   WHERE rel.release_group_id = ?2)
-SELECT pe.event_at_utc_ms, pe.local_date, NULL, pe.recording_id, pe.local_hour,
+SELECT pe.event_at_ms, pe.local_date_ymd, NULL, pe.recording_id, pe.local_hour,
        pe.utc_offset_minutes
 FROM play_event pe
 WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
@@ -490,7 +490,7 @@ WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0
 /// The plays of an artist heard by name: those linked to their row. `?2`
 /// is the row.
 const NAME_PLAYS: &str = "
-SELECT pe.event_at_utc_ms, pe.local_date, NULL
+SELECT pe.event_at_ms, pe.local_date_ymd, NULL
 FROM play_event_artist pa
 CROSS JOIN play_event pe ON pe.id = pa.play_event_id
 WHERE pa.heard_artist_id = ?2 AND pa.counted = 1 AND pa.listener_id = ?1";
@@ -498,10 +498,9 @@ WHERE pa.heard_artist_id = ?2 AND pa.counted = 1 AND pa.listener_id = ?1";
 /// The plays of an album heard by name: those linked to its row. `?2` is
 /// the row.
 const NAMED_ALBUM_PLAYS: &str = "
-SELECT pe.event_at_utc_ms, pe.local_date, NULL
-FROM play_event_album pa
-CROSS JOIN play_event pe ON pe.id = pa.play_event_id
-WHERE pa.heard_album_id = ?2 AND pa.counted = 1 AND pa.listener_id = ?1";
+SELECT pe.event_at_ms, pe.local_date_ymd, NULL
+FROM play_event pe
+WHERE pe.heard_album_id = ?2 AND pe.counts = 1 AND pe.excluded = 0 AND pe.listener_id = ?1";
 
 impl crate::History<'_> {
     /// What an artist's page says of `listener`'s history with them, read
@@ -522,7 +521,7 @@ impl crate::History<'_> {
                 .query_row(
                     "SELECT coalesce(s.successor_id, a.id) FROM artist a
                      LEFT JOIN entity_successor s ON s.entity_id = a.id
-                     WHERE a.public_id = ?1",
+                     WHERE a.public_uuid = ?1",
                     [artist.as_bytes()],
                     |row| row.get(0),
                 )
@@ -556,7 +555,7 @@ impl crate::History<'_> {
                     .query_row(
                         "SELECT coalesce(s.successor_id, g.id) FROM release_group g
                          LEFT JOIN entity_successor s ON s.entity_id = g.id
-                         WHERE g.public_id = ?1",
+                         WHERE g.public_uuid = ?1",
                         [id.as_bytes()],
                         |row| row.get(0),
                     )
@@ -566,7 +565,7 @@ impl crate::History<'_> {
                         "SELECT c.release_group_id FROM release r
                          LEFT JOIN entity_successor s ON s.entity_id = r.id
                          JOIN release c ON c.id = coalesce(s.successor_id, r.id)
-                         WHERE r.public_id = ?1",
+                         WHERE r.public_uuid = ?1",
                         [id.as_bytes()],
                         |row| row.get(0),
                     )

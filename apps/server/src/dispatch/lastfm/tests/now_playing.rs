@@ -346,7 +346,7 @@ async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance(
         "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
          SELECT b.id, 'track', a.id, 1
          FROM track a, track b
-         WHERE a.public_id = ?1 AND b.public_id = ?2",
+         WHERE a.public_uuid = ?1 AND b.public_uuid = ?2",
         (id(0, "trackId").as_bytes(), id(1, "trackId").as_bytes()),
     )
     .unwrap();
@@ -354,7 +354,7 @@ async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance(
         "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
          SELECT b.id, 'recording', a.id, 1
          FROM recording a, recording b
-         WHERE a.public_id = ?1 AND b.public_id = ?2",
+         WHERE a.public_uuid = ?1 AND b.public_uuid = ?2",
         (
             id(1, "recordingId").as_bytes(),
             id(0, "recordingId").as_bytes(),
@@ -363,7 +363,7 @@ async fn a_playing_snapshot_can_omit_the_track_or_name_its_canonical_appearance(
     .unwrap();
     db.execute(
         "UPDATE track SET display_title=NULL, display_artist_credit_id=NULL
-        WHERE public_id=?1",
+        WHERE public_uuid=?1",
         [id(0, "trackId").as_bytes()],
     )
     .unwrap();

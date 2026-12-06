@@ -34,7 +34,7 @@ async fn a_registered_device_blocks_a_new_source_until_it_is_forgotten() {
         let db = Connection::open(&library).unwrap();
         db.execute_batch(
             "INSERT INTO device
-             (public_id, kind, family, removable, name, setup, format_json, id3v1, layout,
+             (public_uuid, kind, family, removable, name, setup, format_json, id3v1, layout,
               music_root, when_full, on_library_change, read_plays, scrobble_plays, created_at_ms, rev)
              VALUES (randomblob(16), 'folder', 'folder', 0, 'Car', 'ready', '{}', 0,
                      'artist_album', 'Music', 'ask', 'nothing', 0, 0, 1, 1)",

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use ritornel_contract::{Id, ListKind, Row, SearchResults, SongFound};
 use rusqlite::Connection;
 
-use super::{CHUNK, fold, for_each_in, open, placeholders, reached, reached_release, rows};
+use super::{CHUNK, fold, for_each_in, placeholders, rows};
 use crate::{Catalog, Error};
 
 /// What was typed, read for matching.
@@ -179,12 +179,11 @@ fn plays_of(connection: &Connection, recordings: &[i64]) -> Result<HashMap<i64, 
         plays.insert(row.get(0)?, u64::try_from(count).unwrap_or(0));
         Ok(())
     };
-    let counted = "SELECT recording_id, count(*) FROM play_event
-                   WHERE listener_id = ?1 AND counts = 1 AND excluded = 0
-                     AND recording_id IS NOT NULL";
+    let counted = "SELECT recording_id, plays FROM listener_recording_state
+                   WHERE listener_id = ?1 AND plays > 0";
     if recordings.len() > 4 * CHUNK {
         // Most of the history: one pass over its index.
-        let mut statement = connection.prepare(&format!("{counted} GROUP BY recording_id"))?;
+        let mut statement = connection.prepare(counted)?;
         let mut rows = statement.query([listener])?;
         while let Some(row) = rows.next()? {
             each(row)?;
@@ -193,7 +192,7 @@ fn plays_of(connection: &Connection, recordings: &[i64]) -> Result<HashMap<i64, 
     }
     for chunk in recordings.chunks(CHUNK) {
         let sql = format!(
-            "{counted} AND recording_id IN ({}) GROUP BY recording_id",
+            "{counted} AND recording_id IN ({})",
             placeholders(chunk.len())
         );
         let mut statement = connection.prepare(&sql)?;
@@ -230,20 +229,11 @@ fn add_plays(
 }
 
 fn artists(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked, Error> {
-    // Those the Artists list has: whom a record's credit names.
-    let mut statement = connection.prepare(concat!(
+    let mut statement = connection.prepare(
         "SELECT a.id, a.display_name, a.display_sort_name
          FROM artist a
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = a.id)
-           AND a.id IN (
-             SELECT coalesce(sca.successor_id, acn.artist_id)
-             FROM release r
-             CROSS JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
-             LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
-             WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id) AND ",
-        reached_release!("r"),
-        ")"
-    ))?;
+         WHERE a.listed = 1",
+    )?;
     let mut found = Vec::new();
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
@@ -277,19 +267,16 @@ fn artists(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranke
         connection,
         // In this order, by `release_display_artist_credit` and
         // `track_release`: left to itself SQLite reads every song.
-        concat!(
-            "SELECT coalesce(sa.successor_id, acn.artist_id),
-                    coalesce(srec.successor_id, ta.recording_id)
-             FROM artist_credit_name acn
-             LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
-             CROSS JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
-             CROSS JOIN track ta ON ta.release_id = r.id
-             LEFT JOIN entity_successor srec ON srec.entity_id = ta.recording_id
-             WHERE coalesce(sa.successor_id, acn.artist_id) IN ({})
-               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
-               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-            reached!("ta")
-        ),
+        "SELECT coalesce(sa.successor_id, acn.artist_id),
+                coalesce(srec.successor_id, ta.recording_id)
+         FROM artist_credit_name acn
+         LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+         CROSS JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
+         CROSS JOIN track ta ON ta.release_id = r.id
+         LEFT JOIN entity_successor srec ON srec.entity_id = ta.recording_id
+         WHERE coalesce(sa.successor_id, acn.artist_id) IN ({})
+           AND r.tile_key IS NOT NULL
+           AND ta.filed_title IS NOT NULL",
         &keys,
         |row| {
             pairs.push((row.get(0)?, row.get(1)?));
@@ -301,52 +288,26 @@ fn artists(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranke
 }
 
 fn albums(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked, Error> {
-    let releases = open::releases(connection, None)?;
+    let mut statement = connection.prepare(
+        "SELECT r.tile_key, r.display_title, r.plays
+         FROM release r
+         WHERE r.listed = 1",
+    )?;
     let mut found = Vec::new();
-    // The release each tile shows, by the tile's key.
-    let mut shown: HashMap<i64, i64> = HashMap::new();
-    for tile in open::tiles(&releases) {
-        let Some(release) = releases.get(tile.shown) else {
-            continue;
-        };
-        if let Some(tier) = typed.tier(&release.title) {
-            shown.insert(tile.key, release.id);
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let title = text(row.get_ref(1)?);
+        if let Some(tier) = typed.tier(title) {
+            let plays: i64 = row.get(2)?;
             found.push(Found {
-                key: tile.key,
+                key: row.get(0)?,
                 tier,
-                filed: release.title_key.clone(),
-                plays: 0,
+                filed: fold::sort_text(title, None),
+                plays: u64::try_from(plays).unwrap_or(0),
             });
         }
     }
-    let mut found = needed(found, limit);
-    let by_release: HashMap<i64, i64> = found
-        .iter()
-        .filter_map(|each| Some((*shown.get(&each.key)?, each.key)))
-        .collect();
-    let release_keys: Vec<i64> = by_release.keys().copied().collect();
-    let mut pairs = Vec::new();
-    for_each_in(
-        connection,
-        concat!(
-            "SELECT ta.release_id, coalesce(sr.successor_id, ta.recording_id)
-             FROM track ta
-             LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-             WHERE ta.release_id IN ({})
-               AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-            reached!("ta")
-        ),
-        &release_keys,
-        |row| {
-            let release: i64 = row.get(0)?;
-            if let Some(key) = by_release.get(&release) {
-                pairs.push((*key, row.get(1)?));
-            }
-            Ok(())
-        },
-    )?;
-    add_plays(connection, &mut found, pairs)?;
-    Ok(rank(found, limit))
+    Ok(rank(needed(found, limit), limit))
 }
 
 /// A song kept for its recording.
@@ -365,29 +326,130 @@ fn text(value: rusqlite::types::ValueRef<'_>) -> &str {
     }
 }
 
-fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked, Error> {
-    // Match the display title: punctuation or spaces can split a typed word
-    // anywhere in the stored title. Check liveness only for matching tiers.
-    let mut titled = Vec::new();
-    let mut statement = connection.prepare(
-        "SELECT id, display_title FROM track
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = track.id)",
-    )?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let title = text(row.get_ref(1)?);
-        if let Some(tier) = typed.tier(title) {
-            titled.push((row.get::<_, i64>(0)?, tier, title.to_owned()));
+const SQL_SONG_SHORT_FTS_SCAN: &str = "SELECT rowid, title FROM search_text";
+
+const SQL_SONG_PREFIX_RANGE: &str = "SELECT t.id, t.display_title FROM track t
+     WHERE t.listed IN (0, 1) AND t.filed_title >= ?1 AND t.filed_title < ?2";
+
+const SQL_SONG_FTS_MATCH: &str = "SELECT t.id, t.display_title
+     FROM search_text st
+     JOIN track t ON t.id = st.rowid
+     WHERE st.title MATCH ?1 AND t.filed_title IS NOT NULL";
+
+enum SongCandidateQuery {
+    ShortFts,
+    Prefix(String, String),
+    Fts(String),
+}
+
+fn prefix_range_for(word: &str) -> (String, String) {
+    let base = if word.starts_with(|c: char| c.is_ascii_lowercase()) {
+        word.to_owned()
+    } else {
+        format!("~{word}")
+    };
+    let mut chars: Vec<char> = base.chars().collect();
+    let mut upper = base.clone();
+    while let Some(last) = chars.pop() {
+        if let Some(next) = char::from_u32(last as u32 + 1) {
+            chars.push(next);
+            upper = chars.into_iter().collect();
+            break;
         }
     }
-    titled.sort_by_key(|(_, tier, _)| *tier);
+    if upper == base {
+        upper.push(char::MAX);
+    }
+    (base, upper)
+}
 
-    // A tier at a time, until there are enough: the live appearances, by
-    // their recording. A song on several records is listed once: on a
-    // record rather than loose, and then the first that came into the
-    // library.
-    let mut by_recording: HashMap<i64, Kept> = HashMap::new();
-    let mut rest = titled.as_slice();
+fn song_candidate_queries(typed: &Typed) -> Vec<SongCandidateQuery> {
+    if typed.spaced.is_empty() {
+        return vec![SongCandidateQuery::ShortFts];
+    }
+    let words: Vec<&str> = typed.spaced.split(' ').filter(|w| !w.is_empty()).collect();
+    let fts_terms: Vec<String> = words
+        .iter()
+        .filter(|w| w.chars().count() >= 3)
+        .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+        .collect();
+    let mut out = Vec::new();
+    if typed.spaced.chars().count() < 3 || fts_terms.is_empty() {
+        let mut prefixes = vec![];
+        if typed.spaced.chars().count() >= 3
+            && let Some(&first) = words.first()
+        {
+            if first.chars().count() >= 2 {
+                prefixes.push(first.to_owned());
+            } else {
+                prefixes.extend([format!("{first} "), typed.squashed.clone()]);
+            }
+        } else {
+            prefixes.push(typed.squashed.clone());
+        }
+        out.extend(prefixes.into_iter().map(|p| {
+            let (lo, hi) = prefix_range_for(&p);
+            SongCandidateQuery::Prefix(lo, hi)
+        }));
+        // Multi-word all-short queries like "AC/DC" ("ac dc") and "An Ox"
+        // cannot use trigram FTS, so include `ShortFts` alongside prefix
+        // probes for word-tier and punctuation-split matches.
+        out.push(SongCandidateQuery::ShortFts);
+    } else {
+        out.push(SongCandidateQuery::Fts(fts_terms.join(" OR ")));
+        // Squashed titles like "A.B.C.", "Don't Stop", or "The Wall" (filed
+        // under "wall") may miss word-0 FTS; probe `track_title` 1-char leads.
+        let mut leads: Vec<char> = typed.squashed.chars().next().into_iter().collect();
+        let first_word = words.first().copied().unwrap_or("");
+        for rest in ["the ", "an ", "a "]
+            .into_iter()
+            .filter_map(|p| typed.spaced.strip_prefix(p))
+            .chain(
+                ["the", "an", "a"]
+                    .into_iter()
+                    .filter_map(|p| first_word.strip_prefix(p)),
+            )
+            .chain(
+                ["the", "an", "a"]
+                    .into_iter()
+                    .filter_map(|p| typed.squashed.strip_prefix(p)),
+            )
+        {
+            if let Some(ch) = rest.trim_start().chars().next()
+                && !leads.contains(&ch)
+            {
+                leads.push(ch);
+            }
+        }
+        out.extend(leads.into_iter().map(|ch| {
+            let (lo, hi) = prefix_range_for(&ch.to_string());
+            SongCandidateQuery::Prefix(lo, hi)
+        }));
+    }
+    out
+}
+
+/// Production `library.search` SQL statements executed for `text`.
+#[cfg(feature = "test-helpers")]
+pub fn song_search_sql_for(text: &str) -> Vec<&'static str> {
+    song_candidate_queries(&Typed::of(text))
+        .into_iter()
+        .map(|q| match q {
+            SongCandidateQuery::ShortFts => SQL_SONG_SHORT_FTS_SCAN,
+            SongCandidateQuery::Prefix(..) => SQL_SONG_PREFIX_RANGE,
+            SongCandidateQuery::Fts(..) => SQL_SONG_FTS_MATCH,
+        })
+        .collect()
+}
+
+fn resolve_song_tiers(
+    connection: &Connection,
+    candidates: &mut [(i64, Tier, String)],
+    kept_map: &mut HashMap<i64, Kept>,
+    limit: usize,
+) -> Result<(), Error> {
+    candidates.sort_by_key(|(_, tier, _)| *tier);
+    let mut rest = &*candidates;
     while let Some((_, tier, _)) = rest.first() {
         let end = rest.partition_point(|(_, each, _)| each == tier);
         let (these, after) = rest.split_at(end);
@@ -398,38 +460,80 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
             let Some(&(recording, loose)) = live.get(key) else {
                 continue;
             };
-            let better = by_recording
+            let better = kept_map
                 .get(&recording)
                 .is_none_or(|kept| (*tier, loose, *key) < (kept.tier, kept.loose, kept.key));
             if better {
-                by_recording.insert(
-                    recording,
-                    Kept {
-                        tier: *tier,
-                        loose,
-                        key: *key,
-                        title: title.clone(),
-                    },
-                );
+                let kept = Kept {
+                    tier: *tier,
+                    loose,
+                    key: *key,
+                    title: title.clone(),
+                };
+                kept_map.insert(recording, kept);
             }
         }
-        if by_recording.len() >= limit {
+        if kept_map.len() >= limit {
             break;
         }
     }
+    Ok(())
+}
+
+fn collect_song_candidates(
+    connection: &Connection,
+    query: &SongCandidateQuery,
+    typed: &Typed,
+    seen: &mut HashSet<i64>,
+    titled: &mut Vec<(i64, Tier, String)>,
+) -> Result<(), Error> {
+    let mut stmt = match query {
+        SongCandidateQuery::ShortFts => connection.prepare_cached(SQL_SONG_SHORT_FTS_SCAN)?,
+        SongCandidateQuery::Prefix(..) => connection.prepare_cached(SQL_SONG_PREFIX_RANGE)?,
+        SongCandidateQuery::Fts(..) => connection.prepare_cached(SQL_SONG_FTS_MATCH)?,
+    };
+    let mut rows = match query {
+        SongCandidateQuery::ShortFts => stmt.query([])?,
+        SongCandidateQuery::Prefix(lo, hi) => stmt.query((lo, hi))?,
+        SongCandidateQuery::Fts(expr) => stmt.query([expr])?,
+    };
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        if seen.insert(id)
+            && let title = text(row.get_ref(1)?)
+            && let Some(tier) = typed.tier(title)
+        {
+            titled.push((id, tier, title.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked, Error> {
+    // Narrow candidates via `track_title` range / `search_text` FTS5 index,
+    // then rank with Rust tiers without scanning `track`.
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut titled = Vec::new();
+    let mut by_recording: HashMap<i64, Kept> = HashMap::new();
+    for query in &song_candidate_queries(typed) {
+        collect_song_candidates(connection, query, typed, &mut seen, &mut titled)?;
+    }
+    resolve_song_tiers(connection, &mut titled, &mut by_recording, limit)?;
+
+    // A tier at a time, until there are enough: the live appearances, by
+    // their recording. A song on several records is listed once: on a
+    // record rather than loose, and then the first that came into the
+    // library.
     let mut found: Vec<Found> = by_recording
         .values()
-        .map(|kept| Found {
-            key: kept.key,
-            tier: kept.tier,
-            filed: fold::sort_text(&kept.title, None),
+        .map(|k| Found {
+            key: k.key,
+            tier: k.tier,
+            filed: fold::sort_text(&k.title, None),
             plays: 0,
         })
         .collect();
-    let pairs: Vec<(i64, i64)> = by_recording
-        .iter()
-        .map(|(recording, kept)| (kept.key, *recording))
-        .collect();
+    let pairs: Vec<(i64, i64)> = by_recording.iter().map(|(&r, k)| (k.key, r)).collect();
     add_plays(connection, &mut found, pairs)?;
     Ok(rank(found, limit))
 }
@@ -442,31 +546,16 @@ fn live_songs(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, (i64
         live.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
         Ok(())
     };
-    let columns = concat!(
-        "SELECT ta.id, coalesce(sr.successor_id, ta.recording_id), ta.release_id IS NULL
+    let columns = "SELECT ta.id, coalesce(sr.successor_id, ta.recording_id), ta.release_id IS NULL
          FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-         WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = ta.id) AND ",
-        reached!("ta")
-    );
-    // A long list is most of the table, which one pass reads faster.
-    if keys.len() > 4 * CHUNK {
-        let wanted: HashSet<i64> = keys.iter().copied().collect();
-        let mut statement = connection.prepare(columns)?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            if wanted.contains(&row.get(0)?) {
-                each(row)?;
-            }
-        }
-    } else {
-        for_each_in(
-            connection,
-            &format!("{columns} AND ta.id IN ({{}})"),
-            keys,
-            &mut each,
-        )?;
-    }
+         WHERE ta.filed_title IS NOT NULL";
+    for_each_in(
+        connection,
+        &format!("{columns} AND ta.id IN ({{}})"),
+        keys,
+        &mut each,
+    )?;
     Ok(live)
 }
 
@@ -476,6 +565,24 @@ impl Catalog {
     pub fn search(&self, text: &str, limit: usize) -> Result<SearchResults, Error> {
         let typed = Typed::of(text);
         self.read_snapshot(move |connection| search(connection, &typed, limit))
+    }
+
+    /// Runs [`Catalog::search`] directly against any `library.db` or `catalog.db`
+    /// replica connection.
+    pub fn search_connection(
+        connection: &Connection,
+        text: &str,
+        limit: usize,
+    ) -> Result<SearchResults, Error> {
+        let typed = Typed::of(text);
+        if connection.is_autocommit() {
+            let tx = rusqlite::Transaction::new_unchecked(
+                connection,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            return search(&tx, &typed, limit);
+        }
+        search(connection, &typed, limit)
     }
 }
 
@@ -520,7 +627,7 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
     let mut covers: HashMap<i64, Id> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT ta.id, p.public_id FROM track ta
+        "SELECT ta.id, p.public_uuid FROM track ta
          JOIN release r ON r.id = ta.release_id
          JOIN image p ON p.id = r.display_image_id
          WHERE ta.id IN ({})",
@@ -578,8 +685,8 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE listener(id); INSERT INTO listener VALUES(1);
-            CREATE TABLE play_event(listener_id, recording_id, counts, excluded);
-            INSERT INTO play_event VALUES(1, 7, 1, 0);",
+            CREATE TABLE listener_recording_state(listener_id, recording_id, plays);
+            INSERT INTO listener_recording_state VALUES(1, 7, 1);",
         )
         .unwrap();
         let mut matches: Vec<_> = [1, 2]

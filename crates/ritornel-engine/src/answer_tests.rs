@@ -88,7 +88,8 @@ fn undo(rig: &Rig, byte: u8, answers: Vec<Id>) -> Result<(), Error> {
 /// the artist keys.
 fn reachable(rig: &Rig) -> Vec<String> {
     let mut shown = rig.rows(
-        "SELECT si.provider_key, hex(r.public_id), hex(ta.public_id), hex(rel.public_id), hex(g.public_id),
+        "SELECT si.provider_key, hex(r.public_uuid), hex(ta.public_uuid),
+                hex(rel.public_uuid), hex(g.public_uuid),
                 ta.display_title, ta.display_disc_number, ta.display_track_number, rel.display_title,
                 g.display_primary_type, g.display_first_year,
                 NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id),
@@ -104,7 +105,8 @@ fn reachable(rig: &Rig) -> Vec<String> {
          ORDER BY si.provider_key",
     );
     shown.extend(rig.rows(
-        "SELECT key_kind, key_value, hex(a.public_id) FROM artist_key k JOIN artist a ON a.id = k.artist_id
+        "SELECT key_kind, key_value, hex(a.public_uuid)
+         FROM artist_key k JOIN artist a ON a.id = k.artist_id
          ORDER BY key_kind, key_value",
     ));
     shown
@@ -388,7 +390,7 @@ fn a_queued_song_from_the_bonus_disc_still_leads_to_its_file_after_the_join_and_
     let rig = album();
     // The bonus disc's first song, by the appearance a queue would name.
     let queued = rig.one(
-        "SELECT hex(ta.public_id) FROM source_item si
+        "SELECT hex(ta.public_uuid) FROM source_item si
          JOIN placement a ON a.source_item_id = si.id
          JOIN track ta ON ta.id = a.track_id
          WHERE si.provider_key LIKE '%Glass Harbour%'",
@@ -402,7 +404,7 @@ fn a_queued_song_from_the_bonus_disc_still_leads_to_its_file_after_the_join_and_
              JOIN track ta ON ta.id = coalesce(sq.successor_id, q.id)
              JOIN placement a ON a.track_id = ta.id
              JOIN source_item si ON si.id = a.source_item_id
-             WHERE hex(q.public_id) = '{queued}'"
+             WHERE hex(q.public_uuid) = '{queued}'"
         ))
     };
     let file = plays(&rig);
@@ -1126,7 +1128,7 @@ fn a_yes_undone_from_a_batch_takes_its_part_of_the_albums_join_and_a_retag_stays
     edit_each(&rig, "release_group", "primary_type", &["ep", "single"]);
     let group_of = |rig: &Rig, folder: &str| {
         rig.one(&format!(
-            "SELECT hex(g.public_id) FROM source_item si
+            "SELECT hex(g.public_uuid) FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
              JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
@@ -1282,7 +1284,7 @@ fn decline(rig: &Rig, byte: u8, proposal: &Confirmation, stop_asking: bool) -> V
 fn release_ids(rig: &Rig) -> (Id, Id) {
     let of = |folder: &str| -> Id {
         let hex = rig.one(&format!(
-            "SELECT hex(rel.public_id) FROM source_item si
+            "SELECT hex(rel.public_uuid) FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
              JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
@@ -1487,18 +1489,17 @@ fn a_spotify_stream_of_the_bonus_disc_follows_a_yes_and_its_undo() {
     // ID, and the record it was heard from.
     let played = |rig: &Rig| {
         rig.rows(
-            "SELECT hex(r.public_id), hex(ta.public_id), hex(g.public_id) FROM play_event pe
+            "SELECT hex(r.public_uuid), hex(ta.public_uuid), hex(g.public_uuid) FROM play_event pe
              JOIN source_item si ON si.id = pe.source_item_id AND si.item_kind = 'spotify_track'
              JOIN recording r ON r.id = pe.recording_id
              JOIN track ta ON ta.id = pe.track_id
-             JOIN play_event_album pa ON pa.play_event_id = pe.id
-             JOIN heard_album h ON h.id = pa.heard_album_id
+             JOIN heard_album h ON h.id = pe.heard_album_id
              JOIN release_group g ON g.id = h.release_group_id",
         )
     };
     let file = |rig: &Rig, release: &str, disc: i64| {
         rig.rows(&format!(
-            "SELECT hex(r.public_id), hex(ta.public_id), hex(g.public_id) FROM source_item si
+            "SELECT hex(r.public_uuid), hex(ta.public_uuid), hex(g.public_uuid) FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
              JOIN recording r ON r.id = a.recording_id
              JOIN track ta ON ta.id = a.track_id
@@ -1534,7 +1535,7 @@ fn a_bonus_disc_a_scrobble_is_bound_to_is_led_to_where_its_files_went_and_back()
     // end of their redirects, by public ID.
     let heard = |rig: &Rig| {
         rig.rows(
-            "SELECT hex(r.public_id), hex(ta.public_id), hex(rel.public_id)
+            "SELECT hex(r.public_uuid), hex(ta.public_uuid), hex(rel.public_uuid)
              FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
              LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
@@ -1549,7 +1550,7 @@ fn a_bonus_disc_a_scrobble_is_bound_to_is_led_to_where_its_files_went_and_back()
     // The song its play counts for, as the play holds it.
     let played = |rig: &Rig| {
         rig.rows(
-            "SELECT hex(r.public_id), hex(ta.public_id) FROM play_event pe
+            "SELECT hex(r.public_uuid), hex(ta.public_uuid) FROM play_event pe
              JOIN recording r ON r.id = pe.recording_id
              JOIN track ta ON ta.id = pe.track_id",
         )
@@ -1574,7 +1575,7 @@ fn a_bonus_disc_a_scrobble_is_bound_to_is_led_to_where_its_files_went_and_back()
     let joined = heard(&rig);
     assert_ne!(joined, was);
     let file_now = rig.rows(
-        "SELECT hex(r.public_id), hex(ta.public_id), hex(rel.public_id)
+        "SELECT hex(r.public_uuid), hex(ta.public_uuid), hex(rel.public_uuid)
          FROM source_item si
          JOIN placement a ON a.source_item_id = si.id
          JOIN recording r ON r.id = a.recording_id
@@ -1637,7 +1638,7 @@ fn album_and_its_tagged_live_release() -> Rig {
 fn undoing_one_answer_of_a_batch_leaves_the_group_the_other_and_a_tagged_release_share() {
     let group_of = |rig: &Rig, folder: &str| {
         rig.one(&format!(
-            "SELECT hex(g.public_id) FROM source_item si
+            "SELECT hex(g.public_uuid) FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
              JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
@@ -2217,7 +2218,7 @@ fn an_edition_said_first_in_a_batch_and_undone_alone_gives_its_discs_their_relea
     // Each file's appearance and release, by public ID.
     let ids = |rig: &Rig| {
         rig.rows(
-            "SELECT si.provider_key, hex(ta.public_id), hex(rel.public_id) FROM source_item si
+            "SELECT si.provider_key, hex(ta.public_uuid), hex(rel.public_uuid) FROM source_item si
              JOIN placement a ON a.source_item_id = si.id
              JOIN track ta ON ta.id = a.track_id
              JOIN release rel ON rel.id = ta.release_id
@@ -2350,7 +2351,7 @@ fn list_key_follows_entity_successor_for_albums_and_songs() {
         .library
         .read(|conn| {
             Ok(conn.query_row(
-                "SELECT rel.public_id, ta.public_id
+                "SELECT rel.public_uuid, ta.public_uuid
                  FROM source_item si
                  JOIN placement a ON a.source_item_id = si.id
                  JOIN track ta ON ta.id = a.track_id
@@ -2402,7 +2403,7 @@ fn list_key_follows_entity_successor_for_albums_and_songs() {
                 |r| r.get(0),
             )?;
             let old_g: [u8; 16] = conn.query_row(
-                "SELECT g.public_id FROM release_group g
+                "SELECT g.public_uuid FROM release_group g
                  JOIN entity_successor s ON s.entity_id = g.id
                  WHERE s.successor_id = ?1 LIMIT 1",
                 [main_g],
@@ -2500,7 +2501,7 @@ fn undo_after_migration_15_reclaims_release_group_uuid() {
         store
             .read(move |c| {
                 Ok(c.query_row(
-                    "SELECT g.public_id
+                    "SELECT g.public_uuid
                      FROM placement a
                      JOIN track ta ON ta.id = a.track_id
                      JOIN release rel ON rel.id = ta.release_id
@@ -2604,7 +2605,7 @@ fn undo_overlapping_answers_after_migration_15_reclaims_release_group_uuid() {
         store
             .read(move |c| {
                 Ok(c.query_row(
-                    "SELECT g.public_id
+                    "SELECT g.public_uuid
                      FROM placement a
                      JOIN track ta ON ta.id = a.track_id
                      JOIN release rel ON rel.id = ta.release_id

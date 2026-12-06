@@ -121,7 +121,7 @@ fn tables_without_rev(connection: &Connection) -> Vec<String> {
     names(
         connection,
         "SELECT t.name FROM pragma_table_list AS t
-         WHERE t.schema = 'main' AND t.type = 'table' AND t.name NOT LIKE 'sqlite_%'
+         WHERE t.schema = 'main' AND t.type = 'table' AND t.name NOT GLOB 'sqlite_*'
            AND t.name <> 'schema_migration'
            AND NOT EXISTS (
              SELECT 1 FROM pragma_table_info(t.name) AS c
@@ -206,4 +206,579 @@ fn the_search_index_finds_a_substring_whatever_its_case_and_accents() {
         assert_eq!(rows.len(), found, "{query}");
         assert!(rows.iter().all(|row| *row == 7), "{query}");
     }
+}
+
+#[test]
+fn replica_schema_matches_the_committed_snapshot() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(ritornel_store::REPLICA_SCHEMA).unwrap();
+    let base_tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema
+             WHERE type = 'table'
+               AND name NOT GLOB 'sqlite_*'
+               AND name NOT GLOB 'search_text*'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(base_tables, 16);
+    let views: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'view'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(views, 0);
+    assert_eq!(tables_without_rev(&conn), vec!["artist_image", "listener"]);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/replica.sql");
+    let committed = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(committed.trim(), ritornel_store::REPLICA_SCHEMA.trim());
+
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_schema
+             WHERE type = 'table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'search_text*'
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        tables,
+        vec![
+            "album_play_totals",
+            "artist",
+            "artist_credit",
+            "artist_credit_name",
+            "artist_image",
+            "artist_tile_shelf",
+            "entity",
+            "entity_successor",
+            "image",
+            "library_meta",
+            "listener",
+            "listener_recording_state",
+            "recording",
+            "release",
+            "release_group",
+            "track",
+        ]
+    );
+}
+
+#[test]
+fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursive_triggers() {
+    use ritornel_store::rusqlite::OpenFlags;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+
+    let mut srv = ritornel_store::sqlite::Location::memory()
+        .open(flags)
+        .unwrap();
+    assert_eq!(
+        srv.query_row("PRAGMA recursive_triggers", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    migrate::run(&mut srv, migrate::SERVER, &FixedClock::at(0)).unwrap();
+
+    let mut lib = ritornel_store::sqlite::Location::memory()
+        .open(flags)
+        .unwrap();
+    assert_eq!(
+        lib.query_row("PRAGMA recursive_triggers", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    migrate::run(&mut lib, migrate::LIBRARY, &FixedClock::at(0)).unwrap();
+
+    // Minimal valid dependency graph across all 14 library durable_immutable tables.
+    lib.execute_batch(
+        "INSERT INTO library_revision (rev, committed_at_ms, method) VALUES (1, 100, 'test');
+         INSERT INTO server (id, public_uuid, name, created_at_ms, rev)
+           VALUES (1, randomblob(16), 'hub', 100, 1);
+         INSERT INTO source (id, role, public_uuid, server_id, name, kind, created_at_ms, rev)
+           VALUES (1, 'root', randomblob(16), 1, 'root', 'master', 100, 1);
+         INSERT INTO source_item
+           (id, public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+           VALUES (1, randomblob(16), 1, 'file', 'a.flac', 100, 1);
+         INSERT INTO source_item_revision
+           (id, source_item_id, revision_no, observed_at_ms, payload_hash, payload_zstd, rev)
+           VALUES (1, 1, 1, 100, zeroblob(32), X'28B52FFD', 1);
+         INSERT INTO lookup_response
+           (id, catalogue, request_kind, request_key, includes, status, body_zstd, body_hash,
+            received_at_ms, rev)
+           VALUES (1, 'musicbrainz', 'release', 'k', '', 200, X'28B52FFD', zeroblob(32), 100, 1);
+         INSERT INTO entity (id, kind, public_uuid, rev) VALUES (1, 'recording', randomblob(16), 1);
+         INSERT INTO entity (id, kind, public_uuid, rev) VALUES (2, 'track', randomblob(16), 1);
+         INSERT INTO entity_origin_memory (entity_id, source_item_id, rev) VALUES (1, 1, 1);
+         INSERT INTO curation_decision
+           (id, public_uuid, kind, decision_origin, record, decided_at_ms, rev)
+           VALUES (1, randomblob(16), 'metadata_edit', 'rule', '{}', 100, 1);
+         INSERT INTO listener (id, public_uuid, name, zone_periods_json, rev)
+           VALUES (1, randomblob(16), 'me', '[]', 1);
+         INSERT INTO history_endpoint
+           (id, public_uuid, kind, server_id, name, player_uuid, rev)
+           VALUES (1, randomblob(16), 'player', 1, 'p', randomblob(16), 1),
+                  (2, randomblob(16), 'device_log', 1, 'd', NULL, 1);
+         INSERT INTO history_observation
+           (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record,
+            ingested_at_revision, rev)
+           VALUES (1, randomblob(16), 1, X'01', 'capture', 1, 1, 100, 100, 'none', 100, 1, '{}',
+                   1, 1);
+         INSERT INTO history_observation
+           (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record,
+            ingested_at_revision, rev)
+           VALUES (2, randomblob(16), 1, X'02', 'correction', NULL, 1, 100, 100, 'none', NULL, 1,
+                   '{}', 1, 1);
+         INSERT INTO history_observation
+           (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record,
+            ingested_at_revision, rev)
+           VALUES (3, randomblob(16), 1, X'03', 'stream_import', 1, 1, 100, 100, 'none', 100, 1,
+                   '{}', 1, 1);
+         INSERT INTO history_observation_raw
+           (observation_id, raw_zstd, rev) VALUES (1, X'28B52FFD', 1);
+         INSERT INTO history_adjustment
+           (observation_id, verb, rev) VALUES (2, 'exclude', 1);
+         INSERT INTO history_adjustment_target
+           (adjustment_id, target_observation_id, rev) VALUES (2, 1, 1);
+         INSERT INTO import_run
+           (id, public_uuid, endpoint_id, applied_by_server_id, reader, records_hash,
+            streams, new_streams, state, applied_at_ms, created_at_ms, rev)
+           VALUES (1, randomblob(16), 1, 1, 'ritornelctl', zeroblob(32), 1, 1, 'applied',
+                   100, 100, 1);
+         INSERT INTO import_run_stream
+           (run_id, observation_id, rev) VALUES (1, 3, 1);
+         INSERT INTO recording (id, public_uuid, rev) VALUES (1, randomblob(16), 1);
+         INSERT INTO track (id, public_uuid, recording_id, rev)
+           VALUES (2, randomblob(16), 1, 1);
+         INSERT INTO listener_rating
+           (id, listener_id, recording_id, kind, value, cleared, actor_kind, rated_at_ms, rev)
+           VALUES (1, 1, 1, 'rating', 80, 0, 'person', 100, 1);
+         INSERT INTO device
+           (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
+            id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
+            log_clock, created_at_ms, rev)
+           VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'ipod', 'new', 2, '{}',
+                   0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 1);
+         INSERT INTO device_epoch
+           (id, device_id, number, root_uuid, started_at_ms, rev)
+           VALUES (1, 1, 1, randomblob(16), 100, 1);
+         INSERT INTO device_read
+           (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+            file_hash, file_bytes, read_at_ms, host_server_id, rev)
+           VALUES (1, 'log', 2, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
+                   100, 1, 1);
+         INSERT INTO device_object
+           (id, device_id, epoch_id, track_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash,
+            written_at_ms, rev)
+           VALUES (1, 1, 1, 2, 1, 1, 'a.flac', zeroblob(32), 100, zeroblob(32), zeroblob(32),
+                   100, 1);
+         INSERT INTO device_counter_snapshot
+           (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
+            play_count, rating, rev)
+           VALUES (1, 2, NULL, 1, 'a.flac', 'written', 100, 1, 0, 1);",
+    )
+    .unwrap();
+
+    let server_checks: [(&str, &str, &str, &str); 1] = [(
+        "schema_migration",
+        "UPDATE schema_migration SET name = 'x'",
+        "DELETE FROM schema_migration",
+        "INSERT OR REPLACE INTO schema_migration (version, name, applied_at_ms, checksum)
+         VALUES (1, 'x', 0, zeroblob(32))",
+    )];
+    let library_checks: [(&str, &str, &str, &str); 14] = [
+        (
+            "schema_migration",
+            "UPDATE schema_migration SET name = 'x'",
+            "DELETE FROM schema_migration",
+            "INSERT OR REPLACE INTO schema_migration (version, name, applied_at_ms, checksum)
+             VALUES (1, 'x', 0, zeroblob(32))",
+        ),
+        (
+            "source_item_revision",
+            "UPDATE source_item_revision SET rev = 99 WHERE id = 1",
+            "DELETE FROM source_item_revision WHERE id = 1",
+            "INSERT OR REPLACE INTO source_item_revision
+               (id, source_item_id, revision_no, observed_at_ms, payload_hash, payload_zstd, rev)
+             VALUES (1, 1, 1, 200, zeroblob(32), X'28B52FFD', 99)",
+        ),
+        (
+            "lookup_response",
+            "UPDATE lookup_response SET rev = 99 WHERE id = 1",
+            "DELETE FROM lookup_response WHERE id = 1",
+            "INSERT OR REPLACE INTO lookup_response
+               (id, catalogue, request_kind, request_key, includes, status, body_zstd, body_hash,
+                received_at_ms, rev)
+             VALUES (1, 'musicbrainz', 'release', 'k', '', 200, X'28B52FFD',
+                     zeroblob(32), 200, 99)",
+        ),
+        (
+            "entity",
+            "UPDATE entity SET rev = 99 WHERE id = 1",
+            "DELETE FROM entity WHERE id = 1",
+            "INSERT OR REPLACE INTO entity (id, kind, public_uuid, rev)
+             VALUES (1, 'recording', randomblob(16), 99)",
+        ),
+        (
+            "entity_origin_memory",
+            "UPDATE entity_origin_memory SET rev = 99 WHERE entity_id = 1",
+            "DELETE FROM entity_origin_memory WHERE entity_id = 1",
+            "INSERT OR REPLACE INTO entity_origin_memory (entity_id, source_item_id, rev)
+             VALUES (1, 1, 99)",
+        ),
+        (
+            "curation_decision",
+            "UPDATE curation_decision SET rev = 99 WHERE id = 1",
+            "DELETE FROM curation_decision WHERE id = 1",
+            "INSERT OR REPLACE INTO curation_decision
+               (id, public_uuid, kind, decision_origin, record, decided_at_ms, rev)
+             VALUES (1, randomblob(16), 'metadata_edit', 'rule', '{}', 200, 99)",
+        ),
+        (
+            "history_observation",
+            "UPDATE history_observation SET rev = 99 WHERE id = 1",
+            "DELETE FROM history_observation WHERE id = 1",
+            "INSERT OR REPLACE INTO history_observation
+               (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                captured_at_ms, received_at_ms, zone_basis, played_at_ms,
+                record_version, record, ingested_at_revision, rev)
+             VALUES (1, randomblob(16), 1, X'01', 'capture', 1, 1, 200, 200, 'none', 200, 1, '{}',
+                     99, 99)",
+        ),
+        (
+            "history_observation_raw",
+            "UPDATE history_observation_raw SET rev = 99 WHERE observation_id = 1",
+            "DELETE FROM history_observation_raw WHERE observation_id = 1",
+            "INSERT OR REPLACE INTO history_observation_raw (observation_id, raw_zstd, rev)
+             VALUES (1, X'28B52FFD', 99)",
+        ),
+        (
+            "history_adjustment",
+            "UPDATE history_adjustment SET rev = 99 WHERE observation_id = 2",
+            "DELETE FROM history_adjustment WHERE observation_id = 2",
+            "INSERT OR REPLACE INTO history_adjustment (observation_id, verb, rev)
+             VALUES (2, 'exclude', 99)",
+        ),
+        (
+            "history_adjustment_target",
+            "UPDATE history_adjustment_target SET rev = 99 WHERE adjustment_id = 2",
+            "DELETE FROM history_adjustment_target WHERE adjustment_id = 2",
+            "INSERT OR REPLACE INTO history_adjustment_target
+               (adjustment_id, target_observation_id, rev)
+             VALUES (2, 1, 99)",
+        ),
+        (
+            "import_run_stream",
+            "UPDATE import_run_stream SET rev = 99 WHERE run_id = 1",
+            "DELETE FROM import_run_stream WHERE run_id = 1",
+            "INSERT OR REPLACE INTO import_run_stream (run_id, observation_id, rev)
+             VALUES (1, 3, 99)",
+        ),
+        (
+            "listener_rating",
+            "UPDATE listener_rating SET rev = 99 WHERE id = 1",
+            "DELETE FROM listener_rating WHERE id = 1",
+            "INSERT OR REPLACE INTO listener_rating
+               (id, listener_id, recording_id, kind, value, cleared, actor_kind, rated_at_ms, rev)
+             VALUES (1, 1, 1, 'rating', 60, 0, 'person', 200, 99)",
+        ),
+        (
+            "device_read",
+            "UPDATE device_read SET rev = 99 WHERE id = 1",
+            "DELETE FROM device_read WHERE id = 1",
+            "INSERT OR REPLACE INTO device_read
+               (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+                file_hash, file_bytes, read_at_ms, host_server_id, rev)
+             VALUES (1, 'log', 2, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
+                     200, 1, 99)",
+        ),
+        (
+            "device_counter_snapshot",
+            "UPDATE device_counter_snapshot SET rev = 99 WHERE id = 1",
+            "DELETE FROM device_counter_snapshot WHERE id = 1",
+            "INSERT OR REPLACE INTO device_counter_snapshot
+               (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
+                play_count, rating, rev)
+             VALUES (1, 2, NULL, 1, 'a.flac', 'written', 200, 2, 0, 99)",
+        ),
+    ];
+
+    let mut checked = 0usize;
+    let assert_immutable = |scope: &str, table: &str, op: &str, res: rusqlite::Result<()>| {
+        let msg = res
+            .expect_err(&format!("{scope}.{table} {op} should fail"))
+            .to_string();
+        assert!(
+            msg.contains("immutable") || msg.contains("append-only"),
+            "{scope}.{table} {op} failed for unexpected reason: {msg}"
+        );
+    };
+    for (table, upd, del, rep) in server_checks {
+        for (op, sql) in [("UPDATE", upd), ("DELETE", del), ("REPLACE", rep)] {
+            assert_immutable("server", table, op, srv.execute_batch(sql));
+            checked += 1;
+        }
+    }
+    for (table, upd, del, rep) in library_checks {
+        for (op, sql) in [("UPDATE", upd), ("DELETE", del), ("REPLACE", rep)] {
+            assert_immutable("library", table, op, lib.execute_batch(sql));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 45);
+}
+
+fn seed_device_fixture(lib: &rusqlite::Connection) {
+    lib.execute_batch("PRAGMA recursive_triggers = ON;")
+        .unwrap();
+    lib.execute_batch(
+        "INSERT INTO library_revision (rev, committed_at_ms, method) VALUES (1, 100, 'test');
+         INSERT INTO server (id, public_uuid, name, created_at_ms, rev)
+           VALUES (1, randomblob(16), 'hub', 100, 1);
+         INSERT INTO source (id, role, public_uuid, server_id, name, kind, created_at_ms, rev)
+           VALUES (1, 'root', randomblob(16), 1, 'root', 'master', 100, 1);
+         INSERT INTO source_item
+           (id, public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+           VALUES (1, randomblob(16), 1, 'file', 'a.flac', 100, 1),
+                  (2, randomblob(16), 1, 'file', 'b.flac', 100, 1);
+         INSERT INTO source_item_revision
+           (id, source_item_id, revision_no, observed_at_ms, payload_hash, payload_zstd, rev)
+           VALUES (1, 1, 1, 100, zeroblob(32), X'28B52FFD', 1);
+         INSERT INTO listener (id, public_uuid, name, zone_periods_json, rev)
+           VALUES (1, randomblob(16), 'me', '[]', 1);
+         INSERT INTO history_endpoint
+           (id, public_uuid, kind, name, rev)
+           VALUES (1, randomblob(16), 'device_log', 'ipod', 1),
+                  (2, randomblob(16), 'import', 'spotify', 1);
+         INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (1, 'recording', randomblob(16), 1),
+                  (2, 'track', randomblob(16), 1);
+         INSERT INTO recording (id, public_uuid, rev) VALUES (1, randomblob(16), 1);
+         INSERT INTO track (id, public_uuid, recording_id, rev)
+           VALUES (2, randomblob(16), 1, 1);
+         INSERT INTO device
+           (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
+            id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
+            log_clock, created_at_ms, rev)
+           VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'ipod', 'new', 1, '{}',
+                   0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 1);
+         INSERT INTO device_epoch
+           (id, device_id, number, root_uuid, started_at_ms, rev)
+           VALUES (1, 1, 1, randomblob(16), 100, 1);
+         INSERT INTO device_read
+           (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+            file_hash, file_bytes, read_at_ms, host_server_id, rev)
+           VALUES (1, 'log', 1, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
+                   100, 1, 1);
+         INSERT INTO device_object
+           (id, device_id, epoch_id, track_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash,
+            written_at_ms, rev)
+           VALUES (1, 1, 1, 2, 1, 1, 'a.flac', zeroblob(32), 100, zeroblob(32), zeroblob(32),
+                   100, 1);",
+    )
+    .unwrap();
+}
+
+#[test]
+fn device_log_object_source_item_triggers_hold() {
+    let lib = library();
+    seed_device_fixture(&lib);
+
+    // device_log with device_object_id requires non-null matching source_item_id.
+    assert!(
+        lib.execute(
+            "INSERT INTO history_observation
+               (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                captured_at_ms, received_at_ms, zone_basis, device_read_id, device_object_id,
+                record_version, record, ingested_at_revision, rev)
+             VALUES (randomblob(16), 1, X'01', 'device_log', NULL, 1, 100, 100, 'none', 1, 1, 1,
+                     '{}', 1, 1)",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        lib.execute(
+            "INSERT INTO history_observation
+               (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                captured_at_ms, received_at_ms, zone_basis, device_read_id, device_object_id,
+                record_version, record, ingested_at_revision, rev)
+             VALUES (randomblob(16), 1, X'02', 'device_log', 2, 1, 100, 100, 'none', 1, 1, 1,
+                     '{}', 1, 1)",
+            [],
+        )
+        .is_err()
+    );
+    lib.execute(
+        "INSERT INTO history_observation
+           (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, zone_basis, device_read_id, device_object_id,
+            record_version, record, ingested_at_revision, rev)
+         VALUES (randomblob(16), 1, X'03', 'device_log', 1, 1, 100, 100, 'none', 1, 1, 1, '{}',
+                 1, 1)",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn device_endpoint_triggers_hold() {
+    let lib = library();
+    seed_device_fixture(&lib);
+
+    lib.execute(
+        "INSERT INTO history_observation
+           (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, zone_basis, device_read_id, device_object_id,
+            record_version, record, ingested_at_revision, rev)
+         VALUES (randomblob(16), 1, X'03', 'device_log', 1, 1, 100, 100, 'none', 1, 1, 1, '{}',
+                 1, 1)",
+        [],
+    )
+    .unwrap();
+
+    // A device endpoint kind cannot change or be replaced via DELETE+INSERT while a device uses it.
+    assert!(
+        lib.execute(
+            "UPDATE history_endpoint SET kind = 'import' WHERE id = 1",
+            []
+        )
+        .is_err()
+    );
+    assert!(
+        lib.execute(
+            "INSERT OR REPLACE INTO history_endpoint (id, public_uuid, kind, name, rev)
+             VALUES (1, randomblob(16), 'service', 'scrobble', 2)",
+            [],
+        )
+        .is_err()
+    );
+
+    // A device endpoint cannot be reassigned once an observation references its file.
+    lib.execute(
+        "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
+         VALUES (3, randomblob(16), 'device_log', 'ipod2', 1)",
+        [],
+    )
+    .unwrap();
+    let dev_err = lib
+        .execute("UPDATE device SET endpoint_id = 3 WHERE id = 1", [])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        dev_err.contains("endpoint cannot change"),
+        "unexpected device endpoint error: {dev_err}"
+    );
+    let rep_dev_err = lib
+        .execute(
+            "INSERT OR REPLACE INTO device
+               (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
+                id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
+                log_clock, created_at_ms, rev)
+             VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'ipod', 'new', 3, '{}',
+                     0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 2)",
+            [],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        rep_dev_err.contains("endpoint cannot change"),
+        "unexpected device replace error: {rep_dev_err}"
+    );
+    // A device with only a device_counter_snapshot (no history_observation) is also locked.
+    lib.execute_batch(
+        "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
+           VALUES (4, randomblob(16), 'device_log', 'ipod4', 1);
+         INSERT INTO device
+           (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
+            id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
+            log_clock, created_at_ms, rev)
+           VALUES (2, randomblob(16), 'player', 'rockbox', 1, 'ipod2', 'new', 4, '{}',
+                   0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 1);
+         INSERT INTO device_epoch
+           (id, device_id, number, root_uuid, started_at_ms, rev)
+           VALUES (2, 2, 1, randomblob(16), 100, 1);
+         INSERT INTO device_object
+           (id, device_id, epoch_id, track_id, source_item_id, source_revision_id,
+            object_key, projection_key, size_bytes, sampled_hash, file_hash,
+            written_at_ms, rev)
+           VALUES (2, 2, 2, 2, 1, 1, 'b.flac', zeroblob(32), 100, zeroblob(32), zeroblob(32),
+                   100, 1);
+         INSERT INTO device_counter_snapshot
+           (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
+            play_count, rating, rev)
+           VALUES (1, 4, NULL, 2, 'b.flac', 'written', 100, 0, 0, 1);",
+    )
+    .unwrap();
+    let snap_err = lib
+        .execute("UPDATE device SET endpoint_id = 3 WHERE id = 2", [])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        snap_err.contains("endpoint cannot change"),
+        "unexpected device snapshot error: {snap_err}"
+    );
+}
+
+#[test]
+fn import_run_triggers_hold() {
+    let lib = library();
+    seed_device_fixture(&lib);
+
+    // import_run moves only one way: 'applied' -> 'undone', never back.
+    lib.execute(
+        "INSERT INTO import_run
+           (id, public_uuid, endpoint_id, applied_by_server_id, reader, records_hash,
+            streams, new_streams, state, applied_at_ms, created_at_ms, rev)
+         VALUES (1, randomblob(16), 2, 1, 'ritornelctl', zeroblob(32), 1, 1, 'applied',
+                 100, 100, 1)",
+        [],
+    )
+    .unwrap();
+    lib.execute(
+        "UPDATE import_run SET state = 'undone', undone_at_ms = 200, rev = 2 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    assert!(
+        lib.execute(
+            "UPDATE import_run SET state = 'applied', rev = 3 WHERE id = 1",
+            [],
+        )
+        .is_err()
+    );
+    let del_err = lib
+        .execute("DELETE FROM import_run WHERE id = 1", [])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        del_err.contains("immutable"),
+        "unexpected delete error: {del_err}"
+    );
+    let rep_err = lib
+        .execute(
+            "INSERT OR REPLACE INTO import_run
+               (id, public_uuid, endpoint_id, applied_by_server_id, reader, records_hash,
+                streams, new_streams, state, applied_at_ms, created_at_ms, rev)
+             VALUES (1, randomblob(16), 2, 1, 'ritornelctl', zeroblob(32), 1, 1, 'applied',
+                     100, 100, 3)",
+            [],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        rep_err.contains("immutable"),
+        "unexpected replace error: {rep_err}"
+    );
 }

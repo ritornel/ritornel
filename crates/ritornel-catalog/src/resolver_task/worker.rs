@@ -615,18 +615,24 @@ fn run_projection_cycle(
                 let _ = release.recv();
             }
         }
-        let versions_stale = state
-            .shown
-            .versions
-            .as_ref()
-            .is_some_and(|v| *v != versions(policy.version));
+        let meta_stale = state.shown.derived_schema_version
+            != ritornel_store::DERIVED_SCHEMA_VERSION
+            || state.shown.normalizer_version != super::NORMALIZER_VERSION;
+        let versions_stale = meta_stale
+            || state
+                .shown
+                .versions
+                .as_ref()
+                .is_some_and(|v| *v != versions(policy.version));
+        let wipe_display = job.wipe_display
+            || state.shown.derived_schema_version != ritornel_store::DERIVED_SCHEMA_VERSION;
         let behind = db_proj_rev < target_cat_rev;
         let has_unbound = state
             .library
             .items
             .iter()
             .any(|it| !it.retired && it.audio.is_some() && it.current.is_none());
-        if !job.wipe_display
+        if !wipe_display
             && !behind
             && !versions_stale
             && !has_unbound
@@ -643,9 +649,9 @@ fn run_projection_cycle(
             &state.shown,
             policy.version,
             state.pending_facts.clone(),
-            job.wipe_display,
+            wipe_display,
         );
-        if plan.is_empty() && !behind && !job.wipe_display {
+        if plan.is_empty() && !behind && !wipe_display {
             return Ok(None);
         }
         let new_entities = plan.new_entities();

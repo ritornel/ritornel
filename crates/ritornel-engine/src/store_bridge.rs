@@ -176,7 +176,7 @@ impl LibraryStore {
             let (audio, codec, container, gain) = self.read(|db| {
                 let (audio, codec) = db.query_row(
                     "SELECT hash_scheme, audio_hash, codec
-                     FROM audio_asset WHERE public_id = ?1",
+                     FROM audio_asset WHERE public_uuid = ?1",
                     [copy.asset().as_bytes()],
                     |row| {
                         Ok((
@@ -192,7 +192,7 @@ impl LibraryStore {
                     "SELECT si.id, sr.container
                      FROM source_item si
                      JOIN source_item_revision sr ON sr.source_item_id = si.id
-                     WHERE si.public_id = ?1 AND sr.revision_no = ?2",
+                     WHERE si.public_uuid = ?1 AND sr.revision_no = ?2",
                     (copy.source_item().as_bytes(), revision),
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;

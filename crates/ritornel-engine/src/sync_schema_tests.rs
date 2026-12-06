@@ -12,10 +12,10 @@ fn library() -> (Scratch, Connection) {
     let db = Connection::open(path).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db.execute_batch(
-        "INSERT INTO history_endpoint (id, public_id, kind, name, rev)
+        "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
          VALUES (90, zeroblob(16), 'device_log', 'playback.log', 8);
          INSERT INTO device
-           (id, public_id, kind, family, removable, name, setup, endpoint_id, format_json, id3v1,
+           (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json, id3v1,
             layout, music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock,
             created_at_ms, rev)
          VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'Invented player', 'ready', 90, '{}', 0,
@@ -23,7 +23,7 @@ fn library() -> (Scratch, Connection) {
          INSERT INTO device_epoch (id, device_id, number, root_uuid, started_at_ms, rev)
          VALUES (1, 1, 1, randomblob(16), 1, 8);
          INSERT INTO sync_run
-           (id, public_id, device_id, command_uuid, job_uuid, host_server_id, epoch_id,
+           (id, public_uuid, device_id, command_uuid, job_uuid, host_server_id, epoch_id,
              plan_revision,
             library_revision, begin_again, accept_cut, skip_retags, opened_at_ms, rev)
          VALUES (1, randomblob(16), 1, randomblob(16), randomblob(16), 1, 1, 1, 8, 1, 0, 0, 2, 8);
@@ -59,7 +59,7 @@ fn a_target_has_one_open_epoch_and_one_open_run() {
          VALUES (1, 2, randomblob(16), 5, 8)",
     );
     let second = "INSERT INTO sync_run
-           (public_id, device_id, command_uuid, job_uuid, host_server_id, plan_revision,
+           (public_uuid, device_id, command_uuid, job_uuid, host_server_id, plan_revision,
             library_revision, begin_again, accept_cut, skip_retags, opened_at_ms, rev)
          VALUES (randomblob(16), 1, randomblob(16), randomblob(16), 1, 2, 8, 0, 0, 0, 6, 8)";
     refused(&db, second);
@@ -92,7 +92,7 @@ fn nothing_is_asked_of_a_device_before_what_it_may_destroy_and_must_leave_is_wri
         format!(
             "DELETE FROM sync_action;
              INSERT INTO sync_action
-               (public_id, run_id, device_id, ordinal, kind, reason, object_key, expect_old_bytes,
+               (public_uuid, run_id, device_id, ordinal, kind, reason, object_key, expect_old_bytes,
                 expect_old_sampled, expect_new_bytes, expect_new_hash, expect_new_sampled,
                 track_id, source_item_id, source_revision_id, projection_key, bytes, state,
                 detail_json, issued_at_ms, rev)
@@ -219,8 +219,9 @@ fn a_policy_fits_the_kind_of_target_it_is_of() {
     refused(
         &db,
         "INSERT INTO device
-           (public_id, kind, family, removable, name, setup, endpoint_id, format_json, id3v1, layout,
-            music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock, created_at_ms, rev)
+           (public_uuid, kind, family, removable, name, setup, endpoint_id, format_json, id3v1,
+            layout, music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock,
+            created_at_ms, rev)
          VALUES (randomblob(16), 'player', 'rockbox', 1, 'Another', 'new', 1, '{}', 0, 'artist_album',
                  'Music', 'ask', 'nothing', 1, 0, 'local', 1, 8)",
     );
@@ -299,7 +300,7 @@ fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
     open_vocabulary(
         &db,
         "INSERT INTO sync_action
-           (public_id, run_id, device_id, ordinal, kind, reason, bytes, state, detail_json, rev)
+           (public_uuid, run_id, device_id, ordinal, kind, reason, bytes, state, detail_json, rev)
          SELECT randomblob(16), 1, 1, count(*), ?, 'rule', 9, 'planned', '{}', 8
          FROM sync_action",
         &ACTION_KINDS,
@@ -372,7 +373,7 @@ fn a_word_yet_to_come_leaves_what_is_held_of_the_others_in_force() {
     let action = |issued_at: &str, key: &str| {
         format!(
             "INSERT INTO sync_action
-               (public_id, run_id, device_id, ordinal, kind, reason, object_key, bytes, state,
+               (public_uuid, run_id, device_id, ordinal, kind, reason, object_key, bytes, state,
                 detail_json, issued_at_ms, rev)
              VALUES (randomblob(16), 1, 1, 0, 'later', 'rule', {key}, 9, 'issued', '{{}}',
                      {issued_at}, 8)"
@@ -401,7 +402,7 @@ fn an_endpoint_stays_a_device_logs_while_a_target_or_a_read_names_it() {
     // Its name is its own to change, and one nothing names may change kind.
     db.execute_batch(
         "UPDATE history_endpoint SET name = 'renamed', kind = 'device_log' WHERE id = 90;
-         INSERT INTO history_endpoint (id, public_id, kind, name, rev)
+         INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
          VALUES (91, randomblob(16), 'device_log', 'another', 8);
          UPDATE history_endpoint SET kind = 'service' WHERE id = 91;",
     )
@@ -470,19 +471,19 @@ fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind(
     let line = |observation: i64, kind: &str, endpoint: i64, read: &str| {
         format!(
             "INSERT INTO history_observation
-               (id, endpoint_id, external_key, kind, source_item_id, listener_id,
-                captured_at_utc_ms, received_at_utc_ms, zone_basis, device_read_id,
-                record_version, record, rev)
-             VALUES ({observation}, {endpoint}, X'01', '{kind}', 1, 1, 5, 5, 'none', {read}, 1,
-                     '{{}}', 8)"
+               (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                captured_at_ms, received_at_ms, zone_basis, device_read_id,
+                record_version, record, ingested_at_revision, rev)
+             VALUES ({observation}, randomblob(16), {endpoint}, X'01', '{kind}', 1, 1, 5, 5,
+                     'none', {read}, 1, '{{}}', 8, 8)"
         )
     };
     // Only a line names a read, and every line does.
-    refused(&db, &line(900, "import", 90, "1"));
+    refused(&db, &line(900, "scrobble_import", 90, "1"));
     refused(&db, &line(900, "device_log", 90, "NULL"));
     // A line is of the endpoint its read was of.
     db.execute_batch(
-        "INSERT INTO history_endpoint (id, public_id, kind, name, rev)
+        "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
          VALUES (91, randomblob(16), 'device_log', 'another', 8);",
     )
     .unwrap();
@@ -507,7 +508,7 @@ fn library_device_skip_choice_and_last_observed_enforce_schema_invariants() {
     // Composite FK rejects a skip choice referencing another target's device_object.
     db.execute_batch(
         "INSERT INTO device
-           (id, public_id, kind, family, removable, name, setup, format_json, id3v1, layout,
+           (id, public_uuid, kind, family, removable, name, setup, format_json, id3v1, layout,
             music_root, when_full, on_connect, read_plays, scrobble_plays, created_at_ms, rev)
          VALUES (2, randomblob(16), 'player', 'rockbox', 1, 'Other player', 'ready', '{}', 0,
                  'artist_album', 'Music', 'ask', 'nothing', 0, 0, 1, 8);",
@@ -652,30 +653,30 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
     refused(
         &db,
         "INSERT INTO sync_action
-           (public_id, run_id, device_id, ordinal, kind, reason, bytes, state, detail_json, rev)
+           (public_uuid, run_id, device_id, ordinal, kind, reason, bytes, state, detail_json, rev)
          VALUES (randomblob(16), 1, 1, 10, 'retag', 'tags', 0, 'issued', '{}', 9)",
     );
     refused(
         &db,
         "INSERT INTO sync_action
-           (public_id, run_id, device_id, ordinal, kind, reason, bytes, carry_play_count,
+           (public_uuid, run_id, device_id, ordinal, kind, reason, bytes, carry_play_count,
             carry_rating, state, detail_json, rev)
          VALUES (randomblob(16), 1, 1, 11, 'remove', 'not_wanted', 9, 2, 8, 'planned', '{}', 9)",
     );
     refused(
         &db,
         "INSERT INTO sync_action
-           (public_id, run_id, device_id, ordinal, kind, reason, bytes, carry_play_count,
+           (public_uuid, run_id, device_id, ordinal, kind, reason, bytes, carry_play_count,
             carry_rating, state, detail_json, rev)
          VALUES (randomblob(16), 1, 1, 12, 'replace', 'audio', 9, 2, NULL, 'planned', '{}', 9)",
     );
     db.execute_batch(
         "INSERT INTO sync_action
-           (public_id, run_id, device_id, ordinal, kind, reason, bytes, carry_play_count,
+           (public_uuid, run_id, device_id, ordinal, kind, reason, bytes, carry_play_count,
             carry_rating, state, detail_json, rev)
          VALUES (randomblob(16), 1, 1, 11, 'add', 'source', 9, 2, 8, 'planned', '{}', 9);
          INSERT INTO sync_action
-           (public_id, run_id, device_id, ordinal, kind, reason, track_id, source_item_id,
+           (public_uuid, run_id, device_id, ordinal, kind, reason, track_id, source_item_id,
             source_revision_id, object_id, object_key, projection_key, expect_old_bytes,
             expect_old_sampled, bytes, state, issued_at_ms, detail_json, rev)
          VALUES (randomblob(16), 1, 1, 13, 'retag', 'tags',
@@ -717,17 +718,17 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
     let play = |source_item: i64, device_object: &str, device_read: &str| {
         format!(
             "INSERT INTO history_observation
-               (id, endpoint_id, external_key, kind, source_item_id, listener_id,
-                captured_at_utc_ms, received_at_utc_ms, zone_basis, device_read_id,
-                device_object_id, record_version, record, rev)
-             VALUES (950, 90, X'd1d1', 'device_counter', {source_item}, 1, 100, 100, 'none',
-                     {device_read}, {device_object}, 1, '{{}}', 9)"
+               (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                captured_at_ms, received_at_ms, zone_basis, device_read_id,
+                device_object_id, record_version, record, ingested_at_revision, rev)
+             VALUES (950, randomblob(16), 90, X'd1d1', 'device_counter', {source_item}, 1, 100,
+                     100, 'none', {device_read}, {device_object}, 1, '{{}}', 9, 9)"
         )
     };
     // Cross-kind rejections: counter snapshot or counter observation cannot point
     // at a 'log' device_read, nor can a device_log observation point at a 'counter' read.
     db.execute_batch(
-        "INSERT INTO history_endpoint (id, public_id, kind, name, rev)
+        "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
          VALUES (99, randomblob(16), 'device_log', 'other.log', 9);
          INSERT INTO device_read
            (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name,
@@ -778,11 +779,11 @@ fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_coun
     refused(
         &db,
         "INSERT INTO history_observation
-           (id, endpoint_id, external_key, kind, source_item_id, listener_id,
-            captured_at_utc_ms, received_at_utc_ms, zone_basis, device_read_id,
-            device_object_id, record_version, record, rev)
-         VALUES (951, 90, X'd2d2', 'device_log', 1, 1, 100, 100, 'none',
-                 10, 2, 1, '{}', 9)",
+           (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+            captured_at_ms, received_at_ms, zone_basis, device_read_id,
+            device_object_id, record_version, record, ingested_at_revision, rev)
+         VALUES (951, randomblob(16), 90, X'd2d2', 'device_log', 1, 1, 100, 100, 'none',
+                 10, 2, 1, '{}', 9, 9)",
     );
     refused(&db, &play(2, "2", "10"));
     refused(&db, &play(1, "NULL", "10"));

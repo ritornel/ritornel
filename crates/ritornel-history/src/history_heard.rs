@@ -15,7 +15,16 @@ use ritornel_domain::normalize::{album_key, artist_key, artist_spelling};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Error, Id, Today};
-use ritornel_store::{HistoryInputs, REACHED_RELEASE_R};
+use ritornel_store::HistoryInputs;
+
+const REACHED_RELEASE_SQL: &str = "EXISTS (
+  SELECT 1 FROM track y
+  JOIN placement asg ON asg.track_id = y.id
+  JOIN source_item si ON si.id = asg.source_item_id
+  WHERE y.release_id = r.id
+    AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = y.id)
+    AND si.item_kind = 'file' AND si.retired_at_ms IS NULL
+)";
 
 /// The names an import's record gives its play.
 #[derive(serde::Deserialize)]
@@ -56,7 +65,7 @@ pub(crate) fn library_artists(connection: &Connection) -> Result<HashMap<String,
                   JOIN artist_credit_name acn ON acn.artist_credit_id = r.display_artist_credit_id
                   LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
                   WHERE NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
-                    AND {REACHED_RELEASE_R})
+                    AND {REACHED_RELEASE_SQL})
                 OR a.id IN (
                   SELECT coalesce(sx.successor_id, h.artist_id) FROM heard_artist h
                   LEFT JOIN entity_successor sx ON sx.entity_id = h.artist_id
@@ -101,7 +110,7 @@ pub(crate) fn records_of(
          WHERE coalesce(sca.successor_id, acn.artist_id) = ?1
            AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
            AND r.display_title IS NOT NULL
-           AND ({REACHED_RELEASE_R} OR r.release_group_id IN (
+           AND ({REACHED_RELEASE_SQL} OR r.release_group_id IN (
                   SELECT release_group_id FROM heard_album WHERE release_group_id IS NOT NULL))"
     ))?;
     let records = statement
@@ -521,7 +530,7 @@ impl<'c> Linker<'c> {
                 .connection
                 .prepare_cached(
                     "SELECT record FROM history_observation
-                     WHERE id = ?1 AND kind IN ('import', 'stream_import')",
+                     WHERE id = ?1 AND kind IN ('scrobble_import', 'stream_import')",
                 )?
                 .query_row([play.primary], |row| {
                     crate::history_store::record_of(row, 0)
@@ -557,8 +566,8 @@ impl<'c> Linker<'c> {
             self.connection
                 .prepare_cached(
                     "INSERT OR IGNORE INTO play_event_artist
-                       (heard_artist_id, play_event_id, listener_id, counted, local_date,
-                        event_at_utc_ms, spelling, rev)
+                       (heard_artist_id, play_event_id, listener_id, counted, local_date_ymd,
+                        event_at_ms, spelling, rev)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )?
                 .execute((
@@ -575,21 +584,11 @@ impl<'c> Linker<'c> {
         if let Some((row, spelling)) = album {
             self.connection
                 .prepare_cached(
-                    "INSERT INTO play_event_album
-                       (heard_album_id, play_event_id, listener_id, counted, local_date,
-                        event_at_utc_ms, spelling, rev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "UPDATE play_event
+                     SET heard_album_id = ?1, album_spelling = ?2
+                     WHERE id = ?3",
                 )?
-                .execute((
-                    row,
-                    play.event,
-                    play.listener,
-                    play.counted,
-                    play.local_date,
-                    play.at_ms,
-                    spelling,
-                    self.rev,
-                ))?;
+                .execute((row, spelling, play.event))?;
         }
         Ok(())
     }
@@ -606,14 +605,19 @@ impl<'c> Linker<'c> {
                 .query_map([play], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
             self.artists_touched.extend(artists);
-            let albums: Vec<i64> = self
+            let album: Option<i64> = self
                 .connection
-                .prepare_cached(
-                    "DELETE FROM play_event_album WHERE play_event_id = ?1 RETURNING heard_album_id",
-                )?
-                .query_map([play], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            self.albums_touched.extend(albums);
+                .prepare_cached("SELECT heard_album_id FROM play_event WHERE id = ?1")?
+                .query_row([play], |row| row.get(0))?;
+            if let Some(album) = album {
+                self.connection
+                    .prepare_cached(
+                        "UPDATE play_event SET heard_album_id = NULL, album_spelling = NULL
+                         WHERE id = ?1",
+                    )?
+                    .execute([play])?;
+                self.albums_touched.insert(album);
+            }
         }
         Ok(())
     }
@@ -632,7 +636,7 @@ impl<'c> Linker<'c> {
                 .connection
                 .prepare_cached(
                     "DELETE FROM heard_album WHERE id = ?1
-                       AND NOT EXISTS (SELECT 1 FROM play_event_album WHERE heard_album_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM play_event WHERE heard_album_id = ?1)
                      RETURNING heard_artist_id, release_group_id",
                 )?
                 .query_row([album], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -644,10 +648,12 @@ impl<'c> Linker<'c> {
                 self.connection
                     .prepare_cached(
                         "UPDATE heard_album SET name = spelled.spelling, rev = ?2
-                         FROM (SELECT spelling FROM play_event_album
-                               WHERE heard_album_id = ?1 AND spelling IS NOT NULL
-                               GROUP BY spelling
-                               ORDER BY sum(counted) DESC, count(*) DESC, spelling
+                         FROM (SELECT album_spelling AS spelling FROM play_event
+                               WHERE heard_album_id = ?1 AND album_spelling IS NOT NULL
+                               GROUP BY album_spelling
+                               ORDER BY sum(CASE WHEN counts = 1 AND excluded = 0
+                                            THEN 1 ELSE 0 END) DESC,
+                                        count(*) DESC, album_spelling
                                LIMIT 1) spelled
                          WHERE id = ?1 AND name IS NOT spelled.spelling",
                     )?
@@ -723,7 +729,9 @@ impl<'c> Linker<'c> {
 /// Drops every link and row, before every play is derived again.
 pub(crate) fn clear(connection: &Connection) -> Result<(), Error> {
     connection.execute_batch(
-        "DELETE FROM play_event_album; DELETE FROM play_event_artist;
+        "UPDATE play_event SET heard_album_id = NULL, album_spelling = NULL
+         WHERE heard_album_id IS NOT NULL OR album_spelling IS NOT NULL;
+         DELETE FROM play_event_artist;
          DELETE FROM heard_album; DELETE FROM heard_artist;",
     )?;
     Ok(())
@@ -845,13 +853,11 @@ fn bound_plays(connection: &Connection, only: Option<&str>) -> Result<Vec<BoundP
 pub(crate) fn bound_plays_sql(scoped: bool) -> String {
     format!(
         "SELECT pe.id, pe.listener_id, pe.recording_id, pe.track_id, peo.observation_id,
-                pe.counts = 1 AND pe.excluded = 0, pe.local_date, pe.event_at_utc_ms,
+                pe.counts = 1 AND pe.excluded = 0, pe.local_date_ymd, pe.event_at_ms,
                 (SELECT group_concat(h.artist_id) FROM play_event_artist pa
                  JOIN heard_artist h ON h.id = pa.heard_artist_id
                  WHERE pa.play_event_id = pe.id AND h.artist_id IS NOT NULL),
-                (SELECT h.release_group_id FROM play_event_album pa
-                 JOIN heard_album h ON h.id = pa.heard_album_id
-                 WHERE pa.play_event_id = pe.id)
+                (SELECT h.release_group_id FROM heard_album h WHERE h.id = pe.heard_album_id)
          FROM play_event pe
          JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
          WHERE pe.recording_id IS NOT NULL {}",
@@ -867,29 +873,42 @@ pub(crate) fn mend(connection: &Connection, rev: i64) -> Result<(), Error> {
     // Albums first, whose going may leave their artist's name unlinked.
     connection.execute_batch(
         "DELETE FROM heard_album
-         WHERE NOT EXISTS (SELECT 1 FROM play_event_album WHERE heard_album_id = heard_album.id);
+         WHERE NOT EXISTS (SELECT 1 FROM play_event WHERE heard_album_id = heard_album.id);
          DELETE FROM heard_artist
          WHERE NOT EXISTS (SELECT 1 FROM play_event_artist WHERE heard_artist_id = heard_artist.id)
            AND NOT EXISTS (SELECT 1 FROM heard_album WHERE heard_artist_id = heard_artist.id);",
     )?;
-    for (table, links, link) in [
-        ("heard_artist", "play_event_artist", "heard_artist_id"),
-        ("heard_album", "play_event_album", "heard_album_id"),
-    ] {
-        connection
-            .prepare_cached(&format!(
-                "UPDATE {table} SET name = spelled.spelling, rev = ?1
-                 FROM (SELECT {link} AS id, spelling,
-                              row_number() OVER (
-                                PARTITION BY {link}
-                                ORDER BY sum(counted) DESC, count(*) DESC, spelling) AS place
-                       FROM {links} WHERE spelling IS NOT NULL
-                       GROUP BY {link}, spelling) spelled
-                 WHERE spelled.id = {table}.id AND spelled.place = 1
-                   AND {table}.name_key IS NOT NULL AND {table}.name IS NOT spelled.spelling",
-            ))?
-            .execute([rev])?;
-    }
+    connection
+        .prepare_cached(
+            "UPDATE heard_artist SET name = spelled.spelling, rev = ?1
+             FROM (SELECT heard_artist_id AS id, spelling,
+                          row_number() OVER (
+                            PARTITION BY heard_artist_id
+                            ORDER BY sum(counted) DESC, count(*) DESC, spelling) AS place
+                   FROM play_event_artist WHERE spelling IS NOT NULL
+                   GROUP BY heard_artist_id, spelling) spelled
+             WHERE spelled.id = heard_artist.id AND spelled.place = 1
+               AND heard_artist.name_key IS NOT NULL
+               AND heard_artist.name IS NOT spelled.spelling",
+        )?
+        .execute([rev])?;
+    connection
+        .prepare_cached(
+            "UPDATE heard_album SET name = spelled.spelling, rev = ?1
+             FROM (SELECT heard_album_id AS id, album_spelling AS spelling,
+                          row_number() OVER (
+                            PARTITION BY heard_album_id
+                            ORDER BY sum(CASE WHEN counts = 1 AND excluded = 0
+                                         THEN 1 ELSE 0 END) DESC,
+                                     count(*) DESC, album_spelling) AS place
+                   FROM play_event
+                   WHERE heard_album_id IS NOT NULL AND album_spelling IS NOT NULL
+                   GROUP BY heard_album_id, album_spelling) spelled
+             WHERE spelled.id = heard_album.id AND spelled.place = 1
+               AND heard_album.name_key IS NOT NULL
+               AND heard_album.name IS NOT spelled.spelling",
+        )?
+        .execute([rev])?;
     find_names(connection, rev, &mut Catalog::new(connection), None)
 }
 
@@ -919,12 +938,17 @@ fn tallies(
     column: &str,
     today: Today,
 ) -> Result<HashMap<i64, Tally>, Error> {
+    let filter = if table == "play_event" {
+        "counts = 1 AND excluded = 0 AND heard_album_id IS NOT NULL"
+    } else {
+        "counted = 1"
+    };
     let mut statement = connection.prepare(&format!(
         "SELECT {column}, count(*),
-                min(CASE WHEN event_at_utc_ms <= ?2 THEN local_date END),
-                max(CASE WHEN event_at_utc_ms <= ?2 THEN local_date END)
+                min(CASE WHEN event_at_ms <= ?2 THEN local_date_ymd END),
+                max(CASE WHEN event_at_ms <= ?2 THEN local_date_ymd END)
          FROM {table}
-         WHERE listener_id = ?1 AND counted = 1 GROUP BY {column}"
+         WHERE listener_id = ?1 AND {filter} GROUP BY {column}"
     ))?;
     let rows = statement.query_map((listener, today.now_ms), |row| {
         Ok((
@@ -1020,7 +1044,7 @@ fn artists(
         today,
     )?;
     let mut statement = connection.prepare(
-        "SELECT h.id, ca.id, ca.public_id, ca.display_name, h.name_key, h.name
+        "SELECT h.id, ca.id, ca.public_uuid, ca.display_name, h.name_key, h.name
          FROM heard_artist h
          LEFT JOIN entity_successor sa ON sa.entity_id = coalesce(h.artist_id, h.library_artist_id)
          LEFT JOIN artist ca
@@ -1094,13 +1118,7 @@ fn albums(
     params: &HeardListParams,
     today: Today,
 ) -> Result<HeardAlbums, Error> {
-    let tallies = tallies(
-        connection,
-        listener,
-        "play_event_album",
-        "heard_album_id",
-        today,
-    )?;
+    let tallies = tallies(connection, listener, "play_event", "heard_album_id", today)?;
     let mut statement = connection.prepare(
         "SELECT h.id, coalesce(h.release_group_id, h.library_group_id), h.name_key, h.name,
                 ha.name_key, ha.name, ca.display_name
@@ -1143,7 +1161,7 @@ fn albums(
     // The library's records, named as the Albums wall names them, under
     // the first artist of their credit.
     let mut record = connection.prepare_cached(
-        "SELECT rg.public_id, shown.display_title, credit.display_text, first.display_name
+        "SELECT rg.public_uuid, shown.display_title, credit.display_text, first.display_name
          FROM release_group rg
          LEFT JOIN release shown ON shown.id = coalesce(rg.display_release_id,
            (SELECT r.id FROM release r WHERE r.release_group_id = rg.id

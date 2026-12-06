@@ -7,7 +7,7 @@ SELECT role, old_id, coalesce((SELECT max(id) FROM source_instance),0)
     + row_number() OVER (ORDER BY role='pictures', old_id) AS id FROM folders;
 CREATE UNIQUE INDEX temp.folder_lookup ON folder_ids(role,old_id);
 
-CREATE TEMP VIEW expected_source(id,role,public_id,kind,name,server_id,root_id,
+CREATE TEMP VIEW expected_source(id,role,public_uuid,kind,name,server_id,root_id,
                                  manage_tags,manage_layout,created_at_ms,rev) AS
 SELECT i.id,'items',i.public_id,i.kind,i.name,NULL,f.id,0,0,i.created_at_ms,i.rev
 FROM source_instance i LEFT JOIN folder_ids f ON f.role='root' AND f.old_id=i.root_id

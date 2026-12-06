@@ -33,17 +33,17 @@ impl crate::History<'_> {
         self.write(request, move |write| {
             write.mark_non_catalog();
             let connection = write.connection();
-            let found: Option<(i64, [u8; 16])> = connection
+            let found: Option<(i64, i64, [u8; 16])> = connection
                 .query_row(
-                    "SELECT r.id, c.public_id FROM recording r
+                    "SELECT r.id, c.id, c.public_uuid FROM recording r
                      LEFT JOIN entity_successor s ON s.entity_id = r.id
                      JOIN recording c ON c.id = coalesce(s.successor_id, r.id)
-                     WHERE r.public_id = ?1",
+                     WHERE r.public_uuid = ?1",
                     [recording.as_bytes()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            let Some((key, now_id)) = found else {
+            let Some((key, canonical_key, now_id)) = found else {
                 return Err(Error::NotFound("no such recording"));
             };
             let listener: Option<i64> =
@@ -64,6 +64,16 @@ impl crate::History<'_> {
                     write.now_ms(),
                     write.rev(),
                 ],
+            )?;
+            connection.execute(
+                "UPDATE library_meta SET history_input_revision = ?1 WHERE id = 1",
+                [write.rev()],
+            )?;
+            crate::totals::sync_for_recordings(
+                connection,
+                write.rev(),
+                listener,
+                &[canonical_key],
             )?;
             Ok(answer(write.rev(), Id::from_bytes(now_id)))
         })

@@ -54,7 +54,7 @@ pub(crate) fn marks(json: Option<&str>) -> Vec<String> {
 /// whether the record's own credit names the artist: one that does not,
 /// and is there because the artist is credited on a song of it, is a
 /// record they appear on, whatever kind it is.
-pub(crate) fn shelf(primary: Option<RecordType>, marks: &[String], theirs: bool) -> Shelf {
+pub fn shelf(primary: Option<RecordType>, marks: &[String], theirs: bool) -> Shelf {
     if !theirs {
         return Shelf::AppearsOn;
     }

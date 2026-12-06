@@ -23,7 +23,7 @@ fn endpoints(library: &LibraryStore) -> Vec<(String, Id, Id)> {
     library
         .read(|connection| {
             let mut statement = connection.prepare(
-                "SELECT e.name, e.player_uuid, s.public_id FROM history_endpoint e
+                "SELECT e.name, e.player_uuid, s.public_uuid FROM history_endpoint e
                  JOIN server s ON s.id = e.server_id WHERE e.kind = 'player' ORDER BY e.id",
             )?;
             let rows = statement.query_map([], |row| {
@@ -48,7 +48,7 @@ fn rendered(library: &LibraryStore) -> Vec<String> {
                         || coalesce(json_extract(o.record, '$.via'), '-')
                  FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
-                 WHERE o.kind = 'listen'
+                 WHERE o.kind = 'capture'
                  ORDER BY o.id",
             )?;
             let rows = statement.query_map([], |row| row.get(0))?;
@@ -242,7 +242,7 @@ fn a_listen_is_refused_at_another_servers_player_and_taken_where_its_endpoint_is
         );
     }
     assert_eq!(
-        at.count("SELECT count(*) FROM history_observation WHERE kind = 'listen'"),
+        at.count("SELECT count(*) FROM history_observation WHERE kind = 'capture'"),
         1
     );
 }
@@ -349,13 +349,13 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         let after = listens(
             &connection,
             "SELECT id, record, concat_ws('|', played_at_ms, quote(continues_external_key), rev)
-             FROM history_observation WHERE kind = 'listen' ORDER BY id",
+             FROM history_observation WHERE kind = 'capture' ORDER BY id",
         );
         assert_eq!(after, before);
         let said: i64 = connection
             .query_row(
                 "SELECT count(*) FROM history_observation
-                 WHERE kind = 'listen'
+                 WHERE kind = 'capture'
                    AND (json_extract(record, '$.deviceKind') IS NOT NULL
                         OR json_extract(record, '$.via') IS NOT NULL)",
                 [],
@@ -397,14 +397,14 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
     let refused = [
         // A second endpoint of one player, one that names none, and another
         // kind that does.
-        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_uuid)
+        "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev, player_uuid)
          VALUES (randomblob(16), 'player', 1, 'again', 1, (SELECT player_uuid
            FROM history_endpoint WHERE id = 1))",
-        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev)
+        "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev)
          VALUES (randomblob(16), 'player', 1, 'nobody', 1)",
-        "INSERT INTO history_endpoint (public_id, kind, name, rev, player_uuid)
+        "INSERT INTO history_endpoint (public_uuid, kind, name, rev, player_uuid)
          VALUES (randomblob(16), 'service', 'x', 1, randomblob(16))",
-        "INSERT INTO history_endpoint (public_id, kind, server_id, name, rev, player_uuid)
+        "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev, player_uuid)
          VALUES (randomblob(16), 'player', 1, 'short', 1, x'01')",
         // One that stops naming its player, or becomes another kind, and
         // another kind that comes to name one.
@@ -413,7 +413,7 @@ fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
         "UPDATE history_endpoint SET player_uuid = randomblob(16) WHERE id = 3",
         "UPDATE history_endpoint SET kind = 'player', server_id = 1 WHERE id = 3",
         // A listen is still immutable.
-        "UPDATE history_observation SET record = '{}' WHERE kind = 'listen'",
+        "UPDATE history_observation SET record = '{}' WHERE kind = 'capture'",
     ];
     for sql in refused {
         let outcome = store.write(

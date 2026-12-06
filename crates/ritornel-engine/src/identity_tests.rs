@@ -78,7 +78,7 @@ fn straight_after_a_scan_the_dry_run_reports_no_change_and_writes_nothing() {
 fn after_a_retag_the_dry_run_lists_exactly_the_file_that_was_retagged() {
     let mut rig = scanned();
     let copy_recording = rig.one(&format!(
-        "SELECT r.public_id FROM source_item si JOIN recording r ON r.id = si.current_recording_id
+        "SELECT r.public_uuid FROM source_item si JOIN recording r ON r.id = si.current_recording_id
          WHERE si.provider_key = '{COPY}'"
     ));
     // The copy is retagged as another song, and a scan records its new
@@ -345,7 +345,8 @@ const ON_ALBUM: &str = "Moss Arcade/Tin Weather/02 Paper Kites.m4a";
 /// The public ID of the recording a file is bound to, as hex.
 fn recording_of(rig: &Rig, path: &str) -> String {
     rig.one(&format!(
-        "SELECT hex(r.public_id) FROM source_item si JOIN recording r ON r.id = si.current_recording_id
+        "SELECT hex(r.public_uuid)
+         FROM source_item si JOIN recording r ON r.id = si.current_recording_id
          WHERE si.provider_key = '{path}'"
     ))
 }
@@ -474,11 +475,14 @@ fn an_earlier_policy_is_updated_at_the_next_scan() {
     assert_eq!(
         rig.one("SELECT value_json FROM library_setting WHERE key = 'identity.versions'"),
         format!(
-            r#"{{"extractor":{},"resolver":3,"normalizer":{},"catalog":{}}}"#,
+            r#"{{"extractor":{},"resolver":3,"catalog":{}}}"#,
             ritornel_domain::EXTRACTOR_VERSION,
-            ritornel_domain::NORMALIZER_VERSION,
             ritornel_domain::CATALOG_VERSION
         )
+    );
+    assert_eq!(
+        rig.one("SELECT normalizer_version FROM library_meta WHERE id = 1"),
+        ritornel_domain::NORMALIZER_VERSION.to_string()
     );
     // The review listing groups it by that cause.
     let review = rig.library.review().unwrap();
@@ -621,7 +625,7 @@ fn an_artist_no_file_credits_is_keyed_again_when_the_normaliser_changes() {
                 )?;
                 connection.execute(
                     "INSERT INTO artist
-                       (id, public_id, display_name, display_sort_name, match_name, rev)
+                       (id, public_uuid, display_name, display_sort_name, match_name, rev)
                      VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
                     (row, pid.as_bytes(), name, &key, write.rev()),
                 )?;
@@ -642,7 +646,7 @@ fn an_artist_no_file_credits_is_keyed_again_when_the_normaliser_changes() {
             )?;
             connection.execute(
                 "INSERT INTO artist
-                   (id, public_id, display_name, display_sort_name, match_name, rev)
+                   (id, public_uuid, display_name, display_sort_name, match_name, rev)
                  VALUES (906, ?1, 'Salt Harbour', 'Salt Harbour', 'saltharbor', ?2)",
                 (pid_906.as_bytes(), write.rev()),
             )?;
@@ -661,19 +665,9 @@ fn an_artist_no_file_credits_is_keyed_again_when_the_normaliser_changes() {
                          ?2, ?3)",
                 (write.new_id()?.as_bytes(), write.now_ms(), write.rev()),
             )?;
-            let versions: String = connection.query_row(
-                "SELECT value_json FROM library_setting WHERE key = 'identity.versions'",
-                [],
-                |row| row.get(0),
-            )?;
-            let old = versions.replace(
-                &format!("\"normalizer\":{}", ritornel_domain::NORMALIZER_VERSION),
-                "\"normalizer\":1",
-            );
-            assert_ne!(old, versions);
             connection.execute(
-                "UPDATE library_setting SET value_json = ?1 WHERE key = 'identity.versions'",
-                [old],
+                "UPDATE library_meta SET normalizer_version = 1 WHERE id = 1",
+                [],
             )?;
             Ok(String::new())
         })
@@ -741,7 +735,7 @@ fn an_artist_keyed_by_normaliser_2_is_keyed_again_with_its_symbol() {
                 )?;
                 connection.execute(
                     "INSERT INTO artist
-                       (id, public_id, display_name, display_sort_name, match_name, rev)
+                       (id, public_uuid, display_name, display_sort_name, match_name, rev)
                      VALUES (911, ?1, 'Harbour Lights +', 'Harbour Lights +', ?2, ?3)",
                     (pid.as_bytes(), &key, write.rev()),
                 )?;
@@ -751,19 +745,9 @@ fn an_artist_keyed_by_normaliser_2_is_keyed_again_with_its_symbol() {
                      VALUES ('name', ?1, 911, 2, ?2)",
                     (&key, write.rev()),
                 )?;
-                let versions: String = connection.query_row(
-                    "SELECT value_json FROM library_setting WHERE key = 'identity.versions'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let old = versions.replace(
-                    &format!("\"normalizer\":{}", ritornel_domain::NORMALIZER_VERSION),
-                    "\"normalizer\":2",
-                );
-                assert_ne!(old, versions);
                 connection.execute(
-                    "UPDATE library_setting SET value_json = ?1 WHERE key = 'identity.versions'",
-                    [old],
+                    "UPDATE library_meta SET normalizer_version = 2 WHERE id = 1",
+                    [],
                 )?;
                 Ok(String::new())
             },
@@ -986,7 +970,7 @@ fn retagging_an_artists_name_and_mbid_keeps_the_old_artist_row_and_public_id() {
         .library
         .read(|connection| {
             Ok(
-                connection.query_row("SELECT id, public_id FROM artist", [], |row| {
+                connection.query_row("SELECT id, public_uuid FROM artist", [], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })?,
             )
@@ -1045,7 +1029,7 @@ fn retagging_an_artists_name_and_mbid_keeps_the_old_artist_row_and_public_id() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT a.public_id, ak.key_value
+                "SELECT a.public_uuid, ak.key_value
                  FROM artist a
                  JOIN artist_key ak ON ak.artist_id = a.id AND ak.key_kind = 'mbid'
                  WHERE a.id = ?1",
@@ -1268,7 +1252,7 @@ fn rebuild_display_preserves_retired_rows_and_migrates_stale_keys_safely() {
                 )?;
                 c.execute(
                     "INSERT INTO artist
-                       (id, public_id, display_name, display_sort_name, match_name, rev)
+                       (id, public_uuid, display_name, display_sort_name, match_name, rev)
                      VALUES (950, ?1, 'Lanterns-42', 'Lanterns-42', 'lanterns42', ?2)",
                     (pid_950.as_bytes(), write.rev()),
                 )?;
@@ -1331,7 +1315,8 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
     let recs: Vec<(i64, crate::Id)> = rig
         .library
         .read(|connection| {
-            let mut stmt = connection.prepare("SELECT id, public_id FROM recording ORDER BY id")?;
+            let mut stmt =
+                connection.prepare("SELECT id, public_uuid FROM recording ORDER BY id")?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get(0)?, crate::Id::from_bytes(row.get(1)?)))
             })?;
@@ -1549,7 +1534,7 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
         .library
         .read(|connection| {
             Ok(
-                connection.query_row("SELECT public_id FROM release LIMIT 1", [], |row| {
+                connection.query_row("SELECT public_uuid FROM release LIMIT 1", [], |row| {
                     Ok(crate::Id::from_bytes(row.get(0)?))
                 })?,
             )
@@ -1592,7 +1577,7 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
     let apps: Vec<(i64, crate::Id)> = rig
         .library
         .read(|connection| {
-            let mut stmt = connection.prepare("SELECT id, public_id FROM track ORDER BY id")?;
+            let mut stmt = connection.prepare("SELECT id, public_uuid FROM track ORDER BY id")?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get(0)?, crate::Id::from_bytes(row.get(1)?)))
             })?;
@@ -1670,7 +1655,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         .library
         .read(|connection| {
             Ok(
-                connection.query_row("SELECT id, public_id FROM recording", [], |row| {
+                connection.query_row("SELECT id, public_uuid FROM recording", [], |row| {
                     Ok((row.get(0)?, crate::Id::from_bytes(row.get(1)?)))
                 })?,
             )
@@ -1716,7 +1701,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT si.id, si.public_id, aa.public_id, ta.public_id
+                "SELECT si.id, si.public_uuid, aa.public_uuid, ta.public_uuid
                      FROM source_item si
                      JOIN source_item_revision sr ON sr.id = si.current_revision_id
                      JOIN audio_asset aa ON aa.id = sr.audio_asset_id
@@ -1753,7 +1738,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
                 let l_id: i64 =
                     c.query_row("SELECT min(id) FROM listener", [], |row| row.get(0))?;
                 let ep_id: i64 = c.query_row(
-                    "SELECT endpoint_id FROM service_account WHERE public_id = ?1",
+                    "SELECT endpoint_id FROM service_account WHERE public_uuid = ?1",
                     [account.as_bytes().as_slice()],
                     |row| row.get(0),
                 )?;
@@ -1774,7 +1759,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         .library
         .read(|connection| {
             Ok(
-                connection.query_row("SELECT public_id FROM server LIMIT 1", [], |row| {
+                connection.query_row("SELECT public_uuid FROM server LIMIT 1", [], |row| {
                     Ok(crate::Id::from_bytes(row.get(0)?))
                 })?,
             )
@@ -1838,9 +1823,9 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT e.public_id, o.external_key FROM history_observation o
+                "SELECT e.public_uuid, o.external_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
-                 WHERE o.kind = 'listen'
+                 WHERE o.kind = 'capture'
                  ORDER BY o.id LIMIT 1",
                 [],
                 |row| Ok((crate::Id::from_bytes(row.get(0)?), row.get(1)?)),
@@ -1870,7 +1855,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT r.id, r.public_id FROM source_item si
+                "SELECT r.id, r.public_uuid FROM source_item si
                  JOIN recording r ON r.id = si.current_recording_id
                  WHERE si.provider_key = ?1",
                 [COPY],
@@ -2026,8 +2011,8 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT rel.id, rel.public_id, rg.id, rg.public_id, r.id, r.public_id,
-                        si.public_id, aa.public_id, ta.public_id
+                "SELECT rel.id, rel.public_uuid, rg.id, rg.public_uuid, r.id, r.public_uuid,
+                        si.public_uuid, aa.public_uuid, ta.public_uuid
                  FROM source_item si
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  JOIN audio_asset aa ON aa.id = sr.audio_asset_id
@@ -2101,7 +2086,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         .library
         .read(|connection| {
             Ok(
-                connection.query_row("SELECT public_id FROM server LIMIT 1", [], |row| {
+                connection.query_row("SELECT public_uuid FROM server LIMIT 1", [], |row| {
                     Ok(crate::Id::from_bytes(row.get(0)?))
                 })?,
             )
@@ -2203,7 +2188,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT rel.id, rel.release_group_id, ta.public_id
+                "SELECT rel.id, rel.release_group_id, ta.public_uuid
                  FROM source_item si
                  JOIN placement a ON a.source_item_id = si.id
                  JOIN track ta ON ta.id = a.track_id
@@ -2508,7 +2493,7 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                 {
                     c.execute(
                         "INSERT INTO audio_asset
-                           (public_id, hash_scheme, audio_hash, codec, sample_rate_hz,
+                           (public_uuid, hash_scheme, audio_hash, codec, sample_rate_hz,
                             channel_layout, lossless, duration_ms, rev)
                          VALUES (randomblob(16), 1, ?1, 'ogg', 44100, 'stereo', 0, 180000, ?2)",
                         (vec![0x90 + idx as u8; 32], write.rev()),
@@ -2718,7 +2703,7 @@ fn member_memory_origin_immutable_and_emptied_memory_preserves_edit_after_foundi
     let (orig_rel, orig_pid): (i64, crate::Id) = rig
         .library
         .read(|c| {
-            Ok(c.query_row("SELECT id, public_id FROM release", [], |r| {
+            Ok(c.query_row("SELECT id, public_uuid FROM release", [], |r| {
                 Ok((r.get(0)?, crate::Id::from_bytes(r.get(1)?)))
             })?)
         })
@@ -2930,7 +2915,7 @@ fn entity_successor_enforces_same_kind_fk_and_flattens_merge_chains() {
                 )?;
                 let r_c = c.last_insert_rowid();
                 c.execute(
-                    "INSERT INTO recording (id, public_id, display_title, rev)
+                    "INSERT INTO recording (id, public_uuid, display_title, rev)
                      VALUES (?1, ?2, 'Third', ?3)",
                     (r_c, c_uuid.as_bytes(), write.rev()),
                 )?;
@@ -3067,7 +3052,7 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
         .library
         .read(|c| {
             Ok(
-                c.query_row("SELECT id, public_id FROM recording LIMIT 1", [], |r| {
+                c.query_row("SELECT id, public_uuid FROM recording LIMIT 1", [], |r| {
                     Ok((r.get(0)?, crate::Id::from_bytes(r.get(1)?)))
                 })?,
             )
@@ -3289,7 +3274,7 @@ fn history_hook_hears_only_what_history_reads() {
         rig.library
             .read(move |c| {
                 Ok(
-                    c.query_row(&format!("SELECT public_id FROM {table}"), [], |row| {
+                    c.query_row(&format!("SELECT public_uuid FROM {table}"), [], |row| {
                         Ok(crate::Id::from_bytes(row.get(0)?))
                     })?,
                 )

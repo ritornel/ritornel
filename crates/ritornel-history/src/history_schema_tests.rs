@@ -10,7 +10,9 @@
 use rusqlite::Connection;
 use rusqlite::types::Value;
 
-use crate::history_store::{CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, SCROBBLES_AT};
+use crate::history_store::{
+    CONTINUATION, CORRECTIONS, LINE_NEIGHBOURS, PINNED, PLAY_LISTEN_MEMBERS, SCROBBLES_AT,
+};
 use crate::history_streams::{STREAM_CANDIDATES, STREAMS_NEAR};
 use crate::import_store::IMPORTS_IN;
 use crate::testing::FixedClock;
@@ -31,7 +33,7 @@ fn library() -> Connection {
     connection
         .execute_batch(&format!(
             "PRAGMA foreign_keys = OFF;
-             INSERT INTO history_endpoint (id, public_id, kind, server_id, name, rev, player_uuid)
+             INSERT INTO history_endpoint (id, public_uuid, kind, server_id, name, rev, player_uuid)
              VALUES (1, randomblob(16), 'player', 1, 'player', 1, randomblob(16)),
                     (2, randomblob(16), 'service', NULL, 'service', 1, NULL),
                     (3, randomblob(16), 'import', NULL, 'streams', 1, NULL),
@@ -45,25 +47,25 @@ fn library() -> Connection {
                     (2, 'log', 5, randomblob(16), 0, 'playback.log', 1, zeroblob(32), 1, 0, 1, 1);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {EACH})
              INSERT INTO history_observation
-               (endpoint_id, external_key, kind, source_item_id, listener_id, captured_at_utc_ms,
-                received_at_utc_ms, zone_basis, played_at_ms, continues_external_key,
-                device_read_id, record_version, record, rev)
-             SELECT 1, CAST(printf('%016d', i) AS BLOB), 'listen', 1, 1, 0, 0, 'none',
-                    i * 60000,
+               (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                captured_at_ms, received_at_ms, zone_basis, played_at_ms, continues_external_key,
+                device_read_id, ingested_at_revision, record_version, record, rev)
+             SELECT randomblob(16), 1, CAST(printf('%016d', i) AS BLOB), 'capture', 1, 1, 0, 0,
+                    'none', i * 60000,
                     iif(i % 10 = 0, CAST(printf('%016d', i - 1) AS BLOB), NULL),
-                    NULL, 1, '{{}}', 1 FROM n
+                    NULL, 1, 1, '{{}}', 1 FROM n
              UNION ALL
-             SELECT 2, CAST(i AS BLOB), 'import', 1, 1, 0, 0, 'none', i * 60000, NULL, NULL,
-                    1, '{{}}', 1 FROM n
+             SELECT randomblob(16), 2, CAST(i AS BLOB), 'scrobble_import', 1, 1, 0, 0, 'none',
+                    i * 60000, NULL, NULL, 1, 1, '{{}}', 1 FROM n
              UNION ALL
-             SELECT 3, CAST(i AS BLOB), 'stream_import', 1, 1, 0, 0, 'none', i * 60000, NULL,
-                    NULL, 1, '{{}}', 1 FROM n
+             SELECT randomblob(16), 3, CAST(i AS BLOB), 'stream_import', 1, 1, 0, 0, 'none',
+                    i * 60000, NULL, NULL, 1, 1, '{{}}', 1 FROM n
              UNION ALL
-             SELECT 4 + i % 2, CAST(i AS BLOB), 'device_log', 1, 1, 0, 0, 'none', i * 60000,
-                    NULL, 1 + i % 2, 1, '{{}}', 1 FROM n
+             SELECT randomblob(16), 4 + i % 2, CAST(i AS BLOB), 'device_log', 1, 1, 0, 0, 'none',
+                    i * 60000, NULL, 1 + i % 2, 1, 1, '{{}}', 1 FROM n
              UNION ALL
-             SELECT 6, CAST(i AS BLOB), 'correction', NULL, 1, 0, 0, 'none', NULL, NULL, NULL,
-                    1, '{{}}', 1 FROM n;
+             SELECT randomblob(16), 6, CAST(i AS BLOB), 'correction', NULL, 1, 0, 0, 'none',
+                    NULL, NULL, NULL, 1, 1, '{{}}', 1 FROM n;
              INSERT INTO history_adjustment (observation_id, verb, rev)
              SELECT id, iif(id % 2 = 0, 'join', 'exclude'), 1
              FROM history_observation WHERE kind = 'correction';
@@ -100,7 +102,7 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
     let shapes: [(&str, &str, &[&str]); 9] = [
         (
             CONTINUATION[0],
-            "sqlite_autoindex_history_observation_1",
+            "sqlite_autoindex_history_observation_2",
             &["ep"],
         ),
         (CONTINUATION[1], "observation_continuation", &[]),
@@ -117,6 +119,45 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
         (PINNED, "adjustment_reverse", &[]),
     ];
     let connection = library();
+    connection
+        .execute_batch(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT n, 'track', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT 10000 + n, 'recording', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT 20000 + n, 'release_group', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT 30000 + n, 'release', randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO recording (id, public_uuid, rev)
+             SELECT 10000 + n, randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO release_group (id, public_uuid, rev)
+             SELECT 20000 + n, randomblob(16), 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO release (id, public_uuid, release_group_id, tile_key, rev)
+             SELECT 30000 + n, randomblob(16), 20000 + n, 20000 + n, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO track (id, public_uuid, recording_id, release_id, filed_title, rev)
+             SELECT n, randomblob(16), 10000 + n, 30000 + n, 'song', 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             SELECT 10000 + n, 'recording', 10000 + (n % 1199) + 1, 1 FROM seq;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO play_event
+               (id, public_uuid, listener_id, recording_id, event_at_ms, time_anchor, clock_basis,
+                zone_basis, calendar_basis, evidence_class, outcome, counts, count_basis,
+                play_rule_version, grouper_version, excluded, is_ours, rev)
+             SELECT n, randomblob(16), 1, 10000 + n, 1000 + n, 'start', 'source_utc', 'none',
+                    'none', 'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 0, 1
+             FROM seq;",
+        )
+        .unwrap();
     for analyzed in [false, true] {
         if analyzed {
             connection.execute_batch("ANALYZE").unwrap();
@@ -135,11 +176,58 @@ fn hot_history_lookups_use_their_indexes_reading_no_history_table_whole() {
                 "{index} unused, analyzed {analyzed}: {steps:?}\n{sql}"
             );
         }
+        let member_steps = plan(&connection, PLAY_LISTEN_MEMBERS);
+        assert!(
+            member_steps.iter().all(|s| !s.contains("TEMP B-TREE")),
+            "play_members temp sort (analyzed={analyzed}): {member_steps:?}"
+        );
+        assert!(
+            member_steps.iter().any(|s| s.contains("play_members")),
+            "play_members unused (analyzed={analyzed}): {member_steps:?}"
+        );
+        let tile_steps = plan(&connection, crate::totals::AFFECTED_TILES_SQL);
+        assert!(
+            tile_steps.iter().any(|s| s.contains("track_recording")),
+            "track_recording unused (analyzed={analyzed}): {tile_steps:?}"
+        );
+        assert!(
+            tile_steps
+                .iter()
+                .any(|s| s.contains("entity_successor_successor")),
+            "entity_successor_successor unused (analyzed={analyzed}): {tile_steps:?}"
+        );
+        assert!(
+            tile_steps.iter().all(|s| !s.contains("release_tile")),
+            "affected tile lookup walked release_tile (analyzed={analyzed}): {tile_steps:?}"
+        );
+        let full_album_sql = crate::totals::album_plays_sql(false);
+        let album_steps = plan(&connection, &full_album_sql);
+        assert!(
+            album_steps.iter().any(|s| s.contains("play_event_counted")),
+            "play_event_counted unused (analyzed={analyzed}): {album_steps:?}"
+        );
+        assert!(
+            album_steps
+                .iter()
+                .all(|s| !s.starts_with("SCAN play_event") && !s.starts_with("SCAN pe")),
+            "full-rebuild album plays scanned play_event (analyzed={analyzed}): {album_steps:?}"
+        );
+        let successor_steps = plan(
+            &connection,
+            "SELECT entity_id FROM entity_successor
+             WHERE successor_id IN (SELECT value FROM json_each(?1))",
+        );
+        assert!(
+            successor_steps
+                .iter()
+                .any(|s| s.contains("entity_successor_successor")),
+            "entity_successor_successor unused for ratings ({analyzed}): {successor_steps:?}"
+        );
     }
 }
 
 /// A batch of a rebuild finds the plays of its range of IDs by the index of
-/// `public_id`, whichever of its ends are open, and reads them in its order.
+/// `public_uuid`, whichever of its ends are open, and reads them in its order.
 #[test]
 fn rebuild_batch_searches_play_ids_by_range() {
     let connection = library();
@@ -152,8 +240,8 @@ fn rebuild_batch_searches_play_ids_by_range() {
     ] {
         let (clause, _) = crate::history_projector::range(after, upto);
         for sql in [
-            format!("SELECT pe.id, pe.public_id FROM play_event pe {clause}"),
-            format!("SELECT pe.id FROM play_event pe {clause} ORDER BY pe.public_id"),
+            format!("SELECT pe.id, pe.public_uuid FROM play_event pe {clause}"),
+            format!("SELECT pe.id FROM play_event pe {clause} ORDER BY pe.public_uuid"),
         ] {
             let steps = plan(&connection, &sql);
             assert!(
@@ -162,10 +250,10 @@ fn rebuild_batch_searches_play_ids_by_range() {
             );
             let searched = match (after, upto) {
                 (None, None) => "SCAN pe USING COVERING INDEX sqlite_autoindex_play_event_1",
-                (Some(_), None) => "INDEX sqlite_autoindex_play_event_1 (public_id>?)",
-                (None, Some(_)) => "INDEX sqlite_autoindex_play_event_1 (public_id<?)",
+                (Some(_), None) => "INDEX sqlite_autoindex_play_event_1 (public_uuid>?)",
+                (None, Some(_)) => "INDEX sqlite_autoindex_play_event_1 (public_uuid<?)",
                 (Some(_), Some(_)) => {
-                    "INDEX sqlite_autoindex_play_event_1 (public_id>? AND public_id<?)"
+                    "INDEX sqlite_autoindex_play_event_1 (public_uuid>? AND public_uuid<?)"
                 }
             };
             assert!(
@@ -214,7 +302,7 @@ fn run_holds_streams_alone() {
     let connection = library();
     let insert = "INSERT INTO import_run_stream (run_id, observation_id, rev)
                   SELECT 1, id, 1 FROM history_observation WHERE kind = ?1 LIMIT 1";
-    let refused = connection.execute(insert, ["listen"]).unwrap_err();
+    let refused = connection.execute(insert, ["capture"]).unwrap_err();
     assert!(refused.to_string().contains("holds streams"), "{refused}");
     connection.execute(insert, ["stream_import"]).unwrap();
 }

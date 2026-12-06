@@ -1587,7 +1587,7 @@ fn whether_the_heard_ranges_are_approximate_is_a_fact_kept_through_staging_and_d
                 Ok(connection.query_row(
                     "SELECT coalesce(json_extract(record, '$.heardRangesApproximate'), 0),
                             json_array_length(record, '$.heardRanges')
-                     FROM history_observation WHERE kind = 'listen'",
+                     FROM history_observation WHERE kind = 'capture'",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?)

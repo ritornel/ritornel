@@ -286,7 +286,7 @@ impl Catalog {
                     .query_row(
                         "SELECT coalesce(s.successor_id, r.id) FROM release r
                          LEFT JOIN entity_successor s ON s.entity_id = r.id
-                         WHERE r.public_id = ?1",
+                         WHERE r.public_uuid = ?1",
                         [album.as_bytes()],
                         |row| row.get(0),
                     )

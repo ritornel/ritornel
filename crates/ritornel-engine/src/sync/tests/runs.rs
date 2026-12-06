@@ -742,7 +742,7 @@ fn a_changed_file_stays_in_doubt_until_a_later_run_says_what_it_is() {
     let held = |n: u8| {
         at.count(&format!(
             "SELECT count(*) FROM sync_action a JOIN sync_run r ON r.id = a.run_id
-             WHERE hex(r.public_id) = '{}' AND a.state = 'conflict'",
+             WHERE hex(r.public_uuid) = '{}' AND a.state = 'conflict'",
             format!("{n:02X}").repeat(16)
         ))
     };

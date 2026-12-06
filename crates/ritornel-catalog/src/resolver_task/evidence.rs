@@ -111,7 +111,7 @@ pub(crate) fn paths_of(
     items: impl IntoIterator<Item = i64>,
 ) -> Result<HashMap<i64, (Id, String, String)>, Error> {
     let mut stmt = connection.prepare_cached(
-        "SELECT si.public_id, src.name, si.provider_key
+        "SELECT si.public_uuid, src.name, si.provider_key
          FROM source_item si JOIN source src ON src.id = si.source_instance_id
          WHERE si.id = ?1",
     )?;
@@ -309,7 +309,7 @@ fn load_evidence_snapshot(connection: &Connection) -> Result<EvidenceSnapshot, E
     let mut folders: BTreeMap<i64, BTreeMap<String, Vec<AudioFile>>> = BTreeMap::new();
     for (item, pid, source, path, rev_id, present, duration, rate, channels, lossless) in rows(
         connection,
-        "SELECT si.id, si.public_id, si.source_instance_id, si.provider_key,
+        "SELECT si.id, si.public_uuid, si.source_instance_id, si.provider_key,
                             si.current_revision_id, si.missing_since_ms IS NULL,
                             aa.duration_ms, aa.sample_rate_hz, aa.channel_layout, aa.lossless
                      FROM source_item si

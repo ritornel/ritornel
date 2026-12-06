@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 15,
+  "contractVersion": 16,
   "name": "held_and_lost_connection",
   "description": "Real ritornel-server targeted player subscriptions, mid-flight held calls lost on abrupt disconnect, and idempotent retry on reconnect.",
   "sessions": [
@@ -13,7 +13,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 15,
+              "contractVersion": 16,
               "kind": "cli",
               "minContractVersion": 15,
               "name": "conformance-client",
@@ -47,7 +47,7 @@
                 "playback",
                 "curation.lookup"
               ],
-              "contractVersion": 15,
+              "contractVersion": 16,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxViews": 16,
@@ -241,7 +241,7 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 15,
+              "contractVersion": 16,
               "kind": "cli",
               "minContractVersion": 15,
               "name": "conformance-client",
@@ -275,7 +275,7 @@
                 "playback",
                 "curation.lookup"
               ],
-              "contractVersion": 15,
+              "contractVersion": 16,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxViews": 16,

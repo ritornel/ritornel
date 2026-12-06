@@ -50,6 +50,7 @@ mod record_health;
 mod stream_import;
 #[cfg(test)]
 mod testing;
+mod totals;
 
 /// Borrowed handle attaching listening-history operations to a
 /// [`ritornel_store::LibraryStore`].

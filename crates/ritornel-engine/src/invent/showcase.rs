@@ -407,6 +407,8 @@ pub fn seed_showcase(
                     artist: &by.name,
                     album_artist: None,
                     album: "",
+                    year: None,
+                    listed: true,
                 },
             )?;
             tracks += 1;

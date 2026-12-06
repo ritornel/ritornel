@@ -43,7 +43,7 @@ pub(super) fn register_legacy(db: &Connection, flags: FunctionFlags) -> rusqlite
     })?;
     db.create_scalar_function("legacy_record", 3, flags, |ctx| {
         let kind = ctx.get_raw(0).as_str()?;
-        if matches!(kind, "correction" | "listen") {
+        if matches!(kind, "correction" | "capture") {
             return ctx.get(1);
         }
         let mut fields: Object = json(ctx, 2)?;
@@ -70,7 +70,7 @@ pub(super) fn register_legacy(db: &Connection, flags: FunctionFlags) -> rusqlite
                 payload.extend(fields);
                 fields = payload;
             }
-            "import" => {}
+            "scrobble_import" => {}
             other => {
                 return Err(Error::UserFunctionError(
                     format!("unknown observation kind: {other}").into(),
@@ -78,6 +78,15 @@ pub(super) fn register_legacy(db: &Connection, flags: FunctionFlags) -> rusqlite
             }
         }
         Ok(canonical(Value::Object(fields)))
+    })?;
+    db.create_scalar_function("observation_uuid", 2, flags, |ctx| {
+        let ep: [u8; 16] = ctx
+            .get_raw(0)
+            .as_blob()?
+            .try_into()
+            .map_err(|_| Error::UserFunctionError("invalid endpoint uuid".into()))?;
+        let key = ctx.get_raw(1).as_blob()?;
+        Ok(ritornel_store::observation_uuid(ep, key).to_vec())
     })?;
     db.create_scalar_function("revision_scalar", 2, flags, |ctx| {
         let payload: Value = json(ctx, 0)?;

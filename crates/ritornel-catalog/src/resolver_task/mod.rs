@@ -13,6 +13,7 @@
 //! zero SQLite claim, evidence, or proposal tables remain.
 
 mod evidence;
+mod list_columns;
 mod plan;
 mod resident;
 mod worker;
@@ -28,6 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::scan_store::VERSIONS_SETTING;
 use crate::{Catalog, Error, WriteRequest, Written};
+
+const _: () = assert!(ritornel_store::NORMALIZER_VERSION == NORMALIZER_VERSION);
 
 pub(crate) use evidence::{
     EvidenceCache, StoredValue, disagree, evidence_key, file_value, method, paths_of,
@@ -149,8 +152,8 @@ pub(crate) fn set_setting(
 
 fn versions(resolver: i64) -> String {
     format!(
-        "{{\"extractor\":{EXTRACTOR_VERSION},\"resolver\":{resolver},\
-         \"normalizer\":{NORMALIZER_VERSION},\"catalog\":{CATALOG_VERSION}}}"
+        "{{\"extractor\":{EXTRACTOR_VERSION},\
+         \"resolver\":{resolver},\"catalog\":{CATALOG_VERSION}}}"
     )
 }
 
@@ -176,6 +179,17 @@ impl Catalog {
                     )
                     .optional()?;
                 if stored.is_some_and(|v| v != versions(RESOLVER_VERSION)) {
+                    return Ok(true);
+                }
+                let (derived_ver, norm_ver): (i64, i64) = conn.query_row(
+                    "SELECT derived_schema_version, normalizer_version
+                     FROM library_meta WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if derived_ver != ritornel_store::DERIVED_SCHEMA_VERSION
+                    || norm_ver != NORMALIZER_VERSION
+                {
                     return Ok(true);
                 }
                 Ok(conn.query_row(

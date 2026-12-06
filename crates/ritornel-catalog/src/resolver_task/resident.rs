@@ -193,15 +193,19 @@ test_helper! {
     #[derive(Debug, Default, Clone)]
     struct Shown {
         pub(super) artists: HashMap<ArtistIdKey, (Text, Text, Text)>,
+        pub(super) live_artists: HashSet<ArtistIdKey>,
         pub(super) recordings: HashMap<RecordingKey, (Text, Option<CreditKey>)>,
         pub(super) groups: HashMap<ReleaseGroupKey, GroupShown>,
         pub(super) releases: HashMap<ReleaseKey, ReleaseShown>,
         pub(super) appearances: HashMap<TrackKey, AppearanceShown>,
         pub(crate) successors: HashMap<EntityKey, EntityKey>,
         pub(super) live_members: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
+        pub(super) stale_projected: Vec<(Kind, EntityKey)>,
         pub(super) unrecorded_empties: HashMap<(Kind, EntityKey), BTreeSet<SourceItemKey>>,
         pub(super) search: HashMap<TrackKey, (String, String, String)>,
         pub(super) versions: Text,
+        pub(super) derived_schema_version: i64,
+        pub(super) normalizer_version: i64,
         pub(super) revision: i64,
         pub(crate) catalog_revision: i64,
         pub(crate) projected_catalog_revision: i64,
@@ -512,10 +516,12 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
     )?
     .into_iter()
     .collect();
-    for (id, rec, rel, disp) in rows(
+    let mut projected_live = Vec::new();
+    for (id, rec, rel, disp, live) in rows(
         connection,
         "SELECT id, recording_id, release_id, display_title, display_artist_credit_id,
-                display_disc_number, display_track_number, display_duration_ms, display_added_at_ms
+                display_disc_number, display_track_number, display_duration_ms, display_added_at_ms,
+                (filed_title IS NOT NULL OR listed <> 0)
          FROM track",
         |r| {
             Ok((
@@ -530,16 +536,21 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
                     r.get(7)?,
                     r.get(8)?,
                 ),
+                r.get::<_, bool>(9)?,
             ))
         },
     )? {
         library.appearances.insert(id, (rec, rel));
         shown.appearances.insert(id, disp);
+        if live {
+            projected_live.push((Kind::TrackAppearance, EntityKey::from_raw(id.raw())));
+        }
     }
-    for (id, group, disp) in rows(
+    for (id, group, disp, live) in rows(
         connection,
         "SELECT id, release_group_id, display_title, display_artist_credit_id,
-                display_date, display_year, display_image_id
+                display_date, display_year, display_image_id,
+                (tile_key IS NOT NULL OR listed <> 0)
          FROM release",
         |r| {
             let group = ReleaseGroupKey::from_raw(r.get(1)?);
@@ -554,6 +565,7 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
                     r.get(5)?,
                     r.get::<_, Option<i64>>(6)?.map(ImageKey::from_raw),
                 ),
+                r.get::<_, bool>(7)?,
             ))
         },
     )? {
@@ -565,6 +577,9 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
             },
         );
         shown.releases.insert(id, disp);
+        if live {
+            projected_live.push((Kind::Release, EntityKey::from_raw(id.raw())));
+        }
     }
     for (id, disp) in rows(
         connection,
@@ -589,15 +604,15 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         shown.groups.insert(id, disp);
     }
 
-    library.artist_keys_by = connection
-        .query_row(
-            "SELECT json_extract(value_json, '$.normalizer') FROM library_setting WHERE key = ?1",
-            [VERSIONS_SETTING],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .optional()?
-        .flatten()
-        .filter(|v| *v != NORMALIZER_VERSION);
+    let (derived_schema_version, normalizer_version): (i64, i64) = connection.query_row(
+        "SELECT derived_schema_version, normalizer_version FROM library_meta WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    library.artist_keys_by =
+        (normalizer_version != NORMALIZER_VERSION).then_some(normalizer_version);
+    shown.derived_schema_version = derived_schema_version;
+    shown.normalizer_version = normalizer_version;
     shown.artists = rows(
         connection,
         "SELECT id, display_name, display_sort_name, match_name FROM artist ORDER BY id",
@@ -607,6 +622,13 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
                 (r.get(1)?, r.get(2)?, r.get(3)?),
             ))
         },
+    )?
+    .into_iter()
+    .collect();
+    shown.live_artists = rows(
+        connection,
+        "SELECT id FROM artist WHERE listed <> 0 OR filed_name IS NOT NULL",
+        |r| Ok(ArtistIdKey::from_raw(r.get(0)?)),
     )?
     .into_iter()
     .collect();
@@ -716,6 +738,8 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         load_entity_members(connection, &library.emptied_memory)?;
     shown.live_members = live_members;
     shown.unrecorded_empties = unrecorded_empties;
+    projected_live.retain(|key| !shown.live_members.contains_key(key));
+    shown.stale_projected = projected_live;
 
     shown.successors = rows(
         connection,
@@ -911,6 +935,10 @@ impl ResidentCatalog {
     ) -> Result<(i64, i64, bool), Error> {
         let (since, expected_proj) = (self.hydrated_rev, self.projected_catalog_rev);
         let expected_versions = self.shown.versions.clone();
+        let expected_meta_vers = (
+            self.shown.derived_schema_version,
+            self.shown.normalizer_version,
+        );
         let store_for_snap = Arc::clone(store);
         let synced = store.read_snapshot(move |conn| {
             // Pin the SQLite WAL snapshot FIRST, then read `write_revs_since`
@@ -938,6 +966,15 @@ impl ResidentCatalog {
                     )
                     .optional()?;
                 if stored_versions != expected_versions {
+                    return Ok(SyncDelta::Rehydrate);
+                }
+                let meta_vers: (i64, i64) = conn.query_row(
+                    "SELECT derived_schema_version, normalizer_version
+                     FROM library_meta WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if meta_vers != expected_meta_vers {
                     return Ok(SyncDelta::Rehydrate);
                 }
                 let external_mutation: bool = conn.query_row(
@@ -1081,6 +1118,12 @@ impl ResidentCatalog {
                 ),
             );
         }
+        self.shown.live_artists = patch
+            .artist_rows
+            .iter()
+            .copied()
+            .map(ArtistIdKey::from_raw)
+            .collect();
         for (row, key) in &patch.rekeyed {
             if let Some(entry) = self.shown.artists.get_mut(row) {
                 entry.2 = key.clone();
@@ -1238,6 +1281,7 @@ impl ResidentCatalog {
         }
 
         self.shown.live_members = patch.after_live;
+        self.shown.stale_projected.clear();
         self.shown.unrecorded_empties.clear();
         let push_unique = |vec: &mut Vec<SourceItemKey>, item: SourceItemKey| {
             if !vec.contains(&item) {
@@ -1274,6 +1318,10 @@ impl ResidentCatalog {
         }
         if let Some(v) = delta.versions_json {
             self.shown.versions = Some(v);
+        }
+        if let Some(norm) = delta.normalizer_version {
+            self.shown.normalizer_version = norm;
+            self.shown.derived_schema_version = ritornel_store::DERIVED_SCHEMA_VERSION;
         }
         self.pending_facts.clear();
         // Only advance `hydrated_rev` past `synced_rev` when no durable item,

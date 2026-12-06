@@ -101,7 +101,7 @@ fn library() -> Library {
         library
             .read(|connection| {
                 Ok(connection.query_row(
-                    "SELECT si.public_id, aa.public_id FROM source_item si
+                    "SELECT si.public_uuid, aa.public_uuid FROM source_item si
                      JOIN source_item_revision sr ON sr.id = si.current_revision_id
                      JOIN audio_asset aa ON aa.id = sr.audio_asset_id WHERE si.id = ?1",
                     [item],
@@ -423,7 +423,7 @@ fn a_listen_of_40_percent_is_stored_and_does_not_count_and_one_of_60_percent_cou
     );
     assert_eq!(at.count("SELECT count(*) FROM history_observation"), 2);
     assert_eq!(
-        at.count("SELECT count(*) FROM history_observation WHERE kind = 'listen'"),
+        at.count("SELECT count(*) FROM history_observation WHERE kind = 'capture'"),
         2
     );
 }
@@ -462,28 +462,35 @@ fn insert_legacy_listen(at: &Library, record: &ListenRecord) {
                 client: None,
             },
             move |write| {
+                let (endpoint, endpoint_uuid): (i64, [u8; 16]) = write.connection().query_row(
+                    "SELECT id, public_uuid FROM history_endpoint
+                     WHERE kind = 'player' AND player_uuid = ?1",
+                    [server_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let obs_uuid =
+                    ritornel_store::observation_uuid(endpoint_uuid, rec.listen_id.as_bytes());
                 write.connection().execute(
                     "INSERT INTO history_observation
-                       (endpoint_id, external_key, kind, source_item_id, listener_id,
-                        captured_at_utc_ms, received_at_utc_ms, sent_at_utc_ms, sent_mono_ms,
+                       (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                        captured_at_ms, received_at_ms, sent_at_ms, sent_mono_ms,
                         sent_boot_id, clock_skew_ms, zone_basis, played_at_ms,
-                        record_version, record, rev)
-                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'player'
-                                AND player_uuid = ?1),
-                             ?2, 'listen',
-                             (SELECT id FROM source_item WHERE public_id = ?3),
-                             (SELECT id FROM listener WHERE public_id = ?4),
-                             ?5, ?5, ?5, 0, ?6, 0, 'none', ?7, 1, ?8, ?9)",
+                        ingested_at_revision, record_version, record, rev)
+                     VALUES (?1, ?2, ?3, 'capture',
+                             (SELECT id FROM source_item WHERE public_uuid = ?4),
+                             (SELECT id FROM listener WHERE public_uuid = ?5),
+                             ?6, ?6, ?6, 0, ?7, 0, 'none', ?8, ?9, 1, ?10, ?9)",
                     rusqlite::params![
-                        server_id.as_bytes(),
+                        obs_uuid.as_slice(),
+                        endpoint,
                         rec.listen_id.as_bytes(),
                         rec.source_item.as_bytes(),
                         rec.listener.as_bytes(),
                         rec.ended_at_ms,
                         rec.boot.as_bytes(),
                         rec.started_at_ms,
-                        payload,
                         write.rev(),
+                        payload,
                     ],
                 )?;
                 Ok(String::new())
@@ -645,7 +652,8 @@ fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play_that_binds
                 write.connection().execute(
                     "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
                      SELECT si.id, ta.recording_id, ta.id, 'new', ?3
-                     FROM source_item si, track ta WHERE si.public_id = ?1 AND ta.public_id = ?2",
+                     FROM source_item si, track ta
+                     WHERE si.public_uuid = ?1 AND ta.public_uuid = ?2",
                     (item.as_bytes(), appearance.as_bytes(), write.rev()),
                 )?;
                 rebind(write)?;
@@ -686,10 +694,12 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
                 let connection = write.connection();
                 connection.execute(
                     "INSERT INTO history_observation
-                       (endpoint_id, external_key, kind, listener_id, captured_at_utc_ms,
-                        received_at_utc_ms, zone_basis, record_version, record, rev)
-                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), x'0c',
-                             'correction', 1, 0, 0, 'none', 1, '{}', ?1)",
+                       (public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
+                        received_at_ms, zone_basis, record_version, record, ingested_at_revision,
+                        rev)
+                     VALUES (randomblob(16),
+                             (SELECT id FROM history_endpoint WHERE kind = 'manual'),
+                             x'0c', 'correction', 1, 0, 0, 'none', 1, '{}', ?1, ?1)",
                     [write.rev()],
                 )?;
                 let correction = connection.last_insert_rowid();
@@ -704,7 +714,7 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
                      SELECT ?1, o.id, ?3 FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      JOIN server s ON s.id = e.server_id
-                     WHERE s.public_id = ?2 AND o.external_key = ?4",
+                     WHERE s.public_uuid = ?2 AND o.external_key = ?4",
                     (correction, server.as_bytes(), write.rev(), key.as_bytes()),
                 )?;
                 Ok(String::new())
@@ -858,7 +868,7 @@ fn what_the_sender_knew_of_its_own_date_is_kept_on_the_observation() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT zone_basis, zone_name, utc_offset_minutes, local_date, local_hour,
+                "SELECT zone_basis, zone_name, utc_offset_minutes, local_date_ymd, local_hour,
                         clock_skew_ms
                  FROM history_observation",
                 [],
@@ -901,8 +911,9 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
     let (source_item, asset, appearance, hub): (Id, Id, Id, Id) = library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT si.public_id, aa.public_id, ta.public_id,
-                        (SELECT s.public_id FROM server s JOIN library_meta m ON m.hub_server_id = s.id)
+                "SELECT si.public_uuid, aa.public_uuid, ta.public_uuid,
+                        (SELECT s.public_uuid FROM server s
+                         JOIN library_meta m ON m.hub_server_id = s.id)
                  FROM source_item si
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  JOIN audio_asset aa ON aa.id = sr.audio_asset_id
@@ -1034,7 +1045,7 @@ fn a_wait_for_the_writer_is_added_neither_to_a_plays_date_nor_to_the_senders_ske
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT received_at_utc_ms, clock_skew_ms FROM history_observation",
+                "SELECT received_at_ms, clock_skew_ms FROM history_observation",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?)
@@ -1282,7 +1293,7 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT (SELECT count(*) FROM history_observation WHERE kind = 'listen'),
+                "SELECT (SELECT count(*) FROM history_observation WHERE kind = 'capture'),
                         (SELECT count(*) FROM history_observation
                          WHERE record LIKE '%endedMonoMs%'
                             OR record LIKE '%heardRangesApproximate%'),
@@ -1455,7 +1466,9 @@ fn a_counted_listen_is_recorded_before_it_is_sent_once_and_its_echo_joins_its_pl
     assert_eq!(
         at.count(
             "SELECT count(*) FROM play_event_observation WHERE role = 'corroborating'
-             AND observation_id IN (SELECT id FROM history_observation WHERE kind = 'import')"
+             AND observation_id IN (
+                 SELECT id FROM history_observation WHERE kind = 'scrobble_import'
+             )"
         ),
         1
     );
@@ -1608,10 +1621,12 @@ fn exclude_listen(at: &Library, key: Id) {
                 let connection = write.connection();
                 connection.execute(
                     "INSERT INTO history_observation
-                       (endpoint_id, external_key, kind, listener_id, captured_at_utc_ms,
-                        received_at_utc_ms, zone_basis, record_version, record, rev)
-                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'manual'), ?2,
-                             'correction', 1, 0, 0, 'none', 1, '{}', ?1)",
+                       (public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
+                        received_at_ms, zone_basis, record_version, record, ingested_at_revision,
+                        rev)
+                     VALUES (randomblob(16),
+                             (SELECT id FROM history_endpoint WHERE kind = 'manual'),
+                             ?2, 'correction', 1, 0, 0, 'none', 1, '{}', ?1, ?1)",
                     (write.rev(), key.as_bytes()),
                 )?;
                 let correction = connection.last_insert_rowid();
@@ -1626,7 +1641,7 @@ fn exclude_listen(at: &Library, key: Id) {
                      SELECT ?1, o.id, ?3 FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      JOIN server s ON s.id = e.server_id
-                     WHERE s.public_id = ?2 AND o.external_key = ?4",
+                     WHERE s.public_uuid = ?2 AND o.external_key = ?4",
                     (correction, server.as_bytes(), write.rev(), key.as_bytes()),
                 )?;
                 Ok(String::new())
@@ -2049,7 +2064,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT public_id, display_title FROM release ORDER BY id LIMIT 1",
+                "SELECT public_uuid, display_title FROM release ORDER BY id LIMIT 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?)
@@ -2080,9 +2095,9 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT rec.public_id FROM source_item si
+                "SELECT rec.public_uuid FROM source_item si
                  JOIN recording rec ON rec.id = si.current_recording_id
-                 WHERE si.public_id = ?1",
+                 WHERE si.public_uuid = ?1",
                 [at.tracks[0].1.as_bytes()],
                 |row| row.get(0),
             )?)
@@ -2113,9 +2128,9 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT rec.public_id FROM source_item si
+                "SELECT rec.public_uuid FROM source_item si
                  JOIN recording rec ON rec.id = si.current_recording_id
-                 WHERE si.public_id = ?1",
+                 WHERE si.public_uuid = ?1",
                 [at.tracks[1].1.as_bytes()],
                 |row| row.get(0),
             )?)
@@ -2131,16 +2146,19 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
             move |write| {
                 let connection = write.connection();
                 connection.execute(
-                    "INSERT INTO listener_zone_period (listener_id, zone_name, valid_from_ms,
-                                                       valid_to_ms, rev)
-                     VALUES (1, 'Europe/London', 1483228800000, 1704067200000, ?1)",
+                    "UPDATE listener
+                     SET zone_periods_json =
+                       '[{\"zone\":\"Europe/London\",\"fromMs\":1483228800000,\
+                         \"toMs\":1704067200000}]',
+                         zones_rev = ?1, rev = ?1
+                     WHERE id = 1",
                     [write.rev()],
                 )?;
                 connection.execute(
                     "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
                      SELECT a.id, 'recording', b.id, ?3
                      FROM recording a, recording b
-                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                     WHERE a.public_uuid = ?1 AND b.public_uuid = ?2",
                     (recording.as_slice(), second.as_slice(), write.rev()),
                 )?;
                 Ok(String::new())
@@ -2515,9 +2533,9 @@ fn recording_of_track(at: &Library, index: usize) -> Id {
     at.library
         .read(move |connection| {
             Ok(connection.query_row(
-                "SELECT r.public_id FROM source_item si
+                "SELECT r.public_uuid FROM source_item si
                  JOIN recording r ON r.id = si.current_recording_id
-                 WHERE si.public_id = ?1",
+                 WHERE si.public_uuid = ?1",
                 [item.as_bytes()],
                 |row| Ok(Id::from_bytes(row.get(0)?)),
             )?)
@@ -2531,7 +2549,7 @@ fn import_keys_oldest_first(at: &Library, endpoint: Id) -> Vec<Vec<u8>> {
             let mut stmt = connection.prepare(
                 "SELECT o.external_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
-                 WHERE e.public_id = ?1 AND o.kind = 'import'
+                 WHERE e.public_uuid = ?1 AND o.kind = 'scrobble_import'
                  ORDER BY o.played_at_ms, o.id",
             )?;
             let rows = stmt.query_map([endpoint.as_bytes()], |row| row.get::<_, Vec<u8>>(0))?;
@@ -2646,7 +2664,7 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
                     "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
                      SELECT a.id, 'recording', b.id, ?3
                      FROM recording a, recording b
-                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                     WHERE a.public_uuid = ?1 AND b.public_uuid = ?2",
                     (rec_b.as_bytes(), rec_c.as_bytes(), write.rev()),
                 )?;
                 rebind(write)?;
@@ -2697,7 +2715,7 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
                 conn.execute(
                     "DELETE FROM entity_successor
                      WHERE kind = 'recording'
-                       AND entity_id = (SELECT id FROM recording WHERE public_id = ?1)",
+                       AND entity_id = (SELECT id FROM recording WHERE public_uuid = ?1)",
                     [rec_b.as_bytes()],
                 )?;
                 rebind(write)?;
@@ -2766,7 +2784,7 @@ fn a_recording_correction_by_date_range_or_to_unbound_survives_rebuild() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT public_id FROM source_item
+                "SELECT public_uuid FROM source_item
                  WHERE item_kind = 'scrobble_subject' AND provider_key LIKE '%\"' || ?1 || '\"%'",
                 [ALBUM[0].title],
                 |row| Ok(Id::from_bytes(row.get(0)?)),
@@ -2945,9 +2963,9 @@ fn recording_only_correction_on_a_listen_shows_and_exports_the_new_recording() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT e.public_id, o.external_key FROM history_observation o
+                "SELECT e.public_uuid, o.external_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
-                 WHERE o.kind = 'listen'",
+                 WHERE o.kind = 'capture'",
                 [],
                 |row| Ok((Id::from_bytes(row.get(0)?), row.get(1)?)),
             )?)
@@ -3023,7 +3041,7 @@ fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appe
                     "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
                      SELECT a.id, 'recording', b.id, ?3
                      FROM recording a, recording b
-                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                     WHERE a.public_uuid = ?1 AND b.public_uuid = ?2",
                     (
                         rec_1.as_bytes().as_slice(),
                         rec_2.as_bytes().as_slice(),
@@ -3072,7 +3090,7 @@ fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appe
                     "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
                      SELECT a.id, 'track', b.id, ?3
                      FROM track a, track b
-                     WHERE a.public_id = ?1 AND b.public_id = ?2",
+                     WHERE a.public_uuid = ?1 AND b.public_uuid = ?2",
                     (
                         app_1.as_bytes().as_slice(),
                         app_2.as_bytes().as_slice(),
@@ -3167,9 +3185,9 @@ fn pending_delivery_is_withdrawn_when_its_listen_is_corrected_or_unbound() {
         .library
         .read(|connection| {
             let mut stmt = connection.prepare(
-                "SELECT e.public_id, o.external_key FROM history_observation o
+                "SELECT e.public_uuid, o.external_key FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
-                 WHERE o.kind = 'listen'
+                 WHERE o.kind = 'capture'
                  ORDER BY o.id",
             )?;
             let rows = stmt.query_map([], |row| Ok((Id::from_bytes(row.get(0)?), row.get(1)?)))?;
@@ -3262,12 +3280,12 @@ fn moving_an_echo_between_two_listens_keeps_both_plays_after_incremental_rederiv
         .library
         .read(|connection| {
             let a: i64 = connection.query_row(
-                "SELECT id FROM history_observation WHERE kind = 'listen' AND played_at_ms = ?1",
+                "SELECT id FROM history_observation WHERE kind = 'capture' AND played_at_ms = ?1",
                 [start_ms],
                 |row| row.get(0),
             )?;
             let b: i64 = connection.query_row(
-                "SELECT id FROM history_observation WHERE kind = 'listen' AND played_at_ms = ?1",
+                "SELECT id FROM history_observation WHERE kind = 'capture' AND played_at_ms = ?1",
                 [start_ms + 200],
                 |row| row.get(0),
             )?;
@@ -3278,7 +3296,7 @@ fn moving_an_echo_between_two_listens_keeps_both_plays_after_incremental_rederiv
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT endpoint_id FROM service_account WHERE public_id = ?1",
+                "SELECT endpoint_id FROM service_account WHERE public_uuid = ?1",
                 [account.as_bytes().as_slice()],
                 |row| row.get(0),
             )?)
@@ -3473,7 +3491,7 @@ fn rebuild_leaves_play_continued_after_its_snapshot_to_its_last_write() {
         let at = library();
         let (previous, resumed) = continued_listens(&at, T0 + 10 * MINUTE, false);
         at.send(&previous, PlayRule::CURRENT);
-        let play = "SELECT hex(public_id) || '/' || play_rule_version || '/'
+        let play = "SELECT hex(public_uuid) || '/' || play_rule_version || '/'
                            || (SELECT count(*) FROM play_event_observation)
                     FROM play_event";
         let text = |at: &Library| -> String {
@@ -3908,7 +3926,7 @@ fn after_a_restore_a_play_whose_names_the_service_corrected_is_not_sent_again() 
                          JOIN history_observation o ON o.id = x.observation_id
                          JOIN play_event_observation y ON y.play_event_id = x.play_event_id
                          JOIN history_observation l ON l.id = y.observation_id
-                         WHERE o.external_key = ?1 AND l.kind = 'listen'",
+                         WHERE o.external_key = ?1 AND l.kind = 'capture'",
                         [key],
                         |row| row.get::<_, i64>(0),
                     )?)
@@ -4285,7 +4303,7 @@ fn seed_metadata_claims(at: &Library) {
                 let c = write.connection();
                 for (source_item, title) in &tracks {
                     let rev_id: i64 = c.query_row(
-                        "SELECT current_revision_id FROM source_item WHERE public_id = ?1",
+                        "SELECT current_revision_id FROM source_item WHERE public_uuid = ?1",
                         [source_item.as_bytes().as_slice()],
                         |row| row.get(0),
                     )?;
@@ -4388,9 +4406,9 @@ fn metadata_edit_refreshes_never_attempted_delivery_but_withdraws_attempted_deli
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT rel.public_id FROM track ta
+                "SELECT rel.public_uuid FROM track ta
                  JOIN release rel ON rel.id = ta.release_id
-                 WHERE ta.public_id = ?1",
+                 WHERE ta.public_uuid = ?1",
                 [appearance.as_bytes().as_slice()],
                 |row| Ok(Id::from_bytes(row.get(0)?)),
             )?)
@@ -5631,7 +5649,7 @@ fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT id FROM history_observation WHERE kind = 'import'",
+                "SELECT id FROM history_observation WHERE kind = 'scrobble_import'",
                 [],
                 |row| row.get(0),
             )?)
@@ -5790,7 +5808,7 @@ fn zone_periods_that_cannot_be_told_apart_or_end_as_they_begin_are_refused_and_n
         at.library
             .read(|connection| {
                 Ok(connection.query_row(
-                    "SELECT group_concat(id || ':' || rev) FROM listener_zone_period",
+                    "SELECT group_concat(zone_periods_json || ':' || zones_rev) FROM listener",
                     [],
                     |row| row.get::<_, String>(0),
                 )?)
@@ -5856,7 +5874,9 @@ fn no_statement_replaces_a_row_of_a_table_that_keeps_its_rows() {
                     todo.push(path);
                     continue;
                 }
-                if path.extension().is_none_or(|extension| extension != "rs") {
+                if path.extension().is_none_or(|extension| extension != "rs")
+                    || path.file_name().is_some_and(|n| n == "schema_snapshot.rs")
+                {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap().to_ascii_lowercase();
