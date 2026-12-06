@@ -660,7 +660,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "polls directory cleanup bounded by a 60s deadline"
+    )]
     fn child_failures_do_not_publish_partial_output() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("audio");

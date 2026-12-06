@@ -18,41 +18,53 @@ pub(super) async fn cached(
     let Some(key) = hex::decode_array::<32>(&key) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    #[cfg(not(feature = "transcode"))]
-    {
-        let _ = (core, key, method, headers);
-        StatusCode::SERVICE_UNAVAILABLE.into_response()
-    }
-    #[cfg(feature = "transcode")]
-    {
-        let Some(service) = core.transcodes() else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        let transfer = match service.pool.transfer(key.into()).await {
-            Ok(Some(transfer)) => transfer,
-            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-            Err(error) => {
-                warn!(%error,"cache lookup failed");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        };
-        let entry = transfer.entry();
-        let size = entry.size_bytes;
-        let mime = match entry.codec() {
-            Codec::Mp3 => "audio/mpeg",
-            Codec::Opus => "audio/ogg",
-            Codec::Flac => "audio/flac",
-        };
-        let etag = format!("\"{}\"", entry.file_hash);
-        let response = Response::builder()
-            .header(header::ETAG, &etag)
-            .header(header::CONTENT_TYPE, mime);
-        let path = entry.path().to_owned();
-        ranged(response, size, Some(&etag), method, &headers, async move {
-            Ok((tokio::fs::File::open(path).await?, transfer))
-        })
-        .await
-    }
+    serve_cached(&core, key, method, headers).await
+}
+
+#[cfg(not(feature = "transcode"))]
+async fn serve_cached(
+    _core: &Arc<Core>,
+    _key: [u8; 32],
+    _method: Method,
+    _headers: HeaderMap,
+) -> Response {
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
+}
+
+#[cfg(feature = "transcode")]
+async fn serve_cached(
+    core: &Arc<Core>,
+    key: [u8; 32],
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let Some(service) = core.transcodes() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let transfer = match service.pool.transfer(key.into()).await {
+        Ok(Some(transfer)) => transfer,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            warn!(%error,"cache lookup failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let entry = transfer.entry();
+    let size = entry.size_bytes;
+    let mime = match entry.codec() {
+        Codec::Mp3 => "audio/mpeg",
+        Codec::Opus => "audio/ogg",
+        Codec::Flac => "audio/flac",
+    };
+    let etag = format!("\"{}\"", entry.file_hash);
+    let response = Response::builder()
+        .header(header::ETAG, &etag)
+        .header(header::CONTENT_TYPE, mime);
+    let path = entry.path().to_owned();
+    ranged(response, size, Some(&etag), method, &headers, async move {
+        Ok((tokio::fs::File::open(path).await?, transfer))
+    })
+    .await
 }
 
 /// Open the file only for GET. Keep its cache pin, if any, until the last chunk.

@@ -4,9 +4,6 @@ use super::{Core, RpcError, Session, Stores};
 use ritornel_contract::transcode::{JobStarted, TranscodeRunParams, TranscodeStatus};
 use std::sync::atomic::AtomicBool;
 
-pub(crate) const ENCODE_JOB: &str = "transcode.start";
-pub(crate) const PRUNE_JOB: &str = "transcode.prune";
-
 impl Core {
     pub(super) fn transcode_status(
         &self,
@@ -17,24 +14,34 @@ impl Core {
 
     pub(super) fn transcode_run(
         &self,
-        _stores: &Stores,
+        stores: &Stores,
         _session: &Session,
-        _p: &TranscodeRunParams,
-        _show_paths: bool,
+        p: &TranscodeRunParams,
+        show_paths: bool,
     ) -> Result<JobStarted, RpcError> {
+        if let (_, Some(started)) = super::calls::transcode_replay(stores, p, show_paths)? {
+            return Ok(started);
+        }
         Err(RpcError::not_built("transcoding"))
     }
 
     pub(crate) fn run_transcode(&self, job: ritornel_engine::Job, _shutdown: &AtomicBool) {
-        let ended = self.with_stores(|stores| {
-            stores.server().finish_job(
-                job.id,
+        let (state, error) = if job.state == ritornel_engine::JobState::Cancelling {
+            (ritornel_engine::JobState::Cancelled, None)
+        } else {
+            (
                 ritornel_engine::JobState::Failed,
-                Some("transcoding is not enabled in this build".to_owned()),
+                Some("this server was built without transcoding".to_owned()),
             )
-        });
-        if let Some(Ok(job)) = ended {
-            self.publish_job(&job);
+        };
+        match self.with_stores(|stores| stores.server().finish_job(job.id, state, error)) {
+            Some(Ok(ended)) => self.publish_job(&ended),
+            Some(Err(err)) => tracing::error!(
+                job_id = %job.public_id,
+                error = %err,
+                "stranded transcode job end could not be saved"
+            ),
+            None => {}
         }
     }
 }

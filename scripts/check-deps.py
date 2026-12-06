@@ -158,7 +158,7 @@ for crate in ("ritornel-lastfm", "scrobl", "ritornel-device-zune", "mtp-rs", "so
         print(f"error: ritornel-server, built as the hub is, is built with {crate}", file=sys.stderr)
         failed = True
 
-for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "gif", "image-webp"):
+for crate in ("ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-transcode", "gif", "image-webp"):
     if crate not in hub:
         print(f"error: the headless hub is missing {crate}", file=sys.stderr)
         failed = True
@@ -179,7 +179,7 @@ ios = names(
         "--edges", "normal", "--prefix", "none", "--format", "{p}",
     )
 )
-for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune"):
+for crate in ("ritornel-transcode", "ritornel-sync", "ritornel-device", "ritornel-device-rockbox", "ritornel-device-zune", "mdns-sd"):
     if crate in ios:
         print(f"error: aarch64-apple-ios ritornel-server must not depend on {crate}", file=sys.stderr)
         failed = True

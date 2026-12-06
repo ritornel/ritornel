@@ -34,7 +34,7 @@ Sound goes through `cpal` everywhere, and media keys go through `souvlaki` on ma
 
 ### Embedded iOS player
 
-An app can build `ritornel-server` for `aarch64-apple-ios` with `--no-default-features --features audio-output`. Set `IPHONEOS_DEPLOYMENT_TARGET` to the host app’s deployment target when building so the Rust linker and native dependencies use the same minimum OS version. This build omits `portable-sync`, `transcode` (refusing transcode RPCs as `unsupported` with reason `not_built`), and `extra-image-formats` (GIF, BMP and WebP). The app exchanges RPCs, events and JPEG covers in process while the satellite uses its network link to reach the hub.
+An app can build `ritornel-server` for `aarch64-apple-ios` with `--no-default-features --features audio-output`. Set `IPHONEOS_DEPLOYMENT_TARGET` to the host app’s deployment target when building so the Rust linker and native dependencies use the same minimum OS version. This build omits `portable-sync`, `transcode` (a linked satellite refuses `transcode.run` with `unsupported` and reason `on_the_hub`, while a standalone or local server without `transcode` returns `unsupported` with reason `not_built`), and `extra-image-formats` (GIF, BMP and WebP). The app exchanges RPCs, events and JPEG covers in process while the satellite uses its network link to reach the hub.
 
 The host configures and activates its audio session and decides when to pause or resume playback after a route change or interruption. The engine opens the default Core Audio output through CPAL. It records `DeviceChanged` when the previous route disappears and keeps the stream. It treats `StreamInvalidated` as a lost stream.
 

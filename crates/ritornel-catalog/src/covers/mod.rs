@@ -21,29 +21,14 @@
 //! made, and then it is worked out there and kept the same way.
 
 use std::fmt;
-use std::io::{Cursor, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use image::ImageDecoder;
-use image::codecs::jpeg::JpegEncoder;
-use image::imageops::FilterType;
 use ritornel_contract::{ART_SIZES, DominantColor, Id};
 use rusqlite::Connection;
 
 use crate::{Catalog, Error, ServerStore};
-
-/// The quality served covers are written at.
-const QUALITY: u8 = 85;
-
-/// The longest side of a picture that is decoded, in pixels.
-const MAX_SIDE: u32 = 8_192;
-
-/// The most memory a decoded picture buffer may take: 64 MiB holds one of
-/// 4,096 pixels square with alpha, or about 4,700 without, while keeping a
-/// decoder that also holds a working buffer (such as lossless WebP) well below
-/// that ceiling times two and a half.
-const MAX_DECODED_BYTES: u64 = 64 << 20;
 
 /// Why a cover could not be served.
 #[derive(Debug)]
@@ -438,40 +423,13 @@ fn hls(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
 /// says it is larger than a cover is, is refused before it is decoded: a few
 /// bytes can claim any size.
 pub fn decode(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_DECODED_BYTES);
-    reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder()?;
-    // Reserve the output buffer separately from the decoder's working memory.
-    limits.reserve(decoder.total_bytes())?;
-    decoder.set_limits(limits)?;
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut image = image::DynamicImage::from_decoder(decoder)?;
-    image.apply_orientation(orientation);
-    Ok(image)
+    ritornel_audio::cover::decode(bytes)
 }
 
 /// The image scaled to fit `size` on its longer side, never up, as a JPEG.
 pub fn scale(decoded: &image::DynamicImage, size: u32) -> Result<Vec<u8>, CoverError> {
-    let longer = decoded.width().max(decoded.height());
-    let scaled = if longer > size {
-        // Triangle is a bilinear filter: plenty for scaling down a cover,
-        // and several times quicker than Lanczos.
-        decoded.resize(size, size, FilterType::Triangle)
-    } else {
-        decoded.clone()
-    };
-    let rgb = scaled.to_rgb8();
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, QUALITY)
-        .encode_image(&rgb)
-        .map_err(|error| CoverError::Failed(format!("the cover could not be written: {error}")))?;
-    Ok(jpeg)
+    ritornel_audio::cover::scale_jpeg(decoded, size)
+        .map_err(|error| CoverError::Failed(format!("the cover could not be written: {error}")))
 }
 
 /// The picture's bytes from one source, if that source still has them.

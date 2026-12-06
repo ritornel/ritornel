@@ -96,9 +96,9 @@ mod transcode;
 #[path = "dispatch/transcode_off.rs"]
 mod transcode;
 mod watch;
+pub(crate) use calls::{ENCODE_JOB, PRUNE_JOB};
 #[cfg(feature = "transcode")]
 pub(crate) use transcode::Transcodes;
-pub(crate) use transcode::{ENCODE_JOB, PRUNE_JOB};
 
 pub(crate) use backup::record_backup;
 pub(crate) use calls::job_state;
@@ -764,6 +764,11 @@ impl Core {
         self.link_sessions
             .peer(token)
             .map(|peer| (peer.caller(), Some(peer)))
+    }
+
+    #[cfg(all(test, not(feature = "transcode")))]
+    pub(crate) fn add_test_link_session(&self, hash: [u8; 32], peer: crate::link::Peer) {
+        self.link_sessions.add(hash, peer);
     }
 
     /// Whether `session` is a client's on this machine: it holds the local
@@ -3006,6 +3011,75 @@ mod tests {
                 .0,
             ErrorCode::IdempotencyMismatch
         );
+    }
+
+    #[cfg(not(feature = "transcode"))]
+    #[test]
+    fn transcode_off_answers_not_built_and_replays_durable_commands() {
+        use ritornel_contract::TrackId;
+        use ritornel_contract::methods::{Method, TranscodeRun};
+        use ritornel_contract::transcode::TranscodeRunParams;
+
+        let (core, _scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let fresh = json!({
+            "type": "encode",
+            "commandId": CommandId::from(Id::from_bytes([1; 16])),
+            "profile": "passthrough-flac",
+            "trackIds": [TrackId::from(Id::from_bytes([2; 16]))],
+        });
+        let (code, details) = call(&core, &session, "transcode.run", Some(fresh)).unwrap_err();
+        assert_eq!(code, ErrorCode::Unsupported);
+        assert_eq!(details["reason"], "not_built");
+
+        let seeded_params = json!({
+            "type": "encode",
+            "commandId": CommandId::from(Id::from_bytes([8; 16])),
+            "profile": "passthrough-flac",
+            "trackIds": [TrackId::from(Id::from_bytes([7; 16]))],
+        });
+        let parsed: TranscodeRunParams = serde_json::from_value(seeded_params.clone()).unwrap();
+        let cmd_id = parsed.command_id();
+        let cmd = Command {
+            id: cmd_id.into(),
+            fingerprint: fingerprint::<TranscodeRun>(&parsed).unwrap(),
+        };
+        let (seeded, _) = core
+            .with_stores(|stores| {
+                stores
+                    .server()
+                    .start_job(
+                        cmd,
+                        TranscodeRun::NAME,
+                        ritornel_engine::NewJob {
+                            kind: ENCODE_JOB,
+                            dedupe_key: Id::from(cmd_id).to_string(),
+                            params_json: "{}".to_owned(),
+                            target_kind: "server",
+                            target: core.server_id,
+                            session: session.public_id(),
+                        },
+                    )
+                    .unwrap()
+            })
+            .unwrap();
+
+        let replay = call(
+            &core,
+            &session,
+            "transcode.run",
+            Some(seeded_params.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            replay["job"]["jobId"],
+            json!(ritornel_contract::JobId::from(seeded.public_id))
+        );
+
+        let mut mismatch = seeded_params;
+        mismatch["profile"] = json!("opus-160");
+        let (code, _) = call(&core, &session, "transcode.run", Some(mismatch)).unwrap_err();
+        assert_eq!(code, ErrorCode::IdempotencyMismatch);
     }
 
     #[test]

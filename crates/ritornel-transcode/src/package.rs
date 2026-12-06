@@ -1,8 +1,5 @@
 //! Project tags and cover art onto a separate, seekable copy of the audio.
 
-use image::ImageDecoder;
-use image::codecs::jpeg::JpegEncoder;
-use image::imageops::FilterType;
 use lofty::TextEncoding;
 use lofty::config::WriteOptions;
 use lofty::error::{
@@ -17,7 +14,7 @@ use lofty::probe::Probe;
 use lofty::tag::{Tag, TagType};
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Cursor, Read, Seek};
+use std::io::{self, Read, Seek};
 use std::path::Path;
 
 use ritornel_audio::{FileFacts, audio_end};
@@ -36,13 +33,6 @@ pub const COVER_SIZES: [u32; 2] = [300, 500];
 
 /// The name of Ritornel's own tag.
 const RITORNEL_ID: &str = "RITORNEL_ID";
-
-/// Cover JPEG encoding quality.
-const COVER_QUALITY: u8 = 85;
-/// Maximum decoded image side length in pixels.
-const MAX_COVER_SIDE: u32 = 8_192;
-/// Maximum decoded image buffer size in bytes (64 MiB).
-const MAX_COVER_BYTES: u64 = 64 << 20;
 
 /// What a file Ritornel made says it was made from: a hint for a person, or
 /// a program, that has the file and nothing else. No plan, check or readback
@@ -193,36 +183,9 @@ pub fn encode_cover_jpeg(bytes: &[u8], max_side: u32) -> io::Result<Vec<u8>> {
     if max_side == 0 {
         return Err(io::Error::other("cover size must be positive"));
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(io::Error::other)?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_COVER_SIDE);
-    limits.max_image_height = Some(MAX_COVER_SIDE);
-    limits.max_alloc = Some(MAX_COVER_BYTES);
-    reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder().map_err(io::Error::other)?;
-    limits
-        .reserve(decoder.total_bytes())
-        .map_err(io::Error::other)?;
-    decoder.set_limits(limits).map_err(io::Error::other)?;
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
-    decoded.apply_orientation(orientation);
-    let longer = decoded.width().max(decoded.height());
-    let scaled = if longer > max_side {
-        decoded.resize(max_side, max_side, FilterType::Triangle)
-    } else {
-        decoded
-    };
-    let rgb = scaled.to_rgb8();
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, COVER_QUALITY)
-        .encode_image(&rgb)
-        .map_err(|error| io::Error::other(format!("the cover could not be written: {error}")))?;
-    Ok(jpeg)
+    let decoded = ritornel_audio::cover::decode(bytes).map_err(io::Error::other)?;
+    ritornel_audio::cover::scale_jpeg(&decoded, max_side)
+        .map_err(|error| io::Error::other(format!("the cover could not be written: {error}")))
 }
 
 #[derive(Debug, Clone, Copy)]

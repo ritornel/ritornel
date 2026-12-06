@@ -1356,3 +1356,93 @@ mod extractor {
         );
     }
 }
+
+#[cfg(not(feature = "transcode"))]
+mod cache_disabled {
+    use super::*;
+    use ritornel_contract::{PermissionSet, TokenRole};
+
+    #[tokio::test]
+    async fn cache_route_enforces_auth_and_key_validation_before_503() {
+        let fx = Fixture::new().await;
+        let valid_key = "0".repeat(64);
+        let valid_path = format!("{}/{valid_key}", route::CACHE_DERIVATIVE);
+
+        let owner_auth = fx.owner_auth();
+        let non_peer = send(
+            fx.router.clone(),
+            LOOPBACK_V4,
+            false,
+            "GET",
+            &valid_path,
+            &[("Authorization", &owner_auth)],
+        )
+        .await;
+        assert_eq!(non_peer.status, 403);
+
+        let signer = ritornel_engine::Signer::from_seed([0x77; 32]);
+        let grant = SessionGrant {
+            role: Some(TokenRole::Monitor),
+            permissions: PermissionSet::for_role(TokenRole::Monitor),
+        };
+        let (session, monitor_token) = fx
+            .core
+            .with_stores(|stores| {
+                stores
+                    .server()
+                    .issue_link_session(
+                        Id::from_bytes([0x77; 16]),
+                        signer.public_key(),
+                        "monitor",
+                        grant.role,
+                        grant.permissions,
+                    )
+                    .unwrap()
+            })
+            .unwrap();
+        fx.core.add_test_link_session(
+            monitor_token.hash(),
+            crate::link::Peer {
+                server: Id::from_bytes([0x77; 16]),
+                session,
+                grant,
+            },
+        );
+        let monitor_auth = format!("Bearer {}", monitor_token.expose());
+        let forbidden = send(
+            fx.router.clone(),
+            TAILNET_PEER,
+            true,
+            "GET",
+            &valid_path,
+            &[("Authorization", &monitor_auth)],
+        )
+        .await;
+        assert_eq!(forbidden.status, 403);
+
+        let peer_token = fx.issue_link_token(43).await;
+        let peer_auth = format!("Bearer {peer_token}");
+        let bad_key = format!("{}/not-hex", route::CACHE_DERIVATIVE);
+        let malformed = send(
+            fx.router.clone(),
+            TAILNET_PEER,
+            true,
+            "GET",
+            &bad_key,
+            &[("Authorization", &peer_auth)],
+        )
+        .await;
+        assert_eq!(malformed.status, 400);
+
+        let unavailable = send(
+            fx.router.clone(),
+            TAILNET_PEER,
+            true,
+            "GET",
+            &valid_path,
+            &[("Authorization", &peer_auth)],
+        )
+        .await;
+        assert_eq!(unavailable.status, 503);
+    }
+}

@@ -4,6 +4,7 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
 )]
 
+pub mod cover;
 pub mod decode;
 pub mod facts;
 pub mod gain;

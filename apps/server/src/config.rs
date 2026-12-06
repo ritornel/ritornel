@@ -486,13 +486,14 @@ fn resolve(
     env: Env<'_>,
     file: Option<&str>,
 ) -> Result<Settings, ConfigError> {
-    let file: File = file
+    let mut file: File = file
         .map(toml::from_str)
         .transpose()
         .map_err(ConfigError::File)?
         .unwrap_or_default();
 
     let mut origins = Origins::default();
+    let transcode = transcode_settings(flags, &mut file, &mut origins, env)?;
     let log_level = match chosen(
         flags.log_level.as_deref(),
         env(LOG_LEVEL_VAR),
@@ -554,106 +555,6 @@ fn resolve(
         Some((text, origin)) => volume_curve(text.as_deref(), origin)?,
         None => VolumeCurve::default(),
     };
-    #[cfg(feature = "transcode")]
-    let transcode = {
-        let mut transcode = TranscodeConfig::default();
-        if let Some((text, origin)) = chosen(
-            flags.transcode_cache_size.as_deref(),
-            env("RITORNEL_TRANSCODE_CACHE_SIZE"),
-            file.transcode_cache_size,
-        ) {
-            transcode.budget = text.as_deref().and_then(bytes).ok_or_else(|| {
-                ConfigError::Transcode(format!(
-                    "{}: cache size must be a positive whole number of MiB or GiB",
-                    origin.place(
-                        "--transcode-cache-size",
-                        "RITORNEL_TRANSCODE_CACHE_SIZE",
-                        "transcode_cache_size"
-                    )
-                ))
-            })?;
-            origins.transcode_cache_size = Some(origin);
-        }
-        if let Some((text, origin)) = chosen(
-            flags.transcode_workers.as_deref(),
-            env("RITORNEL_TRANSCODE_WORKERS"),
-            file.transcode_workers.map(|n| n.to_string()),
-        ) {
-            transcode.workers = text
-                .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
-                .filter(|n| n.get() <= 1024)
-                .ok_or_else(|| {
-                    ConfigError::Transcode(format!(
-                        "{}: worker count must be 1 to 1024",
-                        origin.place(
-                            "--transcode-workers",
-                            "RITORNEL_TRANSCODE_WORKERS",
-                            "transcode_workers"
-                        )
-                    ))
-                })?;
-            origins.transcode_workers = Some(origin);
-        }
-        let profiles = if let Some((text, origin)) = chosen(
-            flags.transcode_profiles.as_deref(),
-            env("RITORNEL_TRANSCODE_PROFILES"),
-            None,
-        ) {
-            origins.transcode_profiles = Some(origin);
-            Some(
-                serde_json::from_str(&text.unwrap_or_default()).map_err(|e| {
-                    ConfigError::Transcode(format!(
-                        "{}: invalid profiles JSON: {e}",
-                        origin.place(
-                            "--transcode-profiles",
-                            "RITORNEL_TRANSCODE_PROFILES",
-                            "transcode_profiles"
-                        )
-                    ))
-                })?,
-            )
-        } else {
-            origins.transcode_profiles = file.transcode_profiles.as_ref().map(|_| Origin::File);
-            file.transcode_profiles
-        };
-        if let (Some(profiles), Some(origin)) = (profiles, origins.transcode_profiles) {
-            let source = origin.place(
-                "--transcode-profiles",
-                "RITORNEL_TRANSCODE_PROFILES",
-                "transcode_profiles",
-            );
-            for (name, profile) in profiles {
-                if name.is_empty()
-                    || name.len() > 64
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                {
-                    return Err(ConfigError::Transcode(format!(
-                        "{source}: profile names must contain 1 to 64 letters, digits, hyphens \
-                         or underscores"
-                    )));
-                }
-                profile.validate().map_err(|e| {
-                    ConfigError::Transcode(format!("{source}: transcode profile {name}: {e}"))
-                })?;
-                transcode.profiles.insert(name, profile);
-            }
-        }
-        transcode
-    };
-    #[cfg(not(feature = "transcode"))]
-    let transcode = {
-        let _ = (
-            &flags.transcode_cache_size,
-            &flags.transcode_workers,
-            &flags.transcode_profiles,
-            &file.transcode_cache_size,
-            &file.transcode_workers,
-            &file.transcode_profiles,
-        );
-        TranscodeConfig
-    };
     Ok(Settings {
         external_players: file
             .external_players
@@ -669,6 +570,120 @@ fn resolve(
         volume_curve,
         origins,
     })
+}
+
+#[cfg(feature = "transcode")]
+fn transcode_settings(
+    flags: &Flags,
+    file: &mut File,
+    origins: &mut Origins,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<TranscodeConfig, ConfigError> {
+    let mut transcode = TranscodeConfig::default();
+    if let Some((text, origin)) = chosen(
+        flags.transcode_cache_size.as_deref(),
+        env("RITORNEL_TRANSCODE_CACHE_SIZE"),
+        file.transcode_cache_size.take(),
+    ) {
+        transcode.budget = text.as_deref().and_then(bytes).ok_or_else(|| {
+            ConfigError::Transcode(format!(
+                "{}: cache size must be a positive whole number of MiB or GiB",
+                origin.place(
+                    "--transcode-cache-size",
+                    "RITORNEL_TRANSCODE_CACHE_SIZE",
+                    "transcode_cache_size"
+                )
+            ))
+        })?;
+        origins.transcode_cache_size = Some(origin);
+    }
+    if let Some((text, origin)) = chosen(
+        flags.transcode_workers.as_deref(),
+        env("RITORNEL_TRANSCODE_WORKERS"),
+        file.transcode_workers.take().map(|n| n.to_string()),
+    ) {
+        transcode.workers = text
+            .and_then(|s| s.parse::<std::num::NonZeroUsize>().ok())
+            .filter(|n| n.get() <= 1024)
+            .ok_or_else(|| {
+                ConfigError::Transcode(format!(
+                    "{}: worker count must be 1 to 1024",
+                    origin.place(
+                        "--transcode-workers",
+                        "RITORNEL_TRANSCODE_WORKERS",
+                        "transcode_workers"
+                    )
+                ))
+            })?;
+        origins.transcode_workers = Some(origin);
+    }
+    let profiles = if let Some((text, origin)) = chosen(
+        flags.transcode_profiles.as_deref(),
+        env("RITORNEL_TRANSCODE_PROFILES"),
+        None,
+    ) {
+        origins.transcode_profiles = Some(origin);
+        Some(
+            serde_json::from_str(&text.unwrap_or_default()).map_err(|e| {
+                ConfigError::Transcode(format!(
+                    "{}: invalid profiles JSON: {e}",
+                    origin.place(
+                        "--transcode-profiles",
+                        "RITORNEL_TRANSCODE_PROFILES",
+                        "transcode_profiles"
+                    )
+                ))
+            })?,
+        )
+    } else {
+        let profiles = file.transcode_profiles.take();
+        origins.transcode_profiles = profiles.as_ref().map(|_| Origin::File);
+        profiles
+    };
+    if let (Some(profiles), Some(origin)) = (profiles, origins.transcode_profiles) {
+        let source = origin.place(
+            "--transcode-profiles",
+            "RITORNEL_TRANSCODE_PROFILES",
+            "transcode_profiles",
+        );
+        for (name, profile) in profiles {
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(ConfigError::Transcode(format!(
+                    "{source}: profile names must contain 1 to 64 letters, digits, hyphens \
+                     or underscores"
+                )));
+            }
+            profile.validate().map_err(|e| {
+                ConfigError::Transcode(format!("{source}: transcode profile {name}: {e}"))
+            })?;
+            transcode.profiles.insert(name, profile);
+        }
+    }
+    Ok(transcode)
+}
+
+#[cfg(not(feature = "transcode"))]
+fn transcode_settings(
+    flags: &Flags,
+    file: &mut File,
+    _origins: &mut Origins,
+    _env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<TranscodeConfig, ConfigError> {
+    // Accept transcode flags and config.toml keys when transcoding is compiled out.
+    let _ = (
+        &flags.transcode_cache_size,
+        &flags.transcode_workers,
+        &flags.transcode_profiles,
+        &file.transcode_cache_size,
+        &file.transcode_workers,
+        &file.transcode_profiles,
+    );
+    Ok(TranscodeConfig)
 }
 
 /// A size such as `512 MiB` or `8GiB`, in bytes: a whole number above 0 and

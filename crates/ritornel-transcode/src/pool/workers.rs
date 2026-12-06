@@ -23,10 +23,15 @@ pub(super) struct Workers {
 pub(super) struct JoinWorkers(Arc<Mutex<Vec<JoinHandle<()>>>>);
 
 impl Drop for JoinWorkers {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "shutdown must join all spawned workers before closing the store"
+    )]
     fn drop(&mut self) {
-        let Ok(mut threads) = self.0.lock() else {
-            return;
-        };
+        let mut threads = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for thread in threads.drain(..) {
             let _ = thread.join();
         }

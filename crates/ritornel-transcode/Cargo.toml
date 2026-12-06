@@ -13,7 +13,6 @@ ritornel-domain.workspace = true
 ritornel-store.workspace = true
 blake3.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 lofty = "=0.25.5"
 rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "cache", "functions"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -27,9 +26,10 @@ rustix = { version = "1.1.6", features = ["process"] }
 
 [features]
 default = []
-extra-image-formats = ["image/bmp", "image/gif", "image/webp"]
+extra-image-formats = ["ritornel-audio/extra-image-formats"]
 
 [dev-dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 ritornel-catalog = { workspace = true, features = ["test-helpers"] }
 ritornel-store = { workspace = true, features = ["test-helpers"] }
 tokio = { version = "1.54.1", features = ["rt"] }
