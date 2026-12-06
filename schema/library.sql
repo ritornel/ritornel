@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  3a4eca6fbff9450c3c286f9ea3fe9fbf45ed5e71856d5f0a2431291faaafadb5
+--   0001_initial  da16632cc88e08c8981359a8da1174c02c89453ead6c9078eef4241e4955d437
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1618,7 +1618,7 @@ CREATE INDEX track_display_artist_credit ON track (display_artist_credit_id);
 
 CREATE INDEX track_title ON track (listed, filed_title, id);
 
-CREATE INDEX track_album ON track (listed, (release_id IS NULL), filed_album_artist, (album_year IS NULL), album_year, album_title, release_id, (display_disc_number IS NULL), display_disc_number, (display_track_number IS NULL), display_track_number, (CASE WHEN release_id IS NULL THEN filed_title END), id);
+CREATE INDEX track_album ON track (listed, (release_id IS NULL), filed_album_artist, (album_year IS NULL), album_year, album_title, release_id, (CASE WHEN release_id IS NOT NULL THEN (display_disc_number IS NULL) END), (CASE WHEN release_id IS NOT NULL THEN display_disc_number END), (CASE WHEN release_id IS NOT NULL THEN (display_track_number IS NULL) END), (CASE WHEN release_id IS NOT NULL THEN display_track_number END), (CASE WHEN release_id IS NULL THEN filed_title END), id);
 
 CREATE INDEX track_plays ON track (listed, (plays IS NULL), plays DESC, filed_title, id);
 

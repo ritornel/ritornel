@@ -462,19 +462,24 @@ impl LibraryStore {
                 [play_row_id, MAX_PROVENANCE_CHILDREN],
                 |row| {
                     let source_key: Vec<u8> = row.get(6)?;
-                    let kind: String = row.get(3)?;
+                    let raw_kind: String = row.get(3)?;
                     let payload_json: String = row.get(10)?;
                     let said: Said = matches!(
-                        kind.as_str(),
+                        raw_kind.as_str(),
                         "capture" | "scrobble_import" | "stream_import"
                     )
                     .then(|| serde_json::from_str(&payload_json).unwrap_or_default())
                     .unwrap_or_default();
+                    let kind = match raw_kind.as_str() {
+                        "capture" => "listen",
+                        "scrobble_import" => "import",
+                        other => other,
+                    };
                     Ok(InspectedObservation {
                         id: row.get(0)?,
                         endpoint_name: row.get(1)?,
                         endpoint_kind: row.get(2)?,
-                        kind,
+                        kind: kind.to_owned(),
                         role: row.get(4)?,
                         joined_by: row.get(5)?,
                         source_key: format_key(&source_key),
@@ -1094,5 +1099,90 @@ mod tests {
                 "expected Forbidden filtering {tbl}.{col} without folders:manage, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn ops_play_maps_observation_kinds_to_wire_names() {
+        let scratch = crate::testing::Scratch::new();
+        let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_nine);
+        let clock = Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
+        let server = Id::from_bytes([0x01; 16]);
+        let play_uuid = Id::from_bytes([0xaa; 16]);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev)
+             VALUES (X'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'import', NULL, 'lastfm-import', 7)",
+            [],
+        )
+        .unwrap();
+        let import_ep: i64 = conn.last_insert_rowid();
+        let listener_id: i64 = conn
+            .query_row("SELECT min(id) FROM listener", [], |r| r.get(0))
+            .unwrap();
+        let source_item_id: i64 = conn
+            .query_row("SELECT min(id) FROM source_item", [], |r| r.get(0))
+            .unwrap();
+        let player_ep: i64 = conn
+            .query_row(
+                "SELECT min(id) FROM history_endpoint WHERE kind = 'player'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO history_observation
+               (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                captured_at_ms, received_at_ms, zone_basis, played_at_ms, ingested_at_revision,
+                record_version, record, rev)
+             VALUES
+               (X'c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1', ?1, X'01', 'capture', ?3, ?4,
+                1000, 1001, 'none', 1000, 7, 1,
+                '{\"msPlayed\": 180000, \"title\": \"Captured Song\"}', 7),
+               (X'c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2', ?2, X'02', 'scrobble_import', ?3, ?4,
+                1000, 1002, 'none', 1000, 7, 1,
+                '{\"artist\": \"Imported Artist\", \"title\": \"Imported Song\"}', 7)",
+            (player_ep, import_ep, source_item_id, listener_id),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO play_event
+               (public_uuid, listener_id, source_item_id, event_at_ms, time_anchor, clock_basis,
+                zone_basis, calendar_basis, evidence_class, ms_played, outcome, counts,
+                count_basis, play_rule_version, grouper_version, is_ours, rev)
+             VALUES (?1, ?2, ?3, 1000, 'start', 'hub_age', 'none', 'none', 'observed',
+                     180000, 'listened', 1, 'play_rule', 1, 1, 1, 7)",
+            (play_uuid.as_bytes().as_slice(), listener_id, source_item_id),
+        )
+        .unwrap();
+        let play_id: i64 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO play_event_observation
+               (play_event_id, observation_id, role, rev, joined_by)
+             SELECT ?1, id, CASE kind WHEN 'capture' THEN 'primary' ELSE 'corroborating' END,
+                    7, CASE kind WHEN 'capture' THEN NULL ELSE 'echo' END
+             FROM history_observation
+             WHERE public_uuid IN (
+                 X'c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1',
+                 X'c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2'
+             )",
+            [play_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let library = LibraryStore::open(&path, server, clock, Arc::new(OsEntropy)).unwrap();
+        let inspected = library.inspect_play(play_uuid).unwrap().unwrap();
+        let kinds: Vec<_> = inspected
+            .observations
+            .iter()
+            .map(|o| (o.kind.as_str(), o.title.as_deref(), o.ms_played))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("listen", Some("Captured Song"), Some(180_000)),
+                ("import", Some("Imported Song"), None),
+            ]
+        );
     }
 }

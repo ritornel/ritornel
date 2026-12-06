@@ -1486,8 +1486,8 @@ fn is_history_projection_table(name: &str) -> bool {
 
 /// SQLite `SQLITE_DENY` authorizer installed while history projection SQL runs.
 ///
-/// Allows writes to `derived_history` tables plus `UPDATE` of `plays` on
-/// `track` and `release` on `main`; denies every durable table (including
+/// Allows writes to `derived_history` tables plus `UPDATE` of `plays` and
+/// `rev` on `track` and `release` on `main`; denies every durable table (including
 /// `library_meta`), all other `derived_catalog` tables/columns, `PRAGMA`,
 /// `ATTACH`, transactions/savepoints, and DDL.
 fn history_projection_authorizer(ctx: AuthContext<'_>) -> Authorization {
@@ -1507,7 +1507,8 @@ fn history_projection_authorizer(ctx: AuthContext<'_>) -> Authorization {
             column_name,
         } if on_main
             && (is_history_projection_table(table_name)
-                || (matches!(table_name, "track" | "release") && column_name == "plays")) =>
+                || (matches!(table_name, "track" | "release")
+                    && matches!(column_name, "plays" | "rev"))) =>
         {
             Authorization::Allow
         }
@@ -3444,10 +3445,10 @@ mod tests {
                             conn.execute("PRAGMA foreign_keys = OFF", []),
                             "PRAGMA foreign_keys",
                         );
-                        conn.execute("UPDATE track SET plays = 0 WHERE 0", [])
-                            .expect("UPDATE track.plays");
-                        conn.execute("UPDATE release SET plays = 0 WHERE 0", [])
-                            .expect("UPDATE release.plays");
+                        conn.execute("UPDATE track SET plays = 0, rev = 0 WHERE 0", [])
+                            .expect("UPDATE track.plays/rev");
+                        conn.execute("UPDATE release SET plays = 0, rev = 0 WHERE 0", [])
+                            .expect("UPDATE release.plays/rev");
                         conn.execute("DELETE FROM play_event WHERE 0", [])
                             .expect("DELETE play_event");
                         Ok("{}".to_owned())

@@ -24,16 +24,6 @@ pub fn said(connection: &Connection, recordings: &[i64]) -> Result<HashMap<i64, 
     said_where(connection, |recording| wanted.contains(&recording))
 }
 
-/// The recordings, by their canonical keys, whose stars are at least
-/// `rating`.
-pub fn rated_at_least(connection: &Connection, rating: i64) -> Result<Vec<i64>, Error> {
-    Ok(said_where(connection, |_| true)?
-        .into_iter()
-        .filter(|(_, said)| said.rating.is_some_and(|stars| stars >= rating))
-        .map(|(recording, _)| recording)
-        .collect())
-}
-
 crate::sql_row! {
     struct RatingRow {
         kind: String = "lr.kind",

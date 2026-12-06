@@ -205,7 +205,7 @@ fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<Strin
         (
             "artist",
             "SELECT id, coalesce(display_name,''), coalesce(display_sort_name,''),
-                    coalesce(match_name,'')
+                    coalesce(match_name,''), listed, coalesce(filed_name,'')
              FROM artist ORDER BY id",
         ),
         (
@@ -229,7 +229,10 @@ fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<Strin
             "release",
             "SELECT id, release_group_id, coalesce(display_title,''),
                     coalesce(display_artist_credit_id, -1), coalesce(display_date,''),
-                    coalesce(display_year, -1), coalesce(display_image_id, -1)
+                    coalesce(display_year, -1), coalesce(display_image_id, -1),
+                    coalesce(tile_key, -1), listed, coalesce(filed_artist,''),
+                    coalesce(filed_title,''), coalesce(plain_title,''),
+                    coalesce(sort_year, -1), coalesce(added_at_ms, -1), coalesce(plays, -1)
              FROM release ORDER BY id",
         ),
         (
@@ -237,7 +240,9 @@ fn projected_catalog_dump(store: &crate::LibraryStore) -> Vec<(String, Vec<Strin
             "SELECT id, recording_id, coalesce(release_id, -1), coalesce(display_title,''),
                     coalesce(display_artist_credit_id, -1), coalesce(display_disc_number, -1),
                     coalesce(display_track_number, -1), coalesce(display_duration_ms, -1),
-                    coalesce(display_added_at_ms, -1)
+                    coalesce(display_added_at_ms, -1), listed, coalesce(filed_title,''),
+                    coalesce(filed_album_artist,''), coalesce(album_year, -1),
+                    coalesce(album_title,''), coalesce(plays, -1)
              FROM track ORDER BY id",
         ),
         (

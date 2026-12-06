@@ -625,7 +625,7 @@ impl ToIngest {
             if device_reset || entry.play_count < prev_count {
                 return Ok(());
             }
-            done.loves += clear_endpoint_loves(
+            let cleared = clear_endpoint_loves(
                 write,
                 target.listener,
                 target.row,
@@ -634,12 +634,14 @@ impl ToIngest {
                 heart_rating,
                 self.read_at_ms,
             )?;
+            done.loves += cleared.len() as u64;
             crate::totals::sync_for_source_items(
                 write.connection(),
                 write.rev(),
                 target.listener,
-                &[entry.live.source_item_id],
+                &cleared,
             )?;
+            crate::history_store::inputs_changed(write)?;
             return Ok(());
         }
         write
@@ -663,6 +665,7 @@ impl ToIngest {
             target.listener,
             &[entry.live.source_item_id],
         )?;
+        crate::history_store::inputs_changed(write)?;
         done.loves += 1;
         Ok(())
     }
@@ -770,7 +773,7 @@ fn clear_endpoint_loves(
     live: &LiveObject,
     heart_rating: NonZeroU16,
     at_ms: i64,
-) -> Result<u64, Error> {
+) -> Result<Vec<i64>, Error> {
     let connection = write.connection();
     let lineage = love_lineage_items(connection, target_row, endpoint, live, heart_rating)?;
     let mut latest_cleared: BTreeMap<i64, bool> = BTreeMap::new();
@@ -820,8 +823,7 @@ fn clear_endpoint_loves(
         to_clear.push(live.source_item_id);
     }
 
-    let mut written = 0_u64;
-    for item_id in to_clear {
+    for &item_id in &to_clear {
         connection
             .prepare_cached(
                 "INSERT INTO listener_rating
@@ -830,9 +832,8 @@ fn clear_endpoint_loves(
                  VALUES (?1, ?2, 'love', 1, ?3, ?4, ?5)",
             )?
             .execute(params![listener, item_id, endpoint, at_ms, write.rev()])?;
-        written += 1;
     }
-    Ok(written)
+    Ok(to_clear)
 }
 
 impl crate::History<'_> {

@@ -264,11 +264,11 @@ fn copy_from_connection(src: &Connection, dst: &Connection) -> Result<(), Error>
 /// Applies `link.totalsSince` deltas inside a single satellite transaction,
 /// monotonically by `updated_at_revision`, upserting `listener_recording_state`
 /// and `album_play_totals` (including zero/tombstone rows), refreshing
-/// `track.plays` and `release.plays` for `active_listener_id`, and advancing
-/// the replica's local `library_meta.rev` sync watermark.
+/// `track.plays` and `release.plays` for the replica's active listener
+/// (`SELECT min(id) FROM listener`), and advancing the replica's local
+/// `library_meta.rev` sync watermark.
 pub fn sync_replica_totals(
     replica: &mut Connection,
-    active_listener_id: i64,
     through_revision: i64,
     recordings: &[ReplicaRecordingState],
     albums: &[ReplicaAlbumTotal],
@@ -285,6 +285,8 @@ pub fn sync_replica_totals(
         ));
     }
     let tx = replica.transaction()?;
+    let active_listener_id: Option<i64> =
+        tx.query_row("SELECT min(id) FROM listener", [], crate::sql_row::scalar)?;
     let mut upsert_rec = tx.prepare_cached(
         "INSERT INTO listener_recording_state
            (listener_id, recording_id, plays, last_played_at_ms,
@@ -303,7 +305,7 @@ pub fn sync_replica_totals(
                 AND excluded.rev >= listener_recording_state.rev)",
     )?;
     let mut update_track = tx.prepare_cached(
-        "UPDATE track SET plays = ?1
+        "UPDATE track SET plays = ?1, rev = max(rev, ?3)
          WHERE plays IS NOT ?1
            AND NOT EXISTS (
              SELECT 1 FROM entity_successor
@@ -327,8 +329,8 @@ pub fn sync_replica_totals(
             r.updated_at_revision,
             r.rev,
         );
-        if upsert_rec.execute(params)? > 0 && r.listener_id == active_listener_id {
-            update_track.execute((r.plays, r.recording_id))?;
+        if upsert_rec.execute(params)? > 0 && Some(r.listener_id) == active_listener_id {
+            update_track.execute((r.plays, r.recording_id, r.rev))?;
         }
     }
     drop((upsert_rec, update_track));
@@ -347,8 +349,9 @@ pub fn sync_replica_totals(
             OR (excluded.updated_at_revision = album_play_totals.updated_at_revision
                 AND excluded.rev >= album_play_totals.rev)",
     )?;
-    let mut update_release =
-        tx.prepare_cached("UPDATE release SET plays = ?1 WHERE tile_key = ?2")?;
+    let mut update_release = tx.prepare_cached(
+        "UPDATE release SET plays = ?1, rev = max(rev, ?3) WHERE tile_key = ?2 AND plays IS NOT ?1",
+    )?;
     for a in albums {
         let p = (
             a.listener_id,
@@ -359,8 +362,8 @@ pub fn sync_replica_totals(
             a.updated_at_revision,
             a.rev,
         );
-        if upsert_album.execute(p)? > 0 && a.listener_id == active_listener_id {
-            update_release.execute((a.plays, a.tile_key))?;
+        if upsert_album.execute(p)? > 0 && Some(a.listener_id) == active_listener_id {
+            update_release.execute((a.plays, a.tile_key, a.rev))?;
         }
     }
     drop((upsert_album, update_release));
@@ -434,7 +437,7 @@ mod tests {
             updated_at_revision: 20,
             rev: 20,
         };
-        sync_replica_totals(&mut replica, 1, 20, &[rec20], &[alb20]).unwrap();
+        sync_replica_totals(&mut replica, 20, &[rec20], &[alb20]).unwrap();
 
         let rec19 = ReplicaRecordingState {
             plays: 1,
@@ -449,7 +452,7 @@ mod tests {
             rev: 19,
             ..alb20
         };
-        sync_replica_totals(&mut replica, 1, 19, &[rec19], &[alb19]).unwrap();
+        sync_replica_totals(&mut replica, 19, &[rec19], &[alb19]).unwrap();
 
         let pair = |r: &rusqlite::Row<'_>| {
             let mut cur = crate::sql_row::RowCursor::new(r, 2)?;
@@ -504,7 +507,7 @@ mod tests {
             ..rec20
         };
         assert!(matches!(
-            sync_replica_totals(&mut replica, 1, 22, &[future], &[]),
+            sync_replica_totals(&mut replica, 22, &[future], &[]),
             Err(Error::Invalid(_))
         ));
         let rev_after_err: i64 = replica
@@ -523,7 +526,13 @@ mod tests {
             plays: 4,
             ..rec20
         };
-        sync_replica_totals(&mut replica, 1, 25, &[rec25], &[]).unwrap();
+        let alb25 = ReplicaAlbumTotal {
+            updated_at_revision: 25,
+            rev: 25,
+            plays: 4,
+            ..alb20
+        };
+        sync_replica_totals(&mut replica, 25, &[rec25], &[alb25]).unwrap();
         let tombstone_merged = ReplicaRecordingState {
             recording_id: 11,
             plays: 0,
@@ -531,15 +540,52 @@ mod tests {
             rev: 26,
             ..rec20
         };
-        sync_replica_totals(&mut replica, 1, 26, &[tombstone_merged], &[]).unwrap();
-        let pred_track_plays: i64 = replica
-            .query_row(
-                "SELECT plays FROM track WHERE id = 31",
-                [],
-                crate::sql_row::scalar,
+        sync_replica_totals(&mut replica, 26, &[tombstone_merged], &[]).unwrap();
+        let track30 = replica
+            .query_row("SELECT plays, rev FROM track WHERE id = 30", [], pair)
+            .unwrap();
+        let track31 = replica
+            .query_row("SELECT plays, rev FROM track WHERE id = 31", [], pair)
+            .unwrap();
+        let release21 = replica
+            .query_row("SELECT plays, rev FROM release WHERE id = 21", [], pair)
+            .unwrap();
+        assert_eq!(track30, (4, 25));
+        assert_eq!(track31, (4, 25));
+        assert_eq!(release21, (4, 25));
+
+        // Newer track/release rev is never regressed when a smaller-rev totals delta arrives.
+        replica
+            .execute_batch(
+                "UPDATE track SET rev = 30 WHERE id IN (30, 31);
+                 UPDATE release SET rev = 30 WHERE id = 21;",
             )
             .unwrap();
-        assert_eq!(pred_track_plays, 4);
+        let rec27 = ReplicaRecordingState {
+            updated_at_revision: 27,
+            rev: 27,
+            plays: 5,
+            ..rec20
+        };
+        let alb27 = ReplicaAlbumTotal {
+            updated_at_revision: 27,
+            rev: 27,
+            plays: 5,
+            ..alb20
+        };
+        sync_replica_totals(&mut replica, 27, &[rec27], &[alb27]).unwrap();
+        assert_eq!(
+            replica
+                .query_row("SELECT plays, rev FROM track WHERE id = 31", [], pair)
+                .unwrap(),
+            (5, 30)
+        );
+        assert_eq!(
+            replica
+                .query_row("SELECT plays, rev FROM release WHERE id = 21", [], pair)
+                .unwrap(),
+            (5, 30)
+        );
     }
 
     #[test]

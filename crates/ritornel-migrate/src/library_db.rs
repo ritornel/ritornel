@@ -610,6 +610,7 @@ fn copy(
                           WHERE c.endpoint_id = history_endpoint.id)",
                     ),
                 ],
+                "",
             )?,
             "import_run" => copy_unchanged_with(
                 transaction,
@@ -637,6 +638,7 @@ fn copy(
                           WHERE e.run_id = import_run.id ORDER BY e.id DESC LIMIT 1)",
                     ),
                 ],
+                "",
             )?,
             "artist_image" => transaction.execute_batch(
                 "INSERT INTO main.artist_image

@@ -890,6 +890,118 @@ fn unheart_clears_love_after_master_switch_on_replace() {
 }
 
 #[test]
+fn unheart_refreshes_rebound_predecessor_recording_and_advances_history_input_revision() {
+    let at = rig();
+    let (item_b, rev_b) = at.add_replacement_master("replacement-flac.flac");
+    let second_item = at.second_item;
+    let second_appearance = at.second_appearance;
+    let history_input_rev = || {
+        at.library
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT history_input_revision FROM library_meta WHERE id = 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+    };
+
+    // 1. Add object from item A, heart it on Zune -> love recorded on item A,
+    //    and `history_input_revision` advances even without a play delta.
+    let key1 = ObjectKey::Persistent(0x1111_0001).to_storage();
+    let obj1 = at.sync_add(1, true, 0x1111_0001, [0xaa; 32]);
+    let rev_before_heart = history_input_rev();
+    at.clock.set(T0 + HOUR);
+    let hearted = at.ingest(&[CounterEntry {
+        object_key: key1,
+        play_count: 0,
+        rating: TEST_HEART_RATING,
+    }]);
+    assert_eq!((hearted.plays, hearted.loves), (0, 1));
+    let rev_after_heart = history_input_rev();
+    assert!(rev_after_heart > rev_before_heart);
+
+    // 2. Replace object with item B carrying (0, 8).
+    at.clock.set(T0 + 2 * HOUR);
+    let key2 = ObjectKey::Persistent(0x2222_0002).to_storage();
+    at.sync_replace(
+        2,
+        obj1,
+        (item_b, rev_b),
+        0x2222_0002,
+        [0xbb; 32],
+        Some((0, TEST_HEART_RATING)),
+    );
+
+    // 3. Rebind predecessor item A to a different recording (`second_rec`) and
+    //    sync derived history so `second_rec` starts loved from item A's heart.
+    let item_a = at.item;
+    let second_rec: i64 = at
+        .library
+        .write(request(), move |write| {
+            let conn = write.connection();
+            let rec: i64 = conn.query_row(
+                "SELECT recording_id FROM placement WHERE source_item_id = ?1",
+                [second_item],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "UPDATE placement SET recording_id = ?1, track_id = ?2, rev = ?3
+                 WHERE source_item_id = ?4",
+                params![rec, second_appearance, write.rev(), item_a],
+            )?;
+            Ok(rec.to_string())
+        })
+        .unwrap()
+        .result_json
+        .parse()
+        .unwrap();
+    ritornel_history::test_helpers::rebuild_history_by(
+        &at.library.history(),
+        request(),
+        false,
+        ritornel_domain::history::PlayRule::CURRENT,
+        |_| String::new(),
+    )
+    .unwrap();
+    let loved_before: bool = at
+        .library
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT loved FROM listener_recording_state WHERE recording_id = ?1",
+                [second_rec],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(loved_before);
+
+    // 4. Unheart object 2 with zero play delta -> clears predecessor item A,
+    //    resets `second_rec`'s `loved` to 0, and advances `history_input_revision`.
+    let rev_before_clear = history_input_rev();
+    at.clock.set(T0 + 3 * HOUR);
+    let cleared = at.ingest(&[CounterEntry {
+        object_key: key2,
+        play_count: 0,
+        rating: 0,
+    }]);
+    assert_eq!((cleared.plays, cleared.loves), (0, 1));
+    assert!(history_input_rev() > rev_before_clear);
+    let loved_after: bool = at
+        .library
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT loved FROM listener_recording_state WHERE recording_id = ?1",
+                [second_rec],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(!loved_after);
+}
+
+#[test]
 fn retag_and_replace_behave_consistently_when_read_plays_starts_off() {
     let at = rig();
     at.set_read_plays(false);

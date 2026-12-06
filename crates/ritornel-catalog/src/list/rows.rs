@@ -199,8 +199,7 @@ fn artists(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
             let Some((artist_id, name, sort_name)) = found.get(key) else {
                 return Ok(gone());
             };
-            let mine = records.get(key);
-            let tiles = mine.map(|records| &records.tiles);
+            let tiles = records.get(key).map(|records| &records.tiles);
             let album_count = tiles.map_or(0, HashMap::len) as u64;
             let track_count = tiles.map_or(0, |tiles| {
                 tiles
@@ -471,7 +470,7 @@ pub(super) fn qualities(
         .filter_map(|(release, formats)| {
             let varies = formats
                 .first()
-                .is_some_and(|f| formats.iter().any(|x| x != f));
+                .is_some_and(|first| formats.iter().any(|other| other != first));
             let best = formats.into_iter().max_by_key(grade)?;
             Some((release, Quality { best, varies }))
         })
@@ -606,13 +605,8 @@ fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Row>, Error> {
             while let Some(row) = rows.next()? {
                 let rec: i64 = row.get(0)?;
                 plays.insert(rec, (count(row.get(1)?), row.get(2)?));
-                said.insert(
-                    rec,
-                    ritornel_store::ratings::Said {
-                        rating: row.get(3)?,
-                        loved: row.get::<_, i64>(4)? != 0,
-                    },
-                );
+                let (rating, loved) = (row.get(3)?, row.get::<_, i64>(4)? != 0);
+                said.insert(rec, ritornel_store::ratings::Said { rating, loved });
             }
         }
     }

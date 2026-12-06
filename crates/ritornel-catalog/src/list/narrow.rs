@@ -100,16 +100,18 @@ fn found(connection: &Connection, sql: &str, with: &[&dyn ToSql]) -> Result<Vec<
 fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<Vec<Found>, Error> {
     match predicate {
         Predicate::RatedAtLeast { rating } => {
-            let rated = ritornel_store::ratings::rated_at_least(connection, i64::from(*rating))?;
-            let keys = serde_json::to_string(&rated)?;
+            // Never decide from ratings a rebuild has half derived.
+            ritornel_store::HistorySnapshotToken::take(connection)?;
             found(
                 connection,
                 "SELECT ta.id, ta.release_id FROM track ta
                  LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-                 WHERE coalesce(sr.successor_id, ta.recording_id)
-                       IN (SELECT value FROM json_each(?1))
+                 WHERE coalesce(sr.successor_id, ta.recording_id) IN (
+                   SELECT recording_id FROM listener_recording_state
+                   WHERE listener_id = (SELECT min(id) FROM listener)
+                     AND rating >= ?1)
                    AND ta.filed_title IS NOT NULL",
-                &[&keys],
+                &[&i64::from(*rating)],
             )
         }
         Predicate::AddedWithin { days } => found(
@@ -247,11 +249,14 @@ impl Records {
             }
             Predicate::Artists { artist_ids } => {
                 let keys = keys_json(connection, "artist", artist_ids.iter().map(|&id| id.into()))?;
-                let mut statement = connection.prepare(&format!(
-                    "SELECT id FROM release WHERE display_artist_credit_id IN ({CREDITS})"
-                ))?;
-                let rows = statement.query_map([keys], |row| row.get(0))?;
-                Self::Shown(rows.collect::<Result<_, _>>()?)
+                let sql =
+                    format!("SELECT id FROM release WHERE display_artist_credit_id IN ({CREDITS})");
+                Self::Shown(
+                    connection
+                        .prepare(&sql)?
+                        .query_map([keys], |row| row.get(0))?
+                        .collect::<Result<_, _>>()?,
+                )
             }
             _ => Self::Any(
                 songs(connection, predicate, now_ms)?

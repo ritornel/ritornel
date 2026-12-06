@@ -121,7 +121,7 @@ fn tables_without_rev(connection: &Connection) -> Vec<String> {
     names(
         connection,
         "SELECT t.name FROM pragma_table_list AS t
-         WHERE t.schema = 'main' AND t.type = 'table' AND t.name NOT LIKE 'sqlite_%'
+         WHERE t.schema = 'main' AND t.type = 'table' AND t.name NOT GLOB 'sqlite_*'
            AND t.name <> 'schema_migration'
            AND NOT EXISTS (
              SELECT 1 FROM pragma_table_info(t.name) AS c
@@ -216,8 +216,8 @@ fn replica_schema_matches_the_committed_snapshot() {
         .query_row(
             "SELECT count(*) FROM sqlite_schema
              WHERE type = 'table'
-               AND name NOT LIKE 'sqlite_%'
-               AND name NOT LIKE 'search_text%'",
+               AND name NOT GLOB 'sqlite_*'
+               AND name NOT GLOB 'search_text*'",
             [],
             |r| r.get(0),
         )
@@ -240,7 +240,7 @@ fn replica_schema_matches_the_committed_snapshot() {
     let tables: Vec<String> = conn
         .prepare(
             "SELECT name FROM sqlite_schema
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'search_text%'
+             WHERE type = 'table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'search_text*'
              ORDER BY name",
         )
         .unwrap()

@@ -719,12 +719,34 @@ fn the_loved_tracks_follow_the_list_and_show_on_the_track() {
     assert_eq!((stored.new, stored.cleared), (0, 0));
     assert_eq!(rig.revision(), before, "the same list writes nothing");
 
+    let before_input_rev: i64 = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT history_input_revision FROM library_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     let stored = rig
         .library
         .history()
         .replace_loves(rig.account, &loves[1..])
         .unwrap();
     assert_eq!((stored.new, stored.cleared), (0, 1));
+    let after_input_rev: i64 = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT history_input_revision FROM library_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(after_input_rev, rig.revision());
+    assert!(after_input_rev > before_input_rev);
     let shown = rig
         .library
         .history()

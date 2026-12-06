@@ -361,3 +361,134 @@ where
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use ritornel_contract::{ListKind, Query, Row, Sort, SortKey};
+    use ritornel_store::{
+        REPLICA_SCHEMA, ReplicaAlbumTotal, ReplicaRecordingState, sync_replica_totals,
+    };
+    use rusqlite::Connection;
+
+    use super::{open, rows};
+
+    #[test]
+    fn sync_replica_totals_ignores_secondary_listener_for_sort_and_rows() {
+        let mut replica = Connection::open_in_memory().unwrap();
+        replica.execute_batch(REPLICA_SCHEMA).unwrap();
+        replica
+            .execute_batch(
+                "INSERT INTO listener (id, public_uuid, name)
+                 VALUES (1, randomblob(16), 'first'), (2, randomblob(16), 'second');
+                 INSERT INTO library_meta
+                   (id, library_uuid, hub_server_id, hub_epoch, rev, derived_schema_version,
+                    normalizer_version, created_at_ms, history_input_revision, catalog_revision,
+                    projected_catalog_revision, history_rebuild_pending)
+                 VALUES (1, randomblob(16), 1, 1, 10, 1, 3, 100, 10, 1, 1, 0);
+                 INSERT INTO entity (id, kind, public_uuid, rev)
+                 VALUES (10, 'recording', randomblob(16), 1),
+                        (11, 'recording', randomblob(16), 1),
+                        (20, 'release_group', randomblob(16), 1),
+                        (21, 'release', randomblob(16), 1),
+                        (22, 'release_group', randomblob(16), 1),
+                        (23, 'release', randomblob(16), 1),
+                        (30, 'track', randomblob(16), 1),
+                        (31, 'track', randomblob(16), 1);
+                 INSERT INTO recording (id, public_uuid, rev)
+                 VALUES (10, randomblob(16), 1), (11, randomblob(16), 1);
+                 INSERT INTO release_group (id, public_uuid, rev)
+                 VALUES (20, randomblob(16), 1), (22, randomblob(16), 1);
+                 INSERT INTO release
+                   (id, public_uuid, release_group_id, tile_key, display_title,
+                    plain_title, filed_artist, listed, plays, rev)
+                 VALUES (21, randomblob(16), 20, 20, 'Album A', 'album a', 'artist', 1, 0, 1),
+                        (23, randomblob(16), 22, 22, 'Album B', 'album b', 'artist', 1, 0, 1);
+                 UPDATE release_group SET display_release_id = id + 1 WHERE id IN (20, 22);
+                 INSERT INTO track
+                   (id, public_uuid, recording_id, release_id, display_title,
+                    filed_title, listed, plays, rev)
+                 VALUES (30, randomblob(16), 10, 21, 'Song A', 'song a', 1, 0, 1),
+                        (31, randomblob(16), 11, 23, 'Song B', 'song b', 1, 0, 1);",
+            )
+            .unwrap();
+
+        let rec = |listener_id, recording_id, plays| ReplicaRecordingState {
+            listener_id,
+            recording_id,
+            plays,
+            last_played_at_ms: None,
+            last_played_date_ymd: None,
+            rating: None,
+            loved_sources: 0,
+            updated_at_revision: 12,
+            rev: 12,
+        };
+        let alb = |listener_id, tile_key, plays| ReplicaAlbumTotal {
+            listener_id,
+            tile_key,
+            plays,
+            last_played_at_ms: None,
+            last_played_date_ymd: None,
+            updated_at_revision: 12,
+            rev: 12,
+        };
+        // Listener 1 (active: min(id) = 1) has 9 > 5; listener 2 has reversed 1 < 20.
+        sync_replica_totals(
+            &mut replica,
+            12,
+            &[rec(1, 10, 9), rec(1, 11, 5), rec(2, 10, 1), rec(2, 11, 20)],
+            &[alb(1, 20, 9), alb(1, 22, 5), alb(2, 20, 1), alb(2, 22, 20)],
+        )
+        .unwrap();
+
+        let q = Query {
+            sort: Some(vec![Sort {
+                key: SortKey::Plays,
+            }]),
+            ..Query::default()
+        };
+        let song_plan = open::Plan::of(ListKind::Songs, &q).unwrap();
+        let song_view = open::resolve(&replica, &song_plan, 0).unwrap();
+        assert_eq!(song_view.ids, [30, 31]);
+        let song_rows = rows::read(&replica, ListKind::Songs, &song_view.ids).unwrap();
+        let song_plays: Vec<_> = song_rows
+            .into_iter()
+            .map(|r| match r {
+                Row::Song(s) => (s.title, s.play_count),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            song_plays,
+            [
+                (Some("Song A".to_owned()), 9),
+                (Some("Song B".to_owned()), 5)
+            ]
+        );
+
+        let album_plan = open::Plan::of(ListKind::Albums, &q).unwrap();
+        let album_view = open::resolve(&replica, &album_plan, 0).unwrap();
+        assert_eq!(album_view.ids, [20, 22]);
+        let album_rows = rows::read(&replica, ListKind::Albums, &album_view.ids).unwrap();
+        let album_titles: Vec<_> = album_rows
+            .into_iter()
+            .map(|r| match r {
+                Row::Album(a) => a.title,
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            album_titles,
+            [Some("Album A".to_owned()), Some("Album B".to_owned())]
+        );
+        let rel_plays: (i64, i64) = (
+            replica
+                .query_row("SELECT plays FROM release WHERE id = 21", [], |r| r.get(0))
+                .unwrap(),
+            replica
+                .query_row("SELECT plays FROM release WHERE id = 23", [], |r| r.get(0))
+                .unwrap(),
+        );
+        assert_eq!(rel_plays, (9, 5));
+    }
+}

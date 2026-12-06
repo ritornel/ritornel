@@ -1410,6 +1410,7 @@ impl crate::History<'_> {
                     rows.listener,
                     &touched_items,
                 )?;
+                crate::history_store::inputs_changed(write)?;
                 Ok(serde_json::to_string(&(
                     stored.loved,
                     stored.new,

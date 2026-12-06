@@ -462,28 +462,35 @@ fn insert_legacy_listen(at: &Library, record: &ListenRecord) {
                 client: None,
             },
             move |write| {
+                let (endpoint, endpoint_uuid): (i64, [u8; 16]) = write.connection().query_row(
+                    "SELECT id, public_uuid FROM history_endpoint
+                     WHERE kind = 'player' AND player_uuid = ?1",
+                    [server_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let obs_uuid =
+                    ritornel_store::observation_uuid(endpoint_uuid, rec.listen_id.as_bytes());
                 write.connection().execute(
                     "INSERT INTO history_observation
-                       (endpoint_id, external_key, kind, source_item_id, listener_id,
-                        captured_at_utc_ms, received_at_utc_ms, sent_at_utc_ms, sent_mono_ms,
+                       (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
+                        captured_at_ms, received_at_ms, sent_at_ms, sent_mono_ms,
                         sent_boot_id, clock_skew_ms, zone_basis, played_at_ms,
-                        record_version, record, rev)
-                     VALUES ((SELECT id FROM history_endpoint WHERE kind = 'player'
-                                AND player_uuid = ?1),
-                             ?2, 'listen',
-                             (SELECT id FROM source_item WHERE public_id = ?3),
-                             (SELECT id FROM listener WHERE public_id = ?4),
-                             ?5, ?5, ?5, 0, ?6, 0, 'none', ?7, 1, ?8, ?9)",
+                        ingested_at_revision, record_version, record, rev)
+                     VALUES (?1, ?2, ?3, 'capture',
+                             (SELECT id FROM source_item WHERE public_uuid = ?4),
+                             (SELECT id FROM listener WHERE public_uuid = ?5),
+                             ?6, ?6, ?6, 0, ?7, 0, 'none', ?8, ?9, 1, ?10, ?9)",
                     rusqlite::params![
-                        server_id.as_bytes(),
+                        obs_uuid.as_slice(),
+                        endpoint,
                         rec.listen_id.as_bytes(),
                         rec.source_item.as_bytes(),
                         rec.listener.as_bytes(),
                         rec.ended_at_ms,
                         rec.boot.as_bytes(),
                         rec.started_at_ms,
-                        payload,
                         write.rev(),
+                        payload,
                     ],
                 )?;
                 Ok(String::new())

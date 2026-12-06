@@ -35,7 +35,7 @@ pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<(), Error> {
     }
     if let Some(active_id) = active {
         connection.execute(
-            "UPDATE track SET plays = 0
+            "UPDATE track SET plays = 0, rev = ?2
              WHERE plays > 0
                AND NOT EXISTS (
                  SELECT 1 FROM listener_recording_state lrs
@@ -47,10 +47,13 @@ pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<(), Error> {
                    )
                    AND lrs.plays > 0
                )",
-            [active_id],
+            (active_id, rev),
         )?;
     } else {
-        connection.execute("UPDATE track SET plays = 0 WHERE plays > 0", [])?;
+        connection.execute(
+            "UPDATE track SET plays = 0, rev = ?1 WHERE plays > 0",
+            [rev],
+        )?;
     }
     Ok(())
 }
@@ -298,12 +301,11 @@ fn sync_listener_with(
 }
 
 fn all_listeners(connection: &Connection) -> Result<Vec<i64>, Error> {
-    let mut stmt = connection.prepare_cached(
-        "SELECT id FROM listener UNION SELECT DISTINCT listener_id FROM play_event
-         UNION SELECT DISTINCT listener_id FROM listener_recording_state
-         UNION SELECT DISTINCT listener_id FROM album_play_totals ORDER BY 1",
-    )?;
-    Ok(stmt
+    let sql = "SELECT id FROM listener UNION SELECT DISTINCT listener_id FROM play_event
+               UNION SELECT DISTINCT listener_id FROM listener_recording_state
+               UNION SELECT DISTINCT listener_id FROM album_play_totals ORDER BY 1";
+    Ok(connection
+        .prepare_cached(sql)?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?)
 }
@@ -316,13 +318,14 @@ fn query_listener_map<V>(
     mut map_row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<(i64, V)>,
 ) -> Result<HashMap<i64, V>, Error> {
     let mut stmt = connection.prepare_cached(sql)?;
-    Ok(if let Some(json) = scope_json {
-        stmt.query_map((listener, json), &mut map_row)?
-            .collect::<Result<_, _>>()?
-    } else {
-        stmt.query_map([listener], &mut map_row)?
-            .collect::<Result<_, _>>()?
-    })
+    if let Some(json) = scope_json {
+        return Ok(stmt
+            .query_map((listener, json), &mut map_row)?
+            .collect::<Result<_, _>>()?);
+    }
+    Ok(stmt
+        .query_map([listener], &mut map_row)?
+        .collect::<Result<_, _>>()?)
 }
 
 fn read_recording_plays(
@@ -375,7 +378,7 @@ fn apply_recording_rows(
            rev = excluded.rev",
     )?;
     let mut upd_track = connection.prepare_cached(
-        "UPDATE track SET plays = ?2
+        "UPDATE track SET plays = ?2, rev = ?3
          WHERE plays IS NOT ?2
            AND NOT EXISTS (
              SELECT 1 FROM entity_successor
@@ -408,7 +411,7 @@ fn apply_recording_rows(
             ))?;
         }
         if is_active {
-            upd_track.execute((rec, count))?;
+            upd_track.execute((rec, count, rev))?;
         }
     }
     Ok(())
@@ -495,12 +498,13 @@ fn apply_album_rows(
            updated_at_revision = excluded.updated_at_revision,
            rev = excluded.rev",
     )?;
-    let mut upd_release = connection
-        .prepare_cached("UPDATE release SET plays = ?2 WHERE tile_key = ?1 AND plays IS NOT ?2")?;
+    let mut upd_release = connection.prepare_cached(
+        "UPDATE release SET plays = ?2, rev = ?3 WHERE tile_key = ?1 AND plays IS NOT ?2",
+    )?;
     for &tk in tiles {
         let desired = albums.get(&tk).copied().unwrap_or((0, None, None));
         if is_active {
-            upd_release.execute((tk, desired.0))?;
+            upd_release.execute((tk, desired.0, rev))?;
         }
         let prev = existing.get(&tk).copied();
         if prev.is_none() && desired == (0, None, None) {
@@ -624,9 +628,74 @@ mod tests {
         )
         .unwrap();
         sync_all(&conn, 3).unwrap();
-        let after: i64 = conn
-            .query_row("SELECT plays FROM track WHERE id = 31", [], |r| r.get(0))
+        let after: (i64, i64) = conn
+            .query_row("SELECT plays, rev FROM track WHERE id = 31", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
-        assert_eq!(after, 0);
+        assert_eq!(after, (0, 3));
+    }
+
+    #[test]
+    fn sync_for_recordings_advances_track_and_release_rev_when_plays_change() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        ritornel_store::migrate::run(
+            &mut conn,
+            ritornel_store::migrate::LIBRARY,
+            &FixedClock::at(0),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO library_revision (rev, committed_at_ms, method) VALUES (1, 100, 'test');
+             INSERT INTO listener (id, public_uuid, name, zone_periods_json, rev)
+               VALUES (1, randomblob(16), 'me', '[]', 1);
+             INSERT INTO entity (id, kind, public_uuid, rev)
+               VALUES (10, 'recording', randomblob(16), 1),
+                      (20, 'release_group', randomblob(16), 1),
+                      (21, 'release', randomblob(16), 1),
+                      (31, 'track', randomblob(16), 1);
+             INSERT INTO recording (id, public_uuid, rev) VALUES (10, randomblob(16), 1);
+             INSERT INTO release_group (id, public_uuid, rev) VALUES (20, randomblob(16), 1);
+             INSERT INTO release
+               (id, public_uuid, release_group_id, tile_key, listed, plays, rev)
+               VALUES (21, randomblob(16), 20, 20, 1, 0, 1);
+             INSERT INTO track
+               (id, public_uuid, recording_id, release_id, listed, plays, filed_title, rev)
+               VALUES (31, randomblob(16), 10, 21, 1, 0, 'song', 1);
+             INSERT INTO library_revision (rev, committed_at_ms, method) VALUES (2, 200, 'play');
+             INSERT INTO play_event
+               (id, public_uuid, listener_id, recording_id, event_at_ms, time_anchor, clock_basis,
+                zone_basis, calendar_basis, evidence_class, outcome, counts, count_basis,
+                play_rule_version, grouper_version, excluded, is_ours, rev)
+               VALUES (1, randomblob(16), 1, 10, 1000, 'start', 'source_utc', 'none', 'none',
+                       'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 1, 2);",
+        )
+        .unwrap();
+        sync_for_recordings(&conn, 2, 1, &[10]).unwrap();
+        let changed_tracks: Vec<i64> = conn
+            .prepare("SELECT id FROM track WHERE rev > 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let changed_releases: Vec<i64> = conn
+            .prepare("SELECT id FROM release WHERE rev > 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(changed_tracks, vec![31]);
+        assert_eq!(changed_releases, vec![21]);
+        let (track_plays, rel_plays): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT plays FROM track WHERE id = 31),
+                        (SELECT plays FROM release WHERE id = 21)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((track_plays, rel_plays), (1, 1));
     }
 }

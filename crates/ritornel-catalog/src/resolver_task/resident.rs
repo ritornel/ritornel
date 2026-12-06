@@ -193,6 +193,7 @@ test_helper! {
     #[derive(Debug, Default, Clone)]
     struct Shown {
         pub(super) artists: HashMap<ArtistIdKey, (Text, Text, Text)>,
+        pub(super) live_artists: HashSet<ArtistIdKey>,
         pub(super) recordings: HashMap<RecordingKey, (Text, Option<CreditKey>)>,
         pub(super) groups: HashMap<ReleaseGroupKey, GroupShown>,
         pub(super) releases: HashMap<ReleaseKey, ReleaseShown>,
@@ -621,6 +622,13 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
                 (r.get(1)?, r.get(2)?, r.get(3)?),
             ))
         },
+    )?
+    .into_iter()
+    .collect();
+    shown.live_artists = rows(
+        connection,
+        "SELECT id FROM artist WHERE listed <> 0 OR filed_name IS NOT NULL",
+        |r| Ok(ArtistIdKey::from_raw(r.get(0)?)),
     )?
     .into_iter()
     .collect();
@@ -1110,6 +1118,12 @@ impl ResidentCatalog {
                 ),
             );
         }
+        self.shown.live_artists = patch
+            .artist_rows
+            .iter()
+            .copied()
+            .map(ArtistIdKey::from_raw)
+            .collect();
         for (row, key) in &patch.rekeyed {
             if let Some(entry) = self.shown.artists.get_mut(row) {
                 entry.2 = key.clone();

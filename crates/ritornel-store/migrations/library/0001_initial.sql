@@ -1602,7 +1602,7 @@ CREATE INDEX track_display_artist_credit ON track (display_artist_credit_id);
 
 CREATE INDEX track_title ON track (listed, filed_title, id);
 
-CREATE INDEX track_album ON track (listed, (release_id IS NULL), filed_album_artist, (album_year IS NULL), album_year, album_title, release_id, (display_disc_number IS NULL), display_disc_number, (display_track_number IS NULL), display_track_number, (CASE WHEN release_id IS NULL THEN filed_title END), id);
+CREATE INDEX track_album ON track (listed, (release_id IS NULL), filed_album_artist, (album_year IS NULL), album_year, album_title, release_id, (CASE WHEN release_id IS NOT NULL THEN (display_disc_number IS NULL) END), (CASE WHEN release_id IS NOT NULL THEN display_disc_number END), (CASE WHEN release_id IS NOT NULL THEN (display_track_number IS NULL) END), (CASE WHEN release_id IS NOT NULL THEN display_track_number END), (CASE WHEN release_id IS NULL THEN filed_title END), id);
 
 CREATE INDEX track_plays ON track (listed, (plays IS NULL), plays DESC, filed_title, id);
 
