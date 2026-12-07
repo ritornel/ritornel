@@ -130,6 +130,20 @@ fn device_reads(transaction: &Transaction<'_>) -> Result<i64, Error> {
 
 /// Fills [`TABLES`] from the attached `v01`.
 pub(crate) fn take(transaction: &Transaction<'_>) -> Result<(), Error> {
+    // A stream's device is copied onto the run that read it, so one with no
+    // such run would be lost.
+    let unlinked: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM v01.stream_device d WHERE NOT EXISTS (
+           SELECT 1 FROM v01.import_run_stream s
+           WHERE s.run_id = d.run_id AND s.observation_id = d.observation_id))",
+        [],
+        |row| row.get(0),
+    )?;
+    if unlinked {
+        return Err(refused(
+            "a stream's device names a run that did not read it",
+        ));
+    }
     let counter_offset = device_reads(transaction)?;
     observations(transaction, counter_offset)?;
     transaction.execute_batch(
