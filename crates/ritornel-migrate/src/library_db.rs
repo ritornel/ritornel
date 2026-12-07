@@ -433,6 +433,9 @@ fn check(v01: &Connection) -> Result<(), Error> {
         ));
     }
     normalizer_version(v01, "")?;
+    if at >= 8 {
+        library_history::check_stream_devices(v01)?;
+    }
     Ok(())
 }
 
@@ -591,7 +594,6 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
                           WHERE c.endpoint_id = history_endpoint.id)",
                     ),
                 ],
-                "",
             )?,
             "import_run" => copy_unchanged_with(
                 transaction,
@@ -619,7 +621,6 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
                           WHERE e.run_id = import_run.id ORDER BY e.id DESC LIMIT 1)",
                     ),
                 ],
-                "",
             )?,
             "artist_image" => transaction.execute_batch(
                 "INSERT INTO main.artist_image
@@ -656,10 +657,9 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
                 &kind,
                 without_rowid,
                 &[("normalizer_version", &meta_norm)],
-                "",
             )?,
             "play_event" => play_event = Some((kind, without_rowid)),
-            _ => copy_unchanged_with(transaction, &table, &kind, without_rowid, &[], "")?,
+            _ => copy_unchanged_with(transaction, &table, &kind, without_rowid, &[])?,
         }
         copied.push(table);
     }
@@ -734,7 +734,6 @@ fn copy(transaction: &Transaction<'_>) -> Result<Vec<String>, Error> {
                       WHERE a.play_event_id = play_event.id)",
                 ),
             ],
-            "",
         )?;
     }
     for (_, sql) in &triggers {
@@ -803,7 +802,6 @@ fn copy_unchanged_with(
     kind: &str,
     without_rowid: bool,
     extra: &[(&str, &str)],
-    filter: &str,
 ) -> Result<(), Error> {
     let old_table = match table {
         "device" => "sync_target",
@@ -881,7 +879,7 @@ fn copy_unchanged_with(
     tx.execute(
         &format!(
             "INSERT INTO main.\"{table}\" ({into}) \
-             SELECT {from} FROM v01.\"{old_table}\"{filter}"
+             SELECT {from} FROM v01.\"{old_table}\""
         ),
         [],
     )?;

@@ -1467,6 +1467,16 @@ fn refuses_stream_device_outside_its_run() {
     );
     let why = refusal(dir.path(), &source);
     assert!(why.contains("a run that did not read it"), "{why}");
+    // Source validation runs before any destination staging, so the same
+    // refusal fires even when the destination's parent directory is missing.
+    let missing_parent = dir.path().join("no-such-dir").join("library.db");
+    let Err(Error::Refused(early_why)) = import(&source, &missing_parent) else {
+        panic!("expected early refusal before staging writes");
+    };
+    assert!(
+        early_why.contains("a run that did not read it"),
+        "{early_why}"
+    );
 }
 
 #[test]
