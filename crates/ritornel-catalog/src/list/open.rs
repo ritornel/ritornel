@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use ritornel_contract::{
     FILTER_VERSION, Filter, Id, ListKind, Predicate, Query, Section, Shelf, SortKey,
 };
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, Row, params_from_iter, types::Value};
 
 use super::{ListError, Resolved, fold, narrow};
 use crate::Error;
@@ -123,84 +123,99 @@ fn ensure_history_snapshot(connection: &Connection, plan: &Plan) -> Result<(), E
     Ok(())
 }
 
-const SQL_ARTIST_NAME: &str =
-    "SELECT a.id, a.filed_name FROM artist a WHERE a.listed = 1 ORDER BY a.filed_name, a.id";
+/// The page and count use the same source and membership condition. Only the
+/// page needs the filing order and the value from which to read its sections.
+struct Ordered {
+    sql: String,
+    count_sql: String,
+    params: Vec<Value>,
+}
 
-const SQL_DISCOGRAPHY_APPEARS: &str = "SELECT s.tile_key, s.shelf FROM artist_tile_shelf s
-     WHERE s.artist_id = ?1
-     ORDER BY s.shelf, (s.year IS NULL), s.year DESC, s.filed_title, s.tile_key";
-
-const SQL_DISCOGRAPHY_OWN: &str = "SELECT s.tile_key, s.shelf FROM artist_tile_shelf s
-     WHERE s.artist_id = ?1 AND s.shelf < 4
-     ORDER BY s.shelf, (s.year IS NULL), s.year DESC, s.filed_title, s.tile_key";
-
-const SQL_ALBUM_TITLE: &str = "SELECT r.tile_key, r.filed_title FROM release r
-     WHERE r.listed = 1 ORDER BY r.filed_title, r.filed_artist, r.tile_key";
-
-const SQL_ALBUM_YEAR: &str = "SELECT r.tile_key, r.sort_year FROM release r WHERE r.listed = 1
-     ORDER BY (r.sort_year IS NULL), r.sort_year DESC, r.filed_artist, r.plain_title, r.tile_key";
-
-const SQL_ALBUM_ADDED: &str = "SELECT r.tile_key, r.added_at_ms FROM release r WHERE r.listed = 1
-     ORDER BY (r.added_at_ms IS NULL), r.added_at_ms DESC, r.filed_artist,
-              (r.sort_year IS NULL), r.sort_year, r.plain_title, r.tile_key";
-
-const SQL_ALBUM_PLAYS: &str = "SELECT r.tile_key FROM release r WHERE r.listed = 1
-     ORDER BY r.plays DESC, r.filed_artist,
-              (r.sort_year IS NULL), r.sort_year, r.plain_title, r.tile_key";
-
-const SQL_ALBUM_ARTIST: &str = "SELECT r.tile_key, r.filed_artist FROM release r WHERE r.listed = 1
-     ORDER BY r.filed_artist, (r.sort_year IS NULL), r.sort_year, r.plain_title, r.tile_key";
-
-const SQL_TRACK_PLAYS: &str = "SELECT t.id FROM track t WHERE t.listed = 1
-     ORDER BY (t.plays IS NULL), t.plays DESC, t.filed_title, t.id";
-
-const SQL_TRACK_ALBUM: &str = "SELECT t.id, t.filed_album_artist FROM track t WHERE t.listed = 1
-     ORDER BY (t.release_id IS NULL), t.filed_album_artist, (t.album_year IS NULL), t.album_year,
-              t.album_title, t.release_id,
-              (CASE WHEN t.release_id IS NOT NULL THEN (t.display_disc_number IS NULL) END),
-              (CASE WHEN t.release_id IS NOT NULL THEN t.display_disc_number END),
-              (CASE WHEN t.release_id IS NOT NULL THEN (t.display_track_number IS NULL) END),
-              (CASE WHEN t.release_id IS NOT NULL THEN t.display_track_number END),
-              (CASE WHEN t.release_id IS NULL THEN t.filed_title END), t.id";
-
-const SQL_TRACK_TITLE: &str =
-    "SELECT t.id, t.filed_title FROM track t WHERE t.listed = 1 ORDER BY t.filed_title, t.id";
+fn list_sql(kind: ListKind, sort: SortKey, appears: bool, filtered: bool) -> (String, String) {
+    // Most rows are listed. Without statistics SQLite can otherwise scan the filing
+    // index for a handful of member IDs instead of looking them up by key.
+    let (key, source) = match (kind, sort) {
+        (ListKind::Artists, _) => ("id", "artist WHERE likely(listed = 1)"),
+        (ListKind::Albums, SortKey::Discography) if appears => {
+            ("tile_key", "artist_tile_shelf WHERE artist_id = ?")
+        }
+        (ListKind::Albums, SortKey::Discography) => (
+            "tile_key",
+            "artist_tile_shelf WHERE artist_id = ? AND shelf < 4",
+        ),
+        (ListKind::Albums, _) => ("tile_key", "release WHERE likely(listed = 1)"),
+        (ListKind::Songs, _) => ("id", "track WHERE likely(listed = 1)"),
+    };
+    let (section, order) = match (kind, sort) {
+        (ListKind::Artists, _) => ("filed_name", "filed_name, id"),
+        (ListKind::Albums, SortKey::Discography) => (
+            "shelf",
+            "shelf, (year IS NULL), year DESC, filed_title, tile_key",
+        ),
+        (ListKind::Albums, SortKey::Title) => {
+            ("filed_title", "filed_title, filed_artist, tile_key")
+        }
+        (ListKind::Albums, SortKey::Year) => (
+            "sort_year",
+            "(sort_year IS NULL), sort_year DESC, filed_artist, plain_title, tile_key",
+        ),
+        (ListKind::Albums, SortKey::Added) => (
+            "added_at_ms",
+            "(added_at_ms IS NULL), added_at_ms DESC, filed_artist,
+             (sort_year IS NULL), sort_year, plain_title, tile_key",
+        ),
+        (ListKind::Albums, SortKey::Plays) => (
+            "plays",
+            "plays DESC, filed_artist, (sort_year IS NULL), sort_year, plain_title, tile_key",
+        ),
+        (ListKind::Albums, _) => (
+            "filed_artist",
+            "filed_artist, (sort_year IS NULL), sort_year, plain_title, tile_key",
+        ),
+        (ListKind::Songs, SortKey::Plays) => {
+            ("plays", "(plays IS NULL), plays DESC, filed_title, id")
+        }
+        (ListKind::Songs, SortKey::Album) => (
+            "filed_album_artist",
+            "(release_id IS NULL), filed_album_artist, (album_year IS NULL), album_year,
+             album_title, release_id,
+             (CASE WHEN release_id IS NOT NULL THEN (display_disc_number IS NULL) END),
+             (CASE WHEN release_id IS NOT NULL THEN display_disc_number END),
+             (CASE WHEN release_id IS NOT NULL THEN (display_track_number IS NULL) END),
+             (CASE WHEN release_id IS NOT NULL THEN display_track_number END),
+             (CASE WHEN release_id IS NULL THEN filed_title END), id",
+        ),
+        (ListKind::Songs, _) => ("filed_title", "filed_title, id"),
+    };
+    let membership = if filtered {
+        format!(" AND {key} IN (SELECT value FROM json_each(?))")
+    } else {
+        String::new()
+    };
+    (
+        format!("SELECT {key}, {section} FROM {source}{membership} ORDER BY {order}"),
+        format!("SELECT count(*) FROM {source}{membership}"),
+    )
+}
 
 /// Production list queries paired with the minimal index each must use.
 #[cfg(feature = "test-helpers")]
-pub const HOT_LIST_QUERIES: [(&str, &str); 10] = [
-    ("artist_name", SQL_ARTIST_NAME),
-    ("album_artist", SQL_ALBUM_ARTIST),
-    ("album_title", SQL_ALBUM_TITLE),
-    ("album_year", SQL_ALBUM_YEAR),
-    ("album_added", SQL_ALBUM_ADDED),
-    ("album_plays", SQL_ALBUM_PLAYS),
-    ("discography", SQL_DISCOGRAPHY_APPEARS),
-    ("track_title", SQL_TRACK_TITLE),
-    ("track_album", SQL_TRACK_ALBUM),
-    ("track_plays", SQL_TRACK_PLAYS),
-];
-
-fn count_sql(kind: ListKind, sort: SortKey, appears: bool) -> &'static str {
-    match (kind, sort) {
-        (ListKind::Artists, _) => "SELECT count(*) FROM artist WHERE listed = 1",
-        (ListKind::Albums, SortKey::Discography) if appears => {
-            "SELECT count(*) FROM artist_tile_shelf WHERE artist_id = ?1"
-        }
-        (ListKind::Albums, SortKey::Discography) => {
-            "SELECT count(*) FROM artist_tile_shelf WHERE artist_id = ?1 AND shelf < 4"
-        }
-        (ListKind::Albums, _) => "SELECT count(*) FROM release WHERE listed = 1",
-        (ListKind::Songs, _) => "SELECT count(*) FROM track WHERE listed = 1",
-    }
-}
-
-/// A list's indexed order and the members its filters admit in this snapshot.
-struct Ordered {
-    sql: &'static str,
-    // Only discography binds an artist. A missing artist binds SQL NULL.
-    artist: Option<Option<i64>>,
-    members: Option<HashSet<i64>>,
+pub fn hot_list_queries() -> [(&'static str, String); 10] {
+    use ListKind::{Albums, Artists, Songs};
+    use SortKey::{Added, Album, Artist, Discography, Name, Plays, Title, Year};
+    [
+        ("artist_name", Artists, Name),
+        ("album_artist", Albums, Artist),
+        ("album_title", Albums, Title),
+        ("album_year", Albums, Year),
+        ("album_added", Albums, Added),
+        ("album_plays", Albums, Plays),
+        ("discography", Albums, Discography),
+        ("track_title", Songs, Title),
+        ("track_album", Songs, Album),
+        ("track_plays", Songs, Plays),
+    ]
+    .map(|(index, kind, sort)| (index, list_sql(kind, sort, true, false).0))
 }
 
 impl Ordered {
@@ -209,21 +224,9 @@ impl Ordered {
         let artist = plan
             .artist
             .map(|id| super::canonical_id(connection, "artist", id))
-            .transpose()?;
-        let sql = match (plan.kind, plan.sort) {
-            (ListKind::Artists, _) => SQL_ARTIST_NAME,
-            (ListKind::Albums, SortKey::Discography) if plan.appears => SQL_DISCOGRAPHY_APPEARS,
-            (ListKind::Albums, SortKey::Discography) => SQL_DISCOGRAPHY_OWN,
-            (ListKind::Albums, SortKey::Title) => SQL_ALBUM_TITLE,
-            (ListKind::Albums, SortKey::Year) => SQL_ALBUM_YEAR,
-            (ListKind::Albums, SortKey::Added) => SQL_ALBUM_ADDED,
-            (ListKind::Albums, SortKey::Plays) => SQL_ALBUM_PLAYS,
-            (ListKind::Albums, _) => SQL_ALBUM_ARTIST,
-            (ListKind::Songs, SortKey::Plays) => SQL_TRACK_PLAYS,
-            (ListKind::Songs, SortKey::Album) => SQL_TRACK_ALBUM,
-            (ListKind::Songs, _) => SQL_TRACK_TITLE,
-        };
-        let mut members = None;
+            .transpose()?
+            .flatten();
+        let mut members = (plan.artist.is_some() && artist.is_none()).then(HashSet::new);
         let mut intersect = |next: HashSet<i64>| match &mut members {
             None => members = Some(next),
             Some(held) => held.retain(|id| next.contains(id)),
@@ -244,35 +247,40 @@ impl Ordered {
         if let Some(needle) = &plan.text {
             intersect(narrow::text_members(connection, plan.kind, needle)?);
         }
+        let (sql, count_sql) = list_sql(plan.kind, plan.sort, plan.appears, members.is_some());
+        let mut params = Vec::new();
+        if plan.sort == SortKey::Discography {
+            params.push(artist.into());
+        }
+        if let Some(keys) = members {
+            params.push(serde_json::to_string(&keys)?.into());
+        }
         Ok(Self {
             sql,
-            artist: artist.filter(|_| plan.sort == SortKey::Discography),
-            members,
+            count_sql,
+            params,
         })
+    }
+
+    fn count(&self, connection: &Connection) -> Result<u64, Error> {
+        Ok(connection
+            .prepare_cached(&self.count_sql)?
+            .query_row(params_from_iter(&self.params), |row| row.get::<_, i64>(0))?
+            as u64)
     }
 
     /// Visits the admitted rows with their zero-based positions and returns their total.
     fn visit(
         &self,
         connection: &Connection,
-        mut visit: impl FnMut(u64, i64, &Row<'_>) -> rusqlite::Result<()>,
+        mut visit: impl FnMut(u64, &Row<'_>) -> rusqlite::Result<()>,
     ) -> Result<u64, Error> {
-        if self.members.as_ref().is_some_and(HashSet::is_empty) {
-            return Ok(0);
-        }
-        let mut statement = connection.prepare_cached(self.sql)?;
-        let mut rows = statement.query(rusqlite::params_from_iter(self.artist))?;
+        let mut statement = connection.prepare_cached(&self.sql)?;
+        let mut rows = statement.query(params_from_iter(&self.params))?;
         let mut total = 0;
         while let Some(row) = rows.next()? {
-            let id = row.get(0)?;
-            if self
-                .members
-                .as_ref()
-                .is_none_or(|members| members.contains(&id))
-            {
-                visit(total, id, row)?;
-                total += 1;
-            }
+            visit(total, row)?;
+            total += 1;
         }
         Ok(total)
     }
@@ -315,29 +323,22 @@ pub(super) fn resolve(
     let sections_needed = include_sections && plan.sort != SortKey::Plays;
     let mut ids = Vec::new();
     let mut sections: Vec<Section> = Vec::new();
-    let total = if window.is_some() && ordered.members.is_none() && !sections_needed {
-        let count = count_sql(plan.kind, plan.sort, plan.appears);
-        let total: u64 = connection
-            .prepare_cached(count)?
-            .query_row(rusqlite::params_from_iter(ordered.artist), |row| {
-                row.get::<_, i64>(0)
-            })? as u64;
+    let total = if window.is_some() && !sections_needed {
+        let total = ordered.count(connection)?;
         let start = total.min(offset as u64);
         let take = (total - start).min(limit as u64);
         if take > 0 {
             let sql = format!("{} LIMIT ? OFFSET ?", ordered.sql);
-            let params = ordered
-                .artist
-                .into_iter()
-                .chain([Some(take as i64), Some(start as i64)]);
+            let bounds = [Value::from(take as i64), Value::from(start as i64)];
+            let params = ordered.params.iter().chain(&bounds);
             ids = connection
                 .prepare_cached(&sql)?
-                .query_map(rusqlite::params_from_iter(params), |row| row.get(0))?
+                .query_map(params_from_iter(params), |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
         }
         total
     } else {
-        ordered.visit(connection, |index, id, row| {
+        ordered.visit(connection, |index, row| {
             if sections_needed {
                 let (label, shelf) = section(row, plan.sort, now_ms)?;
                 if sections.last().is_none_or(|last| last.label != label) {
@@ -349,7 +350,7 @@ pub(super) fn resolve(
                 }
             }
             if index >= offset as u64 && ids.len() < limit {
-                ids.push(id);
+                ids.push(row.get(0)?);
             }
             Ok(())
         })?
@@ -447,44 +448,50 @@ pub(super) fn locate(
 ) -> Result<super::Located, Error> {
     let (library_revision, catalog_revision) = ritornel_store::list_catalog_revisions(connection)?;
     let ordered = Ordered::new(connection, plan, now_ms)?;
-    let mut index = None;
-    let key = match &target {
-        LocateTarget::Key { id, album_group } => key_of(connection, plan.kind, *id, *album_group)?,
-        _ => None,
-    };
-    let prefix = match &target {
+    enum Target {
+        Key(i64),
+        Prefix(String),
+    }
+    let target = match target {
+        LocateTarget::Key { id, album_group } => {
+            key_of(connection, plan.kind, id, album_group)?.map(Target::Key)
+        }
         LocateTarget::Prefix(p) if !p.trim().is_empty() => match plan.sort {
-            SortKey::Year => Some(p.trim().to_ascii_lowercase()),
+            SortKey::Year => Some(Target::Prefix(p.trim().to_ascii_lowercase())),
             SortKey::Added | SortKey::Discography | SortKey::Plays => None,
-            _ => Some(fold::filed_text(p, None)),
+            _ => Some(Target::Prefix(fold::filed_text(&p, None))),
         },
-        _ => None,
+        LocateTarget::Prefix(_) => None,
     };
-    let total = ordered.visit(connection, |position, id, row| {
-        if index.is_none() {
-            let matches = if let Some(prefix) = &prefix {
-                if plan.sort == SortKey::Year {
+    let mut located = super::Located {
+        index: None,
+        total: 0,
+        catalog_revision,
+        library_revision,
+    };
+    let Some(target) = target else {
+        located.total = ordered.count(connection)?;
+        return Ok(located);
+    };
+    located.total = ordered.visit(connection, |position, row| {
+        if located.index.is_none() {
+            let matches = match &target {
+                Target::Key(key) => *key == row.get::<_, i64>(0)?,
+                Target::Prefix(prefix) if plan.sort == SortKey::Year => {
                     year_label(row)?.to_ascii_lowercase().starts_with(prefix)
-                } else {
-                    row.get_ref(1)?
-                        .as_str_or_null()?
-                        .is_some_and(|filed| filed >= prefix.as_str())
                 }
-            } else {
-                key == Some(id)
+                Target::Prefix(prefix) => row
+                    .get_ref(1)?
+                    .as_str_or_null()?
+                    .is_some_and(|filed| filed >= prefix.as_str()),
             };
             if matches {
-                index = Some(position);
+                located.index = Some(position);
             }
         }
         Ok(())
     })?;
-    Ok(super::Located {
-        index,
-        total,
-        catalog_revision,
-        library_revision,
-    })
+    Ok(located)
 }
 
 #[cfg(test)]
@@ -549,24 +556,25 @@ mod tests {
                 kind: ritornel_contract::RecordType::Album,
             },
         };
-        let indexed = Plan::from_parts(ListKind::Albums, None, None, Some(SortKey::Year)).unwrap();
-        let resolved =
+        let unfiltered =
+            Plan::from_parts(ListKind::Albums, None, None, Some(SortKey::Year)).unwrap();
+        let filtered =
             Plan::from_parts(ListKind::Albums, None, Some(&by_kind), Some(SortKey::Year)).unwrap();
 
         for q in ["n", "N", "no", "no year", "No year"] {
             assert_eq!(
-                locate(&conn, &indexed, 2000, LocateTarget::Prefix(q.into()))
+                locate(&conn, &unfiltered, 2000, LocateTarget::Prefix(q.into()))
                     .unwrap()
                     .index,
                 Some(1),
-                "indexed query {q:?}"
+                "unfiltered query {q:?}"
             );
             assert_eq!(
-                locate(&conn, &resolved, 2000, LocateTarget::Prefix(q.into()))
+                locate(&conn, &filtered, 2000, LocateTarget::Prefix(q.into()))
                     .unwrap()
                     .index,
                 Some(1),
-                "resolved query {q:?}"
+                "filtered query {q:?}"
             );
         }
     }

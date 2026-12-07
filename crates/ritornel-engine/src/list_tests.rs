@@ -1187,36 +1187,40 @@ fn loose_songs_after_the_last_album_do_not_hide_it_from_type_to_find() {
         .list_tracks(&params(Some(SortKey::Album)))
         .unwrap();
     assert_eq!(tracks.items.len(), 2);
-    assert_eq!(
-        rig.library
+    let locate = |library: &crate::LibraryStore, text: &str| {
+        library
             .locate_track(&TracksLocateParams {
                 text: None,
                 filter: None,
                 sort: Some(SortKey::Album),
                 as_of_ms: None,
-                target: TrackLocateTarget::Prefix {
-                    text: "Moss".to_owned(),
-                },
+                target: TrackLocateTarget::Prefix { text: text.into() },
             })
             .unwrap()
-            .index,
-        Some(0)
-    );
-    assert_eq!(
-        rig.library
-            .locate_track(&TracksLocateParams {
-                text: None,
-                filter: None,
-                sort: Some(SortKey::Album),
-                as_of_ms: None,
-                target: TrackLocateTarget::Prefix {
-                    text: "Zinc".to_owned(),
-                },
-            })
-            .unwrap()
-            .index,
-        None
-    );
+            .index
+    };
+    assert_eq!(locate(&rig.library, "Moss"), Some(0));
+    assert_eq!(locate(&rig.library, "Zinc"), None);
+
+    use lofty::prelude::{ItemKey, TagExt};
+    use lofty::tag::{Tag, TagType};
+    rig.put("Numbers/01 Nine.flac", "b.flac");
+    let mut tag = Tag::new(TagType::VorbisComments);
+    tag.insert_text(ItemKey::TrackTitle, "Nine".into());
+    tag.insert_text(ItemKey::AlbumTitle, "Nine Songs".into());
+    tag.insert_text(ItemKey::AlbumArtist, "99 Names".into());
+    tag.insert_text(ItemKey::TrackArtist, "99 Names".into());
+    tag.save_to_path(rig.root().join("Numbers/01 Nine.flac"), Default::default())
+        .unwrap();
+    rig.scan();
+    let page = rig
+        .library
+        .list_tracks(&params(Some(SortKey::Album)))
+        .unwrap();
+    let index = locate(&rig.library, "zzzz").unwrap();
+    let song = &page.items[index as usize];
+    assert_eq!(song.title.as_deref(), Some("Nine"));
+    assert!(song.release_id.is_some());
 }
 
 /// A library with plays, some of its songs rated, and the plays of each
@@ -1339,6 +1343,31 @@ fn songs_are_narrowed_by_what_is_said_of_them_and_when_they_came_and_were_played
             .collect();
         assert!(titles.is_superset(&on) && !titles.is_empty());
         assert!(titles.len() < library.invented.groups);
+    }
+}
+
+#[test]
+fn locate_track_respects_rating_filter() {
+    let library = played_and_rated();
+    let p = narrowed(Predicate::RatedAtLeast { rating: 90 });
+    let first = song_rows(&library, &p)[0].track_id;
+    let excluded = song_rows(&library, &params(None))
+        .into_iter()
+        .find(|song| song.rating.unwrap_or_default() < 90)
+        .unwrap()
+        .track_id;
+    for (track_id, expected) in [(first, Some(0)), (excluded, None)] {
+        let located = library
+            .store
+            .locate_track(&TracksLocateParams {
+                text: None,
+                filter: p.filter.clone(),
+                sort: p.sort,
+                as_of_ms: None,
+                target: TrackLocateTarget::Track { track_id },
+            })
+            .unwrap();
+        assert_eq!(located.index, expected);
     }
 }
 
@@ -1757,7 +1786,7 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
         library
             .store
             .read(|conn| {
-                for (index, sql) in ritornel_catalog::list::HOT_LIST_QUERIES {
+                for (index, sql) in ritornel_catalog::list::hot_list_queries() {
                     for query in [sql.to_owned(), format!("{sql} LIMIT 100 OFFSET 200")] {
                         let steps = explain(conn, &query, false);
                         for step in &steps {
@@ -3868,9 +3897,9 @@ fn no_record_loose_tracks_sort_by_title_on_hub_and_replica() {
     )
     .unwrap();
 
-    let track_album_sql = ritornel_catalog::list::HOT_LIST_QUERIES
-        .iter()
-        .find_map(|(name, sql)| (*name == "track_album").then_some(*sql))
+    let track_album_sql = ritornel_catalog::list::hot_list_queries()
+        .into_iter()
+        .find_map(|(name, sql)| (name == "track_album").then_some(sql))
         .unwrap();
     let assert_uses_track_album = |conn: &rusqlite::Connection| {
         let steps: Vec<String> = conn
@@ -5410,172 +5439,106 @@ fn resolver_merge_withdraw_invalidates_totals() {
 }
 
 #[test]
-fn catalog_revision_tracks_file_changes_across_pages() {
-    use crate::scan_store::RecordOp;
+fn mid_pagination_file_retire_advances_list_catalog_revision() {
     use crate::scan_tests::Rig;
-    use ritornel_domain::payload::ReadError;
 
-    const PATH: &str = "Tin Weather/02.flac";
+    use lofty::prelude::{ItemKey, TagExt};
+    use lofty::tag::{Tag, TagType};
+
     let mut rig = Rig::new();
-    rig.put(PATH, "b.flac");
-    rig.put("Elsewhere/01.flac", "a.retagged.flac");
+    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
+    rig.put("Elsewhere/01 Side Track.flac", "g1.flac");
+    let mut tags = Tag::new(TagType::VorbisComments);
+    tags.insert_text(ItemKey::TrackTitle, "Side Track".into());
+    tags.insert_text(ItemKey::AlbumArtist, "Elsewhere Band".into());
+    tags.insert_text(ItemKey::TrackArtist, "Elsewhere Band".into());
+    tags.insert_text(ItemKey::AlbumTitle, "Side Album".into());
+    tags.save_to_path(
+        rig.root().join("Elsewhere/01 Side Track.flac"),
+        Default::default(),
+    )
+    .unwrap();
     rig.scan();
-    let file = rig.root().join(PATH);
-    let scratch = crate::testing::Scratch::new();
-    let kept = scratch.path().join("kept.flac");
-    let item: i64 = rig
-        .one("SELECT id FROM source_item WHERE provider_key = 'Tin Weather/02.flac'")
-        .parse()
-        .unwrap();
-    let request = || WriteRequest {
-        method: "scan.step",
-        command: None,
-        client: None,
-    };
-    let read = |rig: &Rig| {
-        let metadata = std::fs::metadata(&file).unwrap();
-        crate::media::read_file(
-            &rig.root(),
-            PATH,
-            metadata.len(),
-            crate::walk::mtime_ms(&metadata),
-            Vec::new(),
-        )
-    };
-    let list = |rig: &Rig| rig.library.list_tracks(&params(None)).unwrap();
-    let first = list(&rig);
-    assert_eq!(first.total, 2);
-    let id = first
-        .items
-        .iter()
-        .find(|row| row.title.as_deref() == Some("Paper Kites"))
-        .unwrap()
-        .track_id;
-    let copies = |page: &Page<SongRow>| {
-        page.items.iter().find(|row| row.track_id == id).map(|row| {
-            row.copies
-                .iter()
-                .map(|copy| copy.format.codec.clone())
-                .collect::<Vec<_>>()
-        })
-    };
-    assert_eq!(copies(&first).unwrap(), ["flac"]);
-    let mut revision = first.catalog_revision;
 
-    #[derive(Debug)]
-    enum Change {
-        Missing,
-        Returned,
-        Unreadable,
-        Recovered,
-        Replaced,
-        Retired,
-    }
-    use Change::*;
-    for (change, expected_codec) in [
-        (Missing, None),
-        (Returned, Some("flac")),
-        (Unreadable, None),
-        (Recovered, Some("flac")),
-        (Replaced, Some("aac")),
-        (Retired, None),
-    ] {
-        match change {
-            Missing => {
-                std::fs::rename(&file, &kept).unwrap();
-                assert_eq!(rig.scan().missing, 1);
-            }
-            Returned => {
-                std::fs::rename(&kept, &file).unwrap();
-                rig.scan();
-            }
-            Unreadable | Recovered => {
-                let mut payload = read(&rig);
-                if matches!(change, Unreadable) {
-                    payload.audio = None;
-                    payload.error = Some(ReadError {
-                        kind: "io".into(),
-                        message: "read failed".into(),
-                    });
-                }
-                rig.library
-                    .record(
-                        request(),
-                        rig.main.row,
-                        vec![RecordOp::Update { item, payload }],
-                        String::new(),
-                    )
-                    .unwrap();
-                rig.library.resolve(request()).unwrap();
-            }
-            Replaced => {
-                rig.put(PATH, "a.m4a");
-                let scan = rig.scan();
-                assert_eq!((scan.changed, scan.retired, scan.new), (1, 0, 0));
-            }
-            Retired => {
-                rig.put(PATH, "b.compilation.flac");
-                let payload = read(&rig);
-                rig.library
-                    .record(
-                        request(),
-                        rig.main.row,
-                        vec![RecordOp::Retire { item, payload }],
-                        String::new(),
-                    )
-                    .unwrap();
-                let retired = list(&rig);
-                assert!(copies(&retired).unwrap().is_empty());
-                revision = retired.catalog_revision;
-                rig.library.resolve(request()).unwrap();
-            }
-        }
-        let page = list(&rig);
-        if matches!(change, Retired) {
-            assert_eq!(page.total, 2);
-            assert!(copies(&page).is_none());
-        } else {
-            assert_eq!(
-                copies(&page).unwrap(),
-                expected_codec.into_iter().collect::<Vec<_>>()
-            );
-        }
-        assert!(page.catalog_revision > revision, "{change:?} at {revision}");
-        revision = page.catalog_revision;
-    }
-    let page = |offset| {
-        rig.library
-            .list_tracks(&ListParams {
-                offset,
-                limit: Some(1),
-                ..ListParams::default()
-            })
-            .unwrap()
-    };
-    let before = page(0);
-    let projected = || {
-        rig.one("SELECT projected_catalog_revision FROM library_meta")
-            .parse::<u64>()
-            .unwrap()
-    };
-    let stamp = projected();
-    let other: i64 = rig
-        .one("SELECT id FROM source_item WHERE provider_key = 'Elsewhere/01.flac'")
-        .parse()
+    let page1 = rig
+        .library
+        .list_tracks(&ListParams {
+            limit: Some(1),
+            offset: 0,
+            ..ListParams::default()
+        })
+        .unwrap();
+    assert_eq!(page1.total, 2);
+
+    let first_item: i64 = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT si.id FROM source_item si
+                 JOIN placement p ON p.source_item_id = si.id
+                 WHERE si.item_kind = 'file' ORDER BY si.id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    // Retire one file via scan_store and project: `projected_catalog_revision`
+    // advances so page 2 detects drift against page 1.
+    let proj_before: i64 = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT projected_catalog_revision FROM library_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
         .unwrap();
     rig.library
         .record(
-            request(),
+            WriteRequest {
+                method: "scan.step",
+                command: None,
+                client: None,
+            },
             rig.main.row,
-            vec![RecordOp::Displace(other)],
+            vec![crate::scan_store::RecordOp::Displace(first_item)],
             String::new(),
         )
         .unwrap();
-    rig.library.resolve(request()).unwrap();
-    let after = page(1);
-    assert!(projected() > stamp);
-    assert!(after.catalog_revision > before.catalog_revision);
-    assert_eq!((before.total, after.total), (2, 1));
+    rig.library
+        .resolve(WriteRequest {
+            method: "test.project_retire",
+            command: None,
+            client: None,
+        })
+        .unwrap();
+    let proj_after: i64 = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT projected_catalog_revision FROM library_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(proj_after > proj_before);
+
+    let page2 = rig
+        .library
+        .list_tracks(&ListParams {
+            limit: Some(1),
+            offset: 1,
+            ..ListParams::default()
+        })
+        .unwrap();
+    assert!(
+        page2.catalog_revision > page1.catalog_revision,
+        "mid-pagination retire must advance catalogRevision ({} -> {})",
+        page1.catalog_revision,
+        page2.catalog_revision
+    );
 }
 
 #[test]
@@ -6108,6 +6071,67 @@ fn incremental_totals_since_matches_full_snapshot_across_transitions() {
 }
 
 #[test]
+fn list_stamp_advances_when_retire_and_resolve_collide() {
+    use crate::scan_tests::Rig as ScanRig;
+
+    let mut rig = ScanRig::new();
+    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
+    rig.scan();
+    let item: i64 = rig
+        .one("SELECT id FROM source_item WHERE item_kind = 'file'")
+        .parse()
+        .unwrap();
+
+    // Write a replacement file onto disk and retire the placed file in one
+    // scan write: `'reachability'` and `catalog_revision` both become that
+    // commit's revision, while projection stays unrun.
+    rig.put("Elsewhere/07 Night Drives.flac", "b.compilation.flac");
+    let path = "Elsewhere/07 Night Drives.flac";
+    let metadata = std::fs::metadata(rig.root().join(path)).unwrap();
+    let payload = crate::media::read_file(
+        &rig.root(),
+        path,
+        metadata.len(),
+        crate::walk::mtime_ms(&metadata),
+        Vec::new(),
+    );
+    rig.library
+        .record(
+            WriteRequest {
+                method: "scan.step",
+                command: None,
+                client: None,
+            },
+            rig.main.row,
+            vec![crate::scan_store::RecordOp::Retire { item, payload }],
+            String::new(),
+        )
+        .unwrap();
+
+    let after_retire = rig.library.list_tracks(&params(None)).unwrap();
+    assert_eq!(after_retire.items[0].copies.len(), 0);
+
+    // Resolving binds the replacement file in the next revision. Its list
+    // stamp must advance past `after_retire.catalog_revision` instead of
+    // colliding with the input `catalog_revision`.
+    rig.library
+        .resolve(WriteRequest {
+            method: "catalog.resolve",
+            command: None,
+            client: None,
+        })
+        .unwrap();
+    let after_resolve = rig.library.list_tracks(&params(None)).unwrap();
+    assert_eq!(after_resolve.total, 1);
+    assert!(
+        after_resolve.catalog_revision > after_retire.catalog_revision,
+        "after_resolve {} must exceed after_retire {}",
+        after_resolve.catalog_revision,
+        after_retire.catalog_revision
+    );
+}
+
+#[test]
 fn track_merge_invalidates_source_album_when_unplayed_track_remains() {
     use crate::history_tests::import_store_tests::stream;
     use crate::scan_tests::Rig as ScanRig;
@@ -6351,6 +6375,71 @@ fn unplayed_recording_retire_keeps_totals_since_zero_and_incremental_consistent(
 }
 
 #[test]
+fn missing_and_returning_file_advance_list_catalog_revision() {
+    use crate::scan_tests::Rig as ScanRig;
+    use crate::testing::Scratch;
+    use lofty::prelude::{ItemKey, TagExt};
+    use lofty::tag::{Tag, TagType};
+
+    let mut rig = ScanRig::new();
+    rig.put(
+        "Moss Arcade/Tin Weather/01 Anchor.flac",
+        "b.compilation.flac",
+    );
+    let mut anchor_tags = Tag::new(TagType::VorbisComments);
+    anchor_tags.insert_text(ItemKey::TrackTitle, "Anchor Track".into());
+    anchor_tags.insert_text(ItemKey::AlbumArtist, "Moss Arcade".into());
+    anchor_tags.insert_text(ItemKey::TrackArtist, "Moss Arcade".into());
+    anchor_tags.insert_text(ItemKey::AlbumTitle, "Tin Weather".into());
+    anchor_tags
+        .save_to_path(
+            rig.root().join("Moss Arcade/Tin Weather/01 Anchor.flac"),
+            Default::default(),
+        )
+        .unwrap();
+    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
+    rig.scan();
+
+    let before = rig.library.list_tracks(&params(None)).unwrap();
+    assert_eq!(before.items.len(), 2);
+    let kites_id = before
+        .items
+        .iter()
+        .find(|t| t.title.as_deref() == Some("Paper Kites"))
+        .unwrap()
+        .track_id;
+
+    let file_path = rig
+        .root()
+        .join("Moss Arcade/Tin Weather/02 Paper Kites.flac");
+    let kept_dir = Scratch::new();
+    let kept_path = kept_dir.path().join("kept.flac");
+    std::fs::rename(&file_path, &kept_path).unwrap();
+    assert_eq!(rig.scan().missing, 1);
+
+    let missing = rig.library.list_tracks(&params(None)).unwrap();
+    let kites_missing = missing
+        .items
+        .iter()
+        .find(|t| t.track_id == kites_id)
+        .unwrap();
+    assert_eq!(kites_missing.copies.len(), 0);
+    assert!(missing.catalog_revision > before.catalog_revision);
+
+    std::fs::rename(&kept_path, &file_path).unwrap();
+    rig.scan();
+
+    let returned = rig.library.list_tracks(&params(None)).unwrap();
+    let kites_returned = returned
+        .items
+        .iter()
+        .find(|t| t.track_id == kites_id)
+        .unwrap();
+    assert_eq!(kites_returned.copies.len(), 1);
+    assert!(returned.catalog_revision > missing.catalog_revision);
+}
+
+#[test]
 fn relative_time_predicates_exclude_events_after_as_of_ms() {
     use crate::history_tests::import_store_tests::stream;
     use ritornel_contract::{FILTER_VERSION, Filter, Predicate};
@@ -6446,6 +6535,92 @@ fn relative_time_predicates_exclude_events_after_as_of_ms() {
         .collect();
     assert!(played_ids.contains(&at_boundary.track_id));
     assert!(!played_ids.contains(&after_as_of.track_id));
+}
+
+#[test]
+fn unreadable_and_recovered_present_file_advance_list_catalog_revision() {
+    use crate::scan_tests::Rig as ScanRig;
+    use ritornel_domain::payload::ReadError;
+
+    let mut rig = ScanRig::new();
+    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
+    rig.scan();
+    let item: i64 = rig
+        .one("SELECT id FROM source_item WHERE item_kind = 'file'")
+        .parse()
+        .unwrap();
+
+    let before = rig.library.list_tracks(&params(None)).unwrap();
+    assert_eq!(before.items.len(), 1);
+    assert_eq!(before.items[0].copies.len(), 1);
+
+    let path = "Moss Arcade/Tin Weather/02 Paper Kites.flac";
+    let metadata = std::fs::metadata(rig.root().join(path)).unwrap();
+    let readable = crate::media::read_file(
+        &rig.root(),
+        path,
+        metadata.len(),
+        crate::walk::mtime_ms(&metadata),
+        Vec::new(),
+    );
+    let mut unreadable = readable.clone();
+    unreadable.audio = None;
+    unreadable.error = Some(ReadError {
+        kind: "io".to_owned(),
+        message: "Device not configured (os error 6)".to_owned(),
+    });
+
+    rig.library
+        .record(
+            WriteRequest {
+                method: "scan.unreadable",
+                command: None,
+                client: None,
+            },
+            rig.main.row,
+            vec![crate::scan_store::RecordOp::Update {
+                item,
+                payload: unreadable,
+            }],
+            String::new(),
+        )
+        .unwrap();
+    rig.library
+        .resolve(WriteRequest {
+            method: "test.project_unreadable",
+            command: None,
+            client: None,
+        })
+        .unwrap();
+    let lost = rig.library.list_tracks(&params(None)).unwrap();
+    assert_eq!(lost.items[0].copies.len(), 0);
+    assert!(lost.catalog_revision > before.catalog_revision);
+
+    rig.library
+        .record(
+            WriteRequest {
+                method: "scan.recovered",
+                command: None,
+                client: None,
+            },
+            rig.main.row,
+            vec![crate::scan_store::RecordOp::Update {
+                item,
+                payload: readable,
+            }],
+            String::new(),
+        )
+        .unwrap();
+    rig.library
+        .resolve(WriteRequest {
+            method: "test.project_recovered",
+            command: None,
+            client: None,
+        })
+        .unwrap();
+    let recovered = rig.library.list_tracks(&params(None)).unwrap();
+    assert_eq!(recovered.items[0].copies.len(), 1);
+    assert!(recovered.catalog_revision > lost.catalog_revision);
 }
 
 fn seeded_totals_library_for_cursor() -> Library {
@@ -6587,6 +6762,57 @@ fn totals_since_cursor_keeps_first_page_revision_across_hub_writes() {
     assert_eq!(p2.library_revision, r1);
     assert!(p2.recordings.iter().all(|r| r.updated_at_revision <= r1));
     assert!(p2.albums.iter().all(|a| a.updated_at_revision <= r1));
+}
+
+#[test]
+fn format_replacement_advances_catalog_revision() {
+    use crate::scan_tests::Rig as ScanRig;
+
+    let mut rig = ScanRig::new();
+    rig.put("Tin Weather/02.flac", "b.flac");
+    rig.put("Tin Weather/elsewhere.flac", "a.retagged.flac");
+    rig.scan();
+
+    let track_pid_bytes: Vec<u8> = rig
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT t.public_uuid
+                 FROM source_item si
+                 JOIN placement a ON a.source_item_id = si.id
+                 JOIN track t ON t.id = a.track_id
+                 WHERE si.provider_key = 'Tin Weather/02.flac'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let track_id: ritornel_contract::TrackId =
+        Id::from_bytes(track_pid_bytes.try_into().unwrap()).into();
+
+    let before = rig.library.list_tracks(&params(None)).unwrap();
+    let target = before
+        .items
+        .iter()
+        .find(|t| t.track_id == track_id)
+        .unwrap();
+    assert_eq!(target.copies.len(), 1);
+    assert_eq!(target.copies[0].format.codec, "flac");
+
+    // Replace audio with AAC under the same tags so the placement persists.
+    rig.put("Tin Weather/02.flac", "a.m4a");
+    let summary = rig.scan();
+    assert_eq!((summary.changed, summary.retired, summary.new), (1, 0, 0));
+
+    let after = rig.library.list_tracks(&params(None)).unwrap();
+    assert!(
+        after.catalog_revision > before.catalog_revision,
+        "catalogRevision {} must advance past {}",
+        after.catalog_revision,
+        before.catalog_revision
+    );
+    let updated = after.items.iter().find(|t| t.track_id == track_id).unwrap();
+    assert_eq!(updated.copies[0].format.codec, "aac");
 }
 
 #[test]
@@ -6760,24 +6986,35 @@ fn totals_since_syncs_satellite_catalog_replica_via_sync_replica_totals() {
 
 #[test]
 fn hidden_duplicate_stays_out_of_filtered_track_lists() {
-    let library = library(150);
-    let hidden = library
+    let library = library(40);
+    let (edition, hidden, recording) = library
         .store
         .read(|db| {
             Ok(db.query_row(
-            "SELECT public_uuid FROM track WHERE listed = 0 AND filed_title IS NOT NULL LIMIT 1",
-            [],
-            |row| row.get::<_, [u8; 16]>(0),
-        )?)
+                "SELECT r.public_uuid, t.public_uuid, rec.public_uuid FROM track t
+                 JOIN recording rec ON rec.id = t.recording_id
+                 JOIN release r ON r.id = t.release_id
+                 WHERE t.listed = 0 AND t.filed_title IS NOT NULL LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        Id::from_bytes(row.get(0)?),
+                        Id::from_bytes(row.get(1)?),
+                        Id::from_bytes(row.get(2)?),
+                    ))
+                },
+            )?)
         })
         .unwrap();
-    let track_id = Id::from_bytes(hidden).into();
-    let p = narrowed(Predicate::Tracks {
-        track_ids: vec![track_id],
+    let p = narrowed(Predicate::Albums {
+        albums: vec![AlbumRef::Release { id: edition.into() }],
     });
     let page = tracks_page(&library, &p);
-    assert_eq!(page.total, 0);
-    assert!(page.items.is_empty());
+    assert!(
+        page.items
+            .iter()
+            .all(|song| song.recording_id != recording.into())
+    );
     let located = library
         .store
         .locate_track(&TracksLocateParams {
@@ -6785,8 +7022,139 @@ fn hidden_duplicate_stays_out_of_filtered_track_lists() {
             filter: p.filter,
             sort: p.sort,
             as_of_ms: None,
-            target: TrackLocateTarget::Track { track_id },
+            target: TrackLocateTarget::Track {
+                track_id: hidden.into(),
+            },
         })
         .unwrap();
-    assert_eq!((located.index, located.total), (None, 0));
+    assert_eq!((located.index, located.total), (None, page.total));
+}
+
+#[test]
+fn named_duplicate_resolves_to_the_listed_edition() {
+    let library = library(40);
+    let (hidden, shown, title) = library
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT a.public_uuid, b.public_uuid, a.display_title FROM track a
+                 JOIN track b ON b.recording_id = a.recording_id AND b.id > a.id
+                 JOIN release ra ON ra.id = a.release_id
+                 JOIN release rb ON rb.id = b.release_id
+                                AND rb.release_group_id = ra.release_group_id
+                 WHERE a.listed = 1 AND b.listed = 0 LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        Id::from_bytes(row.get(0)?),
+                        Id::from_bytes(row.get(1)?),
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    // The later edition is now the one shown. Key order alone would pick the hidden copy.
+    library
+        .store
+        .write(
+            WriteRequest {
+                method: "test.display",
+                command: None,
+                client: None,
+            },
+            move |write| {
+                write.connection().execute(
+                    "UPDATE track SET listed = (public_uuid = ?2) WHERE public_uuid IN (?1, ?2)",
+                    (hidden.as_bytes(), shown.as_bytes()),
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let p = narrowed(Predicate::Tracks {
+        track_ids: vec![hidden.into()],
+    });
+    let page = tracks_page(&library, &p);
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].track_id, shown.into());
+    let (ids, start) = library
+        .store
+        .resolve_playback_query(
+            ritornel_contract::QueryCollection::Tracks,
+            p.sort,
+            p.filter.as_ref(),
+            None,
+            Some(shown.into()),
+        )
+        .unwrap();
+    assert_eq!((ids, start), (vec![shown], Some(0)));
+    let results = library.store.search(&title, 100).unwrap();
+    let found = results
+        .songs
+        .iter()
+        .find(|hit| hit.song.recording_id == page.items[0].recording_id)
+        .unwrap();
+    assert_eq!(found.song.track_id, shown.into());
+}
+
+#[test]
+fn expanded_group_lookup_uses_its_displayed_or_oldest_listed_release() {
+    let library = library(40);
+    let (key, group, first, last) = library
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT g.id, g.public_uuid, min(r.id), max(r.id)
+                 FROM release_group g JOIN release r ON r.release_group_id = g.id
+                 GROUP BY g.id HAVING count(*) > 1 LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        Id::from_bytes(row.get(1)?),
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    let album = AlbumRef::ReleaseGroup { id: group.into() };
+    crate::invent::testing::tamper(
+        &library.store,
+        &format!(
+            "UPDATE release_group SET presentation = 'expanded', display_release_id = {first}
+         WHERE id = {key};
+         UPDATE release SET listed = 1, tile_key = -id, sort_year = CASE WHEN id = {last}
+           THEN 1990 END, display_title = printf('Edition %d', id) WHERE release_group_id = {key};"
+        ),
+    );
+    let assert_edition = |expected| {
+        let tile = library
+            .store
+            .read(|db| {
+                Ok(ritornel_catalog::list::album_tiles(db, &[key])?
+                    .pop()
+                    .unwrap()
+                    .unwrap())
+            })
+            .unwrap();
+        let page = library.store.album_page(album).unwrap().unwrap();
+        assert_eq!(tile.album, album);
+        assert_eq!(tile.title, Some(format!("Edition {expected}")));
+        assert_eq!(page.tile, tile);
+        assert!(!page.tracks.is_empty());
+        assert!(
+            page.tracks
+                .iter()
+                .all(|row| row.release_id == Some(page.release_id))
+        );
+    };
+    assert_edition(first);
+    crate::invent::testing::tamper(
+        &library.store,
+        &format!("UPDATE release_group SET display_release_id = NULL WHERE id = {key}"),
+    );
+    assert_edition(last);
 }

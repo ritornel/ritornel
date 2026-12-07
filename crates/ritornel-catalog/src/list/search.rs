@@ -310,11 +310,17 @@ fn albums(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked
     Ok(rank(needed(found, limit), limit))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Appearance {
+    loose: bool,
+    hidden: bool,
+    key: i64,
+}
+
 /// A song kept for its recording.
 struct Kept {
     tier: Tier,
-    loose: bool,
-    key: i64,
+    appearance: Appearance,
     title: String,
 }
 
@@ -457,17 +463,16 @@ fn resolve_song_tiers(
         let keys: Vec<_> = these.iter().map(|(key, _, _)| *key).collect();
         let live = live_songs(connection, &keys)?;
         for (key, tier, title) in these {
-            let Some(&(recording, loose)) = live.get(key) else {
+            let Some(&(recording, appearance)) = live.get(key) else {
                 continue;
             };
             let better = kept_map
                 .get(&recording)
-                .is_none_or(|kept| (*tier, loose, *key) < (kept.tier, kept.loose, kept.key));
+                .is_none_or(|kept| (*tier, appearance) < (kept.tier, kept.appearance));
             if better {
                 let kept = Kept {
                     tier: *tier,
-                    loose,
-                    key: *key,
+                    appearance,
                     title: title.clone(),
                 };
                 kept_map.insert(recording, kept);
@@ -522,31 +527,41 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
 
     // A tier at a time, until there are enough: the live appearances, by
     // their recording. A song on several records is listed once: on a
-    // record rather than loose, and then the first that came into the
-    // library.
+    // record before loose, then a listed appearance before a hidden one.
     let mut found: Vec<Found> = by_recording
         .values()
         .map(|k| Found {
-            key: k.key,
+            key: k.appearance.key,
             tier: k.tier,
             filed: fold::sort_text(&k.title, None),
             plays: 0,
         })
         .collect();
-    let pairs: Vec<(i64, i64)> = by_recording.iter().map(|(&r, k)| (k.key, r)).collect();
+    let pairs: Vec<(i64, i64)> = by_recording
+        .iter()
+        .map(|(&r, k)| (k.appearance.key, r))
+        .collect();
     add_plays(connection, &mut found, pairs)?;
     Ok(rank(found, limit))
 }
 
-/// The live appearances among these, with their recording and whether
-/// each is loose, on no record.
-fn live_songs(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, (i64, bool)>, Error> {
-    let mut live: HashMap<i64, (i64, bool)> = HashMap::with_capacity(keys.len());
+/// The recording and tie-break order of each live appearance.
+fn live_songs(
+    connection: &Connection,
+    keys: &[i64],
+) -> Result<HashMap<i64, (i64, Appearance)>, Error> {
+    let mut live = HashMap::with_capacity(keys.len());
     let mut each = |row: &rusqlite::Row<'_>| -> Result<(), rusqlite::Error> {
-        live.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+        let appearance = Appearance {
+            key: row.get(0)?,
+            loose: row.get(2)?,
+            hidden: row.get(3)?,
+        };
+        live.insert(appearance.key, (row.get(1)?, appearance));
         Ok(())
     };
-    let columns = "SELECT ta.id, coalesce(sr.successor_id, ta.recording_id), ta.release_id IS NULL
+    let columns = "SELECT ta.id, coalesce(sr.successor_id, ta.recording_id),
+                ta.release_id IS NULL, ta.listed = 0
          FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          WHERE ta.filed_title IS NOT NULL";

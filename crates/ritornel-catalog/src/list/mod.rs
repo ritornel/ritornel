@@ -14,7 +14,7 @@ pub mod fold;
 mod narrow;
 mod open;
 #[cfg(feature = "test-helpers")]
-pub use open::HOT_LIST_QUERIES;
+pub use open::hot_list_queries;
 mod pages;
 mod rows;
 mod search;
@@ -397,6 +397,24 @@ fn listed_releases(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64,
         keys,
         |row| {
             shown.insert(row.get(0)?, row.get(1)?);
+            Ok(())
+        },
+    )?;
+    let groups: Vec<_> = keys
+        .iter()
+        .copied()
+        .filter(|key| *key > 0 && !shown.contains_key(key))
+        .collect();
+    for_each_in(
+        connection,
+        "SELECT r.release_group_id, r.id FROM release r
+         JOIN release_group g ON g.id = r.release_group_id
+         WHERE r.release_group_id IN ({}) AND r.listed = 1
+         ORDER BY r.release_group_id, (r.id IS g.display_release_id) DESC,
+                  r.sort_year IS NULL, r.sort_year, r.id",
+        &groups,
+        |row| {
+            shown.entry(row.get(0)?).or_insert(row.get(1)?);
             Ok(())
         },
     )?;

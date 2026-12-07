@@ -94,7 +94,7 @@ fn keys(connection: &Connection, sql: &str, params: &[&dyn ToSql]) -> Result<Has
 pub(super) fn artist_members(
     connection: &Connection,
     kind: ListKind,
-    artist: Option<i64>,
+    artist: i64,
     appears: bool,
 ) -> Result<HashSet<i64>, Error> {
     if kind == ListKind::Albums {
@@ -199,10 +199,12 @@ pub(super) fn members(
                  (release_group_id IN (SELECT value FROM json_each(?1))
                   OR id IN (SELECT value FROM json_each(?2)))"
             } else {
-                "SELECT t.id FROM track t JOIN release r ON r.id = t.release_id
-                 LEFT JOIN entity_successor s ON s.entity_id = r.id
-                 WHERE r.release_group_id IN (SELECT value FROM json_each(?1))
-                    OR coalesce(s.successor_id, r.id) IN (SELECT value FROM json_each(?2))"
+                "SELECT id FROM track WHERE release_id IN (
+                   SELECT id FROM release
+                   WHERE release_group_id IN (SELECT value FROM json_each(?1))
+                   UNION ALL SELECT value FROM json_each(?2)
+                   UNION ALL SELECT entity_id FROM entity_successor WHERE kind = 'release'
+                     AND successor_id IN (SELECT value FROM json_each(?2)))"
             };
             keys(connection, sql, &[&groups, &releases])
         }
@@ -212,7 +214,19 @@ pub(super) fn members(
             &[],
         ),
         Predicate::Tracks { track_ids } => {
-            canonical_keys(connection, "track", track_ids.iter().map(|&id| id.into()))
+            let named = canonical_keys(connection, "track", track_ids.iter().map(|&id| id.into()))?;
+            keys(
+                connection,
+                "SELECT coalesce((
+                   SELECT min(copy.id) FROM track copy
+                   JOIN release edition ON edition.id = copy.release_id
+                   WHERE t.listed = 0 AND copy.recording_id = t.recording_id AND copy.listed = 1
+                     AND edition.release_group_id = r.release_group_id
+                 ), t.id)
+                 FROM track t LEFT JOIN release r ON r.id = t.release_id
+                 WHERE t.id IN (SELECT value FROM json_each(?1)) AND t.filed_title IS NOT NULL",
+                &[&serde_json::to_string(&named)?],
+            )
         }
         _ => Err(Error::Invalid("not a predicate that narrows")),
     }
