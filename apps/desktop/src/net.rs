@@ -38,30 +38,27 @@ pub(crate) fn art_reads() -> u64 {
 
 /// The runtime calls, events and covers run on, for as long as the app does.
 pub(crate) fn rt() -> &'static Handle {
-    static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
-    static FALLBACK: OnceLock<Runtime> = OnceLock::new();
-    let built = RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("net")
-            .enable_all()
-            .build()
-            .ok()
-    });
-    match built {
-        Some(runtime) => runtime.handle(),
-        // A runtime that cannot be built with two threads is built with the
-        // current one: the app works, a little less smoothly.
-        None => FALLBACK
-            .get_or_init(|| {
-                #[allow(clippy::expect_used)]
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("a Tokio runtime")
-            })
-            .handle(),
-    }
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            #[allow(clippy::expect_used)]
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("net")
+                .enable_all()
+                .build()
+                .or_else(|_| fallback_runtime())
+                .expect("could not start the desktop network runtime")
+        })
+        .handle()
+}
+
+fn fallback_runtime() -> std::io::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("net")
+        .enable_all()
+        .build()
 }
 
 /// One session with the server.
@@ -469,6 +466,15 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn fallback_runs_spawned_tasks() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = fallback_runtime()?;
+        let (sent, received) = std::sync::mpsc::channel();
+        runtime.handle().spawn(async move { sent.send(()) });
+        received.recv_timeout(Duration::from_secs(5))?;
+        Ok(())
+    }
 
     #[test]
     fn a_server_set_up_in_this_session_syncs_devices_only_where_the_session_may_read() {
