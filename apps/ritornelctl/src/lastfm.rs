@@ -70,7 +70,8 @@ fn render_status(status: &LastfmStatus) -> String {
             if status.configured {
                 "set".to_owned()
             } else {
-                "not set: SCROBL_API_KEY and SCROBL_API_SECRET, or lastfm.env".to_owned()
+                "not set: RITORNEL_LASTFM_API_KEY and RITORNEL_LASTFM_API_SECRET, or lastfm.env"
+                    .to_owned()
             },
         ),
         (

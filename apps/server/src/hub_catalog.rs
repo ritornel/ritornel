@@ -57,9 +57,9 @@ pub(crate) enum FetchFailure {
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct PersistedCache {
     #[serde(default)]
-    copies: HashMap<Id, Vec<KeptCopy>>,
+    copies: HashMap<Id, Vec<HubCopy>>,
     #[serde(default)]
-    tracks: HashMap<Id, KeptTrack>,
+    tracks: HashMap<Id, TrackSummary>,
     /// What each kept master's bytes hash to, by the name of its file.
     #[serde(default)]
     digests: HashMap<String, String>,
@@ -86,23 +86,6 @@ impl CacheState {
     /// Whether a track's summary is kept however many others there are.
     fn keeps(&self, appearance: &Id) -> bool {
         self.copies.contains_key(appearance) || self.shown.as_ref() == Some(appearance)
-    }
-}
-
-/// A kept master, as [`HubCache::check`] found it.
-enum Checked {
-    /// It is the file that was pulled.
-    Sound(FileFacts),
-    /// It has the right length, and nothing says what it should hold: a build
-    /// that kept no digest pulled it.
-    Unknown(FileFacts),
-}
-
-impl Checked {
-    fn facts(self) -> FileFacts {
-        match self {
-            Self::Sound(facts) | Self::Unknown(facts) => facts,
-        }
     }
 }
 
@@ -137,113 +120,6 @@ pub(crate) struct PullMetrics {
 /// against the hub off the player lock (`HubCatalog::fetch`). When the hub is
 /// unreachable, this index keeps already-cached masters and their titles
 /// playable without network calls.
-/// A [`HubCopy`] as `audio-index.json` keeps it: bare IDs under the names
-/// the file has always used, so an index written before an upgrade still
-/// reads.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct KeptCopy {
-    source_item_id: Id,
-    revision: i64,
-    asset_id: Id,
-    duration_ms: i64,
-    size_bytes: u64,
-    extension: String,
-}
-
-impl From<KeptCopy> for HubCopy {
-    fn from(kept: KeptCopy) -> Self {
-        Self {
-            source_item_id: kept.source_item_id.into(),
-            revision: kept.revision,
-            audio_asset_id: kept.asset_id.into(),
-            duration_ms: kept.duration_ms,
-            size_bytes: kept.size_bytes,
-            extension: kept.extension,
-        }
-    }
-}
-
-impl From<&HubCopy> for KeptCopy {
-    fn from(copy: &HubCopy) -> Self {
-        Self {
-            source_item_id: copy.source_item_id.into(),
-            revision: copy.revision,
-            asset_id: copy.audio_asset_id.into(),
-            duration_ms: copy.duration_ms,
-            size_bytes: copy.size_bytes,
-            extension: copy.extension.clone(),
-        }
-    }
-}
-
-/// A [`TrackSummary`] as `audio-index.json` keeps it, as [`KeptCopy`] is.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct KeptTrack {
-    appearance_id: Id,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    recording_id: Option<Id>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    release_id: Option<Id>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    artist: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    album: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    disc_number: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    track_number: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    duration_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    art_id: Option<Id>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rating: Option<u32>,
-    #[serde(default)]
-    loved: bool,
-}
-
-impl From<KeptTrack> for TrackSummary {
-    fn from(kept: KeptTrack) -> Self {
-        Self {
-            track_id: kept.appearance_id.into(),
-            recording_id: kept.recording_id.map(Into::into),
-            release_id: kept.release_id.map(Into::into),
-            title: kept.title,
-            artist: kept.artist,
-            album: kept.album,
-            disc_number: kept.disc_number,
-            track_number: kept.track_number,
-            duration_ms: kept.duration_ms,
-            image_id: kept.art_id.map(Into::into),
-            rating: kept.rating,
-            loved: kept.loved,
-        }
-    }
-}
-
-impl From<&TrackSummary> for KeptTrack {
-    fn from(summary: &TrackSummary) -> Self {
-        Self {
-            appearance_id: summary.track_id.into(),
-            recording_id: summary.recording_id.map(Into::into),
-            release_id: summary.release_id.map(Into::into),
-            title: summary.title.clone(),
-            artist: summary.artist.clone(),
-            album: summary.album.clone(),
-            disc_number: summary.disc_number,
-            track_number: summary.track_number,
-            duration_ms: summary.duration_ms,
-            art_id: summary.image_id.map(Into::into),
-            rating: summary.rating,
-            loved: summary.loved,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct HubCache {
     index_path: Option<PathBuf>,
@@ -264,16 +140,8 @@ impl HubCache {
             match std::fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice::<PersistedCache>(&bytes) {
                     Ok(persisted) => {
-                        state.copies = persisted
-                            .copies
-                            .into_iter()
-                            .map(|(id, copies)| (id, copies.into_iter().map(Into::into).collect()))
-                            .collect();
-                        state.tracks = persisted
-                            .tracks
-                            .into_iter()
-                            .map(|(id, track)| (id, track.into()))
-                            .collect();
+                        state.copies = persisted.copies;
+                        state.tracks = persisted.tracks;
                         state.digests = persisted.digests;
                         state.shown = persisted.shown;
                     }
@@ -353,22 +221,19 @@ impl HubCache {
         let copies = self.lock().copies.get(&appearance).cloned()?;
         copies.iter().find_map(|copy| {
             let kept = kept_path(cache_dir, copy);
-            let facts = self.check(&kept, copy)?.facts();
+            let facts = self.check(&kept, copy)?;
             Some(fetched(copy, kept, facts))
         })
     }
 
     /// Reads a kept master through and holds it to the digest taken when it
     /// was pulled. One that is damaged is removed; a file of another length,
-    /// and one that is not there, is none.
-    fn check(&self, kept: &Path, copy: &HubCopy) -> Option<Checked> {
+    /// one with no digest, and one that is not there, is none.
+    fn check(&self, kept: &Path, copy: &HubCopy) -> Option<FileFacts> {
         let facts = kept_facts(kept, copy)?;
-        let name = file_name(kept);
-        let Some(expected) = self.lock().digests.get(&name).cloned() else {
-            return Some(Checked::Unknown(facts));
-        };
+        let expected = self.lock().digests.get(&file_name(kept)).cloned()?;
         match digest_of(kept) {
-            Ok(digest) if digest == expected => return Some(Checked::Sound(facts)),
+            Ok(digest) if digest == expected => return Some(facts),
             Ok(_) => {
                 warn!(path = %kept.display(), "a kept master is damaged, and is let go");
             }
@@ -559,14 +424,10 @@ impl HubCache {
                 .copies
                 .keys()
                 .chain(&state.shown)
-                .filter_map(|id| state.tracks.get(id).map(|summary| (*id, summary.into())))
+                .filter_map(|id| state.tracks.get(id).map(|summary| (*id, summary.clone())))
                 .collect();
             PersistedCache {
-                copies: state
-                    .copies
-                    .iter()
-                    .map(|(id, copies)| (*id, copies.iter().map(Into::into).collect()))
-                    .collect(),
+                copies: state.copies.clone(),
                 tracks,
                 digests: state.digests.clone(),
                 shown: state.shown,
@@ -884,7 +745,7 @@ impl HubCatalog {
         // changed: the player may have it open, and a file whose time changes
         // is one it no longer plays. So the cache lets go of the oldest pulled
         // first.
-        if let Some(Checked::Sound(facts)) = self.index.check(&kept, copy) {
+        if let Some(facts) = self.index.check(&kept, copy) {
             self.index.record_cache_hit();
             self.learn(|index| index.record_cached_copy(fetch.appearance, copy.clone(), None));
             return Ok(fetched(copy, kept, facts));
@@ -1235,7 +1096,7 @@ mod tests {
 
     use ritornel_playback::Catalog;
 
-    use super::{Checked, HubCache, LocalHubCatalog, digest_of, file_name, kept_path, tidy, trim};
+    use super::{HubCache, LocalHubCatalog, digest_of, file_name, kept_path, tidy, trim};
     use crate::testing::Scratch;
 
     fn copy(item: u8, size_bytes: u64) -> HubCopy {
@@ -1250,39 +1111,6 @@ mod tests {
     }
 
     #[test]
-    fn index_written_before_upgrade_reads() {
-        let scratch = Scratch::new();
-        let index = scratch.path().join("audio-index.json");
-        let (appearance, item) = (Id::from_bytes([9; 16]), Id::from_bytes([1; 16]));
-        let written = serde_json::json!({
-            "copies": { appearance.to_string(): [{
-                "sourceItemId": item, "revision": 1, "assetId": item,
-                "durationMs": 1_000, "sizeBytes": 64, "extension": "flac",
-            }] },
-            "tracks": { appearance.to_string(): {
-                "appearanceId": appearance, "title": "Invented Song", "artId": item, "loved": false,
-            } },
-            "shown": appearance,
-        });
-        std::fs::write(&index, written.to_string()).unwrap();
-        let kept = kept_path(scratch.path(), &copy(1, 64));
-        std::fs::write(&kept, [7; 64]).unwrap();
-        let cache = HubCache::open(Some(index.clone()));
-        assert_eq!(cache.kept_file(appearance, scratch.path()), Some(kept));
-        assert_eq!(
-            cache.track(appearance).unwrap().title.as_deref(),
-            Some("Invented Song")
-        );
-        // Written again, it keeps the names and bare IDs it was read with.
-        cache.keep_shown(None);
-        cache.keep_shown(Some(appearance));
-        let again: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
-        assert_eq!(again["copies"], written["copies"]);
-        assert_eq!(again["tracks"], written["tracks"]);
-    }
-
-    #[test]
     fn a_kept_master_is_held_to_its_digest_and_let_go_when_it_is_damaged() {
         let scratch = Scratch::new();
         let index = scratch.path().join("audio-index.json");
@@ -1290,18 +1118,10 @@ mod tests {
         let kept = kept_path(scratch.path(), &copy);
         std::fs::write(&kept, [7; 64]).unwrap();
         let cache = HubCache::open(Some(index.clone()));
-        cache.record_cached_copy(appearance, copy.clone(), None);
-        // With no digest there is nothing to hold it to.
-        assert!(matches!(
-            cache.check(&kept, &copy),
-            Some(Checked::Unknown(_))
-        ));
-        assert!(cache.cached_copy(appearance, scratch.path()).is_some());
-
         let digest = (file_name(&kept), digest_of(&kept).unwrap());
         cache.record_cached_copy(appearance, copy.clone(), Some(digest));
         let cache = HubCache::open(Some(index));
-        assert!(matches!(cache.check(&kept, &copy), Some(Checked::Sound(_))));
+        assert!(cache.check(&kept, &copy).is_some());
 
         std::fs::write(&kept, [8; 64]).unwrap();
         assert!(cache.is_cached(appearance, scratch.path()));
@@ -1432,6 +1252,7 @@ mod tests {
                     let source_item = Id::from_bytes([i + 100; 16]);
                     let file_path = cache_dir.join(format!("{source_item}-1.flac"));
                     std::fs::write(&file_path, vec![i; 64]).unwrap();
+                    let digest = (file_name(&file_path), digest_of(&file_path).unwrap());
                     cache.record_cached_copy(
                         appearance,
                         HubCopy {
@@ -1442,7 +1263,7 @@ mod tests {
                             size_bytes: 64,
                             extension: "flac".to_owned(),
                         },
-                        None,
+                        Some(digest),
                     );
                 });
             }

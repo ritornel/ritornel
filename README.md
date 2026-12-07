@@ -46,8 +46,8 @@ mise run install       # a release build, installed for everyday use
 Importing a history and scrobbling need a Last.fm API key of your own, which you can ask for at [last.fm/api](https://www.last.fm/api/account/create). Put the key and its secret in a file named `lastfm.env` in the data directory, readable by you alone:
 
 ```sh
-SCROBL_API_KEY=your key
-SCROBL_API_SECRET=your secret
+RITORNEL_LASTFM_API_KEY=your key
+RITORNEL_LASTFM_API_SECRET=your secret
 ```
 
 The server reads the file when it starts, so start it again: quit and reopen the app, or restart a server you run yourself. Then sign in from the app's Settings, or with `ritornelctl lastfm signin`.

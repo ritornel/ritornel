@@ -97,8 +97,7 @@ impl ScrobblingPlace {
 
 /// The `server_setting` row that holds the [`ScrobblingPlace`] scrobbling to
 /// `service` was turned on in, or JSON `null` in a backup's copy, which is
-/// bound to none. An older build kept the data directory alone, as a JSON
-/// string.
+/// bound to none.
 fn place_key(service: &str) -> String {
     format!("{service}.scrobbling_place")
 }
@@ -155,9 +154,8 @@ pub(crate) fn set_scrobbling(
 
 /// Turns scrobbling off for every session that scrobbles in `connection`,
 /// a backup's copy of `server.db`, and marks it as bound to no place,
-/// so that a server started on it, of this build or an older
-/// one, sends nothing until the owner turns scrobbling on again, and this
-/// build says why ([`ServerStore::check_scrobbling_place`]). A file with no
+/// so that a server started on it sends nothing until the owner turns
+/// scrobbling on again, and says why ([`ServerStore::check_scrobbling_place`]). A file with no
 /// sessions table is left alone. Returns whether any session was marked.
 pub fn unbind_copy(connection: &Connection) -> Result<bool, Error> {
     let is_server: bool = connection.query_row(
@@ -194,12 +192,9 @@ pub enum PlaceCheck {
         /// path on the other machine.
         from: String,
     },
-    /// It was turned on with no machine recorded, as by an older build, so
-    /// whether this is a copy cannot be told.
-    Unbound,
-    /// This machine's identity could not be read, so whether this is a copy
-    /// cannot be told.
-    UnknownMachine,
+    /// This machine's identity, or where scrobbling was turned on, could not
+    /// be read, so whether this is a copy cannot be told.
+    Unknown,
     /// This was put back from a backup.
     Restored,
 }
@@ -323,16 +318,13 @@ impl ServerStore {
                 return Ok(PlaceCheck::Same);
             }
             let found = match (bound, place) {
-                (_, None) => PlaceCheck::UnknownMachine,
                 (Some(Ok(Some(bound))), Some(place)) if bound == place => {
                     return Ok(PlaceCheck::Same);
                 }
                 (Some(Ok(Some(bound))), Some(_)) => PlaceCheck::Moved {
                     from: bound.data_dir,
                 },
-                // Nothing recorded, or nothing this build can read, which
-                // is how an older build recorded a directory alone.
-                (_, Some(_)) => PlaceCheck::Unbound,
+                _ => PlaceCheck::Unknown,
             };
             set_scrobbling(transaction, &service, None, now_ms)?;
             Ok(found)
@@ -508,10 +500,8 @@ mod tests {
 
     #[test]
     fn scrobbling_bound_to_no_machine_is_turned_off_and_not_bound_to_where_it_starts() {
-        // A build before the binding recorded nothing, the next the
-        // directory alone, even where it still runs; the last cannot be
-        // read.
-        for recorded in [None, Some(r#""/invented/data""#), Some("{}")] {
+        // Nothing recorded, or nothing that reads as a place.
+        for recorded in [None, Some("{}")] {
             let (store, clock) = scrobbling_here();
             store
                 .transact(move |transaction, _, _| {
@@ -526,7 +516,7 @@ mod tests {
                 })
                 .unwrap();
             let check = || store.check_scrobbling_place("lastfm", Some(&here()));
-            assert_eq!(check().unwrap(), PlaceCheck::Unbound, "{recorded:?}");
+            assert_eq!(check().unwrap(), PlaceCheck::Unknown, "{recorded:?}");
             assert_eq!(scrobbling_since(&store), None, "{recorded:?}");
             assert_eq!(check().unwrap(), PlaceCheck::Same);
             clock.set(9_000);
@@ -540,7 +530,7 @@ mod tests {
     fn scrobbling_is_turned_off_where_the_machine_cannot_be_told() {
         let (store, _) = scrobbling_here();
         let check = || store.check_scrobbling_place("lastfm", None).unwrap();
-        assert_eq!(check(), PlaceCheck::UnknownMachine);
+        assert_eq!(check(), PlaceCheck::Unknown);
         assert_eq!(scrobbling_since(&store), None);
         assert_eq!(check(), PlaceCheck::Same);
     }

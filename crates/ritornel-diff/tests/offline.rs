@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use ritornel_store::{SystemClock, migrate};
+use ritornel_store::{Id, SystemClock, migrate};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -88,9 +88,16 @@ impl Restore {
                         'an import found that the service does not have it',20,10,10,6);
                     INSERT INTO service_account VALUES
                     (1,zeroblob(16),'lastfm','Account',1,2,3,10,7);
-                    INSERT INTO library_setting VALUES(4,'scrobbling.restored.old','{}',6);
-                    INSERT INTO library_setting VALUES
-                    (5,'scrobbling.held_until_import','{"takenAtMs":80,"sinceMs":90}',6);"#,
+                    INSERT INTO library_setting VALUES(4,'scrobbling.restored.old','{}',6);"#,
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO library_setting
+                    VALUES(5,?1,'{\"takenAtMs\":80,\"sinceMs\":90}',6)",
+                    [format!(
+                        "scrobbling.held_until_import.{}",
+                        Id::from_bytes([0; 16])
+                    )],
                 )
                 .unwrap();
             }

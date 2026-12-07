@@ -65,8 +65,8 @@ fn start(data_dir: &Path, fake: &FakeLastfm, more: &[(&str, &str)]) -> Server {
     let url = fake.base_url();
     let mut command = null_output_command(data_dir, &[]);
     command
-        .env("SCROBL_API_KEY", API_KEY)
-        .env("SCROBL_API_SECRET", API_SECRET)
+        .env("RITORNEL_LASTFM_API_KEY", API_KEY)
+        .env("RITORNEL_LASTFM_API_SECRET", API_SECRET)
         .env("RITORNEL_TEST_LASTFM_URL", &url)
         .env("RITORNEL_TEST_LASTFM_CHUNK", "7")
         .env("RITORNEL_TEST_LASTFM_PAGE", "3")

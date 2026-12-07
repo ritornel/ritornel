@@ -451,7 +451,8 @@ pub(crate) enum LastfmCommand {
     Status(ServerArgs),
     /// Sign in by approving the printed address in a browser.
     ///
-    /// Set SCROBL_API_KEY and SCROBL_API_SECRET for the server, or put them in lastfm.env in its data directory.
+    /// Set RITORNEL_LASTFM_API_KEY and RITORNEL_LASTFM_API_SECRET for the server,
+    /// or put them in lastfm.env in its data directory.
     Signin(ServerArgs),
     /// Forget the Last.fm session and keep imported history.
     Signout(ServerArgs),
@@ -1654,7 +1655,11 @@ mod tests {
             ("link invite", &["--listen private:<port>"]),
             (
                 "lastfm signin",
-                &["SCROBL_API_KEY", "SCROBL_API_SECRET", "lastfm.env"],
+                &[
+                    "RITORNEL_LASTFM_API_KEY",
+                    "RITORNEL_LASTFM_API_SECRET",
+                    "lastfm.env",
+                ],
             ),
             ("backup", &["--backup-dir"]),
             ("scan", &["continues the scan"]),

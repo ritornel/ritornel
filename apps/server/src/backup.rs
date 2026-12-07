@@ -154,10 +154,11 @@ itself: Last.fm may already have taken plays after the backup was taken.
 
 /// What the README always explains about Last.fm API credentials.
 const OMIT_CREDENTIALS: &str = "
-Last.fm API credentials (SCROBL_API_KEY, SCROBL_API_SECRET, and lastfm.env)
-are never written into backups. If you used Last.fm scrobbling or history
-import, set SCROBL_API_KEY and SCROBL_API_SECRET or place lastfm.env in the
-restored data directory before starting the server.
+Last.fm API credentials (RITORNEL_LASTFM_API_KEY, RITORNEL_LASTFM_API_SECRET,
+and lastfm.env) are never written into backups. If you used Last.fm
+scrobbling or history import, set RITORNEL_LASTFM_API_KEY and
+RITORNEL_LASTFM_API_SECRET or place lastfm.env in the restored data
+directory before starting the server.
 ";
 
 /// A backup that could not be taken.
@@ -3103,8 +3104,8 @@ mod tests {
         assert!(files.contains(&"backup.json".to_owned()));
 
         let readme = readme_of(&taken.path);
-        assert!(readme.contains("SCROBL_API_KEY"));
-        assert!(readme.contains("SCROBL_API_SECRET"));
+        assert!(readme.contains("RITORNEL_LASTFM_API_KEY"));
+        assert!(readme.contains("RITORNEL_LASTFM_API_SECRET"));
         assert!(readme.contains("lastfm.env"));
 
         let b_server = rusqlite::Connection::open(taken.path.join("server.db")).unwrap();
@@ -3124,7 +3125,8 @@ mod tests {
         let b_lib = rusqlite::Connection::open(taken.path.join("library.db")).unwrap();
         let held: String = b_lib
             .query_row(
-                "SELECT value_json FROM library_setting WHERE key = 'scrobbling.held_until_import'",
+                "SELECT value_json FROM library_setting
+                 WHERE key GLOB 'scrobbling.held_until_import.*'",
                 [],
                 |r| r.get(0),
             )
@@ -3239,7 +3241,7 @@ mod tests {
                 assert!(!taken.path.join("config.toml").exists());
                 let readme = readme_of(&taken.path);
                 assert!(readme.contains("config.toml was omitted"));
-                assert!(readme.contains("SCROBL_API_KEY"));
+                assert!(readme.contains("RITORNEL_LASTFM_API_KEY"));
             }
         }
 

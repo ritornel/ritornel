@@ -114,8 +114,8 @@ pub(super) fn render(
                                 // Use the monospaced face's own tighter line
                                 // height rather than the body's 1.4 ratio.
                                 .line_height(px(13.))
-                                .child("SCROBL_API_KEY=…")
-                                .child("SCROBL_API_SECRET=…"),
+                                .child("RITORNEL_LASTFM_API_KEY=…")
+                                .child("RITORNEL_LASTFM_API_SECRET=…"),
                         ),
                 ),
                 row()

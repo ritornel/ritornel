@@ -107,7 +107,7 @@ pub use stream_import::{APPLY_METHOD, StoredRun, UNDO_METHOD};
 /// Internal test hooks used by cross-crate tests.
 #[cfg(feature = "test-helpers")]
 pub mod test_helpers {
-    pub use crate::delivery_store::{ALREADY_SCROBBLED, HELD_SETTING, SEND_AGAIN};
+    pub use crate::delivery_store::{ALREADY_SCROBBLED, SEND_AGAIN};
     pub use crate::history_store::{
         derived_history, exclude, ingest_listen_by, ingest_listen_unread, rebind,
         rebuild_history_between, rebuild_history_by, rederive_delivery,

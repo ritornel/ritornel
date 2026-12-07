@@ -5,8 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use ritornel_contract::{
-    ArtistId, DeviceFormat, DeviceHow, DeviceRole, DeviceUnit, DeviceWhenFull, Format, ListKind,
-    Query, ReleaseGroupId, ReleaseId, TrackId,
+    DeviceFormat, DeviceHow, DeviceRole, DeviceUnit, DeviceWhenFull, Format, ListKind, Query,
 };
 use ritornel_device::{
     Description, Digest, Expected, MetadataMode, ObjectKey, ObjectKeyKind, ObjectPath, PlaySource,
@@ -16,7 +15,6 @@ use ritornel_domain::payload::lossless;
 use ritornel_domain::selection::Candidate;
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::estimate::{FileSize, MasterFacts, NominalRatio, around, nominal_bytes};
 use super::names::Names;
@@ -51,80 +49,6 @@ pub struct SavedQuery {
     pub list: ListKind,
     /// Which rows, and in what order.
     pub query: Query,
-}
-
-impl SavedQuery {
-    /// Reads one from `sync_rule.query_json`.
-    pub fn read(json: &str) -> Result<Self, serde_json::Error> {
-        let mut value: Value = serde_json::from_str(json)?;
-        if let Some(predicate) = value.pointer_mut("/query/filter/where") {
-            kept_ids(predicate, true);
-        }
-        serde_json::from_value(value)
-    }
-
-    /// Writes it as `sync_rule.query_json` keeps it.
-    pub fn stored(&self) -> Result<String, serde_json::Error> {
-        let mut value = serde_json::to_value(self)?;
-        if let Some(predicate) = value.pointer_mut("/query/filter/where") {
-            kept_ids(predicate, false);
-        }
-        serde_json::to_string(&value)
-    }
-}
-
-/// `sync_rule.query_json` keeps a filter's IDs bare and its songs as
-/// `appearanceIds`, as rules have always been written, while the wire names
-/// each ID's kind and its songs as `trackIds`. An ID already in the form
-/// asked for is left as it is.
-fn kept_ids(predicate: &mut Value, to_wire: bool) {
-    let Some(object) = predicate.as_object_mut() else {
-        return;
-    };
-    let (from, to) = if to_wire {
-        ("appearanceIds", "trackIds")
-    } else {
-        ("trackIds", "appearanceIds")
-    };
-    if let Some(songs) = object.remove(from) {
-        object.insert(to.to_owned(), songs);
-    }
-    for (key, value) in object.iter_mut() {
-        let each = value.as_array_mut().into_iter().flatten();
-        match key.as_str() {
-            "artistId" => kept_id::<ArtistId>(value, to_wire),
-            "artistIds" => each.for_each(|id| kept_id::<ArtistId>(id, to_wire)),
-            "trackIds" | "appearanceIds" => each.for_each(|id| kept_id::<TrackId>(id, to_wire)),
-            "albums" => each.for_each(|album| {
-                let release = album.get("type").and_then(Value::as_str) == Some("release");
-                match album.get_mut("id") {
-                    Some(id) if release => kept_id::<ReleaseId>(id, to_wire),
-                    Some(id) => kept_id::<ReleaseGroupId>(id, to_wire),
-                    None => {}
-                }
-            }),
-            "of" => each.for_each(|inner| kept_ids(inner, to_wire)),
-            _ => {}
-        }
-    }
-}
-
-/// One ID of [`kept_ids`], turned bare or typed.
-fn kept_id<T>(value: &mut Value, to_wire: bool)
-where
-    T: std::str::FromStr + std::fmt::Display + From<Id> + Into<Id>,
-{
-    let Some(text) = value.as_str() else {
-        return;
-    };
-    let swapped = if to_wire {
-        text.parse::<Id>().ok().map(|id| T::from(id).to_string())
-    } else {
-        text.parse::<T>().ok().map(|id| id.into().to_string())
-    };
-    if let Some(swapped) = swapped {
-        *value = Value::String(swapped);
-    }
 }
 
 /// A target's settings, as a plan needs them.
@@ -533,7 +457,7 @@ fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>,
     stored
         .into_iter()
         .map(|(id, role, unit, query, limit)| {
-            let saved = SavedQuery::read(&query).map_err(Error::from)?;
+            let saved: SavedQuery = serde_json::from_str(&query).map_err(Error::from)?;
             let limit = limit.and_then(|limit| usize::try_from(limit).ok());
             Ok(Rule {
                 id,
