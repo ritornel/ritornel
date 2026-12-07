@@ -36,7 +36,7 @@ hyper-util = { version = "=0.1.21", features = ["tokio"] }
 http-body-util = "=0.1.5"
 futures = "=0.3.34"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 # Folding names as the server does, for type-to-find's lozenge (`find.rs`).
 unicode-normalization = "=0.1.25"
 # Word and character boundaries in the search field (`input.rs`).
