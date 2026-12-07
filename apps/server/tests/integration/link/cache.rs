@@ -155,6 +155,14 @@ async fn kept_whole(scratch: &Scratch, count: usize) -> Vec<(PathBuf, Vec<u8>)> 
     kept(scratch)
 }
 
+async fn linked_player_with_long_tracks(scratch: &Scratch) -> (Server, Client, Server, Client) {
+    let music = scratch.data_dir("music");
+    // Keep each track playing past the test deadline so `heard` and `pause` can catch it.
+    write_track(&music.join("First.wav"), 90, 100);
+    write_track(&music.join("Second.wav"), 90, 200);
+    linked_player_of(scratch, &music, 1, None).await
+}
+
 /// A satellite restarted with its queue paused says what it is paused on at
 /// once, whether or not the hub answers and whether or not the master is
 /// still kept.
@@ -162,7 +170,7 @@ async fn kept_whole(scratch: &Scratch, count: usize) -> Vec<(PathBuf, Vec<u8>)> 
 async fn a_restarted_satellite_says_what_it_is_paused_on() {
     bounded(async {
         let scratch = Scratch::new();
-        let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
+        let (hub, hub_client, desk, desk_client) = linked_player_with_long_tracks(&scratch).await;
         let ids = song_ids(
             &desk_client
                 .call::<TracksList>(&songs())
@@ -211,7 +219,7 @@ async fn a_restarted_satellite_says_what_it_is_paused_on() {
 async fn a_restarted_satellite_with_nothing_kept_asks_its_hub_what_it_is_paused_on() {
     bounded(async {
         let scratch = Scratch::new();
-        let (_hub, _hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
+        let (_hub, _hub_client, desk, desk_client) = linked_player_with_long_tracks(&scratch).await;
         let ids = song_ids(
             &desk_client
                 .call::<TracksList>(&songs())
