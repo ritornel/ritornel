@@ -84,8 +84,8 @@ use serde_json::{Value, json};
 
 use crate::history_store::{CounterRecord, LineRecord, ListenRecord};
 use crate::history_streams::runs_in_force;
+use crate::stream_import::{StoredStream, stored_stream};
 use crate::{Error, Id};
-use ritornel_contract::SpotifyStream;
 use ritornel_store::HistorySnapshotToken;
 use ritornel_store::history_record::{ScrobbleRecord, unpack_raw};
 
@@ -490,7 +490,7 @@ fn scrobble(text: &str) -> Result<Value, Error> {
 /// held it said it was played on, or the newest undone one with none in
 /// force.
 fn stream(connection: &Connection, observation: i64, text: &str) -> Result<Value, Error> {
-    let record: SpotifyStream = serde_json::from_str(text)?;
+    let StoredStream(record) = serde_json::from_str(text)?;
     let played_on: Option<(Option<String>, Option<String>, Option<String>)> = connection
         .prepare_cached(concat!(
             "SELECT platform, device_kind, via FROM import_run_stream
@@ -1008,7 +1008,7 @@ fn plays(
                 Some([Some(record.artist), Some(record.title), record.album])
             }
             Some("stream_import") => {
-                let record: SpotifyStream = crate::history_store::record_of(row, 20)?;
+                let record = stored_stream(row, 20)?;
                 Some([Some(record.artist), Some(record.title), record.album])
             }
             _ => None,

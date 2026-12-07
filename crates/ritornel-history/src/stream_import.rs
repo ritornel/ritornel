@@ -12,6 +12,7 @@ use ritornel_domain::streams::{Scrobble, Stream, kept, repeat_order};
 use ritornel_domain::{ListenerKey, ObservationKey};
 use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord};
 use rusqlite::{Connection, OptionalExtension};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::history_store::{echo_candidates, zone_periods};
@@ -71,10 +72,36 @@ fn stored_streams(connection: &Connection) -> Result<Stored, Error> {
 /// from the observation `o`.
 pub(crate) const STORED_STREAM: &str = "o.external_key, o.record";
 
+/// Immutable observations can carry fields written by a newer server. Decode the
+/// fields this version knows directly into the contract type.
+#[derive(Deserialize)]
+#[serde(remote = "SpotifyStream", rename_all = "camelCase")]
+struct StoredStreamFields {
+    ended_at_ms: i64,
+    played_ms: i64,
+    track_uri: String,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    reason_start: Option<String>,
+    reason_end: Option<String>,
+    shuffle: Option<bool>,
+    skipped: Option<bool>,
+    offline: Option<bool>,
+    offline_timestamp: Option<i64>,
+    incognito: Option<bool>,
+    platform: Option<Platform>,
+    hardware_kind: Option<HardwareKind>,
+    via: Option<PlayedVia>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct StoredStream(#[serde(with = "StoredStreamFields")] pub(crate) SpotifyStream);
+
 /// A stored stream's record, at column `at`: as it was kept, with nothing of
 /// what it was played on, and the track as it spelled it.
 pub(crate) fn stored_stream(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<SpotifyStream> {
-    crate::history_store::record_of(row, at)
+    crate::history_store::record_of(row, at).map(|StoredStream(record)| record)
 }
 
 /// How many streams are in force. A run applied only adds to them and one
@@ -704,5 +731,33 @@ impl crate::History<'_> {
                 .filter_map(|run| stored_run(connection, Id::from_bytes(run)).transpose())
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_stored_streams_accept_extra_fields() {
+        let mut json = json!({
+            "endedAtMs": 2000, "playedMs": 1000, "trackUri": "spotify:track:123",
+            "title": "First Light", "artist": "Field Notes", "album": "Daybreak",
+            "reasonStart": "clickrow", "reasonEnd": "trackdone", "shuffle": true,
+            "skipped": false, "offline": true, "offlineTimestamp": 1, "incognito": false,
+            "platform": "linux", "hardwareKind": "computer", "via": "app"
+        });
+        let expected: SpotifyStream = serde_json::from_value(json.clone()).unwrap();
+        json["futureField"] = json!(123);
+        assert!(serde_json::from_value::<SpotifyStream>(json.clone()).is_err());
+
+        let db = Connection::open_in_memory().unwrap();
+        let stored = db
+            .query_row("SELECT ?1 AS record", [json.to_string()], |row| {
+                stored_stream(row, 0)
+            })
+            .unwrap();
+        assert_eq!(stored, expected);
     }
 }

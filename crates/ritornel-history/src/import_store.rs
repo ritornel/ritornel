@@ -16,8 +16,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use ritornel_contract::SpotifyStream;
-
 use ritornel_domain::scrobble::{Appearance, Catalog, Recording, Scrobbled, Verdict};
 use ritornel_domain::{ObservationKey, RecordingKey, TrackKey};
 use ritornel_source::{Batch, Love, LovesStored, Stored};
@@ -1658,7 +1656,7 @@ fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bo
     ))?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let stream: SpotifyStream = record_of(row, 2)?;
+        let stream = crate::stream_import::stored_stream(row, 2)?;
         let album = stream.album.clone().unwrap_or_default();
         let rank = (
             Reverse(stream.ended_at_ms),

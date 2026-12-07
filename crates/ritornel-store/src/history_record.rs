@@ -361,6 +361,191 @@ impl HistorySnapshotToken {
 mod tests {
     use super::*;
 
+    use serde_json::{Value, json};
+
+    // These records are persisted as JSON values. Object key order is incidental.
+    fn assert_stored_record<T>(expected: &T, golden: Value)
+    where
+        T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(serde_json::to_value(expected).unwrap(), golden);
+        assert_eq!(
+            &serde_json::from_value::<T>(golden.clone()).unwrap(),
+            expected
+        );
+        let mut future = golden;
+        future["futureField"] = json!(123);
+        assert_eq!(&serde_json::from_value::<T>(future).unwrap(), expected);
+    }
+
+    #[test]
+    fn listen_record_shape() {
+        let id = |byte| Id::from_bytes([byte; 16]);
+        let mut listen = ListenRecord {
+            v: LISTEN_RECORD_VERSION,
+            listen_id: id(1),
+            listener: id(2),
+            actor_session: None,
+            played_on_server: id(3),
+            player: None,
+            appearance: id(4),
+            asset: id(5),
+            copy_kind: "master".into(),
+            device_kind: None,
+            via: None,
+            source_item: id(6),
+            source_revision: 3,
+            started_at_ms: 2000,
+            zone: None,
+            started_mono_ms: 100,
+            boot: id(7),
+            start_reason: "queued".into(),
+            continues: None,
+            start_position_ms: 20,
+            track_duration_ms: 1000,
+            ms_played: 250,
+            heard_ranges: vec![[20, 220], [500, 550]],
+            heard_ranges_approximate: false,
+            max_position_ms: 550,
+            seek_count: 1,
+            pause_count: 2,
+            end_position_ms: 550,
+            end_reason: "stopped".into(),
+            ended_at_ms: 2400,
+            ended_mono_ms: None,
+            handoff_mono_ms: None,
+            context_kind: "album".into(),
+            context_ref: None,
+            shuffle: true,
+            output_name: None,
+            platform: None,
+        };
+        let mut golden = json!({
+            "v": 1,
+            "listenId": "01010101-0101-0101-0101-010101010101",
+            "listener": "02020202-0202-0202-0202-020202020202",
+            "playedOnServer": "03030303-0303-0303-0303-030303030303",
+            "appearance": "04040404-0404-0404-0404-040404040404",
+            "asset": "05050505-0505-0505-0505-050505050505",
+            "copyKind": "master",
+            "sourceItem": "06060606-0606-0606-0606-060606060606",
+            "sourceRevision": 3, "startedAtMs": 2000, "startedMonoMs": 100,
+            "boot": "07070707-0707-0707-0707-070707070707",
+            "startReason": "queued", "startPositionMs": 20, "trackDurationMs": 1000,
+            "msPlayed": 250, "heardRanges": [[20, 220], [500, 550]], "maxPositionMs": 550,
+            "seekCount": 1, "pauseCount": 2, "endPositionMs": 550, "endReason": "stopped",
+            "endedAtMs": 2400, "contextKind": "album", "shuffle": true
+        });
+        assert_stored_record(&listen, golden.clone());
+
+        listen.actor_session = Some(id(8));
+        listen.player = Some(id(9));
+        listen.device_kind = Some(CaptureHardwareKind::Headphones);
+        listen.via = Some(CapturePlayedVia::Bluetooth);
+        listen.zone = Some("UTC".into());
+        listen.continues = Some(id(10));
+        listen.heard_ranges_approximate = true;
+        listen.ended_mono_ms = Some(500);
+        listen.handoff_mono_ms = Some(480);
+        listen.context_ref = Some(id(11));
+        listen.output_name = Some("Desk".into());
+        listen.platform = Some(Platform::Linux);
+        let context = json!({
+            "actorSession": "08080808-0808-0808-0808-080808080808",
+            "player": "09090909-0909-0909-0909-090909090909",
+            "deviceKind": "headphones", "via": "bluetooth", "zone": "UTC",
+            "continues": "0a0a0a0a-0a0a-0a0a-0a0a-0a0a0a0a0a0a", "heardRangesApproximate": true,
+            "endedMonoMs": 500, "handoffMonoMs": 480,
+            "contextRef": "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+            "outputName": "Desk", "platform": "linux"
+        });
+        golden
+            .as_object_mut()
+            .unwrap()
+            .extend(context.as_object().unwrap().clone());
+        assert_stored_record(&listen, golden);
+    }
+
+    #[test]
+    fn capture_context_words() {
+        fn assert_words<T>(variants: &[T], words: Value)
+        where
+            T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        {
+            assert_eq!(serde_json::to_value(variants).unwrap(), words);
+            assert_eq!(serde_json::from_value::<Vec<T>>(words).unwrap(), variants);
+        }
+
+        assert_words(
+            CaptureHardwareKind::ALL,
+            json!([
+                "computer",
+                "phone",
+                "tablet",
+                "watch",
+                "speaker",
+                "tv",
+                "car",
+                "console",
+                "group",
+                "other",
+                "headphones"
+            ]),
+        );
+        assert_words(
+            CapturePlayedVia::ALL,
+            json!([
+                "app",
+                "web",
+                "cast",
+                "connect",
+                "airplay",
+                "upnp",
+                "other",
+                "local",
+                "usb",
+                "bluetooth",
+                "carplay"
+            ]),
+        );
+        assert_words(
+            Platform::ALL,
+            json!(["ios", "android", "mac", "windows", "linux", "other"]),
+        );
+    }
+
+    #[test]
+    fn scrobble_record_shape() {
+        let mut scrobble = ScrobbleRecord {
+            played_at_ms: 2000,
+            artist: "Field Notes".into(),
+            album: None,
+            title: "First Light".into(),
+            artist_mbid: None,
+            album_mbid: None,
+            track_mbid: None,
+        };
+        assert_stored_record(
+            &scrobble,
+            json!({
+                "playedAtMs": 2000, "artist": "Field Notes", "title": "First Light"
+            }),
+        );
+
+        scrobble.album = Some("Daybreak".into());
+        scrobble.artist_mbid = Some("artist-id".into());
+        scrobble.album_mbid = Some("album-id".into());
+        scrobble.track_mbid = Some("track-id".into());
+        assert_stored_record(
+            &scrobble,
+            json!({
+                "playedAtMs": 2000, "artist": "Field Notes", "album": "Daybreak",
+                "title": "First Light",
+                "artistMbid": "artist-id", "albumMbid": "album-id", "trackMbid": "track-id"
+            }),
+        );
+    }
+
     #[test]
     fn raw_reply_round_trips_smaller() {
         let raw = br##"{"artist":{"#text":"A"},"name":"T"}"##.repeat(40);
