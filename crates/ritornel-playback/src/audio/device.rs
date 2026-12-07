@@ -44,7 +44,9 @@ impl DeviceOutput {
     /// Windows, cpal's `CoUninitialize`).
     fn stop_within(&mut self, within: Duration) {
         // The thread waits on this channel, and ends when it closes.
-        self.stop = None;
+        if self.stop.take().is_none() {
+            return;
+        }
         if let Err(mpsc::RecvTimeoutError::Timeout) = self.closed.recv_timeout(within) {
             tracing::warn!(
                 output = %self.name,
