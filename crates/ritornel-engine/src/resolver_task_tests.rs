@@ -5428,7 +5428,7 @@ fn cold_rebuild_preserves_albumless_retired_track_target_across_track_merge() {
     std::fs::create_dir_all(root_dir.join("X")).unwrap();
     std::fs::create_dir_all(root_dir.join("Y")).unwrap();
     std::fs::copy(
-        crate::media_fixtures::fixtures().join("a.flac"),
+        crate::media_fixtures::fixtures().join("b.flac"),
         root_dir.join("X/01.flac"),
     )
     .unwrap();
@@ -5468,26 +5468,27 @@ fn cold_rebuild_preserves_albumless_retired_track_target_across_track_merge() {
         .unwrap();
     scan_on_disk(&server, &store, &source, 0x10, 0x11);
 
-    let (track_x, rel_r, item_y, track_y): (i64, i64, i64, i64) = store
+    let (track_x, rec_x, rel_r, item_y, track_y, rec_y): (i64, i64, i64, i64, i64, i64) = store
         .read(|c| {
-            let (tx, rr): (i64, i64) = c.query_row(
-                "SELECT p.track_id, p.release_id
+            let (tx, rcx, rr): (i64, i64, i64) = c.query_row(
+                "SELECT p.track_id, p.recording_id, p.release_id
                  FROM placement p JOIN source_item si ON si.id = p.source_item_id
                  WHERE si.provider_key = 'X/01.flac'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            let (iy, ty, ry): (i64, i64, Option<i64>) = c.query_row(
-                "SELECT p.source_item_id, p.track_id, p.release_id
+            let (iy, ty, rcy, ry): (i64, i64, i64, Option<i64>) = c.query_row(
+                "SELECT p.source_item_id, p.track_id, p.recording_id, p.release_id
                  FROM placement p JOIN source_item si ON si.id = p.source_item_id
                  WHERE si.provider_key = 'Y/01.flac'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
             assert_eq!(ry, None);
-            Ok((tx, rr, iy, ty))
+            Ok((tx, rcx, rr, iy, ty, rcy))
         })
         .unwrap();
+    assert_ne!(rec_x, rec_y);
 
     store
         .write(req("curation.mergeTrack"), move |write| {
@@ -5522,24 +5523,222 @@ fn cold_rebuild_preserves_albumless_retired_track_target_across_track_merge() {
     let reopened = crate::LibraryStore::open(&db_path, server_id, clock, entropy).unwrap();
     assert!(reopened.catch_up_catalog_unbounded().unwrap().projected);
 
-    let (rebuilt_y_rel, rebuilt_x_rel): (Option<i64>, Option<i64>) = reopened
+    let (rebuilt_y, rebuilt_x): ((i64, Option<i64>), (i64, Option<i64>)) = reopened
         .read(|c| {
-            Ok((
-                c.query_row(
-                    "SELECT release_id FROM track WHERE id = ?1",
-                    [track_y],
-                    |r| r.get(0),
-                )?,
-                c.query_row(
-                    "SELECT release_id FROM track WHERE id = ?1",
-                    [track_x],
-                    |r| r.get(0),
-                )?,
-            ))
+            let y = c.query_row(
+                "SELECT recording_id, release_id FROM track WHERE id = ?1",
+                [track_y],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let x = c.query_row(
+                "SELECT recording_id, release_id FROM track WHERE id = ?1",
+                [track_x],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let mut fks: Vec<(String, i64, String, i64)> = Vec::new();
+            for tbl in ["placement", "track", "release", "recording"] {
+                let mut fk = c.prepare(&format!("PRAGMA foreign_key_check({tbl})"))?;
+                for row in fk.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? {
+                    fks.push(row?);
+                }
+            }
+            assert!(fks.is_empty(), "unexpected FK violations: {fks:?}");
+            Ok((y, x))
         })
         .unwrap();
-    assert_eq!(rebuilt_y_rel, None);
-    assert_eq!(rebuilt_x_rel, Some(rel_r));
+    assert_eq!(rebuilt_y, (rec_y, None));
+    assert_eq!(rebuilt_x, (rec_x, Some(rel_r)));
+    reopened.close().unwrap();
+}
+
+#[test]
+fn cold_rebuild_with_scrobble_subject_preserves_albumless_track_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_000));
+    let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+    let server_id = Id::from_bytes([0x65; 16]);
+    let server = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let root_dir = dir.path().join("music");
+    std::fs::create_dir_all(root_dir.join("X")).unwrap();
+    std::fs::create_dir_all(root_dir.join("Y")).unwrap();
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("b.flac"),
+        root_dir.join("X/01.flac"),
+    )
+    .unwrap();
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("a.retagged.flac"),
+        root_dir.join("Y/01.flac"),
+    )
+    .unwrap();
+    server.add_root("main", root_dir.to_str().unwrap()).unwrap();
+
+    let db_path = dir.path().join("library.db");
+    let hub = crate::ServerIdentity {
+        server_id,
+        public_key: [0; 32],
+        name: "hub".to_owned(),
+        role: crate::Role::Unassigned,
+        library_id: None,
+        created_at_ms: 1_000,
+    };
+    let (store, _) = crate::LibraryStore::create(
+        &db_path,
+        &hub,
+        req("library.create"),
+        |_| String::new(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .unwrap();
+    store
+        .add_source(req("sources.add"), "main", |s, _| s.public_id.to_string())
+        .unwrap();
+    let source = store
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "main")
+        .unwrap();
+    scan_on_disk(&server, &store, &source, 0x10, 0x11);
+
+    let (track_x, rec_x, rel_r, track_y, rec_y): (i64, i64, i64, i64, i64) = store
+        .read(|c| {
+            let (tx, rcx, rr): (i64, i64, i64) = c.query_row(
+                "SELECT p.track_id, p.recording_id, p.release_id
+                 FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                 WHERE si.provider_key = 'X/01.flac'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let (ty, rcy, ry): (i64, i64, Option<i64>) = c.query_row(
+                "SELECT p.track_id, p.recording_id, p.release_id
+                 FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                 WHERE si.provider_key = 'Y/01.flac'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(ry, None);
+            Ok((tx, rcx, rr, ty, rcy))
+        })
+        .unwrap();
+    assert_ne!(rec_x, rec_y);
+
+    // Bind a pinned scrobble_subject to albumless track_y, then move Y/01.flac onto an album.
+    let account = store
+        .history()
+        .ensure_service_account("lastfm", "listener", None)
+        .unwrap();
+    let batch = ritornel_source::Batch {
+        records: vec![ritornel_source::ImportRecord {
+            source_key: b"retagged-solo".to_vec(),
+            played_at_ms: 1_000,
+            track: ritornel_source::TrackText {
+                artist: "Somebody Else".to_owned(),
+                album: None,
+                title: "Another Name Entirely".to_owned(),
+            },
+            ids: ritornel_source::Identifiers::default(),
+            payload_json: "{}".to_owned(),
+        }],
+        span: ritornel_source::Span {
+            from_ms: 0,
+            to_ms: 2_000,
+        },
+        cursor: "{}".to_owned(),
+    };
+    store
+        .history()
+        .ingest(crate::Observations::Imports {
+            account,
+            batch: &batch,
+            full: false,
+        })
+        .unwrap();
+    let matched = store.history().match_library_for(account).unwrap();
+    let subj_item: i64 = store
+        .read(|c| {
+            let (id, r, t, rel, grp): (i64, i64, Option<i64>, Option<i64>, Option<i64>) = c
+                .query_row(
+                    "SELECT p.source_item_id, p.recording_id, p.track_id,
+                            p.release_id, p.release_group_id
+                     FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                     WHERE si.item_kind = 'scrobble_subject'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+            assert_eq!(
+                (r, t, rel, grp),
+                (rec_y, Some(track_y), None, None),
+                "m={matched}"
+            );
+            Ok(id)
+        })
+        .unwrap();
+    store
+        .write(req("test.pinScrobble"), move |write| {
+            write.connection().execute(
+                "UPDATE placement SET by_user = 1 WHERE source_item_id = ?1",
+                [subj_item],
+            )?;
+            Ok(String::new())
+        })
+        .unwrap();
+
+    // Retag Y/01.flac onto an album so only scrobble_subject holds track_y, then merge X -> Y.
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("a.flac"),
+        root_dir.join("Y/01.flac"),
+    )
+    .unwrap();
+    scan_on_disk(&server, &store, &source, 0x20, 0x21);
+    store
+        .write(req("curation.mergeTrack"), move |write| {
+            write.connection().execute(
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                 VALUES (randomblob(16), 'entity_merge', 'actor', 'person',
+                         json_object('entityKind', 'track',
+                                     'fromEntityId', ?1, 'toEntityId', ?2),
+                         ?3, ?4)",
+                (track_x, track_y, write.now_ms(), write.rev()),
+            )?;
+            write.advance_catalog_revision();
+            Ok(String::new())
+        })
+        .unwrap();
+    assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+    store.close().unwrap();
+
+    wipe_all_derived_tables(&db_path);
+    let reopened = crate::LibraryStore::open(&db_path, server_id, clock, entropy).unwrap();
+    assert!(reopened.catch_up_catalog_unbounded().unwrap().projected);
+
+    let (rebuilt_y, rebuilt_x): ((i64, Option<i64>), (i64, Option<i64>)) = reopened
+        .read(|c| {
+            let y = c.query_row(
+                "SELECT recording_id, release_id FROM track WHERE id = ?1",
+                [track_y],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let x = c.query_row(
+                "SELECT recording_id, release_id FROM track WHERE id = ?1",
+                [track_x],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let mut fks: Vec<(String, i64, String, i64)> = Vec::new();
+            for tbl in ["placement", "track", "release", "recording"] {
+                let mut fk = c.prepare(&format!("PRAGMA foreign_key_check({tbl})"))?;
+                for row in fk.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? {
+                    fks.push(row?);
+                }
+            }
+            assert!(fks.is_empty(), "unexpected FK violations: {fks:?}");
+            Ok((y, x))
+        })
+        .unwrap();
+    assert_eq!(rebuilt_y, (rec_y, None));
+    assert_eq!(rebuilt_x, (rec_x, Some(rel_r)));
     reopened.close().unwrap();
 }
 

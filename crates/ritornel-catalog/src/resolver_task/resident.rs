@@ -440,11 +440,11 @@ fn load_snapshot(connection: &Connection) -> Result<LoadedSnapshot, Error> {
         {
             disagreed_releases.insert(rel);
         }
-        if r.get::<_, String>(9)? != "file" {
-            continue;
-        }
         if let Some(app) = appearance {
             placement_apps.push((app, recording, release));
+        }
+        if r.get::<_, String>(9)? != "file" {
+            continue;
         }
         if let Some(at) = r.get::<_, Option<i64>>(10)? {
             let si_cat_rev: i64 = r.get(11)?;

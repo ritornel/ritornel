@@ -791,6 +791,22 @@ impl Plan {
                display_duration_ms = excluded.display_duration_ms,
                display_added_at_ms = excluded.display_added_at_ms, rev = excluded.rev",
         )?;
+        let mut ensure_rec = |rec_id: i64| -> Result<(), Error> {
+            if emitted_recs.insert(rec_id) {
+                conn.prepare_cached(
+                    "INSERT INTO recording (id, public_uuid, rev)
+                     VALUES (?1, (SELECT public_uuid FROM entity WHERE id = ?1), ?2)
+                     ON CONFLICT(id) DO NOTHING",
+                )?
+                .execute((rec_id, rev))?;
+            }
+            Ok(())
+        };
+        let app_rec = |app_id: i64, fallback: i64| {
+            self.existing_appearances
+                .get(&TrackKey::from_raw(app_id))
+                .map_or(fallback, |&(r, _)| r.raw())
+        };
         let app_rel = |app_id: i64, fallback: Option<i64>| {
             self.existing_appearances
                 .get(&TrackKey::from_raw(app_id))
@@ -806,20 +822,17 @@ impl Plan {
             .zip(&self.search)
         {
             let rel_id = release(o.release)?;
-            if dirty
-                && let Ref::Row(rec) = o.recording
-                && emitted_recs.insert(rec.raw())
-            {
-                conn.prepare_cached(
-                    "INSERT INTO recording (id, public_uuid, rev)
-                     VALUES (?1, (SELECT public_uuid FROM entity WHERE id = ?1), ?2)
-                     ON CONFLICT(id) DO NOTHING",
-                )?
-                .execute((rec.raw(), rev))?;
+            let fallback_rec = recording(o.recording)?;
+            if dirty && let Ref::Row(rec) = o.recording {
+                ensure_rec(rec.raw())?;
             }
             let (row, write, uuid) =
                 slot(Kind::TrackAppearance, o.r.row().map(TrackKey::raw), dirty)?;
             if write {
+                let track_rec =
+                    o.r.row()
+                        .map_or(fallback_rec, |r| app_rec(r.raw(), fallback_rec));
+                ensure_rec(track_rec)?;
                 let track_rel = o.r.row().map_or(rel_id, |r| app_rel(r.raw(), rel_id));
                 if let Some(rid) = track_rel
                     && emitted_releases.insert(rid)
@@ -840,7 +853,7 @@ impl Plan {
                 track_stmt.execute((
                     row,
                     uuid,
-                    recording(o.recording)?,
+                    track_rec,
                     track_rel,
                     &o.title,
                     credit(o.credit)?,
