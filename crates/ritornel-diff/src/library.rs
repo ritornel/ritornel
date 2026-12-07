@@ -1,6 +1,6 @@
 //! Independent read projections from the last v0.1 layout to the current library.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use ritornel_migrate::library_db::IN_PLACE;
 use ritornel_store::{Id, migrate};
@@ -40,7 +40,7 @@ const ENTITIES: &[(&str, &str, i64)] = &[
 
 /// Columns compared as public UUIDs, by v0.2 table, with the v0.1 table their old ID names.
 /// `None`: the v0.1 projection already gives the UUID. Every foreign key to the catalog in a
-/// compared table must be here (`catalog_keys`), so one that both tools forgot fails.
+/// compared table must be here (`uncompared_catalog_keys`), so one that both tools forgot fails.
 const UUIDS: &[(&str, &str, Option<&str>)] = &[
     ("entity", "id", None),
     ("entity_origin_memory", "entity_id", None),
@@ -195,6 +195,53 @@ const REBUILT: &[(&str, &str)] = &[
     ),
 ];
 
+/// The catalog IDs in each kind of `curation_decision.record`, by JSON pointer. Each member of
+/// an array there is one.
+const DECISION_CATALOG_IDS: &[(&str, &[&str])] = &[
+    ("confirm", &["/joins/releases", "/joins/groups"]),
+    ("metadata_edit", &["/entityId"]),
+    ("exclude", &["/recordingId"]),
+    ("entity_merge", &["/fromEntityId", "/toEntityId"]),
+    ("release_group_choice", &["/releaseId", "/releaseGroupId"]),
+    ("group_presentation", &["/releaseGroupId"]),
+    (
+        "group_preferred_release",
+        &["/releaseId", "/releaseGroupId"],
+    ),
+];
+
+/// `decision_record(kind, record)`: the record with each catalog ID replaced by the public UUID
+/// that `entities` (ID, hex UUID) gives it on this side. An ID naming no entity stays as it is.
+fn register_decision_record(db: &Connection, entities: &str) -> Result<()> {
+    let uuids: HashMap<i64, String> = db
+        .prepare(entities)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    db.create_scalar_function("decision_record", 2, function_flags(), move |ctx| {
+        let record = ctx.get_raw(1).as_str()?;
+        let kind = ctx.get_raw(0).as_str()?;
+        let Some((_, pointers)) = DECISION_CATALOG_IDS.iter().find(|(k, _)| *k == kind) else {
+            return Ok(record.to_owned());
+        };
+        let mut value: Value = serde_json::from_str(record)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        for pointer in *pointers {
+            let ids = match value.pointer_mut(pointer) {
+                Some(Value::Array(items)) => items.iter_mut().collect(),
+                Some(id) => vec![id],
+                None => Vec::new(),
+            };
+            for id in ids {
+                if let Some(uuid) = id.as_i64().and_then(|n| uuids.get(&n)) {
+                    *id = Value::String(uuid.clone());
+                }
+            }
+        }
+        Ok(value.to_string())
+    })?;
+    Ok(())
+}
+
 fn identity_helpers(db: &Connection) -> Result<()> {
     let rows = ENTITIES
         .iter()
@@ -262,9 +309,16 @@ fn function_flags() -> FunctionFlags {
         | FunctionFlags::SQLITE_DIRECTONLY
 }
 
-/// A claim collection has no ordering. Keep each member's type, content and multiplicity.
+/// `across_albums`: whether an identity decision's evidence placed a file across albums.
+/// `ordered_claims`: a claim collection has no ordering, so keep each member's type, content and
+/// multiplicity.
 pub(super) fn register_comparison_functions(db: &Connection) -> rusqlite::Result<()> {
     crate::records::register_reader(db, function_flags())?;
+    db.create_scalar_function("across_albums", 1, function_flags(), |ctx| {
+        let value: Value = serde_json::from_str(&ctx.get::<String>(0)?)
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        Ok(value.get("across_albums").is_some_and(|v| !v.is_null()))
+    })?;
     db.create_scalar_function("ordered_claims", 1, function_flags(), |ctx| {
         let json = ctx.get_raw(0).as_str()?;
         let mut claims: Vec<&serde_json::value::RawValue> = serde_json::from_str(json)
@@ -288,38 +342,33 @@ fn legacy_table(table: &str) -> &str {
     }
 }
 
+/// Tables whose v0.1 side is an `expected_` view already in the v0.2 layout.
+const EXPECTED: &[&str] = &[
+    "device_read",
+    "source",
+    "sidecar",
+    "source_item_facts",
+    "history_observation",
+    "history_observation_raw",
+    "history_adjustment",
+    "history_adjustment_target",
+    "import_run_stream",
+    "entity",
+    "entity_origin_memory",
+    "entity_emptied_memory",
+    "curation_decision",
+];
+
 fn legacy_column<'a>(table: &str, col: &'a str) -> &'a str {
     match (table, col) {
-        ("curation_decision" | "entity" | "source", "public_uuid") => "public_uuid",
-        (
-            "history_observation",
-            "public_uuid"
-            | "external_key"
-            | "continues_external_key"
-            | "device_object_id"
-            | "captured_at_ms"
-            | "received_at_ms"
-            | "sent_at_ms"
-            | "local_date_ymd",
-        ) => col,
-        (
-            "history_adjustment",
-            "track_id" | "actor_session_uuid" | "target_from_ms" | "target_to_ms",
-        ) => col,
         (_, "public_uuid") => "public_id",
         (_, "library_uuid") => "library_id",
-        (_, "captured_at_ms") => "captured_at_utc_ms",
         ("history_ingest_conflict", "received_at_ms") => "received_at_utc_ms",
-        (_, "sent_at_ms") => "sent_at_utc_ms",
-        (_, "target_from_ms") => "target_from_utc_ms",
-        (_, "target_to_ms") => "target_to_utc_ms",
-        (_, "local_date_ymd") => "local_date",
         (_, "device_id") => "target_id",
         (_, "device_object_id") => "sync_object_id",
         (_, "track_id") if table != "placement" => "appearance_id",
         (_, "image_id") => "picture_id",
         (_, "external_key") => "source_key",
-        (_, "continues_external_key") => "continues_source_key",
         (_, "usb_product_id") => "usb_pid",
         (_, "usb_vendor_id") => "usb_vid",
         (_, "device_run_nonce" | "session_uuid") => "session_pid",
@@ -356,12 +405,13 @@ pub(super) fn projection(
             .iter()
             .find(|(t, c, _)| *t == current && c == name)
             .map(|(_, _, parent)| *parent);
-        let col = if legacy {
+        let col = if legacy && !EXPECTED.contains(&table) {
             legacy_column(table, name)
         } else {
             name
         };
         let expression = match (table, col) {
+            ("curation_decision", "record") => "decision_record(t.kind,t.record)".into(),
             (_, _) if !legacy && uuid.is_some() => {
                 format!("(SELECT public_uuid FROM entity WHERE id=t.{col})")
             }
@@ -503,19 +553,7 @@ pub(super) fn projection(
             .into(),
         "placement" => PLACEMENT.into(),
         "device_skip_choice" => skips(hub),
-        "device_read"
-        | "source"
-        | "sidecar"
-        | "source_item_facts"
-        | "history_observation"
-        | "history_observation_raw"
-        | "history_adjustment"
-        | "history_adjustment_target"
-        | "import_run_stream"
-        | "entity"
-        | "entity_origin_memory"
-        | "entity_emptied_memory"
-        | "curation_decision" => format!("expected_{table}"),
+        _ if EXPECTED.contains(&table) => format!("expected_{table}"),
         _ => table.into(),
     };
     let tail = match table {
@@ -569,11 +607,6 @@ pub(super) fn compare(
     }
     let coverage = Coverage::start(&mut old, "legacy")?;
     crate::records::register_legacy(&old, function_flags())?;
-    old.create_scalar_function("across_albums", 1, function_flags(), |ctx| {
-        let value: Value = serde_json::from_str(&ctx.get::<String>(0)?)
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-        Ok(value.get("across_albums").is_some_and(|v| !v.is_null()))
-    })?;
     old.create_scalar_function("normalizer_version", 1, function_flags(), |ctx| {
         let map: serde_json::Map<String, Value> = serde_json::from_str(&ctx.get::<String>(0)?)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
@@ -599,6 +632,11 @@ pub(super) fn compare(
         Ok(uuid)
     })?;
     identity_helpers(&old)?;
+    register_decision_record(
+        &old,
+        "SELECT entity_id,hex(public_uuid) FROM catalog_entities",
+    )?;
+    register_decision_record(target, "SELECT id,hex(public_uuid) FROM entity")?;
     old.execute_batch(include_str!("projections/facts.sql"))?;
     for key in RETIRED_SETTINGS {
         report.count(

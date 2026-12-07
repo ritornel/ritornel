@@ -1270,3 +1270,205 @@ fn stage_two_classifies_successors_of_empty_entities() {
         );
     }
 }
+
+/// Two name-only artists, each with a name-only record.
+const HEARD: &str = "INSERT INTO heard_artist
+        (id, artist_id, name_key, name, library_artist_id, rev)
+    VALUES (1, NULL, 'alpha', 'Alpha', NULL, 2), (2, NULL, 'beta', 'Beta', NULL, 2);
+    INSERT INTO heard_album
+        (id, release_group_id, heard_artist_id, name_key, name, library_group_id, rev)
+    VALUES (1, NULL, 1, 'night', 'Night', NULL, 2), (2, NULL, 2, 'day', 'Day', NULL, 2);";
+
+/// Two empty v0.1 releases, 28 and 36 in v0.2, and an empty record, 27.
+const EMPTY: &str = "INSERT INTO release_group (id, public_id, rev)
+    VALUES (3, X'53535353535353535353535353535353', 2);
+    INSERT INTO release (id, public_id, release_group_id, canonical_id, rev)
+    VALUES (3, X'63636363636363636363636363636363', 2, 3, 2),
+        (4, X'64646464646464646464646464646464', 2, 4, 2);";
+
+fn after_start_fails(hub: &Hub, sql: &str, check: &str) {
+    change_evidence(&hub.new, &format!("PRAGMA foreign_keys=OFF; {sql}"));
+    let out = output(hub.after(&[]), false);
+    assert!(
+        out.contains(&format!("{check} after first start: failed")),
+        "{sql}\n{out}"
+    );
+}
+
+mod stage_two {
+    use super::*;
+
+    fn started(legacy: &str) -> Hub {
+        let hub = Hub::with_legacy(13, legacy);
+        hub.start();
+        output(hub.after(&[]), true);
+        hub
+    }
+
+    #[test]
+    fn entity_kept_needs_kind_row_with_same_uuid() {
+        for sql in [
+            "DELETE FROM artist WHERE id=17",
+            "DELETE FROM release_group WHERE id=11",
+            "UPDATE release_group SET public_uuid=randomblob(16) WHERE id=19",
+            "UPDATE track SET public_uuid=randomblob(16) WHERE id=13",
+        ] {
+            after_start_fails(&started(""), sql, "entity kept");
+        }
+    }
+
+    #[test]
+    fn successor_on_entity_listed_by_v01_fails() {
+        after_start_fails(
+            &started(""),
+            "UPDATE artist SET listed=0 WHERE id=17;
+            INSERT INTO entity_successor VALUES (17,'artist',9,9)",
+            "entity_successor added only for empty entities",
+        );
+    }
+
+    #[test]
+    fn successor_on_artist_credited_on_live_track_fails() {
+        let hub = started(
+            "INSERT INTO artist (id, public_id, redirect_to_id, canonical_id, display_name, rev)
+            VALUES (103, X'aa000000000040008000000000000103', NULL, 103, 'Side Player', 2);
+            INSERT INTO artist_credit (id, display_text, rev)
+            VALUES (103, 'Moss Arcade feat. Side Player', 2);
+            INSERT INTO artist_credit_name
+                (id, artist_credit_id, position, artist_id, credited_name, join_phrase, rev)
+            VALUES (103, 103, 0, 1, 'Moss Arcade', ' feat. ', 2),
+                (104, 103, 1, 103, 'Side Player', '', 2);
+            UPDATE track_appearance SET display_artist_credit_id=103 WHERE id=1;",
+        );
+        after_start_fails(
+            &hub,
+            "INSERT INTO entity_successor VALUES (825,'artist',9,9)",
+            "entity_successor added only for empty entities",
+        );
+    }
+
+    #[test]
+    fn successor_on_record_only_heard_fails() {
+        for heard in [
+            "INSERT INTO heard_album
+                (id, release_group_id, heard_artist_id, name_key, name, library_group_id, rev)
+            VALUES (3, NULL, 1, 'empty', 'Empty', 3, 2)",
+            "INSERT INTO heard_album
+                (id, release_group_id, heard_artist_id, name_key, name, library_group_id, rev)
+            VALUES (3, 3, NULL, NULL, NULL, NULL, 2)",
+        ] {
+            let hub = started(&format!("{EMPTY} {HEARD} {heard}"));
+            after_start_fails(
+                &hub,
+                "INSERT INTO entity_successor VALUES (27,'release_group',11,9)",
+                "entity_successor added only for empty entities",
+            );
+        }
+    }
+
+    #[test]
+    fn successors_take_one_hop() {
+        for sql in [
+            "INSERT INTO entity_successor VALUES (28,'release',36,9),(36,'release',28,9)",
+            "INSERT INTO entity_successor VALUES (28,'release',36,9),(36,'release',20,9)",
+            "INSERT INTO entity_successor VALUES (9,'artist',17,9)",
+        ] {
+            after_start_fails(&started(EMPTY), sql, "entity_successor single hop");
+        }
+    }
+
+    #[test]
+    fn plays_need_one_primary_observation() {
+        for sql in [
+            "DELETE FROM play_event_observation",
+            "UPDATE play_event_observation SET role='corroborating' WHERE id=1",
+            "UPDATE play_event_observation SET play_event_id=1 WHERE id=2",
+        ] {
+            after_start_fails(
+                &started(PLAYS),
+                sql,
+                "play_event has one primary observation",
+            );
+        }
+    }
+
+    #[test]
+    fn regrouped_observations_are_drift() {
+        let hub = started(PLAYS);
+        change_evidence(
+            &hub.new,
+            "INSERT INTO play_event_observation VALUES (6,1,4,'corroborating',7,'echo')",
+        );
+        let out = output(hub.after(&[]), false);
+        mismatches(&out, "library.play_event_observation after first start");
+        assert!(out.contains("play_event has one primary observation after first start: ok"));
+    }
+
+    #[test]
+    fn name_only_heard_identities_stay_distinct() {
+        for (sql, table) in [
+            (
+                "UPDATE heard_artist SET name_key='gamma' WHERE id=1;
+                UPDATE heard_artist SET name_key='alpha' WHERE id=2;
+                UPDATE heard_artist SET name_key='beta' WHERE id=1;",
+                "library.heard_artist",
+            ),
+            (
+                "UPDATE heard_album SET heard_artist_id=2 WHERE id=1",
+                "library.heard_album",
+            ),
+        ] {
+            let hub = started(HEARD);
+            change_evidence(&hub.new, sql);
+            mismatches(
+                &output(hub.after(&[]), false),
+                &format!("{table} after first start"),
+            );
+        }
+    }
+
+    #[test]
+    fn placement_compares_across_albums() {
+        after_start_fails(
+            &started(""),
+            "UPDATE placement SET across_albums=1-across_albums WHERE source_item_id=1",
+            "library.placement",
+        );
+    }
+
+    #[test]
+    fn server_scope_is_refused() {
+        let hub = Hub::new();
+        let out = Command::new(env!("CARGO_BIN_EXE_ritornel-diff"))
+            .arg("server")
+            .arg("--v1")
+            .arg(hub.old.join("server.db"))
+            .arg("--v2")
+            .arg(hub.new.join("server.db"))
+            .args(["--stage", "2"])
+            .output()
+            .unwrap();
+        assert!(output(out, false).contains("stage 2 compares library.db only"));
+    }
+}
+
+#[test]
+fn stage_one_resolves_curation_ids_to_uuids() {
+    // Swapped UUIDs keep `library.entity` a match, but the edits and exclusions now name the
+    // other recording.
+    let hub = Hub::new();
+    output(hub.run(&[]), true);
+    change_evidence(
+        &hub.new,
+        "UPDATE entity SET public_uuid=randomblob(16) WHERE id=10;
+        UPDATE entity SET public_uuid=X'41414141414141414141414141414141' WHERE id=18;
+        UPDATE entity SET public_uuid=X'42424242424242424242424242424242' WHERE id=10;",
+    );
+    let out = output(hub.run(&[]), false);
+    mismatches(&out, "library.curation_decision");
+    assert!(
+        !out.lines()
+            .any(|l| l.starts_with("library.entity:") && l.contains("mismatched")),
+        "{out}"
+    );
+}

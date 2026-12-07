@@ -1,8 +1,9 @@
 //! Stage 2: the v0.1 library against the v0.2 library after its first start, keyed by public
 //! UUID. Every expectation is read from v0.1's own rows; nothing is shared with the importer.
 //!
-//! Identity, structure and plays are checks. Display values, play details, heard-as spellings,
-//! `is_ours` and successors first start gave to empty entities are drift to sign off.
+//! Identity, structure and plays are checks. Display values, play details, which observations
+//! each play groups, heard-as spellings, `is_ours` and successors first start gave to empty
+//! entities are drift to sign off.
 //! Mismatched keys are v0.2 row IDs, or the fingerprinted UUID of a row v0.2 lacks.
 
 use std::collections::{BTreeMap, HashMap};
@@ -128,12 +129,17 @@ const NONE: &str = "SELECT NULL WHERE 0";
 fn checks() -> Vec<(&'static str, String, String)> {
     let uuid = key("o.uuid");
     let release_group = old("release_group", "r.release_group_id");
+    let kind_row: String = ["artist", "recording", "release_group", "release", "track"]
+        .map(|kind| {
+            format!(" WHEN '{kind}' THEN (SELECT public_uuid FROM v2.{kind} WHERE id=e.id)")
+        })
+        .concat();
     let mut checks = vec![
         (
             "entity kept",
-            format!("SELECT {uuid},o.uuid,o.kind FROM old_entity o"),
+            format!("SELECT {uuid},o.uuid,o.kind,o.uuid FROM old_entity o"),
             format!(
-                "SELECT {uuid},o.uuid,e.kind FROM old_entity o
+                "SELECT {uuid},o.uuid,e.kind,CASE e.kind{kind_row} END FROM old_entity o
                 LEFT JOIN v2.entity e ON e.public_uuid=o.uuid"
             ),
         ),
@@ -157,6 +163,13 @@ fn checks() -> Vec<(&'static str, String, String)> {
             "entity_successor added only for empty entities",
             NONE.into(),
             "SELECT id,kind FROM added_successor WHERE NOT empty".into(),
+        ),
+        (
+            "entity_successor single hop",
+            NONE.into(),
+            "SELECT entity_id,kind FROM v2.entity_successor
+            WHERE successor_id IN (SELECT entity_id FROM v2.entity_successor)"
+                .into(),
         ),
         (
             "track structure",
@@ -190,7 +203,8 @@ fn checks() -> Vec<(&'static str, String, String)> {
             format!(
                 "SELECT coalesce((SELECT id FROM v2.source_item WHERE public_uuid=s.public_id),
                 s.public_id),s.public_id,{},{},{},{},d.method,d.actor_kind<>'resolver',
-                d.needs_review FROM v1.assignment a JOIN v1.source_item s ON s.id=a.source_item_id
+                d.needs_review,across_albums(d.evidence_json) FROM v1.assignment a
+                JOIN v1.source_item s ON s.id=a.source_item_id
                 JOIN v1.identity_decision d ON d.id=a.decision_id
                 LEFT JOIN v1.track_appearance t ON t.id=a.appearance_id
                 LEFT JOIN v1.release r ON r.id=t.release_id WHERE a.superseded_at_ms IS NULL",
@@ -201,7 +215,8 @@ fn checks() -> Vec<(&'static str, String, String)> {
             ),
             format!(
                 "SELECT p.source_item_id,s.public_uuid,{},{},{},{},p.method,p.by_user,
-                p.needs_review FROM v2.placement p JOIN v2.source_item s ON s.id=p.source_item_id",
+                p.needs_review,p.across_albums FROM v2.placement p
+                JOIN v2.source_item s ON s.id=p.source_item_id",
                 new("p.recording_id"),
                 new("p.track_id"),
                 new("p.release_id"),
@@ -228,6 +243,13 @@ fn checks() -> Vec<(&'static str, String, String)> {
             o.public_id),o.public_id FROM v1.play_event o"
                 .into(),
             "SELECT id,public_uuid FROM v2.play_event".into(),
+        ),
+        (
+            "play_event has one primary observation",
+            NONE.into(),
+            "SELECT id FROM v2.play_event p WHERE (SELECT count(*) FROM v2.play_event_observation o
+            WHERE o.play_event_id=p.id AND o.role='primary')<>1"
+                .into(),
         ),
         (
             "play_event derived again",
@@ -317,6 +339,21 @@ fn drift() -> Vec<(String, String, String)> {
             new("o.recording_id"),
             new("o.track_id")
         ),
+    ));
+    // An observation is its endpoint and the key its reporter gave it.
+    drift.push((
+        "play_event_observation".into(),
+        format!(
+            "SELECT {play_key},o.public_id,json_array(hex(e.public_id),hex(h.source_key)),p.role
+            FROM v1.play_event_observation p JOIN v1.play_event o ON o.id=p.play_event_id
+            JOIN v1.history_observation h ON h.id=p.observation_id
+            JOIN v1.history_endpoint e ON e.id=h.endpoint_id"
+        ),
+        "SELECT o.id,o.public_uuid,json_array(hex(e.public_uuid),hex(h.external_key)),p.role
+        FROM v2.play_event_observation p JOIN v2.play_event o ON o.id=p.play_event_id
+        JOIN v2.history_observation h ON h.id=p.observation_id
+        JOIN v2.history_endpoint e ON e.id=h.endpoint_id"
+            .into(),
     ));
     drift.push((
         "play_event heard-as".into(),

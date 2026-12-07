@@ -12,8 +12,8 @@
 //! Restore applies the backup timestamp and account protections to expected durable rows.
 //! Rebuilt projections use the supplied expected snapshot or, by default, the source.
 //!
-//! Each table report contains multiset digests and up to twenty mismatched keys. Non-integer
-//! keys are fingerprinted. The verifier reads secret fields into the digest only.
+//! Each table report contains multiset digests, how many keys differ and up to twenty of them.
+//! Non-integer keys are fingerprinted. The verifier reads secret fields into the digest only.
 
 mod after_start;
 mod compare;

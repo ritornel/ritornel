@@ -139,6 +139,8 @@ pub(crate) struct Comparison {
     table: String,
     expected: Summary,
     actual: Summary,
+    /// How many keys differ; `mismatched_keys` holds the first twenty.
+    mismatches: usize,
     mismatched_keys: BTreeSet<Vec<KeyPart>>,
 }
 
@@ -192,7 +194,7 @@ fn comparison(
     let (actual, right) = read(actual)?;
     let mut mismatched_keys = BTreeSet::new();
     let (mut left, mut right) = (left.iter().peekable(), right.iter().peekable());
-    while mismatched_keys.len() < 20 {
+    loop {
         let entry = match (left.peek(), right.peek()) {
             (Some(a), Some(b)) if a == b => {
                 left.next();
@@ -205,14 +207,15 @@ fn comparison(
             (None, None) => break,
         };
         if let Some(entry) = entry {
-            mismatched_keys.insert(entry.key.clone());
+            mismatched_keys.insert(&entry.key);
         }
     }
     Ok(Comparison {
         table,
         expected,
         actual,
-        mismatched_keys,
+        mismatches: mismatched_keys.len(),
+        mismatched_keys: mismatched_keys.into_iter().take(20).cloned().collect(),
     })
 }
 
@@ -226,8 +229,8 @@ impl fmt::Display for Comparison {
         if !self.matches() {
             write!(
                 f,
-                " -> {} rows {}, mismatched keys {:?}",
-                self.actual.rows, self.actual.digest, self.mismatched_keys
+                " -> {} rows {}, {} mismatched keys, first {:?}",
+                self.actual.rows, self.actual.digest, self.mismatches, self.mismatched_keys
             )?;
         }
         Ok(())
@@ -254,6 +257,20 @@ mod tests {
         let db = Connection::open_in_memory()?;
         let hash = |sql| snapshot(&db, sql, &[]).map(|(s, _)| s.digest);
         assert_ne!(hash("SELECT 'ab','c'")?, hash("SELECT 'a','bc'")?);
+        Ok(())
+    }
+
+    #[test]
+    fn counts_every_mismatched_key_but_samples_twenty() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let rows = |n| {
+            format!(
+                "WITH RECURSIVE k(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM k WHERE v<25)
+                SELECT v,{n} FROM k"
+            )
+        };
+        let diff = comparison("t".into(), (&db, &rows(0)), (&db, &rows(1)), &[0])?;
+        assert_eq!((diff.mismatches, diff.mismatched_keys.len()), (25, 20));
         Ok(())
     }
 
