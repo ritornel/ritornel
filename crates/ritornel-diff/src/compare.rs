@@ -149,6 +149,7 @@ impl Comparison {
 }
 
 impl Report {
+    /// Drift: a mismatch fails the run until someone signs it off.
     pub(crate) fn compare(
         &mut self,
         table: String,
@@ -156,37 +157,63 @@ impl Report {
         actual: (&Connection, &str),
         key: &[usize],
     ) -> Result<()> {
-        let read = |(db, sql)| {
-            snapshot(db, sql, key).map_err(|error| format!("unable to compare {table}: {error}"))
-        };
-        let (expected, left) = read(expected)?;
-        let (actual, right) = read(actual)?;
-        let mut mismatched_keys = BTreeSet::new();
-        let (mut left, mut right) = (left.iter().peekable(), right.iter().peekable());
-        while mismatched_keys.len() < 20 {
-            let entry = match (left.peek(), right.peek()) {
-                (Some(a), Some(b)) if a == b => {
-                    left.next();
-                    right.next();
-                    continue;
-                }
-                (Some(a), Some(b)) if a < b => left.next(),
-                (Some(_), Some(_)) | (None, Some(_)) => right.next(),
-                (Some(_), None) => left.next(),
-                (None, None) => break,
-            };
-            if let Some(entry) = entry {
-                mismatched_keys.insert(entry.key.clone());
-            }
-        }
-        self.comparisons.push(Comparison {
-            table,
-            expected,
-            actual,
-            mismatched_keys,
-        });
+        let comparison = comparison(table, expected, actual, key)?;
+        self.comparisons.push(comparison);
         Ok(())
     }
+
+    /// A check that compares rows: a mismatch fails it, and its keys go in `failures`.
+    pub(crate) fn require(
+        &mut self,
+        name: String,
+        expected: (&Connection, &str),
+        actual: (&Connection, &str),
+        key: &[usize],
+    ) -> Result<()> {
+        let comparison = comparison(name.clone(), expected, actual, key)?;
+        self.checks.insert(name, comparison.matches());
+        if !comparison.matches() {
+            self.failures.push(comparison);
+        }
+        Ok(())
+    }
+}
+
+fn comparison(
+    table: String,
+    expected: (&Connection, &str),
+    actual: (&Connection, &str),
+    key: &[usize],
+) -> Result<Comparison> {
+    let read = |(db, sql)| {
+        snapshot(db, sql, key).map_err(|error| format!("unable to compare {table}: {error}"))
+    };
+    let (expected, left) = read(expected)?;
+    let (actual, right) = read(actual)?;
+    let mut mismatched_keys = BTreeSet::new();
+    let (mut left, mut right) = (left.iter().peekable(), right.iter().peekable());
+    while mismatched_keys.len() < 20 {
+        let entry = match (left.peek(), right.peek()) {
+            (Some(a), Some(b)) if a == b => {
+                left.next();
+                right.next();
+                continue;
+            }
+            (Some(a), Some(b)) if a < b => left.next(),
+            (Some(_), Some(_)) | (None, Some(_)) => right.next(),
+            (Some(_), None) => left.next(),
+            (None, None) => break,
+        };
+        if let Some(entry) = entry {
+            mismatched_keys.insert(entry.key.clone());
+        }
+    }
+    Ok(Comparison {
+        table,
+        expected,
+        actual,
+        mismatched_keys,
+    })
 }
 
 impl fmt::Display for Comparison {

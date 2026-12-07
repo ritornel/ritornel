@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use ritornel_diff::{Fix, Scope};
+use ritornel_diff::{Scope, Stage};
 
 #[derive(Parser)]
 #[command(about = "Compare offline Ritornel database snapshots")]
@@ -44,19 +44,20 @@ struct Pair {
     v1: PathBuf,
     #[arg(long)]
     v2: PathBuf,
+    /// 1 before the migrated hub first starts; 2 on a snapshot taken after its first start.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
     stage: u8,
-    #[arg(long, value_enum, num_args = 1..)]
-    allow_fix: Vec<Fix>,
 }
 
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let compare = |scope, pair: Pair| {
-        if pair.stage == 1 && !pair.allow_fix.is_empty() {
-            return Err("named fixes require stage 2".into());
-        }
-        ritornel_diff::parity(scope, &pair.v1, &pair.v2, &pair.allow_fix)
+        let stage = if pair.stage == 1 {
+            Stage::BeforeStart
+        } else {
+            Stage::AfterStart
+        };
+        ritornel_diff::parity(scope, stage, &pair.v1, &pair.v2)
     };
     let report = match cli.command {
         Command::Hub(p) => compare(Scope::Hub, p),

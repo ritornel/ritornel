@@ -1,11 +1,13 @@
 //! Offline verification of migrated hubs and durable-only restores.
 //!
-//! Supply stopped, sidecar-free snapshots. Hub verification checks both databases together,
+//! Supply stopped, sidecar-free snapshots. Parity runs in two stages around the first start of
+//! the migrated hub. Stage 1, before it, compares the durable tables both databases carry,
 //! including skip choices and device ejections carried from the old server into the library.
-//! Library parity reads the v0.1 rows directly. Earlier schemas are normalized in memory
-//! through v0.1 migration 13. Reference queries derive entity membership from bindings and
-//! pre-answer snapshots, curation decisions from answers and edits, and item facts from claims.
-//! No reference query executes the importer’s schema 14–16 migrations.
+//! Library parity reads the v0.1 rows directly, at schema 13 only. Reference queries derive
+//! entity membership from bindings and pre-answer snapshots, curation decisions from answers and
+//! edits, and item facts from claims. Every foreign key to the catalog is compared as its public
+//! UUID. Stage 2, after it, compares the v0.1 library with the projections first start rebuilt,
+//! keyed by public UUID, and shares no code with the importer.
 //!
 //! Restore applies the backup timestamp and account protections to expected durable rows.
 //! Rebuilt projections use the supplied expected snapshot or, by default, the source.
@@ -13,6 +15,7 @@
 //! Each table report contains multiset digests and up to twenty mismatched keys. Non-integer
 //! keys are fingerprinted. The verifier reads secret fields into the digest only.
 
+mod after_start;
 mod compare;
 mod coverage;
 mod database;
@@ -57,13 +60,20 @@ fn manifest() -> Result<BTreeMap<String, Tables>> {
     Ok(tables)
 }
 
-/// Stage two currently has no approved departures from strict parity.
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-pub enum Fix {}
+impl Table {
+    /// Stage 1 compares what first start keeps. Item facts are derived, but the claims of a
+    /// revision whose payload is empty exist nowhere else.
+    fn kept(&self, name: &str) -> bool {
+        self.role.starts_with("durable") || name == "source_item_facts"
+    }
+}
 
+/// `checks` fail the run, and so does every mismatched comparison. A failed check that
+/// compared rows keeps that comparison in `failures`; `comparisons` hold drift to sign off.
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
     checks: BTreeMap<String, bool>,
+    failures: Vec<Comparison>,
     comparisons: Vec<Comparison>,
     ledger: BTreeMap<String, i64>,
 }
@@ -89,7 +99,7 @@ impl fmt::Display for Report {
         for (name, count) in &self.ledger {
             writeln!(f, "{name}: {count} rows")?;
         }
-        for diff in &self.comparisons {
+        for diff in self.failures.iter().chain(&self.comparisons) {
             writeln!(f, "{diff}")?;
         }
         Ok(())
@@ -103,11 +113,28 @@ pub enum Scope {
     Server,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum Stage {
+    /// The migrated snapshot, before the hub first starts on it.
+    BeforeStart,
+    /// A snapshot of the library taken after the hub's first start finished.
+    AfterStart,
+}
+
 /// Compare both sides of a migration. A single-file library import has no server choices.
-pub fn parity(scope: Scope, v1: &Path, v2: &Path, fixes: &[Fix]) -> Result<Report> {
-    if let Some(fix) = fixes.first() {
-        match *fix {}
+pub fn parity(scope: Scope, stage: Stage, v1: &Path, v2: &Path) -> Result<Report> {
+    match (stage, scope) {
+        (Stage::BeforeStart, _) => before_start(scope, v1, v2),
+        (Stage::AfterStart, Scope::Server) => Err("stage 2 compares library.db only".into()),
+        (Stage::AfterStart, Scope::Hub) => {
+            let path = Database::Library.path(Path::new(""));
+            after_start::compare(&v1.join(&path), &v2.join(&path))
+        }
+        (Stage::AfterStart, Scope::Library) => after_start::compare(v1, v2),
     }
+}
+
+fn before_start(scope: Scope, v1: &Path, v2: &Path) -> Result<Report> {
     let manifest = manifest()?;
     let mut report = Report::default();
     let hub = matches!(scope, Scope::Hub);
@@ -161,14 +188,29 @@ pub fn parity(scope: Scope, v1: &Path, v2: &Path, fixes: &[Fix]) -> Result<Repor
             (&target, sql),
             &[0],
         )?;
+        // Stage 2 compares what first start rebuilds.
+        let rebuilt = tables
+            .iter()
+            .filter(|(name, table)| !table.kept(name))
+            .map(|(name, _)| {
+                Ok((
+                    name.as_str(),
+                    Layout::new(&reference, name)?.columns.join(" "),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let discards: Vec<_> = rebuilt
+            .iter()
+            .map(|(table, columns)| (*table, columns.as_str()))
+            .chain([
+                ("schema_migration", "applied_at_ms"),
+                ("listener_recording_state", "loved"),
+            ])
+            .collect();
         target_coverage.finish(
             &target,
             &format!("v2.{}", db.name()),
-            &[
-                ("schema_migration", "applied_at_ms"),
-                ("artist_credit_name", "id"),
-                ("listener_recording_state", "loved"),
-            ],
+            &discards,
             &mut report,
         )?;
     }
@@ -230,7 +272,7 @@ pub fn restore(
         for (table, rule) in tables {
             let mut layout = Layout::new(&reference, table)?;
             let sql = if matches!(db, Database::Library) && rule.role.starts_with("derived_") {
-                library::projection(table, &mut layout, None, false)?
+                library::projection(table, &mut layout, false, false)?
             } else {
                 layout.select(table)
             };

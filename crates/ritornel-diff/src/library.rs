@@ -1,18 +1,9 @@
 //! Independent read projections from the last v0.1 layout to the current library.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::collections::BTreeSet;
 
-use ritornel_contract::SpotifyStream;
-use ritornel_domain::history::{
-    ContextKind, DeviceCounter, DeviceLine, EndReason, Import, Inputs, Listen, LogClock, PlayRule,
-    Received, Role, StreamImport, derive as derive_plays,
-};
-use ritornel_domain::key::{EndpointKey, ListenerKey, ObservationKey, SourceItemKey};
-use ritornel_migrate::library_db::{IN_PLACE, in_place};
+use ritornel_migrate::library_db::IN_PLACE;
 use ritornel_store::{Id, migrate};
-use rusqlite::backup::Backup;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, params};
 use serde_json::Value;
@@ -47,42 +38,42 @@ const ENTITIES: &[(&str, &str, i64)] = &[
     ("track_appearance", "track", 5),
 ];
 
-// The negative intermediate IDs used by the UNIQUE remaps disappear in the second pass.
-// For heard_artist and heard_album that pass flips negative intermediate results only.
-const REMAPS: &[(&str, &str, i64, bool)] = &[
-    ("artist", "id", 1, false),
-    ("recording", "id", 2, false),
-    ("release_group", "id", 3, false),
-    ("release", "id", 4, false),
-    ("track_appearance", "id", 5, false),
-    ("release_group", "display_release_id", 4, false),
-    ("release", "release_group_id", 3, false),
-    ("track_appearance", "recording_id", 2, false),
-    ("track_appearance", "release_id", 4, false),
-    ("artist_credit_name", "artist_id", 1, false),
-    ("artist_key", "artist_id", 1, false),
-    ("artist_picture", "artist_id", 1, false),
-    ("placement", "recording_id", 2, false),
-    ("placement", "track_id", 5, false),
-    ("placement", "release_id", 4, false),
-    ("placement", "release_group_id", 3, false),
-    ("play_event", "recording_id", 2, false),
-    ("play_event", "appearance_id", 5, false),
-    ("history_adjustment", "recording_id", 2, false),
-    ("history_adjustment", "track_id", 5, false),
-    ("heard_artist", "artist_id", 1, true),
-    ("heard_artist", "library_artist_id", 1, false),
-    ("heard_album", "release_group_id", 3, true),
-    ("heard_album", "library_group_id", 3, false),
-    ("listener_rating", "recording_id", 2, false),
-    ("sync_object", "appearance_id", 5, false),
-    ("sync_action", "appearance_id", 5, false),
-    ("search_text", "rowid", 5, false),
+/// Columns compared as public UUIDs, by v0.2 table, with the v0.1 table their old ID names.
+/// `None`: the v0.1 projection already gives the UUID. Every foreign key to the catalog in a
+/// compared table must be here (`catalog_keys`), so one that both tools forgot fails.
+const UUIDS: &[(&str, &str, Option<&str>)] = &[
+    ("entity", "id", None),
+    ("entity_origin_memory", "entity_id", None),
+    ("entity_emptied_memory", "entity_id", None),
+    ("source_item", "current_recording_id", None),
+    ("artist_key", "artist_id", Some("artist")),
+    ("artist_image", "artist_id", Some("artist")),
+    ("placement", "recording_id", Some("recording")),
+    ("placement", "track_id", Some("track_appearance")),
+    ("placement", "release_id", Some("release")),
+    ("placement", "release_group_id", Some("release_group")),
+    ("history_adjustment", "recording_id", Some("recording")),
+    ("history_adjustment", "track_id", Some("track_appearance")),
+    ("listener_rating", "recording_id", Some("recording")),
+    ("device_object", "track_id", Some("track_appearance")),
+    ("sync_action", "track_id", Some("track_appearance")),
 ];
+
+const CATALOG: &str = "'artist','recording','release_group','release','track','entity'";
 
 const DISCARDS: &[(&str, &str)] = &[
     ("schema_migration", "version name checksum applied_at_ms"),
     ("library_command", "id"), // Only the receipt rowid retires. Its command UUID survives.
+    // These repeat the revision and the listen payload; the importer refuses any disagreement.
+    ("library_command", "method created_at_ms"),
+    (
+        "observation_listen",
+        "played_on_server_id actor_session_pid queued_appearance_id audio_asset_id
+        source_revision_no copy_kind ended_at_utc_ms started_mono_ms ended_mono_ms boot_id
+        start_reason start_position_ms end_position_ms max_position_ms track_duration_ms
+        ms_played heard_ranges_json heard_ranges_approximate seek_count pause_count end_reason
+        context_kind context_ref shuffle device_kind via",
+    ),
     // Detail revisions retired with their rows; the envelope/run owns the surviving revision.
     ("observation_listen", "rev"),
     ("observation_import", "rev"),
@@ -93,7 +84,6 @@ const DISCARDS: &[(&str, &str)] = &[
     ("stream_device", "rev"),
     ("source_item", "current_recording_id"),
     ("artist_key", "decision_id"),
-    ("artist_credit_name", "id"),
     ("assignment", "id effective_from_ms superseded_by_id"),
     ("device_counter_observed", "rev"),
     (
@@ -143,9 +133,65 @@ const DISCARDS: &[(&str, &str)] = &[
     ("listener_zone_period", "rev"),
     ("history_cursor", "id rev"),
     ("import_run_event", "rev"),
+];
+
+/// v0.1 fields only the rebuilt projections read. Stage 2 compares those after first start.
+const REBUILT: &[(&str, &str)] = &[
+    (
+        "artist",
+        "canonical_id display_name display_sort_name match_name",
+    ),
+    ("artist_credit", "id display_text rev"),
+    (
+        "artist_credit_name",
+        "id artist_credit_id position artist_id credited_name join_phrase rev",
+    ),
+    ("recording", "display_title display_artist_credit_id"),
+    (
+        "release_group",
+        "display_release_id display_primary_type display_secondary_types_json
+        display_first_date display_first_year",
+    ),
+    (
+        "release",
+        "canonical_id display_title display_artist_credit_id display_date display_year
+        display_picture_id",
+    ),
+    (
+        "track_appearance",
+        "recording_id canonical_id display_title display_artist_credit_id display_disc_number
+        display_track_number display_duration_ms display_added_at_ms",
+    ),
+    ("search_text", "title artist album"),
+    (
+        "play_event",
+        "id public_id listener_id recording_id appearance_id source_item_id event_at_utc_ms
+        time_anchor clock_basis time_precision_ms zone_name zone_basis utc_offset_minutes
+        local_date month_day local_hour local_dow calendar_basis not_before_ms not_after_ms
+        evidence_class ms_played track_duration_ms outcome counts count_basis
+        play_rule_version grouper_version excluded context_kind context_ref shuffle rev",
+    ),
+    (
+        "play_event_observation",
+        "id play_event_id observation_id role rev joined_by",
+    ),
     (
         "play_event_album",
-        "id listener_id counted local_date event_at_utc_ms rev",
+        "id heard_album_id play_event_id listener_id counted local_date event_at_utc_ms
+        spelling rev",
+    ),
+    (
+        "play_event_artist",
+        "id heard_artist_id play_event_id listener_id counted local_date event_at_utc_ms
+        spelling rev",
+    ),
+    (
+        "heard_artist",
+        "id artist_id name_key name library_artist_id rev",
+    ),
+    (
+        "heard_album",
+        "id release_group_id heard_artist_id name_key name library_group_id rev",
     ),
 ];
 
@@ -153,26 +199,19 @@ fn identity_helpers(db: &Connection) -> Result<()> {
     let rows = ENTITIES
         .iter()
         .map(|(table, kind, tag)| {
-            let (redirect, canonical) = if *tag == 3 {
-                ("NULL", "id")
-            } else {
-                ("redirect_to_id", "canonical_id")
-            };
+            let redirect = if *tag == 3 { "NULL" } else { "redirect_to_id" };
             format!(
                 "SELECT '{kind}' AS kind,'{table}' AS old_kind,id AS old_id,
             id*8+{tag} AS entity_id,{redirect} AS old_redirect,{redirect}*8+{tag} AS redirect_id,
-            {canonical}*8+{tag} AS successor_id,public_id AS public_uuid,rev FROM {table}"
+            public_id AS public_uuid,rev FROM {table}"
             )
         })
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
     db.execute_batch(&format!(
         "CREATE TEMP VIEW catalog_entities AS {rows};
-        CREATE TEMP VIEW expected_entity AS SELECT entity_id AS id,kind,public_uuid,rev
+        CREATE TEMP VIEW expected_entity AS SELECT public_uuid AS id,kind,public_uuid,rev
             FROM catalog_entities;
-        CREATE TEMP TABLE expected_entity_successor AS SELECT entity_id,kind,successor_id,rev
-            FROM catalog_entities WHERE old_redirect IS NOT NULL AND entity_id<>successor_id;
-        CREATE UNIQUE INDEX temp.successor_entity ON expected_entity_successor(entity_id);
         CREATE TEMP TABLE before_answer(item,recording,track,album,album_group,rev,ended);"
     ))?;
     let mut read =
@@ -188,13 +227,12 @@ fn identity_helpers(db: &Connection) -> Result<()> {
             .flatten()
         {
             let id = |key: &str| item.get(key).and_then(Value::as_i64);
-            let entity = |key, tag| id(key).and_then(|n| n.checked_mul(8)?.checked_add(tag));
             insert.execute(params![
                 id("item"),
-                entity("recording", 2),
-                entity("appearance", 5),
-                entity("release", 4),
-                entity("group", 3),
+                id("recording"),
+                id("appearance"),
+                id("release"),
+                id("group"),
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?
             ])?;
@@ -205,26 +243,17 @@ fn identity_helpers(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn skips(has_choices: bool, hub: bool) -> String {
-    let cols = "id,target_id,action_uuid,sync_object_id,signature,updated_at_ms,rev";
-    let existing = if has_choices {
-        format!("SELECT {cols} FROM device_skip_choice")
-    } else {
-        "SELECT NULL AS id,NULL AS target_id,NULL AS action_uuid,NULL AS sync_object_id,
-            NULL AS signature,NULL AS updated_at_ms,NULL AS rev WHERE 0"
-            .into()
-    };
+fn skips(hub: bool) -> String {
     if !hub {
-        return format!("({existing})");
+        return "(SELECT NULL AS id,NULL AS target_id,NULL AS action_uuid,NULL AS sync_object_id,
+            NULL AS signature,NULL AS updated_at_ms,NULL AS rev WHERE 0)"
+            .into();
     }
-    format!(
-        "(WITH existing AS ({existing}) SELECT {cols} FROM existing UNION ALL
-        SELECT (SELECT coalesce(max(id),0) FROM existing)
-            + row_number() OVER (ORDER BY c.target_pid,c.action_pid),t.id,c.action_pid,
-            c.sync_object_id,c.signature,c.updated_at_ms,m.rev FROM hub.sync_choice c
-        JOIN sync_target t ON t.public_id=c.target_pid CROSS JOIN library_meta m
-        WHERE c.choice='skip')"
-    )
+    "(SELECT row_number() OVER (ORDER BY c.target_pid,c.action_pid) AS id,t.id AS target_id,
+        c.action_pid AS action_uuid,c.sync_object_id,c.signature,c.updated_at_ms,m.rev
+    FROM hub.sync_choice c JOIN sync_target t ON t.public_id=c.target_pid
+    CROSS JOIN library_meta m WHERE c.choice='skip')"
+        .into()
 }
 
 fn function_flags() -> FunctionFlags {
@@ -255,7 +284,6 @@ fn legacy_table(table: &str) -> &str {
         "image" => "picture",
         "revision_image" => "revision_picture",
         "artist_image" => "artist_picture",
-        "track" => "track_appearance",
         _ => table,
     }
 }
@@ -285,13 +313,11 @@ fn legacy_column<'a>(table: &str, col: &'a str) -> &'a str {
         (_, "sent_at_ms") => "sent_at_utc_ms",
         (_, "target_from_ms") => "target_from_utc_ms",
         (_, "target_to_ms") => "target_to_utc_ms",
-        (_, "event_at_ms") => "event_at_utc_ms",
         (_, "local_date_ymd") => "local_date",
         (_, "device_id") => "target_id",
         (_, "device_object_id") => "sync_object_id",
         (_, "track_id") if table != "placement" => "appearance_id",
         (_, "image_id") => "picture_id",
-        (_, "display_image_id") => "display_picture_id",
         (_, "external_key") => "source_key",
         (_, "continues_external_key") => "continues_source_key",
         (_, "usb_product_id") => "usb_pid",
@@ -308,171 +334,53 @@ fn legacy_column<'a>(table: &str, col: &'a str) -> &'a str {
     }
 }
 
+/// The `SELECT` for `table` in the v0.2 column order: from v0.1 when `legacy`, else from v0.2.
 pub(super) fn projection(
     table: &str,
     layout: &mut Layout,
-    version: Option<usize>,
+    legacy: bool,
     hub: bool,
 ) -> Result<String> {
-    let before = |n| version.is_some_and(|v| v < n);
-    let table = if version.is_some() {
-        legacy_table(table)
-    } else {
-        table
-    };
-    let legacy = before(15);
-    let artist = if legacy {
-        "n.artist_id*8+1"
-    } else {
-        "n.artist_id"
-    };
+    let current = table;
+    let table = if legacy { legacy_table(table) } else { table };
     let credit = |id: &str| {
         format!(
-            "(SELECT json_group_array(json_array(n.position,{artist},
+            "(SELECT json_group_array(json_array(n.position,n.artist_id,
         n.credited_name,n.join_phrase) ORDER BY n.position) FROM artist_credit_name n
         WHERE n.artist_credit_id=t.{id})"
         )
     };
-    if version.is_some()
-        && matches!(
-            table,
-            "artist_tile_shelf" | "listener_recording_state" | "album_play_totals"
-        )
-    {
-        let cols = layout
-            .columns
-            .iter()
-            .map(|c| format!("NULL AS \"{c}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Ok(format!("SELECT {cols} WHERE 0"));
-    }
     let mut columns = Vec::new();
-    for (i, col) in layout.columns.iter().enumerate() {
-        let col = if version.is_some() {
-            legacy_column(table, col)
+    for (i, name) in layout.columns.iter().enumerate() {
+        let uuid = UUIDS
+            .iter()
+            .find(|(t, c, _)| *t == current && c == name)
+            .map(|(_, _, parent)| *parent);
+        let col = if legacy {
+            legacy_column(table, name)
         } else {
-            col
+            name
         };
         let expression = match (table, col) {
-            ("library_meta", "derived_schema_version") if version.is_some() => {
-                MIGRATED_DERIVED_SCHEMA_VERSION.to_string()
+            (_, _) if !legacy && uuid.is_some() => {
+                format!("(SELECT public_uuid FROM entity WHERE id=t.{col})")
             }
-            ("library_meta", "normalizer_version") if version.is_some() => {
-                "coalesce((SELECT normalizer_version(value_json)
-                 FROM library_setting WHERE key='identity.versions'),3)"
-                    .into()
+            ("listener", "zone_periods_json") if !legacy => {
+                "canonical_record(t.zone_periods_json)".into()
             }
-            ("artist", "listed") if version.is_some() => "0".into(),
-            ("artist", "filed_name") if version.is_some() => "NULL".into(),
-            ("release", "listed" | "plays") if version.is_some() => "0".into(),
-            (
-                "release",
-                "tile_key" | "filed_artist" | "filed_title" | "plain_title" | "sort_year"
-                | "added_at_ms",
-            ) if version.is_some() => "NULL".into(),
-            ("track_appearance", "listed") if version.is_some() => "0".into(),
-            (
-                "track_appearance",
-                "filed_title" | "filed_album_artist" | "album_year" | "album_title" | "plays",
-            ) if version.is_some() => "NULL".into(),
-            ("listener", "zone_periods_json") if version.is_some() => {
-                "canonical_record((SELECT json_group_array(json_object(
-                    'zone', z.zone_name, 'fromMs', z.valid_from_ms, 'toMs', z.valid_to_ms
-                 ) ORDER BY z.valid_from_ms IS NOT NULL, z.valid_from_ms, z.zone_name, z.id)
-                 FROM listener_zone_period z WHERE z.listener_id=t.id))"
-                    .into()
-            }
-            ("listener", "zone_periods_json") => "canonical_record(t.zone_periods_json)".into(),
-            ("history_endpoint", "cursor_json") if version.is_some() => {
-                "(SELECT c.cursor_json FROM history_cursor c WHERE c.endpoint_id=t.id)".into()
-            }
-            ("history_endpoint", "cursor_updated_at_ms") if version.is_some() => {
-                "(SELECT c.updated_at_ms FROM history_cursor c WHERE c.endpoint_id=t.id)".into()
-            }
-            ("import_run", "state") if version.is_some() => {
-                "coalesce((SELECT e.state FROM import_run_event e
-                  WHERE e.run_id=t.id ORDER BY e.id DESC LIMIT 1),'applied')"
-                    .into()
-            }
-            ("import_run", "applied_at_ms") if version.is_some() => {
-                "coalesce((SELECT e.at_ms FROM import_run_event e
-                  WHERE e.run_id=t.id AND e.state='applied' ORDER BY e.id ASC LIMIT 1),
-                  t.created_at_ms)"
-                    .into()
-            }
-            ("import_run", "undone_at_ms") if version.is_some() => {
-                "(SELECT CASE WHEN e.state='undone' THEN e.at_ms END FROM import_run_event e
-                  WHERE e.run_id=t.id ORDER BY e.id DESC LIMIT 1)"
-                    .into()
-            }
-            ("play_event", "heard_album_id") if version.is_some() => {
-                "(SELECT a.heard_album_id FROM play_event_album a WHERE a.play_event_id=t.id)"
-                    .into()
-            }
-            ("play_event", "album_spelling") if version.is_some() => {
-                "(SELECT a.spelling FROM play_event_album a WHERE a.play_event_id=t.id)".into()
-            }
-            ("picture", "dominant_color") if version.is_some() => "NULL".into(),
-            ("sync_object", "replaces_object_id") if version.is_some() => {
-                "(SELECT old_object FROM replacements WHERE new_object=t.id)".into()
-            }
-            ("sync_action", "object_key") if version.is_some() => {
-                "CASE WHEN t.id NOT IN (SELECT action FROM mtp_placeholders)
-                 THEN t.object_key END"
-                    .into()
-            }
-            ("play_event", "is_ours") if version.is_some() => {
-                "EXISTS (SELECT 1 FROM play_event_observation peo
-                 JOIN expected_history_observation o ON o.id=peo.observation_id
-                 WHERE peo.play_event_id=t.id AND peo.role='primary'
-                   AND domain_play_is_ours(o.kind))"
-                    .into()
-            }
-            ("device_counter_snapshot", "read_id") if version.is_some() => {
-                "CASE WHEN t.read_id IS NOT NULL THEN
-                 t.read_id+(SELECT coalesce(max(id),0) FROM expected_device_read WHERE kind='log')
-                 END"
-                .into()
-            }
-            ("history_observation", "record") if version.is_some() => {
-                "legacy_record(t.kind,t.payload_json,t.fields)".into()
-            }
-            ("history_observation", "record") => {
+            ("history_observation", "record") if !legacy => {
                 "CASE WHEN t.kind IN ('capture','correction') THEN t.record
                  ELSE canonical_record(t.record) END"
                     .into()
             }
-            ("history_observation", "host_zone") if version.is_some() => {
-                "CASE WHEN t.kind='device_log' THEN log_host_zone(t.payload_json) END".into()
-            }
-            (_, "content_zstd" | "raw_zstd" | "body_zstd" | "payload_zstd")
-                if version.is_none() =>
-            {
+            (_, "content_zstd" | "raw_zstd" | "body_zstd" | "payload_zstd") if !legacy => {
                 format!("zstd_decompress(t.{col})")
             }
-            ("lookup_response", "body_zstd") if version.is_some() => "CAST(t.body AS BLOB)".into(),
-            ("source_item_revision", "payload_zstd") if version.is_some() => {
-                "CAST(t.payload_json AS BLOB)".into()
-            }
-            (
-                "source_item_revision",
-                "container" | "scan_error_kind" | "scan_error_message" | "opus_output_gain_q8",
-            ) if version.is_some() => {
-                let path = match col {
-                    "container" => "/container",
-                    "scan_error_kind" => "/error/kind",
-                    "scan_error_message" => "/error/message",
-                    _ => "/audio/opus_output_gain_q8",
-                };
-                format!("revision_scalar(t.payload_json,'{path}')")
-            }
-            ("artist_picture", "folder_id") if version.is_some() => {
-                "(SELECT id FROM folder_ids WHERE role='pictures' AND old_id=t.folder_id)".into()
-            }
             ("source_item_facts", "claims_json") => "ordered_claims(t.claims_json)".into(),
-            ("artist_credit", "id") | ("artist_credit_name", "artist_credit_id") => credit(col),
-            ("artist_credit_name", "id") => {
+            ("artist_credit", "id") | ("artist_credit_name", "artist_credit_id") if !legacy => {
+                credit(col)
+            }
+            ("artist_credit_name", "id") if !legacy => {
                 let parent = layout
                     .columns
                     .iter()
@@ -481,71 +389,120 @@ pub(super) fn projection(
                 layout.key = vec![parent, i];
                 "t.position".into()
             }
-            (_, "display_artist_credit_id") => format!("iif(t.{col} IS NULL,NULL,{})", credit(col)),
-            ("source_item", "current_recording_id") if legacy => {
-                "(SELECT coalesce(s.successor_id,a.recording_id*8+2) FROM assignment a
-                LEFT JOIN expected_entity_successor s ON s.entity_id=a.recording_id*8+2
+            (_, "display_artist_credit_id") if !legacy => {
+                format!("iif(t.{col} IS NULL,NULL,{})", credit(col))
+            }
+            (_, _) if !legacy => format!("t.{col}"),
+            ("library_meta", "derived_schema_version") => {
+                MIGRATED_DERIVED_SCHEMA_VERSION.to_string()
+            }
+            ("library_meta", "normalizer_version") => {
+                "coalesce((SELECT normalizer_version(value_json)
+                 FROM library_setting WHERE key='identity.versions'),3)"
+                    .into()
+            }
+            ("listener", "zone_periods_json") => {
+                "canonical_record((SELECT json_group_array(json_object(
+                    'zone', z.zone_name, 'fromMs', z.valid_from_ms, 'toMs', z.valid_to_ms
+                 ) ORDER BY z.valid_from_ms IS NOT NULL, z.valid_from_ms, z.zone_name, z.id)
+                 FROM listener_zone_period z WHERE z.listener_id=t.id))"
+                    .into()
+            }
+            ("history_endpoint", "cursor_json") => {
+                "(SELECT c.cursor_json FROM history_cursor c WHERE c.endpoint_id=t.id)".into()
+            }
+            ("history_endpoint", "cursor_updated_at_ms") => {
+                "(SELECT c.updated_at_ms FROM history_cursor c WHERE c.endpoint_id=t.id)".into()
+            }
+            ("import_run", "state") => "coalesce((SELECT e.state FROM import_run_event e
+                  WHERE e.run_id=t.id ORDER BY e.id DESC LIMIT 1),'applied')"
+                .into(),
+            ("import_run", "applied_at_ms") => "coalesce((SELECT e.at_ms FROM import_run_event e
+                  WHERE e.run_id=t.id AND e.state='applied' ORDER BY e.id ASC LIMIT 1),
+                  t.created_at_ms)"
+                .into(),
+            ("import_run", "undone_at_ms") => {
+                "(SELECT CASE WHEN e.state='undone' THEN e.at_ms END FROM import_run_event e
+                  WHERE e.run_id=t.id ORDER BY e.id DESC LIMIT 1)"
+                    .into()
+            }
+            ("picture", "dominant_color") => "NULL".into(),
+            ("sync_object", "replaces_object_id") => {
+                "(SELECT old_object FROM replacements WHERE new_object=t.id)".into()
+            }
+            ("sync_action", "object_key") => {
+                "CASE WHEN t.id NOT IN (SELECT action FROM mtp_placeholders)
+                 THEN t.object_key END"
+                    .into()
+            }
+            ("device_counter_snapshot", "read_id") => "CASE WHEN t.read_id IS NOT NULL THEN
+                 t.read_id+(SELECT coalesce(max(id),0) FROM expected_device_read WHERE kind='log')
+                 END"
+            .into(),
+            ("history_observation", "record") => {
+                "legacy_record(t.kind,t.payload_json,t.fields)".into()
+            }
+            ("history_observation", "host_zone") => {
+                "CASE WHEN t.kind='device_log' THEN log_host_zone(t.payload_json) END".into()
+            }
+            ("lookup_response", "body_zstd") => "CAST(t.body AS BLOB)".into(),
+            ("source_item_revision", "payload_zstd") => "CAST(t.payload_json AS BLOB)".into(),
+            (
+                "source_item_revision",
+                "container" | "scan_error_kind" | "scan_error_message" | "opus_output_gain_q8",
+            ) => {
+                let path = match col {
+                    "container" => "/container",
+                    "scan_error_kind" => "/error/kind",
+                    "scan_error_message" => "/error/message",
+                    _ => "/audio/opus_output_gain_q8",
+                };
+                format!("revision_scalar(t.payload_json,'{path}')")
+            }
+            ("artist_picture", "folder_id") => {
+                "(SELECT id FROM folder_ids WHERE role='pictures' AND old_id=t.folder_id)".into()
+            }
+            ("source_item", "current_recording_id") => {
+                "(SELECT c.public_id FROM assignment a JOIN recording r ON r.id=a.recording_id
+                JOIN recording c ON c.id=r.canonical_id
                 WHERE a.source_item_id=t.id AND a.superseded_at_ms IS NULL)"
                     .into()
             }
-            ("sync_object", "last_observed_at_ms") if before(14) => {
+            ("sync_object", "last_observed_at_ms") => {
                 "(SELECT observed_at_ms FROM device_counter_observed WHERE sync_object_id=t.id)"
                     .into()
             }
-            ("sync_target", "ejected_at_ms") if hub && !before(14) => {
-                "coalesce(t.ejected_at_ms,e.ejected_at_ms)".into()
-            }
-            ("sync_target", "ejected_at_ms") if before(14) => {
-                if hub { "e.ejected_at_ms" } else { "NULL" }.into()
-            }
+            ("sync_target", "ejected_at_ms") => if hub { "e.ejected_at_ms" } else { "NULL" }.into(),
             ("sync_target", "rev") if hub => {
-                let current = if !before(14) {
-                    "t.ejected_at_ms"
-                } else {
-                    "NULL"
-                };
-                format!(
-                    "iif({current} IS NULL AND e.ejected_at_ms IS NOT NULL,
-                    (SELECT rev FROM library_meta),t.rev)"
-                )
+                "iif(e.ejected_at_ms IS NOT NULL,(SELECT rev FROM library_meta),t.rev)".into()
             }
-            ("library_meta", "history_rebuild_pending") if version.is_some() => "0".into(),
-            ("library_meta", "history_input_revision") if legacy => "t.rev".into(),
-            ("library_meta", "catalog_revision") if before(16) => "t.rev".into(),
-            ("library_meta", "projected_catalog_revision") if before(16) => {
+            ("library_meta", "history_rebuild_pending") => "0".into(),
+            ("library_meta", "history_input_revision" | "catalog_revision") => "t.rev".into(),
+            ("library_meta", "projected_catalog_revision") => {
                 "iif(EXISTS(SELECT 1 FROM library_setting WHERE key='identity.resolution_pending')
                 OR EXISTS(SELECT 1 FROM source_item WHERE item_kind='file' AND current_revision_id
                 IS NOT NULL),0,t.rev)"
                     .into()
             }
-            _ => match REMAPS
-                .iter()
-                .find(|(t, c, _, _)| legacy && t == &table && *c == col)
-            {
-                Some((_, _, tag, true)) => format!("abs(t.{col}*8+{tag})"),
-                Some((_, _, tag, false)) => format!("t.{col}*8+{tag}"),
+            _ => match uuid.flatten() {
+                Some(parent) => format!("(SELECT public_id FROM {parent} WHERE id=t.{col})"),
                 None => format!("t.{col}"),
             },
         };
         columns.push(expression);
     }
+    if !legacy {
+        return Ok(format!("SELECT {} FROM {table} t", columns.join(", ")));
+    }
     let from = match table {
-        "library_revision" if version.is_some() => {
-            let catalog = if before(16) {
-                "c.rev"
-            } else {
-                "c.catalog_revision"
-            };
-            format!(
-                "(SELECT r.rev,r.method,r.client_kind AS actor_kind,
-                r.client_session_pid AS actor_session_uuid,r.committed_at_ms,
-                coalesce(c.command_id,r.command_id) AS command_uuid,c.request_fingerprint,
-                c.result_json,coalesce({catalog},0) AS catalog_revision
-                FROM library_revision r LEFT JOIN library_command c ON c.rev=r.rev)"
-            )
-        }
-        "placement" if version.is_some() => PLACEMENT.into(),
-        "device_skip_choice" if version.is_some() => skips(!before(14), hub),
+        "library_revision" => "(SELECT r.rev,r.method,r.client_kind AS actor_kind,
+            r.client_session_pid AS actor_session_uuid,r.committed_at_ms,
+            coalesce(c.command_id,r.command_id) AS command_uuid,c.request_fingerprint,
+            c.result_json,coalesce(c.rev,0) AS catalog_revision
+            FROM library_revision r LEFT JOIN library_command c ON c.rev=r.rev)"
+            .into(),
+        "placement" => PLACEMENT.into(),
+        "device_skip_choice" => skips(hub),
         "device_read"
         | "source"
         | "sidecar"
@@ -555,29 +512,41 @@ pub(super) fn projection(
         | "history_adjustment"
         | "history_adjustment_target"
         | "import_run_stream"
-            if version.is_some() =>
-        {
-            format!("expected_{table}")
-        }
-        "entity"
-        | "entity_successor"
+        | "entity"
         | "entity_origin_memory"
         | "entity_emptied_memory"
-        | "curation_decision"
-            if legacy =>
-        {
-            format!("expected_{table}")
-        }
+        | "curation_decision" => format!("expected_{table}"),
         _ => table.into(),
     };
     let tail = match table {
         "sync_target" if hub => " LEFT JOIN hub.sync_eject e ON e.target_pid=t.public_id".into(),
-        "library_setting" if before(16) => {
-            format!(" WHERE t.key NOT IN ('{}')", RETIRED_SETTINGS.join("','"))
-        }
+        "library_setting" => format!(" WHERE t.key NOT IN ('{}')", RETIRED_SETTINGS.join("','")),
         _ => String::new(),
     };
     Ok(format!("SELECT {} FROM {from} t{tail}", columns.join(", ")))
+}
+
+/// The catalog foreign keys of the tables stage 1 compares that `uuids` leaves out.
+fn uncompared_catalog_keys(
+    reference: &Connection,
+    tables: &Tables,
+    uuids: &[(&str, &str, Option<&str>)],
+) -> Result<BTreeSet<(String, String)>> {
+    let sql = format!(
+        "SELECT m.name,f.\"from\" FROM sqlite_schema m JOIN pragma_foreign_key_list(m.name) f
+        WHERE m.type='table' AND f.\"table\" IN ({CATALOG})"
+    );
+    let keys = reference
+        .prepare(&sql)?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    Ok(keys
+        .into_iter()
+        .filter(|(table, col)| {
+            tables.get(table).is_some_and(|t| t.kept(table))
+                && !uuids.iter().any(|(t, c, _)| t == table && c == col)
+        })
+        .collect())
 }
 
 pub(super) fn compare(
@@ -590,39 +559,15 @@ pub(super) fn compare(
 ) -> Result<()> {
     let source = input.open()?;
     let version = migrate::check_compatible(&source, &IN_PLACE)?;
-    if version == 0 {
-        return Err("missing v0.1 library migration ledger".into());
+    if version != 13 {
+        return Err(format!("library.db is at v0.1 schema {version}; only 13 is compared").into());
     }
     let mut old = crate::database::scratch()?;
-    let schema = if version < 13 {
-        // Only pre-v12 libraries need a writable copy. No scratch files are created.
-        let mut frozen = crate::database::scratch()?;
-        in_place(&mut frozen, version)?;
-        let fields = crate::database::fields(&source, "main")?;
-        if let Some((table, col)) = fields
-            .symmetric_difference(&crate::database::fields(&frozen, "main")?)
-            .next()
-        {
-            return Err(format!("unexpected v0.1 schema difference: {table}.{col}").into());
-        }
-        Backup::new(&source, &mut old)?.run_to_completion(256, Duration::ZERO, None)?;
-        in_place(&mut old, 13)?;
-        for (table, col) in fields.difference(&crate::database::fields(&old, "main")?) {
-            report.count(
-                &source,
-                &format!("library.{table}.{col} retired before v12"),
-                table,
-            )?;
-        }
-        "main"
-    } else {
-        input.attach(&old, "legacy")?;
-        "legacy"
-    };
+    input.attach(&old, "legacy")?;
     if let Some(server) = server {
         server.attach(&old, "hub")?;
     }
-    let coverage = Coverage::start(&mut old, schema)?;
+    let coverage = Coverage::start(&mut old, "legacy")?;
     crate::records::register_legacy(&old, function_flags())?;
     old.create_scalar_function("across_albums", 1, function_flags(), |ctx| {
         let value: Value = serde_json::from_str(&ctx.get::<String>(0)?)
@@ -653,114 +598,19 @@ pub(super) fn compare(
         uuid.copy_from_slice(&hash.finalize().as_bytes()[..16]);
         Ok(uuid)
     })?;
-    old.create_scalar_function("domain_play_is_ours", 1, function_flags(), |ctx| {
-        let kind = ctx.get_raw(0).as_str()?;
-        domain_is_ours_by_kind().get(kind).copied().ok_or_else(|| {
-            rusqlite::Error::UserFunctionError(format!("unknown observation kind: {kind}").into())
-        })
-    })?;
-    if version < 15 {
-        identity_helpers(&old)?;
-    }
-    if version < 16 {
-        old.execute_batch(include_str!("projections/facts.sql"))?;
-        for key in RETIRED_SETTINGS {
-            report.count(
-                &old,
-                &format!("library.library_setting retired {key}"),
-                &format!("library_setting WHERE key='{key}'"),
-            )?;
-        }
-    } else {
-        old.execute_batch(
-            "CREATE TEMP VIEW legacy_claim_facts AS SELECT revision_id,
-            extractor_version,claims_json,has_mbid,has_original_date_year,rev
-            FROM source_item_facts",
+    identity_helpers(&old)?;
+    old.execute_batch(include_str!("projections/facts.sql"))?;
+    for key in RETIRED_SETTINGS {
+        report.count(
+            &old,
+            &format!("library.library_setting retired {key}"),
+            &format!("library_setting WHERE key='{key}'"),
         )?;
     }
-    old.create_scalar_function("matches_upload", 3, function_flags(), |ctx| {
-        let key = ctx.get_raw(0).as_str()?;
-        let Some(plan) = key
-            .strip_prefix("pending:")
-            .and_then(|s| s.parse::<Id>().ok())
-        else {
-            return Ok(false);
-        };
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"ritornel-sync-run-action");
-        hash.update(&ctx.get::<[u8; 16]>(1)?);
-        hash.update(plan.as_bytes());
-        Ok(hash.finalize().as_bytes().first_chunk() == Some(&ctx.get::<[u8; 16]>(2)?))
-    })?;
     old.execute_batch(include_str!("projections/devices.sql"))?;
     old.execute_batch(include_str!("projections/sources.sql"))?;
     old.execute_batch(include_str!("projections/history.sql"))?;
     old.execute_batch("PRAGMA query_only=ON")?;
-    report.checks.insert(
-        "library.listen detail agrees with payload".into(),
-        crate::records::listens_agree(&old)?,
-    );
-    for (name, sql) in [
-        (
-            "command receipts agree with revisions",
-            "SELECT NOT EXISTS (SELECT 1 FROM library_command c
-             LEFT JOIN library_revision r ON r.rev=c.rev WHERE r.rev IS NULL
-             OR r.method <> c.method OR r.committed_at_ms <> c.created_at_ms
-             OR (r.command_id IS NOT NULL AND r.command_id <> c.command_id))",
-        ),
-        (
-            "MTP placeholders identify unfinished uploads",
-            "SELECT NOT EXISTS (SELECT 1 FROM mtp_placeholders WHERE NOT valid)",
-        ),
-        (
-            "stream detail agrees with payload",
-            "SELECT NOT EXISTS (SELECT 1 FROM stream_fields s JOIN history_observation o
-              ON o.id=s.observation_id WHERE NOT stream_agrees(o.payload_json,s.fields))",
-        ),
-        (
-            "sidecars have current evidence",
-            "SELECT NOT EXISTS (
-            SELECT 1 FROM sidecar s WHERE NOT EXISTS (SELECT 1 FROM sidecar_revision r
-            WHERE r.sidecar_id=s.id AND r.id=s.current_revision_id))",
-        ),
-        (
-            "device_log observations agree with their device object",
-            "SELECT NOT EXISTS (
-            SELECT 1 FROM observation_device_log d
-            JOIN history_observation o ON o.id=d.observation_id
-            LEFT JOIN sync_object s ON s.id=d.sync_object_id
-            LEFT JOIN sync_target st ON st.id=s.target_id
-            WHERE d.sync_object_id IS NOT NULL
-              AND (o.source_item_id IS NULL OR o.source_item_id IS NOT s.source_item_id
-                   OR st.endpoint_id IS NOT o.endpoint_id))",
-        ),
-    ] {
-        report.checks.insert(
-            format!("library.{name}"),
-            old.query_row(sql, [], |r| r.get(0))?,
-        );
-    }
-    if server.is_some() {
-        let conflict = if version >= 14 {
-            " OR t.ejected_at_ms<>e.ejected_at_ms"
-        } else {
-            ""
-        };
-        let ok: bool = old.query_row(
-            &format!(
-                "SELECT NOT EXISTS (
-            SELECT 1 FROM hub.sync_choice c LEFT JOIN sync_target t ON t.public_id=c.target_pid
-            WHERE c.choice='skip' AND t.id IS NULL UNION ALL
-            SELECT 1 FROM hub.sync_eject e LEFT JOIN sync_target t ON t.public_id=e.target_pid
-            WHERE t.id IS NULL{conflict})"
-            ),
-            [],
-            |r| r.get(0),
-        )?;
-        report
-            .checks
-            .insert("library.server sync targets".into(), ok);
-    }
     report.count(
         &old,
         "library.assignment superseded",
@@ -787,10 +637,22 @@ pub(super) fn compare(
         let table = table?;
         report.count(&source, &format!("library.{table} retired"), &table)?;
     }
-    for table in tables.keys().filter(|t| *t != "schema_migration") {
+    let uncompared = uncompared_catalog_keys(reference, tables, UUIDS)?;
+    report.checks.insert(
+        "library catalog foreign keys compared by UUID".into(),
+        uncompared.is_empty(),
+    );
+    for (table, col) in uncompared {
+        let name = format!("library.{table}.{col} compared by UUID");
+        report.checks.insert(name, false);
+    }
+    for (table, _) in tables
+        .iter()
+        .filter(|(name, rule)| rule.kept(name) && *name != "schema_migration")
+    {
         let mut layout = Layout::new(reference, table)?;
-        let expected = projection(table, &mut layout, Some(version), server.is_some())?;
-        let actual = projection(table, &mut layout, None, false)?;
+        let expected = projection(table, &mut layout, true, server.is_some())?;
+        let actual = projection(table, &mut layout, false, false)?;
         report.compare(
             format!("library.{table}"),
             (&old, &expected),
@@ -798,125 +660,28 @@ pub(super) fn compare(
             &layout.key,
         )?;
     }
-    coverage.finish(&old, "library", DISCARDS, report)
+    let discards: Vec<_> = DISCARDS.iter().chain(REBUILT).copied().collect();
+    coverage.finish(&old, "library", &discards, report)
 }
 
-fn domain_is_ours_by_kind() -> &'static BTreeMap<&'static str, bool> {
-    static BY_KIND: OnceLock<BTreeMap<&'static str, bool>> = OnceLock::new();
-    BY_KIND.get_or_init(|| {
-        let endpoint = EndpointKey::from_raw(1);
-        let source_item = SourceItemKey::from_raw(1);
-        let kinds = [
-            (ObservationKey::from_raw(1), "capture"),
-            (ObservationKey::from_raw(2), "scrobble_import"),
-            (ObservationKey::from_raw(3), "stream_import"),
-            (ObservationKey::from_raw(4), "device_log"),
-            (ObservationKey::from_raw(5), "device_counter"),
-        ];
-        let plays = derive_plays(&Inputs {
-            listens: &[Listen {
-                observation: ObservationKey::from_raw(1),
-                endpoint,
-                source_key: vec![1],
-                listener: ListenerKey::from_raw(1),
-                source_item,
-                received: Received {
-                    received_at_ms: 1_000,
-                    sent_mono_ms: None,
-                    sent_boot: None,
-                    clock_skew_ms: None,
-                },
-                zone: None,
-                started_at_ms: 1_000,
-                ended_at_ms: 201_000,
-                started_mono_ms: 100,
-                ended_mono_ms: Some(200_100),
-                handoff_mono_ms: None,
-                boot: [1; 16],
-                continues: None,
-                ms_played: 200_000,
-                track_duration_ms: 200_000,
-                end_reason: EndReason::Finished,
-                context_kind: ContextKind::Album,
-                context_ref: None,
-                shuffle: false,
-            }],
-            imports: &[Import {
-                observation: ObservationKey::from_raw(2),
-                endpoint,
-                listener: ListenerKey::from_raw(2),
-                source_item,
-                played_at_ms: 500_000,
-                echo_of: Vec::new(),
-                key: vec![2],
-                artist: "Artist".into(),
-                title: "Import".into(),
-            }],
-            device_lines: &[DeviceLine {
-                observation: ObservationKey::from_raw(4),
-                endpoint,
-                listener: ListenerKey::from_raw(4),
-                source_item,
-                ended_wall_s: Some(900),
-                position_ms: Some(180_000),
-                length_ms: Some(180_000),
-                written_at_ms: 1_000,
-                read_at_ms: 1_000_000,
-                log_clock: LogClock::Utc,
-                read_clock: None,
-                possible_repeat: false,
-                host_zone: None,
-            }],
-            device_counters: &[DeviceCounter {
-                observation: ObservationKey::from_raw(5),
-                endpoint,
-                listener: ListenerKey::from_raw(5),
-                source_item,
-                not_before_ms: 1_000,
-                not_after_ms: 2_000,
-            }],
-            bindings: &HashMap::new(),
-            corrections: &[],
-            zone_periods: &[],
-            rule: PlayRule::CURRENT,
-            streams: &[StreamImport {
-                observation: ObservationKey::from_raw(3),
-                endpoint,
-                listener: ListenerKey::from_raw(3),
-                source_item,
-                key: vec![3],
-                record: SpotifyStream {
-                    ended_at: 800_000,
-                    ms_played: 180_000,
-                    title: "Stream".into(),
-                    artist: "Artist".into(),
-                    album: None,
-                    track_uri: "spotify:track:1".into(),
-                    reason_start: None,
-                    reason_end: Some("trackdone".into()),
-                    shuffle: None,
-                    skipped: None,
-                    offline: None,
-                    offline_timestamp: None,
-                    incognito: None,
-                    hardware_kind: None,
-                    platform: None,
-                    via: None,
-                },
-            }],
-            lengths: &HashMap::new(),
-        });
-        let mut map = BTreeMap::new();
-        for play in plays {
-            if let Some((obs, _)) = play
-                .observations
-                .iter()
-                .find(|(_, role)| *role == Role::Primary)
-                && let Some((_, kind)) = kinds.iter().find(|(id, _)| id == obs)
-            {
-                map.insert(*kind, play.is_ours);
-            }
-        }
-        map
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_keys_left_out_of_uuids_are_named() -> Result<()> {
+        let reference = crate::Database::Library.reference()?;
+        let manifest = crate::manifest()?;
+        let tables = manifest.get("library").ok_or("missing table manifest")?;
+        assert!(uncompared_catalog_keys(&reference, tables, UUIDS)?.is_empty());
+        let fewer: Vec<_> = UUIDS
+            .iter()
+            .copied()
+            .filter(|(table, _, _)| *table != "device_object")
+            .collect();
+        let missing = uncompared_catalog_keys(&reference, tables, &fewer)?;
+        let expected = BTreeSet::from([("device_object".into(), "track_id".into())]);
+        assert_eq!(missing, expected);
+        Ok(())
+    }
 }

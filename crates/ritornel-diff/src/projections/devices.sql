@@ -39,11 +39,9 @@ WITH pruned AS (
 INSERT INTO replacements SELECT new_object,old_object FROM pruned
 WHERE new_matches=1 AND old_matches=1;
 
-CREATE TEMP TABLE mtp_placeholders (action INTEGER PRIMARY KEY, valid INTEGER NOT NULL);
+CREATE TEMP TABLE mtp_placeholders (action INTEGER PRIMARY KEY);
 INSERT INTO mtp_placeholders
-SELECT a.id,a.kind IN ('add','replace') AND a.state<>'done'
-            AND matches_upload(a.object_key,r.public_id,a.public_id)
-FROM sync_action a JOIN sync_run r ON r.id=a.run_id
+SELECT a.id FROM sync_action a
 WHERE a.object_key LIKE 'pending:%' AND EXISTS (
     SELECT 1 FROM sync_target_identity i WHERE i.target_id=a.target_id AND i.transport='mtp'
 );

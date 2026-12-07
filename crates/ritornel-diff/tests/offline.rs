@@ -121,6 +121,29 @@ impl Hub {
         Self { dir, old, new }
     }
 
+    /// What first start leaves behind on this fixture: current stamps, plays derived again,
+    /// and the records and tracks of both files listed with their artists.
+    fn start(&self) {
+        change_evidence(
+            &self.new,
+            &format!(
+                "UPDATE library_meta SET derived_schema_version={},
+                    projected_catalog_revision=catalog_revision,history_rebuild_pending=0;
+                UPDATE play_event SET grouper_version={},play_rule_version={};
+                UPDATE artist SET listed=1 WHERE id IN (9,17);
+                UPDATE release SET listed=1 WHERE id IN (12,20);
+                UPDATE track SET listed=1 WHERE id IN (13,21);",
+                ritornel_store::DERIVED_SCHEMA_VERSION,
+                ritornel_domain::history::GROUPER_VERSION,
+                ritornel_domain::history::PlayRule::CURRENT.version,
+            ),
+        );
+    }
+
+    fn after(&self, args: &[&str]) -> Output {
+        self.run(&[&["--stage", "2"], args].concat())
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_ritornel-diff"))
             .arg("hub")
@@ -166,7 +189,7 @@ fn migrated_hub_preserves_offline_snapshots() {
     let hub = Hub::new();
     let before = (hashes(&hub.old), hashes(&hub.new));
     assert!(output(hub.run(&[]), true).contains("library.placement"));
-    let json = output(hub.run(&["--format", "json", "--stage", "2"]), true);
+    let json = output(hub.run(&["--format", "json"]), true);
     let report: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(report["ledger"]["server.sync_choice to library"], 1);
     let ledger = report["ledger"].as_object().unwrap();
@@ -231,16 +254,9 @@ fn rejects_wal_before_opening_database() {
 }
 
 #[test]
-fn rejects_unknown_stage_two_fix() {
-    let hub = Hub::new();
-    assert!(
-        output(hub.run(&["--stage", "2", "--allow-fix", "unknown"]), false).contains("unknown")
-    );
-}
-
-#[test]
 fn credit_ids_may_be_reallocated() {
     let hub = Hub::new();
+    hub.start();
     hub.change(
         "library.db",
         "PRAGMA foreign_keys=OFF;
@@ -250,12 +266,12 @@ fn credit_ids_may_be_reallocated() {
         UPDATE release SET display_artist_credit_id=display_artist_credit_id+100;
         UPDATE track SET display_artist_credit_id=display_artist_credit_id+100;",
     );
-    output(hub.run(&[]), true);
+    output(hub.after(&[]), true);
     hub.change(
         "library.db",
         "UPDATE artist_credit_name SET join_phrase=' feat. ';",
     );
-    assert!(output(hub.run(&[]), false).contains("mismatched keys"));
+    assert!(output(hub.after(&[]), false).contains("display credits after first start: failed"));
 }
 
 struct Restore {
@@ -496,9 +512,13 @@ fn reports_readable_target_mode() {
 }
 
 #[test]
-fn compares_each_accepted_legacy_layout() {
-    for schema in [12, 14, 15, 16] {
-        output(Hub::at(schema).run(&[]), true);
+fn refuses_libraries_not_at_v01_schema_13() {
+    for schema in [12, 14] {
+        let hub = Hub::at(schema);
+        for stage in ["1", "2"] {
+            let out = output(hub.run(&["--stage", stage]), false);
+            assert!(out.contains(&format!("schema {schema}; only 13")), "{out}");
+        }
     }
 }
 
@@ -604,31 +624,6 @@ fn item_facts_compare_the_claim_multiset() {
 }
 
 #[test]
-fn active_jobs_refuse_server_parity() {
-    let hub = Hub::new();
-    for (dir, uuid) in [(&hub.old, "public_id"), (&hub.new, "public_uuid")] {
-        Connection::open(dir.join("server.db"))
-            .unwrap()
-            .execute_batch(&format!(
-                "INSERT INTO job({uuid}, kind,params_json,created_at_ms)
-            VALUES(zeroblob(16),'scan','{{}}',0)"
-            ))
-            .unwrap();
-    }
-    assert!(output(hub.run(&[]), false).contains("server.job terminal: failed"));
-}
-
-#[test]
-fn unfinished_eject_refuses_server_parity() {
-    let hub = Hub::new();
-    Connection::open(hub.old.join("server.db"))
-        .unwrap()
-        .execute_batch("INSERT INTO sync_eject_open VALUES(zeroblob(16),zeroblob(16))")
-        .unwrap();
-    assert!(output(hub.run(&[]), false).contains("server.sync_eject_open empty: failed"));
-}
-
-#[test]
 fn backup_requires_only_durable_fk_parents() {
     let r = Restore::new();
     for dir in [&r.source, &r.backup, &r.restored] {
@@ -683,10 +678,7 @@ fn mismatches(out: &str, table: &str) {
 
 #[test]
 fn receipt_fold_preserves_replay_and_permanent_identity() {
-    let hub = Hub::with_legacy(
-        16,
-        "UPDATE library_command SET catalog_revision=0 WHERE rev=4",
-    );
+    let hub = Hub::new();
     output(hub.run(&[]), true);
     let original = hub.dir.path().join("original.db");
     let library = hub.new.join("library.db");
@@ -694,7 +686,7 @@ fn receipt_fold_preserves_replay_and_permanent_identity() {
     for (rev, mutation) in [
         (1, "request_fingerprint=randomblob(32)"),
         (4, "result_json=NULL"),
-        (4, "catalog_revision=rev"),
+        (4, "catalog_revision=0"),
         (4, "actor_kind='agent'"),
         (4, "actor_session_uuid=NULL"),
         (4, "committed_at_ms=0"),
@@ -707,11 +699,6 @@ fn receipt_fold_preserves_replay_and_permanent_identity() {
         mismatches(&output(hub.run(&[]), false), "library.library_revision");
         fs::copy(&original, &library).unwrap();
     }
-    change_evidence(
-        &hub.old,
-        "UPDATE library_command SET method='wrong' WHERE rev=4",
-    );
-    assert!(output(hub.run(&[]), false).contains("command receipts agree with revisions: failed"));
 }
 
 #[test]
@@ -730,7 +717,7 @@ fn restore_checks_pruned_receipt_identity() {
 #[test]
 fn replacement_points_to_the_previous_lifetime() {
     let hub = Hub::with_legacy(
-        16,
+        13,
         "UPDATE sync_object SET ended_at_ms=1794780010000,end_reason='replaced' WHERE id=1;
         INSERT INTO sync_object
             (id,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
@@ -752,7 +739,7 @@ fn replacement_points_to_the_previous_lifetime() {
 #[test]
 fn pruned_retag_points_to_the_previous_lifetime() {
     let hub = Hub::with_legacy(
-        16,
+        13,
         "UPDATE sync_object SET ended_at_ms=1794780010000,end_reason='replaced' WHERE id=1;
         INSERT INTO sync_object
             (id,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
@@ -772,13 +759,13 @@ fn pruned_retag_points_to_the_previous_lifetime() {
 #[test]
 fn dual_same_ms_retag_preserves_pruned_and_journal_lineage() {
     let hub = Hub::with_legacy(
-        16,
+        13,
         "UPDATE sync_object SET ended_at_ms=1794780010000,end_reason='replaced' WHERE id=1;
         INSERT INTO sync_object
             (id,target_id,epoch_id,appearance_id,source_item_id,source_revision_id,
              object_key,projection_key,size_bytes,sampled_hash,file_hash,written_at_ms,
              ended_at_ms,end_reason,rev)
-        SELECT 2,target_id,epoch_id,21,2,2,'Glass Harbor/Harbor Fog/01 Salt Lantern.flac',
+        SELECT 2,target_id,epoch_id,2,2,2,'Glass Harbor/Harbor Fog/01 Salt Lantern.flac',
                projection_key,size_bytes,sampled_hash,file_hash,written_at_ms,
                1794780010000,'replaced',rev
         FROM sync_object WHERE id=1;
@@ -799,7 +786,7 @@ fn dual_same_ms_retag_preserves_pruned_and_journal_lineage() {
              source_revision_id,object_id,object_key,projection_key,bytes,expect_old_bytes,
              expect_old_sampled,expect_new_bytes,expect_new_sampled,expect_new_hash,state,
              detail_json,issued_at_ms,ended_at_ms,rev)
-        SELECT 2,randomblob(16),run_id,target_id,1,'retag','metadata',21,2,2,2,
+        SELECT 2,randomblob(16),run_id,target_id,1,'retag','metadata',2,2,2,2,
                'Glass Harbor/Harbor Fog/01 Salt Lantern.flac',projection_key,bytes,1000,
                zeroblob(32),expect_new_bytes,expect_new_sampled,expect_new_hash,'done',
                '{}',1794780010000,1794780010000,rev
@@ -842,21 +829,6 @@ fn mtp_upload_clears_only_the_authenticated_key() {
         change_evidence(dir, replace);
     }
     output(hub.run(&[]), true);
-    for mutation in [
-        "state='done'",
-        "kind='remove',expect_old_bytes=0,expect_old_sampled=zeroblob(32)",
-        "object_key='pending:bad'",
-        "object_key='pending:00000000-0000-0000-0000-000000000000'",
-    ] {
-        change_evidence(
-            &hub.old,
-            &format!("{PENDING}; UPDATE sync_action SET {mutation}"),
-        );
-        assert!(
-            output(hub.run(&[]), false)
-                .contains("MTP placeholders identify unfinished uploads: failed")
-        );
-    }
 }
 
 #[test]
@@ -878,8 +850,7 @@ fn renamed_storage_values_survive_import() {
         UPDATE sync_run SET job_uuid=zeroblob(16);
         UPDATE history_observation SET external_key=randomblob(16) WHERE id=4;
         UPDATE device_epoch SET root_uuid=zeroblob(16);
-        UPDATE device SET ejected_at_ms=NULL;
-        UPDATE track SET display_title='changed';",
+        UPDATE device SET ejected_at_ms=NULL;",
     );
     let out = output(hub.run(&[]), false);
     for table in [
@@ -890,7 +861,6 @@ fn renamed_storage_values_survive_import() {
         "history_observation",
         "device_epoch",
         "device",
-        "track",
     ] {
         mismatches(&out, &format!("library.{table}"));
     }
@@ -953,16 +923,6 @@ fn folded_sources_preserve_references_and_revision_facts() {
 }
 
 #[test]
-fn listen_payload_must_agree_with_typed_detail() {
-    let hub = Hub::new();
-    change_evidence(
-        &hub.old,
-        "UPDATE observation_listen SET seek_count=1 WHERE observation_id=4",
-    );
-    assert!(output(hub.run(&[]), false).contains("listen detail agrees with payload: failed"));
-}
-
-#[test]
 fn device_log_rejects_null_line_on_both_sides() {
     let hub = Hub::new();
     for (dir, column) in [(&hub.old, "payload_json"), (&hub.new, "record")] {
@@ -975,41 +935,6 @@ fn device_log_rejects_null_line_on_both_sides() {
         );
     }
     assert!(output(hub.run(&[]), false).contains("unable to compare library.history_observation:"));
-}
-
-#[test]
-fn device_log_checks_object_source_item() {
-    let hub = Hub::new();
-    for sql in [
-        "UPDATE history_observation SET source_item_id=NULL WHERE id=900",
-        "UPDATE history_observation SET source_item_id=2 WHERE id=900",
-    ] {
-        let hub = Hub::new();
-        change_evidence(&hub.old, sql);
-        assert!(
-            output(hub.run(&[]), false)
-                .contains("device_log observations agree with their device object: failed"),
-            "{sql}"
-        );
-    }
-    drop(hub);
-}
-
-#[test]
-fn stream_payload_must_agree_with_typed_fields() {
-    let hub = Hub::new();
-    for change in [
-        "UPDATE history_observation SET payload_json=json_set(payload_json,'$.artist','Other')",
-        "UPDATE history_observation SET payload_json=json_set(payload_json,'$.offline',0)",
-    ] {
-        change_evidence(&hub.old, &format!("{change} WHERE id=910"));
-        assert!(output(hub.run(&[]), false).contains("stream detail agrees with payload: failed"));
-        change_evidence(
-            &hub.old,
-            "UPDATE history_observation SET payload_json=
-            json_remove(json_set(payload_json,'$.artist','Moss Arcade'),'$.offline') WHERE id=910",
-        );
-    }
 }
 
 #[test]
@@ -1093,95 +1018,80 @@ fn restore_detects_changed_raw_reply_on_both_legs() {
     }
 }
 
+// Five v0.1 plays, one of each observation kind, on recording 1 and track 1.
+const PLAYS: &str = "INSERT INTO play_event
+       (id, public_id, listener_id, recording_id, appearance_id, source_item_id,
+        event_at_utc_ms, time_anchor, clock_basis, zone_basis, calendar_basis,
+        not_before_ms, not_after_ms, evidence_class, outcome, counts, count_basis,
+        play_rule_version, grouper_version, excluded, rev)
+     VALUES
+       (1, randomblob(16), 1, 1, 1, 3, 1794776400000, 'start', 'source_utc',
+        'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'source_verdict', 1, 5, 0, 3),
+       (2, randomblob(16), 1, 1, 1, 1, 1794776500000, 'start', 'hub_age',
+        'captured', 'zone', NULL, NULL, 'observed', 'listened', 1, 'play_rule', 1, 5, 0, 7),
+       (3, randomblob(16), 1, 1, 1, 1, 1794780004000, 'end', 'device_wall',
+        'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'device_position', 1, 5, 0, 8),
+       (4, randomblob(16), 1, NULL, NULL, NULL, 1794779920000, 'end', 'source_utc',
+        'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'play_rule', 1, 5, 0, 8),
+       (5, randomblob(16), 1, 1, 1, 1, NULL, 'none', 'none', 'none', 'none',
+        1794780002000, 1794780006000, 'observed', 'listened', 1, 'source_verdict', 1, 5, 0, 8);
+     INSERT INTO play_event_observation (id, play_event_id, observation_id, role, rev)
+     VALUES
+       (1, 1, 1, 'primary', 3),
+       (2, 2, 4, 'primary', 7),
+       (3, 3, 900, 'primary', 8),
+       (4, 4, 910, 'primary', 8),
+       (5, 5, 920, 'primary', 8);";
+
 #[test]
 fn play_event_is_ours_matches_domain_by_primary_kind() {
-    let hub = Hub::with_legacy(
-        13,
-        "INSERT INTO play_event
-           (id, public_id, listener_id, recording_id, appearance_id, source_item_id,
-            event_at_utc_ms, time_anchor, clock_basis, zone_basis, calendar_basis,
-            not_before_ms, not_after_ms, evidence_class, outcome, counts, count_basis,
-            play_rule_version, grouper_version, excluded, rev)
-         VALUES
-           (1, randomblob(16), 1, 1, 1, 3, 1794776400000, 'start', 'source_utc',
-            'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 3),
-           (2, randomblob(16), 1, 1, 1, 1, 1794776500000, 'start', 'hub_age',
-            'captured', 'zone', NULL, NULL, 'observed', 'listened', 1, 'play_rule', 1, 6, 0, 7),
-           (3, randomblob(16), 1, 1, 1, 1, 1794780004000, 'end', 'device_wall',
-            'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'device_position', 1, 6, 0, 8),
-           (4, randomblob(16), 1, NULL, NULL, NULL, 1794779920000, 'end', 'source_utc',
-            'none', 'none', NULL, NULL, 'observed', 'listened', 1, 'play_rule', 1, 6, 0, 8),
-           (5, randomblob(16), 1, 1, 1, 1, NULL, 'none', 'none', 'none', 'none',
-            1794780002000, 1794780006000, 'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 8);
-         INSERT INTO play_event_observation (id, play_event_id, observation_id, role, rev)
-         VALUES
-           (1, 1, 1, 'primary', 3),
-           (2, 2, 4, 'primary', 7),
-           (3, 3, 900, 'primary', 8),
-           (4, 4, 910, 'primary', 8),
-           (5, 5, 920, 'primary', 8);",
-    );
-    output(hub.run(&[]), true);
+    let hub = Hub::with_legacy(13, PLAYS);
+    hub.start();
+    output(hub.after(&[]), true);
     change_evidence(&hub.new, "UPDATE play_event SET is_ours=0 WHERE id=5");
-    mismatches(&output(hub.run(&[]), false), "library.play_event");
+    mismatches(
+        &output(hub.after(&[]), false),
+        "library.play_event is_ours after first start",
+    );
     change_evidence(&hub.new, "UPDATE play_event SET is_ours=1 WHERE id=5");
     change_evidence(&hub.new, "UPDATE play_event SET is_ours=1 WHERE id=1");
-    mismatches(&output(hub.run(&[]), false), "library.play_event");
+    mismatches(
+        &output(hub.after(&[]), false),
+        "library.play_event is_ours after first start",
+    );
 }
 
 #[test]
 fn keeps_orphan_artists_in_parity_across_versions() {
-    let sql14 = "INSERT INTO artist
-        (id, public_id, redirect_to_id, canonical_id, display_name, rev)
-      VALUES
-        (101, X'aa000000000040008000000000000101', NULL, 101, 'Silent Drift', 2),
-        (102, X'aa000000000040008000000000000102', NULL, 102, 'Paper Anchor', 2);
-      INSERT INTO artist_credit (id, display_text, rev) VALUES (102, 'Paper Anchor', 2);
-      INSERT INTO artist_credit_name
-        (id, artist_credit_id, position, artist_id, credited_name, rev)
-      VALUES (102, 102, 0, 102, 'Paper Anchor', 2);";
-    let sql15 = "INSERT INTO entity (id, kind, public_uuid, rev) VALUES
-        (809, 'artist', X'aa000000000040008000000000000101', 2),
-        (817, 'artist', X'aa000000000040008000000000000102', 2);
-      INSERT INTO artist (id, public_id, display_name, rev) VALUES
-        (809, X'aa000000000040008000000000000101', 'Silent Drift', 2),
-        (817, X'aa000000000040008000000000000102', 'Paper Anchor', 2);
-      INSERT INTO artist_credit (id, display_text, rev) VALUES (102, 'Paper Anchor', 2);
-      INSERT INTO artist_credit_name
-        (id, artist_credit_id, position, artist_id, credited_name, rev)
-      VALUES (102, 102, 0, 817, 'Paper Anchor', 2);";
-    for (schema, sql, e_bare, e_cred) in [
-        (14, sql14, 809, 817),
-        (15, sql15, 809, 817),
-        (16, sql15, 809, 817),
-    ] {
-        let hub = Hub::with_legacy(schema, sql);
-        output(hub.run(&[]), true);
-        change_evidence(
-            &hub.new,
-            &format!(
-                "DELETE FROM artist_credit_name WHERE artist_credit_id = 102;
-                 DELETE FROM artist_credit WHERE id = 102;
-                 DELETE FROM artist WHERE id IN ({e_bare}, {e_cred});
-                 DELETE FROM entity WHERE id IN ({e_bare}, {e_cred});"
-            ),
-        );
-        let failed = output(hub.run(&[]), false);
-        for table in [
-            "library.entity",
-            "library.artist",
-            "library.artist_credit",
-            "library.artist_credit_name",
-        ] {
-            mismatches(&failed, table);
-        }
-    }
+    let hub = Hub::with_legacy(
+        13,
+        "INSERT INTO artist (id, public_id, redirect_to_id, canonical_id, display_name, rev)
+        VALUES
+          (101, X'aa000000000040008000000000000101', NULL, 101, 'Silent Drift', 2),
+          (102, X'aa000000000040008000000000000102', NULL, 102, 'Paper Anchor', 2);
+        INSERT INTO artist_credit (id, display_text, rev) VALUES (102, 'Paper Anchor', 2);
+        INSERT INTO artist_credit_name
+          (id, artist_credit_id, position, artist_id, credited_name, rev)
+        VALUES (102, 102, 0, 102, 'Paper Anchor', 2);",
+    );
+    output(hub.run(&[]), true);
+    hub.start();
+    output(hub.after(&[]), true);
+    change_evidence(
+        &hub.new,
+        "DELETE FROM artist_credit_name WHERE artist_credit_id = 102;
+        DELETE FROM artist_credit WHERE id = 102;
+        DELETE FROM artist WHERE id IN (809, 817);
+        DELETE FROM entity WHERE id IN (809, 817);",
+    );
+    mismatches(&output(hub.run(&[]), false), "library.entity");
+    assert!(output(hub.after(&[]), false).contains("entity kept after first start: failed"));
 }
 
 #[test]
 fn preserves_normalizer_version_from_v01_setting() {
     let hub = Hub::with_legacy(
-        16,
+        13,
         r#"UPDATE library_setting SET value_json = '{"extractor":1,"resolver":2,"normalizer":2}'
            WHERE key = 'identity.versions';"#,
     );
@@ -1190,7 +1100,7 @@ fn preserves_normalizer_version_from_v01_setting() {
     mismatches(&output(hub.run(&[]), false), "library.library_meta");
 
     let no_setting = Hub::with_legacy(
-        16,
+        13,
         "DELETE FROM library_setting WHERE key = 'identity.versions';",
     );
     output(no_setting.run(&[]), true);
@@ -1203,37 +1113,160 @@ fn preserves_normalizer_version_from_v01_setting() {
 
 #[test]
 fn flags_inconsistent_placement_release_links() {
-    let hub = Hub::new();
-    hub.change(
-        "library.db",
-        "INSERT INTO entity (id, kind, public_uuid, rev)
-           VALUES (990, 'release_group', randomblob(16), 9),
-                  (991, 'release', randomblob(16), 9);
-         UPDATE placement SET release_id = 991, release_group_id = 990
-           WHERE source_item_id = 3;",
-    );
-    let out = output(hub.run(&["--format", "json"]), false);
-    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(
-        report["checks"]["v2 library placements sharing track_id agree on release_id"],
-        false
-    );
-    assert_eq!(
-        report["checks"]["v2 library placements with track_id agree with track.release_id"],
-        false
-    );
+    for (sql, check) in [
+        (
+            "UPDATE placement SET release_id = 20, release_group_id = 19 WHERE source_item_id = 3",
+            "placement agrees with track.release_id",
+        ),
+        (
+            "UPDATE placement SET release_group_id = 19 WHERE source_item_id = 3",
+            "placement agrees with release.release_group_id",
+        ),
+    ] {
+        let hub = Hub::new();
+        hub.start();
+        hub.change("library.db", sql);
+        let out = output(hub.after(&[]), false);
+        assert!(
+            out.contains(&format!("{check} after first start: failed")),
+            "{out}"
+        );
+    }
+}
 
-    let hub2 = Hub::new();
-    hub2.change(
-        "library.db",
-        "INSERT INTO entity (id, kind, public_uuid, rev)
-           VALUES (990, 'release_group', randomblob(16), 9);
-         UPDATE placement SET release_group_id = 990 WHERE source_item_id = 3;",
+#[test]
+fn stage_one_compares_catalog_references_by_uuid() {
+    for (table, sql) in [
+        (
+            "library.placement",
+            "UPDATE placement SET recording_id=18,track_id=21 WHERE source_item_id=1",
+        ),
+        (
+            "library.device_object",
+            "UPDATE device_object SET track_id=21",
+        ),
+    ] {
+        let hub = Hub::new();
+        change_evidence(&hub.new, sql);
+        let out = output(hub.run(&[]), false);
+        mismatches(&out, table);
+        assert!(out.contains("library catalog foreign keys compared by UUID: ok"));
+    }
+}
+
+#[test]
+fn stage_two_accepts_simulated_first_start() {
+    let hub = Hub::with_legacy(13, PLAYS);
+    let before = output(hub.after(&[]), false);
+    assert!(before.contains("library_meta derived schema current after first start: failed"));
+    hub.start();
+    let after = output(hub.after(&[]), true);
+    assert!(after.contains("library.play_event kept after first start: ok"));
+}
+
+#[test]
+fn stage_two_fails_named_checks() {
+    for (sql, check) in [
+        (
+            "UPDATE play_event SET grouper_version=5 WHERE id=1",
+            "play_event derived again",
+        ),
+        (
+            "DELETE FROM play_event_observation WHERE play_event_id=2;
+          DELETE FROM play_event WHERE id=2",
+            "play_event kept",
+        ),
+        (
+            "INSERT INTO entity VALUES(1000,'artist',randomblob(16),9)",
+            "entity none minted",
+        ),
+        (
+            "UPDATE artist_credit_name SET artist_id=17 WHERE artist_id=9",
+            "display credits",
+        ),
+        (
+            "UPDATE track SET display_track_number=2 WHERE id=13",
+            "track structure",
+        ),
+        (
+            "UPDATE release SET release_group_id=19 WHERE id=12",
+            "release grouping",
+        ),
+        (
+            "UPDATE placement SET method='user' WHERE source_item_id=1",
+            "placement",
+        ),
+        (
+            "DELETE FROM entity_successor",
+            "entity_successor keeps v0.1 redirects",
+        ),
+        (
+            "UPDATE library_meta SET history_rebuild_pending=1",
+            "library_meta history rebuilt",
+        ),
+    ] {
+        let hub = Hub::with_legacy(13, PLAYS);
+        hub.start();
+        change_evidence(&hub.new, &format!("PRAGMA foreign_keys=OFF; {sql}"));
+        let out = output(hub.after(&[]), false);
+        assert!(
+            out.contains(&format!("{check} after first start: failed")),
+            "{sql}\n{out}"
+        );
+    }
+}
+
+#[test]
+fn stage_two_reports_display_drift() {
+    let hub = Hub::new();
+    hub.start();
+    change_evidence(
+        &hub.new,
+        "UPDATE track SET display_title='Changed' WHERE id=13",
     );
-    let out2 = output(hub2.run(&["--format", "json"]), false);
-    let report2: serde_json::Value = serde_json::from_str(&out2).unwrap();
-    assert_eq!(
-        report2["checks"]["v2 library placements sharing release_id agree on release_group_id"],
-        false
+    let out = output(hub.after(&[]), false);
+    mismatches(&out, "library.track display after first start");
+    assert!(out.contains("library.track structure after first start: ok"));
+}
+
+#[test]
+fn stage_two_classifies_successors_of_empty_entities() {
+    // An empty v0.1 release: no tracks, no placements and no plays.
+    let hub = Hub::with_legacy(
+        13,
+        "INSERT INTO release (id, public_id, release_group_id, canonical_id, rev)
+        VALUES (3, X'63636363636363636363636363636363', 2, 3, 2);",
     );
+    hub.start();
+    output(hub.after(&[]), true);
+    change_evidence(
+        &hub.new,
+        "INSERT INTO entity_successor VALUES (28, 'release', 20, 9)",
+    );
+    let out = output(hub.after(&[]), false);
+    assert!(out.contains("entity_successor added only for empty entities after first start: ok"));
+    mismatches(
+        &out,
+        "library.entity_successor added for empty entities after first start",
+    );
+    change_evidence(&hub.new, "UPDATE release SET listed=1 WHERE id=28");
+    let out = output(hub.after(&[]), false);
+    assert!(
+        out.contains("entity_successor added only for empty entities after first start: failed")
+    );
+    for live in [
+        "INSERT INTO entity_successor VALUES (12, 'release', 20, 9)",
+        "INSERT INTO entity_successor VALUES (10, 'recording', 18, 9)",
+    ] {
+        let hub = Hub::with_legacy(13, PLAYS);
+        hub.start();
+        change_evidence(&hub.new, live);
+        let out = output(hub.after(&[]), false);
+        assert!(
+            out.contains(
+                "entity_successor added only for empty entities after first start: failed"
+            ),
+            "{live}"
+        );
+    }
 }

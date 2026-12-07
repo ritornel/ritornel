@@ -131,31 +131,6 @@ pub(crate) fn compare(
         ejects,
         report,
     )?;
-    for (name, from) in [
-        (
-            "job terminal",
-            "job WHERE state IN ('queued','running','cancelling')",
-        ),
-        ("sync_eject_open empty", "sync_eject_open"),
-    ] {
-        let sql = format!("SELECT NOT EXISTS (SELECT 1 FROM {from})");
-        report.checks.insert(
-            format!("server.{name}"),
-            old.query_row(&sql, [], |r| r.get(0))?,
-        );
-    }
-    let unpaired: i64 = old.query_row(
-        "SELECT (SELECT count(*) FROM outbox o
-         LEFT JOIN listen_staging l ON l.listen_id=o.dedupe_key
-         WHERE l.ended_at_utc_ms IS NULL OR o.kind <> 'history.ingest')
-         + (SELECT count(*) FROM listen_staging l WHERE ended_at_utc_ms IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM outbox WHERE dedupe_key=l.listen_id))",
-        [],
-        |r| r.get(0),
-    )?;
-    report
-        .checks
-        .insert("server.outbox paired".into(), unpaired == 0);
     let discards = &[
         ("schema_migration", "version name checksum applied_at_ms"),
         ("outbox", "id"),
