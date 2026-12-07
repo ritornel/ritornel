@@ -10,7 +10,7 @@ use ritornel_domain::history::{Correction, StreamImport};
 use ritornel_domain::stream_report::{DryRunInput, OtherListener, dry_run, keyed};
 use ritornel_domain::streams::{Scrobble, Stream, kept, repeat_order};
 use ritornel_domain::{ListenerKey, ObservationKey};
-use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord};
+use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord, stored_word};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
@@ -97,16 +97,6 @@ struct StoredStreamFields {
     hardware_kind: Option<HardwareKind>,
     #[serde(default, deserialize_with = "stored_word")]
     via: Option<PlayedVia>,
-}
-
-/// A word of what a stream played on, which a newer server may have kept
-/// though this one does not know it: read as `other`, never refused.
-fn stored_word<'de, D, W>(deserializer: D) -> Result<Option<W>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    W: for<'a> From<&'a str>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.map(|word| W::from(&word)))
 }
 
 #[derive(Deserialize)]

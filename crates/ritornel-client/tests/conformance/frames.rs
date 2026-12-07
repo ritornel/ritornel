@@ -156,6 +156,9 @@ async fn a_refusal_or_a_result_that_cannot_be_read_is_that_calls_alone() {
 
 #[tokio::test(start_paused = true)]
 async fn what_is_not_a_frame_ends_every_call_at_once_and_not_the_events_before_it() {
+    let not_a_code = json!({ "code": -32000, "message": "no", "data": {
+        "code": { "future": null }, "retryable": false, "details": {},
+    }});
     for wrong in [
         Message::text("not json"),
         Message::text("[]"),
@@ -164,6 +167,7 @@ async fn what_is_not_a_frame_ends_every_call_at_once_and_not_the_events_before_i
         Message::text(json!({ "jsonrpc": "2.0", "id": 1.5, "result": {} }).to_string()),
         Message::text(json!({ "jsonrpc": "2.0", "id": 1 }).to_string()),
         Message::text(json!({ "jsonrpc": "2.0", "result": {} }).to_string()),
+        Message::text(json!({ "jsonrpc": "2.0", "id": 1, "error": not_a_code }).to_string()),
         Message::text(
             json!({ "jsonrpc": "2.0", "id": null, "error": RpcError::parse_error() }).to_string(),
         ),

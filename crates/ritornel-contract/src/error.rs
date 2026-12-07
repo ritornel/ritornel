@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[cfg_attr(test, schemars(extend("x-ritornel-enum-class" = "open")))]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "String")]
 pub enum ErrorCode {
     /// The call is wrong: its frame, its params, or its place in the
     /// session. The client fixes the call.
@@ -40,9 +40,10 @@ pub enum ErrorCode {
     /// A bug in the server.
     Internal,
     /// A code this side does not know, from a newer server. It is read and
-    /// never written: serializing it fails, and a frame carries it on as
-    /// `internal`. The client acts as on a failure it cannot fix.
-    #[serde(other, skip_serializing)]
+    /// never written: serializing it fails, and a frame carries it on as the
+    /// code its `retryable` makes it most like. The client acts as on a
+    /// failure it cannot fix.
+    #[serde(skip_serializing)]
     #[cfg_attr(test, ts(untagged, type = "(string & {})"))]
     Unrecognized,
 }
@@ -90,13 +91,25 @@ impl ErrorCode {
     /// own failures share -32000, the first of the range JSON-RPC leaves to
     /// the application; the frame-level failures have their own numbers in
     /// [`RpcError`]'s constructors.
-    const fn rpc_code(self) -> i32 {
+    pub(crate) const fn rpc_code(self) -> i32 {
         match self {
             Self::Invalid => INVALID_PARAMS,
             Self::Unsupported => METHOD_NOT_FOUND,
             Self::Internal => INTERNAL_ERROR,
             _ => APPLICATION_ERROR,
         }
+    }
+}
+
+impl From<String> for ErrorCode {
+    /// The code a string names, and [`Unrecognized`](Self::Unrecognized)
+    /// for one this side does not know. Only a string is a code.
+    fn from(code: String) -> Self {
+        let known = Self::ALL
+            .iter()
+            .copied()
+            .find(|known| known.as_str() == code);
+        known.unwrap_or(Self::Unrecognized)
     }
 }
 
@@ -237,6 +250,7 @@ mod tests {
         let later = serde_json::from_value::<ErrorCode>(json!("transport")).unwrap();
         assert_eq!(later, ErrorCode::Unrecognized);
         assert!(serde_json::to_value(later).is_err());
+        assert!(serde_json::from_value::<ErrorCode>(json!({ "future": null })).is_err());
     }
 
     #[test]

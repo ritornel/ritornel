@@ -322,11 +322,14 @@ fn call(object: &mut Map<String, Value>, method: &str, params: Option<&Value>) {
 /// fail.
 fn error_value(error: &RpcError) -> Value {
     let mut data = Map::new();
-    // A code this side does not know, as a newer hub may send a satellite,
-    // goes on as `internal`: a server never writes one it cannot name.
-    let code = match error.data.code {
-        ErrorCode::Unrecognized => ErrorCode::Internal,
-        code => code,
+    // A server never writes a code it cannot name. One a newer hub sent a
+    // satellite goes on as the code its `retryable` makes it most like.
+    let (number, code) = match error.data.code {
+        ErrorCode::Unrecognized if error.data.retryable => {
+            (ErrorCode::Unavailable.rpc_code(), ErrorCode::Unavailable)
+        }
+        ErrorCode::Unrecognized => (ErrorCode::Internal.rpc_code(), ErrorCode::Internal),
+        code => (error.code, code),
     };
     data.insert("code".to_owned(), Value::from(code.as_str()));
     data.insert("retryable".to_owned(), Value::from(error.data.retryable));
@@ -335,7 +338,7 @@ fn error_value(error: &RpcError) -> Value {
         Value::Object(error.data.details.clone()),
     );
     let mut object = Map::new();
-    object.insert("code".to_owned(), Value::from(error.code));
+    object.insert("code".to_owned(), Value::from(number));
     object.insert("message".to_owned(), Value::from(error.message.as_str()));
     object.insert("data".to_owned(), Value::Object(data));
     Value::Object(object)
@@ -432,19 +435,28 @@ mod tests {
     }
 
     #[test]
-    fn unknown_error_code_is_read_and_written_on_as_internal() {
-        let text = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"later",
-            "data":{"code":"quota_spent","retryable":false,"details":{}}}}"#;
-        let Ok(Frame::Response(response)) = Frame::decode(text) else {
-            panic!("not a response");
-        };
-        let Err(error) = &response.outcome else {
-            panic!("not an error");
-        };
-        assert_eq!(error.kind(), ErrorCode::Unrecognized);
-        assert!(serde_json::to_value(error).is_err());
-        let written = value(&Frame::Response(response));
-        assert_eq!(written["error"]["data"]["code"], "internal");
+    fn unknown_error_code_is_read_and_written_on_as_its_retryable_says() {
+        for (retryable, number, code) in
+            [(true, -32000, "unavailable"), (false, -32603, "internal")]
+        {
+            let text = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32001,
+                "message": "later", "data": { "code": "quota_spent", "retryable": retryable,
+                "details": { "after": 3 } } } });
+            let Ok(Frame::Response(response)) = Frame::decode(&text.to_string()) else {
+                panic!("not a response");
+            };
+            let Err(error) = &response.outcome else {
+                panic!("not an error");
+            };
+            assert_eq!(error.kind(), ErrorCode::Unrecognized);
+            assert!(serde_json::to_value(error).is_err());
+            let written = &value(&Frame::Response(response))["error"];
+            let data = json!({ "code": code, "retryable": retryable, "details": { "after": 3 } });
+            assert_eq!(
+                *written,
+                json!({ "code": number, "message": "later", "data": data })
+            );
+        }
     }
 
     #[test]

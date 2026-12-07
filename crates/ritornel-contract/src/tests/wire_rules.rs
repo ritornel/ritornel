@@ -21,7 +21,7 @@
 //! only what that class admits. A test fails on an entry that no longer
 //! matches anything, and on a debt whose contract has come.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
@@ -531,25 +531,45 @@ fn tags(document: &Value) -> Found {
 const UNKNOWN: &str = "not_a_word_of_this_contract";
 
 /// Every enum and tagged union of the contract, by its name in the schema,
-/// and whether its Rust reader takes a value it does not know: as a word,
-/// or as an object tagged by `type` or by `topic`.
+/// and what its Rust reader does with a value it does not know (a word, or
+/// an object tagged by `type` or by `topic`): refuses it (`closed`), reads
+/// it as a value that cannot be written (`open`), or reads one it would
+/// write as its own.
 macro_rules! readers {
     ($($kind:ty),* $(,)?) => {
-        BTreeMap::from([$((
+        BTreeSet::from([$((
             <$kind as schemars::JsonSchema>::schema_name().into_owned(),
             [json!(UNKNOWN), json!({ "type": UNKNOWN }), json!({ "topic": UNKNOWN })]
                 .into_iter()
-                .any(|value| serde_json::from_value::<$kind>(value).is_ok()),
+                .find_map(|value| serde_json::from_value::<$kind>(value).ok())
+                .map_or("closed", |read| match serde_json::to_value(read) {
+                    Ok(_) => "written as its own",
+                    Err(_) => "open",
+                }),
         ),)*])
     };
 }
 
-/// Every enum and union of the schema, by name, and whether it is open.
-fn enum_classes(document: &Value) -> BTreeMap<String, bool> {
-    definitions(document)
-        .filter(|(_, schema)| schema.get("enum").or(schema.get("oneOf")).is_some())
-        .map(|(name, schema)| (name.to_owned(), schema["x-ritornel-enum-class"] == "open"))
-        .collect()
+/// Every enum and union of the schema, in each direction, by name, and its
+/// class.
+fn enum_classes(document: &Value) -> BTreeSet<(&'static str, String, &'static str)> {
+    let mut classes = BTreeSet::new();
+    for side in [TO_SERVER, FROM_SERVER] {
+        for (name, schema) in document["$defs"][side]["$defs"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            if ["enum", "oneOf", "anyOf"]
+                .iter()
+                .any(|key| schema.get(key).is_some())
+            {
+                let open = schema["x-ritornel-enum-class"] == "open";
+                classes.insert((side, name.clone(), if open { "open" } else { "closed" }));
+            }
+        }
+    }
+    classes
 }
 
 /// Whether `schema` refuses a property it does not name.
@@ -753,20 +773,19 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         WatchState,
         WatchedKind
     ];
-    let document = document(false);
-    let schema = enum_classes(&document);
+    let classes = enum_classes(&document(false));
     // Only what a server writes is open: it reads only what it knows.
-    let to_server = &document["$defs"][TO_SERVER]["$defs"];
-    let read_open: Vec<_> = schema
+    let read_open: Vec<_> = classes
         .iter()
-        .filter(|(name, open)| **open && to_server.get(name.as_str()).is_some())
+        .filter(|(side, _, class)| *side == TO_SERVER && *class == "open")
         .collect();
     assert!(read_open.is_empty(), "open in toServer: {read_open:?}");
-    let drift: BTreeSet<_> = schema
-        .keys()
-        .chain(rust.keys())
-        .filter(|name| schema.get(*name) != rust.get(*name))
+    // A type whose two directions differ in class is listed twice.
+    let schema: BTreeSet<_> = classes
+        .into_iter()
+        .map(|(_, name, class)| (name, class))
         .collect();
+    let drift: Vec<_> = schema.symmetric_difference(&rust).collect();
     assert!(
         drift.is_empty(),
         "unlisted, or the schema and Rust disagree: {drift:?}"
