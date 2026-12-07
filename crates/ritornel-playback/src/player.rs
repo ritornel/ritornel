@@ -38,7 +38,7 @@
 //! `edits`. Shuffle is a stored play order, and repeat is off, all or one;
 //! [`Player::following`] is where both decide what comes next.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -86,6 +86,10 @@ const PROGRESS_EVERY_MS: i64 = 1_000;
 /// Previous restarts the track when it is further in than this, and goes
 /// back an entry otherwise.
 const RESTART_AFTER_MS: i64 = 3_000;
+
+/// Restarts waiting on their receipts that the player remembers, the oldest
+/// forgotten first.
+pub(crate) const RESTARTS_REMEMBERED: usize = 64;
 
 /// Entries that fail one after another before the player stops.
 const FAILURES_BEFORE_STOP: u32 = 3;
@@ -581,6 +585,10 @@ pub struct Player {
     queue_revision: i64,
     revision: u64,
     seeks: u64,
+    /// The Previous commands that restarted the track but failed before
+    /// their receipts were written. One sent again restarts the track again
+    /// rather than finding it near its start and going back an entry.
+    restarted: VecDeque<Command>,
     failures_in_a_row: u32,
     last_progress_mono: i64,
     last_progress_sent: Option<(Id, i64, bool)>,
@@ -717,6 +725,7 @@ impl Player {
             queue_revision: session.queue_revision,
             revision: u64::try_from(session.state_revision).unwrap_or(0),
             seeks: 0,
+            restarted: VecDeque::new(),
             failures_in_a_row: 0,
             last_progress_mono: mono,
             last_progress_sent: None,
@@ -2112,7 +2121,7 @@ impl Player {
     /// Skips from the entry named. A skip that names another entry than
     /// the current one changes nothing, so a retried skip cannot skip
     /// twice. Previous restarts the track when it is more than three
-    /// seconds in.
+    /// seconds in, and so does a Previous sent again after it restarted.
     pub fn skip(
         &mut self,
         request: Request,
@@ -2127,6 +2136,8 @@ impl Player {
         let mut events = Vec::new();
         self.sync(server, &mut events);
         let on_it = self.entry().is_some_and(|current| current.entry_id == from);
+        let command = request.command;
+        let mut restarting = false;
         if let (true, Some(index)) = (on_it, self.current) {
             let library = library.ok_or(no_library())?;
             let before = match self.repeat {
@@ -2150,20 +2161,42 @@ impl Player {
                         }
                     }
                 }
-                (Direction::Previous, Some(before)) if self.position() <= RESTART_AFTER_MS => {
+                (Direction::Previous, Some(before))
+                    if self.position() <= RESTART_AFTER_MS
+                        && !self.restarted.contains(&command) =>
+                {
                     self.fetched.clear();
                     self.leave(server, EndReason::Previous, &mut events);
                     self.go_to(before, StartReason::UserPick, server, library, &mut events)?;
                 }
                 (Direction::Previous, _) => {
+                    restarting = true;
                     self.fetched.clear();
                     let cut = EndReason::Previous;
-                    self.seek_to(0, cut, server, Some(library), &mut events)?;
+                    let restarted = self.seek_to(0, cut, server, Some(library), &mut events);
+                    restarted.inspect_err(|_| self.remember_restart(command))?;
                 }
             }
             self.changed(&mut events);
         }
-        self.receipt(server, request, events)
+        let done = self.receipt(server, request, events);
+        match &done {
+            Err(_) if restarting => self.remember_restart(command),
+            Err(_) => {}
+            Ok(_) => self.restarted.retain(|restarted| *restarted != command),
+        }
+        done
+    }
+
+    /// Remembers a Previous that restarted the track but was not recorded,
+    /// forgetting the oldest such past [`RESTARTS_REMEMBERED`].
+    fn remember_restart(&mut self, command: Command) {
+        if !self.restarted.contains(&command) {
+            if self.restarted.len() == RESTARTS_REMEMBERED {
+                self.restarted.pop_front();
+            }
+            self.restarted.push_back(command);
+        }
     }
 
     /// Takes in what the output did and saves the listens when a save is
