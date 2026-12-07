@@ -364,6 +364,16 @@ impl Masters {
         true
     }
 
+    /// The kept paths of masters still in flight, including those promoted
+    /// before they enter `whole` and leave `pulling`.
+    pub(crate) fn pulling_kept(&self) -> Vec<PathBuf> {
+        lock(&self.pulling)
+            .iter()
+            .filter(|held| !held.is_rejected())
+            .map(|held| held.kept.clone())
+            .collect()
+    }
+
     /// The masters that came whole since this was last asked.
     pub(crate) fn take_whole(&self) -> Vec<PathBuf> {
         std::mem::take(&mut *lock(&self.whole))
@@ -1027,5 +1037,26 @@ mod tests {
                 assert_eq!(arriving.next().unwrap(), Some(0..4));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn promoted_master_stays_protected_by_pulling_kept_until_ended() {
+        let scratch = Scratch::new();
+        let masters = Masters::default();
+        let through = Arc::new(uplink());
+        let master = coming(&masters, &scratch, &through);
+        // Simulate promotion finishing before `record_cached_copy` and `whole`
+        // push complete: the file is on disk at `kept` while still in `pulling`.
+        assert!(master.promote().unwrap());
+        assert!(master.kept.exists());
+
+        let keep = masters.pulling_kept();
+        assert_eq!(keep, vec![master.kept.clone()]);
+        let deferred = crate::hub_catalog::trim(scratch.path(), 1, &keep);
+        assert!(master.kept.exists());
+        assert_eq!(deferred, vec![master.kept.clone()]);
+
+        masters.ended(&master);
+        assert!(masters.pulling_kept().is_empty());
     }
 }

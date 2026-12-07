@@ -1011,10 +1011,11 @@ pub(crate) fn cache_usage(cache: &Path) -> (u64, u64) {
 
 /// Lets the oldest masters kept in `cache` go until it holds no more than
 /// `limit` bytes. It never lets go of one of `keep`, which the player has
-/// open or is about to, nor of one being pulled.
-pub(crate) fn trim(cache: &Path, limit: u64, keep: &[PathBuf]) {
+/// open or is about to, nor of one being pulled. If the cache is still over
+/// budget, returns the completed files to reconsider when they can be removed.
+pub(crate) fn trim(cache: &Path, limit: u64, keep: &[PathBuf]) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(cache) else {
-        return;
+        return Vec::new();
     };
     let mut kept: Vec<(SystemTime, u64, PathBuf)> = entries
         .flatten()
@@ -1027,19 +1028,27 @@ pub(crate) fn trim(cache: &Path, limit: u64, keep: &[PathBuf]) {
         .iter()
         .fold(0_u64, |total, (_, size, _)| total.saturating_add(*size));
     kept.sort();
+    let mut deferred = Vec::new();
     for (_, size, path) in kept {
         if total <= limit {
             break;
         }
-        if keep.contains(&path) || is_partial(&path) {
+        if is_partial(&path) {
             continue;
         }
-        if std::fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(size);
+        if keep.contains(&path) {
+            deferred.push(path);
+        } else if let Err(error) = std::fs::remove_file(&path) {
+            warn!(%error, path = %path.display(), "a kept master could not be let go");
+            deferred.push(path);
         } else {
-            warn!(path = %path.display(), "a kept master could not be let go");
+            total = total.saturating_sub(size);
         }
     }
+    if total <= limit {
+        deferred.clear();
+    }
+    deferred
 }
 
 /// Whether a file of the cache is one being pulled.
@@ -1393,9 +1402,9 @@ mod tests {
             left
         };
         // The two between go, oldest first, and no more than need to.
-        trim(&cache, 400, &keep);
+        assert!(trim(&cache, 400, &keep).is_empty());
         assert_eq!(left(), ["a.flac", "c.flac", "d.flac", "e.part"]);
-        trim(&cache, 1, &keep);
+        assert_eq!(trim(&cache, 1, &keep), keep);
         assert_eq!(left(), ["a.flac", "d.flac", "e.part"]);
 
         // As the server starts, a pull cut off is let go, and a limit

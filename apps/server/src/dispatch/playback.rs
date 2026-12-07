@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use ritornel_contract::methods::{
     Method, PlaybackJump, PlaybackPause, PlaybackPlay, PlaybackResume, PlaybackSeek, PlaybackSet,
@@ -707,34 +708,46 @@ impl Core {
         &self.masters
     }
 
-    /// Lets go of the masters the player has left, goes on with those that were
-    /// cut off, where the hub may answer, and brings the cache within its limit, if a master has come whole since
-    /// it last was: with the player held, so that nothing it is opening can be
-    /// let go meanwhile.
-    pub(crate) fn tend_masters(&self) {
-        let Ok(Some(guard)) = self.own.lock_unless_opening() else {
-            return;
-        };
+    /// Resumes or cancels pulls and trims the cache with the player held.
+    /// Returns the next retry delay when eviction still has work to do.
+    pub(crate) fn tend_masters(
+        &self,
+        deferred: &mut Vec<PathBuf>,
+        previous_retry: Option<Duration>,
+    ) -> Option<Duration> {
+        let guard = self.own.lock_unless_opening().ok()??;
         let awaited = guard.as_ref().map_or_else(Vec::new, Player::awaited);
         drop(guard);
         self.masters.let_go_left(&awaited);
         self.masters.go_on(&self.hub_cache);
-        {
+        let retry = {
             // Acquire the player lock before draining `take_whole` so an open
             // starting concurrently never discards a pending cache trim.
-            let Ok(Some(player)) = self.own.lock_unless_opening() else {
-                return;
-            };
+            let player = self.own.lock_unless_opening().ok()??;
+            // Read `pulling_kept` before `take_whole`: `begin` records into
+            // `whole` before removing from `pulling`, so a master that just
+            // promoted cannot slip between the two and be evicted early.
+            let pulling = self.masters.pulling_kept();
             let mut keep = self.masters.take_whole();
-            if keep.is_empty() {
-                return;
+            let arrived = !keep.is_empty();
+            if !arrived && deferred.is_empty() {
+                return None;
             }
+            keep.extend(pulling);
             if let Some(player) = player.as_ref() {
                 keep.extend(self.playing_masters(player));
             }
-            crate::hub_catalog::trim(&self.audio_cache(), self.cache_bytes(), &keep);
-        }
+            if !arrived && deferred.iter().all(|path| keep.contains(path)) {
+                return None;
+            }
+            let remaining =
+                crate::hub_catalog::trim(&self.audio_cache(), self.cache_bytes(), &keep);
+            let unchanged = !arrived && remaining == *deferred;
+            *deferred = remaining;
+            (!deferred.is_empty()).then(|| crate::playback::trim_retry(previous_retry, unchanged))
+        };
         self.hub_cache.prune_missing(&self.audio_cache());
+        retry
     }
 
     /// Hands the player a master fetched for it, or why it could not be.
