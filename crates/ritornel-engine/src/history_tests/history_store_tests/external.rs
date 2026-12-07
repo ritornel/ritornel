@@ -2,6 +2,7 @@
 //! own, what a listen there records, and that a chain runs across them.
 
 use ritornel_contract::{HardwareKind, PlayedVia};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use super::*;
 
@@ -317,7 +318,8 @@ fn endpoint_names_one_player_only_when_it_is_a_player() {
                 method: "test.service",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             |write| {
                 write.connection().execute(
                     "INSERT INTO history_endpoint (public_uuid, kind, name, rev)
@@ -368,7 +370,8 @@ fn endpoint_names_one_player_only_when_it_is_a_player() {
                 method: "test.refused",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             {
                 let sql = sql.clone();
                 move |write| {

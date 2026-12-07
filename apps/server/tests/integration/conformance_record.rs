@@ -576,11 +576,6 @@ async fn record_server_and_playback_events() -> RecordedFixture {
         server.rename("Conformance Hub Renamed").unwrap();
         let ev = next_event(&mut client).await;
         assert!(
-            matches!(ev, Event::Library(ref l) if l.library_revision == 2),
-            "unexpected library event after rename: {ev:?}"
-        );
-        let ev = next_event(&mut client).await;
-        assert!(
             matches!(ev, Event::Servers(ref s) if s.server.name == "Conformance Hub Renamed"),
             "unexpected servers event after rename: {ev:?}"
         );
@@ -640,7 +635,7 @@ async fn record_server_and_playback_events() -> RecordedFixture {
         contract_version: CONTRACT_VERSION,
         name: "server_and_playback_events".to_owned(),
         description: concat!(
-            "Real ritornel-server Servers, Library, Queue, and Playback event ",
+            "Real ritornel-server Servers, Queue, and Playback event ",
             "stream updating descriptor state and monotonic playback revisions.",
         )
         .to_owned(),

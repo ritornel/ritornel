@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use ritornel_contract::Confirmation;
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::proposal_tests::{GROUP, album, album_with};
 use crate::scan_tests::Rig;
@@ -455,7 +456,8 @@ fn the_ledger_is_not_rewritten_by_a_replace_or_withdrawn_by_another_answer() {
             command: None,
             client: None,
         };
-        let changed = rig.library.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+        let changed = rig.library.write(scoped, move |write| {
             write.connection().execute(sql, [])?;
             Ok(String::new())
         });
@@ -550,8 +552,9 @@ fn an_earlier_answer_is_undone_while_a_later_one_about_the_same_files_stands() {
             command: None,
             client: None,
         };
+        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
         rig.library
-            .write(request, |write| {
+            .write(scoped, |write| {
                 let conn = write.connection();
                 let (first_id, first_json): (i64, String) = conn.query_row(
                     "SELECT id, record FROM curation_decision
@@ -625,7 +628,8 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
                 method: "test.title",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             |write| {
                 let conn = write.connection();
                 let (id, raw): (i64, String) = conn.query_row(
@@ -777,7 +781,8 @@ fn a_yes_joins_two_releases_that_carry_edits_of_their_own_and_its_undo_parts_the
                 method: "test.edit",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             |write| {
                 write.connection().execute(
                     "INSERT INTO curation_decision
@@ -986,7 +991,8 @@ fn edit_each(rig: &Rig, kind: &'static str, field: &'static str, values: &'stati
                 method: "test.edit",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 let table = if kind == "release" {
                     "release"
@@ -1407,8 +1413,9 @@ fn two_albums_kept_apart_are_never_joined_and_the_no_is_undone() {
 fn two_releases_of_a_group_chosen_for_both_are_not_kept_apart() {
     let rig = album();
     let (main, bonus) = release_ids(&rig);
+    let scoped = command(1).scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
     rig.library
-        .write(command(1), |write| {
+        .write(scoped, |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -2281,7 +2288,8 @@ fn confirmation_batch_dependencies_do_not_depend_on_request_order() {
                     method: "test.mainAlbumValue",
                     command: None,
                     client: None,
-                },
+                }
+                .scoped(WriteScope::Arbitrary, InvalidationSet::NONE),
                 move |write| {
                     let conn = write.connection();
                     let rev_id: i64 = conn.query_row(
@@ -2477,7 +2485,8 @@ fn locate_follows_entity_successor_to_canonical_row() {
                 method: "test.expand",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 conn.execute(

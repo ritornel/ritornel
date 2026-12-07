@@ -18,6 +18,7 @@ use crate::renderer::{
     End, Event, FileFacts, Progress, RenderError, Renderer, ReplayGain, TrackMeta,
 };
 use crate::testing::StopOnDrop;
+use ritornel_store::{InvalidationSet, WriteScope};
 
 /// A track of which nothing is known: a renderer that decodes asks nothing.
 const NO_META: TrackMeta = TrackMeta {
@@ -1696,8 +1697,12 @@ impl Pipeline {
             .zip(&album)
             .map(|(item, track)| (*item, facts(&root.join(track.file))))
             .collect();
+        let scoped = request("test.facts").scoped(
+            WriteScope::ItemsOnly,
+            InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+        );
         library
-            .write(request("test.facts"), move |write| {
+            .write(scoped, move |write| {
                 for (item, facts) in &read {
                     write.connection().execute(
                         "UPDATE source_item SET size_bytes = ?1, mtime_ms = ?2 WHERE id = ?3",

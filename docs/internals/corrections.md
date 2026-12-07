@@ -145,7 +145,7 @@ For a file and a field, the values in force are those of the newest answer that 
 
 `curation.answers` lists the answers, newest first, a page at a time (`limit`, 50 by default and 500 at most, and `before`, the `next` the last page gave): what each said, the album's title as it was shown, how many files it put values on, and which undo undid it. `curation.answer` opens one to what it rested on and said, read back from `curation_decision.record` as it was kept: the album said yes to and those it was chosen among, each disc with when its reply came, each layout of them with how it was found, the values it put on each file, named as the file is now, and for a withdrawal of an answer that rested on others, the answers it was undone with. `ritornelctl corrections confirm <proposal>... [--candidate <release group>] [--fingerprint <f>]` confirms each proposal as it is when it runs or, for one, as the fingerprint `show` printed says; `undo <answer>...` undoes them and names first the answers that rested on them and went with them, `preview --undo <answer>...` shows what an undo would do, `answers [--before <answer>] [--limit <n>]` pages the ledger, and `answer <answer>` opens one.
 
-An answer that moved nothing shown says so (`Write::changes_nothing_shown`), and its commit sends no `library` or `list` event.
+Recording a curation decision declares `CurationOnly` and an empty invalidation set. The subsequent projection reports the visible changes.
 
 ## Decisions
 

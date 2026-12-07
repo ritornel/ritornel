@@ -18,6 +18,7 @@ use ritornel_contract::{DeviceDelivery, DeviceDeliveryCount, DevicePlay, DeviceP
 use ritornel_device::mounted::folded;
 use ritornel_device::{ClockPair, DeviceDriver, PlayLine};
 use ritornel_domain::history::{self as derive, PlayRule, TimeZonePeriod};
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use unicode_normalization::UnicodeNormalization;
 
@@ -1095,7 +1096,8 @@ impl crate::History<'_> {
                 method: INGEST_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 let mut before = None;
                 let mut all = Vec::new();
@@ -1147,7 +1149,8 @@ impl crate::History<'_> {
                 method: INGEST_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 to_ingest.store_baseline(write)?;
                 Ok(String::new())

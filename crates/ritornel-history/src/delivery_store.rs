@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 
 use ritornel_domain::history::{
@@ -1118,9 +1119,9 @@ impl crate::History<'_> {
                 method: DELIVERY_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
-                write.mark_non_catalog();
                 let connection = write.connection();
                 // Never plan from plays a rebuild has half derived.
                 let whole = HistorySnapshotToken::take(connection)?;
@@ -1236,9 +1237,9 @@ impl crate::History<'_> {
                 method: DELIVERY_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
-                write.mark_non_catalog();
                 let connection = write.connection();
                 let whole = HistorySnapshotToken::take(connection)?;
                 let (endpoint, _) = endpoint_of(connection, account)?;
@@ -1362,9 +1363,9 @@ impl crate::History<'_> {
                 method: DELIVERY_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
-                write.mark_non_catalog();
                 let connection = write.connection();
                 for (delivery, outcome) in &settled {
                     let (state, accepted, code, detail, next): Columns<'_> = match outcome {
@@ -1434,9 +1435,9 @@ impl crate::History<'_> {
                 method: DELIVERY_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             |write| {
-                write.mark_non_catalog();
                 write.connection().execute(
                     "UPDATE history_delivery
                      SET state = 'unknown', detail = 'the server stopped while it was being sent',
@@ -1486,10 +1487,10 @@ impl crate::History<'_> {
                 method: DELIVERY_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             cancel,
             move |write| {
-                write.mark_non_catalog();
                 let connection = write.connection();
                 let mut again = 0;
                 for (delivery, rechecked) in found(connection)? {
@@ -2400,7 +2401,8 @@ impl crate::History<'_> {
                     method: DELIVERY_METHOD,
                     command: None,
                     client: None,
-                },
+                }
+                .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
                 |write| {
                     let connection = write.connection();
                     let mut update = connection.prepare_cached(
@@ -2466,7 +2468,8 @@ impl crate::History<'_> {
                 method: DELIVERY_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             cancel,
             move |write| {
                 // Never reconcile against plays a rebuild has half derived:

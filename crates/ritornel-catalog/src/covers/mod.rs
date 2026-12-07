@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ritornel_contract::{DominantColor, IMAGE_SIZES, Id};
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::Connection;
 
 use crate::{Catalog, Error, ServerStore};
@@ -495,7 +496,8 @@ impl Catalog {
             command: None,
             client: None,
         };
-        match self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        match self.write(scoped, move |write| {
             let changed = write.connection().execute(
                 "UPDATE image SET dominant_color = (?2 << 8) | ?3, rev = ?4
                  WHERE public_uuid = ?1 AND dominant_color IS NULL",
@@ -504,8 +506,6 @@ impl Catalog {
             if changed == 0 {
                 return Err(Error::Unchanged);
             }
-            write.mark_non_catalog();
-            write.changes_nothing_shown();
             Ok(String::new())
         }) {
             Ok(_) | Err(Error::Unchanged | Error::NotTheHub { .. }) => Ok(()),

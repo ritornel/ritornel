@@ -6,6 +6,7 @@ use std::path::Path;
 
 use ritornel_contract::{DiscsParams, LayoutMethod};
 use ritornel_domain::layout::Toc;
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::scan_tests::Rig;
 use crate::testing::cd_wav;
@@ -459,7 +460,8 @@ fn a_kept_sidecar_revision_is_not_replaced_by_its_id_or_its_bytes() {
             command: None,
             client: None,
         };
-        let replaced = rig.library.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+        let replaced = rig.library.write(scoped, move |write| {
             write.connection().execute(sql, [])?;
             Ok(String::new())
         });
@@ -566,7 +568,8 @@ fn a_reply_is_kept_once_and_a_different_one_after_it() {
             method: "test",
             command: None,
             client: None,
-        },
+        }
+        .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
         |write| {
             write
                 .connection()
@@ -589,7 +592,8 @@ fn a_reply_is_kept_once_and_a_different_one_after_it() {
                 method: "test",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute(sql, [])?;
                 Ok(String::new())

@@ -1973,6 +1973,7 @@ mod tests {
     #[test]
     fn backup_waits_for_paired_eject_writes_under_writing_both() {
         use ritornel_engine::{Command, Fingerprint, LibraryStore, WriteRequest};
+        use ritornel_store::{InvalidationSet, WriteScope};
 
         let req = |method: &'static str| WriteRequest {
             method,
@@ -1996,8 +1997,9 @@ mod tests {
         .unwrap();
         server.claim_library(library.library_id()).unwrap();
         let target_id = Id::from_bytes([0x99; 16]);
+        let scoped = req("test.target").scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
         library
-            .write(req("test.target"), move |write| {
+            .write(scoped, move |write| {
                 write.connection().execute(
                     "INSERT INTO device
                        (public_uuid, kind, family, removable, name, setup, format_json, id3v1,

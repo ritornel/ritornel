@@ -137,9 +137,10 @@ pub use ritornel_history::{
 pub use ritornel_store::{
     BackupFailed, BackupTaken, Changed, Client, Clock, Command, CommitHook, Committed, Entropy,
     Error, Fingerprint, HubLink, InvalidationSet, Job, JobCancel, JobState, JobStop, LibraryMeta,
-    LinkSession, NewJob, OsEntropy, PlaceCheck, Progress, Role, SQLITE_VERSION, ScrobblingPlace,
-    SelectSpec, ServerIdentity, ServiceKey, ServiceSession, SessionToken, SettingChange, Signer,
-    SubjectKind, SystemClock, WriteRequest, Written, new_id, step_command, verify_signature,
+    LinkSession, NewJob, OsEntropy, PlaceCheck, Progress, Role, SQLITE_VERSION, ScopedWriteRequest,
+    ScrobblingPlace, SelectSpec, ServerIdentity, ServiceKey, ServiceSession, SessionToken,
+    SettingChange, Signer, SubjectKind, SystemClock, WriteRequest, WriteScope, Written, new_id,
+    step_command, verify_signature,
 };
 pub use scan::{ScanRun, ScanSettings, run_scan, scan_summary};
 pub use scan_store::{SIDECARS_METHOD, Source};

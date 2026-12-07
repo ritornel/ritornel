@@ -18,6 +18,7 @@ use super::{
     paint, request, title,
 };
 use crate::{LibraryStore, ServerStore};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 /// One record, as written here.
 struct Record {
@@ -358,7 +359,11 @@ pub fn seed_showcase(
         invented.covers += 1;
         invented.cover_bytes += painted.bytes;
     }
-    let written = library.write(request("invent.showcase"), move |write| {
+    let scoped = request("invent.showcase").scoped(
+        WriteScope::Arbitrary,
+        InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+    );
+    let written = library.write(scoped, move |write| {
         // Keys and IDs of their own, apart from any drawn library's.
         let mut rows = Rows::start(write, 0x5ca1_ab1e, now_ms)?;
         let mut statements = Statements::new(write.connection())?;

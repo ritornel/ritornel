@@ -2,6 +2,7 @@
 //! satellite the one `hub_link` row, and on a hub a session for each
 //! satellite. See "Hub and satellites" in docs/internals/linking.md.
 
+use crate::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use ritornel_contract::{PermissionSet, TokenRole};
@@ -520,7 +521,8 @@ impl LibraryStore {
                 method: REGISTER_METHOD,
                 command: None,
                 client,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 let (connection, rev) = (write.connection(), write.rev());
                 connection.execute(

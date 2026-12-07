@@ -18,6 +18,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
@@ -540,7 +541,8 @@ impl Catalog {
         }
 
         let (name, hub) = (name.to_owned(), self.hub());
-        self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
+        self.write(scoped, move |write| {
             let (connection, rev) = (write.connection(), write.rev());
             let mut changed = false;
             let folder_id: i64 = match connection
@@ -634,6 +636,7 @@ impl Catalog {
                 // column; advance both watermarks when caught up so list
                 // `catalogRevision` observes the updated portrait.
                 write.advance_catalog_and_projection();
+                write.touch(InvalidationSet::PORTRAITS);
             }
             Ok(receipt(&counts, rev))
         })

@@ -8,6 +8,7 @@ use crate::{
     Client, Command, Entropy, Fingerprint, LibraryStore, OsEntropy, ServerStore, SubjectKind,
     WriteRequest,
 };
+use ritornel_store::{InvalidationSet, WriteScope};
 
 pub(crate) const NOW: i64 = 1_794_744_000_000;
 
@@ -73,9 +74,12 @@ pub(crate) fn tamper(store: &LibraryStore, sql: &str) {
         client: None,
     };
     store
-        .write(request, move |write| {
-            write.connection().execute_batch(&sql)?;
-            Ok(String::new())
-        })
+        .write(
+            request.scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                write.connection().execute_batch(&sql)?;
+                Ok(String::new())
+            },
+        )
         .unwrap();
 }

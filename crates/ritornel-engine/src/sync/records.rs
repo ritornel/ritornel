@@ -14,6 +14,7 @@ use ritornel_contract::{
 use ritornel_device::{
     Expected, Object, ObjectKey, ObjectKeyKind, PlaySource, Signature, Token, VolumeIdentity,
 };
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -919,7 +920,8 @@ impl LibraryStore {
         if new.layout.trim().is_empty() {
             return Err(Error::Invalid("sync target layout cannot be empty"));
         }
-        self.write(asked, move |write| {
+        let scoped = asked.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        self.write(scoped, move |write| {
             let id = write.new_id()?;
             let player = new.kind == DeviceKind::Portable;
             let layout = new.layout.trim();
@@ -960,7 +962,8 @@ impl LibraryStore {
         target: Id,
         changes: TargetChanges,
     ) -> Result<Written, Error> {
-        self.write(asked, move |write| {
+        let scoped = asked.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        self.write(scoped, move |write| {
             let connection = write.connection();
             let row = used_row(connection, target)?;
             if let Some(expected) = changes.expected_rules_revision {
@@ -1024,7 +1027,6 @@ impl LibraryStore {
             if let Some(scrobble) = &changes.scrobble_plays {
                 set("scrobble_plays", scrobble)?;
             }
-            let mut rederived = false;
             if let Some(log_clock) = &changes.log_clock {
                 let (prev_clock, endpoint): (Option<String>, Option<i64>) = connection.query_row(
                     "SELECT log_clock, endpoint_id FROM device WHERE id = ?1",
@@ -1036,7 +1038,7 @@ impl LibraryStore {
                 if let Some(endpoint) = endpoint
                     && prev_clock.as_deref() != Some(next_clock.as_str())
                 {
-                    rederived = ritornel_history::rederive_endpoint_plays(write, endpoint)?;
+                    ritornel_history::rederive_endpoint_plays(write, endpoint)?;
                 }
             }
             if let Some(days) = &changes.remind_after_days {
@@ -1051,9 +1053,6 @@ impl LibraryStore {
                 )?;
             }
             connection.execute("UPDATE device SET rev = ?2 WHERE id = ?1", [row, rev])?;
-            if !rederived {
-                write.changes_nothing_shown();
-            }
             Ok(target.to_string())
         })
     }
@@ -1067,7 +1066,8 @@ impl LibraryStore {
         name: Option<String>,
         identity: NewIdentity,
     ) -> Result<Written, Error> {
-        self.write(asked, move |write| {
+        let scoped = asked.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        self.write(scoped, move |write| {
             let connection = write.connection();
             let row = used_row(connection, target)?;
             let removable: bool = connection.query_row(
@@ -1992,7 +1992,8 @@ impl LibraryStore {
     /// Ends a target: its epoch and the records of its files. What it
     /// played, its logs and its runs stay. The result is its ID.
     pub fn forget_sync_target(&self, asked: WriteRequest, target: Id) -> Result<Written, Error> {
-        self.write(asked, move |write| {
+        let scoped = asked.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        self.write(scoped, move |write| {
             let connection = write.connection();
             let row = used_row(connection, target)?;
             end_epoch(write, row, "forgotten")?;
@@ -2075,7 +2076,8 @@ impl LibraryStore {
             return Ok(None);
         }
         let (skips, cleared) = (skips.to_vec(), cleared_actions.to_vec());
-        let written = self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let written = self.write(scoped, move |write| {
             let db = write.connection();
             let row = used_row(db, target)?;
             let mut del = db.prepare_cached(
@@ -2167,7 +2169,8 @@ impl LibraryStore {
                 method,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 body(write)?;
                 Ok(String::new())

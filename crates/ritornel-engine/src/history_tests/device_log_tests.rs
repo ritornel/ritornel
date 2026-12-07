@@ -9,6 +9,7 @@ use ritornel_device::ClockPair;
 use ritornel_device_rockbox::RockboxDriver;
 use ritornel_domain::history::PlayRule;
 use ritornel_history::hold_sending;
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::types::ValueRef;
 
 use ritornel_playback::test_helpers::{ALBUM, Track};
@@ -92,8 +93,9 @@ fn line(at_ms: i64, position_ms: i64, path: &str) -> String {
 
 impl Rig {
     fn sql(&self, sql: String) {
+        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         self.library
-            .write(request(), move |write| {
+            .write(scoped, move |write| {
                 write.connection().execute_batch(&sql)?;
                 Ok(String::new())
             })
@@ -984,8 +986,9 @@ fn the_settings_and_the_window_are_asked_again_when_a_play_is_sent() {
 #[test]
 fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() {
     let restore = |at: &Rig| {
+        let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
         at.library
-            .write(request(), move |write| {
+            .write(scoped, move |write| {
                 hold_sending(write.connection(), T0)?;
                 Ok(String::new())
             })
@@ -1003,7 +1006,9 @@ fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() 
     assert_eq!(at.plan(), 2);
     assert!(at.due().is_empty(), "held until an import");
     at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
-    assert!(at.library.history().release_hold(at.account).unwrap());
+    super::assert_non_catalog_commit(&at.library, InvalidationSet::STATS, || {
+        assert!(at.library.history().release_hold(at.account).unwrap());
+    });
     let sent: Vec<String> = at.due().into_iter().map(|due| due.title).collect();
     assert_eq!(sent, ["Lanternfish"]);
     assert_eq!(at.plays().len(), 2);
@@ -1125,8 +1130,9 @@ fn a_play_sent_once_is_not_sent_again_at_a_second_that_has_gone_out_of_bounds() 
 #[test]
 fn a_play_set_aside_is_not_said_to_be_on_its_way_and_a_merged_records_cover_is_shown() {
     let exclude = |at: &Rig| {
+        let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
         at.library
-            .write(request(), |write| {
+            .write(scoped, |write| {
                 let line: i64 = write.connection().query_row(
                     "SELECT id FROM history_observation WHERE kind = 'device_log'",
                     [],
@@ -1290,8 +1296,9 @@ fn a_zone_set_later_dates_the_plays_again_and_a_correction_moves_one_by_its_inst
             .unwrap();
         // What a rebuild and a scan find is the same.
         at.stands();
+        let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
         at.library
-            .write(request(), |write| {
+            .write(scoped, |write| {
                 ritornel_history::test_helpers::rebind(write)?;
                 Ok(String::new())
             })
@@ -1764,8 +1771,9 @@ fn single_overlapping_lifetime_matches_even_with_wrong_clock_and_redates_on_cloc
     assert_eq!(at.plan(), 0);
     at.stands();
 
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
     at.library
-        .write(request(), |write| {
+        .write(scoped, |write| {
             write
                 .connection()
                 .execute("UPDATE device SET log_clock = 'utc' WHERE id = 1", [])?;
@@ -2152,8 +2160,9 @@ fn sql_vs_domain_scrobble_eligibility_parity() {
     // 4) Excluded device_wall play
     let excl_obs = at.read(&line(T0 - 30 * MINUTE, 240_000, LANTERN)).lines;
     assert_eq!(excl_obs, 1);
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
     at.library
-        .write(request(), |write| {
+        .write(scoped, |write| {
             let obs_id: i64 = write.connection().query_row(
                 "SELECT id FROM history_observation ORDER BY id DESC LIMIT 1",
                 [],
@@ -2591,8 +2600,9 @@ fn delivery_store_fails_closed_while_history_rebuild_pending() {
         .unwrap();
     at.read(&line(T0 - 30 * MINUTE, 240_000, LANTERN));
 
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
     at.library
-        .write(request(), |write| {
+        .write(scoped, |write| {
             hold_sending(write.connection(), T0)?;
             write
                 .connection()
@@ -2896,8 +2906,9 @@ fn echo_pinned_primary_with_overridden_recording_merged_onto_another_line_regrou
 
     // Merge recording X (992) into recording B via entity_successor at write.rev(),
     // and trigger catalog_changed(None): line 1 must regroup onto B before applying C.
+    let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     at.library
-        .write(request(), move |write| {
+        .write(scoped, move |write| {
             write.connection().execute(
                 "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
                  VALUES (992, 'recording', ?1, ?2)",
@@ -2913,4 +2924,51 @@ fn echo_pinned_primary_with_overridden_recording_merged_onto_another_line_regrou
         ["990"]
     );
     at.stands();
+}
+
+#[test]
+fn write_scope_for_log_reads() {
+    let at = rig();
+    let log = line(T0 - HOUR, 240_000, KITES);
+    for touched in [crate::InvalidationSet::STATS, crate::InvalidationSet::NONE] {
+        super::assert_non_catalog_commit(&at.library, touched, || {
+            at.read(&log);
+        });
+    }
+}
+
+#[test]
+fn write_scope_for_delivery_queue() {
+    let at = rig();
+    at.read(&line(T0 - HOUR, 240_000, KITES));
+    super::assert_non_catalog_commit(&at.library, crate::InvalidationSet::NONE, || {
+        assert_eq!(at.plan(), 1);
+    });
+}
+
+#[test]
+fn log_clock_invalidates_stats_only_when_plays_are_rederived() {
+    use crate::sync::TargetChanges;
+    use ritornel_contract::DeviceLogClock;
+
+    let at = rig();
+    let set_clock = |clock| {
+        at.library
+            .change_sync_target(
+                request(),
+                at.target,
+                TargetChanges {
+                    log_clock: Some(clock),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    super::assert_non_catalog_commit(&at.library, InvalidationSet::NONE, || {
+        set_clock(DeviceLogClock::Utc);
+    });
+    at.read(&line(T0 - HOUR, 240_000, KITES));
+    super::assert_non_catalog_commit(&at.library, InvalidationSet::STATS, || {
+        set_clock(DeviceLogClock::Local);
+    });
 }

@@ -9,6 +9,7 @@ use ritornel_history::test_helpers::{
     rebuild_history_by,
 };
 use ritornel_source::{Batch, Identifiers, ImportRecord, Love, Span, TrackText};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use ritornel_playback::test_helpers::{ALBUM, Track};
 
@@ -515,7 +516,8 @@ fn a_full_read_never_leaves_fewer_counted_than_the_source_lists() {
                 method: "test.exclude",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 ritornel_history::test_helpers::exclude(
                     write,
@@ -780,7 +782,8 @@ impl Rig {
                     method: "test.force",
                     command: None,
                     client: None,
-                },
+                }
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
                 move |write| {
                     let connection = write.connection();
                     let item: i64 = connection.query_row(
@@ -940,7 +943,8 @@ fn a_recording_the_owner_excluded_is_never_bound_even_through_a_merge() {
                 method: "test.exclude",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let connection = write.connection();
                 let kept: i64 = connection.query_row(
@@ -1020,7 +1024,11 @@ impl Rig {
                     method: "test.match",
                     command: None,
                     client: None,
-                },
+                }
+                .scoped(
+                    WriteScope::NonCatalog,
+                    InvalidationSet::STATS | InvalidationSet::RATINGS,
+                ),
                 move |write| Ok(match_account_in_write(write, account)?.to_string()),
             )
             .unwrap()
@@ -1035,7 +1043,8 @@ impl Rig {
                     method: "test.exec",
                     command: None,
                     client: None,
-                },
+                }
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
                 move |write| {
                     let connection = write.connection();
                     let mut rest = sql;
@@ -1353,7 +1362,11 @@ fn the_matcher_never_writes_over_the_owners_binding() {
                 method: "test.match",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(
+                WriteScope::NonCatalog,
+                InvalidationSet::STATS | InvalidationSet::RATINGS,
+            ),
             move |write| Ok(match_subjects_in_write(write, &[item])?.to_string()),
         )
         .unwrap();
@@ -1907,7 +1920,8 @@ fn a_stored_stream_and_a_runs_rows_are_never_changed_or_removed() {
                 method: "test.tamper",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute(sql, [])?;
                 Ok(String::new())
@@ -1990,7 +2004,8 @@ fn the_owners_binding_of_a_track_is_never_judged_again() {
                 method: "test.own",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 let connection = write.connection();
                 let item: i64 = connection.query_row(
@@ -2599,7 +2614,8 @@ fn full_reads_refuse_until_plays_are_whole_as_exports_do() {
                 method: "test.pending",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 write
                     .connection()
@@ -2639,7 +2655,8 @@ fn scrobbles_are_neither_planned_nor_taken_while_plays_rebuild() {
                     method: "test.pending",
                     command: None,
                     client: None,
-                },
+                }
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
                 move |write| {
                     write
                         .connection()

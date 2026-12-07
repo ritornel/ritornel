@@ -256,12 +256,6 @@ async fn recorded_server_and_playback_events_update_descriptor_and_held_state() 
                     "Client descriptor tracks live Event::Servers role changes"
                 );
 
-                let ev_lib = next_event(&mut client).await;
-                assert!(matches!(
-                    &ev_lib,
-                    Event::Library(lib) if lib.library_revision == 2 && lib.changed.len() == 4
-                ));
-
                 let ev2 = next_event(&mut client).await;
                 assert!(matches!(
                     &ev2,

@@ -6,6 +6,7 @@ use ritornel_contract::{
     SyncActionKind as Kind, SyncActionReason as Reason,
 };
 use ritornel_device::{Digest, Expected, ObjectKey, ObjectKeyKind, PlaySource, Signature, Token};
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::params;
 
 use crate::Clock;
@@ -565,8 +566,9 @@ impl Rig {
         let recording_row = self.recording_row;
         let appearance = self.appearance;
         let provider_key = provider_key.to_owned();
+        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         self.library
-            .write(request(), move |write| {
+            .write(scoped, move |write| {
                 let db = write.connection();
                 let (src_inst, asset_id): (i64, i64) = db.query_row(
                     "SELECT si.source_instance_id, sr.audio_asset_id
@@ -937,9 +939,10 @@ fn unheart_refreshes_rebound_predecessor_recording_and_advances_history_input_re
     // 3. Rebind predecessor item A to a different recording (`second_rec`) and
     //    sync derived history so `second_rec` starts loved from item A's heart.
     let item_a = at.item;
+    let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     let second_rec: i64 = at
         .library
-        .write(request(), move |write| {
+        .write(scoped, move |write| {
             let conn = write.connection();
             let rec: i64 = conn.query_row(
                 "SELECT recording_id FROM placement WHERE source_item_id = ?1",
@@ -1525,8 +1528,9 @@ fn unhearting_one_appearance_does_not_clear_love_on_separate_removed_appearance_
     // modelling an album appearance + a separate compilation appearance of the
     // same song.
     let (recording_row, first_item, second_item) = (at.recording_row, at.item, at.second_item);
+    let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     at.library
-        .write(request(), move |write| {
+        .write(scoped, move |write| {
             let db = write.connection();
             let second_rec: i64 = db.query_row(
                 "SELECT recording_id FROM placement
@@ -1565,8 +1569,9 @@ fn unhearting_one_appearance_does_not_clear_love_on_separate_removed_appearance_
     assert_eq!(loved.loves, 2);
 
     // Remove the second appearance from the device (`end_reason = 'removed'`).
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
     at.library
-        .write(request(), move |write| {
+        .write(scoped, move |write| {
             write.connection().execute(
                 "UPDATE device_object SET ended_at_ms = ?2, end_reason = 'removed', rev = ?3
                  WHERE id = ?1",
@@ -1644,7 +1649,8 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
         .unwrap();
 
     // 1. Snapshot naming a wrong object_key for device_object_id is rejected.
-    let bad_key = at.library.write(request(), move |write| {
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+    let bad_key = at.library.write(scoped, move |write| {
         write.connection().execute(
             "INSERT INTO device_counter_snapshot
                (endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
@@ -1658,7 +1664,8 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
 
     // 2. The observation and its device object must name the same source item.
     let wrong_source_item = at.second_item;
-    let bad_source = at.library.write(request(), move |write| {
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::STATS);
+    let bad_source = at.library.write(scoped, move |write| {
         let connection = write.connection();
         connection.execute(
             "INSERT INTO history_observation
@@ -1949,8 +1956,9 @@ fn previous_snapshot_scopes_by_device_object_across_epochs() {
     // End the first device_object and insert a fresh device_object in a new
     // epoch reusing the exact same object_key without seeding a snapshot.
     at.clock.set(T0 + 2 * HOUR);
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
     at.library
-        .write(request(), move |write| {
+        .write(scoped, move |write| {
             let db = write.connection();
             let (epoch1, epoch_num): (i64, i64) = db.query_row(
                 "SELECT o.epoch_id, e.number FROM device_object o
@@ -2102,8 +2110,9 @@ fn undated_counter_set_recording_windows_on_rebind() {
         )),
         0
     );
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
     at.library
-        .write(request(), move |write| {
+        .write(scoped, move |write| {
             ritornel_history::test_helpers::rebind(write)?;
             Ok(String::new())
         })
@@ -2206,8 +2215,9 @@ fn removed_object_does_not_widen_not_before_ms_for_readded_object() {
     // Remove the object at T0 + HOUR, then re-add the same object key at
     // T0 + 2 * HOUR with read_plays still off (no snapshot seeded on either).
     at.clock.set(T0 + HOUR);
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
     at.library
-        .write(request(), move |write| {
+        .write(scoped, move |write| {
             write.connection().execute(
                 "UPDATE device_object SET ended_at_ms = ?2, end_reason = 'removed', rev = ?3
                  WHERE id = ?1",
@@ -2261,8 +2271,9 @@ fn missing_object_does_not_leak_snapshot_or_window_to_readded_object() {
     // Close the first object as absent ('missing') at T0 + 2h, then re-add the
     // same object key independently at T0 + 3h without seeding a snapshot.
     at.clock.set(T0 + 2 * HOUR);
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
     at.library
-        .write(request(), move |write| {
+        .write(scoped, move |write| {
             let db = write.connection();
             db.execute(
                 "UPDATE device_object SET ended_at_ms = ?2, end_reason = 'missing', rev = ?3
@@ -2353,4 +2364,47 @@ fn retagged_away_key_readded_independently_starts_fresh_window() {
         (not_before_ms, not_after_ms),
         (T0 + 2 * HOUR, T0 + 3 * HOUR)
     );
+}
+
+#[test]
+fn write_scope_for_sync_target() {
+    let at = rig();
+    super::assert_non_catalog_commit(&at.library, crate::InvalidationSet::NONE, || {
+        add_zune_target(&at.library, "SECOND-DEVICE");
+    });
+}
+
+#[test]
+fn write_scope_for_sync_object_closure() {
+    let at = rig();
+    let object = at.sync_add(1, true, 1, [0xaa; 32]);
+    super::assert_non_catalog_commit(&at.library, crate::InvalidationSet::NONE, || {
+        let closing = crate::sync::Closing {
+            object,
+            reason: crate::sync::EndReason::Missing,
+        };
+        at.library.sync_close(at.target, vec![closing]).unwrap();
+    });
+}
+
+#[test]
+fn write_scope_for_counter_changes() {
+    use crate::InvalidationSet as Domains;
+
+    let at = rig();
+    at.sync_add(1, true, 1, [0xaa; 32]);
+    for (play_count, rating, touched) in [
+        (0, 0, Domains::NONE),
+        (1, 0, Domains::STATS),
+        (1, TEST_HEART_RATING, Domains::RATINGS),
+        (2, 0, Domains::STATS | Domains::RATINGS),
+    ] {
+        super::assert_non_catalog_commit(&at.library, touched, || {
+            at.ingest(&[CounterEntry {
+                object_key: ObjectKey::Persistent(1).to_storage(),
+                play_count,
+                rating,
+            }]);
+        });
+    }
 }

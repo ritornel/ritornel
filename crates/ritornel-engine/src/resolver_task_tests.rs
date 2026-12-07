@@ -1,6 +1,7 @@
 use ritornel_catalog::dry_run::DryRunParams;
 use ritornel_contract::ProposalId;
 use ritornel_domain::library::Kind;
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::scan_tests::Rig;
 use crate::testing::scan_on_disk;
@@ -12,6 +13,10 @@ fn req(method: &'static str) -> WriteRequest {
         command: None,
         client: None,
     }
+}
+
+fn decision_request(method: &'static str) -> ritornel_store::ScopedWriteRequest {
+    req(method).scoped(WriteScope::CurationOnly, InvalidationSet::NONE)
 }
 
 fn two_album_rig() -> (Rig, Id, Id) {
@@ -137,12 +142,8 @@ fn listen_only_write_does_not_stale_plan_while_catalog_write_does() {
     let plan = rig.library.plan().unwrap().unwrap();
 
     // Advance `rev` without advancing `catalog_revision` (like a listen write).
-    rig.library
-        .write(req("test.listenOnly"), |write| {
-            write.changes_nothing_shown();
-            Ok(String::new())
-        })
-        .unwrap();
+    let scoped = req("test.listenOnly").scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+    rig.library.write(scoped, |_| Ok(String::new())).unwrap();
     let wm_after_listen = rig.library.read(crate::resolver_task::watermarks).unwrap();
     assert!(wm_after_listen.rev > wm_after_listen.catalog_rev);
     assert!(rig.library.apply_plan(req("test.apply"), plan).is_ok());
@@ -163,10 +164,10 @@ fn listen_only_write_does_not_stale_plan_while_catalog_write_does() {
     );
     assert!(matches!(cut, Err(Error::FailPoint)));
     let plan = rig.library.plan().unwrap().unwrap();
+    let scoped = req("test.catalogBump").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
     rig.library
-        .write(req("test.catalogBump"), |write| {
+        .write(scoped, |write| {
             write.advance_catalog_revision();
-            write.changes_nothing_shown();
             Ok(String::new())
         })
         .unwrap();
@@ -178,12 +179,8 @@ fn listen_only_write_does_not_stale_plan_while_catalog_write_does() {
 fn listen_only_write_preserves_evidence_cache_and_bumps_revision() {
     let (rig, rel_a, _) = two_album_rig();
     let (rev_before, cache_before) = rig.library.evidence_snapshot().unwrap();
-    rig.library
-        .write(req("test.listenOnly"), |write| {
-            write.changes_nothing_shown();
-            Ok(String::new())
-        })
-        .unwrap();
+    let scoped = req("test.listenOnly").scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+    rig.library.write(scoped, |_| Ok(String::new())).unwrap();
     let (rev_after, cache_after) = rig.library.evidence_snapshot().unwrap();
     assert!(rev_after > rev_before);
     assert!(
@@ -372,8 +369,9 @@ fn seed_disc_replies_for_invented(store: &crate::LibraryStore, pairs: usize) {
         folder_tracks.len() >= 4,
         "expected lossless 44.1 kHz folders in invented library"
     );
+    let scoped = req("test.seedSidecars").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
     store
-        .write(req("test.seedSidecars"), move |write| {
+        .write(scoped, move |write| {
             let conn = write.connection();
             let rev = write.rev();
             for (src, folder, tracks) in folder_tracks {
@@ -415,7 +413,6 @@ fn seed_disc_replies_for_invented(store: &crate::LibraryStore, pairs: usize) {
                 )?;
             }
             write.advance_catalog_revision();
-            write.changes_nothing_shown();
             Ok(String::new())
         })
         .unwrap();
@@ -584,13 +581,13 @@ fn invented_library_rebuilds_facts_from_payload_and_projects_edits() {
     assert!(orig_facts > 100);
 
     // Rebuild the facts from the durable scan payloads.
+    let scoped = req("test.dropFacts").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
     store
-        .write(req("test.dropFacts"), |write| {
+        .write(scoped, |write| {
             write
                 .connection()
                 .execute("DELETE FROM source_item_facts", [])?;
             write.advance_catalog_revision();
-            write.changes_nothing_shown();
             Ok(String::new())
         })
         .unwrap();
@@ -717,7 +714,7 @@ fn concurrent_decline_during_projection_is_not_skipped() {
         })
         .to_string();
         store
-            .write(req("corrections.decline"), move |write| {
+            .write(decision_request("corrections.decline"), move |write| {
                 let id = write.new_id()?;
                 write.connection().execute(
                     "INSERT INTO curation_decision
@@ -726,8 +723,6 @@ fn concurrent_decline_during_projection_is_not_skipped() {
                      VALUES (?1, 'decline', 'actor', 'person', ?2, ?3, ?4)",
                     (id.as_bytes(), record, write.now_ms(), write.rev()),
                 )?;
-                write.mark_curation_only();
-                write.changes_nothing_shown();
                 Ok(String::new())
             })
             .unwrap();
@@ -908,8 +903,9 @@ fn replayed_confirm_preserves_original_catalog_revision() {
 fn catch_up_with_equal_watermarks_runs_when_versions_are_stale() {
     let (rig, _, _) = two_album_rig();
     // Force stale `identity.versions` while keeping watermarks equal.
+    let scoped = req("test.staleVersions").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
     rig.library
-        .write(req("test.staleVersions"), |write| {
+        .write(scoped, |write| {
             write.connection().execute(
                 "INSERT INTO library_setting (key, value_json, rev) VALUES (?1, ?2, ?3)
                  ON CONFLICT (key) DO UPDATE
@@ -920,7 +916,6 @@ fn catch_up_with_equal_watermarks_runs_when_versions_are_stale() {
                     write.rev(),
                 ),
             )?;
-            write.changes_nothing_shown();
             Ok(String::new())
         })
         .unwrap();
@@ -951,8 +946,9 @@ fn catch_up_restores_replay_gain_from_scan_payloads() {
     tags.save_to_path(rig.root().join("tagged.opus"), Default::default())
         .unwrap();
     rig.scan();
+    let scoped = req("test.dropFacts").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     rig.library
-        .write(req("test.dropFacts"), |write| {
+        .write(scoped, |write| {
             write
                 .connection()
                 .execute("DELETE FROM source_item_facts", [])?;
@@ -1005,13 +1001,12 @@ fn catch_up_restores_replay_gain_from_scan_payloads() {
 #[test]
 fn replay_gain_backfill_keeps_resolver_resident() {
     let (rig, release, _) = two_album_rig();
+    let scoped = req("test.clearGain").scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
     rig.library
-        .write(req("test.clearGain"), |write| {
+        .write(scoped, |write| {
             write
                 .connection()
                 .execute("UPDATE source_item_facts SET gain_read = 0", [])?;
-            write.mark_non_catalog();
-            write.changes_nothing_shown();
             Ok(String::new())
         })
         .unwrap();
@@ -1052,15 +1047,10 @@ fn non_catalog_writes_do_not_rehydrate_resident() {
     );
     let rehydrates_before = rig.library.resident_rehydrate_count();
 
-    // Simulate listen / non-catalog writes marked `mark_non_catalog`.
+    // Listen writes leave the resident catalog current.
     for _ in 0..3 {
-        rig.library
-            .write(req("history.ingest"), |w| {
-                w.mark_non_catalog();
-                w.changes_nothing_shown();
-                Ok(String::new())
-            })
-            .unwrap();
+        let scoped = req("history.ingest").scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        rig.library.write(scoped, |_| Ok(String::new())).unwrap();
     }
     assert!(
         rig.library
@@ -1080,15 +1070,12 @@ fn mark_missing_emits_catalog_invalidation() {
     use std::sync::{Arc, Mutex};
 
     let (mut rig, _, _) = two_album_rig();
-    let events: Arc<Mutex<Vec<(String, bool, crate::InvalidationSet)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&events);
     rig.library.on_commit(Arc::new(move |committed| {
-        seen.lock().unwrap().push((
-            committed.method.to_owned(),
-            committed.shown,
-            committed.touched,
-        ));
+        seen.lock()
+            .unwrap()
+            .push((committed.method, committed.touched));
     }));
 
     // Delete one scanned file from disk and rescan so `mark_missing` fires.
@@ -1097,10 +1084,8 @@ fn mark_missing_emits_catalog_invalidation() {
 
     let log = events.lock().unwrap();
     assert!(
-        log.iter().any(|(_, shown, touched)| {
-            *shown
-                && touched
-                    .contains(crate::InvalidationSet::MEMBERSHIP | crate::InvalidationSet::METADATA)
+        log.iter().any(|(_, touched)| {
+            touched.contains(crate::InvalidationSet::MEMBERSHIP | crate::InvalidationSet::METADATA)
         }),
         "expected mark_missing step to emit visible catalog invalidation, saw: {log:?}"
     );
@@ -1425,7 +1410,7 @@ fn projection_rebinding_plays_emits_stats_invalidation() {
     // on the bound play and emits `InvalidationSet::STATS`.
     let merge_id = Id::new_v7(65_000, [8; 10]);
     rig.library
-        .write(req("test.mergeRec"), move |write| {
+        .write(decision_request("test.mergeRec"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -1440,9 +1425,7 @@ fn projection_rebinding_plays_emits_stats_invalidation() {
                     write.rev(),
                 ),
             )?;
-            write.mark_curation_only();
             write.advance_catalog_revision();
-            write.changes_nothing_shown();
             Ok(String::new())
         })
         .unwrap();
@@ -1496,13 +1479,12 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
         }),
         client: None,
     };
+    // Reproduce the catalog fence migration 0016 gave every existing receipt.
+    let scoped = non_cat_req.scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
     let non_cat_written = rig
         .library
-        .write(non_cat_req, |w| {
-            // Migration 0016 stamped even a non-catalog command with its own revision.
+        .write(scoped, |w| {
             w.advance_catalog_revision();
-            w.mark_non_catalog();
-            w.changes_nothing_shown();
             Ok("{\"ok\":true}".to_owned())
         })
         .unwrap();
@@ -1527,14 +1509,14 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
     assert!(!before.is_empty());
     let history_rev = || rig.one("SELECT history_input_revision FROM library_meta");
     let before_history = history_rev();
+    let scoped = req("test.sim0016").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
     rig.library
-        .write(req("test.sim0016"), |w| {
+        .write(scoped, |w| {
             w.connection().execute(
                 "UPDATE library_meta SET catalog_revision = rev, projected_catalog_revision = 0
                  WHERE id = 1",
                 [],
             )?;
-            w.changes_nothing_shown();
             Ok(String::new())
         })
         .unwrap();
@@ -2343,7 +2325,7 @@ fn release_group_move_bulk_updates_live_retired_and_scrobble_placements() {
 
     // Move R1 from grp_1 to grp_2 via release_group_choice.
     rig.library
-        .write(req("curation.groupChoice"), move |write| {
+        .write(decision_request("curation.groupChoice"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -2373,14 +2355,15 @@ fn release_group_move_bulk_updates_live_retired_and_scrobble_placements() {
     }
 
     // Disagreement tie-break: live file wins and heals retired row on rebuild_display.
+    let scoped =
+        req("test.corruptRetiredGroup").scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
     rig.library
-        .write(req("test.corruptRetiredGroup"), move |write| {
+        .write(scoped, move |write| {
             let rev = write.rev();
             write.connection().execute(
                 "UPDATE placement SET release_group_id = ?1, rev = ?2 WHERE source_item_id = ?3",
                 (grp_1, rev, t1_id),
             )?;
-            write.changes_nothing_shown();
             Ok(String::new())
         })
         .unwrap();
@@ -2470,7 +2453,7 @@ fn recording_merge_survives_full_derived_wipe() {
     assert_ne!(rec_a, rec_b);
 
     store
-        .write(req("curation.mergeRec"), move |write| {
+        .write(decision_request("curation.mergeRec"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -2584,7 +2567,7 @@ fn release_merge_keeps_track_and_placements_consistent_across_second_copy() {
     assert_ne!(rel_a, rel_b);
 
     let merge_id = store
-        .write(req("curation.mergeRel"), move |write| {
+        .write(decision_request("curation.mergeRel"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -2657,17 +2640,20 @@ fn release_merge_keeps_track_and_placements_consistent_across_second_copy() {
 
     // Withdraw rel_a -> rel_b: X recovers rel_a and Y keeps rel_b.
     reopened
-        .write(req("curation.withdrawMergeRel"), move |write| {
-            write.connection().execute(
-                "INSERT INTO curation_decision
+        .write(
+            decision_request("curation.withdrawMergeRel"),
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record,
                     withdraws_id, decided_at_ms, rev)
                  VALUES (randomblob(16), 'withdraw', 'actor', 'person', '{}', ?1, ?2, ?3)",
-                (merge_id, write.now_ms(), write.rev()),
-            )?;
-            write.advance_catalog_revision();
-            Ok(String::new())
-        })
+                    (merge_id, write.now_ms(), write.rev()),
+                )?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            },
+        )
         .unwrap();
     assert!(reopened.catch_up_catalog_unbounded().unwrap().projected);
     let listed_rels: Vec<i64> = reopened
@@ -2708,7 +2694,7 @@ fn chained_release_merge_withdraw_preserves_unmerged_link() {
     let (rel_a, rel_b, rel_c) = (rel("A/01.flac"), rel("B/01.flac"), rel("C/01.flac"));
     let merge_ab = rig
         .library
-        .write(req("curation.mergeAB"), move |write| {
+        .write(decision_request("curation.mergeAB"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -2727,7 +2713,7 @@ fn chained_release_merge_withdraw_preserves_unmerged_link() {
         .parse::<i64>()
         .unwrap();
     rig.library
-        .write(req("curation.mergeBC"), move |write| {
+        .write(decision_request("curation.mergeBC"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -2744,7 +2730,7 @@ fn chained_release_merge_withdraw_preserves_unmerged_link() {
     assert!(rig.library.catch_up_catalog_unbounded().unwrap().projected);
 
     rig.library
-        .write(req("curation.withdrawAB"), move |write| {
+        .write(decision_request("curation.withdrawAB"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record,
@@ -2859,7 +2845,7 @@ fn all_retired_release_disagreement_heals_deterministically() {
     // Move rel_1 -> grp_2, retire both files, then set 01.flac to older rev with grp_1 and
     // 02.flac to newer rev with grp_2 so 02.flac (latest rev) must win even on warm DB.
     store
-        .write(req("curation.groupChoice"), move |write| {
+        .write(decision_request("curation.groupChoice"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -2884,8 +2870,10 @@ fn all_retired_release_disagreement_heals_deterministically() {
         )
         .unwrap();
     assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+    let scoped =
+        req("test.splitRetired").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     store
-        .write(req("test.splitRetired"), move |write| {
+        .write(scoped, move |write| {
             let rev = write.rev();
             write.connection().execute(
                 "UPDATE placement SET release_group_id = ?1, rev = ?2 WHERE source_item_id = ?3",
@@ -3004,7 +2992,7 @@ fn pending_release_group_choice_to_emptied_group_preserves_curation_across_wipe(
 
     // Save group_presentation on grp_2, then empty grp_2 by retiring 02.flac.
     store
-        .write(req("curation.pres"), move |write| {
+        .write(decision_request("curation.pres"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -3030,7 +3018,7 @@ fn pending_release_group_choice_to_emptied_group_preserves_curation_across_wipe(
 
     // Commit release_group_choice -> grp_2 without projecting, then wipe derived tables.
     store
-        .write(req("curation.movePending"), move |write| {
+        .write(decision_request("curation.movePending"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -3136,7 +3124,7 @@ fn reclaimed_release_preserves_standing_release_group_choice_across_wipe() {
     // Choose grp_b for rel_a, then retag 01.flac (same audio, no album) so rel_a empties
     // completely (no placement names rel_a) while entity_emptied_memory keeps 01.flac -> rel_a.
     store
-        .write(req("curation.chooseB"), move |write| {
+        .write(decision_request("curation.chooseB"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -3256,8 +3244,9 @@ fn standing_release_merge_on_reopen_keeps_track_and_placement_aligned() {
 
     // Seed an already-projected standing release merge (simulating migrated state):
     // entity_successor has rel_a -> rel_b while track and placement keep rel_a.
+    let scoped = req("test.seedMerge").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     store
-        .write(req("test.seedMerge"), move |write| {
+        .write(scoped, move |write| {
             let rev = write.rev();
             write.connection().execute(
                 "INSERT INTO curation_decision
@@ -3367,7 +3356,7 @@ fn merged_release_reopen_leaves_entity_emptied_memory_untouched() {
         .unwrap();
 
     store
-        .write(req("curation.mergeRel"), move |write| {
+        .write(decision_request("curation.mergeRel"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -3500,7 +3489,7 @@ fn disagreement_healing_updates_shown_releases_for_subsequent_move() {
     // Move rel_1 -> grp_2, retire 02.flac and retag 01.flac to albumless so rel_1 is
     // all-retired (only retired 02.flac keeps rel_1 in placement), then corrupt release to grp_1.
     store
-        .write(req("curation.groupChoice"), move |write| {
+        .write(decision_request("curation.groupChoice"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -3529,8 +3518,10 @@ fn disagreement_healing_updates_shown_releases_for_subsequent_move() {
     .unwrap();
     scan_on_disk(&server, &store, &source, 0xa2, 0xa3);
     let _ = t1_id;
+    let scoped =
+        req("test.corruptWarm").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     store
-        .write(req("test.corruptWarm"), move |write| {
+        .write(scoped, move |write| {
             let rev = write.rev();
             write.connection().execute(
                 "UPDATE release SET release_group_id = ?1, rev = ?2 WHERE id = ?3",
@@ -3548,7 +3539,7 @@ fn disagreement_healing_updates_shown_releases_for_subsequent_move() {
     // Without reopening: move rel_1 back to grp_1 and restore 01.flac tags so 01.flac reclaims
     // rel_1 back into grp_1. Because shown.releases was updated to grp_2, release updates too.
     reopened
-        .write(req("curation.chooseBack"), move |write| {
+        .write(decision_request("curation.chooseBack"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -3636,7 +3627,7 @@ fn reclaimed_group_preserves_presentation_across_wipe() {
         })
         .unwrap();
     store
-        .write(req("curation.pres"), move |write| {
+        .write(decision_request("curation.pres"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -3759,8 +3750,9 @@ fn merged_release_full_wipe_with_second_copy_leaves_entity_emptied_memory_untouc
         })
         .unwrap();
 
+    let scoped = req("curation.mergeRel").scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
     let merge_id: i64 = store
-        .write(req("curation.mergeRel"), move |write| {
+        .write(scoped, move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -3821,17 +3813,20 @@ fn merged_release_full_wipe_with_second_copy_leaves_entity_emptied_memory_untouc
 
     // Withdrawing the merge after full wipe restores rel_a/grp_a and clears emptied memory.
     reopened
-        .write(req("curation.withdrawMergeRel"), move |write| {
-            write.connection().execute(
-                "INSERT INTO curation_decision
+        .write(
+            decision_request("curation.withdrawMergeRel"),
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record,
                     withdraws_id, decided_at_ms, rev)
                  VALUES (randomblob(16), 'withdraw', 'actor', 'person', '{}', ?1, ?2, ?3)",
-                (merge_id, write.now_ms(), write.rev()),
-            )?;
-            write.advance_catalog_revision();
-            Ok(String::new())
-        })
+                    (merge_id, write.now_ms(), write.rev()),
+                )?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            },
+        )
         .unwrap();
     assert!(reopened.catch_up_catalog_unbounded().unwrap().projected);
     let (remaining_empty, rel_a_listed, grp_a_listed): (i64, i64, i64) = reopened
@@ -3929,8 +3924,9 @@ fn merged_recording_reopen_leaves_target_emptied_memory_untouched() {
         })
         .unwrap();
 
+    let scoped = req("curation.mergeRec").scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
     let merge_id: i64 = store
-        .write(req("curation.mergeRec"), move |write| {
+        .write(scoped, move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -3994,17 +3990,20 @@ fn merged_recording_reopen_leaves_target_emptied_memory_untouched() {
 
     // Withdrawing rec_a -> rec_b clears entity_successor while keeping rec_b's emptied memory.
     reopened
-        .write(req("curation.withdrawMergeRec"), move |write| {
-            write.connection().execute(
-                "INSERT INTO curation_decision
+        .write(
+            decision_request("curation.withdrawMergeRec"),
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record,
                     withdraws_id, decided_at_ms, rev)
                  VALUES (randomblob(16), 'withdraw', 'actor', 'person', '{}', ?1, ?2, ?3)",
-                (merge_id, write.now_ms(), write.rev()),
-            )?;
-            write.advance_catalog_revision();
-            Ok(String::new())
-        })
+                    (merge_id, write.now_ms(), write.rev()),
+                )?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            },
+        )
         .unwrap();
     assert!(reopened.catch_up_catalog_unbounded().unwrap().projected);
     let (succ_count, emptied_after_withdraw): (i64, Vec<(i64, i64)>) = reopened
@@ -4101,7 +4100,7 @@ fn merged_recording_reopen_before_retire_leaves_target_emptied_memory_clean() {
         .unwrap();
 
     store
-        .write(req("curation.mergeRec"), move |write| {
+        .write(decision_request("curation.mergeRec"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -4234,7 +4233,7 @@ fn merged_release_move_sibling_in_shared_group_keeps_emptied_memory_clean() {
 
         // Put C into G alongside A, then merge A -> B (B lives in grp_b, G stays live via C).
         store
-            .write(req("curation.joinG"), move |write| {
+            .write(decision_request("curation.joinG"), move |write| {
                 write.connection().execute(
                     "INSERT INTO curation_decision
                        (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -4248,7 +4247,7 @@ fn merged_release_move_sibling_in_shared_group_keeps_emptied_memory_clean() {
             .unwrap();
         assert!(store.catch_up_catalog_unbounded().unwrap().projected);
         store
-            .write(req("curation.mergeRel"), move |write| {
+            .write(decision_request("curation.mergeRel"), move |write| {
                 write.connection().execute(
                     "INSERT INTO curation_decision
                        (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -4271,7 +4270,7 @@ fn merged_release_move_sibling_in_shared_group_keeps_emptied_memory_clean() {
         let reopened =
             crate::LibraryStore::open(&db_path, server_id, clock.clone(), entropy.clone()).unwrap();
         reopened
-            .write(req("curation.moveCOut"), move |write| {
+            .write(decision_request("curation.moveCOut"), move |write| {
                 write.connection().execute(
                     "INSERT INTO curation_decision
                        (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -4383,8 +4382,9 @@ fn pending_release_merge_withdraw_across_full_wipe_boundary() {
         })
         .unwrap();
 
+    let scoped = req("curation.mergeRel").scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
     let merge_id: i64 = store
-        .write(req("curation.mergeRel"), move |write| {
+        .write(scoped, move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -4423,8 +4423,9 @@ fn pending_release_merge_withdraw_across_full_wipe_boundary() {
             Ok(ids)
         })
         .unwrap();
+    let scoped = req("curation.keepApart").scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
     store
-        .write(req("curation.keepApart"), move |write| {
+        .write(scoped, move |write| {
             let rec = serde_json::json!({
                 "about": "album",
                 "left": x_items,
@@ -4460,17 +4461,20 @@ fn pending_release_merge_withdraw_across_full_wipe_boundary() {
 
     // Commit withdraw without projecting, wipe derived tables, then catch up on reopen.
     store
-        .write(req("curation.withdrawMergeRel"), move |write| {
-            write.connection().execute(
-                "INSERT INTO curation_decision
+        .write(
+            decision_request("curation.withdrawMergeRel"),
+            move |write| {
+                write.connection().execute(
+                    "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record,
                     withdraws_id, decided_at_ms, rev)
                  VALUES (randomblob(16), 'withdraw', 'actor', 'person', '{}', ?1, ?2, ?3)",
-                (merge_id, write.now_ms(), write.rev()),
-            )?;
-            write.advance_catalog_revision();
-            Ok(String::new())
-        })
+                    (merge_id, write.now_ms(), write.rev()),
+                )?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            },
+        )
         .unwrap();
     store.close().unwrap();
 
@@ -4622,7 +4626,7 @@ fn merged_release_warm_reopen_disagreed_placement_respects_chosen_group() {
 
     // Put B in grp_g, merge A -> B, then corrupt B's placement row to grp_h (disagreed).
     store
-        .write(req("curation.chooseG"), move |write| {
+        .write(decision_request("curation.chooseG"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -4636,7 +4640,7 @@ fn merged_release_warm_reopen_disagreed_placement_respects_chosen_group() {
         .unwrap();
     assert!(store.catch_up_catalog_unbounded().unwrap().projected);
     store
-        .write(req("curation.mergeAB"), move |write| {
+        .write(decision_request("curation.mergeAB"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -4651,8 +4655,10 @@ fn merged_release_warm_reopen_disagreed_placement_respects_chosen_group() {
         })
         .unwrap();
     assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+    let scoped =
+        req("test.disagreePlacementB").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     store
-        .write(req("test.disagreePlacementB"), move |write| {
+        .write(scoped, move |write| {
             let rev = write.rev();
             write.connection().execute(
                 "UPDATE placement SET release_group_id = ?1, rev = ?2 WHERE source_item_id = ?3",
@@ -4676,7 +4682,7 @@ fn merged_release_warm_reopen_disagreed_placement_respects_chosen_group() {
         })
         .unwrap();
     reopened
-        .write(req("curation.moveBC"), move |write| {
+        .write(decision_request("curation.moveBC"), move |write| {
             let conn = write.connection();
             for (rel, grp) in [(rel_b, grp_h), (rel_c, grp_a)] {
                 conn.execute(
@@ -4803,7 +4809,7 @@ fn merged_release_cold_wipe_albumless_target_respects_chosen_group() {
 
     // Put B in grp_g, merge A -> B, make B's native file albumless so placement has no B row.
     store
-        .write(req("curation.chooseG"), move |write| {
+        .write(decision_request("curation.chooseG"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -4817,7 +4823,7 @@ fn merged_release_cold_wipe_albumless_target_respects_chosen_group() {
         .unwrap();
     assert!(store.catch_up_catalog_unbounded().unwrap().projected);
     store
-        .write(req("curation.mergeAB"), move |write| {
+        .write(decision_request("curation.mergeAB"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -4960,7 +4966,7 @@ fn cold_rebuild_preserves_albumless_retired_track_target_across_track_merge() {
     assert_ne!(rec_x, rec_y);
 
     store
-        .write(req("curation.mergeTrack"), move |write| {
+        .write(decision_request("curation.mergeTrack"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -5144,8 +5150,10 @@ fn cold_rebuild_with_scrobble_subject_preserves_albumless_track_target() {
             Ok(id)
         })
         .unwrap();
+    let scoped =
+        req("test.pinScrobble").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     store
-        .write(req("test.pinScrobble"), move |write| {
+        .write(scoped, move |write| {
             write.connection().execute(
                 "UPDATE placement SET by_user = 1 WHERE source_item_id = ?1",
                 [subj_item],
@@ -5162,7 +5170,7 @@ fn cold_rebuild_with_scrobble_subject_preserves_albumless_track_target() {
     .unwrap();
     scan_on_disk(&server, &store, &source, 0x20, 0x21);
     store
-        .write(req("curation.mergeTrack"), move |write| {
+        .write(decision_request("curation.mergeTrack"), move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)

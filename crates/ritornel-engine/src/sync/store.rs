@@ -27,6 +27,8 @@ use super::recover::{
     Found, Issued, IssuedKind, KnownRun, MarkerState, Settled, marker_state, settle,
 };
 use super::subset::{Rule, Unit, claim};
+use ritornel_store::{InvalidationSet, ScopedWriteRequest, WriteScope};
+
 use crate::library_store::Write;
 use crate::list::{ListError, row_tracks};
 use crate::transcode::{
@@ -1515,12 +1517,13 @@ pub struct SettledRun {
     pub conflicts: u64,
 }
 
-pub(super) fn request() -> WriteRequest {
+pub(super) fn request() -> ScopedWriteRequest {
     WriteRequest {
         method: SYNC_METHOD,
         command: None,
         client: None,
     }
+    .scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
 }
 
 /// A count or a length as SQLite holds it.

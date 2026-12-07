@@ -3,6 +3,7 @@
 //! "ReplayGain" in docs/internals/transcoding.md.
 
 use ritornel_domain::payload::{Payload, Tag};
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::{Catalog, Error, Id, WriteRequest};
@@ -141,9 +142,8 @@ impl Catalog {
                 command: None,
                 client: None,
             };
-            self.write(request, move |write| {
-                write.mark_non_catalog();
-                write.changes_nothing_shown();
+            let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+            self.write(scoped, move |write| {
                 let mut gains = write.connection().prepare_cached(KEEP)?;
                 let mut payload = write.connection().prepare(
                     "SELECT CAST(zstd_decompress(payload_zstd) AS TEXT)

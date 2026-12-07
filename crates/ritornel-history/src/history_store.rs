@@ -19,6 +19,7 @@ use ritornel_domain::history::{
 use ritornel_domain::key::{
     EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceItemKey, TrackKey,
 };
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::Deserialize;
@@ -1195,10 +1196,9 @@ pub(crate) fn rederive_delivery_by(
 
 /// Derives again every `device_log` observation of `endpoint` (and any play
 /// sharing an observation or repeat with it), used when a target's `log_clock`
-/// setting is updated. Returns `true` when at least one observation was
-/// re-derived.
+/// setting is updated.
 #[cfg(feature = "portable-sync")]
-pub fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<bool, Error> {
+pub fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<(), Error> {
     let observations: BTreeSet<i64> = write
         .connection()
         .prepare_cached(
@@ -1208,10 +1208,9 @@ pub fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<bool,
         .query_map([endpoint], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     if observations.is_empty() {
-        return Ok(false);
+        return Ok(());
     }
-    rederive(write, &observations, PlayRule::CURRENT)?;
-    Ok(true)
+    rederive(write, &observations, PlayRule::CURRENT)
 }
 
 /// Derives again the plays of these observations, and of everything chained
@@ -1251,6 +1250,10 @@ pub(crate) fn rederive_new(
     observations: &BTreeSet<i64>,
     rule: PlayRule,
 ) -> Result<(), Error> {
+    if observations.is_empty() {
+        return Ok(());
+    }
+    write.touch(InvalidationSet::STATS);
     let around = around(write.connection(), observations)?;
     rederive_around(write.connection(), write.rev(), &around, rule)
 }
@@ -1379,6 +1382,7 @@ pub(crate) fn derive_every_play(write: &Write<'_>) -> Result<(), Error> {
 /// Drops every play and derives each again by `rule`, in the write.
 pub(crate) fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<(), Error> {
     inputs_changed(write)?;
+    write.touch(InvalidationSet::STATS);
     derive_every_play_conn(write.connection(), write.rev(), rule, true)
 }
 
@@ -1939,7 +1943,7 @@ pub fn catalog_changed(write: &Write<'_>, inputs: Option<&HistoryInputs>) -> Res
     let scoped = inputs.filter(|inputs| !inputs.everything);
     rebind_items(write, scoped.map(|inputs| inputs.source_items.as_slice()))?;
     if crate::history_heard::catalog_changed(write.connection(), write.rev(), scoped)? {
-        write.touch(crate::InvalidationSet::STATS);
+        write.touch(InvalidationSet::STATS);
     }
     crate::totals::sync_for_catalog_change(write.connection(), write.rev(), scoped)?;
     Ok(())
@@ -1970,9 +1974,7 @@ pub(crate) fn rebind_items(write: &Write<'_>, items: Option<&[i64]>) -> Result<(
     if stale.is_empty() {
         return Ok(());
     }
-    rederive(write, &stale, PlayRule::CURRENT)?;
-    write.touch(crate::InvalidationSet::STATS);
-    Ok(())
+    rederive(write, &stale, PlayRule::CURRENT)
 }
 
 /// The endpoint of `player`, if it has one, with the public ID of the server
@@ -2391,9 +2393,9 @@ impl crate::History<'_> {
                 method: ENDPOINT_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
-                write.mark_non_catalog();
                 let connection = write.connection();
                 match player_endpoint(connection, player)? {
                     Some((endpoint, driven_by, _)) if driven_by == server => {
@@ -2497,10 +2499,10 @@ impl crate::History<'_> {
                 method: INGEST_METHOD,
                 command: None,
                 client,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             cancel,
             move |write| {
-                write.mark_non_catalog();
                 let ingested = ingest(write, &record, stamps, received_at_ms, &payload, rule)?;
                 Ok(match ingested {
                     Ingested::Stored(_) => "stored",
@@ -2556,7 +2558,8 @@ impl crate::History<'_> {
                 command: None,
                 ..request
             };
-            let outcome = self.write(request, move |write| {
+            let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+            let outcome = self.write(scoped, move |write| {
                 // Never compared with plays a rebuild has half derived.
                 HistorySnapshotToken::take(write.connection())?;
                 let (before, after) = rebuild(write)?;
@@ -2640,8 +2643,8 @@ impl crate::History<'_> {
                 return Err(Error::Invalid("a period that ends before it begins"));
             }
         }
-        let written = self.write(request, move |write| {
-            write.mark_non_catalog();
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::STATS);
+        let written = self.write(scoped, move |write| {
             // Refused here, after the receipt is looked for: a command an
             // older build took, sent again, is answered as it was then.
             let mut spans: Vec<_> = periods
@@ -2849,8 +2852,8 @@ impl crate::History<'_> {
             _ => {}
         }
         let session = request.client.map(|client| client.session);
-        let written = self.write(request, move |write| {
-            write.mark_non_catalog();
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::STATS);
+        let written = self.write(scoped, move |write| {
             let connection = write.connection();
             let manual: i64 = connection
                 .query_row(
@@ -3022,8 +3025,8 @@ impl crate::History<'_> {
         note: Option<String>,
     ) -> Result<(crate::Written, Id), Error> {
         let session = request.client.map(|client| client.session);
-        let written = self.write(request, move |write| {
-            write.mark_non_catalog();
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::STATS);
+        let written = self.write(scoped, move |write| {
             let connection = write.connection();
             let target: i64 = connection
                 .query_row(

@@ -76,13 +76,10 @@ impl Fanout {
     /// Tells every subscribed session that the library changed, carrying both
     /// `libraryRevision` and `catalogRevision` plus the kinds of changes.
     pub(crate) fn changed(&self, committed: Committed) {
-        let library_revision = revision(committed.revision);
-        let catalog_revision = revision(committed.projected_catalog_revision);
-        let sessions: Vec<Arc<Session>> = self.lock().values().filter_map(Weak::upgrade).collect();
-        // A write that says it changed nothing shown tells no one.
-        let changed = if !committed.shown {
-            Vec::new()
-        } else if committed.method == ritornel_engine::CATALOG_PROJECT_METHOD {
+        if committed.touched.is_empty() {
+            return;
+        }
+        let changed = if committed.method == ritornel_engine::CATALOG_PROJECT_METHOD {
             committed.touched.library_changes()
         } else {
             changes(committed.method)
@@ -90,6 +87,9 @@ impl Fanout {
         if changed.is_empty() {
             return;
         }
+        let library_revision = revision(committed.revision);
+        let catalog_revision = revision(committed.projected_catalog_revision);
+        let sessions: Vec<Arc<Session>> = self.lock().values().filter_map(Weak::upgrade).collect();
         #[cfg(feature = "portable-sync")]
         self.devices.library_changed();
         for session in sessions {
@@ -131,7 +131,7 @@ fn changes(method: &str) -> Vec<LibraryChange> {
         CurationLookup::NAME,
         // What is synced to a device is no part of the library shown (except
         // `devices.set` when changing `logClock` re-derives plays; otherwise
-        // `change_sync_target` marks the write `nothing_shown`).
+        // the commit has no visible changes).
         #[cfg(feature = "portable-sync")]
         ritornel_engine::sync::SYNC_METHOD,
         methods::DevicesAddFolder::NAME,
@@ -340,6 +340,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use ritornel_contract::{Frame, LibraryChange, Notification, Topic};
+    use ritornel_engine::InvalidationSet;
 
     use super::*;
     use crate::session::SessionGrant;
@@ -368,14 +369,20 @@ mod tests {
     #[test]
     fn listen_and_rating_write_tell_library_subscribers_stats_or_ratings() {
         let (session, fanout) = watching();
-        for (method, expected) in [
-            (ritornel_engine::INGEST_METHOD, LibraryChange::Stats),
+        for (method, touched, expected) in [
+            (
+                ritornel_engine::INGEST_METHOD,
+                InvalidationSet::STATS,
+                LibraryChange::Stats,
+            ),
             (
                 ritornel_contract::methods::LibrarySetRating::NAME,
+                InvalidationSet::RATINGS,
                 LibraryChange::Ratings,
             ),
             (
                 ritornel_contract::methods::HistoryRebuild::NAME,
+                InvalidationSet::STATS,
                 LibraryChange::Stats,
             ),
         ] {
@@ -384,8 +391,7 @@ mod tests {
                 catalog_revision: 0,
                 projected_catalog_revision: 0,
                 method,
-                shown: true,
-                touched: ritornel_engine::InvalidationSet::NONE,
+                touched,
             });
             let library = told(&session);
             assert_eq!(library.len(), 1);
@@ -401,8 +407,7 @@ mod tests {
             catalog_revision: 0,
             projected_catalog_revision: 0,
             method: ritornel_engine::SIDECARS_METHOD,
-            shown: true,
-            touched: ritornel_engine::InvalidationSet::NONE,
+            touched: InvalidationSet::NONE,
         });
         assert!(told(&session).is_empty());
     }
@@ -417,8 +422,7 @@ mod tests {
                 catalog_revision: 0,
                 projected_catalog_revision: 11,
                 method,
-                shown: true,
-                touched: ritornel_engine::InvalidationSet::NONE,
+                touched: InvalidationSet::PORTRAITS,
             });
             let library = told(&session);
             assert_eq!(library.len(), 1);

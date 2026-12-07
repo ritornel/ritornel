@@ -15,6 +15,7 @@ use ritornel_device::{
     Object, ObjectKey, ObjectKeyKind, ObjectPath, Progress, Put, Replaces, RootMarker, Signature,
     Token, Volume, VolumeIdentity,
 };
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::list::ListError;
 use ritornel_audio::FileFacts;
@@ -162,8 +163,9 @@ impl Rig {
 
     fn sql(&self, sql: &str) {
         let sql = sql.to_owned();
+        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         self.library
-            .write(request(), move |write| {
+            .write(scoped, move |write| {
                 write.connection().execute_batch(&sql)?;
                 Ok(String::new())
             })

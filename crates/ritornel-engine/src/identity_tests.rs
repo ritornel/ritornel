@@ -17,6 +17,7 @@
 use ritornel_catalog::dry_run::{DryRunParams, ItemOutcome, PolicyOverrides};
 use ritornel_contract::ReviewCause;
 use ritornel_domain::Policy;
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::scan_tests::Rig;
 use crate::{Error, JobState, ScanSettings, WriteRequest};
@@ -236,8 +237,9 @@ fn confirm(rig: &Rig, path: &str) {
         client: None,
     };
     let path = path.to_owned();
+    let scoped = request.scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     rig.library
-        .write(request, move |write| {
+        .write(scoped, move |write| {
             let connection = write.connection();
             connection.execute(
                 "UPDATE placement SET method = 'user', by_user = 1
@@ -548,8 +550,9 @@ fn an_alias_the_owner_taught_under_another_normaliser_is_not_read_as_a_key() {
         command: None,
         client: None,
     };
+    let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
     rig.library
-        .write(request, move |write| {
+        .write(scoped, move |write| {
             let connection = write.connection();
             // The first key was made by normaliser 1, which joined the
             // letters round a dash: it cannot be compared with a key of
@@ -603,8 +606,9 @@ fn an_artist_no_file_credits_is_keyed_again_when_the_normaliser_changes() {
         command: None,
         client: None,
     };
+    let scoped = request.scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     rig.library
-        .write(request, move |write| {
+        .write(scoped, move |write| {
             let connection = write.connection();
             // The third is the scanned artist under another spelling, which
             // today's normaliser joins to it.
@@ -723,7 +727,8 @@ fn an_artist_keyed_by_normaliser_2_is_keyed_again_with_its_symbol() {
                 method: "test.normaliser",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let connection = write.connection();
                 let key = ritornel_domain::normalize::normalize_by(2, "Harbour Lights +").unwrap();
@@ -809,7 +814,8 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
                 method: "test.mergeArtist",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 conn.execute(
@@ -896,7 +902,8 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
                 method: "test.unmergeArtist",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 conn.execute(
@@ -984,7 +991,8 @@ fn retagging_an_artists_name_and_mbid_keeps_the_old_artist_row_and_public_id() {
                 method: "test.retagArtist",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let c = write.connection();
                 let rev_ids: Vec<i64> = c
@@ -1058,7 +1066,8 @@ fn a_tied_mbid_vote_on_one_credit_never_creates_a_new_artist_on_rescan() {
                 method: "test.tiedMbid",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let c = write.connection();
                 let copy_item: i64 = c.query_row(
@@ -1143,7 +1152,8 @@ fn rebuild_display_preserves_retired_rows_and_migrates_stale_keys_safely() {
                 method: "test.setupRebuild",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let c = write.connection();
                 c.execute(
@@ -1256,7 +1266,8 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
                 method: "test.mergeRec",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 conn.execute(
@@ -1326,7 +1337,8 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
                 method: "test.unmergeRec",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 conn.execute(
@@ -1376,7 +1388,8 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
                 method: "test.remergeRec",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 conn.execute(
@@ -1501,7 +1514,8 @@ fn metadata_edits_keep_the_named_entity_across_merge_competing_edits_withdraw_an
                 method: "test.mergeApp",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 conn.execute(
@@ -1641,7 +1655,8 @@ fn where_edit_rating_and_play_land_after_recording_split() {
                 method: "test.love",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::RATINGS),
             move |write| {
                 let c = write.connection();
                 let l_id: i64 =
@@ -1843,7 +1858,8 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
                 method: "test.joinOneRelease",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let c = write.connection();
                 let second: i64 = c.query_row(
@@ -2062,7 +2078,8 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
                 method: "test.splitRelease",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let c = write.connection();
                 let second_rev: i64 = c.query_row(
@@ -2167,7 +2184,8 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
                 method: "test.regroupIntoG1",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let c = write.connection();
                 let second: i64 = c.query_row(
@@ -2258,7 +2276,8 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                 method: "test.sameAudioSpellings",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 let c = write.connection();
                 let flac: i64 = c.query_row(
@@ -2370,7 +2389,8 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                 method: "test.seedStaleOwnerAlias",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 let c = write.connection();
                 let i1: i64 = c.query_row(
@@ -2554,7 +2574,8 @@ fn member_memory_origin_immutable_and_emptied_memory_preserves_edit_after_foundi
                 method: "test.originImmutable",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let c = write.connection();
                 assert!(
@@ -2704,7 +2725,8 @@ fn entity_successor_enforces_same_kind_fk_and_flattens_merge_chains() {
                 method: "test.successorConstraints",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let c = write.connection();
                 assert!(
@@ -2737,7 +2759,8 @@ fn entity_successor_enforces_same_kind_fk_and_flattens_merge_chains() {
                 method: "test.mergeChain",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let c = write.connection();
                 let c_uuid = write.new_id()?;
@@ -2824,7 +2847,8 @@ fn entity_successor_enforces_same_kind_fk_and_flattens_merge_chains() {
                 method: "test.withdrawMerge",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute(
                     "INSERT INTO curation_decision
@@ -2927,7 +2951,8 @@ fn curation_decision_constraints_and_invalidation_hook_wiring() {
                 method: "test.decisionConstraints",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 let c = write.connection();
                 // Immutability: UPDATE, DELETE, and INSERT OR REPLACE are refused.
@@ -3240,7 +3265,8 @@ fn imported_subject_match_advances_history_input_revision_and_tracks_recording_m
                 method: "test.mergeRec",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 write.connection().execute(
                     "INSERT INTO curation_decision
@@ -3281,7 +3307,8 @@ fn imported_subject_match_advances_history_input_revision_and_tracks_recording_m
                 method: "test.excludeRec",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 write.connection().execute(
                     "INSERT INTO curation_decision
@@ -3320,7 +3347,8 @@ fn imported_subject_match_advances_history_input_revision_and_tracks_recording_m
                 method: "test.withdrawExclude",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 write.connection().execute(
                     "INSERT INTO curation_decision
