@@ -108,6 +108,15 @@ const TAG_EXCEPTIONS: &[Exception] = &[];
 /// no event, as `Type.variant`.
 const LOOSE_PARAMS: &[Exception] = &[];
 
+/// The enums of events, which alone are tagged by their `topic`: as the
+/// server sends them, and as a satellite relays its player's.
+const EVENT_ENUMS: &[&str] = &["Event", "LinkPlayerEvent"];
+
+/// The call a satellite relays its player's events by, and the topics of
+/// those events, which stay tolerant as every event does.
+const RELAY_METHOD: &str = "link.event";
+const RELAYED_TOPICS: &[&str] = &["playback", "progress", "queue"];
+
 /// Why each of `exceptions` is not one its class admits at contract
 /// `version`.
 fn inadmissible(exceptions: &[Exception], version: u32) -> Vec<String> {
@@ -117,7 +126,10 @@ fn inadmissible(exceptions: &[Exception], version: u32) -> Vec<String> {
         if !seen.insert(*path) {
             problems.push(format!("{path}: listed twice"));
         }
-        if path.split('.').filter(|part| !part.is_empty()).count() != 2 {
+        let typed = path.split_once('.').is_some_and(|(owner, field)| {
+            !owner.is_empty() && !field.is_empty() && !field.contains('.')
+        });
+        if !typed {
             problems.push(format!("{path}: not `Type.field`"));
         }
         let problem = match *class {
@@ -321,8 +333,27 @@ fn sounds_like_an_instant(name: &str) -> bool {
     WORDS.iter().any(|word| ends_in(name, word))
 }
 
+/// Whether `name` has `word` as one of its camelCase words.
+fn has_word(name: &str, word: &str) -> bool {
+    let mut start = 0;
+    let mut words = Vec::new();
+    for (at, c) in name.char_indices().skip(1) {
+        if c.is_uppercase() {
+            words.push(&name[start..at]);
+            start = at;
+        }
+    }
+    words.push(&name[start..]);
+    words.iter().any(|each| each.eq_ignore_ascii_case(word))
+}
+
 fn unit_problem(name: &str, kinds: &BTreeSet<&str>) -> Option<&'static str> {
     let number = kinds.contains("integer") || kinds.contains("number");
+    if has_word(name, "mono") {
+        let unit = ["monoMs", "monoNs"].iter().any(|unit| ends_in(name, unit));
+        return (!(unit && number))
+            .then_some("a monotonic reading is a number ending in `MonoMs` or `MonoNs`");
+    }
     if ends_in(name, "bytes") {
         let other = |kind: &&str| !matches!(*kind, "integer" | "number" | "null");
         return kinds
@@ -333,7 +364,7 @@ fn unit_problem(name: &str, kinds: &BTreeSet<&str>) -> Option<&'static str> {
     if number && ends_in(name, "size") {
         return Some("a size in bytes ends in `Bytes`");
     }
-    let units = ["atMs", "atS", "monoMs", "monoNs"];
+    let units = ["atMs", "atS"];
     if number && units.iter().any(|unit| ends_in(name, unit)) {
         return None;
     }
@@ -444,13 +475,11 @@ fn topics(document: &Value) -> BTreeSet<&str> {
     topics.map(|(topic, _)| topic.as_str()).collect()
 }
 
-/// Whether a variant with these properties is an event: tagged by its
-/// `topic`, which is one events are sent under.
-fn is_event(variant: &Map<String, Value>, topics: &BTreeSet<&str>) -> bool {
-    let topic = variant
+/// The `topic` a variant with these properties is tagged by, if any.
+fn topic(variant: &Map<String, Value>) -> Option<&str> {
+    variant
         .get("topic")
-        .and_then(|topic| topic["const"].as_str());
-    topic.is_some_and(|topic| topics.contains(topic))
+        .and_then(|topic| topic["const"].as_str())
 }
 
 fn tags(document: &Value) -> Found {
@@ -471,7 +500,9 @@ fn tags(document: &Value) -> Found {
             let tag = tag(&variants);
             // An enum of events, which may carry reports of a link's own
             // beside them, is tagged as each event is sent.
-            let events = tag == "topic" && variants.iter().any(|each| is_event(each, &topics));
+            let sent = |each: &&Map<String, Value>| topic(each).is_some_and(|t| topics.contains(t));
+            let events =
+                tag == "topic" && EVENT_ENUMS.contains(&owner) && variants.iter().any(sent);
             if tag != "type" && !events {
                 found.check(
                     format!("{owner}.{tag}"),
@@ -490,7 +521,6 @@ fn closed(schema: &Value) -> bool {
 }
 
 fn strict_params(document: &Value) -> Found {
-    let topics = topics(document);
     let mut found = Found::default();
     let methods = document["methods"].as_object().into_iter().flatten();
     for (method, row) in methods {
@@ -509,7 +539,10 @@ fn strict_params(document: &Value) -> Found {
         for variant in variants.iter().filter(|variant| !closed(variant)) {
             let properties = variant["properties"].as_object();
             // An event a satellite relays stays tolerant, as every event does.
-            if properties.is_some_and(|properties| is_event(properties, &topics)) {
+            let relayed = properties
+                .and_then(topic)
+                .is_some_and(|topic| RELAYED_TOPICS.contains(&topic));
+            if method == RELAY_METHOD && relayed {
                 continue;
             }
             let tag = properties
@@ -568,9 +601,9 @@ fn strict_params_rule_reads_plain_and_tagged_params() {
             "a.closed": params("Closed"),
             "a.open": params("Open"),
             "a.tagged": params("Tagged"),
-            "a.relayed": params("Relayed"),
+            "link.event": params("Relayed"),
+            "ordinary.edit": params("OrdinaryEdit"),
         },
-        "topics": { "playback": {} },
         "$defs": { TO_SERVER: { "$defs": {
             "Closed": closed,
             "Open": open,
@@ -579,12 +612,15 @@ fn strict_params_rule_reads_plain_and_tagged_params() {
                 variant("topic", "playback", false),
                 variant("topic", "rumour", false),
             ] },
+            // A call that is no relay, though a variant is named as a topic.
+            "OrdinaryEdit": { "oneOf": [variant("topic", "queue", false)] },
         } } },
     });
     let found = strict_params(&document);
     assert_eq!(
         found.problems,
         BTreeSet::from([
+            "OrdinaryEdit.queue: a variant of params takes fields it does not know".to_owned(),
             "Relayed.rumour: a variant of params takes fields it does not know".to_owned(),
             "Tagged.ajar: a variant of params takes fields it does not know".to_owned(),
             "a.open (Open): params take fields they do not know".to_owned(),
@@ -614,6 +650,9 @@ fn exceptions_hold_to_their_class_and_debt_falls_due() {
         foreign("Wire.discId", " "),
         misread("Wire.before", ""),
         misread("Wire", "a count"),
+        misread("Wire..after", "a count"),
+        misread(".Wire.after", "a count"),
+        misread("Wire.after.", "a count"),
         debt(0, 99),
         misread("Wire.after", "a count"),
         misread("Wire.after", "a count"),
@@ -624,6 +663,9 @@ fn exceptions_hold_to_their_class_and_debt_falls_due() {
             "Wire.discId: a foreign value names the spec that defines it",
             "Wire.before: a misread name says what the field holds",
             "Wire: not `Type.field`",
+            "Wire..after: not `Type.field`",
+            ".Wire.after: not `Type.field`",
+            "Wire.after.: not `Type.field`",
             "Wire.lastPlayed: a debt names the issue that mends it",
             "Wire.after: listed twice",
         ]
@@ -679,12 +721,24 @@ fn unit_rule_rejects_missing_unit_and_non_numeric_bytes() {
     }
     let nullable = BTreeSet::from(["integer", "null"]);
     assert_eq!(unit_problem("fileBytes", &nullable), None);
+    // A monotonic reading says a unit the rule knows, as a number.
+    let number = BTreeSet::from(["number"]);
+    for (name, kinds) in [("sentMonoMs", &integer), ("beganMonoNs", &nullable)] {
+        assert_eq!(unit_problem(name, kinds), None, "{name}");
+    }
+    assert_eq!(unit_problem("sentMonoMs", &number), None);
+    let boolean = BTreeSet::from(["boolean"]);
+    for (name, kinds) in [
+        ("sentMonoUs", &integer),
+        ("sentMonoMs", &string),
+        ("beganMonoNs", &boolean),
+    ] {
+        assert!(unit_problem(name, kinds).is_some(), "{name}");
+    }
     for name in [
         "nextAtMs",
         "endedAtMs",
         "sentAtS",
-        "sentMonoMs",
-        "beganMonoNs",
         "playedMs",
         "durationMs",
         "pageSizeBytes",
@@ -761,6 +815,11 @@ fn tag_rule_takes_type_and_an_events_topic_alone() {
                 { "properties": { "topic": { "const": "rumour" } } },
                 { "properties": { "topic": { "const": "gossip" } } },
             ] },
+            // A command enum is no event, though it is tagged by a topic.
+            "OrdinaryEdit": { "oneOf": [
+                { "properties": { "topic": { "const": "queue" } } },
+                { "properties": { "topic": { "const": "playback" } } },
+            ] },
             "Stepped": { "oneOf": [{ "properties": { "step": { "const": "one" } } }] },
             "External": { "oneOf": [{ "properties": { "one": { "type": "string" } } }] },
         } } },
@@ -769,9 +828,14 @@ fn tag_rule_takes_type_and_an_events_topic_alone() {
     let found = tags(&document);
     assert_eq!(
         found.problems,
-        ["External.", "Posing.topic", "Stepped.step"]
-            .map(|path| format!("{path}: {problem}"))
-            .into()
+        [
+            "External.",
+            "OrdinaryEdit.topic",
+            "Posing.topic",
+            "Stepped.step"
+        ]
+        .map(|path| format!("{path}: {problem}"))
+        .into()
     );
 }
 

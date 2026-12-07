@@ -4615,14 +4615,21 @@ mod tests {
             "importRunId": ImportRunId::from(Id::from_bytes([2; 16])),
             "piece": 0,
             "pieces": 1,
+            "reader": "ritornelctl 0.1.0",
             "streams": [{
-                "endedAt": 1, "msPlayed": 1, "trackUri": "spotify:track:1",
+                "endedAtMs": 1, "playedMs": 1, "trackUri": "spotify:track:1",
                 "title": "Low Tide", "artist": "Calla Brandt", "shuffle": "MARKED_VALUE",
             }],
         });
-        let refused = run::<ImportsStage>(Some(params.clone()), |_| unreachable!()).unwrap_err();
+        // The marked value is all that is wrong: the same stream with a
+        // boolean is read.
+        let mut boolean = params.clone();
+        boolean["streams"][0]["shuffle"] = json!(true);
+        read_params::<ImportsStage>(Some(boolean.clone())).unwrap();
+        let refused = run::<ImportsStage>(Some(params), |_| unreachable!()).unwrap_err();
+        assert_eq!(refused.data.code, ErrorCode::Invalid);
         assert!(!refused.message.contains("MARKED"), "{}", refused.message);
-        let mut unknown = params;
+        let mut unknown = boolean;
         unknown["archivePath"] = json!("MARKED_PATH");
         let refused = run::<ImportsStage>(Some(unknown), |_| unreachable!()).unwrap_err();
         assert!(!refused.message.contains("MARKED"), "{}", refused.message);

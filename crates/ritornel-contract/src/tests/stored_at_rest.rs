@@ -21,13 +21,15 @@ use super::{
 use crate::local::{PreparingJson, ServerJson};
 use crate::transcode::Mp3;
 use crate::{
-    Answered, Awake, CommandId, DeviceFormat, DeviceLossyTarget, HandoffResult, ImagesImported,
-    LibraryCreated, LibrarySettingsSet, ListKind, LookupDone, Predicate, Query, RatingSet, Receipt,
-    SourceAdded, SpotifyStream, TranscodeOutcome,
+    Answered, AnsweredCandidate, AutoTrigger, Awake, CommandId, DeviceChoice, DeviceFormat,
+    DeviceHow, DeviceLogClock, DeviceLogging, DeviceLossyTarget, Format, HandoffResult,
+    HistoryRebuilt, ImagesImported, ImportReport, LibraryCreated, LibrarySettingsSet, ListKind,
+    LookupDone, Permission, PlaybackChanged, Predicate, Query, RatingSet, Receipt, ScanSummary,
+    SourceAdded, SpotifyStream, SyncSummary, TokenRole, TranscodeOutcome,
 };
 
 /// The digest [`digest`] makes of [`STORED_AT_REST`].
-const EXPECTED_DIGEST: &str = "82ab702fd8c6bf53e735e05222e3e1d402e97f6988c3c61fcdf70e751f8c8d72";
+const EXPECTED_DIGEST: &str = "1db4880a1fe09da2ac8558f441a678e741ecbeed0cfc80df9d880faca0607c76";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
@@ -44,25 +46,39 @@ macro_rules! kept {
 /// Each type kept at rest, by name, and where it is kept.
 const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     Answered => "a stored command result",
+    AnsweredCandidate => "`curation_decision.record` in library.db, read back as it is",
+    AutoTrigger => "`job.params_json` of an automatic scan in server.db",
     Awake => "`server_setting` `link.awake` in server.db",
     CommandId => "the key a stored command result is replayed by",
+    DeviceChoice => "`sync_action.detail_json` in library.db, as a row's conflict choice",
     DeviceFormat => "`device.format_json` in library.db",
+    DeviceHow => "`sync_action.detail_json` in library.db, as how a row's file is made",
+    DeviceLogClock => "`device.probe_json` and `sync_run.probe_json` in library.db",
+    DeviceLogging => "`device.probe_json` and `sync_run.probe_json` in library.db",
     DeviceLossyTarget => "`device.format_json` in library.db",
+    Format => "`sync_action.detail_json` in library.db, as a row's formats",
     HandoffResult => "`server_setting` `handoff.take.*` in server.db, and a move's receipt",
+    HistoryRebuilt => "`library_revision.result_json` in library.db",
     ImagesImported => "a stored command result",
+    ImportReport => "`report.json` and `applied.json` of an import run in the data directory",
     LibraryCreated => "a stored command result",
     LibrarySettingsSet => "a stored command result",
     ListKind => "`sync_rule.query_json` in library.db, as a saved query's list",
     LookupDone => "a stored command result",
     Mp3 => "`device.format_json` in library.db",
+    Permission => "`session.permissions_json` in server.db",
+    PlaybackChanged => "`command_receipt.result_json` in server.db",
     Predicate => "`sync_rule.query_json` in library.db, as a saved query's filter",
     PreparingJson => "`preparing.json` in the data directory",
     Query => "`sync_rule.query_json` in library.db, as a saved query's query",
     RatingSet => "a stored command result",
     Receipt => "a stored command result",
+    ScanSummary => "`job.checkpoint_json` of a scan, and `library_revision` step counts",
     ServerJson => "`server.json` in the data directory",
     SourceAdded => "a stored command result",
     SpotifyStream => "a staged import run's files in the data directory",
+    SyncSummary => "`job.checkpoint_json` of a Last.fm sync in server.db",
+    TokenRole => "`session.role` in server.db",
     TranscodeOutcome => "`job.checkpoint_json` of an encode job in server.db",
 ];
 
