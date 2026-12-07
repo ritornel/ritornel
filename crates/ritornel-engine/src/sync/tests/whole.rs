@@ -1,7 +1,6 @@
 //! A library's sources, planned and carried out on a folder, with the records
 //! a run makes of it.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
@@ -16,6 +15,7 @@ use ritornel_device::{
     Object, ObjectKey, ObjectKeyKind, ObjectPath, Progress, Put, Replaces, RootMarker, Signature,
     Token, Volume, VolumeIdentity,
 };
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::list::ListError;
 use ritornel_audio::FileFacts;

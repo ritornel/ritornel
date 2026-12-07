@@ -23,9 +23,9 @@
 //! The rule is its own, pinned to the service's, and equals play rule 1 today
 //! because a play counts by that rule.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 
 use ritornel_domain::history::{

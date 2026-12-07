@@ -7,7 +7,6 @@
 
 use crate::Catalog;
 use crate::store::staged_listen;
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -19,6 +18,7 @@ use crate::renderer::{
     End, Event, FileFacts, Progress, RenderError, Renderer, ReplayGain, TrackMeta,
 };
 use crate::testing::StopOnDrop;
+use ritornel_store::{InvalidationSet, WriteScope};
 
 /// A track of which nothing is known: a renderer that decodes asks nothing.
 const NO_META: TrackMeta = TrackMeta {

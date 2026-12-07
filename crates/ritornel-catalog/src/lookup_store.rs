@@ -5,13 +5,13 @@
 //!
 //! The server asks the catalogue over the network and hands the replies here to keep.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeMap, HashMap};
 
 use ritornel_contract::CatalogAlbum;
 use ritornel_domain::key::LookupReplyKey;
 use ritornel_domain::propose::ReplyRelease;
 use ritornel_domain::reply::read_disc_reply;
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::walk::folder_of;
@@ -267,7 +267,6 @@ impl Catalog {
                 if enabled { "true" } else { "false" },
                 write.rev(),
             )?;
-
             Ok(receipt(write.rev()))
         })
     }
@@ -412,7 +411,6 @@ impl Catalog {
                         write.rev(),
                     ))?;
             }
-
             let found = albums(connection, asked, &keys)?;
             Ok(finish(write.rev(), found))
         })

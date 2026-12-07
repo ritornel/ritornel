@@ -2,7 +2,6 @@
 //! epochs, and each run with its frozen actions. A run writes here before it
 //! asks a device for anything, and again once the device has answered.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::HashMap;
 
 use ritornel_contract::DeviceUnmanagedFile;
@@ -15,6 +14,7 @@ use ritornel_contract::{
 use ritornel_device::{
     Expected, Object, ObjectKey, ObjectKeyKind, PlaySource, Signature, Token, VolumeIdentity,
 };
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};

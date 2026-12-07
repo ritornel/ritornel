@@ -3,11 +3,11 @@
 //! not have, a song credited to two artists, two namesakes, and a record
 //! bought later.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use ritornel_contract::{HeardAlbum, HeardArtist, HeardListParams, HeardOrder};
 use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::{
@@ -941,11 +941,11 @@ fn a_song_merged_into_another_is_counted_on_the_page_of_the_artist_it_was_heard_
 /// A change to the catalog moves only what it says it changed, and leaves
 /// what a rebuild would.
 mod scoped {
-    use ritornel_store::{InvalidationSet, WriteScope};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ritornel_domain::history::PlayRule;
     use ritornel_store::{BindingRecord, CatalogDurableDelta, HistoryInputs};
+    use ritornel_store::{InvalidationSet, WriteScope};
 
     use super::*;
     use crate::history_projector::Phase;

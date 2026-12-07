@@ -13,12 +13,12 @@
 //! Every file is read through `read_inside`, so a link never leads out of
 //! the folder and a pipe is never waited on.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;

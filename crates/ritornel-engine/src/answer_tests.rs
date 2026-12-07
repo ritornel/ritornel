@@ -2,10 +2,10 @@
 //! filed apart: a yes joins it, and its undo gives everything back. See
 //! "Answers" in docs/internals/corrections.md.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::HashMap;
 
 use ritornel_contract::Confirmation;
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::proposal_tests::{GROUP, album, album_with};
 use crate::scan_tests::Rig;

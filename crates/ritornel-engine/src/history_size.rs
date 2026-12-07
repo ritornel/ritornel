@@ -15,10 +15,10 @@
 // What it measured is printed for whoever runs it.
 #![allow(clippy::print_stderr)]
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::time::Instant;
 
 use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use std::sync::Arc;
 

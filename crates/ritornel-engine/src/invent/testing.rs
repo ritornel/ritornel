@@ -1,6 +1,5 @@
 //! An invented library in memory, for the engine's tests.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use super::{Invented, Plan};
@@ -9,6 +8,7 @@ use crate::{
     Client, Command, Entropy, Fingerprint, LibraryStore, OsEntropy, ServerStore, SubjectKind,
     WriteRequest,
 };
+use ritornel_store::{InvalidationSet, WriteScope};
 
 pub(crate) const NOW: i64 = 1_794_744_000_000;
 

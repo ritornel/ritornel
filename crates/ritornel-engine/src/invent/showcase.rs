@@ -11,7 +11,6 @@
 //! real is chance. It is written as [`seed`](super::seed) writes, through
 //! [`ritornel_store::LibraryStore::write`], and its covers are painted the same way.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::path::Path;
 
 use super::{
@@ -19,6 +18,7 @@ use super::{
     paint, request, title,
 };
 use crate::{LibraryStore, ServerStore};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 /// One record, as written here.
 struct Record {

@@ -2,11 +2,11 @@
 //! matched by ID and by name, served in place, and dropped when the folder
 //! no longer chooses them.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use ritornel_contract::{ArtistRow, Id, ListParams};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::artist_pictures::ImagesImported;
 use crate::covers::Covers;
@@ -781,7 +781,6 @@ fn portrait_import_preserves_pending_catalog_projection_lag() {
         .find(|ev| ev.method == crate::CATALOG_PROJECT_METHOD)
         .copied()
         .expect("catalog.project commit");
-    assert!(project_ev.shown);
     assert!(
         project_ev
             .touched

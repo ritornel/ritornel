@@ -2,7 +2,6 @@
 //! player's tests: the ingest of a batch and its cursor, matching, the
 //! report, the loves, and dates by the listener's zone.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use ritornel_history::test_helpers::{
@@ -10,6 +9,7 @@ use ritornel_history::test_helpers::{
     rebuild_history_by,
 };
 use ritornel_source::{Batch, Identifiers, ImportRecord, Love, Span, TrackText};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use ritornel_playback::test_helpers::{ALBUM, Track};
 

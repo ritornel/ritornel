@@ -1,4 +1,3 @@
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
@@ -7,6 +6,7 @@ use ritornel_contract::{
     SyncActionKind as Kind, SyncActionReason as Reason,
 };
 use ritornel_device::{Digest, Expected, ObjectKey, ObjectKeyKind, PlaySource, Signature, Token};
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::params;
 
 use crate::Clock;

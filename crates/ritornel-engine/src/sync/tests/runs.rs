@@ -1,7 +1,6 @@
 //! The records of runs: what is written down before a device is asked for
 //! anything, and what after.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use ritornel_contract::{
@@ -14,6 +13,7 @@ use ritornel_device::{
     Digest, Expected, ObjectKey, ObjectKeyKind, ObjectPath, RootMarker, Signature, Token,
     VolumeIdentity,
 };
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use ritornel_playback::test_helpers::{ALBUM, Track};
 

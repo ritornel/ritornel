@@ -2,11 +2,11 @@
 //! kept, what a layout places, and that none of it moves a wall. See "Disc
 //! layouts" in docs/internals/corrections.md.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::path::Path;
 
 use ritornel_contract::{DiscsParams, LayoutMethod};
 use ritornel_domain::layout::Toc;
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::scan_tests::Rig;
 use crate::testing::cd_wav;

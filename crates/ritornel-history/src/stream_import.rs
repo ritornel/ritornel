@@ -3,7 +3,6 @@
 //! new and records the run; and undoing it. See "Spotify streams" in
 //! docs/internals/history.md.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::{HardwareKind, ImportReport, Platform, PlayedVia, SpotifyStream};
@@ -12,6 +11,7 @@ use ritornel_domain::stream_report::{DryRunInput, OtherListener, dry_run, keyed}
 use ritornel_domain::streams::{Scrobble, Stream, kept, repeat_order};
 use ritornel_domain::{ListenerKey, ObservationKey};
 use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord};
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};

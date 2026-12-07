@@ -723,7 +723,6 @@ fn concurrent_decline_during_projection_is_not_skipped() {
                      VALUES (?1, 'decline', 'actor', 'person', ?2, ?3, ?4)",
                     (id.as_bytes(), record, write.now_ms(), write.rev()),
                 )?;
-
                 Ok(String::new())
             })
             .unwrap();
@@ -917,7 +916,6 @@ fn catch_up_with_equal_watermarks_runs_when_versions_are_stale() {
                     write.rev(),
                 ),
             )?;
-
             Ok(String::new())
         })
         .unwrap();
@@ -1009,7 +1007,6 @@ fn replay_gain_backfill_keeps_resolver_resident() {
             write
                 .connection()
                 .execute("UPDATE source_item_facts SET gain_read = 0", [])?;
-
             Ok(String::new())
         })
         .unwrap();
@@ -1073,15 +1070,12 @@ fn mark_missing_emits_catalog_invalidation() {
     use std::sync::{Arc, Mutex};
 
     let (mut rig, _, _) = two_album_rig();
-    let events: Arc<Mutex<Vec<(String, bool, crate::InvalidationSet)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&events);
     rig.library.on_commit(Arc::new(move |committed| {
-        seen.lock().unwrap().push((
-            committed.method.to_owned(),
-            committed.shown,
-            committed.touched,
-        ));
+        seen.lock()
+            .unwrap()
+            .push((committed.method, committed.touched));
     }));
 
     // Delete one scanned file from disk and rescan so `mark_missing` fires.
@@ -1090,10 +1084,8 @@ fn mark_missing_emits_catalog_invalidation() {
 
     let log = events.lock().unwrap();
     assert!(
-        log.iter().any(|(_, shown, touched)| {
-            *shown
-                && touched
-                    .contains(crate::InvalidationSet::MEMBERSHIP | crate::InvalidationSet::METADATA)
+        log.iter().any(|(_, touched)| {
+            touched.contains(crate::InvalidationSet::MEMBERSHIP | crate::InvalidationSet::METADATA)
         }),
         "expected mark_missing step to emit visible catalog invalidation, saw: {log:?}"
     );
@@ -1433,7 +1425,6 @@ fn projection_rebinding_plays_emits_stats_invalidation() {
                     write.rev(),
                 ),
             )?;
-
             write.advance_catalog_revision();
             Ok(String::new())
         })
@@ -1488,13 +1479,12 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
         }),
         client: None,
     };
-    let scoped = non_cat_req.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+    // Reproduce the catalog fence migration 0016 gave every existing receipt.
+    let scoped = non_cat_req.scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
     let non_cat_written = rig
         .library
         .write(scoped, |w| {
-            // Migration 0016 stamped even a non-catalog command with its own revision.
             w.advance_catalog_revision();
-
             Ok("{\"ok\":true}".to_owned())
         })
         .unwrap();
@@ -1527,7 +1517,6 @@ fn post_migration_catch_up_leaves_existing_bindings_unchanged_and_replays_mixed_
                  WHERE id = 1",
                 [],
             )?;
-
             Ok(String::new())
         })
         .unwrap();
@@ -2375,7 +2364,6 @@ fn release_group_move_bulk_updates_live_retired_and_scrobble_placements() {
                 "UPDATE placement SET release_group_id = ?1, rev = ?2 WHERE source_item_id = ?3",
                 (grp_1, rev, t1_id),
             )?;
-
             Ok(String::new())
         })
         .unwrap();

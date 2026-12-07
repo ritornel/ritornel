@@ -1,12 +1,12 @@
 //! A rebuild's command, its guard, its retries and what it mends, on
 //! invented scrobbles.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use ritornel_domain::history::PlayRule;
 use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
 use ritornel_store::{Command, Fingerprint};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use super::{BATCH, Phase};
 use crate::history_store::derive_every_play_by;

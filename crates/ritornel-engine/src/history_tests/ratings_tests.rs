@@ -1,10 +1,10 @@
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use crate::testing::{CountingEntropy, FixedClock};
 use crate::{
     Command, Error, Fingerprint, Id, LibraryStore, ServerStore, SubjectKind, WriteRequest, Written,
 };
+use ritornel_store::{InvalidationSet, WriteScope};
 
 fn library() -> (LibraryStore, Vec<(i64, Id)>) {
     let clock = Arc::new(FixedClock::at(1_794_776_400_000));

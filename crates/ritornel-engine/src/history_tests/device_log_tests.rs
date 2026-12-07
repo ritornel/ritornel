@@ -1,7 +1,6 @@
 //! Logs of an invented player, read by the family that reads a real one's:
 //! what is archived, what each line resolves to, and what is sent.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -10,6 +9,7 @@ use ritornel_device::ClockPair;
 use ritornel_device_rockbox::RockboxDriver;
 use ritornel_domain::history::PlayRule;
 use ritornel_history::hold_sending;
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::types::ValueRef;
 
 use ritornel_playback::test_helpers::{ALBUM, Track};

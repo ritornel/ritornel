@@ -20,13 +20,13 @@
 //! the artist or the album it draws, before any cover of it may have been
 //! made, and then it is worked out there and kept the same way.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ritornel_contract::{DominantColor, IMAGE_SIZES, Id};
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::Connection;
 
 use crate::{Catalog, Error, ServerStore};
@@ -506,7 +506,6 @@ impl Catalog {
             if changed == 0 {
                 return Err(Error::Unchanged);
             }
-
             Ok(String::new())
         }) {
             Ok(_) | Err(Error::Unchanged | Error::NotTheHub { .. }) => Ok(()),

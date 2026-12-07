@@ -601,7 +601,6 @@ impl Catalog {
             if !ops.is_empty() {
                 write.advance_catalog_revision();
             }
-
             write.touch(touched);
             Ok(receipt)
         })
@@ -628,7 +627,6 @@ impl Catalog {
                 marked += update.execute((item, write.now_ms(), write.rev()))?;
             }
             drop(update);
-
             if marked > 0 {
                 write.advance_catalog_revision();
                 write.touch(InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA);
@@ -738,7 +736,6 @@ impl Catalog {
                     }
                 }
             }
-
             Ok(receipt)
         })
     }

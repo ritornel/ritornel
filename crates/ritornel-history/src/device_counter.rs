@@ -4,11 +4,11 @@
 //! to `listener_rating` loves. See "Device counters" in
 //! docs/internals/history.md.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 
 use ritornel_domain::history::PlayRule;
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::library_store::Write;

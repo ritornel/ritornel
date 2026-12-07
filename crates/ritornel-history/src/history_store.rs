@@ -9,7 +9,6 @@
 //! for a new listen, the listens it is chained to; for a new binding, the
 //! plays of the items it moved; for a new rule, everything.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_domain::history::{
@@ -20,6 +19,7 @@ use ritornel_domain::history::{
 use ritornel_domain::key::{
     EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceItemKey, TrackKey,
 };
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::Deserialize;
@@ -1196,10 +1196,9 @@ pub(crate) fn rederive_delivery_by(
 
 /// Derives again every `device_log` observation of `endpoint` (and any play
 /// sharing an observation or repeat with it), used when a target's `log_clock`
-/// setting is updated. Returns `true` when at least one observation was
-/// re-derived.
+/// setting is updated.
 #[cfg(feature = "portable-sync")]
-pub fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<bool, Error> {
+pub fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<(), Error> {
     let observations: BTreeSet<i64> = write
         .connection()
         .prepare_cached(
@@ -1209,10 +1208,9 @@ pub fn rederive_endpoint_plays(write: &Write<'_>, endpoint: i64) -> Result<bool,
         .query_map([endpoint], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     if observations.is_empty() {
-        return Ok(false);
+        return Ok(());
     }
-    rederive(write, &observations, PlayRule::CURRENT)?;
-    Ok(true)
+    rederive(write, &observations, PlayRule::CURRENT)
 }
 
 /// Derives again the plays of these observations, and of everything chained

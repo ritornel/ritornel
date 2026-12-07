@@ -153,7 +153,7 @@ pub struct WriteRequest {
 }
 
 /// A request with the catalog inputs and visible domains its transaction can change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct ScopedWriteRequest {
     origin: WriteRequest,
     scope: WriteScope,
@@ -218,9 +218,6 @@ pub struct Committed {
     /// The contract call or the internal writer it was, as its
     /// [`WriteRequest`] names it.
     pub method: &'static str,
-    /// Whether the write may have changed anything shown. Always equals
-    /// `!touched.is_empty()`.
-    pub shown: bool,
     /// Library domains touched by the committed write.
     pub touched: InvalidationSet,
 }
@@ -989,7 +986,6 @@ impl LibraryStore {
                         catalog_revision: written.catalog_revision,
                         projected_catalog_revision,
                         method: request.origin.method,
-                        shown: !written.touched.is_empty(),
                         touched: written.touched,
                     },
                 );
@@ -1116,7 +1112,6 @@ impl LibraryStore {
                 on_history_input_change.as_ref(),
                 Some(&delta.history),
             )?;
-            let shown = !touched.is_empty();
             let result_json = std::mem::take(&mut delta.result_json);
             record_revision(
                 tx.conn,
@@ -1151,7 +1146,6 @@ impl LibraryStore {
                         catalog_revision: written.catalog_revision,
                         projected_catalog_revision: current_catalog_rev,
                         method: request.method,
-                        shown,
                         touched: written.touched,
                     },
                 );
@@ -1238,7 +1232,6 @@ impl LibraryStore {
                 &result_json,
             )?;
             tx.commit()?;
-            let shown = !touched.is_empty();
             let written = Written {
                 revision: rev,
                 catalog_revision,
@@ -1254,7 +1247,6 @@ impl LibraryStore {
                         catalog_revision: written.catalog_revision,
                         projected_catalog_revision,
                         method: request.method,
-                        shown,
                         touched: written.touched,
                     },
                 );
@@ -1899,6 +1891,7 @@ fn write_in(
             write.history_input_changed.get(),
         )
     };
+    debug_assert!(request.scope != WriteScope::NonCatalog || !catalog_changed);
     let was_synced = projected_catalog_revision == catalog_revision;
     if catalog_changed {
         connection.execute(
@@ -2912,7 +2905,6 @@ mod tests {
                     catalog_revision: 0,
                     projected_catalog_revision: 0,
                     method: "test.touch",
-                    shown: true,
                     touched: InvalidationSet::METADATA | InvalidationSet::RATINGS,
                 }]
             );
@@ -2933,7 +2925,6 @@ mod tests {
                 .unwrap();
             assert_eq!(broad.touched, InvalidationSet::ALL_VISIBLE);
 
-            // An empty declaration reports shown = false.
             let scoped =
                 request("test.silent", None).scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
             let silent = store.write(scoped, set("quiet")).unwrap();
@@ -2945,7 +2936,6 @@ mod tests {
                     catalog_revision: 0,
                     projected_catalog_revision: 0,
                     method: "test.silent",
-                    shown: false,
                     touched: InvalidationSet::NONE,
                 })
             );

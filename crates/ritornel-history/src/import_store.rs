@@ -13,13 +13,13 @@
 //! match ([`ritornel_domain::scrobble`]) and otherwise stays unbound. A love
 //! is a `listener_rating` row naming such an item, with no album.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_domain::scrobble::{Appearance, Catalog, Recording, Scrobbled, Verdict};
 use ritornel_domain::{ObservationKey, RecordingKey, TrackKey};
 use ritornel_source::{Batch, Love, LovesStored, Stored};
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::history_store::{INGEST_METHOD, SHIFTED_READ, record_of, rederive_new};
@@ -1981,12 +1981,12 @@ pub fn match_subjects_in_write(
 
 #[cfg(test)]
 mod tests {
-    use ritornel_store::{InvalidationSet, WriteScope};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ritornel_contract::{Platform, PlayedVia, SpotifyStream};
     use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
+    use ritornel_store::{InvalidationSet, WriteScope};
     use ritornel_store::{LibraryStore, ServerStore, WriteRequest};
 
     use crate::History;

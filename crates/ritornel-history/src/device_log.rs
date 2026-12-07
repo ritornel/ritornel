@@ -12,13 +12,13 @@
 //! observations so pre-existing lines (including an unterminated trailing
 //! line) can never leak in as plays of files written afterward.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeSet, HashSet};
 
 use ritornel_contract::{DeviceDelivery, DeviceDeliveryCount, DevicePlay, DevicePlayCounts};
 use ritornel_device::mounted::folded;
 use ritornel_device::{ClockPair, DeviceDriver, PlayLine};
 use ritornel_domain::history::{self as derive, PlayRule, TimeZonePeriod};
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use unicode_normalization::UnicodeNormalization;
 

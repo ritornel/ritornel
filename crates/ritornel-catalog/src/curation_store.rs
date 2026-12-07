@@ -8,7 +8,6 @@
 //! `curation_decision`. Projections recompute directly from active decisions
 //! and member-anchored identity in a single resolution pass.
 
-use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::dry_run::{
@@ -34,6 +33,7 @@ use ritornel_domain::reply::READER_VERSION;
 use ritornel_domain::values::{self, Value};
 use ritornel_domain::{EXTRACTOR_VERSION, Policy};
 use ritornel_store::{ExcludeRecord, active_curation_rows};
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -1038,7 +1038,6 @@ impl Catalog {
                 )?;
                 written.push((id, proposal_id));
             }
-
             write.advance_catalog_revision();
             let mut in_order: Vec<(usize, (Id, Id))> = positions.into_iter().zip(written).collect();
             in_order.sort_by_key(|(at, _)| *at);
@@ -1167,7 +1166,6 @@ impl Catalog {
                 let (_, id) = insert_decision(write, "withdraw", &request, &withdraw, Some(row))?;
                 written.push((id, *answer));
             }
-
             write.advance_catalog_revision();
             Ok(finish(write.rev(), written, shown))
         })?;
@@ -1275,7 +1273,6 @@ impl Catalog {
                 return Err(Error::PlanStale);
             }
             let (_, id) = insert_decision(write, decision_kind, &request, &record, None)?;
-
             Ok(finish(write.rev(), vec![(id, proposal_id.into())], false))
         })?;
         Ok(written)
@@ -1377,7 +1374,6 @@ impl Catalog {
             let cur = watermarks(write.connection())?;
             Self::check_watermarks(cur.catalog_rev, cur.projected_catalog_rev, snap_wm)?;
             let (_, id) = insert_decision(write, "keep_apart", &request, &record, None)?;
-
             write.advance_catalog_revision();
             Ok(finish(write.rev(), id, shown))
         })?;
@@ -1554,7 +1550,6 @@ impl Catalog {
                 value,
             };
             insert_decision(write, "metadata_edit", &request, &record, None)?;
-
             write.advance_catalog_revision();
             Ok(serde_json::to_string(&write.rev())?)
         })?;
@@ -1585,7 +1580,6 @@ impl Catalog {
                 return Err(Error::Invalid(NO_ACTIVE_EDIT));
             };
             withdraw_edit(write, &request, active_id)?;
-
             write.advance_catalog_revision();
             Ok(serde_json::to_string(&write.rev())?)
         }) {

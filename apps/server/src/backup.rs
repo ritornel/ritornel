@@ -1368,7 +1368,6 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), BackupError> {
 
 #[cfg(test)]
 mod tests {
-    use ritornel_store::{InvalidationSet, WriteScope};
     use std::sync::Arc;
 
     use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
@@ -1956,6 +1955,7 @@ mod tests {
     #[test]
     fn backup_waits_for_paired_eject_writes_under_writing_both() {
         use ritornel_engine::{Command, Fingerprint, LibraryStore, WriteRequest};
+        use ritornel_store::{InvalidationSet, WriteScope};
 
         let req = |method: &'static str| WriteRequest {
             method,

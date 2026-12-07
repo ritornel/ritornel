@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "contractVersion": 18,
   "name": "server_and_playback_events",
-  "description": "Real ritornel-server Servers, Library, Queue, and Playback event stream updating descriptor state and monotonic playback revisions.",
+  "description": "Real ritornel-server Servers, Queue, and Playback event stream updating descriptor state and monotonic playback revisions.",
   "sessions": [
     {
       "steps": [
@@ -188,24 +188,6 @@
                 "serverId": "server_00000000000070008000000000000001"
               },
               "topic": "servers"
-            }
-          }
-        },
-        {
-          "dir": "s2c",
-          "frame": {
-            "jsonrpc": "2.0",
-            "method": "event",
-            "params": {
-              "catalogRevision": 0,
-              "changed": [
-                "membership",
-                "metadata",
-                "stats",
-                "ratings"
-              ],
-              "libraryRevision": 2,
-              "topic": "library"
             }
           }
         },
