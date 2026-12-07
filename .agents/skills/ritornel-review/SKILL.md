@@ -21,7 +21,7 @@ Review every non-trivial change adversarially against the shipped architecture i
 `.github/review-tiers.toml` (evaluated by `scripts/pr-summary.py`) marks paths whose mistakes outlive a revert:
 
 - Library and listening-history writes (`crates/ritornel-store/`, `crates/ritornel-history/`, `schema/`, `migrations/`, `sqlite.rs`)
-- Backups, restore, and migration/parity tooling (`*backup*`, `*restore*`, `crates/ritornel-migrate/`, `crates/ritornel-diff/`)
+- Backups, restore, and migration code (`*backup*`, `*restore*`, `migrat*`)
 - Outward sends (`*lastfm*`, `*scrobbl*`, `*now_playing*`)
 - Satellite link/listen ingestion, external players, and portable device play logs/counters
 

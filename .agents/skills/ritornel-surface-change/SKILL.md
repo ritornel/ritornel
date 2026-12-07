@@ -57,7 +57,7 @@ Every RPC method, event, permission, route constant, and wire type lives in `cra
    cargo test --locked --package ritornel-engine schema_snapshot
    ```
    Check `[schema]` table/view caps in [`budgets.toml`](../../../budgets.toml).
-6. **Check offline parity and docs:** If durable tables or backup behavior changed, update `crates/ritornel-diff/` parity/restore checks and update [`docs/internals/schema.md`](../../../docs/internals/schema.md) (plus [`docs/internals/server.md`](../../../docs/internals/server.md) or [`docs/internals/cutover.md`](../../../docs/internals/cutover.md) if backup or cutover behavior changed).
+6. **Check offline restore verification and docs:** If durable tables or backup behavior changed, update `crates/ritornel-diff/` restore checks and update [`docs/internals/schema.md`](../../../docs/internals/schema.md) (plus [`docs/internals/server.md`](../../../docs/internals/server.md) or [`docs/internals/cutover.md`](../../../docs/internals/cutover.md) if backup or cutover behavior changed).
 
 ## 3. CLI flags, `config.toml`, and runtime settings
 
