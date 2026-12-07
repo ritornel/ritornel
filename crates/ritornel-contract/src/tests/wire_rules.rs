@@ -77,6 +77,7 @@ const ID_EXCEPTIONS: &[(&str, &str)] = &[
     ("DeviceTrackRow.parentId", DEVICE_TREE),
     ("Disc.discId", MUSICBRAINZ_DISC),
     ("DiscLookup.discId", MUSICBRAINZ_DISC),
+    ("HistoryRebuilt.before", "a count of plays, not a cursor"),
     ("LibraryStats.filesWithMusicbrainzId", "a count of files"),
     ("ProposalEvidence.discId", MUSICBRAINZ_DISC),
     ("SyncActionsParams.parentId", DEVICE_TREE),
@@ -270,8 +271,10 @@ fn sounds_like_an_instant(name: &str) -> bool {
 fn unit_problem(name: &str, kinds: &BTreeSet<&str>) -> Option<&'static str> {
     let number = kinds.contains("integer") || kinds.contains("number");
     if ends_in(name, "bytes") {
+        let other = |kind: &&str| !matches!(*kind, "integer" | "number" | "null");
         return kinds
-            .contains("string")
+            .iter()
+            .any(other)
             .then_some("a size in bytes is a number");
     }
     if number && ends_in(name, "size") {
@@ -324,14 +327,24 @@ fn ids(document: &Value) -> Found {
         .collect();
     for field in &fields {
         let name = field.name;
-        if !(ends_in(name, "id") || ends_in(name, "ids")) || prefix(field.schema).is_some() {
+        if prefix(field.schema).is_some() {
             continue;
         }
         let row = kinds(field.schema).contains("integer");
+        let id = ends_in(name, "id") || ends_in(name, "ids");
         if row && entity_ids.contains(name) {
-            // No exception covers this: a client would read one for the other.
-            let problem = format!("{}: a row number takes an entity ID's name", field.path());
-            found.problems.insert(problem);
+            let problem = "a row number takes an entity ID's name";
+            if id {
+                // No exception covers this: a client would read one for the other.
+                found
+                    .problems
+                    .insert(format!("{}: {problem}", field.path()));
+            } else {
+                // A plain word, such as `before`, may be a count instead.
+                found.check(field.path(), ID_EXCEPTIONS, problem);
+            }
+        } else if !id {
+            continue;
         } else if row && !ends_in(name, "rowId") {
             found.check(field.path(), ID_EXCEPTIONS, "a row number ends in `RowId`");
         } else if !row {
@@ -418,7 +431,7 @@ fn wire(properties: Value) -> Value {
 }
 
 #[test]
-fn a_time_or_size_without_its_unit_is_found() {
+fn unit_rule_rejects_missing_unit_and_non_numeric_bytes() {
     let integer = BTreeSet::from(["integer"]);
     let string = BTreeSet::from(["string"]);
     for name in [
@@ -437,6 +450,12 @@ fn a_time_or_size_without_its_unit_is_found() {
     for name in ["from", "until", "day", "fileBytes"] {
         assert!(unit_problem(name, &string).is_some(), "{name}");
     }
+    for kind in ["boolean", "object", "array"] {
+        let kinds = BTreeSet::from([kind]);
+        assert!(unit_problem("fileBytes", &kinds).is_some(), "{kind}");
+    }
+    let nullable = BTreeSet::from(["integer", "null"]);
+    assert_eq!(unit_problem("fileBytes", &nullable), None);
     for name in [
         "nextAtMs",
         "endedAtMs",
@@ -460,7 +479,7 @@ fn a_time_or_size_without_its_unit_is_found() {
 }
 
 #[test]
-fn an_id_is_held_to_its_kind_wherever_an_exception_does_not_name_it() {
+fn id_rule_rejects_unscoped_exceptions_and_collisions() {
     let document = json!({ "$defs": {
         TO_SERVER: { "$defs": {
             "Wire": { "properties": {
@@ -472,8 +491,13 @@ fn an_id_is_held_to_its_kind_wherever_an_exception_does_not_name_it() {
             } },
             // Named as an exception, but a row number by an entity ID's name.
             "DeviceGroupRow": { "properties": { "groupId": { "type": "integer" } } },
+            // A row number by an entity ID's name that does not end in `Id`.
+            "Other": { "properties": { "undoes": { "type": "integer" } } },
         } },
         FROM_SERVER: { "$defs": {
+            "Answer": { "properties": {
+                "undoes": { "type": "string", "x-ritornel-id-prefix": "answer" },
+            } },
             "Proposal": { "properties": {
                 "groupId": { "type": "string", "x-ritornel-id-prefix": "proposal" },
             } },
@@ -484,6 +508,7 @@ fn an_id_is_held_to_its_kind_wherever_an_exception_does_not_name_it() {
         found.problems,
         BTreeSet::from([
             "DeviceGroupRow.groupId: a row number takes an entity ID's name".to_owned(),
+            "Other.undoes: a row number takes an entity ID's name".to_owned(),
             "Wire.discId: an ID without an entity prefix".to_owned(),
             "Wire.groupId: a row number takes an entity ID's name".to_owned(),
             "the prefix \"Mix\" is not one lower-case word".to_owned(),
@@ -493,7 +518,7 @@ fn an_id_is_held_to_its_kind_wherever_an_exception_does_not_name_it() {
 }
 
 #[test]
-fn an_enum_s_tag_is_type_first_and_a_variant_without_a_constant_is_no_panic() {
+fn tag_rule_prefers_type_and_handles_uneven_variants() {
     let variants = |each: Value| -> Vec<Map<String, Value>> {
         let each = each.as_array().unwrap();
         each.iter()
