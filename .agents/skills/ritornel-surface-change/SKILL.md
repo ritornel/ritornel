@@ -37,7 +37,7 @@ Every RPC method, event, permission, route constant, and wire type lives in `cra
 
 ## 2. SQLite schemas (`crates/ritornel-store/migrations/`, `schema/`)
 
-1. **Keep shipped migrations immutable:** Never edit a migration file already on the trunk branch (`schema_migration` verifies SHA-256 checksums on startup). Add a new numbered migration file, or collapse unmerged migrations on your branch into as few files as needed before landing.
+1. **Keep shipped migrations immutable:** Never edit a shipped migration (one on `main`): `schema_migration` verifies SHA-256 checksums on startup. Add a new numbered migration file, or collapse unmerged migrations on your branch into as few files as needed before landing.
 2. **Follow schema invariants:**
    - Every table is `STRICT`; never use `AUTOINCREMENT` in `server.db` or `replica.sql`.
    - Every `library.db` base table carries a non-null `INTEGER` `rev` column (only `schema_migration` and virtual `search_text` are exempt).
