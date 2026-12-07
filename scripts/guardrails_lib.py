@@ -1,6 +1,7 @@
 # Shared Rust lexical scanner, Cargo workspace discovery, and SQL schema helpers
-# used by scripts/check-budgets.py, scripts/check-clippy-config.py, and
-# scripts/check-schema.py so every guardrail uses identical parsing rules.
+# used by scripts/check-budgets.py, scripts/check-clippy-config.py,
+# scripts/check-schema.py, scripts/check-docs.py, and scripts/pr-summary.py so
+# every guardrail uses identical parsing rules.
 
 import dataclasses
 import json
@@ -758,6 +759,22 @@ def split_top_level_commas(text: str) -> list[str]:
     if tail:
         parts.append(tail)
     return parts
+
+
+DIRECT_IGNORE_RE = re.compile(r"^\s*#\[\s*ignore(?:\s*=|\s*\(|\s*\])")
+CFG_ATTR_RE = re.compile(r"^\s*#\[\s*cfg_attr\s*\((.*)\)\s*\]\s*$")
+
+
+def is_ignore_attr(line: str) -> bool:
+    """Whether a one-line attribute ignores a test: `#[ignore]` or `#[cfg_attr(<cond>, ..., ignore)]`."""
+    code = line.split("//", 1)[0]
+    if DIRECT_IGNORE_RE.match(code):
+        return True
+    m = CFG_ATTR_RE.match(code)
+    if not m:
+        return False
+    items = split_top_level_commas(m.group(1))
+    return any(re.match(r"^ignore(?:\s*=|\s*\(|$)", item.strip()) for item in items[1:])
 
 
 def _count_lint_items_in_args(args_str: str) -> int:

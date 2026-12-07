@@ -1,126 +1,177 @@
 # Ritornel Architecture
 
-Ritornel is a local-first music player built as a server and its clients. `ritornel-server` owns the library database, the audio pipeline, and the listening history; every client—the GPUI desktop app and `ritornelctl`—talks to it over a single local contract.
+Ritornel is a local-first music player built around a single server binary (`ritornel-server`) and thin clients. A running `ritornel-server` owns live databases, audio playback, and listening history; every client—the GPUI desktop app, `ritornelctl`, embedded hosts, and remote clients—talks to it over one wire contract.
 
 ## Shape
 
 ```text
-clients                          server
-desktop app (GPUI) ──┐
-                     ├─ contract (JSON-RPC over WS + HTTP media) ─► ritornel-server
-ritornelctl        ──┘                                                ├── library.db (catalog, evidence, history)
-                                                                      ├── server.db  (identity, playback, jobs, outbox)
-                                                                      └── audio output & media session (optional)
+local / embedded clients                hub (ritornel-server)
+desktop app (GPUI) ──┐                   ├── library.db  (catalog, evidence, history, sync)
+ritornelctl        ──┼─ loopback WS/HTTP ┼── server.db   (identity, sessions, playback, jobs, outbox)
+embedded host (iOS) ─┘  (or in-memory)   └── audio output, media session, external renderers, portable sync (optional)
+                                         ▲
+remote clients ── private-network TLS ───┤  (JSON-RPC over WS + HTTP media/art/stream; ticket/media tokens)
+                                         │
+satellites (ritornel-server) ────────────┘  (pinned Ed25519 TLS: forwarded library RPCs, presence socket,
+  ├── server.db  (identity, hub_link,        pulled masters/covers, link.observation listen delivery)
+  │               playback, jobs, outbox)
+  ├── cache/     (pulled masters, covers, audio-index.json)
+  └── local audio output & media session (optional)
 ```
 
-Every client uses the same wire contract. The desktop app starts a bundled `ritornel-server` as a separate process (or connects to one already running) and has no in-process shortcut into the engine or database.
+Every client uses the same JSON-RPC and HTTP contract (`ritornel-contract`). The desktop app connects to an existing local server or launches a bundled `ritornel-server` as a separate process; an embedded host (such as an `aarch64-apple-ios` app) connects over in-memory channels (`Server::connect_in_memory`) through the same dispatcher, permissions, and session bounds. No client has an in-process shortcut into the storage layer or engine.
 
-The server can also be built with MusicBrainz, portable sync and the full set of image formats (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`) as a headless Linux hub: no audio output, no media session, no Last.fm plugin, and no system library beyond libc. `library.db` and `server.db` already include a server identity, hub pointer/epoch, server registry, and delivery outbox so a library can be owned by one server while listens originate elsewhere.
+A **hub** is the single `ritornel-server` allowed to write a `library.db` (enforced by `library_meta.hub_server_id`). A **satellite** is a `ritornel-server` with no `library.db` of its own: it holds its own `server.db`, local player, queue, and listen outbox, forwards library calls to its hub over Ed25519-pinned TLS 1.3 (RFC 7250 raw public keys), maintains a presence socket for remote player control and diagnostics, caches pulled masters and track summaries locally, and delivers closed listens via `link.observation`. Remote clients connect over `private:<port>` with the same pinned TLS transport, using single-use WebSocket tickets (`POST /v1/ticket`) and session-scoped media tokens (`GET /v1/images/…`).
+
+`ritornel-server` supports trimmed feature profiles:
+
+- **Headless Linux hub** (`--no-default-features --features musicbrainz,portable-sync,extra-image-formats`): no audio output, media session, Last.fm, UPnP/DLNA discovery, or system library beyond libc.
+- **Headless Linux player** (`--no-default-features --features audio-output`): ALSA playback without media session, Last.fm, portable sync, transcode, or extra image formats.
+- **Embedded iOS player** (`aarch64-apple-ios`, `--no-default-features --features audio-output`): Core Audio playback and in-memory client transport without portable sync, transcode, UPnP, or extra image formats.
 
 ## Workspace and dependency direction
 
-The main Cargo workspace (`Cargo.toml`) holds the library crates, two binaries, and the unshipped `ritornel-diff` tool. The desktop app (`apps/desktop`) is an excluded Cargo workspace of its own so the server and headless hub build without GPUI or any desktop library.
+The main Cargo workspace (`Cargo.toml`) holds 19 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 2 unshipped test-only crates (`ritornel-conformance-server`, `ritornel-playback-alloc-test`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 2 members (`ritornel-desktop-gpui` and `ritornel-ui`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
 
 | Path | Role |
 |---|---|
-| `crates/ritornel-build` | Build-script dependency for all three binaries. Computes their display version from release tags or explicit build inputs. |
-| `crates/ritornel-contract` | Every RPC call, event, and wire type, defined once (`methods.rs`). Generates `contract/contract.ts` and `contract/contract.json`. |
+| `crates/ritornel-build` | Build-script dependency for all three shipped binaries (`ritornel-server`, `ritornelctl`, `ritornel-desktop-gpui`). Computes display versions from release tags or explicit build inputs. |
+| `crates/ritornel-contract` | Every RPC call, event, permission, route, and wire type, defined once (`methods.rs`). Generates `contract/contract.ts`, `contract/contract.json`, `contract/RitornelContract.swift`, and `contract/contract.version`. |
 | `crates/ritornel-domain` | Pure logic: tag extraction, normalization, recording resolution, catalog projection, history derivation, scrobble matching, and copy selection. No I/O, clock, or SQLite. |
-| `crates/ritornel-audio` | Probes audio streams, hashes packets, preserves raw tags, reads playback gain, decodes/resamples PCM streams with `FileFacts`, and decodes/scales cover artwork. |
-| `crates/ritornel-store` | Pure-SQLite storage layer: connection pools, migrations, typed row decoding (`sql_row!`/`SelectSpec`), `ServerStore`, `LibraryStore`, jobs, links, service sessions, and `InvalidationSet`. No async runtime, audio, or networking. |
+| `crates/ritornel-audio` | Probes audio streams, hashes audio packets, preserves raw tags, reads playback gain, decodes/resamples PCM streams with `FileFacts`, and decodes/scales cover artwork. |
+| `crates/ritornel-store` | Pure-SQLite storage layer: connection pools, migrations, typed row decoding (`sql_row!`/`SelectSpec`), `ServerStore`, `LibraryStore`, jobs, links, service sessions, ops authorizer (`OpsConnection`), replica snapshot export (`replica.rs`), and `InvalidationSet`. No async runtime, audio, or networking. |
 | `crates/ritornel-catalog` | Scanning, artwork, ReplayGain persistence, list queries, lookup, curation, statistics, and the resident catalog resolver. |
 | `crates/ritornel-history` | Listening history, external imports, scrobble delivery, portable play logs and counters, ratings, export, and record health over `ritornel-store`. No async runtime, audio, networking, or `ritornel-engine` dependency. |
-| `crates/ritornel-playback` | Player actor, queue/session persistence, listen staging/outbox, timekeeping, audio decoding/resampling, and output pipeline (`cpal` behind `audio-output`). No `ritornel-engine`, `ritornel-catalog`, `ritornel-history`, or networking. |
+| `crates/ritornel-playback` | `Player` state machine, queue/session persistence, listen staging/outbox, timekeeping, audio decoding/resampling, and output pipeline (`cpal` behind `audio-output`). No `ritornel-engine`, `ritornel-catalog`, `ritornel-history`, or networking. |
 | `crates/ritornel-transcode` | Encoder profiles and probing, content-addressed derivative disk cache, worker pool, and ephemeral transfer packaging over `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract`. No `ritornel-engine`, device crates, or platform audio dependency. |
-| `crates/ritornel-engine` | Backups, portable sync, and wiring between the catalog, history, transcode, playback, and stores. No networking or audio output. |
-| `crates/ritornel-client` | Shared Rust client: server discovery/launch and typed contract calls. |
+| `crates/ritornel-engine` | Backups, portable sync planning, database inspection, test fixtures, and wiring between catalog, history, transcode, playback, and stores. No networking or audio output. |
+| `crates/ritornel-client` | Shared Rust client: server discovery/launch, TLS/loopback/in-memory transports, and typed contract calls. |
 | `crates/ritornel-source` | Traits and wire-independent types for optional external-source plugins (`HistorySource`, `Sink`, `Catalogue`). |
-| `crates/ritornel-device` | Traits and transport-independent types for the portable players and folders a library is synced to (`DeviceDriver`, `DeviceSession`, and the capabilities a session hands out: `MountedStorage` or `ObjectDbStorage`, `PlayLogSource` or `PlayCounterSource`), and the session every mounted volume shares. |
-| `crates/ritornel-device-rockbox` | Players running Rockbox as a device family, implementing `ritornel-device`. |
-| `crates/ritornel-device-zune` | Microsoft Zune players over MTPZ as a device family, implementing `ritornel-device`. |
-| `crates/ritornel-sync` | Portable sync: registers the device families a build drives (Zune behind its `mtp` feature) and re-exports `ritornel-device`, so the server names no family. |
+| `crates/ritornel-device` | Traits and transport-independent types for synced portable players and folders (`DeviceDriver`, `DeviceSession`, `MountedStorage`, `ObjectDbStorage`, `PlayLogSource`, `PlayCounterSource`) plus the shared mounted-volume session. |
+| `crates/ritornel-device-rockbox` | Rockbox portable-player driver implementing `ritornel-device`. |
+| `crates/ritornel-device-zune` | Microsoft Zune MTPZ driver implementing `ritornel-device`. |
+| `crates/ritornel-sync` | Portable sync registry: registers compiled-in device families (Zune behind `mtp`) and re-exports `ritornel-device`, so `ritornel-server` names no family directly. |
 | `crates/ritornel-lastfm` | Last.fm plugin implementing `ritornel-source` behind the server's `lastfm` feature. |
 | `crates/ritornel-musicbrainz` | MusicBrainz plugin implementing `ritornel-source`'s `Catalogue` behind the server's `musicbrainz` feature. |
-| `crates/ritornel-diff` | `ritornel-diff`, a tool that is not shipped: checks offline that a restore from a backup put back every durable row and that rebuilt projections match. |
-| `crates/ritornel-windows` | Safe wrappers around the few Win32 calls the standard library cannot make (byte-range locks, file identity, interrupt clock, hidden shutdown window, and, with its `media` feature, the system media transport controls). Empty on non-Windows. |
-| `crates/ritornel-conformance-server` | Unshipped test-only synthetic peer fixture (`shipped = false`) for mixed-version contract tests against `ritornel-server` and `ritornel-client`. Never linked by shipped crates. |
-| `apps/server` | `ritornel-server`: socket listener, auth/sessions, job runner, file watcher, media keys/Now Playing, and platform service integration. |
-| `apps/ritornelctl` | Command-line client over `ritornel-client`. |
-| `apps/desktop` | GPUI desktop app (`ritornel-desktop-gpui`), built on `ritornel-client` and `ritornel-contract`. |
+| `crates/ritornel-windows` | Safe wrappers around the Win32 and WinRT calls the standard library cannot make (byte-range locks, file identity, relative folder traversal, durable renames, interrupt clock, machine GUID/name, locale, hidden shutdown window, and System Media Transport Controls behind `media`). Empty on non-Windows. |
+| `crates/ritornel-diff` | Unshipped offline tool (`shipped = false`): checks on stopped, sidecar-free database copies that a restore from a backup put back every durable row and that rebuilt projections match. |
+| `crates/ritornel-conformance-server` | Unshipped test-only synthetic peer harness (`shipped = false`) for mixed-version contract tests against `ritornel-server` and `ritornel-client`. Never linked by shipped crates. |
+| `crates/ritornel-playback-alloc-test` | Unshipped test-only crate (`shipped = false`) with a `#[global_allocator]` counting allocator verifying zero heap allocations and deallocations in the real-time audio callback. |
+| `apps/server` | `ritornel-server`: HTTP/WS/TLS listener, auth/sessions, hub/satellite uplink, per-player async `PlayerActor` tasks, job runner, file watcher, UPnP/DLNA external player discovery/streaming, portable-device tending, media keys/Now Playing, and platform service integration. |
+| `apps/ritornelctl` | Command-line client over `ritornel-client`. Never opens SQLite directly. |
+| `apps/desktop` | GPUI desktop app (`ritornel-desktop-gpui`, binary `ritornel-gpui`), built on `ritornel-client`, `ritornel-contract`, and `ritornel-ui`. |
+| `apps/desktop/crates/ritornel-ui` | Reusable GPUI UI primitives (`ritornel-ui`: accessibility, focus, sliders, elastic scrolling) in the desktop workspace. Free of `ritornel-client`, storage, and domain code. |
 
 Dependencies point strictly one way, enforced by `scripts/check-deps.py` in CI:
 
 ```text
 ritornel-contract ◄── ritornel-domain ◄── ritornel-audio ◄── ritornel-catalog ◄── ritornel-engine ◄── ritornel-server
-ritornel-contract ◄── ritornel-domain ◄── ritornel-store ◄── ritornel-history ◄── ritornel-engine ◄── ritornel-server
-ritornel-store    ◄── ritornel-catalog, ritornel-diff
-ritornel-store, ritornel-audio ◄── ritornel-transcode ◄── ritornel-engine, ritornel-server
-ritornel-store, ritornel-audio ◄── ritornel-playback ◄── ritornel-engine, ritornel-server
-ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desktop-gpui
-ritornel-source   ◄── ritornel-history, ritornel-engine
-ritornel-device   ◄── ritornel-history (optional feature), ritornel-engine (optional feature)
-ritornel-device   ◄── ritornel-device-rockbox ◄── ritornel-sync ◄── ritornel-server (optional feature)
-ritornel-device   ◄── ritornel-device-zune ◄── ritornel-sync (optional feature)
-ritornel-source   ◄── ritornel-lastfm ◄── ritornel-server (optional feature)
-ritornel-source   ◄── ritornel-musicbrainz ◄── ritornel-server (optional feature)
+ritornel-contract ◄── ritornel-store  ◄── ritornel-catalog, ritornel-history, ritornel-transcode, ritornel-playback, ritornel-engine
+ritornel-domain   ◄── ritornel-catalog, ritornel-history, ritornel-transcode, ritornel-playback, ritornel-engine
+ritornel-audio    ◄── ritornel-transcode, ritornel-playback
+ritornel-history  ◄── ritornel-engine
+ritornel-transcode, ritornel-playback ◄── ritornel-engine (optional), ritornel-server
+ritornel-store    ◄── ritornel-diff
+ritornel-contract ◄── ritornel-client ◄── ritornelctl, ritornel-desktop-gpui, ritornel-server
+ritornel-ui       ◄── ritornel-desktop-gpui
+ritornel-source   ◄── ritornel-history, ritornel-engine, ritornel-server
+ritornel-source   ◄── ritornel-lastfm, ritornel-musicbrainz ◄── ritornel-server (optional)
+ritornel-device   ◄── ritornel-history (optional), ritornel-engine (optional)
+ritornel-device   ◄── ritornel-device-rockbox ◄── ritornel-sync ◄── ritornel-server (optional)
+ritornel-device   ◄── ritornel-device-zune    ◄── ritornel-sync (optional)
 ```
 
 Key boundary rules:
 
-- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`) links `ritornel-engine`, `ritornel-playback`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, or `rusqlite`.
-- `ritornel-audio` depends directly on `ritornel-domain` for payload types and (behind its `confinement` feature, on Windows) `ritornel-windows` for handle-relative folder traversal. It has no SQLite, async runtime, or platform audio dependency.
-- `ritornel-store` depends only on `ritornel-domain` and `ritornel-contract` among workspace crates. It has no async runtime (`tokio`), audio, or network dependency.
-- `ritornel-catalog` and `ritornel-history` read ratings through `ritornel-store`. Neither depends on the other. The engine supplies the scanner with history matching and name reconciliation at library open.
-- `ritornel-history` depends only on `ritornel-store`, `ritornel-domain`, `ritornel-contract`, `ritornel-source`, and (behind `portable-sync`) `ritornel-device` among workspace crates. It never depends on `ritornel-engine`, async runtimes (`tokio`), audio, or networking.
-- `ritornel-transcode` depends only on `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract` among workspace crates, with no `ritornel-engine`, device crates, or platform audio dependency.
+- No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`, `ritornel-ui`) links `ritornel-engine`, `ritornel-playback`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, or `rusqlite`. `ritornel-ui` also forbids `ritornel-client`.
+- `ritornel-audio` depends directly only on `ritornel-domain` and (behind `confinement`, on Windows) `ritornel-windows`. It has no SQLite, async runtime, or platform audio dependency.
+- `ritornel-store` depends directly only on `ritornel-contract` among workspace crates (`scripts/check-deps.py` caps its workspace dependencies to `ritornel-domain` and `ritornel-contract`). It has no async runtime (`tokio`), audio, or network dependency.
+- `ritornel-catalog` and `ritornel-history` never depend on each other; both sit over `ritornel-store`, `ritornel-domain`, and `ritornel-contract`.
+- `ritornel-history` never depends on `ritornel-engine`, `ritornel-audio`, `tokio`, platform audio, or networking.
+- `ritornel-transcode` depends only on `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract` among workspace crates.
+- `ritornel-playback` never depends on `ritornel-engine`, `ritornel-catalog`, `ritornel-history`, `ritornel-source`, `ritornel-transcode`, device crates, or HTTP/mDNS networking.
 - `ritornel-domain` does no I/O and never links `rusqlite`.
-- The core engine never depends on any plugin crate (`ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-device-rockbox`, `ritornel-device-zune`, `scrobl`, `reqwest`), and among workspace crates a plugin depends only on `ritornel-source`, and a device family only on `ritornel-device` (plus `ritornel-windows` transitively on Windows).
-- `ritornel-server` never depends directly on `ritornel-device`, `ritornel-device-rockbox`, or `ritornel-device-zune`: it reaches them through `ritornel-sync`, which depends on nothing else among workspace crates and which the engine never depends on.
-- Every crate in the main workspace forbids `unsafe_code` except `ritornel-windows`.
-- OS-specific code sits in a `platform` module per crate (one file per OS behind identical plain functions); no OS `cfg` appears outside it except in platform-specific tests. See [`docs/internals/platforms.md`](docs/internals/platforms.md).
+- Neither `ritornel-engine` nor any shipped crate links `ritornel-conformance-server` or `ritornel-diff`.
+- `ritornel-engine` never depends on any plugin or device-family crate (`ritornel-lastfm`, `ritornel-musicbrainz`, `ritornel-device-rockbox` in normal dependencies, `ritornel-device-zune`, `ritornel-sync`, `scrobl`, `reqwest`). Among workspace crates, a plugin depends only on `ritornel-source` and a device family depends only on `ritornel-device` (plus `ritornel-windows` on Windows), with no `rusqlite`. `ritornel-server` reaches portable device families solely through `ritornel-sync` (never declaring `ritornel-device*` in any `apps/server/Cargo.toml` dependency table).
+- Every shipped crate in the main workspace forbids `unsafe_code` except `ritornel-windows` (where `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` are denied). Unshipped `ritornel-playback-alloc-test` sets `unsafe_code = "deny"` for its counting global allocator integration test. In `apps/desktop`, `ritornel-ui` forbids `unsafe_code`, while `ritornel-desktop-gpui` sets `unsafe_code = "deny"` with scoped allows inside `apps/desktop/src/platform/`.
+- OS-specific behavior sits in a `platform` module per crate (one file per OS behind identical plain functions); outside `platform` modules, OS `cfg` is kept to platform-specific tests, target/feature wiring (such as audio backends in `ritornel-playback` or macOS swipe helpers in `apps/desktop`), and `ritornel-windows`. See [`docs/internals/platforms.md`](docs/internals/platforms.md).
 
 ## Core invariants
 
-- **Servers own real resources.** Only `ritornel-server` touches SQLite databases, audio files, or audio output devices. One server holds an exclusive lock on a data directory at a time.
-- **Two SQLite databases.** `library.db` holds the library (catalog, evidence, file locations, listening history, ratings); `server.db` holds server-local state (server identity, sessions, persisted playback queue, jobs, listen staging, outbox). Keeping them separate lets a library move cleanly between machines.
-- **Durable vs. rebuildable.** Raw source payloads, owner curation decisions, raw history observations, ratings, and corrections are durable and never overwritten in place. Extracted claims, displayed metadata, FTS search indexes, and derived play events are rebuildable projections.
-- **Current placement and append-only history.** A source item has at most one placement. A change to its recording or track rebinds listening history in the same transaction. Raw observations retain their source item.
+- **Servers own live data; offline tools operate on stopped data or copies.** Only a running `ritornel-server` opens live SQLite databases, audio files, or audio output devices, holding an exclusive OS lock on `server.lock`. The offline `ritornel-diff` tool and stopped-server maintenance commands (`ritornel-server outbox`, `ritornel-server credential rotate`) operate only on stopped data directories or sidecar-free copies.
+- **Two SQLite databases plus a replica schema.** `library.db` (60 base tables + 1 FTS5 virtual table, 0 views) holds the library (catalog, evidence, file locations, listening history, ratings, portable sync); `server.db` (14 base tables) holds machine-local state (server identity, sessions, hub link, persisted playback queues, jobs, listen staging/outbox, transcode cache index). Keeping them separate lets a library move cleanly between machines. A third schema, `schema/replica.sql` (16 base tables + 1 FTS5 virtual table), defines the read-only catalog snapshot exported by `crates/ritornel-store/src/replica.rs` for future satellite catalog replication; offline satellite browsing does not ship yet—satellites forward library reads to the hub while caching pulled masters and track summaries.
+- **Durable vs. rebuildable.** Raw source payloads, curation decisions, raw history observations, ratings, and corrections are durable and never overwritten in place. Extracted claims, displayed metadata, FTS search indexes, and derived play events are rebuildable projections confined by SQLite authorizers during rebuilds.
+- **Domain decides; SQL selects and sums.** What evidence means (tag extraction, normalization, which recording a file resolves to, which listens make a play, what a scrobble matches, which copy plays) is decided by pure functions in `ritornel-domain`: the store feeds them rows and writes what they return. SQL in `ritornel-store`, `ritornel-catalog`, and `ritornel-history` works only over what was stored: it filters, searches, orders, and pages lists, reads current state from append-only rows, and keeps totals. Where two SQL paths must give the same answer (the hub's `library.db` and the catalog replica answering a list search, or incremental history totals and a full rebuild), a test holds them together (see "Invariants and checks").
+- **Current placement and append-only history.** A source item has at most one current placement. Changing its recording or track rebinds listening history in the same transaction. Raw observations remain append-only and retain their source item.
 - **Hands-off files.** Ritornel reads music files and never modifies, renames, or deletes them.
-- **Migrations are immutable.** Once a numbered migration lands on `main`, it is never edited; schema changes add a new migration file and regenerate `schema/*.sql` (`mise run schema`).
-- **Generated snapshots stay in sync.** `schema/library.sql`, `schema/server.sql`, `contract/contract.ts`, and `contract/contract.json` are generated from code and verified by tests in `mise run check`.
+- **Migrations are immutable.** A shipped migration (one on `main`) is never edited; schema changes add a new migration file and regenerate `schema/*.sql` (`mise run schema`).
+- **Schema and contract snapshots stay in sync.** `schema/library.sql`, `schema/server.sql`, `contract/contract.ts`, `contract/contract.json`, `contract/RitornelContract.swift`, and `contract/contract.version` are generated from code (`mise run schema`, `mise run contract`), while `schema/replica.sql` is written by hand and embedded via `include_str!` (`REPLICA_SCHEMA`). Table classification and compatibility metadata live in `schema/tables.toml` and `contract/version.toml`, and all snapshots are verified in `mise run check`.
+- **Whole-DB backup and restore verification.** Backups write outside `<data-dir>` with SHA-256 manifests and scrobble holds, and `ritornel-diff` verifies restore integrity offline on stopped copies (see [`docs/internals/server.md`](docs/internals/server.md) and [`docs/internals/cutover.md`](docs/internals/cutover.md)).
+
+## Invariants and checks
+
+| Invariant | Enforced by | Notes |
+|---|---|---|
+| One-way crate dependencies and feature isolation (clients, headless hub, bare server, iOS) | `scripts/check-deps.py` | Covers main workspace and `apps/desktop`. |
+| Crate registration, shipped LOC, lint exemptions, table/RPC/dependency caps | `scripts/check-budgets.py` | Enforced against `budgets.toml`; test code is excluded from LOC and exemption caps. |
+| Binary size ceilings (arm64 headless player and `ritornelctl`) | `scripts/player-footprint.sh` | Checked against `[binaries]` in `budgets.toml` in `.github/workflows/post-merge.yml` (not PR CI). |
+| Per-crate Clippy ban parity (no shadowed `.clippy.toml`, layer bans) | `scripts/check-clippy-config.py` | Compares strict crates against `clippy.template.toml`; legacy crates listed in the script are pending migration. |
+| `unsafe_code` forbidden in shipped main-workspace crates (except `ritornel-windows`) | `mise run lint` | Compiler-enforced via workspace `[lints]` inheritance (`unsafe_code = "forbid"` in root `Cargo.toml`; per-crate `[lints]` opt-outs are not checked by `scripts/check-budgets.py`). `ritornel-windows`, `apps/desktop/src/platform/`, and unshipped `ritornel-playback-alloc-test` carry scoped `unsafe`. |
+| No production SQL JSON extraction; exhaustive `schema/tables.toml` classification | `scripts/check-schema.py` | Legacy exception: `crates/ritornel-engine/`. |
+| Committed SQL schema snapshots (`library`, `server`, `replica`) and `rev` column coverage | `crates/ritornel-engine/src/schema_snapshot.rs::server_schema_matches_the_committed_snapshot`, `crates/ritornel-engine/src/schema_snapshot.rs::library_schema_matches_the_committed_snapshot`, `crates/ritornel-engine/src/schema_snapshot.rs::replica_schema_matches_the_committed_snapshot`, `crates/ritornel-engine/src/schema_snapshot.rs::every_library_table_carries_the_revision_it_last_changed_at` | `library.sql` and `server.sql` are regenerated with `mise run schema` (`schema_migration` and virtual `search_text` are the only `library.db` `rev` exemptions); `schema/replica.sql` is written by hand and embedded via `include_str!` (`REPLICA_SCHEMA`), and `replica_schema_matches_the_committed_snapshot` pins its table/view count and `rev` exemptions. |
+| Append-only immutable tables (`BEFORE UPDATE`/`DELETE` under `recursive_triggers` and static `REPLACE` ban) | `crates/ritornel-engine/src/schema_snapshot.rs::every_durable_immutable_table_rejects_update_delete_and_replace_under_recursive_triggers`, `crates/ritornel-engine/src/history_tests/history_store_tests.rs::no_statement_replaces_a_row_of_a_table_that_keeps_its_rows` | Covers all 14 `library.db` and 1 `server.db` `durable_immutable` tables. |
+| Immutable shipped migrations and checksum verification | `crates/ritornel-store/src/migrate.rs::a_shipped_migration_that_changed_is_refused` | Applied checksums in `schema_migration` are checked before journal-mode or schema changes. |
+| Pinned bundled SQLite version, connection pragmas, and panic rollback | `crates/ritornel-store/src/sqlite.rs::the_bundled_sqlite_is_the_one_asserted`, `crates/ritornel-store/src/sqlite.rs::a_file_is_opened_with_the_settings_the_notes_ask_for`, `crates/ritornel-store/src/sqlite.rs::panic_in_transaction_rolls_back` | Pins bundled SQLite (`3.54.1`) with `WAL`, `synchronous = FULL`, `foreign_keys = ON`, and `recursive_triggers = ON`. |
+| Single-writer hub guard and exclusive data-directory lock | `crates/ritornel-store/src/library_store.rs::a_library_whose_pointer_names_another_server_or_none_is_not_opened_for_writing`, `apps/server/src/lock.rs::a_second_lock_is_refused_and_names_the_holder` | Hub check runs read-only before opening `library.db` for writing; `server.lock` prevents concurrent servers. |
+| Ops table read isolation (secret columns denied by SQLite authorizer) | `crates/ritornel-store/src/ops.rs::blocks_all_five_secret_columns`, `crates/ritornel-store/src/ops.rs::blocks_catalog_pragma_attach_writes_and_functions` | Compiled allowlist from `schema/tables.toml` with fixed `ORDER BY rowid` queries. |
+| Derived projection write confinement (authorizer blocks durable tables) | `crates/ritornel-store/src/library_store.rs::authorizer_blocks_every_durable_and_history_table_and_allows_derived_catalog`, `crates/ritornel-store/src/library_store.rs::history_projection_authorizer_permits_only_derived_history` | Enforced via SQLite authorizer during catalog and history rebuilds. |
+| Hub and catalog replica answer short and accent-folded list searches identically | `crates/ritornel-engine/src/list_tests.rs::hub_and_catalog_replica_answer_short_and_folded_searches_identically` | Compares `LibraryStore::search` over `library.db` with `Catalog::search_connection` over a replica exported from it. |
+| Incremental history totals match a full rebuild | `crates/ritornel-engine/src/list_tests.rs::incremental_totals_match_full_history_rebuild_across_writes_and_curation` | Compares `listener_recording_state` and totals kept incrementally through a rating and curation writes with what `history.rebuild` derives. |
+| Generated contract snapshots (`contract.ts`, `contract.json`, `RitornelContract.swift`, `contract.version`) and version policy | `scripts/check-contract.py`, `crates/ritornel-contract/src/typescript.rs::the_committed_typescript_is_what_the_contract_generates`, `crates/ritornel-contract/src/typescript.rs::the_version_file_is_this_builds_version_and_wire`, `crates/ritornel-contract/src/json_schema.rs::the_committed_json_schema_is_what_the_contract_generates`, `crates/ritornel-contract/src/tests/swift.rs::swift_contract_matches_in_both_orders` | Regenerated with `mise run contract`; checked against trunk merge-base and `contract/version.toml`. |
+| Mixed-version contract negotiation and additive wire tolerance | `crates/ritornel-conformance-server/tests/mixed_version.rs::current_satellite_joins_floor_compatible_hub_with_capability_degradation`, `crates/ritornel-conformance-server/tests/mixed_version.rs::current_satellite_joins_newer_hub_with_additive_wire_tolerance`, `crates/ritornel-conformance-server/tests/mixed_version.rs::strict_deny_unknown_fields_enforced_against_real_hub` | Uses synthetic peers; live older-floor binary testing is deferred while `MIN_CONTRACT_VERSION == CONTRACT_VERSION`. |
+| Transport and credential gating (TLS required for link tokens and off-loopback owner auth) | `apps/server/src/listener/auth_tests.rs::rejects_owner_credential`, `apps/server/src/listener/auth_tests.rs::revokes_link_credential` | Link tokens seen over plain HTTP are revoked immediately. |
+| Real-time audio callback heap-allocation ban | `crates/ritornel-playback-alloc-test/tests/callback_zero_alloc.rs::audio_callback_does_zero_heap_allocations_across_full_lifecycle` | Counting `#[global_allocator]` checks zero heap allocations and deallocations in the callback; it does not check locks or syscalls. |
+| Backup/restore verification | `crates/ritornel-diff/tests/offline.rs::restore_accepts_protected_backup`, `crates/ritornel-diff/tests/offline.rs::restore_accepts_durable_only_backup` | Offline verification via `ritornel-diff` on stopped, sidecar-free copies. |
+| Replica snapshot export fails closed during pending rebuilds | `crates/ritornel-store/src/replica.rs::export_catalog_replica_refuses_mid_rebuild`, `crates/ritornel-store/src/replica.rs::export_catalog_replica_refuses_unprojected_library` | Covers snapshot export only; offline satellite browsing is not shipped. |
+| Test timing hygiene, doc citations, build versions, commit trailers, and licences/advisories | `scripts/check-test-sleeps.py`, `scripts/check-docs.py`, `scripts/check-build-version.py`, `scripts/check-commit-trailers.py`, `mise run licenses` | Run as part of `mise run check`. |
+| Hands-off master audio files (never modify, rename, or delete user music files) | Prose / manual review | Enforced by read-only opens and code review. |
+| OS-specific code confined to per-crate `platform` modules | Prose / manual review | Enforced by code review; see `docs/internals/platforms.md`. |
+| Invented test data only (no real library or listening history committed) | Prose / manual review | Enforced by code review; see `CONTRIBUTING.md`. |
 
 ## Vocabulary
 
 | Term | Meaning |
 |---|---|
 | **Server** | The `ritornel-server` process that owns databases, files, and audio output on one machine. |
-| **Hub** | The single server allowed to write a library database (identified by a hub pointer and epoch in `library.db`). |
-| **Client** | A program (`ritornel-desktop-gpui`, `ritornelctl`) talking to one server through the contract. |
+| **Hub** | The single server allowed to write a library database (identified by `hub_server_id` and `hub_epoch` in `library_meta`). |
+| **Satellite** | A `ritornel-server` linked to a hub over pinned TLS: it plays locally, forwards library calls to the hub, caches pulled masters/covers, and delivers listens via its outbox. |
+| **Client** | A program (`ritornel-desktop-gpui`, `ritornelctl`, embedded host, or remote client) talking to a server through the contract. |
 | **Contract** | The single schema of JSON-RPC calls, events, and HTTP media endpoints defined in `ritornel-contract`. |
-| **Core** | What every server installation includes: library, identity, history, playback, and the contract. |
+| **Core** | What every server installation includes: library/store boundary, identity, history, playback, and the contract. |
 | **Plugin** | An optional crate compiled behind a Cargo feature and trait (such as `ritornel-lastfm` behind `ritornel-source`). |
 | **Recording** | One musical performance or mix. Remasters share a recording; remixes do not. |
 | **Release / Release group** | A release is an album as published; a release group gathers editions of the same album. |
-| **Track appearance** | A recording at a specific position on a release (or without a release for loose files). |
+| **Track** (formerly track appearance) | A recording at a specific position on a release (or without a release for loose files). |
 | **Source item** | One item reported by a source (a scanned file or an imported scrobble), with its raw payload kept by revision. |
 | **Audio asset** | One distinct encoded audio stream, keyed by an audio-only BLAKE3 hash so retagging does not change identity. |
 | **Listen** | A raw playback observation recorded by Ritornel's player (duration, ranges heard, start/end reason, context). |
 | **Play event** | A derived, deduplicated play bound to a recording and judged by a versioned play rule. |
+| **Catalog replica** | A read-only derived SQLite snapshot matching `schema/replica.sql` exported from `library.db` for future satellite replication. |
 
 ## Subsystem guides
 
 Detailed guides for shipped subsystems live under `docs/internals/`:
 
 - [`docs/internals/server.md`](docs/internals/server.md) — server lifecycle, data directory, backups, SQLite rules, receipts, jobs, record health, and testing.
-- [`docs/internals/platforms.md`](docs/internals/platforms.md) — macOS, Linux, Windows, and headless hub support, OS boundaries, and platform decisions.
-- [`docs/internals/contract.md`](docs/internals/contract.md) — wire schema, TypeScript generation, HTTP routes and tickets, JSON-RPC framing, list views, events, commands, and cover media.
-- [`docs/internals/schema.md`](docs/internals/schema.md) — two-database split, durable vs. rebuildable tables, immutability triggers, ratings, revision stamping, and migrations.
+- [`docs/internals/platforms.md`](docs/internals/platforms.md) — macOS, Linux, Windows, headless hub/player, and embedded iOS support, OS boundaries, and platform decisions.
+- [`docs/internals/contract.md`](docs/internals/contract.md) — wire schema, TypeScript/JSON/Swift generation, HTTP routes and tickets, JSON-RPC framing, list views, events, commands, and cover media.
+- [`docs/internals/schema.md`](docs/internals/schema.md) — two-database split, replica schema, durable vs. rebuildable tables, immutability triggers, ratings, revision stamping, and migrations.
 - [`docs/internals/plugins.md`](docs/internals/plugins.md) — compiled-in plugin boundary (`ritornel-source`), `ritornel-lastfm`, `ritornel-musicbrainz`, device families (`ritornel-device`, the folder, `ritornel-device-rockbox`, `ritornel-device-zune`), and Cargo feature gating.
-- [`docs/internals/playback.md`](docs/internals/playback.md) — audio pipeline, gapless transitions, copy selection, persisted queue, frame-counted listen recording, OS media sessions, and how a portable sync is planned.
-- [`docs/internals/history.md`](docs/internals/history.md) — immutable observations, play derivation, monotonic timekeeping, indexed queries, play logs read from portable players, Last.fm sync/scrobbling, and portable export.
-- [`docs/internals/corrections.md`](docs/internals/corrections.md) — sidecars kept with the audio, CD layouts and disc IDs read from them, MusicBrainz lookups behind the library's switch, the album and edition proposals worked out from them, and the answers that say yes or no to one, keep two albums apart, or undo another.
+- [`docs/internals/playback.md`](docs/internals/playback.md) — audio pipeline, gapless transitions, copy selection, persisted queue, frame-counted listen recording, OS media sessions, and portable sync planning.
+- [`docs/internals/history.md`](docs/internals/history.md) — immutable observations, play derivation, monotonic timekeeping, indexed queries, play logs and counters from portable players, Last.fm sync/scrobbling, and portable export.
+- [`docs/internals/corrections.md`](docs/internals/corrections.md) — sidecars kept with audio, CD layouts and disc IDs, MusicBrainz lookups behind the library switch, album/edition proposals, and curation decisions.
 - [`docs/internals/identity.md`](docs/internals/identity.md) — read-only scanning, audio-only hashing, folder watching, normalization, recording resolution, catalog projection, and scrobble matching.
-- [`docs/internals/transcoding.md`](docs/internals/transcoding.md) — encoder profiles, cached encodes, tagged copies made for one transfer, scanned ReplayGain, verification commands and link-session downloads.
-- [`docs/internals/linking.md`](docs/internals/linking.md) — server identity, hub write guard, local owner credentials, sessions, tickets, media tokens, and listener transport bounds.
+- [`docs/internals/transcoding.md`](docs/internals/transcoding.md) — encoder profiles, cached encodes, tagged copies made for one transfer, scanned ReplayGain, verification commands, and link-session downloads.
+- [`docs/internals/linking.md`](docs/internals/linking.md) — server identity, hub write guard, local credentials, sessions, tickets, media tokens, TLS transport bounds, and hub/satellite linking.
 - [`docs/internals/desktop.md`](docs/internals/desktop.md) — GPUI desktop workspace, server discovery, frame and whole-page navigation, virtualized walls and cover loading, History/Lean back views, queue, Settings, and offscreen testing.
-- [`docs/internals/cutover.md`](docs/internals/cutover.md) — `v0.1` to `v0.2` operator cutover runbook: pre-cutover drain, scrobble hold, scratch migration and offline restore verification, companion and fleet rollout ordering, and one-week rollback.
+- [`docs/internals/cutover.md`](docs/internals/cutover.md) — `v0.1` to `v0.2` operator cutover runbook: archiving `v0.1` untouched, starting `v0.2` from empty data directories (no database migration), rebuilding the library and history, and rollback.
