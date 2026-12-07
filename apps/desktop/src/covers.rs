@@ -47,6 +47,7 @@ pub(crate) const FADE: Duration = Duration::from_millis(120);
 /// What the wall wants, most wanted first, and the pixels it draws them at.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Wants {
+    pub missing_epoch: u64,
     pub ids: Vec<Id>,
     pub px: u32,
 }
@@ -62,6 +63,7 @@ pub(crate) enum Arrived {
     },
     Missing {
         art: Id,
+        epoch: u64,
     },
 }
 
@@ -169,8 +171,10 @@ impl<T> Drop for AbortOnDrop<T> {
 /// How a fetch for the wall ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Read {
-    /// The cover was sent to the wall, or it is not there.
+    /// The decoded cover was sent to the wall.
     Delivered,
+    /// No usable cover in the catalog that was asked.
+    Missing(u64),
     /// It was read, but the wall had moved on before it was decoded: it is
     /// kept compressed, and asked for again whenever it is wanted again.
     Dropped,
@@ -184,7 +188,7 @@ enum Read {
 struct Held {
     /// Sent at these pixels: until the wall takes one in, its list still
     /// names it.
-    delivered: HashSet<(Id, u32)>,
+    delivered: HashMap<(Id, u32), Read>,
     retries: Retries,
 }
 
@@ -192,9 +196,9 @@ impl Held {
     /// A fetch of `art` at `px` ended.
     fn ended(&mut self, art: Id, px: u32, read: Read, now: Instant) {
         match read {
-            Read::Delivered => {
+            Read::Delivered | Read::Missing(_) => {
                 self.retries.read(art);
-                self.delivered.insert((art, px));
+                self.delivered.insert((art, px), read);
             }
             Read::Dropped => self.retries.read(art),
             Read::Failed => {
@@ -207,13 +211,16 @@ impl Held {
     /// it has taken those in, or moved on, and wanted again they are read
     /// again.
     fn settle(&mut self, wants: &Wants, wanted: &HashSet<Id>) {
-        self.delivered
-            .retain(|(art, px)| *px == wants.px && wanted.contains(art));
+        self.delivered.retain(|(art, px), read| {
+            *px == wants.px
+                && wanted.contains(art)
+                && !matches!(read, Read::Missing(epoch) if *epoch != wants.missing_epoch)
+        });
     }
 
     /// Whether `art` is not to be asked for at `px` yet.
     fn holds(&self, art: Id, px: u32, now: Instant) -> bool {
-        self.delivered.contains(&(art, px)) || self.retries.waits(art, now)
+        self.delivered.contains_key(&(art, px)) || self.retries.waits(art, now)
     }
 
     /// When the first of `wants` that could not be read may be asked for
@@ -347,6 +354,19 @@ impl Compressed {
             }
         }
     }
+
+    fn discard_unreadable(&mut self, key: (Id, u32), bytes: &Arc<Vec<u8>>) {
+        // An aborted fetch can finish decoding after another fetch has replaced its bytes.
+        if self
+            .map
+            .get(&key)
+            .is_some_and(|held| Arc::ptr_eq(held, bytes))
+        {
+            self.map.remove(&key);
+            self.bytes -= bytes.len();
+            self.order.retain(|entry| *entry != key);
+        }
+    }
 }
 
 impl Loader {
@@ -411,6 +431,7 @@ impl Loader {
         let compressed = Arc::clone(&self.compressed);
         let arrive = self.arrive.clone();
         let wanted = self.wanted.clone();
+        let epoch = wanted.borrow().missing_epoch;
         let still_wanted = wanted.clone();
         let counts = Arc::clone(&self.counts);
         // Whether the wall still wants it, at these pixels.
@@ -419,6 +440,10 @@ impl Loader {
             wants.px == px && wants.ids.contains(&art)
         };
         async move {
+            let missing = || {
+                let _ = arrive.unbounded_send(Arrived::Missing { art, epoch });
+                (art, px, Read::Missing(epoch))
+            };
             let bucket = crate::net::bucket_in(&sizes, px);
             let fetch_bucket = |size| {
                 let http = Arc::clone(&http);
@@ -441,17 +466,18 @@ impl Loader {
             };
             let bytes = match fetch_bucket(bucket).await {
                 Ok(bytes) => bytes,
-                Err(NoArt::Missing) => {
-                    let _ = arrive.unbounded_send(Arrived::Missing { art });
-                    return (art, px, Read::Delivered);
-                }
+                Err(NoArt::Missing) => return missing(),
                 // Asked for again after a while (`Retries`).
                 Err(NoArt::Failed) => return (art, px, Read::Failed),
             };
             // Not square, and too short once cut square: once more, larger.
-            let bytes = match sharper(&bytes, px, bucket, &sizes).filter(|_| still()) {
-                Some(larger) => fetch_bucket(larger).await.unwrap_or(bytes),
-                None => bytes,
+            let (size, bytes) = if let Some(larger) = sharper(&bytes, px, bucket, &sizes)
+                && still()
+                && let Ok(sharp) = fetch_bucket(larger).await
+            {
+                (larger, sharp)
+            } else {
+                (bucket, bytes)
             };
             let Ok(permit) = Arc::clone(&decode).acquire_owned().await else {
                 return (art, px, Read::Dropped);
@@ -465,7 +491,13 @@ impl Loader {
             }
             let decoded = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                decode_cover(&bytes, px)
+                let image = decode_cover(&bytes, px);
+                if image.is_none()
+                    && let Ok(mut held) = compressed.lock()
+                {
+                    held.discard_unreadable((art, size), &bytes);
+                }
+                image
             })
             .await
             .ok()
@@ -487,9 +519,7 @@ impl Loader {
                         bytes: size,
                     });
                 }
-                None => {
-                    let _ = arrive.unbounded_send(Arrived::Missing { art });
-                }
+                None => return missing(),
             }
             (art, px, Read::Delivered)
         }
@@ -700,6 +730,7 @@ pub(crate) struct Cache {
     /// Each cover's average colour, once it has been seen.
     pub colors: HashMap<Id, Rgba>,
     pub missing: HashSet<Id>,
+    pub missing_epoch: u64,
     bytes: usize,
     budget: usize,
     pub evicted: u64,
@@ -721,10 +752,17 @@ impl Cache {
             ready: HashMap::new(),
             colors: HashMap::new(),
             missing: HashSet::new(),
+            missing_epoch: 0,
             bytes: 0,
             budget,
             evicted: 0,
         }
+    }
+
+    /// A fresh catalog or hub can answer differently, including for requests still in flight.
+    pub(crate) fn retry_missing(&mut self) {
+        self.missing.clear();
+        self.missing_epoch += 1;
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -779,8 +817,10 @@ impl Cache {
         cx: &mut App,
     ) {
         match arrived {
-            Arrived::Missing { art } => {
-                self.missing.insert(art);
+            Arrived::Missing { art, epoch } => {
+                if epoch == self.missing_epoch {
+                    self.missing.insert(art);
+                }
             }
             Arrived::Ready {
                 art,
@@ -1631,6 +1671,7 @@ mod tests {
         let now = Instant::now();
         let wants = |ids: &[Id], px| {
             let wants = Wants {
+                missing_epoch: 0,
                 ids: ids.to_vec(),
                 px,
             };
@@ -1660,6 +1701,29 @@ mod tests {
         held.ended(other, 64, Read::Failed, now);
         assert!(held.holds(other, 64, now));
         assert_eq!(held.wake(&named, now), Some(now + RETRY_FIRST));
+    }
+
+    #[gpui::test]
+    fn a_late_missing_response_cannot_block_a_new_catalog(cx: &mut gpui::TestAppContext) {
+        let art = Id::from_bytes([7; 16]);
+        let mut cache = Cache::new(1024);
+        let epoch = cache.missing_epoch;
+        cache.retry_missing();
+
+        cx.update(|cx| cache.land(Arrived::Missing { art, epoch }, 64, |_| true, 0, cx));
+        assert!(!cache.missing.contains(&art));
+
+        // The loader may see the same wanted ID on both sides of the refresh.
+        let wants = Wants {
+            ids: vec![art],
+            px: 64,
+            missing_epoch: cache.missing_epoch,
+        };
+        let mut held = Held::default();
+        let now = Instant::now();
+        held.ended(art, 64, Read::Missing(epoch), now);
+        held.settle(&wants, &HashSet::from([art]));
+        assert!(!held.holds(art, 64, now));
     }
 
     /// A JPEG `side` pixels square.
@@ -1739,6 +1803,7 @@ mod tests {
             tokio::spawn(loader.run());
             let art = Id::from_bytes([7; 16]);
             wants.send_replace(Arc::new(Wants {
+                missing_epoch: 0,
                 ids: vec![art],
                 px: 64,
             }));
@@ -1746,6 +1811,7 @@ mod tests {
             assert!(head.is_some_and(|head| head.contains("/64?")));
             // The scale changes while it is read.
             wants.send_replace(Arc::new(Wants {
+                missing_epoch: 0,
                 ids: vec![art],
                 px: 200,
             }));
@@ -1831,6 +1897,7 @@ mod tests {
 
             let art = Id::from_bytes([9; 16]);
             wants.send_replace(Arc::new(Wants {
+                missing_epoch: 0,
                 ids: vec![art],
                 px: 64,
             }));
@@ -1846,6 +1913,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             wants.send_replace(Arc::new(Wants {
+                missing_epoch: 0,
                 ids: vec![],
                 px: 64,
             }));
@@ -1858,6 +1926,7 @@ mod tests {
             // decode from the cached compressed bytes with no second HTTP read.
             tokio::spawn(loader.run());
             wants.send_replace(Arc::new(Wants {
+                missing_epoch: 0,
                 ids: vec![art],
                 px: 64,
             }));

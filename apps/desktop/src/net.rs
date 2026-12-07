@@ -9,6 +9,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
@@ -38,30 +39,27 @@ pub(crate) fn art_reads() -> u64 {
 
 /// The runtime calls, events and covers run on, for as long as the app does.
 pub(crate) fn rt() -> &'static Handle {
-    static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
-    static FALLBACK: OnceLock<Runtime> = OnceLock::new();
-    let built = RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("net")
-            .enable_all()
-            .build()
-            .ok()
-    });
-    match built {
-        Some(runtime) => runtime.handle(),
-        // A runtime that cannot be built with two threads is built with the
-        // current one: the app works, a little less smoothly.
-        None => FALLBACK
-            .get_or_init(|| {
-                #[allow(clippy::expect_used)]
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("a Tokio runtime")
-            })
-            .handle(),
-    }
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            #[allow(clippy::expect_used)]
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("net")
+                .enable_all()
+                .build()
+                .or_else(|_| fallback_runtime())
+                .expect("could not start the desktop network runtime")
+        })
+        .handle()
+}
+
+fn fallback_runtime() -> std::io::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("net")
+        .enable_all()
+        .build()
 }
 
 /// One session with the server.
@@ -151,12 +149,7 @@ impl Net {
             .into_inner();
         // A session of the local owner is `full`, and may read the status.
         let status = client.call::<ServerStatusCall>(&NoParams {}).await.ok();
-        let art = Arc::new(ArtHttp {
-            endpoint: server.endpoint,
-            token,
-            idle: Mutex::new(Vec::new()),
-            in_flight: Semaphore::new(MAX_ART_IN_FLIGHT),
-        });
+        let art = Arc::new(ArtHttp::new(server.endpoint, token));
         Ok((
             Self {
                 client: Arc::new(client),
@@ -215,12 +208,7 @@ impl Net {
     pub(crate) fn test_session(client: Arc<Client>, role: ServerRole) -> Self {
         Self {
             client,
-            art: Arc::new(ArtHttp {
-                endpoint: SocketAddr::from(([127, 0, 0, 1], 9)),
-                token: String::new(),
-                idle: Mutex::new(Vec::new()),
-                in_flight: Semaphore::new(MAX_ART_IN_FLIGHT),
-            }),
+            art: Arc::new(ArtHttp::at(SocketAddr::from(([127, 0, 0, 1], 9)))),
             image_sizes: vec![300],
             name: "Test Server".to_owned(),
             role,
@@ -242,12 +230,7 @@ impl Net {
         let id = ritornel_contract::Id::from_bytes([1; 16]);
         Self {
             client,
-            art: Arc::new(ArtHttp {
-                endpoint: SocketAddr::from(([127, 0, 0, 1], 9)),
-                token: String::new(),
-                idle: Mutex::new(Vec::new()),
-                in_flight: Semaphore::new(MAX_ART_IN_FLIGHT),
-            }),
+            art: Arc::new(ArtHttp::at(SocketAddr::from(([127, 0, 0, 1], 9)))),
             image_sizes: vec![300],
             name: "Study Mac".to_owned(),
             role: ritornel_contract::ServerRole::Satellite,
@@ -331,6 +314,7 @@ pub(crate) struct ArtHttp {
     token: String,
     idle: Mutex<Vec<SendRequest<Empty<Bytes>>>>,
     in_flight: Semaphore,
+    timeout: Duration,
 }
 
 /// The largest cover read: 1024 pixels square is well under it.
@@ -349,15 +333,19 @@ pub(crate) enum NoArt {
 }
 
 impl ArtHttp {
-    /// Covers read from `endpoint`, for tests.
-    #[cfg(test)]
-    pub(crate) fn at(endpoint: SocketAddr) -> Self {
+    fn new(endpoint: SocketAddr, token: String) -> Self {
         Self {
             endpoint,
-            token: String::new(),
+            token,
             idle: Mutex::new(Vec::new()),
             in_flight: Semaphore::new(MAX_ART_IN_FLIGHT),
+            timeout: Duration::from_secs(10),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(endpoint: SocketAddr) -> Self {
+        Self::new(endpoint, String::new())
     }
 
     /// Reads one cover. Dropped part way, the connection is closed, and the
@@ -365,10 +353,13 @@ impl ArtHttp {
     /// connection the server has closed meanwhile fails before it is
     /// answered: the cover is asked for once more, on a new one.
     pub(crate) async fn get(&self, art: Id, size: u32) -> Result<Vec<u8>, NoArt> {
-        fn failed<E>(_: E) -> NoArt {
-            NoArt::Failed
-        }
-        let _permit = self.in_flight.acquire().await.map_err(failed)?;
+        let _permit = self.in_flight.acquire().await.map_err(|_| NoArt::Failed)?;
+        tokio::time::timeout(self.timeout, self.read(art, size))
+            .await
+            .map_err(|_| NoArt::Failed)?
+    }
+
+    async fn read(&self, art: Id, size: u32) -> Result<Vec<u8>, NoArt> {
         ART_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let kept = self
             .idle
@@ -388,7 +379,7 @@ impl ArtHttp {
         let body = Limited::new(response.into_body(), MAX_ART_BYTES)
             .collect()
             .await
-            .map_err(failed)?
+            .map_err(|_| NoArt::Failed)?
             .to_bytes();
         // At most MAX_ART_IN_FLIGHT permits exist, so the idle pool stays bounded.
         if let Ok(mut idle) = self.idle.lock() {
@@ -463,12 +454,20 @@ pub(crate) fn bucket_in(sizes: &[u32], px: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn fallback_runs_spawned_tasks() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = fallback_runtime()?;
+        let (sent, received) = std::sync::mpsc::channel();
+        runtime.handle().spawn(async move { sent.send(()) });
+        received.recv_timeout(Duration::from_secs(5))?;
+        Ok(())
+    }
 
     #[test]
     fn a_server_set_up_in_this_session_syncs_devices_only_where_the_session_may_read() {
@@ -480,6 +479,23 @@ mod tests {
             assert!(!begins_to_sync(true, Hub, now));
         }
         assert!(!begins_to_sync(true, Unassigned, Unassigned));
+    }
+
+    #[tokio::test]
+    async fn stalled_cover_releases_its_permit() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut art = ArtHttp::at(listener.local_addr()?);
+        art.timeout = Duration::from_millis(50);
+        let request = art.get(Id::from_bytes([1; 16]), 256);
+        let stalled = async {
+            // Keep the accepted socket open without answering the request.
+            let (socket, result) = tokio::join!(listener.accept(), request);
+            let _peer = socket?;
+            assert_eq!(result, Err(NoArt::Failed));
+            assert_eq!(art.in_flight.available_permits(), MAX_ART_IN_FLIGHT);
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), stalled).await?
     }
 
     #[test]
@@ -528,12 +544,7 @@ mod tests {
                 }
             });
 
-            let art = Arc::new(ArtHttp {
-                endpoint,
-                token: "test".to_owned(),
-                idle: Mutex::new(Vec::new()),
-                in_flight: Semaphore::new(MAX_ART_IN_FLIGHT),
-            });
+            let art = Arc::new(ArtHttp::at(endpoint));
             let mut tasks = Vec::new();
             for i in 0..(MAX_ART_IN_FLIGHT * 3) {
                 let art = Arc::clone(&art);
@@ -595,12 +606,7 @@ mod tests {
                     });
                 }
             });
-            let art = ArtHttp {
-                endpoint,
-                token: "test".to_owned(),
-                idle: Mutex::new(Vec::new()),
-                in_flight: Semaphore::new(MAX_ART_IN_FLIGHT),
-            };
+            let art = ArtHttp::at(endpoint);
             let id = |byte| Id::from_bytes([byte; 16]);
             assert_eq!(art.get(id(1), 256).await, Err(NoArt::Missing));
             assert_eq!(art.get(id(5), 256).await, Err(NoArt::Failed));
@@ -610,12 +616,7 @@ mod tests {
             let _ = server.await;
 
             // No server to answer.
-            let gone = ArtHttp {
-                endpoint,
-                token: "test".to_owned(),
-                idle: Mutex::new(Vec::new()),
-                in_flight: Semaphore::new(MAX_ART_IN_FLIGHT),
-            };
+            let gone = ArtHttp::at(endpoint);
             assert_eq!(gone.get(id(2), 256).await, Err(NoArt::Failed));
             Ok(())
         })

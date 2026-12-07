@@ -78,23 +78,13 @@ fn record(
     clock: &Clock,
     cx: &App,
 ) -> impl IntoElement {
-    // Quitting restarts the server only when the app started it; asked
-    // only when something says to restart it.
-    let restarts = record.problems.iter().any(|problem| {
-        matches!(
-            problem.kind,
-            HealthProblemKind::ScrobblesRefused
-                | HealthProblemKind::ImportFailed
-                | HealthProblemKind::Unreadable
-        )
-    });
-    let words = if restarts && !model.link(cx).quitting_stops_the_server() {
+    let words = if model.link(cx).quitting_stops_the_server() {
+        WORDS
+    } else {
         record::Words {
             restart: "restart Ritornel’s server",
             ..WORDS
         }
-    } else {
-        WORDS
     };
     let mut rows = Vec::new();
     if record.problems.is_empty() {

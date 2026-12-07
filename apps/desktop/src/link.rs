@@ -182,6 +182,8 @@ pub(crate) struct Link {
     restating: u64,
     /// Whether an earlier WebSocket session connected during this run.
     connected_before: bool,
+    /// What Settings tells the listener about quitting. Quit checks ownership in `stop_started`.
+    stops_on_quit: bool,
     /// What the server holding the directory says it is preparing, while
     /// there is no session.
     pub(crate) preparing: Option<Preparing>,
@@ -209,6 +211,7 @@ impl Link {
             attempt: None,
             restating: 0,
             connected_before: false,
+            stops_on_quit: false,
             preparing: None,
             watching: None,
         }
@@ -298,10 +301,7 @@ impl Link {
     /// opening it again starts the server afresh: one it started. A server
     /// it found, such as the background service, runs on.
     pub(crate) fn quitting_stops_the_server(&self) -> bool {
-        self.launcher
-            .as_ref()
-            .is_some_and(|launcher| launcher.owned_pid().is_some())
-            || self.started_apart().is_some()
+        self.stops_on_quit
     }
 
     /// The server holding the data directory's lock, if this app started
@@ -384,14 +384,18 @@ impl Link {
                 let found = rt()
                     .spawn(async move {
                         let server = find_or_start(&launched, apart.as_deref(), &pending).await?;
-                        Net::open(&server).await
+                        let (net, events) = Net::open(&server).await?;
+                        let pid = server.pid();
+                        let stops_on_quit =
+                            launched.owned_pid() == Some(pid) || crate::platform::started_here(pid);
+                        Ok::<_, Error>((net, events, stops_on_quit))
                     })
                     .await;
                 let failed = match found {
-                    Ok(Ok((net, events))) => {
-                        let net = Arc::new(net);
-                        let _ = link
-                            .update(cx, |link, cx| link.connected(Arc::clone(&net), events, cx));
+                    Ok(Ok((net, events, stops_on_quit))) => {
+                        let _ = link.update(cx, |link, cx| {
+                            link.connected(Arc::new(net), events, stops_on_quit, cx);
+                        });
                         return;
                     }
                     Ok(Err(error)) => error,
@@ -491,7 +495,13 @@ impl Link {
         .detach();
     }
 
-    fn connected(&mut self, net: Arc<Net>, mut events: EventReceiver, cx: &mut Context<Self>) {
+    fn connected(
+        &mut self,
+        net: Arc<Net>,
+        mut events: EventReceiver,
+        stops_on_quit: bool,
+        cx: &mut Context<Self>,
+    ) {
         net.client.observe_call_errors(logs::rpc_error);
         let message = if self.connected_before {
             "WebSocket reconnected"
@@ -499,6 +509,7 @@ impl Link {
             "WebSocket connected"
         };
         self.connected_before = true;
+        self.stops_on_quit = stops_on_quit;
         logs::event("info", message, json!({}));
         self.looking = false;
         self.state = State::Connected(Arc::clone(&net));
@@ -546,6 +557,7 @@ impl Link {
             }
             let _ = link.update(cx, |link, cx| {
                 logs::event("warn", "WebSocket disconnected", json!({}));
+                link.stops_on_quit = false;
                 link.state = State::Away {
                     why: Why::Lost,
                     message: None,
@@ -560,7 +572,7 @@ impl Link {
 
     #[cfg(test)]
     pub(crate) fn connect(&mut self, net: Arc<Net>, events: EventReceiver, cx: &mut Context<Self>) {
-        self.connected(net, events, cx);
+        self.connected(net, events, false, cx);
     }
 }
 
@@ -841,6 +853,35 @@ mod tests {
                     "timed out waiting for link state"
                 );
                 std::thread::yield_now();
+            }
+        }
+
+        #[gpui::test]
+        fn quit_advice_uses_the_connected_servers_ownership(cx: &mut gpui::TestAppContext) {
+            cx.executor().allow_parking();
+            let link = cx.update(unlinked);
+            for stops_on_quit in [true, false] {
+                let (net, events, peer) = rt().block_on(async {
+                    let (send, _calls) = mpsc::channel(1);
+                    let (peer, receive) = mpsc::channel(1);
+                    let mut client = Client::over_memory(send, receive);
+                    let events = client.take_events();
+                    (
+                        Arc::new(Net::test_session(Arc::new(client), ServerRole::Hub)),
+                        events,
+                        peer,
+                    )
+                });
+                link.update(cx, |link, cx| {
+                    link.connected(net, events, stops_on_quit, cx)
+                });
+                assert_eq!(
+                    link.read_with(cx, |link, _| link.quitting_stops_the_server()),
+                    stops_on_quit
+                );
+                drop(peer);
+                wait_for(cx, |cx| link.read_with(cx, |link, _| link.net().is_none()));
+                assert!(!link.read_with(cx, |link, _| link.quitting_stops_the_server()));
             }
         }
 
