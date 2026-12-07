@@ -485,6 +485,34 @@ mod enabled {
             })
         }
 
+        /// The answer to `command`, a `lastfm.signInFinish` that finished
+        /// before, from its receipt. The same ID with another request is
+        /// refused.
+        async fn sign_in_finished(
+            self: &std::sync::Arc<Self>,
+            command: Command,
+            command_id: ritornel_contract::CommandId,
+        ) -> Result<Option<SignInFinished>, RpcError> {
+            let kept = self
+                .blocking_stores(move |_, stores| {
+                    stores.server().stored_result(command).map_err(refused)
+                })
+                .await?;
+            kept.map(|kept| {
+                let account = serde_json::from_str(&kept).map_err(|error| {
+                    RpcError::new(
+                        ErrorCode::Internal,
+                        format!("the stored result of {}: {error}", LastfmSignInFinish::NAME),
+                    )
+                })?;
+                Ok(SignInFinished {
+                    receipt: receipt(command_id, ReceiptStatus::Done),
+                    account: Some(account),
+                })
+            })
+            .transpose()
+        }
+
         pub(in crate::dispatch) async fn lastfm_sign_in_finish_async(
             self: &std::sync::Arc<Self>,
             session: &Session,
@@ -497,25 +525,11 @@ mod enabled {
             };
             // A sign-in this command finished, before a restart too, is
             // answered as it was, and nothing is signed in again.
-            let kept = self
-                .blocking_stores(move |_, stores| {
-                    stores.server().stored_result(command).map_err(refused)
-                })
-                .await?;
-            if let Some(kept) = kept {
-                let account = serde_json::from_str(&kept).map_err(|error| {
-                    RpcError::new(
-                        ErrorCode::Internal,
-                        format!("the stored result of {}: {error}", LastfmSignInFinish::NAME),
-                    )
-                })?;
-                return Ok(SignInFinished {
-                    receipt: receipt(params.command_id, ReceiptStatus::Done),
-                    account: Some(account),
-                });
+            if let Some(finished) = self.sign_in_finished(command, params.command_id).await? {
+                return Ok(finished);
             }
             let client = session.client();
-            let account = lastfm
+            let finished = lastfm
                 .finish_sign_in(params.service_auth_id.into(), |account| async move {
                     self.blocking_stores(move |core, stores| {
                         // The account in `library.db` and the session in
@@ -529,7 +543,19 @@ mod enabled {
                     .await?;
                     Ok(())
                 })
-                .await?;
+                .await;
+            let account = match finished {
+                // Another call with this ID may have finished another
+                // sign-in while this one waited, and dropped this one: it is
+                // answered by that call's receipt, and refused as reused.
+                Err(error) if error.data.code == ErrorCode::NotFound => {
+                    return match self.sign_in_finished(command, params.command_id).await? {
+                        Some(finished) => Ok(finished),
+                        None => Err(error),
+                    };
+                }
+                finished => finished?,
+            };
             // A sign-in another command finished is answered from memory,
             // with nothing kept for this command: its receipt is kept here.
             // Where this command kept the session, its receipt was kept with
@@ -541,9 +567,6 @@ mod enabled {
                         format!("cannot keep a receipt: {error}"),
                     )
                 })?;
-                // Under the turn that keeps a session, so a call with this
-                // ID that is keeping one sees this receipt before it writes.
-                let _turn = lastfm.hold().await;
                 self.blocking_stores(move |_, stores| {
                     stores
                         .server()
@@ -766,14 +789,16 @@ mod tests {
     use std::sync::Arc;
 
     use ritornel_contract::{CONTRACT_VERSION, ErrorCode, Frame, Request, RequestId};
-    use ritornel_engine::{Client, JobState, OsEntropy, ServerStore, ServiceKey, SubjectKind};
+    use ritornel_engine::{
+        Client, JobState, LibraryStore, OsEntropy, ServerStore, ServiceKey, SubjectKind,
+    };
     use ritornel_lastfm::fake::{API_KEY, API_SECRET};
     use serde_json::{Value, json};
 
     use super::{Core, Stores};
     use crate::data_dir::DataDir;
     use crate::dispatch::CoreServices;
-    use crate::lastfm::{Auto, Lastfm, LastfmRun, SERVICE, SYNC_JOB, import_tick};
+    use crate::lastfm::{Auto, Lastfm, LastfmRun, SERVICE, SYNC_JOB, import_tick, keep_session};
     use crate::session::{Caller, Session, SessionGrant};
     use crate::testing::{Scratch, SetClock};
 
@@ -2086,59 +2111,124 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sign_in_finish_refused_by_its_receipt_writes_no_account() {
+    /// Two `lastfm.signInFinish` commands with one ID and other requests,
+    /// and a server with a library, for `keep_session`.
+    fn reused_sign_in_key(
+        byte: u8,
+    ) -> (
+        Arc<Core>,
+        Scratch,
+        Arc<ServerStore>,
+        [ritornel_engine::Command; 2],
+    ) {
         use ritornel_engine::{Command, Fingerprint};
         let clock = Arc::new(SetClock::at(T0));
-        let (core, _scratch) = server(&clock);
+        let scratch = Scratch::new();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let store =
+            Arc::new(ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap());
+        let core = core_on(
+            &clock,
+            &dir,
+            Arc::clone(&store),
+            "http://127.0.0.1:9/2.0/".to_owned(),
+        );
         let cli = hello(&core, "cli");
         call(&core, &cli, "library.create", key(0xc0)).unwrap();
-        let rows = |core: &Core| {
-            core.with_library(|_, library| {
-                library
-                    .read(|connection| {
-                        Ok(connection.query_row(
-                            "SELECT (SELECT count(*) FROM service_account),
-                                    (SELECT count(*) FROM history_endpoint)",
-                            [],
-                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                        )?)
-                    })
-                    .unwrap()
-            })
-            .unwrap()
-        };
-        let before = rows(&core);
-        // Another call with this ID kept its receipt while this one waited
-        // on Last.fm.
-        let id = ritornel_contract::Id::from_bytes([0x43; 16]);
-        let other = Command {
+        let id = ritornel_contract::Id::from_bytes([byte; 16]);
+        let command = |request: &[u8]| Command {
             id,
-            fingerprint: Fingerprint::of("lastfm.signInFinish", b"a"),
+            fingerprint: Fingerprint::of("lastfm.signInFinish", request),
         };
-        let this = Command {
-            id,
-            fingerprint: Fingerprint::of("lastfm.signInFinish", b"b"),
-        };
-        let account = ritornel_lastfm::Account {
-            name: "someone".to_owned(),
+        (core, scratch, store, [command(b"a"), command(b"b")])
+    }
+
+    fn approved(name: &str) -> ritornel_lastfm::Account {
+        ritornel_lastfm::Account {
+            name: name.to_owned(),
             key: ritornel_lastfm::SessionKey::new("k"),
             subscriber: false,
-        };
-        let kept = core.with_library(|server, library| {
-            server
-                .keep_result(other, "lastfm.signInFinish", "\"someone\"".to_owned())
-                .unwrap();
-            crate::lastfm::keep_session(server, library, &account, None, this)
-        });
+        }
+    }
+
+    /// The accounts and history endpoints in the library.
+    fn accounts(library: &LibraryStore) -> (i64, i64) {
+        library
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT (SELECT count(*) FROM service_account),
+                            (SELECT count(*) FROM history_endpoint)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap()
+    }
+
+    fn library_of(core: &Core) -> Arc<LibraryStore> {
+        core.with_stores(|stores| stores.library_read().clone())
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn sign_in_finish_refused_by_its_receipt_writes_no_account() {
+        let (core, _scratch, store, [other, this]) = reused_sign_in_key(0x43);
+        let library = library_of(&core);
+        let before = accounts(&library);
+        // Another call with this ID kept its receipt while this one waited
+        // on Last.fm.
+        store
+            .keep_result(other, "lastfm.signInFinish", "\"someone\"".to_owned())
+            .unwrap();
+        let kept = keep_session(&store, &library, &approved("someone"), None, this);
         assert!(
-            matches!(
-                kept,
-                Some(Err(ritornel_engine::Error::CommandMismatch { .. }))
-            ),
+            matches!(kept, Err(ritornel_engine::Error::CommandMismatch { .. })),
             "{kept:?}"
         );
-        assert_eq!(rows(&core), before);
+        assert_eq!(accounts(&library), before);
+    }
+
+    #[test]
+    fn sign_in_finish_receipt_cannot_come_between_its_check_and_its_account() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+        let (core, _scratch, store, [other, this]) = reused_sign_in_key(0x44);
+        let library = library_of(&core);
+        // While this call writes its account, another with this ID tries to
+        // keep its receipt.
+        let (competed_tx, competed) = mpsc::channel();
+        let competing = Mutex::new(Some((Arc::clone(&store), competed_tx)));
+        library.on_commit(Arc::new(move |committed| {
+            let Some((store, competed_tx)) = competing
+                .lock()
+                .unwrap()
+                .take_if(|_| committed.method == "history.addAccount")
+            else {
+                return;
+            };
+            let (kept_tx, kept) = mpsc::channel();
+            std::thread::spawn(move || {
+                let result = store.keep_result(other, "lastfm.signInFinish", "\"else\"".into());
+                let _ = kept_tx.send(());
+                competed_tx.send(result).unwrap();
+            });
+            // Given time, the other receipt would be kept by now.
+            let _ = kept.recv_timeout(Duration::from_millis(500));
+        }));
+        let kept = keep_session(&store, &library, &approved("someone"), None, this);
+        // The receipt this call checked for is the one it keeps, with the
+        // account it wrote: the other call is refused.
+        assert!(kept.is_ok(), "{kept:?}");
+        assert!(store.service_session(SERVICE).unwrap().is_some());
+        let competed = competed.recv().unwrap();
+        assert!(
+            matches!(
+                competed,
+                Err(ritornel_engine::Error::CommandMismatch { .. })
+            ),
+            "{competed:?}"
+        );
     }
 
     #[tokio::test]
@@ -2216,6 +2306,75 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn sign_in_finish_dropped_by_its_key_reused_is_refused_as_reused() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        use ritornel_lastfm::fake::{SESSION_KEY, TOKEN};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let responder = std::thread::spawn(move || {
+            let answer = |mut stream: TcpStream, body: &str| {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.flush();
+            };
+            let next = || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 1024]);
+                stream
+            };
+            let token = format!(r#"{{"token":"{TOKEN}"}}"#);
+            let session = format!(
+                r#"{{"session":{{"name":"someone","key":"{SESSION_KEY}","subscriber":0}}}}"#
+            );
+            // Two sign-ins start.
+            answer(next(), &token);
+            answer(next(), &token);
+            // The first finish waits on Last.fm while the second finishes.
+            let waiting = next();
+            let _ = entered_tx.send(());
+            answer(next(), &session);
+            let _ = release_rx.recv();
+            answer(waiting, &session);
+        });
+
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, _scratch) = server_at(&clock, format!("http://{addr}/2.0/"));
+        let cli = hello(&core, "cli");
+        call(&core, &cli, "library.create", key(0x97)).unwrap();
+        let mut finish = Vec::new();
+        for _ in 0..2 {
+            let started = call_async(&core, &cli, "lastfm.signInStart", json!({}))
+                .await
+                .unwrap();
+            let mut params = key(0x98);
+            params["serviceAuthId"] = started["serviceAuthId"].clone();
+            finish.push(params);
+        }
+        let dropped = tokio::spawn({
+            let (core, cli, params) = (Arc::clone(&core), Arc::clone(&cli), finish[0].clone());
+            async move { call_async(&core, &cli, "lastfm.signInFinish", params).await }
+        });
+        entered_rx.await.unwrap();
+        // The same key finishes the other sign-in, which drops this one.
+        let finished = call_async(&core, &cli, "lastfm.signInFinish", finish[1].clone())
+            .await
+            .unwrap();
+        assert_eq!(finished["account"], "someone");
+        let _ = release_tx.send(());
+        assert_eq!(dropped.await.unwrap(), Err(ErrorCode::IdempotencyMismatch));
+        responder.join().unwrap();
     }
 
     #[tokio::test]

@@ -1874,31 +1874,29 @@ mod enabled {
 
     /// Keeps a session the listener approved: the account in the library,
     /// made if new, and the session key in `server.db`, with the receipt of
-    /// `command`, the `lastfm.signInFinish` that finished it. The caller
-    /// holds `Backups::writing_both`.
+    /// `command`, the `lastfm.signInFinish` that finished it. The account is
+    /// written only once no receipt for `command` is kept, so a reused ID
+    /// leaves nothing behind. The caller holds `Backups::writing_both`.
     pub(crate) fn keep_session(
         server: &ServerStore,
-        library: &LibraryStore,
+        library: &Arc<LibraryStore>,
         account: &ritornel_lastfm::Account,
         client: Option<ritornel_engine::Client>,
         command: ritornel_engine::Command,
-    ) -> Result<Id, ritornel_engine::Error> {
-        // The same ID with another request is refused before the account
-        // is written: a receipt another call kept since this one began is
-        // kept under the same turn as this.
-        server.stored_result(command)?;
-        let id = library
-            .history()
-            .ensure_service_account(SERVICE, &account.name, client)?;
+    ) -> Result<(), ritornel_engine::Error> {
+        let (library, name) = (Arc::clone(library), account.name.clone());
         server.save_service_session_once(
             (command, LastfmSignInFinish::NAME),
             SERVICE,
-            id,
+            move || {
+                library
+                    .history()
+                    .ensure_service_account(SERVICE, &name, client)
+            },
             &account.name,
             &ServiceKey::new(account.key.expose()),
             account.subscriber,
-        )?;
-        Ok(id)
+        )
     }
 
     #[cfg(test)]

@@ -287,11 +287,17 @@ impl ServerStore {
     /// after a restart too, writes nothing, and the same ID with other params
     /// is refused as [`Error::CommandMismatch`]; [`Self::stored_result`]
     /// reads the receipt.
+    ///
+    /// `account` writes the account, in `library.db`, and is run only once
+    /// the receipt is known to be missing, inside this store's write: no
+    /// other receipt with this ID can be kept between the two, and a refused
+    /// command writes nothing anywhere. A `library.db` write must never wait
+    /// for this store, or the two would wait for each other.
     pub fn save_service_session_once(
         &self,
         once: (crate::Command, &'static str),
         service: &str,
-        account: Id,
+        account: impl FnOnce() -> Result<Id, Error> + Send + 'static,
         account_name: &str,
         key: &ServiceKey,
         subscriber: bool,
@@ -311,7 +317,7 @@ impl ServerStore {
                 transaction,
                 now_ms,
                 &service,
-                account,
+                account()?,
                 &name,
                 &key,
                 subscriber,
