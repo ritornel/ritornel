@@ -1062,6 +1062,16 @@ mod tests {
     }
 
     #[test]
+    fn media_target_params_refuse_unknown_fields_and_its_result_reads_them() {
+        let player = PlayerId::from(Id::from_bytes([0xd3; 16]));
+        let sent = json!({ "playerId": player, "futureField": true });
+        let err = serde_json::from_value::<SetMediaTargetParams>(sent.clone()).unwrap_err();
+        assert!(err.to_string().contains("futureField"), "{err}");
+        let read = serde_json::from_value::<MediaTarget>(sent).unwrap();
+        assert_eq!(read.player_id, Some(player));
+    }
+
+    #[test]
     fn load_tracks_params_rejects_unknown_fields() {
         let track_id = TrackId::from(Id::from_bytes([0xd1; 16]));
         let command_id = CommandId::from(Id::from_bytes([0xd2; 16]));

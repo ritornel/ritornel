@@ -19131,7 +19131,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The named role to grant the joining satellite. Defaults to `player` when neither `role` nor `permissions` is set."
+              "description": "The named role to grant the joining satellite. Defaults to `satellite` when neither `role` nor `permissions` is set."
             },
             "routes": {
               "default": [],

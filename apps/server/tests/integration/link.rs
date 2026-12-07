@@ -4558,7 +4558,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
         let player_cred = Credential::new(&player_token);
         // Player has status:read -> /v1/health is 200.
         assert_eq!(get_linked(&hub, route::HEALTH, &player_cred).await, 200);
-        // Player has library:read -> /v1/images/* is NOT 403 (404 for unknown art ID).
+        // Satellite has library:read -> /v1/images/* is NOT 403 (404 for unknown art ID).
         let art_path = format!(
             "{}/{}/96",
             route::IMAGES,

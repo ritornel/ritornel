@@ -6744,7 +6744,7 @@ export type LinkInviteParams = {
    */
   routes: Array<string>,
   /**
-   * The named role to grant the joining satellite. Defaults to `player`
+   * The named role to grant the joining satellite. Defaults to `satellite`
    * when neither `role` nor `permissions` is set.
    */
   role?: TokenRole,

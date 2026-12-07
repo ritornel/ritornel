@@ -1240,3 +1240,25 @@ pub struct RuntimeSnapshot {
     #[cfg_attr(test, ts(optional))]
     pub link: Option<LinkRuntime>,
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn entity_params_refuse_unknown_fields_and_the_result_reads_them() {
+        let release = ReleaseId::from(Id::from_bytes([0xe1; 16]));
+        let sent = json!({ "type": "release", "releaseId": release, "futureField": true });
+        let err = serde_json::from_value::<OpsEntityParams>(sent.clone()).unwrap_err();
+        assert!(err.to_string().contains("futureField"), "{err}");
+        let read = serde_json::from_value::<InspectedEntity>(sent).unwrap();
+        assert_eq!(
+            read,
+            InspectedEntity::Release {
+                release_id: release
+            }
+        );
+    }
+}

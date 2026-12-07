@@ -1107,11 +1107,17 @@ mod enabled {
         }
     }
 
-    /// The params of a sync's job.
+    /// The params of a sync's job, as kept in the job's row. They are read
+    /// back by later servers, so unlike the call's params they ignore what
+    /// they do not know.
     #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
     pub(crate) struct SyncJobParams {
-        #[serde(flatten)]
-        pub(crate) params: ritornel_contract::LastfmSyncParams,
+        /// The `lastfm.sync` command that queued the job.
+        pub(crate) command_id: ritornel_contract::CommandId,
+        /// Whether the sync reads the whole history again.
+        #[serde(default)]
+        pub(crate) full: bool,
         /// Who asked. No one, for a sync the hub started by itself.
         #[serde(flatten)]
         pub(crate) asked_by: crate::jobs::AskedBy,
@@ -1322,7 +1328,7 @@ mod enabled {
                 Err(error) => return finish(JobState::Failed, Some(error.message), None),
             };
             let asked = serde_json::from_str::<SyncJobParams>(&job.params_json).ok();
-            let full = asked.is_some_and(|asked| asked.params.full);
+            let full = asked.is_some_and(|asked| asked.full);
             let session = core.with_stores(|stores| stores.server().service_session(SERVICE));
             let session = match session {
                 Some(Ok(Some(session))) => session,

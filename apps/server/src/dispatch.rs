@@ -2338,10 +2338,16 @@ impl Core {
         let stores = stores
             .as_ref()
             .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
-        // Older peers (< v14) omit `minContractVersion`. Surface an explicit
-        // incompatible-version refusal so they report "update this server"
-        // instead of a generic parameter parse error.
-        if params.as_ref().and_then(legacy_contract_version).is_some() {
+        // Older peers (< v14) omit `minContractVersion`, and peers of a
+        // version this one does not speak may send fields it cannot read.
+        // Both are told the versions differ, so they report "update this
+        // server" instead of a generic parameter parse error.
+        let raw = params.as_ref();
+        if raw.and_then(legacy_contract_version).is_some()
+            || raw
+                .and_then(crate::link::range_in)
+                .is_some_and(|peer| !ContractRange::CURRENT.overlaps(peer))
+        {
             return Err(RpcError::new(
                 ErrorCode::Unsupported,
                 "this server speaks an incompatible version of the contract",
@@ -3239,6 +3245,27 @@ mod tests {
         overlapping["minContractVersion"] = json!(MIN_CONTRACT_VERSION);
         call(&core, &session, "server.hello", Some(overlapping)).unwrap();
         assert!(session.greeted());
+    }
+
+    #[test]
+    fn hello_from_a_newer_contract_is_unsupported_whatever_else_it_sends() {
+        let (core, _scratch) = core();
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        let mut newer = hello();
+        newer["contractVersion"] = json!(CONTRACT_VERSION + 2);
+        newer["minContractVersion"] = json!(CONTRACT_VERSION + 2);
+        newer["futureField"] = json!(true);
+        assert_eq!(
+            call(&core, &session, "server.hello", Some(newer)),
+            Err((
+                ErrorCode::Unsupported,
+                json!({
+                    "contractVersion": CONTRACT_VERSION,
+                    "minContractVersion": MIN_CONTRACT_VERSION,
+                })
+            ))
+        );
+        assert!(!session.greeted());
     }
 
     #[test]

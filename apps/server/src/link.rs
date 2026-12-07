@@ -600,7 +600,11 @@ pub(crate) async fn reach(
 /// its floor, as releases before floors did. A floor that is not a number,
 /// or above the version, is no range.
 pub(crate) fn advertised_range(body: &[u8]) -> Option<ContractRange> {
-    let raw: serde_json::Value = serde_json::from_slice(body).ok()?;
+    range_in(&serde_json::from_slice(body).ok()?)
+}
+
+/// [`advertised_range`], from JSON already read.
+pub(crate) fn range_in(raw: &serde_json::Value) -> Option<ContractRange> {
     let number = |value: &serde_json::Value| u32::try_from(value.as_u64()?).ok();
     let version = number(raw.get("contractVersion")?)?;
     let min = match raw.get("minContractVersion") {

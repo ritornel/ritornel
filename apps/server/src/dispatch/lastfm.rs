@@ -409,7 +409,8 @@ mod enabled {
                 fingerprint: fingerprint::<LastfmSync>(params)?,
             };
             let asked = SyncJobParams {
-                params: *params,
+                command_id: params.command_id,
+                full: params.full,
                 asked_by: client.into(),
             };
             let new = NewJob {
@@ -427,14 +428,12 @@ mod enabled {
                 .server()
                 .start_job_upgrading(command, LastfmSync::NAME, new, move |active| {
                     let active = serde_json::from_str::<SyncJobParams>(active).ok()?;
-                    if !asked.params.full || active.params.full {
+                    if !asked.full || active.full {
                         return None;
                     }
                     serde_json::to_string(&SyncJobParams {
-                        params: LastfmSyncParams {
-                            full: true,
-                            ..active.params
-                        },
+                        command_id: active.command_id,
+                        full: true,
                         ..asked
                     })
                     .ok()
@@ -1377,8 +1376,33 @@ mod tests {
             "commandId": CommandId::from(ritornel_contract::Id::from_bytes([1; 16])), "full": true
         });
         let read: crate::lastfm::SyncJobParams = serde_json::from_value(old).unwrap();
-        assert!(read.params.full);
+        assert!(read.full);
         assert_eq!(read.asked_by.client(), None);
+    }
+
+    #[test]
+    fn a_sync_job_keeps_its_row_shape_and_reads_what_it_does_not_know() {
+        let command = CommandId::from(ritornel_contract::Id::from_bytes([1; 16]));
+        let session = ritornel_contract::Id::from_bytes([2; 16]);
+        let kept = crate::lastfm::SyncJobParams {
+            command_id: command,
+            full: true,
+            asked_by: crate::jobs::AskedBy::default(),
+        };
+        let shape = json!({
+            "commandId": command, "full": true, "session": null, "sessionKind": null
+        });
+        assert_eq!(serde_json::to_value(kept).unwrap(), shape);
+        // A row a later server wrote, with a field this one does not know
+        // and who asked, still reads.
+        let later = json!({
+            "commandId": command, "full": true, "session": session,
+            "sessionKind": "agent", "futureField": 1
+        });
+        let read: crate::lastfm::SyncJobParams = serde_json::from_value(later).unwrap();
+        assert!(read.full);
+        assert_eq!(read.command_id, command);
+        assert!(read.asked_by.client().is_some());
     }
 
     #[tokio::test]
