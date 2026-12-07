@@ -190,7 +190,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_blank_name_falls_back_to_the_whole_other_pair() {
+    fn blank_name_falls_back_to_whole_other_pair() {
         let scrobl = [
             ("SCROBL_API_KEY", "OLD_KEY"),
             ("SCROBL_API_SECRET", "OLD_SECRET"),
@@ -221,7 +221,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_key_never_pairs_with_the_other_names_secret() {
+    fn key_never_pairs_with_other_names_secret() {
         assert_eq!(
             found(&[
                 (KEY_VARIABLE, "NEW_KEY"),

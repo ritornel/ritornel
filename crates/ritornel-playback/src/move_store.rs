@@ -172,18 +172,25 @@ pub(crate) fn taken(
     player: Id,
     command: Command,
 ) -> Result<Option<HandoffResult>, Error> {
-    server.read(|db| {
-        let saved: Option<String> = db
+    let key = take_key(player, command.id);
+    let saved: Option<String> = server.read(|db| {
+        Ok(db
             .query_row(
                 "SELECT value_json FROM server_setting WHERE key=?1",
-                [take_key(player, command.id)],
+                [&key],
                 |row| row.get(0),
             )
-            .optional()?;
-        saved
-            .map(|s| serde_json::from_str(&s).map_err(Error::from))
-            .transpose()
-    })
+            .optional()?)
+    })?;
+    // A take receipt that does not read is treated as missing, so it never
+    // wedges the release, reconcile or retry of a confirmed move.
+    Ok(saved.and_then(|json| match serde_json::from_str(&json) {
+        Ok(result) => Some(result),
+        Err(error) => {
+            tracing::warn!(%key, %error, "ignoring a take receipt that does not read");
+            None
+        }
+    }))
 }
 
 /// Where the snapshot of the queue `take` took from `player` is kept.
@@ -388,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn a_move_journal_that_does_not_read_holds_up_no_other() {
+    fn pending_moves_skips_unreadable_journal_row() {
         let clock = Arc::new(FixedClock::at(T0));
         let store = store(&clock);
         let pending = PendingMove {
@@ -415,5 +422,23 @@ mod tests {
         assert_eq!(moves.len(), 1, "the row that does not read is skipped");
         assert_eq!(Id::from(moves[0].movement.command_id), id(1));
         assert_eq!((moves[0].attempt, moves[0].created_at_ms), (id(10), T0));
+    }
+
+    #[test]
+    fn taken_treats_unreadable_take_receipt_as_missing() {
+        let clock = Arc::new(FixedClock::at(T0));
+        let store = store(&clock);
+        let take = command(4, "link.handoff.take");
+        let key = take_key(id(20), take.id);
+        store
+            .transact(move |tx, _, _| {
+                tx.execute(
+                    "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
+                    (key, "{not-valid-json"),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(taken(&store, id(20), take).unwrap().is_none());
     }
 }

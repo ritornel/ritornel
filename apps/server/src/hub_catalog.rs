@@ -215,8 +215,8 @@ impl HubCache {
 
     /// A kept master of `appearance` whose bytes are still those that were
     /// pulled, for when the hub cannot be asked. One with no digest to hold it
-    /// to is taken as it is. It reads the whole file, so it is never called
-    /// with the player held.
+    /// to is refused. It reads the whole file, so it is never called with the
+    /// player held.
     pub(crate) fn cached_copy(&self, appearance: Id, cache_dir: &Path) -> Option<Copy> {
         let copies = self.lock().copies.get(&appearance).cloned()?;
         copies.iter().find_map(|copy| {
@@ -242,8 +242,8 @@ impl HubCache {
             }
         }
         // Its digest stays until the file is known to be gone, or is replaced
-        // by one with its own: one that cannot be removed is never taken for
-        // one that has none.
+        // by one with its own, so one that cannot be removed is still held to
+        // it and refused. Without a digest it would be refused all the same.
         discard(kept);
         None
     }
@@ -1118,6 +1118,9 @@ mod tests {
         let kept = kept_path(scratch.path(), &copy);
         std::fs::write(&kept, [7; 64]).unwrap();
         let cache = HubCache::open(Some(index.clone()));
+        cache.record_cached_copy(appearance, copy.clone(), None);
+        assert!(cache.check(&kept, &copy).is_none());
+        assert!(cache.cached_copy(appearance, scratch.path()).is_none());
         let digest = (file_name(&kept), digest_of(&kept).unwrap());
         cache.record_cached_copy(appearance, copy.clone(), Some(digest));
         let cache = HubCache::open(Some(index));
