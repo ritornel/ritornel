@@ -12,6 +12,7 @@
 # member of the root or apps/desktop workspace.
 
 import argparse
+import dataclasses
 import json
 import os
 import pathlib
@@ -19,6 +20,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterator
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import guardrails_lib as gl
@@ -29,19 +31,152 @@ TS_TYPE_RE = re.compile(r"^export\s+(?:type|interface)\s+(\w+)", re.MULTILINE)
 TREE_MARKER_RE = re.compile(r"\s*(?:\x1b\[[0-9;]*m)*\((?:\*|proc-macro)\)(?:\x1b\[[0-9;]*m)*\s*$")
 TREE_PACKAGE_RE = re.compile(r"^([A-Za-z0-9_-]+) v(\S+)(?: \((.*)\))?$")
 
+# Work on the shared scan's code_text, where delimiters in literals, comments
+# and test-only items have already been removed. Bind the receiver at the
+# query callback, cursor loop or typed parameter: even a slice can be "row".
+TURBOFISH = r"(?:\s*::\s*<[\w\s:<>,&'\[\];()]+?>)?"
+# Include the project's row-mapping wrappers. Ordered::visit also passes a row number.
+QUERY_CALL = re.compile(
+    r"\b(?:query_(?:map|row|and_then|row_and_then|vec|listener_map)|for_each_in|rows|list|visit)"
+    + TURBOFISH + r"\s*\("
+)
+ROW_PARAM = re.compile(r"\b(\w+)\s*:\s*&\s*(?:'\w+\s+)?(?:rusqlite\s*::\s*)?Row\b")
+SQL_CURSOR = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*\w+\s*\.\s*(?:raw_query|query)\s*\(")
+CURSOR_ROW = re.compile(r"\bSome\s*\(\s*(\w+)\s*\)\s*=\s*(\w+)\s*\.\s*next\s*\(\s*\)\s*\?\s*\{")
+INDEXED_CALLBACK = re.compile(r"\s*(?:move\s+)?\|\s*\w+\s*,\s*(\w+)\s*\|")
+CALLBACK = re.compile(r"\s*(?:move\s+)?\|\s*(\w+)\s*\|")
+ROW_GET = re.compile(r"\b(?:(\w+)\s*\.|(Row)\s*::)\s*get" + TURBOFISH + r"\s*\(")
+POISON_PATH = re.compile(r"\bPoisonError" + TURBOFISH + r"\s*::\s*into_inner\b")
+LOCK_CALL = r"\.\s*(?:lock|read|write)\s*\(\s*\)"
+LOCK_FALLBACK = re.compile(LOCK_CALL + r"\s*\.\s*unwrap_or_else\s*\(\s*(?:move\s+)?\|\s*(\w+)\s*\|")
+LOCK_MATCH = re.compile(r"\bmatch\s+[\w.\s]+" + LOCK_CALL + r"\s*\{")
+ERR_ARM = re.compile(r"\bErr\s*\(\s*(\w+)\s*\)\s*=>")
+
+
+def poison_recoveries(code: str) -> int:
+    count = len(POISON_PATH.findall(code))
+    if not re.search(r"\.\s*into_inner\b", code):
+        return count
+
+    def error_calls(binding: re.Match) -> int:
+        start = binding.end()
+        while start < len(code) and code[start].isspace():
+            start += 1
+        call = re.compile(r"\b" + binding[1] + r"\s*\.\s*into_inner\s*\(\s*\)")
+        if code.startswith("{", start):
+            return len(call.findall(code, start + 1, gl.matching_brace(code, start)))
+        return int(call.match(code, start) is not None)
+
+    count += sum(error_calls(binding) for binding in LOCK_FALLBACK.finditer(code))
+    for lock in LOCK_MATCH.finditer(code):
+        for arm in ERR_ARM.finditer(code, lock.end(), gl.matching_brace(code, lock.end() - 1)):
+            count += error_calls(arm)
+    return count
+
+
+def row_bindings(code: str, closing: dict[int, int]) -> Iterator[tuple[str, int, int]]:
+    """Yield (name, start, end) for each SQLite row in its binding's body."""
+    for query in QUERY_CALL.finditer(code):
+        start = query.end()
+        end = closing[start - 1]
+        # Skip each argument as a unit, including calls and params![...].
+        callback = INDEXED_CALLBACK if query[0].startswith("visit") else CALLBACK
+        i = start
+        while i < end:
+            if code[i] == "," and (param := callback.match(code, i + 1)):
+                yield param[1], param.end(), end
+                break
+            i = closing.get(i, i) + 1
+    for param in ROW_PARAM.finditer(code):
+        # Typed function/closure body, or an expression closure up to its ';'.
+        stop = param.end()
+        while stop < len(code) and code[stop] not in "{;":
+            stop = closing.get(stop, stop) + 1
+        yield param[1], param.end(), closing.get(stop, stop)
+    cursors = set(SQL_CURSOR.findall(code))
+    for cursor in CURSOR_ROW.finditer(code):
+        if cursor[2] in cursors:
+            yield cursor[1], cursor.end(), closing[cursor.end() - 1]
+
+
+def row_is_visible(code: str, closing: dict[int, int], name: str, start: int, use: int) -> bool:
+    """A same-named local or closure parameter shadows the row in its scope."""
+    shadow = re.compile(r"\blet\s+(?:mut\s+)?" + name + r"\s*[:=]|\|\s*" + name + r"\s*[,|:]")
+    if not shadow.search(code, start, use):
+        return True
+    i = start
+    while i < use:
+        if (end := closing.get(i)) is not None and end < use:
+            i = end + 1
+        elif shadow.match(code, i):
+            return False
+        else:
+            i += 1
+    return True
+
+
+def positional_row_gets(code: str) -> int:
+    calls = list(ROW_GET.finditer(code))
+    if not calls:
+        return 0
+    closing = {}
+    stack = []
+    for token in re.finditer(r"[(){}\[\]]", code):
+        if token[0] in "([{":
+            stack.append(token.start())
+        else:
+            closing[stack.pop()] = token.start()
+    bindings = list(row_bindings(code, closing))
+    # Rust's RowIndex is either a column name or a usize. Include computed
+    # offsets as well as literals, including the common iterator over 0..n.
+    indices = set(re.findall(r"\b(\w+)\s*:\s*usize\b", code))
+    indices.update(re.findall(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*\d", code))
+    indices.update(re.findall(r"\bfor\s+(\w+)\s+in\s+\d[\d_]*\s*\.\.", code))
+    indices.update(re.findall(r"\(\s*\d+\s*\.\.[^()]+\)\s*\.\s*map\s*\(\s*\|\s*(\w+)\s*\|", code))
+    count = 0
+    for call in calls:
+        arg = call.end()
+        if call[2]:  # Row::get(&row, column)
+            while arg < closing[call.end() - 1] and code[arg] != ",":
+                arg = closing.get(arg, arg) + 1
+            arg += 1
+        elif code[:call.start()].rstrip().endswith(".") or not any(
+            name == call[1] and start <= call.start() < end
+            and row_is_visible(code, closing, name, start, call.start())
+            for name, start, end in bindings
+        ):
+            continue
+        column = code[arg:closing[call.end() - 1]].strip().rstrip(",").strip()
+        if re.match(r"\d", column) or column in indices or re.search(r"[+*-]|\bas\s+usize\b", column):
+            count += 1
+    return count
+
+
+@dataclasses.dataclass
+class CrateCounts:
+    loc: int = 0
+    exemptions: int = 0
+    row_gets: int = 0
+    poison: int = 0
+
 
 def measure_crate(
     crate_dir: pathlib.Path,
     target_roots: set[str] | None = None,
     exclude_dirs: set[str] | None = None,
-) -> tuple[int, int]:
-    """Return (shipped code lines, non-test lint exemptions) for one crate directory."""
-    loc = 0
-    exemptions = gl.count_cargo_toml_allows(crate_dir / "Cargo.toml")
+    *,
+    count_rows: bool = True,
+    shipped: bool = True,
+) -> CrateCounts:
+    counts = CrateCounts(exemptions=gl.count_cargo_toml_allows(crate_dir / "Cargo.toml"))
     for scan in gl.shipped_rust_files(crate_dir, target_roots, exclude_dirs).values():
-        loc += scan.loc
-        exemptions += gl.count_lint_exemptions(scan.code_text)
-    return loc, exemptions
+        counts.loc += scan.loc
+        counts.exemptions += gl.count_lint_exemptions(scan.code_text)
+        if shipped:
+            counts.poison += poison_recoveries(scan.code_text)
+            if count_rows:
+                counts.row_gets += positional_row_gets(scan.code_text)
+    return counts
 
 
 def parse_tree_line(line: str) -> tuple[str, str, str] | None:
@@ -117,6 +252,7 @@ def format_markdown(
     rpcs: int,
     wire_types: int,
     contract_budget: dict[str, object],
+    debt_counts: dict[str, tuple[int, int]],
     dep_counts: dict[str, tuple[int, int]],
     rows: list[tuple[str, int, int, int | None, bool]],
 ) -> str:
@@ -141,6 +277,8 @@ def format_markdown(
         f"| Contract RPCs / wire types | {rpcs} / {wire_types} | "
         f"{contract_budget['max_rpcs']} / {contract_budget['max_wire_types']} |"
     )
+    for name, (val, limit) in debt_counts.items():
+        lines.append(f"| `{name}` | {val} | {limit} |")
     for name, (val, limit) in dep_counts.items():
         lines.append(f"| Deps ({name}) | {val} | {limit} |")
 
@@ -201,17 +339,25 @@ def main() -> None:
             errors.append(f"stale crate {c!r} in budgets.toml: no longer in Cargo workspace")
 
     rows: list[tuple[str, int, int, int | None, bool]] = []
+    row_gets = 0
+    poison = 0
     shipped_loc = 0
     total_exemptions = gl.count_cargo_toml_allows(root / "Cargo.toml")
 
     crate_dirs = {os.path.realpath(root / c) for c in actual_crates}
     for c in actual_crates:
         crate_real = os.path.realpath(root / c)
-        loc, exemptions = measure_crate(root / c, target_roots.get(crate_real), crate_dirs)
-        total_exemptions += exemptions
         entry = crate_budgets.get(c, {})
         baseline = int(entry.get("baseline_loc", 0))
         shipped = bool(entry.get("shipped", True))
+        counts = measure_crate(
+            root / c, target_roots.get(crate_real), crate_dirs,
+            count_rows=c != "crates/ritornel-store", shipped=shipped,
+        )
+        loc = counts.loc
+        total_exemptions += counts.exemptions
+        row_gets += counts.row_gets
+        poison += counts.poison
         max_loc = int(entry["max_loc"]) if "max_loc" in entry else None
         if shipped:
             shipped_loc += loc
@@ -234,6 +380,18 @@ def main() -> None:
         errors.append(
             f"non-test lint exemptions ({total_exemptions}) exceed max_lint_exemptions ({max_exemptions})"
         )
+
+    debt_counts = {}
+    for name, count in (
+        ("max_unmigrated_clippy_crates", len(gl.LEGACY_UNMIGRATED_CRATES)),
+        ("max_positional_row_gets", row_gets),
+        ("max_poison_into_inner", poison),
+    ):
+        cap = ws_budget[name]
+        debt_counts[name] = (count, cap)
+        print(f"{name}: {count}/{cap}")
+        if count > cap:
+            errors.append(f"{name}: {count} exceeds cap {cap}")
 
     lib_sql = root / "schema" / "library.sql"
     srv_sql = root / "schema" / "server.sql"
@@ -352,7 +510,7 @@ def main() -> None:
         md = format_markdown(
             shipped_loc, max_shipped_loc, cutover_max_shipped_loc, total_exemptions, max_exemptions,
             lib_counts, srv_tables, rep_counts, schema_budget,
-            rpcs, wire_types, contract_budget, dep_counts, rows,
+            rpcs, wire_types, contract_budget, debt_counts, dep_counts, rows,
         )
         with args.summary_out.open("a", encoding="utf-8") as fh:
             fh.write(md)

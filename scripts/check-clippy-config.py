@@ -14,23 +14,9 @@ import tomllib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import guardrails_lib as gl
+from guardrails_lib import LEGACY_UNMIGRATED_CRATES
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-
-# Legacy v0.1 crates pending rewrite; remove each crate from this list as it is
-# rewritten to adopt clippy.template.toml. Every newly created crate is strict
-# from its first commit.
-LEGACY_UNMIGRATED_CRATES = {
-    "apps/desktop",
-    "apps/ritornelctl",
-    "apps/server",
-    "crates/ritornel-client",
-    "crates/ritornel-device-zune",
-    "crates/ritornel-engine",
-    "crates/ritornel-lastfm",
-    "crates/ritornel-musicbrainz",
-    "crates/ritornel-windows",
-}
 
 ASYNC_CRATES = {
     "apps/server",

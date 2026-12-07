@@ -12,6 +12,21 @@ import subprocess
 import sys
 import tomllib
 
+# Legacy v0.1 crates pending rewrite; remove each crate from this list as it is
+# rewritten to adopt clippy.template.toml. Every newly created crate is strict
+# from its first commit.
+LEGACY_UNMIGRATED_CRATES = {
+    "apps/desktop",
+    "apps/ritornelctl",
+    "apps/server",
+    "crates/ritornel-client",
+    "crates/ritornel-device-zune",
+    "crates/ritornel-engine",
+    "crates/ritornel-lastfm",
+    "crates/ritornel-musicbrainz",
+    "crates/ritornel-windows",
+}
+
 # Stands in for a string or char literal in lexed code, so a line holding one still reads as code.
 LIT = "\x01"
 
@@ -304,6 +319,8 @@ def _is_test_only_cfg(cond: str) -> bool:
 
 
 def _attr_is_test_cfg(inner: str) -> bool:
+    if re.fullmatch(r"(?:tokio\s*::\s*)?test(?:\s*\(.*\))?", inner.strip(), re.DOTALL):
+        return True
     m = re.match(r"^cfg\s*\((.*)\)\s*$", inner.strip(), re.DOTALL)
     if m is None:
         return False
@@ -452,7 +469,7 @@ def _item_end(text: str, start: int) -> int:
     return n
 
 
-def _matching_brace(text: str, k: int) -> int:
+def matching_brace(text: str, k: int) -> int:
     """Offset of the `}` closing the `{` at `k` (or the end of `text`)."""
     depth = 0
     for j in range(k, len(text)):
@@ -549,7 +566,7 @@ def scan_rust(lines: list[str]) -> RustScan:
                             if m.group(2) == ";":
                                 mods.append(ModDecl(name, path_of(attrs), True, scope))
                             else:
-                                close = _matching_brace(text, m.end() - 1)
+                                close = matching_brace(text, m.end() - 1)
                                 walk(m.end(), close, scope + (path_of(attrs) or name,), True, False)
                         i = item_end
                         item_start = None
@@ -581,7 +598,7 @@ def scan_rust(lines: list[str]) -> RustScan:
                         mods.append(ModDecl(name, pending_path, in_test, scope))
                         i = m.end()
                     else:
-                        close = _matching_brace(text, m.end() - 1)
+                        close = matching_brace(text, m.end() - 1)
                         inner_scope = scope + (pending_path or name,)
                         if walk(m.end(), close, inner_scope, in_test, not in_test):
                             # `mod x { #![cfg(test)] .. }`: the whole module is test code.
