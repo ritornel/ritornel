@@ -1,6 +1,7 @@
 //! Local and linked players visible to the picker.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use ritornel_contract::LinkPlayerEvent;
@@ -365,7 +366,10 @@ impl Core {
                 })
             }
             Some(MethodId::LinkHandoff) => {
-                super::run::<LinkHandoff>(request.params, |p| self.local_handoff(self.server_id, p))
+                super::run::<LinkHandoff>(request.params, |p| {
+                    // The hub that asked waits for the answer, whenever it comes.
+                    self.local_handoff(self.server_id, p, &AtomicBool::new(false))
+                })
             }
             Some(id @ (MethodId::OpsRuntime | MethodId::OpsLogsCall)) => {
                 if has_field("serverId") {

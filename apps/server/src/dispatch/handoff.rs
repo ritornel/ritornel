@@ -1,6 +1,7 @@
 //! Hub coordination for moving a queue. See "Queue and session" in docs/internals/playback.md.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,12 @@ fn stopping() -> RpcError {
 fn unexpected() -> RpcError {
     RpcError::new(ErrorCode::Internal, "unexpected handoff reply")
 }
+fn late() -> RpcError {
+    RpcError::new(
+        ErrorCode::Unavailable,
+        "the local player did not answer the handoff in time",
+    )
+}
 
 impl Core {
     pub(crate) async fn run_moves(self: Arc<Self>) {
@@ -176,10 +183,15 @@ impl Core {
 
     /// Runs a step on the player `on` of this server. A queue given to an
     /// external player is the first command some have, and makes them.
+    ///
+    /// The step and a caller that gives up on it race to set `decided`: the
+    /// step runs only if it sets it first, with the player held, so a caller
+    /// told the step failed never finds it done after all.
     pub(super) fn local_handoff(
         &self,
         on: Id,
         p: LinkHandoffParams,
+        decided: &AtomicBool,
     ) -> Result<HandoffResult, RpcError> {
         let target = match &p {
             LinkHandoffParams::Load { movement, .. } => movement.to,
@@ -217,7 +229,11 @@ impl Core {
                 Ok::<_, RpcError>((s.handles(), slot))
             })
             .ok_or_else(stopping)??;
-        self.with_player(slot.lock_player()?, &handles, &slot, |player, server, _| {
+        let held = slot.lock_player()?;
+        if decided.swap(true, Ordering::AcqRel) {
+            return Err(late());
+        }
+        self.with_player(held, &handles, &slot, |player, server, _| {
             let mut events = Vec::new();
             let result = player.handoff(p, server, &mut events).map_err(refused);
             Ok((result, events))
@@ -233,19 +249,19 @@ impl Core {
         let rt = self.runtime.as_ref().ok_or_else(stopping)?;
         if id == self.server_id || self.is_external(id) {
             let core = self.me.upgrade().ok_or_else(stopping)?;
+            let decided = Arc::new(AtomicBool::new(false));
             rt.block_on(async {
-                tokio::time::timeout(
-                    within,
-                    core.run_in_flight(move |core| core.local_handoff(id, p)),
-                )
-                .await
-                .map_err(|_| {
-                    RpcError::new(
-                        ErrorCode::Unavailable,
-                        "the local player did not answer the handoff in time",
-                    )
-                })?
-                .ok_or_else(stopping)?
+                let mut step = std::pin::pin!(core.run_in_flight({
+                    let decided = Arc::clone(&decided);
+                    move |core| core.local_handoff(id, p, &decided)
+                }));
+                let done = match tokio::time::timeout(within, &mut step).await {
+                    Ok(done) => done,
+                    // The step began in time, so its answer stands.
+                    Err(_) if decided.swap(true, Ordering::AcqRel) => step.await,
+                    Err(_) => return Err(late()),
+                };
+                done.ok_or_else(stopping)?
             })
         } else {
             let wire = serde_json::to_value(p).map_err(|_| unexpected())?;
@@ -596,5 +612,81 @@ impl Core {
             }
         }
         pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ritornel_contract::{
+        ContextKind, ErrorCode, HandoffEntry, HandoffResult, HandoffSnapshot, Id,
+        LinkHandoffParams, PlayContext, PlaybackMoveParams, Repeat,
+    };
+
+    use crate::testing::{core, with_player};
+
+    /// A load the caller gave up on while the player was held never runs
+    /// once the player is let go, and the same load sent again in time does.
+    #[test]
+    fn timed_out_load_leaves_queue() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (core, _scratch) = {
+            let _rt = rt.enter();
+            core()
+        };
+        with_player(&core);
+        let here = core.server_id();
+        let entry = Id::from_bytes([0xe1; 16]);
+        let movement = PlaybackMoveParams {
+            command_id: Id::from_bytes([0xc1; 16]).into(),
+            from: Id::from_bytes([0xa1; 16]).into(),
+            to: here.into(),
+            entry_id: entry.into(),
+        };
+        let load = LinkHandoffParams::Load {
+            movement,
+            handoff_id: Id::from_bytes([0xd1; 16]).into(),
+            snapshot: Some(HandoffSnapshot {
+                entries: vec![HandoffEntry {
+                    entry_id: entry.into(),
+                    track_id: Id::from_bytes([0xf1; 16]).into(),
+                    context: PlayContext::of(ContextKind::Manual, None),
+                    shuffle_position: None,
+                }],
+                entry_id: entry.into(),
+                position_ms: 0,
+                playing: false,
+                shuffle: false,
+                repeat: Repeat::Off,
+                observation_id: None,
+                listener_id: Some(Id::from_bytes([0x11; 16]).into()),
+                queue_revision: 1,
+            }),
+        };
+        let held = core.own.lock_player().unwrap();
+        let before = held.as_ref().unwrap().state().queue_revision;
+        let late = core
+            .handoff_step(here, load.clone(), Duration::from_millis(20))
+            .unwrap_err();
+        assert_eq!(late.kind(), ErrorCode::Unavailable);
+        drop(held);
+        rt.block_on(core.wait_in_flight());
+        let revision = || {
+            core.own
+                .lock_player()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .state()
+                .queue_revision
+        };
+        assert_eq!(revision(), before);
+        let answer = core.handoff_step(here, load, Duration::from_secs(60));
+        assert_eq!(answer.unwrap(), HandoffResult::Loaded);
+        assert!(revision() > before);
     }
 }
