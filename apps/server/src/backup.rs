@@ -329,7 +329,7 @@ impl Backups {
             to_place(dir, place, at_ms, reason, about)?
         };
         if reason == BackupReason::OnDemand
-            && let Err(error) = prune(place, dir.root(), DEFAULT_KEEP, Some(&taken.path))
+            && let Err(error) = prune(place, dir.root(), about, DEFAULT_KEEP, Some(&taken.path))
         {
             warn!(%error, "could not prune older backups");
         }
@@ -503,9 +503,21 @@ fn inferred(place: &Path) -> Result<Owner, BackupError> {
     Ok(Owner::Inferred(from.clone()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupIdentity {
+    server_id: Id,
+    // Require the key: only an explicit null identifies a backup without a library.
+    #[serde(deserialize_with = "Option::deserialize")]
+    library_id: Option<Id>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Manifest {
+    // Older manifests can still identify their source path without both IDs.
+    #[serde(flatten)]
+    identity: Option<BackupIdentity>,
     format: String,
     version: u32,
     taken_at_ms: Option<i64>,
@@ -1223,6 +1235,7 @@ fn skip_invalid<T>(res: std::io::Result<T>) -> std::io::Result<Option<T>> {
 fn validate_backup_dir(
     subdir: &OpenedSubdir,
     expected_from: &Path,
+    about: About,
     name: &str,
 ) -> std::io::Result<Option<(Manifest, Vec<String>)>> {
     let Some(m) = skip_invalid(subdir.read_regular_file("backup.json", 1_048_576))?
@@ -1245,6 +1258,9 @@ fn validate_backup_dir(
                     .is_ok_and(|n| (2..=SAME_SECOND).contains(&n) && n.to_string() == s)
             });
     if !name_ok
+        || !m.identity.is_some_and(|id| {
+            Some(id.server_id) == about.server_id && id.library_id == about.library_id
+        })
         || m.format != "ritornel-backup"
         || m.version != MANIFEST_VERSION
         || m.reason != BackupReason::OnDemand.as_str()
@@ -1275,13 +1291,14 @@ fn validate_backup_dir(
     Ok(complete.then_some((m, actual)))
 }
 
-/// Prunes older on-demand backups in `place` owned by `data_dir`, keeping the
-/// `keep` newest. Refuses folders lacking [`OWNER_FILE`], owned by another data
+/// Keeps the `keep` newest on-demand backups of this server and library.
+/// Refuses folders lacking [`OWNER_FILE`], owned by another data
 /// directory, or whose owner cannot be verified, and never removes sibling
 /// files, unrelated directories, partial/corrupt folders, or foreign backups.
-pub(crate) fn prune(
+fn prune(
     place: &Path,
     data_dir: &Path,
+    about: About,
     keep: usize,
     exclude: Option<&Path>,
 ) -> Result<usize, BackupError> {
@@ -1305,19 +1322,19 @@ pub(crate) fn prune(
             continue;
         };
         let entry_path = entry.path();
-        if excluded
-            .as_ref()
-            .is_some_and(|ex| same_dir(&entry_path, ex))
-        {
-            saw_excluded = true;
-            continue;
-        }
         if let Some(subdir) = skip_invalid(open_subdir_no_follow(place, name_str))
             .map_err(io("inspect", &entry_path))?
-            && let Some((m, files)) =
-                validate_backup_dir(&subdir, &ours, name_str).map_err(io("inspect", &entry_path))?
+            && let Some((m, files)) = validate_backup_dir(&subdir, &ours, about, name_str)
+                .map_err(io("inspect", &entry_path))?
             && let Some(at_ms) = m.taken_at_ms
         {
+            if excluded
+                .as_ref()
+                .is_some_and(|ex| same_dir(&entry_path, ex))
+            {
+                saw_excluded = true;
+                continue;
+            }
             candidates.push((at_ms, name_str.to_owned(), subdir.identity(), files));
         }
     }
@@ -1327,7 +1344,8 @@ pub(crate) fn prune(
     for (old_at_ms, old_name, old_id, files) in candidates.into_iter().skip(keep_others) {
         let path = place.join(&old_name);
         let subdir = open_subdir_no_follow(place, &old_name).map_err(io("prune", &path))?;
-        let v = validate_backup_dir(&subdir, &ours, &old_name).map_err(io("prune", &path))?;
+        let v =
+            validate_backup_dir(&subdir, &ours, about, &old_name).map_err(io("prune", &path))?;
         if subdir.identity() != old_id
             || !v.is_some_and(|(m, cur)| m.taken_at_ms == Some(old_at_ms) && cur == files)
         {
@@ -2823,12 +2841,151 @@ mod tests {
     }
 
     #[test]
+    fn fresh_hub_at_same_path_prunes_only_its_own_backups() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let archived_ids = with_library(&dir);
+        let place = elsewhere(&scratch);
+        let archived = backup(&dir, &place, About::default()).unwrap().path;
+
+        std::fs::remove_dir_all(dir.root()).unwrap();
+        let fresh = data(&scratch);
+        assert_eq!(fresh.root(), dir.root());
+        let (server_id, library_id) = with_library(&fresh);
+        assert_ne!(server_id, archived_ids.0);
+        assert_ne!(library_id, archived_ids.1);
+
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            ..About::default()
+        };
+        let backups = Backups::new(Some(place.clone()));
+        let mut expected = vec![archived];
+        for i in 1..=DEFAULT_KEEP + 1 {
+            let at = AT + i as i64 * 1_000;
+            let taken = backups
+                .take(&fresh, at, BackupReason::OnDemand, about)
+                .unwrap();
+            if i > 1 {
+                expected.push(taken.path);
+            }
+        }
+        assert_eq!(finished(&place), expected);
+    }
+
+    #[test]
+    fn pruning_requires_both_manifest_ids_to_match() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            ..About::default()
+        };
+        let place = elsewhere(&scratch);
+        let original = backup(&dir, &place, about).unwrap();
+        let other_id = json!(Id::from_bytes([0x99; 16]));
+        let mut preserved = Vec::new();
+        for field in ["serverId", "libraryId"] {
+            for value in [
+                None,
+                Some(json!(null)),
+                Some(json!("")),
+                Some(json!("not-a-uuid")),
+                Some(other_id.clone()),
+            ] {
+                let name = format!("ritornel-backup-{}-{}", stamp(AT), preserved.len() + 2);
+                let folder = place.join(name);
+                copy_all(&original.path, &folder);
+                let mut manifest = manifest_of(&folder);
+                if let Some(value) = value {
+                    manifest[field] = value;
+                } else {
+                    manifest.as_object_mut().unwrap().remove(field);
+                }
+                let bytes = serde_json::to_vec(&manifest).unwrap();
+                std::fs::write(folder.join("backup.json"), &bytes).unwrap();
+                preserved.push((folder, bytes));
+            }
+        }
+        assert_eq!(prune(&place, dir.root(), about, 0, None).unwrap(), 1);
+        assert!(!original.path.exists());
+        for (folder, bytes) in preserved {
+            assert_eq!(std::fs::read(folder.join("backup.json")).unwrap(), bytes);
+            assert!(folder.join("library.db").is_file());
+        }
+    }
+
+    #[test]
+    fn server_without_library_keeps_its_newest_matching_backups() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let place = elsewhere(&scratch);
+        let about = About {
+            server_id: recorded(&dir.server_db(), Database::Server),
+            ..About::default()
+        };
+        let oldest = backup(&dir, &place, about).unwrap().path;
+        let manifest = manifest_of(&oldest);
+        assert_eq!(manifest.get("libraryId"), Some(&json!(null)));
+
+        let other_id = json!(Id::from_bytes([0x99; 16]));
+        let mut expected = Vec::new();
+        for (field, value) in [
+            ("serverId", Some(other_id.clone())),
+            ("libraryId", Some(other_id)),
+            ("libraryId", None),
+        ] {
+            let mut other = manifest.clone();
+            if let Some(value) = value {
+                other[field] = value;
+            } else {
+                other.as_object_mut().unwrap().remove(field);
+                let parsed: Manifest = serde_json::from_value(other.clone()).unwrap();
+                assert_eq!(
+                    parsed.identity, None,
+                    "missing libraryId must be ineligible"
+                );
+            }
+            let name = format!("ritornel-backup-{}-{}", stamp(AT), expected.len() + 2);
+            let folder = place.join(name);
+            copy_all(&oldest, &folder);
+            std::fs::write(
+                folder.join("backup.json"),
+                serde_json::to_vec(&other).unwrap(),
+            )
+            .unwrap();
+            expected.push(folder);
+        }
+
+        let backups = Backups::new(Some(place.clone()));
+        for i in 1..=DEFAULT_KEEP {
+            let at = AT + i as i64 * 1_000;
+            let taken = backups
+                .take(&dir, at, BackupReason::OnDemand, about)
+                .unwrap();
+            expected.push(taken.path);
+        }
+        assert!(!oldest.exists());
+        assert_eq!(finished(&place), expected);
+    }
+
+    #[test]
     fn owned_folder_pruning_preserves_siblings_foreign_backups() {
         let scratch = Scratch::new();
         let dir = data(&scratch);
         let other = DataDir::prepare(scratch.path().join("other-data")).unwrap();
         let place = elsewhere(&scratch);
         let backups = Backups::new(Some(place.clone()));
+
+        let (server_id, library_id) = with_library(&dir);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            ..About::default()
+        };
 
         let mut taken = Vec::new();
         for i in 0..4_i64 {
@@ -2873,6 +3030,8 @@ mod tests {
                 "reason": "on_demand",
                 "takenAtMs": 3_000_i64,
                 "includesDerivedTables": true,
+                "serverId": about.server_id,
+                "libraryId": about.library_id,
                 "files": ["server.db"],
                 "digests": { "server.db": "0".repeat(64) },
                 "from": other.root().to_string_lossy(),
@@ -2884,7 +3043,7 @@ mod tests {
         let utf8_file = place.join("ritornel-backup-2025-01-01-00000é");
         std::fs::write(&utf8_file, b"keep").unwrap();
 
-        let removed = prune(&place, dir.root(), 2, None).unwrap();
+        let removed = prune(&place, dir.root(), about, 2, None).unwrap();
         assert_eq!(removed, 2);
         assert!(utf8_file.is_file());
         assert!(!taken[0].exists());
@@ -2900,7 +3059,7 @@ mod tests {
         assert!(place.join(OWNER_FILE).is_file());
 
         // Pruning with a different data directory is refused and deletes nothing.
-        let err = prune(&place, other.root(), 0, None).unwrap_err();
+        let err = prune(&place, other.root(), about, 0, None).unwrap_err();
         assert!(matches!(err, BackupError::Foreign { .. }));
         assert!(taken[2].is_dir());
         assert!(taken[3].is_dir());
@@ -2917,6 +3076,8 @@ mod tests {
                 "reason": "on_demand",
                 "takenAtMs": 1_000_i64,
                 "includesDerivedTables": true,
+                "serverId": about.server_id,
+                "libraryId": about.library_id,
                 "files": ["server.db"],
                 "digests": { "server.db": "0".repeat(64) },
                 "from": dir.root().to_string_lossy(),
@@ -2938,6 +3099,8 @@ mod tests {
                 "reason": "on_demand",
                 "takenAtMs": 2_000_i64,
                 "includesDerivedTables": true,
+                "serverId": about.server_id,
+                "libraryId": about.library_id,
                 "files": ["server.db", "library.db"],
                 "digests": { "server.db": "0".repeat(64), "library.db": "0".repeat(64) },
                 "from": dir.root().to_string_lossy(),
@@ -2946,7 +3109,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(prune(&place, dir.root(), 1, None).unwrap(), 1);
+        assert_eq!(prune(&place, dir.root(), about, 1, None).unwrap(), 1);
         assert!(incomplete.is_dir());
         assert!(weird.join("README.txt").join("nested").is_dir());
         assert!(!taken[2].exists());
@@ -2958,7 +3121,10 @@ mod tests {
             .unwrap()
             .path;
         assert!(backdated.is_dir());
-        assert_eq!(prune(&place, dir.root(), 1, Some(&backdated)).unwrap(), 1);
+        assert_eq!(
+            prune(&place, dir.root(), about, 1, Some(&backdated)).unwrap(),
+            1
+        );
         assert!(backdated.is_dir());
 
         // Pruning an unowned folder (Unknown or Inferred without OWNER_FILE) is safe.
@@ -2966,7 +3132,7 @@ mod tests {
         std::fs::create_dir(&unknown).unwrap();
         let unrelated = unknown.join("notes.txt");
         std::fs::write(&unrelated, b"keep").unwrap();
-        assert_eq!(prune(&unknown, dir.root(), 0, None).unwrap(), 0);
+        assert_eq!(prune(&unknown, dir.root(), about, 0, None).unwrap(), 0);
         assert!(unrelated.is_file());
         let legacy = unknown.join("ritornel-backup-2025-01-01-000000");
         std::fs::create_dir(&legacy).unwrap();
@@ -2982,7 +3148,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            prune(&unknown, dir.root(), 0, None),
+            prune(&unknown, dir.root(), about, 0, None),
             Err(BackupError::Unclear { .. })
         ));
         assert!(legacy.is_dir());
@@ -3094,9 +3260,10 @@ mod tests {
         // Manifest round-trips and passes backup directory validation.
         let subdir = open_root_subdir(&taken.path).unwrap();
         let taken_name = taken.path.file_name().unwrap().to_str().unwrap();
-        let (parsed, files) = validate_backup_dir(&subdir, &resolved(dir.root()), taken_name)
-            .unwrap()
-            .unwrap();
+        let (parsed, files) =
+            validate_backup_dir(&subdir, &resolved(dir.root()), about, taken_name)
+                .unwrap()
+                .unwrap();
         assert_eq!(parsed.includes_derived_tables, Some(true));
         let reencoded: Manifest =
             serde_json::from_slice(&serde_json::to_vec(&parsed).unwrap()).unwrap();
@@ -3328,7 +3495,7 @@ mod tests {
         assert!(raw.get("from").is_some());
         assert!(raw.get("canonicalFrom").is_none());
         assert_eq!(taken_from(&taken.path).unwrap().1, dir.root());
-        assert_eq!(prune(&place, dir.root(), 0, None).unwrap(), 0);
+        assert_eq!(prune(&place, dir.root(), about, 0, None).unwrap(), 0);
         assert!(taken.path.is_dir());
     }
 
@@ -3638,13 +3805,16 @@ mod tests {
         let subdir = open_root_subdir(&malformed.path).unwrap();
         let bad_name = malformed.path.file_name().unwrap().to_str().unwrap();
         assert!(
-            validate_backup_dir(&subdir, &resolved(dir.root()), bad_name)
+            validate_backup_dir(&subdir, &resolved(dir.root()), about, bad_name)
                 .unwrap()
                 .is_none()
         );
         // Keeping 2 valid backups must keep both `newest` and `older`, and leave `malformed`
         // untouched.
-        assert_eq!(prune(&place, dir.root(), 2, Some(&newest.path)).unwrap(), 0);
+        assert_eq!(
+            prune(&place, dir.root(), about, 2, Some(&newest.path)).unwrap(),
+            0
+        );
         assert!(older.path.is_dir());
         assert!(malformed.path.is_dir());
         assert!(newest.path.is_dir());
@@ -3675,7 +3845,10 @@ mod tests {
             .collect();
         let wrong_ts = place.join("ritornel-backup-2020-01-01-000000");
         copy_all(&newest.path, &wrong_ts);
-        assert_eq!(prune(&place, dir.root(), 0, Some(&newest.path)).unwrap(), 0);
+        assert_eq!(
+            prune(&place, dir.root(), about, 0, Some(&newest.path)).unwrap(),
+            0
+        );
         assert!(older.path.is_dir());
         assert!(manual.is_dir());
         assert!(utf8_dir.is_dir());
@@ -3774,7 +3947,7 @@ mod tests {
         symlink(&outside, copy_sym.join("README.txt")).unwrap();
         let subdir_sym = open_subdir_no_follow(&place, &sym_name).unwrap();
         assert!(
-            validate_backup_dir(&subdir_sym, &resolved(dir.root()), &sym_name)
+            validate_backup_dir(&subdir_sym, &resolved(dir.root()), about, &sym_name)
                 .unwrap()
                 .is_none()
         );
@@ -3790,12 +3963,15 @@ mod tests {
         assert!(status.success());
         let subdir_fifo = open_subdir_no_follow(&place, &fifo_name).unwrap();
         assert!(
-            validate_backup_dir(&subdir_fifo, &resolved(dir.root()), &fifo_name)
+            validate_backup_dir(&subdir_fifo, &resolved(dir.root()), about, &fifo_name)
                 .unwrap()
                 .is_none()
         );
 
-        assert_eq!(prune(&place, dir.root(), 0, Some(&taken.path)).unwrap(), 0);
+        assert_eq!(
+            prune(&place, dir.root(), about, 0, Some(&taken.path)).unwrap(),
+            0
+        );
         assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
         assert!(copy_sym.is_dir());
         assert!(copy_fifo.is_dir());
@@ -3835,12 +4011,12 @@ mod tests {
         let _listener = UnixListener::bind(&sock_path).unwrap();
         let subdir_sock = open_subdir_no_follow(&place, &sock_name).unwrap();
         assert!(
-            validate_backup_dir(&subdir_sock, &resolved(dir.root()), &sock_name)
+            validate_backup_dir(&subdir_sock, &resolved(dir.root()), about, &sock_name)
                 .unwrap()
                 .is_none()
         );
 
-        let removed = prune(&place, dir.root(), 0, Some(&newest.path)).unwrap();
+        let removed = prune(&place, dir.root(), about, 0, Some(&newest.path)).unwrap();
         assert_eq!(removed, 1);
         assert!(!older.path.exists());
         assert!(copy_sock.is_dir());
