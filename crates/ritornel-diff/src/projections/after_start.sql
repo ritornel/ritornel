@@ -83,6 +83,9 @@ UNION ALL SELECT 'artist',n.artist_id FROM v1.artist_credit_name n
         JOIN live_track l ON l.id=t.id
     UNION SELECT c.display_artist_credit_id FROM v1.track_appearance t
         JOIN live_track l ON l.id=t.id JOIN v1.recording c ON c.id=t.recording_id
+    UNION SELECT c.display_artist_credit_id FROM v1.assignment a
+        JOIN v1.source_item s ON s.id=a.source_item_id JOIN v1.recording c ON c.id=a.recording_id
+        WHERE a.superseded_at_ms ISNULL AND s.item_kind='file' AND s.retired_at_ms ISNULL
     UNION SELECT r.display_artist_credit_id FROM v1.release r WHERE EXISTS (
         SELECT 1 FROM v1.track_appearance t JOIN live_track l ON l.id=t.id
         WHERE t.release_id=r.id));

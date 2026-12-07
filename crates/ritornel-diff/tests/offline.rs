@@ -1348,6 +1348,35 @@ mod stage_two {
     }
 
     #[test]
+    fn successor_on_artist_credited_on_albumless_recording_fails() {
+        let hub = started(
+            "INSERT INTO artist (id, public_id, redirect_to_id, canonical_id, display_name, rev)
+            VALUES (105, X'aa000000000040008000000000000105', NULL, 105, 'Loose Take', 2);
+            INSERT INTO artist_credit (id, display_text, rev) VALUES (105, 'Loose Take', 2);
+            INSERT INTO artist_credit_name
+                (id, artist_credit_id, position, artist_id, credited_name, join_phrase, rev)
+            VALUES (105, 105, 0, 105, 'Loose Take', '', 2);
+            INSERT INTO recording
+                (id, public_id, redirect_to_id, canonical_id, display_title,
+                display_artist_credit_id, rev)
+            VALUES (105, X'aa000000000040008000000000000205', NULL, 105, 'Loose', 105, 2);
+            INSERT INTO source_item (id, public_id, source_instance_id, item_kind, provider_key,
+                current_revision_id, current_recording_id, size_bytes, mtime_ms,
+                missing_since_ms, retired_at_ms, first_seen_at_ms, rev)
+            VALUES (105, X'aa000000000040008000000000000305', 1, 'file', 'Loose Take/Loose.flac',
+                NULL, 105, 1000, 1794776400000, NULL, NULL, 1794776400000, 2);
+            INSERT INTO assignment (id, source_item_id, recording_id, appearance_id,
+                decision_id, effective_from_ms, superseded_at_ms, superseded_by_id, rev)
+            VALUES (105, 105, 105, NULL, 1, 1794776410000, NULL, NULL, 2);",
+        );
+        after_start_fails(
+            &hub,
+            "INSERT INTO entity_successor VALUES (841,'artist',9,9)",
+            "entity_successor added only for empty entities",
+        );
+    }
+
+    #[test]
     fn successor_on_record_only_heard_fails() {
         for heard in [
             "INSERT INTO heard_album
@@ -1471,4 +1500,23 @@ fn stage_one_resolves_curation_ids_to_uuids() {
             .any(|l| l.starts_with("library.entity:") && l.contains("mismatched")),
         "{out}"
     );
+}
+
+#[test]
+fn stage_one_rejects_malformed_curation_ids() {
+    for id in [
+        "(SELECT hex(public_uuid) FROM entity WHERE id=json_extract(record,'$.recordingId'))",
+        "999999",
+    ] {
+        let hub = Hub::new();
+        output(hub.run(&[]), true);
+        change_evidence(
+            &hub.new,
+            &format!(
+                "UPDATE curation_decision SET record=json_set(record,'$.recordingId',{id})
+                WHERE kind='exclude'"
+            ),
+        );
+        mismatches(&output(hub.run(&[]), false), "library.curation_decision");
+    }
 }

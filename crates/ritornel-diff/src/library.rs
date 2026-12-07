@@ -211,12 +211,18 @@ const DECISION_CATALOG_IDS: &[(&str, &[&str])] = &[
 ];
 
 /// `decision_record(kind, record)`: the record with each catalog ID replaced by the public UUID
-/// that `entities` (ID, hex UUID) gives it on this side. An ID naming no entity stays as it is.
-fn register_decision_record(db: &Connection, entities: &str) -> Result<()> {
+/// that `entities` (ID, hex UUID) gives it on this side, and the UUIDs of each array sorted. An
+/// ID of the wrong type or naming no entity becomes `{"invalid": <ID>, "side": <side>}`, which
+/// matches nothing; only `confirm`'s joins may be null.
+fn register_decision_record(db: &Connection, entities: &str, side: &'static str) -> Result<()> {
     let uuids: HashMap<i64, String> = db
         .prepare(entities)?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    let resolve = move |id: &Value| match id.as_i64().and_then(|n| uuids.get(&n)) {
+        Some(uuid) => Value::String(uuid.clone()),
+        None => serde_json::json!({ "invalid": id, "side": side }),
+    };
     db.create_scalar_function("decision_record", 2, function_flags(), move |ctx| {
         let record = ctx.get_raw(1).as_str()?;
         let kind = ctx.get_raw(0).as_str()?;
@@ -226,15 +232,16 @@ fn register_decision_record(db: &Connection, entities: &str) -> Result<()> {
         let mut value: Value = serde_json::from_str(record)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
         for pointer in *pointers {
-            let ids = match value.pointer_mut(pointer) {
-                Some(Value::Array(items)) => items.iter_mut().collect(),
-                Some(id) => vec![id],
-                None => Vec::new(),
-            };
-            for id in ids {
-                if let Some(uuid) = id.as_i64().and_then(|n| uuids.get(&n)) {
-                    *id = Value::String(uuid.clone());
+            let joins = pointer.starts_with("/joins/");
+            match value.pointer_mut(pointer) {
+                None => {}
+                Some(Value::Null) if joins => {}
+                Some(Value::Array(items)) if joins => {
+                    let mut resolved: Vec<Value> = items.iter().map(&resolve).collect();
+                    resolved.sort_by_key(Value::to_string);
+                    *items = resolved;
                 }
+                Some(id) => *id = resolve(id),
             }
         }
         Ok(value.to_string())
@@ -635,8 +642,9 @@ pub(super) fn compare(
     register_decision_record(
         &old,
         "SELECT entity_id,hex(public_uuid) FROM catalog_entities",
+        "v1",
     )?;
-    register_decision_record(target, "SELECT id,hex(public_uuid) FROM entity")?;
+    register_decision_record(target, "SELECT id,hex(public_uuid) FROM entity", "v2")?;
     old.execute_batch(include_str!("projections/facts.sql"))?;
     for key in RETIRED_SETTINGS {
         report.count(
