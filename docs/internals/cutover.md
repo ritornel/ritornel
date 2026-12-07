@@ -1,112 +1,92 @@
 # Cutover
 
-This guide documents the operator procedure for cutting over a hub, its linked satellites, and companion clients from `v0.1` (contract v12, `library.db` schema 13, `server.db` schema 6) to `v0.2`, verifying migration and restore safety before switching production, and rolling back within the one-week fallback window without sending duplicate scrobbles.
+This guide documents how a hub, its satellites, its portable players and its companion clients move from `v0.1` (contract v12, export format 5) to `v0.2` (contract v18, export format 6). `v0.2` starts from empty data directories rather than converting `v0.1` databases: `v0.1` is archived untouched, `v0.2` is built up again from the music folders, Last.fm, Spotify's archive and the listener, and the archived `v0.1` stays ready to be put back.
 
-See [`docs/internals/server.md`](server.md) for data-directory layout, backups, jobs, and sync runs, [`docs/internals/schema.md`](schema.md) for the two-database split and table invariants, [`docs/internals/history.md`](history.md) for Last.fm scrobbling, restore holds, and export, and [`docs/internals/linking.md`](linking.md) for satellite pairing and link tokens.
+See [`docs/internals/server.md`](server.md) for the data directory and backups, [`docs/internals/history.md`](history.md) for time zones, Last.fm, Spotify streams and export, [`docs/internals/linking.md`](linking.md) for pairing satellites, and [`docs/internals/playback.md`](playback.md) for portable sync.
 
 ## How it works
 
-Several shipped invariants govern a `v0.1` to `v0.2` transition:
+- **No mixed versions.** `v0.2` sets `MIN_CONTRACT_VERSION` to 18 (`crates/ritornel-contract/src/lib.rs`), above `v0.1`'s contract v12, so a `v0.2` server refuses `v0.1` clients and satellites, and a `v0.1` satellite cannot join a `v0.2` hub ("Hub and satellites" in `docs/internals/linking.md`). The hub, every satellite and every companion client move in one window.
+- **No database conversion.** `v0.2` ships one collapsed migration for each database (`crates/ritornel-store/migrations/{library,server}/0001_initial.sql`). A `v0.2` server started on a `v0.1` data directory finds migrations it does not know in the ledger and refuses to open it (`Error::NewerSchema` in `crates/ritornel-store/src/migrate.rs`), so a `v0.1` data directory is never changed by `v0.2`. `v0.2` does not read a `v0.1` export either.
+- **What carries over.** The `v0.2` library is scanned again from the same music folders. Listening history comes back from Last.fm (`lastfm.sync`) and from Spotify's extended streaming history (`ritornelctl spotify import`), and loved tracks from Last.fm. Star ratings, time zones, portraits, satellite links and portable players are set up again. Anything only `v0.1` held, such as plays that were never scrobbled, stays in the `v0.1` export and the archived data directories.
+- **No duplicate scrobbles.** A new hub has no Last.fm session. Signing in leaves `service_session.scrobble_from_ms` unset, so scrobbling starts off, and `lastfm.setScrobbling` turning it on sets `scrobble_from_ms` to the current time (`coalesce(scrobble_from_ms, now)` in `crates/ritornel-store/src/service_session.rs`). Imported scrobbles are `import` observations, which are never delivered, and plays from before `scrobble_from_ms` are never eligible ("Last.fm" in `docs/internals/history.md`), so nothing already on Last.fm is sent again.
 
-- **Contract floor boundary:** `v0.2` raises `MIN_CONTRACT_VERSION` above `v0.1`'s contract v12 (`contract/version.toml`), so `v0.1` and `v0.2` servers and clients refuse to connect or pair across the boundary ("Hub and satellites" in `docs/internals/linking.md`). The hub, satellites, and companion clients move in one coordinated window.
-- **Collapsed `server.db` layout:** `v0.2` collapses `server.db` to 14 `STRICT` tables (`schema/server.sql`), unifying `v0.1`'s `listen_staging` and `outbox` into `observation_outbox`, marking the local owner session with `session.is_local_owner`, and recording open ejects in `command_receipt` rather than `sync_eject_open` ("Two-database split" in `docs/internals/schema.md`).
-- **Backup isolation and scrobble safeguards:** `apps/server/src/backup.rs` binds each backup directory to one canonical data directory via `ritornel-data-dir.txt` (`OWNER_FILE`) and refuses writes from any other data directory (`backup_place_foreign` or `backup_place_unclear`). On every backup copy, `unbind_scrobbling` (`crates/ritornel-engine/src/backup.rs`, delegating to `unbind_copy` in `crates/ritornel-store/src/service_session.rs`) clears `service_session.scrobble_from_ms` and sets `lastfm.scrobbling_place = null`, and `hold_sending` (`crates/ritornel-history/src/delivery_store.rs`) writes per-account `scrobbling.held_until_import.<account>` rows in `library_setting`. Last.fm API credentials (`RITORNEL_LASTFM_API_KEY`, `RITORNEL_LASTFM_API_SECRET`, their `SCROBL_API_*` fallbacks, or owner-readable `lastfm.env` at mode `0600`) are never copied into backups.
+## Archiving v0.1
 
-## Pre-cutover drain and scrobble hold
+On the running `v0.1` hub, before anything is stopped:
 
-Run these steps in order while `v0.1` is still running. Outward scrobbling must be disabled **before** taking the pre-cutover `v0.1` backup so no delivery is captured mid-flight and resuming the untouched `v0.1` data directory on rollback cannot send automatically.
+1. **Let queued listens arrive.** Bring each satellite online and wait until its outbox is empty (`ritornelctl inspect runtime --on <satellite>`). Archive any quarantined listens with `ritornel-server outbox export --quarantined --data-dir <dir>` on the stopped satellite. Attach each portable player once so the hub reads its plays.
+2. **Let scrobbles settle.** Wait until `ritornelctl lastfm status` shows nothing `pending` or `sending`, then run `ritornelctl lastfm scrobbling off`. A `v0.1` hub put back later sends nothing until scrobbling is turned on again, and `v0.2` imports from Last.fm only what `v0.1` already sent.
+3. **Export the record.** Run `ritornelctl export <folder>` (`history.export`, format 5). It writes a `ritornel-record-<timestamp>/` folder of plain JSON Lines, JSON and CSV that any program can read: every observation, rating, love, delivery and play `v0.1` held.
+4. **Take a last backup.** Run `ritornelctl backup` into `v0.1`'s backup folder.
+5. **Stop everything and keep it.** Stop the hub and each satellite (`ritornelctl server stop`, and `ritornel-server service uninstall` where one runs as a service). Move each data directory aside, or leave it where it is if `v0.2` gets a new path, and keep it, the last backup, the export and the `v0.1` binaries unchanged for the rollback window.
 
-1. **Stop active playback across the fleet.** Run `ritornelctl players` on the hub and stop every active local, external, and satellite player (`ritornelctl stop --on <player>`) so no new listens open while queues drain.
-2. **Drain and stop every satellite.** List every linked satellite on the hub with `ritornelctl link status`. Bring any away satellite online so it flushes to the hub rather than skipping it; for each satellite, verify zero non-terminal jobs (`ritornelctl jobs` on that satellite) and run `ritornelctl inspect runtime --on <satellite>` until `0` pending listens remain, then stop the satellite (`ritornelctl server stop` and disable its OS service with `ritornel-server service uninstall` or the host supervisor). Quarantined listens never retry on their own: if any satellite reports quarantined rows (or could not reach the hub), stop it, archive them with `ritornel-server outbox list --data-dir <dir>` and `ritornel-server outbox export --quarantined --data-dir <dir>`, and clear them with `ritornel-server outbox discard --quarantined --data-dir <dir>` (or `ritornel-server outbox retry --quarantined --data-dir <dir>` and restart once the hub can accept them) before the offline SQL check.
-3. **Drain hub deliveries and finish active background work.** On the `v0.1` hub:
-   - Run `ritornelctl lastfm status` and `ritornelctl status` until `history_delivery` has `0` `pending` and `0` `sending` rows (recording or resolving any `unknown`, `refused`, or `withdrawn` deliveries).
-   - Run `ritornelctl jobs` and confirm zero jobs are `queued`, `running`, or `cancelling` (wait for completion or cancel with `ritornelctl jobs <job-id> --cancel`).
-   - Run `ritornelctl devices list` (and `ritornelctl devices get <device>` for attached portable players) and confirm zero open portable sync runs; cleanly eject any mounted portable player with `ritornelctl devices eject <device>` and wait for eject completion.
-4. **Disable outward scrobbling on the live `v0.1` hub.** Run `ritornelctl lastfm scrobbling off` (`lastfm.setScrobbling`), which sets `service_session.scrobble_from_ms = NULL` and deletes `lastfm.scrobbling_place` from `server_setting` in the live `v0.1` `server.db`. Confirm `Scrobbling` is `off` and `pending`/`sending` counts remain `0` in `ritornelctl lastfm status`.
-5. **Take the pre-cutover `v0.1` backup and stop the hub.** Run `ritornelctl backup` (`server.backup`) to the configured `--backup-dir` (`RITORNEL_BACKUP_DIR` or `backup_dir` in `config.toml`) and confirm the finished `ritornel-backup-<timestamp>/` directory holds `server.db`, `library.db`, `backup.json`, `README.txt`, and `config.toml` (when present). Then stop the `v0.1` hub cleanly (`ritornelctl server stop` and stop its OS service).
-6. **Verify quiescence on both the backup copy and the stopped live databases.** Because migration reads the pre-cutover backup while rollback restores the stopped live directories, check **both** with `sqlite3 -readonly` and confirm every count below is `0` and `library_meta.rev` matches between the backup and the stopped hub `library.db` (if anything arrived between backup and stop, restart `v0.1`, re-drain, and take a fresh backup):
+## Starting v0.2
 
-```sql
--- Run against backup server.db, stopped v0.1 hub server.db, and each stopped v0.1 satellite server.db:
-SELECT COUNT(*) AS active_jobs FROM job WHERE state IN ('queued', 'running', 'cancelling');
-SELECT COUNT(*) AS staged_listens FROM listen_staging;
-SELECT COUNT(*) AS queued_outbox FROM outbox;
-SELECT COUNT(*) AS open_ejects FROM sync_eject_open;
+### Data directories and backups
 
--- Run against backup library.db and stopped v0.1 hub library.db:
-SELECT COUNT(*) AS inflight_deliveries FROM history_delivery WHERE state IN ('pending', 'sending');
-SELECT COUNT(*) AS open_sync_runs FROM sync_run WHERE ended_at_ms IS NULL;
-SELECT rev FROM library_meta WHERE id = 1;
+Each `v0.2` server starts on a new, empty data directory and writes its backups to a new, empty backup folder that no `v0.1` server has used.
+
+A backup folder belongs to one data directory by path, not by library: `ritornel-data-dir.txt` (`OWNER_FILE` in `apps/server/src/backup.rs`) holds the canonical path of the data directory that claimed it ("Backups and pre-migration snapshots" in `docs/internals/server.md`). A `v0.2` data directory at another path is refused `v0.1`'s folder (`backup_place_foreign`). A `v0.2` data directory at `v0.1`'s old path would own it, and would count `v0.1`'s backups among its own when it prunes to the 30 newest. A separate folder keeps the two sets of backups apart.
+
+### Hub binary
+
+The hub is built with the `lastfm` feature for the Last.fm import and scrobbling, and with `mtp` where it syncs USB MTP players such as the Zune. Both are in `ritornel-server`'s default features. A headless hub built with `--no-default-features` and only `musicbrainz,portable-sync,extra-image-formats`, as CI's minimal hub is, has neither: its Last.fm calls answer `unsupported` with the reason `not_built`. A hub that satellites join listens with `--listen private:<port>`.
+
+### Rebuilding the hub
+
+On the new hub, in this order:
+
+1. **Create and scan.** `ritornelctl library create`, then `ritornelctl scan <folder>` for each music folder, and `ritornelctl artists pictures <folder>` for a folder of artist portraits.
+2. **Set the listener's time zones.** `ritornelctl history zone add <zone> [--from <YYYY-MM-DD>] [--until <YYYY-MM-DD>]` for each period (`history.setTimeZones`, stored in `listener.zone_periods_json`). An imported scrobble is dated in the zone the listener was in that day, so `lastfm.sync` refuses with `no_zones` until a zone is set, and Spotify streams no zone covers are listed as problems in the dry run.
+3. **Sign in to Last.fm and import.** Give the server `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET`, or `lastfm.env` in its data directory, then `ritornelctl lastfm signin` and `ritornelctl lastfm sync`. The sync imports the whole history and the loved tracks. Scrobbling stays off.
+4. **Import Spotify's history.** `ritornelctl spotify import <archive>` stages the extended streaming history and prints the dry run, and `ritornelctl spotify apply <run>` applies it ("Spotify streams" in `docs/internals/history.md`).
+5. **Rate again.** Star ratings are set again from a client (`library.setRating`). The `v0.1` export's `ratings.jsonl` lists them.
+6. **Turn scrobbling on.** `ritornelctl lastfm scrobbling on` binds scrobbling to this machine and data directory and sends only plays from now on.
+7. **Take the first backup.** `ritornelctl backup`, into the new backup folder.
+
+### Satellites
+
+Each satellite starts on a new, empty data directory and joins the hub again: `ritornelctl link invite` on the hub (`--role personal` for a satellite that controls playback or writes to the library), then `ritornelctl link join --link-file -` on the satellite ("Hub and satellites" in `docs/internals/linking.md`). `ritornelctl link status` on the hub lists it once it answers.
+
+### Portable players
+
+A player that `v0.1` synced carries `v0.1`'s marker and files, which the new library has no record of. Attached to the `v0.2` hub, it is a new device (`setup = new`) whose first sync must begin again (`ritornelctl devices sync <device> --begin-again`, `check_adopt` in "Portable sync" of `docs/internals/playback.md`). Beginning again plans from no records, so `v0.1`'s files stay on the player as unmanaged files (`ritornelctl devices unmanaged <device>`) and take room. Wipe the player's music folder first, or format it, and sync it whole.
+
+### Companion clients
+
+Clients are updated to contract v18 with the servers. A reverse proxy in front of the hub that passes cover requests matches `/v1/images/*` (`IMAGES` in `crates/ritornel-contract/src/lib.rs`), which replaces `v0.1`'s `/v1/art/*`.
+
+## Verifying backups and restores
+
+A backup is restored by stopping the server, putting the backup's `server.db`, `library.db` and `config.toml` (when present) into an empty data directory, and starting the server on it, as each backup's `README.txt` says. Last.fm API credentials are never in a backup: set `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET`, or place `lastfm.env`, in the restored data directory. A restored server has scrobbling off and bound to no place (`unbind_scrobbling` in `crates/ritornel-engine/src/backup.rs`), and each Last.fm account waits under `scrobbling.held_until_import.<account>` in `library_setting` until its next import ("Copied and restored data directories" and "Last.fm" in `docs/internals/history.md`).
+
+`ritornel-diff restore` (`crates/ritornel-diff`) checks such a restore offline. It reads three folders of stopped databases with no `-wal`, `-shm` or `-journal` file beside them:
+
+```text
+ritornel-diff restore --source <dir> --backup <dir> --restored <dir> [--expected <dir>] [--format json]
 ```
 
-## Backup isolation, scratch verification, and restore checks
+- `--source` is a copy of the data directory's databases taken after the server stopped, with nothing written between the backup and the stop.
+- `--backup` is the backup folder.
+- `--restored` is a scratch data directory restored from the backup, started once with `--backup-dir` naming a scratch folder and Last.fm credentials unset, then stopped.
+- `--expected`, where given, holds the derived tables the restore should rebuild in place of the source's.
 
-Never migrate a live `v0.1` data directory in place. Archive the untouched `v0.1` hub data directory, every untouched `v0.1` satellite data directory, the pre-cutover `v0.1` backup, and the `v0.1` binaries and console build for one full week.
+For every table `schema/tables.toml` marks `backup = true`, it compares the source with the backup, after applying the backup's own changes (the per-account holds and the unbound scrobbling), and the backup with the restored copy. Tables a backup leaves out must be empty in it, and the restored copy's derived tables must match the source or `--expected`. It also checks every input's schema against the shipped migrations and, on Unix, that the backup's and the restored copy's databases are `0600`. It exits 0 only when every check passes, and prints up to twenty mismatched keys per table.
 
-- **Scratch isolation:** Copy the pre-cutover `v0.1` backup into a fresh scratch directory and pass an explicit scratch `--data-dir` and scratch `--backup-dir` (or omit `backup_dir` from the scratch `config.toml`) so path-owned `ritornel-data-dir.txt` protection keeps scratch runs separate from production backups ("Backups and pre-migration snapshots" in `docs/internals/server.md`). Leave Last.fm API credentials unset during scratch checks and keep scrobbling off.
-- **Two-stage migration parity check:** Run the offline `v0.1` to `v0.2` migration and parity tools (see [Later](#later)) against the scratch copy before touching production: first confirm strict parity between `v0.1` and `v0.2` across retained durable tables and derived catalog, history, rating, delivery, and portable-sync outputs; second verify each intentional `v0.2` behavior change incrementally and sign off on the diff.
-- **Offline restore gate:** Start the `v0.2` server on the verified scratch directory with a dedicated scratch `--backup-dir` and scrobbling off, take a fresh `v0.2` backup with `ritornelctl backup`, stop the scratch server, and run the offline restore gate (see [Later](#later)) into a fresh empty scratch directory. Confirm that (1) backup durable state differs from the source only in `hold_sending` and `unbind_scrobbling`, (2) restored durable state matches the backup, (3) rebuilt derived tables and search indexes match the expected post-protection state, (4) missing Last.fm API credentials (`RITORNEL_LASTFM_API_KEY`, `RITORNEL_LASTFM_API_SECRET`, or `lastfm.env`) warn cleanly in `ritornelctl lastfm status`, and (5) a failed or interrupted restore leaves no partial files in the target directory.
+## Rollback
 
-## Companion and fleet rollout ordering
+`v0.2` keeps nothing `v0.1` can open, so a rollback puts the archive back rather than carrying `v0.2`'s data over:
 
-Cut over the branch, companion clients, hub, and satellites in order:
-
-| Order | Component | Action |
-|---|---|---|
-| 1 | `ritornel` trunk and binaries | Swap `v0.2` onto `main` only after scratch migration parity and offline restore verification pass, then build or pin the matching `v0.2` `ritornel-server`, `ritornelctl`, and desktop packages for every host. |
-| 2 | `ritornel/console` and mobile clients | Sync `console`'s `contract/contract.ts`, `contract/contract.version`, and `contract/contract.source` against the swapped `main` commit (`scripts/sync-contract.sh` with `RITORNEL_DIR`/`RITORNEL_REF`) and verify with `scripts/check-contract-source.sh <ritornel-clone> origin/main`. Update `console/Caddyfile`'s `@hub_api` matcher in lockstep for the `v0.2` cover route rename from `/v1/art/*` to `/v1/images/*` (keeping `/v1/link` and `/v1/audio/*` excluded under `@blocked_api`). Update mobile clients to the matching generated `contract/RitornelContract.swift`. |
-| 3 | Hub | Move the untouched `v0.1` hub data directory aside, place the verified `v0.2` data directory (and `lastfm.env` at mode `0600` if used) at the hub path, confirm `ritornel-data-dir.txt` or configure a dedicated `v0.2` `--backup-dir` for the rollback week, install the `v0.2` hub binary/service, and start it with scrobbling still off. |
-| 4 | Satellites | Move each untouched `v0.1` satellite data directory aside, install the `v0.2` binary/service, and cut over each satellite via either `server.db` migration or clean re-pair (below). |
-| 5 | Live checks and scrobble unhold | Verify browsing, search, playback, Play On, portable devices, and companion clients against the live `v0.2` hub, confirm `ritornelctl backup` succeeds, and then release the scrobble hold (below). |
-
-### Satellite cutover: migrate `server.db` vs. clean re-pair
-
-- **Migrate `server.db` (default when preserving link identity and playback queue):** Convert a copy of the stopped `v0.1` satellite `server.db` (schema 6) into a `0600` `v0.2` 14-table `server.db` (see [Later](#later)) carrying `server_identity`, `server_setting`, `session` (`is_local_owner`), `hub_link`, `queue_entry`, and `playback_session` once the pre-cutover drain checks pass. Start the `v0.2` satellite and verify `ritornelctl link status` shows the hub answering without re-pairing and `ritornelctl inspect runtime` reports `0` pending and `0` quarantined outbox rows.
-- **Clean re-pair (playback-only satellites with verified empty outboxes):** Only after confirming `listen_staging` and `outbox` are empty, start the `v0.2` satellite on a fresh empty data directory, mint a single-use invite on the `v0.2` hub (`ritornelctl link invite`, or `ritornelctl link invite --role personal` for interactive control), and join via `ritornelctl link join --link-file -`. Once connected, optionally remove the superseded `v0.1` satellite session on the hub with `ritornelctl link unlink <server>` ("Ending and renewing a link" in `docs/internals/linking.md`).
-
-### Release scrobble hold on `v0.2`
-
-Only after live fleet and companion verification pass:
-
-1. Check `ritornelctl lastfm status`; if `Zones` reports `none`, add a time zone with `ritornelctl history zone add` first.
-2. Run `ritornelctl lastfm sync` on the `v0.2` hub to reconcile against Last.fm and clear each account's `scrobbling.held_until_import.<account>` hold ("Last.fm" in `docs/internals/history.md`).
-3. Confirm `ritornelctl lastfm status` reports API credentials set and no remaining restore hold, then run `ritornelctl lastfm scrobbling on` to bind `lastfm.scrobbling_place` to the `v0.2` hub and set `scrobble_from_ms` to the current timestamp.
-
-## One-week rollback procedure
-
-Keep the untouched `v0.1` hub and satellite data directories, pre-cutover `v0.1` backup, and `v0.1` binaries and console build intact for one full week of daily listening. New `v0.2` listens and curation edits do not back-port automatically to `v0.1`.
-
-1. **Drain `v0.2` queues, disable scrobbling, and export listens before stopping.**
-   - Stop active playback across the fleet (`ritornelctl stop --on <player>`).
-   - Check `ritornelctl link status`, verify zero non-terminal jobs on each satellite (`ritornelctl jobs`), and wait until every satellite's `observation_outbox` flushes to `0` pending (`ritornelctl inspect runtime --on <satellite>`). If any satellite has quarantined listens, stop it and archive then clear them with `ritornel-server outbox export --quarantined --data-dir <dir>` and `ritornel-server outbox discard --quarantined --data-dir <dir>` (or `retry` once deliverable).
-   - On the `v0.2` hub, confirm zero active jobs (`ritornelctl jobs`) and zero open portable sync runs (`ritornelctl devices list`, ejecting any mounted portable player with `ritornelctl devices eject <device>`).
-   - If scrobbling was enabled on `v0.2`, wait until the `v0.2` hub's `history_delivery` reaches `0` `pending` and `0` `sending` (`ritornelctl lastfm status`) so pending scrobbles are not abandoned and in-flight sends do not settle `unknown`, then run `ritornelctl lastfm scrobbling off`.
-   - Run `ritornelctl export <folder>` (`history.export`) while `v0.2` is still running to write a self-contained `ritornel-record-<timestamp>` archive (`manifest.json`, `observations.jsonl`, `ratings.jsonl`, `deliveries.jsonl`, `runs.jsonl`, `run_streams.jsonl`, `plays.csv`; "Export" in `docs/internals/history.md`).
-2. **Stop `v0.2` fleet-wide and verify quiescence.** Stop every `v0.2` satellite, the `v0.2` hub (`ritornelctl server stop` and OS services), and the `v0.2` companion console. Verify `ritornel-server outbox list --data-dir <dir>` is empty and check each stopped `v0.2` database with `sqlite3 -readonly`, then move the `v0.2` hub and satellite data directories aside for inspection rather than deleting them immediately:
-
-   ```sql
-   -- On each stopped v0.2 server.db (hub and satellites):
-   SELECT COUNT(*) AS active_jobs FROM job WHERE state IN ('queued', 'running', 'cancelling');
-   SELECT COUNT(*) AS queued_outbox FROM observation_outbox;
-   SELECT COUNT(*) AS open_ejects FROM command_receipt
-    WHERE method = 'devices.eject' AND json_extract(result_json, '$.eject') = 'begun';
-
-   -- On the stopped v0.2 hub library.db:
-   SELECT COUNT(*) AS inflight_deliveries FROM history_delivery WHERE state IN ('pending', 'sending');
-   SELECT COUNT(*) AS open_sync_runs FROM sync_run WHERE ended_at_ms IS NULL;
-   ```
-
-3. **Restore untouched `v0.1` binaries, companion build, and data directories.** Reinstall the archived `v0.1` `ritornel-server`, `ritornelctl`, desktop, and `console` builds (restoring the `v0.1` `contract.source` pin and `/v1/art/*` in `console/Caddyfile`), and move the untouched `v0.1` hub and satellite data directories back into place. Confirm `0600` permissions on `server.db`, `library.db`, `credential`, and `lastfm.env`, and verify `ritornel-data-dir.txt` in the hub's backup folder matches the restored path.
-4. **Verify scrobble hold before resuming.** Start the `v0.1` hub and check `ritornelctl lastfm status`: `Scrobbling` must be `off` (preserved from the pre-cutover `ritornelctl lastfm scrobbling off`, or enforced by `unbind_scrobbling` and `hold_sending` when restoring from the `v0.1` backup) and `pending`/`sending` counts must be `0`. Start the `v0.1` satellites and confirm `ritornelctl link status` shows every satellite connected and answering.
-5. **Restore history continuity and re-enable scrobbling.** If `v0.2` scrobbled plays during the cutover window, run `ritornelctl lastfm sync` on the `v0.1` hub (adding a zone with `ritornelctl history zone add` first if none is set) to import those Last.fm scrobbles into `v0.1` and clear any backup restore hold. Verify `ritornelctl lastfm status` and `ritornelctl status`, then run `ritornelctl lastfm scrobbling on`; because `scrobble_from_ms` was cleared to `NULL`, turning scrobbling on sets `scrobble_from_ms` to the current timestamp (`coalesce(scrobble_from_ms, now)`) so earlier plays are never re-sent.
+1. **Keep `v0.2`'s record.** Wait until `ritornelctl lastfm status` on the `v0.2` hub shows nothing `pending` or `sending`, turn scrobbling off, and run `ritornelctl export <folder>` (format 6).
+2. **Stop `v0.2`.** Stop each satellite and the hub, uninstall their services, and move their data directories aside.
+3. **Put `v0.1` back.** Reinstall the `v0.1` binaries and clients, and move the archived `v0.1` data directories back to their paths. `v0.1`'s backup folder still names the hub's path in `ritornel-data-dir.txt`.
+4. **Resume.** Start the `v0.1` hub and satellites. Scrobbling is off, as it was left. Plays scrobbled from `v0.2` come back to `v0.1` with `ritornelctl lastfm sync`. Turn scrobbling on once that import has run, and it sends only plays from then on.
 
 ## Decisions
 
-- **Drain queues and turn scrobbling off before snapshotting `v0.1`.** Clearing `service_session.scrobble_from_ms` and draining `history_delivery` before freezing `v0.1` prevents both mid-flight snapshot races and duplicate scrobbles if the fleet rolls back to untouched `v0.1` directories.
-- **Verify quiescence against both the backup copy and the stopped live directories.** Checking only the stopped directory misses writes that landed between `ritornelctl backup` and `ritornelctl server stop`, while checking only the backup misses late satellite listens.
-- **Keep `v0.1` and `v0.2` data directories and backup folders separate.** Moving `v0.1` directories aside instead of migrating in place—paired with path-owned `ritornel-data-dir.txt` isolation—keeps scratch verification away from production backups and makes rollback a directory swap.
-- **Export plain-text history before rollback instead of reverse-migrating.** `v0.2` introduces schema layouts `v0.1` cannot open; running `ritornelctl export` after draining `v0.2` queues preserves every listen, rating, and delivery without downgrade code.
-
-## Later
-
-Offline `v0.1` to `v0.2` migration and parity tools and durable-only offline restore are not yet built at this commit; cutover prerequisites are tracked in [#527](https://github.com/ritornel/ritornel/issues/527).
+- **Start empty instead of converting.** Collapsing the migrations lets `v0.2`'s schema be designed without carrying `v0.1`'s layout, and a `v0.1` data directory that `v0.2` never opens is a rollback that needs no downgrade code.
+- **Last.fm and Spotify carry the history.** They hold the listening history outside Ritornel already, and importing them goes through the same paths as any new library, so `v0.2` needs no importer for `v0.1`'s own format.
+- **Scrobbling off before archiving, and from now on after.** Settling and turning off `v0.1`'s scrobbling means everything it sent is on Last.fm for `v0.2` to import, and that a `v0.1` put back sends nothing by itself. `scrobble_from_ms` starting at the moment scrobbling is turned on means `v0.2` never sends a play Last.fm already has.
+- **A separate backup folder for `v0.2`.** A folder is owned by a data directory's path, so `v0.2` sharing `v0.1`'s would either be refused or prune `v0.1`'s backups as its own.
+- **Verify a restore offline.** `ritornel-diff` reads stopped copies with immutable connections and changes nothing, so a backup can be checked on any machine without a running server.
