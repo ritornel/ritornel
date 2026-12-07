@@ -426,7 +426,10 @@ impl Recorder {
         let Some(spec) = self.spans.remove(&span) else {
             return;
         };
+        // A span never heard leaves nothing held that it stood for.
+        let own = spec.listen.listen_id;
         let Some(open) = &mut self.open else {
+            self.held = self.held.filter(|held| *held != own);
             return;
         };
         let id = open.started.listen_id;
@@ -436,9 +439,10 @@ impl Recorder {
             open.live = None;
         } else if open.live.is_some() || spec.continues != Some(id) {
             // Not its listen's: a span that was never heard.
+            self.held = self.held.filter(|held| *held != own);
             return;
         }
-        self.heard_in(spec.listen.listen_id, id);
+        self.heard_in(own, id);
         // Replaced by a seek, it carries on in the span that continues it.
         let carried = matches!(end, End::Replaced)
             .then(|| {
@@ -469,8 +473,9 @@ impl Recorder {
     }
 
     fn close(&mut self, reason: EndReason, (wall, mono): (i64, i64)) {
-        self.held = None;
         if let Some(mut listen) = self.open.take() {
+            // A hold of a span not yet heard stands for a listen still to come.
+            self.held = self.held.filter(|held| *held != listen.started.listen_id);
             let (wall, mono) = self
                 .handoff_end
                 .take()
@@ -925,6 +930,53 @@ mod tests {
         let mut recorder = sought_unheard(1);
         recorder.hold(1);
         heard(&mut recorder, 1, true, End::Replaced);
+        let held = recorder.held().map(|held| held.listen_id);
+        assert_eq!(held, Some(started(1).listen_id));
+    }
+
+    #[test]
+    fn hold_of_a_seek_outlasts_the_track_it_replaced_running_out() {
+        let mut recorder = sought_unheard(2);
+        recorder.hold(2);
+        // Span 1 ran out before the seek took: span 2 opens its own listen.
+        heard(&mut recorder, 1, true, End::Drained);
+        heard(&mut recorder, 2, true, End::Replaced);
+        let held = recorder.held().map(|held| held.listen_id);
+        assert_eq!(held, Some(started(2).listen_id));
+        assert_eq!(recorder.unsaved(Played::default()).len(), 2);
+    }
+
+    #[test]
+    fn hold_of_a_span_never_heard_is_let_go_as_it_ends() {
+        // Nothing open, then a listen open that the span is not part of.
+        for opened in [false, true] {
+            let mut recorder = sought_unheard(1);
+            if opened {
+                recorder.fold(&Event::Began { span: 1, at: 0 }, &time);
+            }
+            let spec = Span {
+                listen: started(2),
+                continues: None,
+                from_ms: 0,
+                end: None,
+            };
+            recorder.register(2, spec);
+            recorder.hold(2);
+            heard(&mut recorder, 2, false, End::Replaced);
+            assert_eq!(recorder.held, None, "a listen open: {opened}");
+        }
+    }
+
+    #[test]
+    fn hold_carries_over_a_seek_handed_down_before_it() {
+        let mut recorder = sought_unheard(2);
+        recorder.fold(&Event::Began { span: 1, at: 0 }, &time);
+        recorder.paused();
+        recorder.hold(1);
+        // Span 1 is carried on into span 2, which the closed output never
+        // begins: the listen stays held for the output opened again.
+        heard(&mut recorder, 1, false, End::Replaced);
+        heard(&mut recorder, 2, false, End::Replaced);
         let held = recorder.held().map(|held| held.listen_id);
         assert_eq!(held, Some(started(1).listen_id));
     }
