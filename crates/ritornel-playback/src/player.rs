@@ -2034,7 +2034,9 @@ impl Player {
             }
             return self.fail_track(server, library, &failure, events);
         }
-        let continues = self.recorder.open().map(|open| open.started.listen_id);
+        // The output may have begun the span replaced since the player last
+        // took in what it said: this carries on whichever listen that is.
+        let continues = self.recorder.listen_of(loaded.span);
         self.register(span, &mut listen, target, continues);
         if let Some(a) = self.phase.active_mut() {
             a.loaded.from_count = 0;
@@ -2086,7 +2088,7 @@ impl Player {
     ) -> Result<(), Error> {
         let library = library.ok_or(no_library())?;
         let wants = self.status().wants_sound();
-        self.recorder.hold();
+        self.recorder.hold(loaded.span);
         self.renderer.unload();
         self.take_in(events);
         self.position_ms = sought.unwrap_or_else(|| self.position());
@@ -2308,7 +2310,7 @@ impl Player {
             self.output_closed = true;
             if let Some(a) = self.phase.active_mut() {
                 // Before its span's end is taken in.
-                self.recorder.hold();
+                self.recorder.hold(a.loaded.span);
                 // The renderer let it go with the track; it is prepared
                 // again once the output is open.
                 a.prepared = None;

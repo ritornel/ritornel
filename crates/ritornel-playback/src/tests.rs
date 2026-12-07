@@ -1722,6 +1722,32 @@ fn a_track_is_said_to_begin_when_it_is_first_heard_joined_to_and_resumed_but_not
 }
 
 #[test]
+fn seek_before_first_frame_is_taken_in_carries_its_listen_on() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    // The output plays the track's first second while the seek is handed
+    // down, after the player last took in what it said, and a second from
+    // the new place while the seek prepares the next track.
+    rig.busy(1_000);
+    rig.seek(100_000);
+    rig.busy(0);
+    rig.pass(5_000);
+    rig.skip(Direction::Next);
+    let [listen] = rig.staged().try_into().unwrap();
+    assert_eq!(listen.started.appearance, rig.tracks[0]);
+    assert_eq!(listen.started.start_position_ms, 0);
+    assert_eq!(
+        (
+            listen.heard.ms_played,
+            listen.heard.ranges_json.as_str(),
+            listen.heard.seek_count,
+        ),
+        (7_000, "[[0,1000],[100000,106000]]", 1)
+    );
+    assert_eq!(listen.ended.unwrap().end_reason, EndReason::Next);
+}
+
+#[test]
 fn a_jump_asked_for_within_the_entry_is_counted_and_playing_on_is_not() {
     let mut rig = Rig::new();
     rig.play(0);
