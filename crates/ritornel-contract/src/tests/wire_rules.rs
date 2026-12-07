@@ -560,7 +560,9 @@ fn enum_classes(document: &Value) -> BTreeSet<(&'static str, String, &'static st
             .into_iter()
             .flatten()
         {
-            if ["enum", "oneOf", "anyOf"]
+            // An annotation counts alone: a type read through another, as
+            // `ErrorCode` is through a string, has no values of its own.
+            if ["enum", "oneOf", "anyOf", "x-ritornel-enum-class"]
                 .iter()
                 .any(|key| schema.get(key).is_some())
             {
@@ -570,6 +572,14 @@ fn enum_classes(document: &Value) -> BTreeSet<(&'static str, String, &'static st
         }
     }
     classes
+}
+
+/// The enums open in `toServer`: a server reads only what it knows, so only
+/// what it writes may be open.
+fn open_in_to_server(document: &Value) -> Vec<String> {
+    let classes = enum_classes(document).into_iter();
+    let open = classes.filter(|(side, _, class)| *side == TO_SERVER && *class == "open");
+    open.map(|(_, name, _)| name).collect()
 }
 
 /// Whether `schema` refuses a property it does not name.
@@ -773,13 +783,10 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         WatchState,
         WatchedKind
     ];
-    let classes = enum_classes(&document(false));
-    // Only what a server writes is open: it reads only what it knows.
-    let read_open: Vec<_> = classes
-        .iter()
-        .filter(|(side, _, class)| *side == TO_SERVER && *class == "open")
-        .collect();
+    let document = document(false);
+    let read_open = open_in_to_server(&document);
     assert!(read_open.is_empty(), "open in toServer: {read_open:?}");
+    let classes = enum_classes(&document);
     // A type whose two directions differ in class is listed twice.
     let schema: BTreeSet<_> = classes
         .into_iter()
@@ -790,6 +797,14 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         drift.is_empty(),
         "unlisted, or the schema and Rust disagree: {drift:?}"
     );
+}
+
+#[test]
+fn enum_class_rule_holds_an_open_string_read_in_to_server() {
+    // `ErrorCode` in params would be read through a string, with no values.
+    let code = json!({ "type": "string", "x-ritornel-enum-class": "open" });
+    let document = json!({ "$defs": { TO_SERVER: { "$defs": { "Code": code } } } });
+    assert_eq!(open_in_to_server(&document), ["Code"]);
 }
 
 #[test]
