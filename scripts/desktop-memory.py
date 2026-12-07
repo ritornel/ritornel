@@ -278,7 +278,17 @@ def ensure_built_and_invented(root: Path, skip_build: bool) -> tuple[Path, Path,
 
     if not skip_build:
         subprocess.run(
-            ["cargo", "build", "--locked", "--release", "--quiet", "-p", "ritornel-server"],
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--release",
+                "--quiet",
+                "-p",
+                "ritornel-server",
+                "--features",
+                "invent",
+            ],
             cwd=root,
             check=True,
         )
@@ -521,8 +531,6 @@ def main() -> int:
     server = None
     server_log = None
     try:
-        server_env = os.environ.copy()
-        server_env["RITORNEL_TEST_NO_MEDIA_SESSION"] = "1"
         server_log = open(server_log_path, "wb")
         slow = ["taskpolicy", "-c", "background"] if args.slow else []
         server = subprocess.Popen(
@@ -539,11 +547,11 @@ def main() -> int:
                 "null",
                 "--log-level",
                 "warn",
+                "--no-media-session",
             ],
             stdin=subprocess.PIPE,
             stdout=server_log,
             stderr=subprocess.STDOUT,
-            env=server_env,
         )
 
         ready = False

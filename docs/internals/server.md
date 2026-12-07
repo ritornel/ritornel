@@ -44,7 +44,7 @@ Runtime bounds (`apps/server/src/bounds.rs`): `MAX_CONNECTIONS = 128`, `MAX_SESS
 
 ### Server name
 
-A name set via `--name`, `RITORNEL_NAME`, or `name` in `config.toml` (trimmed, 1–100 chars, no control chars) overrides stored and host names at every start. Otherwise the stored name stands, except the first-start `DEFAULT_NAME`, which adopts `platform::computer_name` (overridable in tests via `RITORNEL_TEST_COMPUTER_NAME`). On startup and rename, a hub reconciles its `library.db` `server` row with `server.db`.
+A name set via `--name`, `RITORNEL_NAME`, or `name` in `config.toml` (trimmed, 1–100 chars, no control chars) overrides stored and host names at every start. Otherwise the stored name stands, except the first-start `DEFAULT_NAME`, which adopts `platform::computer_name` (a test build stands in for it with `RITORNEL_TEST_COMPUTER_NAME`; see [Testing](#testing)). On startup and rename, a hub reconciles its `library.db` `server` row with `server.db`.
 
 ### Keeping a hub awake
 
@@ -110,7 +110,7 @@ A hub tends attached portable players and sync folders in `apps/server/src/devic
 | Begin again | Baselines pre-existing play logs (`baseline_device_log`), opens a new `device_epoch`, records `root` (`kind = 'sync'`) for folders, and writes the marker. |
 | Copy & Finish | Clears `.part` files, issues bounded windows (`SYNC_WINDOW` transfers via `TranscodePool::prepare_window` with adaptive warmer headroom, or 32 removes/retags) after committing `sync_window` expectations (including `CarryUsage` on counter-based replaces and master verification before removes), then flushes, writes `expected_marker` and marker, and records the outcome. |
 
-A failed transfer is settled against actual device state (`settle`); `Detached` ends the run as `cut_off`, out-of-space skips remaining adds, and five consecutive systemic prepare/write failures stop the run (`failed_in_part`). `jobs.cancel` stops cleanly as `stopped`; server stop marks `cut_off`; startup runs `close_open_sync_runs` and `fail_jobs_left` before tending devices because open runs are never resumed. Eject (`capabilities.eject`, mounted volumes only) holds the whole disk (`Core::hold_disk`), records `Eject::Begun`/`Eject::Done` in `command_receipt`, and stamps `device.ejected_at_ms`. `DevicesRun` injects real or test volumes/MTP hosts (`RITORNEL_TEST_NO_VOLUMES` disables host volume probes in CLI tests).
+A failed transfer is settled against actual device state (`settle`); `Detached` ends the run as `cut_off`, out-of-space skips remaining adds, and five consecutive systemic prepare/write failures stop the run (`failed_in_part`). `jobs.cancel` stops cleanly as `stopped`; server stop marks `cut_off`; startup runs `close_open_sync_runs` and `fail_jobs_left` before tending devices because open runs are never resumed. Eject (`capabilities.eject`, mounted volumes only) holds the whole disk (`Core::hold_disk`), records `Eject::Begun`/`Eject::Done` in `command_receipt`, and stamps `device.ejected_at_ms`. `DevicesRun` injects real or test volumes/MTP hosts; a run with `--no-volumes` has neither host, so it watches, lists and syncs none of the machine's own players or cards.
 
 ## Transcode cache
 
@@ -181,6 +181,13 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 
 `--data-dir` / `RITORNEL_DATA_DIR` selects `<data-dir>` before reading `config.toml`; `--output` (`default`, `null`, `none`) selects audio output.
 
+Two switches isolate one run, so that a second server can run beside another on the same machine, such as one rehearsing on a copy of a library. Each is on with its flag, or with its variable set to `1` or `true`; `0`, `false` or empty leaves it off, and any other value is refused (`ConfigError::Switch`). Neither is a `config.toml` key or a `server.settings` field.
+
+| Switch | Flag | Env var | Effect |
+|---|---|---|---|
+| No volumes | `--no-volumes` | `RITORNEL_NO_VOLUMES` | No `SystemVolumes` or `SystemMtp` host: the machine's mounted players, cards and USB players are not watched, listed or synced to |
+| No media session | `--no-media-session` | `RITORNEL_NO_MEDIA_SESSION` | The player is not shown in Now Playing, MPRIS or the media transport controls, and takes no media keys |
+
 Logs (`apps/server/src/logs.rs`) write daily-rotated JSON lines (`server.YYYY-MM-DD.jsonl`) under `<data-dir>/logs/` with `boot_id` and correlation IDs, never logging secrets. Startup and UTC day rollover keep 14 days (today + 13) and prune oldest closed files to <=100 MiB (always keeping the active file). A panic hook logs payload, thread, location, and backtrace.
 
 ### Settings
@@ -206,6 +213,7 @@ Logs (`apps/server/src/logs.rs`) write daily-rotated JSON lines (`server.YYYY-MM
 
 - **Pure, in-memory, and in-process suites:** `ritornel-domain` runs pure unit/property tests; `ritornel-store`, `ritornel-catalog`, `ritornel-history`, and `ritornel-engine` test against SQLite's shared `memdb` VFS with injected `Clock`/`Entropy`; `apps/server/tests/` tests real listeners in-process and spawns `ritornel-server` for lock, crash, and owned-shutdown cases.
 - **Deterministic timing:** Tests wait on events/conditions with backstop deadlines rather than sleeps (`scripts/check-test-sleeps.py` enforces `// sleep:` justifications; rules in [`AGENTS.md`](../../AGENTS.md)). Scratch directories use `tempfile`, and nextest's `ci` profile bounds tests to 5 minutes.
+- **Test builds and shipped builds:** Two features of `ritornel-server`, off by default and in every shipped build, are on in every test build through the package's dev-dependency on itself. `test-hooks` reads the `RITORNEL_TEST_*` variables (`serve::TestHooks`: a fast null output, loopback Last.fm and MusicBrainz, the machine's name, a scan's step size) and keeps the crash tests' fail points, which abort the server where a crash would (`fail_point`). `invent` brings in `ritornel_engine::invent`, the hidden `invent` command and `serve --invent-churn`; `scripts/desktop.sh` builds the server with it for the desktop app's invented library. `invent` fills only a new data directory: it refuses one whose `server.db` or `library.db` (or either's write-ahead log) holds anything, before opening either. `scripts/check-shipped-server.py` (`mise run shipped-server`, and CI on the headless hub and arm64 player) checks that a shipped build holds no `RITORNEL_TEST_` name, refuses `invent`, and starts with both isolation switches.
 - **Snapshots and fixtures:** `mise run schema` and `mise run contract` regenerate `schema/*.sql` and `contract/*`; CI tests fail on drift. `ritornel-diff` verifies offline that a restore put back every durable row and rebuilt projections match.
 
 ## Decisions

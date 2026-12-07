@@ -810,13 +810,13 @@ impl Drop for Process {
 impl Process {
     fn start(data_dir: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
-            .env("RITORNEL_TEST_NO_VOLUMES", "1")
+            .env("RITORNEL_NO_VOLUMES", "1")
             .arg("serve")
             .arg("--data-dir")
             .arg(data_dir)
             .args(["--listen", "127.0.0.1:0", "--output", "null"])
             .env("RITORNEL_TEST_COMPUTER_NAME", "Invented Hub")
-            .env("RITORNEL_TEST_NO_MEDIA_SESSION", "1")
+            .env("RITORNEL_NO_MEDIA_SESSION", "1")
             .env_remove("RITORNEL_DATA_DIR")
             .env_remove("RITORNEL_LISTEN")
             .env_remove("RITORNEL_LOG_LEVEL")

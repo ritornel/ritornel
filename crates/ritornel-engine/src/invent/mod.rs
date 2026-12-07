@@ -1,6 +1,8 @@
 //! Invented libraries, for developing and measuring before there is a scan
 //! of real music. Developer-only: `ritornel-server invent` and the hidden
 //! `--invent-churn` flag of `serve` reach it, and neither is in the help.
+//! Only a build with the `invent` feature has it, and the engine's own
+//! tests: no shipped server does.
 //!
 //! [`seed`] fills a library with artists, their records and tracks, made up
 //! from word lists ([`words`]) and a seed, with covers painted from the same

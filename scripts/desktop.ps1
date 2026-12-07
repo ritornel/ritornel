@@ -47,9 +47,12 @@ function Assert-Exit {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-function Build-Server([string[]]$Packages = @('ritornel-server')) {
+# With -Invent the server is built with `invent`, which no shipped build
+# has, for the invented library `run` serves. `app` builds it as it ships.
+function Build-Server([string[]]$Packages = @('ritornel-server'), [switch]$Invent) {
     $chosen = $Packages | ForEach-Object { '--package', $_ }
-    cargo build --locked --release --quiet --manifest-path "$root\Cargo.toml" @chosen
+    $features = if ($Invent) { @('--features', 'ritornel-server/invent') } else { @() }
+    cargo build --locked --release --quiet --manifest-path "$root\Cargo.toml" @chosen @features
     Assert-Exit
 }
 
@@ -90,13 +93,12 @@ function Start-Served([string]$Data) {
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $server
     foreach ($arg in @('serve', '--owned', '--data-dir', $Data, '--listen', '127.0.0.1:0',
-            '--output', 'null', '--log-level', 'warn')) {
+            '--output', 'null', '--log-level', 'warn', '--no-media-session')) {
         $info.ArgumentList.Add($arg)
     }
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
-    $info.EnvironmentVariables['RITORNEL_TEST_NO_MEDIA_SESSION'] = '1'
     $served = [System.Diagnostics.Process]::Start($info)
     $line = $served.StandardOutput.ReadLine()
     if ($null -eq $line -or -not $line.StartsWith('ready')) {
@@ -165,7 +167,7 @@ switch ($Command) {
     }
     'run' {
         Build-App -DevTools:($Rest -contains '--script')
-        Build-Server
+        Build-Server -Invent
         if (-not $DataDir) {
             $DataDir = Join-Path $app '.invented\data'
             if (-not (Test-Path (Join-Path $DataDir '.invented'))) {

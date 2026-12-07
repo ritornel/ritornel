@@ -5,6 +5,7 @@
 //!                       [--log-level <level>] [--output <output>]
 //!                       [--backup-dir <dir>] [--name <name>]
 //!                       [--cache-size <size>] [--volume-curve <curve>]
+//!                       [--no-volumes] [--no-media-session]
 //! ritornel-server credential rotate [--data-dir <dir>]
 //! ritornel-server service install [--data-dir <dir>]
 //! ritornel-server service uninstall | status
@@ -34,6 +35,7 @@ Usage:
                         [--log-level <level>] [--output <output>]
                         [--backup-dir <dir>] [--name <name>]
                         [--cache-size <size>] [--volume-curve <curve>]
+                        [--no-volumes] [--no-media-session]
   ritornel-server credential rotate [--data-dir <dir>]
   ritornel-server service install [--data-dir <dir>]
   ritornel-server service uninstall | status
@@ -105,6 +107,13 @@ Options:
   --volume-curve <curve>
                         How player volume maps to output gain: cubic or
                         log. The default is cubic
+  --no-volumes          Leave this machine's mounted players, cards and
+                        USB players alone: none is watched, listed or
+                        synced to. For a server run beside another on the
+                        same machine, such as one on a copy of a library
+  --no-media-session    Keep the player out of the system's media session:
+                        Now Playing and the media keys on macOS, MPRIS on
+                        Linux and the media transport controls on Windows
   -h, --help            Show this help
   -V, --version         Show the version
 
@@ -124,9 +133,14 @@ Environment:
   RITORNEL_TRANSCODE_PROFILES    Named profiles when --transcode-profiles is not given
   RITORNEL_CACHE_SIZE   The cache's size, when --cache-size is not given
   RITORNEL_VOLUME_CURVE The volume curve, when --volume-curve is not given
+  RITORNEL_NO_VOLUMES   1 or true for --no-volumes, when it is not given
+  RITORNEL_NO_MEDIA_SESSION
+                        1 or true for --no-media-session, when it is not
+                        given
 
 A setting is read from its flag, then its environment variable, then
-config.toml in the data directory, then its default.
+config.toml in the data directory, then its default. --no-volumes and
+--no-media-session are for one run, and config.toml has neither.
 
 Exit codes:
   0    Stopped cleanly
@@ -146,13 +160,16 @@ struct Cli {
 
 #[derive(Debug, PartialEq, Subcommand)]
 enum Command {
-    Serve(ServeArgs),
+    /// Boxed: the other commands are far smaller.
+    Serve(Box<ServeArgs>),
     #[command(subcommand)]
     Credential(CredentialCommand),
     Service(crate::service::ServiceArgs),
     Outbox(crate::outbox::OutboxArgs),
     /// Developer-only, and not in the help: fills a library with an
-    /// invented one. See `crate::invent`.
+    /// invented one. Only a build with the `invent` feature has it. See
+    /// `crate::invent`.
+    #[cfg(feature = "invent")]
     #[command(hide = true)]
     Invent(crate::invent::InventArgs),
 }
@@ -183,7 +200,9 @@ pub(crate) struct ServeArgs {
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     pub(crate) log_level: Option<String>,
     /// Developer-only, and not in the help: writes to an invented library
-    /// this many times a second while serving, as a scan would.
+    /// this many times a second while serving, as a scan would. Only a
+    /// build with the `invent` feature has it.
+    #[cfg(feature = "invent")]
     #[arg(long, hide = true)]
     pub(crate) invent_churn: Option<u32>,
     #[arg(long, value_parser = ["default", "null", "none"])]
@@ -202,6 +221,10 @@ pub(crate) struct ServeArgs {
     pub(crate) transcode_cache_size: Option<String>,
     #[arg(long)]
     pub(crate) transcode_profiles: Option<String>,
+    #[arg(long)]
+    pub(crate) no_volumes: bool,
+    #[arg(long)]
+    pub(crate) no_media_session: bool,
 }
 
 /// What a wrong command line is answered with. The messages are fixed and
@@ -303,6 +326,7 @@ fn try_run(
         Ok(Cli {
             command: Command::Outbox(args),
         }) => crate::outbox::run(&args, env, out, err),
+        #[cfg(feature = "invent")]
         Ok(Cli {
             command: Command::Invent(args),
         }) => crate::invent::run(&args, env, out),
@@ -347,9 +371,9 @@ mod tests {
     fn serve_is_parsed_with_its_options_in_any_order() {
         assert_eq!(
             parse(args(&["serve"])).unwrap().command,
-            Command::Serve(ServeArgs::default())
+            Command::Serve(Box::default())
         );
-        let expected = Command::Serve(ServeArgs {
+        let expected = Command::Serve(Box::new(ServeArgs {
             data_dir: Some(PathBuf::from("/srv/ritornel")),
             owned: true,
             listen: Some("127.0.0.1:5000".to_owned()),
@@ -363,7 +387,9 @@ mod tests {
             transcode_workers: None,
             transcode_cache_size: None,
             transcode_profiles: None,
-        });
+            no_volumes: true,
+            no_media_session: true,
+        }));
         for line in [
             &[
                 "serve",
@@ -380,6 +406,8 @@ mod tests {
                 "8 GiB",
                 "--volume-curve",
                 "log",
+                "--no-volumes",
+                "--no-media-session",
             ][..],
             &[
                 "serve",
@@ -392,8 +420,10 @@ mod tests {
                 "Workbench Speakers",
                 "--cache-size",
                 "8 GiB",
+                "--no-media-session",
                 "--volume-curve",
                 "log",
+                "--no-volumes",
                 "--listen",
                 "127.0.0.1:5000",
             ],
@@ -406,6 +436,8 @@ mod tests {
                 "--name=Workbench Speakers",
                 "--cache-size=8 GiB",
                 "--volume-curve=log",
+                "--no-volumes",
+                "--no-media-session",
             ],
         ] {
             assert_eq!(parse(args(line)).unwrap().command, expected, "{line:?}");
@@ -450,6 +482,7 @@ mod tests {
             &["serve", "--listen", ""],
             &["serve", "--listen", "--owned"],
             &["serve", "--owned", "--owned"],
+            &["serve", "--no-volumes=1"],
             &["serve", "--port", "4747"],
             &["status"],
             &["help"],

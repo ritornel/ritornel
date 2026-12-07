@@ -614,8 +614,7 @@ fn deliver(core: &Core, stop: &AtomicBool, run_id: Id, fail_after_ingest: bool) 
     while !stop.load(Ordering::SeqCst) {
         let after_ingest = || {
             if fail_after_ingest {
-                warn!("stopping at a fail point, as a crash would");
-                std::process::abort();
+                crate::fail_point();
             }
             Ok(())
         };

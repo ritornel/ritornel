@@ -44,6 +44,7 @@ use crate::{Bounds, Error};
 
 mod backup;
 mod calls;
+#[cfg(feature = "invent")]
 mod churn;
 mod corrections;
 #[cfg(feature = "portable-sync")]

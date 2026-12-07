@@ -46,6 +46,7 @@ run = [
     { task = "licenses" },
     { task = "lint" },
     { task = "test" },
+    { task = "shipped-server" },
     { task = "desktop:check" },
 ]
 
@@ -124,6 +125,15 @@ run = [
     "cargo nextest run --locked --workspace --all-features",
     # nextest runs no doc tests.
     "cargo test --locked --workspace --all-features --doc",
+]
+
+# The server as it ships has neither the `test-hooks` nor the `invent`
+# feature, which every test build turns on: see scripts/check-shipped-server.py.
+[tasks.shipped-server]
+description = "Build ritornel-server as it ships and check it holds no test hooks or invent, then start it once"
+run = [
+    "cargo build --locked --package ritornel-server --bin ritornel-server",
+    "python scripts/check-shipped-server.py",
 ]
 
 [tasks.schema]

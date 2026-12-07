@@ -18,7 +18,7 @@ use ritornel_engine::{
     Client, JobCancel, JobState, JobStop, Progress, ScanRun, ScanSettings, SubjectKind,
 };
 use serde::{Deserialize, Serialize};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use crate::dispatch::{Core, ENCODE_JOB, PRUNE_JOB};
 
@@ -389,12 +389,11 @@ fn scan_with(
                 return finish(JobState::Cancelled, None);
             }
             Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => return,
-            Some(Err(ritornel_engine::Error::FailPoint)) => {
-                // A crash test asked for the server to die here, between a
-                // step's commit and its checkpoint.
-                warn!(job_id = %job_id, "stopping at a fail point, as a crash would");
-                std::process::abort();
-            }
+            // A crash test asked for the server to die here, between a
+            // step's commit and its checkpoint. Only a build with fail points
+            // can be asked; in any other this is a failure like the rest.
+            #[cfg(feature = "test-hooks")]
+            Some(Err(ritornel_engine::Error::FailPoint)) => crate::fail_point(),
             Some(Err(failed)) => return finish(JobState::Failed, Some(failed.to_string())),
             None => return,
         };

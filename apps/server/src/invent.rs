@@ -17,10 +17,17 @@
 //! library has zones already.
 //!
 //! It takes the data directory's lock, as `serve` does, so it runs while no
-//! server does. A server with no library is given one first, as
-//! `library.create` would. The covers are written under `--root`, which is
-//! recorded as the root named `invented`; nothing else is written there.
-//! The same seed makes the same library. See `ritornel_engine::invent`.
+//! server does. It fills a new data directory only: one whose `server.db` or
+//! `library.db` holds anything is refused before either is opened, so that
+//! a data directory named by mistake, or the default one when `--data-dir`
+//! is left out, is never migrated, written or mixed with invented records
+//! and plays. The new server is given a library first, as `library.create`
+//! would. The covers are written under `--root`, which is recorded as the
+//! root named `invented`; nothing else is written there. The same seed
+//! makes the same library. See `ritornel_engine::invent`.
+//!
+//! Only a build with the `invent` feature has the command: no shipped one
+//! does.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -34,7 +41,7 @@ use ritornel_engine::{
 };
 use ritornel_playback::{SystemTimekeeper, Timekeeper};
 
-use crate::data_dir::{self, HeldDir};
+use crate::data_dir::{self, DataDir, HeldDir};
 use crate::{Env, Error, credential, library};
 
 /// The arguments of `ritornel-server invent`.
@@ -80,10 +87,39 @@ fn failed(doing: &'static str, path: &std::path::Path, why: impl std::fmt::Displ
     }
 }
 
+/// Refuses a data directory that already holds a server or a library: a
+/// `server.db` or `library.db`, or the write-ahead log of either, with
+/// anything in it. Taking the lock leaves an empty `server.db`, so empty
+/// files are new. Nothing is opened to find out, so nothing there is
+/// migrated or written.
+fn refuse_unless_new(dir: &DataDir) -> Result<(), Error> {
+    for database in [dir.server_db(), dir.library_db()] {
+        let mut log = database.clone().into_os_string();
+        log.push("-wal");
+        for file in [database, PathBuf::from(log)] {
+            let held = match std::fs::metadata(&file) {
+                Ok(metadata) => metadata.len() > 0,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(failed("check", &file, error)),
+            };
+            if held {
+                return Err(failed(
+                    "invent into",
+                    dir.root(),
+                    "it already holds a server or a library, and invent fills only a new \
+                     data directory: give --data-dir an empty folder",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Invents a library on the data directory, and says how it went on `out`.
 pub(crate) fn run(args: &InventArgs, env: Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
     let held = HeldDir::take(data_dir::resolve(args.data_dir.as_deref(), env)?)?;
     let dir = held.dir();
+    refuse_unless_new(dir)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let entropy: Arc<dyn Entropy> = Arc::new(OsEntropy);
     let servers = ServerStore::open(&dir.server_db(), Arc::clone(&clock), Arc::clone(&entropy))?;
@@ -175,4 +211,61 @@ pub(crate) fn run(args: &InventArgs, env: Env<'_>, out: &mut dyn Write) -> Resul
     library.close().map_err(Error::Library)?;
     servers.close()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Scratch, env};
+
+    fn args(data_dir: &std::path::Path) -> InventArgs {
+        InventArgs {
+            data_dir: Some(data_dir.to_owned()),
+            root: data_dir.join("invented"),
+            albums: 1,
+            seed: 1,
+            cover_min: 100,
+            cover_max: 140,
+            showcase: false,
+            plays: 0,
+            years: 18,
+            zone: None,
+        }
+    }
+
+    #[test]
+    fn refuses_data_dir_holding_a_server_or_library() {
+        for held in ["server.db", "library.db", "server.db-wal", "library.db-wal"] {
+            let scratch = Scratch::new();
+            let database = scratch.path().join(held);
+            std::fs::write(&database, b"not touched").unwrap();
+            let mut out = Vec::new();
+            let error = run(&args(scratch.path()), &env(&[]), &mut out).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("invent fills only a new data directory"),
+                "{held}: {error}"
+            );
+            assert_eq!(std::fs::read(&database).unwrap(), b"not touched", "{held}");
+            if !held.starts_with("library.db") {
+                assert!(!scratch.path().join("library.db").exists(), "{held}");
+            }
+            assert!(out.is_empty(), "{held}");
+        }
+    }
+
+    #[test]
+    fn refuses_to_run_twice_on_one_data_dir() {
+        let scratch = Scratch::new();
+        let mut out = Vec::new();
+        run(&args(scratch.path()), &env(&[]), &mut out).unwrap();
+        let error = run(&args(scratch.path()), &env(&[]), &mut out).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invent fills only a new data directory"),
+            "{error}"
+        );
+    }
 }

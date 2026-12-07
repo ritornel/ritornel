@@ -621,7 +621,7 @@ impl Process {
     /// Starts the server and waits for its ready line.
     fn start(data_dir: &Path) -> (Self, std::sync::mpsc::Receiver<String>) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ritornel-server"))
-            .env("RITORNEL_TEST_NO_VOLUMES", "1")
+            .env("RITORNEL_NO_VOLUMES", "1")
             .arg("serve")
             .arg("--data-dir")
             .arg(data_dir)

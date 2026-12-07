@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 
 use ritornel_engine::{Clock, Entropy, OsEntropy, ScanSettings, SystemClock, new_id};
-use ritornel_playback::{Output, VolumeCurve};
+use ritornel_playback::Output;
 use tracing::{error, info};
 
 use crate::cli::ServeArgs;
@@ -54,6 +54,8 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         transcode_workers: args.transcode_workers.clone(),
         transcode_cache_size: args.transcode_cache_size.clone(),
         transcode_profiles: args.transcode_profiles.clone(),
+        no_volumes: args.no_volumes,
+        no_media_session: args.no_media_session,
     };
     let settings = config::load(held.dir().root(), &flags, env)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -73,23 +75,20 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         "starting"
     );
 
+    let hooks = TestHooks::read(env);
     let jobs = Run {
         external_players: Some(settings.external_players.clone()),
         boot_id: Some(boot_id),
-        scan: test_hooks(env),
-        playback: playback(args.output.as_deref(), settings.volume_curve, env),
-        lastfm: lastfm(env),
-        // For the tests alone: a loopback address to send every
-        // MusicBrainz request to, with no pause between them.
-        musicbrainz_url: env("RITORNEL_TEST_MUSICBRAINZ_URL")
-            .and_then(|url| url.into_string().ok()),
+        scan: hooks.scan(),
+        playback: playback(args.output.as_deref(), &settings, &hooks),
+        lastfm: lastfm(env, &hooks),
+        musicbrainz_url: hooks.musicbrainz_url.clone(),
         watch: crate::WatchRun::on(),
         backup_dir: settings.backup_dir.clone(),
         keep_awake: true,
-        // `RITORNEL_TEST_COMPUTER_NAME`, for the tests alone, stands in
-        // for the machine's name, so that a test need not know it.
-        computer_name: env("RITORNEL_TEST_COMPUTER_NAME")
-            .and_then(|name| name.to_str().map(str::to_owned))
+        computer_name: hooks
+            .computer_name
+            .clone()
             .or_else(crate::platform::computer_name),
         name: settings.name.clone(),
         transcode: settings.transcode.clone(),
@@ -99,14 +98,11 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         origins: settings.origins,
         #[cfg(feature = "portable-sync")]
         devices: crate::DevicesRun {
-            // `RITORNEL_TEST_NO_VOLUMES`, for the tests alone, leaves the
-            // machine's own players and cards out of them.
-            host: env("RITORNEL_TEST_NO_VOLUMES")
-                .is_none()
+            // `--no-volumes` leaves the machine's own players and cards out.
+            host: (!settings.no_volumes)
                 .then(|| Arc::new(crate::SystemVolumes) as Arc<dyn crate::VolumeHost>),
             #[cfg(feature = "mtp")]
-            mtp: env("RITORNEL_TEST_NO_VOLUMES")
-                .is_none()
+            mtp: (!settings.no_volumes)
                 .then(|| Arc::new(crate::SystemMtp) as Arc<dyn crate::MtpHost>),
             ..crate::DevicesRun::default()
         },
@@ -155,6 +151,7 @@ fn run(
         Bounds::default(),
         jobs,
     ))?;
+    #[cfg(feature = "invent")]
     if let Some(per_second) = args.invent_churn {
         server.invent_churn(per_second)?;
     }
@@ -206,87 +203,133 @@ fn run(
     ready.and(stopped)
 }
 
-/// How a scan runs, with what the crash test asks of it. Two environment
-/// variables are read, and they are for that test alone: neither is a
-/// setting, and neither is in the help.
+/// What the tests reach into a run with: the `RITORNEL_TEST_*`
+/// environment variables. None is a setting, and none is in the help. Only
+/// a build with the `test-hooks` feature reads them, and no shipped build
+/// has it, so a shipped binary holds neither their names nor the fail
+/// points they set.
 ///
-/// - `RITORNEL_TEST_SCAN_BATCH_FILES`: files to a step, so that a scan of
-///   a few fixtures has steps to be cut off between.
-/// - `RITORNEL_TEST_FAIL_AFTER_SCAN_STEP`: the fail point. The server
-///   aborts straight after the library commit of that step of a scan,
-///   before the step's checkpoint is saved, as a crash there would.
-fn test_hooks(env: Env<'_>) -> ScanSettings {
-    let number = |name: &str| env(name).and_then(|value| value.to_str()?.parse::<i64>().ok());
-    let mut scan = ScanSettings::default();
-    if let Some(files) =
-        number("RITORNEL_TEST_SCAN_BATCH_FILES").and_then(|files| usize::try_from(files).ok())
-    {
-        scan.batch_files = files;
-    }
-    scan.fail_after_step = number("RITORNEL_TEST_FAIL_AFTER_SCAN_STEP");
-    scan
-}
-
-/// How this run plays: the output `--output` names, and what the crash tests
-/// ask of the player. Four environment variables are read, and they are
-/// for the tests alone: none is a setting, and none is in the help.
-///
+/// - `RITORNEL_TEST_SCAN_BATCH_FILES`: files to a scan's step, so that a
+///   scan of a few fixtures has steps to be cut off between.
+/// - `RITORNEL_TEST_FAIL_AFTER_SCAN_STEP`: the server aborts straight after
+///   the library commit of that step of a scan, before the step's
+///   checkpoint is saved, as a crash there would.
 /// - `RITORNEL_TEST_NULL_OUTPUT_SPEED`: how many times faster than real
 ///   time the null output plays.
 /// - `RITORNEL_TEST_FAIL_AT_POSITION_MS`: the server aborts once the track
 ///   playing passes this position, with its listen open and its last
 ///   checkpoint saved, as a crash there would.
+/// - `RITORNEL_TEST_FAIL_SAVES_AFTER_MS`: the player's saves fail once the
+///   track playing passes this position.
 /// - `RITORNEL_TEST_FAIL_AFTER_INGEST`: the server aborts once the library
 ///   has taken a listen in and before `server.db` lets it go.
-/// - `RITORNEL_TEST_NO_MEDIA_SESSION`: the player is not shown in the
-///   system's media session, so a test that plays leaves the media keys
-///   where they were.
-fn playback(output: Option<&str>, volume_curve: VolumeCurve, env: Env<'_>) -> PlaybackRun {
-    let number = |name: &str| env(name).and_then(|value| value.to_str()?.parse::<i64>().ok());
-    let speed = number("RITORNEL_TEST_NULL_OUTPUT_SPEED")
-        .and_then(|speed| u32::try_from(speed).ok())
-        .unwrap_or(1);
+/// - `RITORNEL_TEST_LASTFM_URL`: a loopback address to send every Last.fm
+///   request to, with no pause between them. `scrobl` refuses any other.
+/// - `RITORNEL_TEST_LASTFM_CHUNK` and `RITORNEL_TEST_LASTFM_PAGE`: the most
+///   scrobbles to a span, and rows to a page, so that a small history is
+///   read in several batches.
+/// - `RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH`: the server aborts straight
+///   after the library commits that many batches of a Last.fm sync, as a
+///   crash there would.
+/// - `RITORNEL_TEST_MUSICBRAINZ_URL`: a loopback address to send every
+///   MusicBrainz request to, with no pause between them.
+/// - `RITORNEL_TEST_COMPUTER_NAME`: stands in for the machine's name, so
+///   that a test need not know it.
+#[derive(Debug, Default)]
+struct TestHooks {
+    scan_batch_files: Option<usize>,
+    fail_after_scan_step: Option<i64>,
+    null_output_speed: Option<u32>,
+    fail_at_position_ms: Option<i64>,
+    fail_saves_after_ms: Option<i64>,
+    fail_after_ingest: bool,
+    lastfm_url: Option<String>,
+    lastfm_chunk: Option<u64>,
+    lastfm_page: Option<u32>,
+    fail_after_import_batch: Option<u64>,
+    musicbrainz_url: Option<String>,
+    computer_name: Option<String>,
+}
+
+impl TestHooks {
+    #[cfg(feature = "test-hooks")]
+    fn read(env: Env<'_>) -> Self {
+        let text = |name: &str| env(name).and_then(|value| value.into_string().ok());
+        let number = |name: &str| text(name).and_then(|value| value.parse::<i64>().ok());
+        let unsigned = |name: &str| number(name).and_then(|value| u64::try_from(value).ok());
+        Self {
+            scan_batch_files: number("RITORNEL_TEST_SCAN_BATCH_FILES")
+                .and_then(|files| usize::try_from(files).ok()),
+            fail_after_scan_step: number("RITORNEL_TEST_FAIL_AFTER_SCAN_STEP"),
+            null_output_speed: number("RITORNEL_TEST_NULL_OUTPUT_SPEED")
+                .and_then(|speed| u32::try_from(speed).ok()),
+            fail_at_position_ms: number("RITORNEL_TEST_FAIL_AT_POSITION_MS"),
+            fail_saves_after_ms: number("RITORNEL_TEST_FAIL_SAVES_AFTER_MS"),
+            fail_after_ingest: env("RITORNEL_TEST_FAIL_AFTER_INGEST").is_some(),
+            lastfm_url: text("RITORNEL_TEST_LASTFM_URL"),
+            lastfm_chunk: unsigned("RITORNEL_TEST_LASTFM_CHUNK"),
+            lastfm_page: number("RITORNEL_TEST_LASTFM_PAGE")
+                .and_then(|page| u32::try_from(page).ok()),
+            fail_after_import_batch: unsigned("RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH"),
+            musicbrainz_url: text("RITORNEL_TEST_MUSICBRAINZ_URL"),
+            computer_name: text("RITORNEL_TEST_COMPUTER_NAME"),
+        }
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn read(_: Env<'_>) -> Self {
+        Self::default()
+    }
+
+    /// How a scan runs.
+    fn scan(&self) -> ScanSettings {
+        let mut scan = ScanSettings::default();
+        if let Some(files) = self.scan_batch_files {
+            scan.batch_files = files;
+        }
+        scan.fail_after_step = self.fail_after_scan_step;
+        scan
+    }
+}
+
+/// How this run plays: the output `--output` names, and whether the player
+/// is shown in the system's media session (`--no-media-session`).
+fn playback(output: Option<&str>, settings: &Settings, hooks: &TestHooks) -> PlaybackRun {
     let output = match output {
         Some("default") => Some(Output::Default),
-        Some("null") => Some(Output::Null { speed }),
+        Some("null") => Some(Output::Null {
+            speed: hooks.null_output_speed.unwrap_or(1),
+        }),
         Some(_) => None,
         None => Output::has_device().then_some(Output::Default),
     };
     PlaybackRun {
         output,
-        volume_curve,
+        volume_curve: settings.volume_curve,
         opener: None,
-        fail_at_position_ms: number("RITORNEL_TEST_FAIL_AT_POSITION_MS"),
-        fail_saves_after_ms: number("RITORNEL_TEST_FAIL_SAVES_AFTER_MS"),
-        fail_after_ingest: env("RITORNEL_TEST_FAIL_AFTER_INGEST").is_some(),
-        media_session: env("RITORNEL_TEST_NO_MEDIA_SESSION").is_none(),
+        fail_at_position_ms: hooks.fail_at_position_ms,
+        fail_saves_after_ms: hooks.fail_saves_after_ms,
+        fail_after_ingest: hooks.fail_after_ingest,
+        media_session: !settings.no_media_session,
     }
 }
 
 /// How this run reaches Last.fm. The API key and secret are read from the
 /// environment, as `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET`
 /// or else as `scrobl`'s own tool reads them, and failing that from a file in
-/// the data directory. Four more variables are for the tests alone: none is
-/// a setting, and none is in the help.
-///
-/// - `RITORNEL_TEST_LASTFM_URL`: a loopback address to send every request
-///   to, with no pause between them. `scrobl` refuses any other.
-/// - `RITORNEL_TEST_LASTFM_CHUNK` and `RITORNEL_TEST_LASTFM_PAGE`: the most
-///   scrobbles to a span, and rows to a page, so that a small history is
-///   read in several batches.
-/// - `RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH`: the server aborts straight
-///   after the library commits that many batches of a sync, as a crash
-///   there would.
-fn lastfm(env: Env<'_>) -> crate::LastfmRun {
-    let text = |name: &str| env(name).and_then(|value| value.into_string().ok());
-    let number = |name: &str| text(name).and_then(|value| value.parse::<u64>().ok());
+/// the data directory.
+fn lastfm(env: Env<'_>, hooks: &TestHooks) -> crate::LastfmRun {
+    #[cfg(not(feature = "lastfm"))]
+    let _ = env;
     crate::LastfmRun {
         #[cfg(feature = "lastfm")]
-        credentials: ritornel_lastfm::ApiCredentials::from_env(text),
-        base_url: text("RITORNEL_TEST_LASTFM_URL"),
-        chunk: number("RITORNEL_TEST_LASTFM_CHUNK"),
-        page_size: number("RITORNEL_TEST_LASTFM_PAGE").and_then(|page| u32::try_from(page).ok()),
-        fail_after_batch: number("RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH"),
+        credentials: ritornel_lastfm::ApiCredentials::from_env(|name| {
+            env(name).and_then(|value| value.into_string().ok())
+        }),
+        base_url: hooks.lastfm_url.clone(),
+        chunk: hooks.lastfm_chunk,
+        page_size: hooks.lastfm_page,
+        fail_after_batch: hooks.fail_after_import_batch,
     }
 }
 
