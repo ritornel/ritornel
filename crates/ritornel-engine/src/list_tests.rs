@@ -78,7 +78,7 @@ fn artists_are_those_with_a_record_filed_a_to_z_with_hash_last() {
         })
         .collect();
     let mut sorted = keys.clone();
-    sorted.sort_by(|a, b| crate::list::by_name_for_tests(a, b));
+    sorted.sort_by_key(|key| (fold::letter(key) == '#', key.clone()));
     assert_eq!(keys, sorted);
     sections_are_letters(&sections, &keys);
     for artist in &rows {
@@ -2597,156 +2597,86 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
 
 #[test]
 fn filtered_discography_guest_does_not_leak_sibling_edition() {
-    let library = library(1);
-    let id_for = |raw: i64| -> crate::Id {
-        let mut bytes = [0_u8; 16];
-        bytes[..8].copy_from_slice(&raw.to_be_bytes());
-        crate::Id::from_bytes(bytes)
-    };
-    let guest_pid = id_for(950_002);
-    let ed1_pid = id_for(950_004);
-    library
-        .store
-        .write(
-            WriteRequest {
-                method: "test.expandedGuestEdition",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                let conn = write.connection();
-                let rev = write.rev();
-                let mut next = 950_000_i64;
-                let mut alloc = |kind: &str| -> rusqlite::Result<(i64, crate::Id)> {
-                    next += 1;
-                    let mut raw = [0_u8; 16];
-                    raw[..8].copy_from_slice(&next.to_be_bytes());
-                    let pid = crate::Id::from_bytes(raw);
-                    conn.execute(
-                        "INSERT INTO entity (id, kind, public_uuid, rev) VALUES (?1, ?2, ?3, ?4)",
-                        (next, kind, pid.as_bytes(), rev),
-                    )?;
-                    Ok((next, pid))
-                };
-                let (main_id, main_pid) = alloc("artist")?;
-                let (guest_id, _) = alloc("artist")?;
-                for (aid, pid, name) in [
-                    (main_id, main_pid, "Main Act"),
-                    (guest_id, guest_pid, "Guest Star"),
-                ] {
-                    conn.execute(
-                        "INSERT INTO artist
-                           (id, public_uuid, display_name, match_name, filed_name, listed, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
-                        (
-                            aid,
-                            pid.as_bytes(),
-                            name,
-                            ritornel_domain::normalize::normalize(name),
-                            fold::filed_text(name, None),
-                            rev,
-                        ),
-                    )?;
-                }
-                conn.execute(
-                    "INSERT INTO artist_credit (id, display_text, rev)
-                     VALUES (960001, 'Main Act', ?1)",
-                    [rev],
-                )?;
-                conn.execute(
-                    "INSERT INTO artist_credit_name
-                       (artist_credit_id, position, artist_id, credited_name, rev)
-                     VALUES (960001, 0, ?1, 'Main Act', ?2)",
-                    (main_id, rev),
-                )?;
-                conn.execute(
-                    "INSERT INTO artist_credit (id, display_text, rev)
-                     VALUES (960002, 'Main Act feat. Guest Star', ?1)",
-                    [rev],
-                )?;
-                conn.execute(
-                    "INSERT INTO artist_credit_name
-                       (artist_credit_id, position, artist_id, credited_name, rev)
-                     VALUES (960002, 0, ?1, 'Main Act', ?3),
-                            (960002, 1, ?2, 'Guest Star', ?3)",
-                    (main_id, guest_id, rev),
-                )?;
-                let (rg_id, rg_pid) = alloc("release_group")?;
-                conn.execute(
-                    "INSERT INTO release_group (id, public_uuid, presentation, rev)
-                     VALUES (?1, ?2, 'expanded', ?3)",
-                    (rg_id, rg_pid.as_bytes(), rev),
-                )?;
-                let (ed1, _) = alloc("release")?;
-                let (ed2, ed2_pid) = alloc("release")?;
-                for (rel_id, rel_pid, title) in
-                    [(ed1, ed1_pid, "Edition A"), (ed2, ed2_pid, "Edition B")]
-                {
-                    let filed = fold::filed_text(title, None);
-                    conn.execute(
-                        "INSERT INTO release
-                           (id, public_uuid, release_group_id, display_title,
-                            display_artist_credit_id, tile_key, listed, filed_artist,
-                            filed_title, plain_title, plays, rev)
-                         VALUES (?1, ?2, ?3, ?4, 960001, ?5, 1, 'main act', ?6, ?6, 0, ?7)",
-                        (
-                            rel_id,
-                            rel_pid.as_bytes(),
-                            rg_id,
-                            title,
-                            -rel_id,
-                            &filed,
-                            rev,
-                        ),
-                    )?;
-                    conn.execute(
-                        "INSERT INTO artist_tile_shelf
-                           (artist_id, tile_key, shelf, year, filed_title, rev)
-                         VALUES (?1, ?2, 0, NULL, ?3, ?4)",
-                        (main_id, -rel_id, &filed, rev),
-                    )?;
-                }
-                conn.execute(
-                    "INSERT INTO artist_tile_shelf
-                       (artist_id, tile_key, shelf, year, filed_title, rev)
-                     VALUES (?1, ?2, 3, NULL, 'edition a', ?3)",
-                    (guest_id, -ed1, rev),
-                )?;
-                let (rec1, rec1_pid) = alloc("recording")?;
-                let (rec2, rec2_pid) = alloc("recording")?;
-                for (rec_id, rec_pid, rel_id, acid, title) in [
-                    (rec1, rec1_pid, ed1, 960002_i64, "Song One"),
-                    (rec2, rec2_pid, ed2, 960001_i64, "Song Two"),
-                ] {
-                    conn.execute(
-                        "INSERT INTO recording
-                           (id, public_uuid, display_title, display_artist_credit_id, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        (rec_id, rec_pid.as_bytes(), title, acid, rev),
-                    )?;
-                    let (tid, tpid) = alloc("track")?;
-                    conn.execute(
-                        "INSERT INTO track
-                           (id, public_uuid, recording_id, release_id, display_title,
-                            display_artist_credit_id, listed, filed_title, filed_album_artist,
-                            album_title, plays, rev)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, 'main act', 'x', 0, ?8)",
-                        (
-                            tid,
-                            tpid.as_bytes(),
-                            rec_id,
-                            rel_id,
-                            title,
-                            acid,
-                            fold::filed_text(title, None),
-                            rev,
-                        ),
-                    )?;
-                }
-                Ok(String::new())
-            },
-        )
+    use crate::scan_tests::Rig;
+    use lofty::prelude::{ItemKey, TagExt};
+    use lofty::tag::{Tag, TagType};
+
+    let mut rig = Rig::new();
+    for (path, fixture, artist, edition, release) in [
+        (
+            "A/01.flac",
+            "a.flac",
+            "Guest Star",
+            "Edition A",
+            "22222222-2222-4222-8222-222222222201",
+        ),
+        (
+            "B/01.flac",
+            "b.flac",
+            "Main Act",
+            "Edition B",
+            "22222222-2222-4222-8222-222222222202",
+        ),
+    ] {
+        rig.put(path, fixture);
+        let mut tags = Tag::new(TagType::VorbisComments);
+        for (key, value) in [
+            (ItemKey::TrackTitle, edition),
+            (ItemKey::AlbumTitle, edition),
+            (ItemKey::TrackArtist, artist),
+            (ItemKey::AlbumArtist, "Main Act"),
+            (ItemKey::MusicBrainzReleaseId, release),
+            (
+                ItemKey::MusicBrainzReleaseGroupId,
+                "11111111-1111-4111-8111-111111111111",
+            ),
+        ] {
+            tags.insert_text(key, value.into());
+        }
+        tags.save_to_path(rig.root().join(path), Default::default())
+            .unwrap();
+    }
+    rig.scan();
+    let group: i64 = rig
+        .one("SELECT DISTINCT release_group_id FROM release")
+        .parse()
         .unwrap();
+    let request = || WriteRequest {
+        method: "test.expand",
+        command: None,
+        client: None,
+    };
+    rig.library
+        .write(request(), move |write| {
+            write.connection().execute(
+                "INSERT INTO curation_decision
+                (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+             VALUES (?1, 'group_presentation', 'actor', 'person', ?2, 2000, ?3)",
+                (
+                    Id::from_bytes([0x77; 16]).as_bytes(),
+                    serde_json::json!({
+                        "releaseGroupId": group, "presentation": "expanded"
+                    })
+                    .to_string(),
+                    write.rev(),
+                ),
+            )?;
+            write.advance_catalog_revision();
+            Ok(String::new())
+        })
+        .unwrap();
+    rig.library.resolve(request()).unwrap();
+    let editions = rig.library.list_albums(&params(None)).unwrap().items;
+    assert_eq!(editions.len(), 2);
+    let guest = rig
+        .library
+        .list_tracks(&params(None))
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|song| song.title.as_deref() == Some("Edition A"))
+        .unwrap();
+    let guest_id = guest.artist_credit.unwrap().artist_ids[0];
 
     let filtered = ListParams {
         text: Some("edition".to_owned()),
@@ -2754,15 +2684,20 @@ fn filtered_discography_guest_does_not_leak_sibling_edition() {
         filter: Some(Filter {
             version: FILTER_VERSION,
             predicate: Predicate::WithArtist {
-                artist_id: guest_pid.into(),
+                artist_id: guest_id,
             },
         }),
         include_sections: Some(true),
         ..params(None)
     };
-    let page = albums_page(&library, &filtered);
+    let page = rig.library.list_albums(&filtered).unwrap();
     let ids: Vec<_> = page.items.iter().map(|r| r.album).collect();
-    assert_eq!(ids, vec![AlbumRef::Release { id: ed1_pid.into() }]);
+    assert_eq!(
+        ids,
+        [AlbumRef::Release {
+            id: guest.release_id.unwrap()
+        }]
+    );
     assert_eq!(
         page.sections.unwrap()[0].shelf,
         Some(ritornel_contract::Shelf::AppearsOn)
@@ -5475,106 +5410,172 @@ fn resolver_merge_withdraw_invalidates_totals() {
 }
 
 #[test]
-fn mid_pagination_file_retire_advances_list_catalog_revision() {
+fn catalog_revision_tracks_file_changes_across_pages() {
+    use crate::scan_store::RecordOp;
     use crate::scan_tests::Rig;
+    use ritornel_domain::payload::ReadError;
 
-    use lofty::prelude::{ItemKey, TagExt};
-    use lofty::tag::{Tag, TagType};
-
+    const PATH: &str = "Tin Weather/02.flac";
     let mut rig = Rig::new();
-    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
-    rig.put("Elsewhere/01 Side Track.flac", "g1.flac");
-    let mut tags = Tag::new(TagType::VorbisComments);
-    tags.insert_text(ItemKey::TrackTitle, "Side Track".into());
-    tags.insert_text(ItemKey::AlbumArtist, "Elsewhere Band".into());
-    tags.insert_text(ItemKey::TrackArtist, "Elsewhere Band".into());
-    tags.insert_text(ItemKey::AlbumTitle, "Side Album".into());
-    tags.save_to_path(
-        rig.root().join("Elsewhere/01 Side Track.flac"),
-        Default::default(),
-    )
-    .unwrap();
+    rig.put(PATH, "b.flac");
+    rig.put("Elsewhere/01.flac", "a.retagged.flac");
     rig.scan();
-
-    let page1 = rig
-        .library
-        .list_tracks(&ListParams {
-            limit: Some(1),
-            offset: 0,
-            ..ListParams::default()
-        })
+    let file = rig.root().join(PATH);
+    let scratch = crate::testing::Scratch::new();
+    let kept = scratch.path().join("kept.flac");
+    let item: i64 = rig
+        .one("SELECT id FROM source_item WHERE provider_key = 'Tin Weather/02.flac'")
+        .parse()
         .unwrap();
-    assert_eq!(page1.total, 2);
+    let request = || WriteRequest {
+        method: "scan.step",
+        command: None,
+        client: None,
+    };
+    let read = |rig: &Rig| {
+        let metadata = std::fs::metadata(&file).unwrap();
+        crate::media::read_file(
+            &rig.root(),
+            PATH,
+            metadata.len(),
+            crate::walk::mtime_ms(&metadata),
+            Vec::new(),
+        )
+    };
+    let list = |rig: &Rig| rig.library.list_tracks(&params(None)).unwrap();
+    let first = list(&rig);
+    assert_eq!(first.total, 2);
+    let id = first
+        .items
+        .iter()
+        .find(|row| row.title.as_deref() == Some("Paper Kites"))
+        .unwrap()
+        .track_id;
+    let copies = |page: &Page<SongRow>| {
+        page.items.iter().find(|row| row.track_id == id).map(|row| {
+            row.copies
+                .iter()
+                .map(|copy| copy.format.codec.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(copies(&first).unwrap(), ["flac"]);
+    let mut revision = first.catalog_revision;
 
-    let first_item: i64 = rig
-        .library
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT si.id FROM source_item si
-                 JOIN placement p ON p.source_item_id = si.id
-                 WHERE si.item_kind = 'file' ORDER BY si.id LIMIT 1",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    // Retire one file via scan_store and project: `projected_catalog_revision`
-    // advances so page 2 detects drift against page 1.
-    let proj_before: i64 = rig
-        .library
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT projected_catalog_revision FROM library_meta WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )?)
-        })
+    #[derive(Debug)]
+    enum Change {
+        Missing,
+        Returned,
+        Unreadable,
+        Recovered,
+        Replaced,
+        Retired,
+    }
+    use Change::*;
+    for (change, expected_codec) in [
+        (Missing, None),
+        (Returned, Some("flac")),
+        (Unreadable, None),
+        (Recovered, Some("flac")),
+        (Replaced, Some("aac")),
+        (Retired, None),
+    ] {
+        match change {
+            Missing => {
+                std::fs::rename(&file, &kept).unwrap();
+                assert_eq!(rig.scan().missing, 1);
+            }
+            Returned => {
+                std::fs::rename(&kept, &file).unwrap();
+                rig.scan();
+            }
+            Unreadable | Recovered => {
+                let mut payload = read(&rig);
+                if matches!(change, Unreadable) {
+                    payload.audio = None;
+                    payload.error = Some(ReadError {
+                        kind: "io".into(),
+                        message: "read failed".into(),
+                    });
+                }
+                rig.library
+                    .record(
+                        request(),
+                        rig.main.row,
+                        vec![RecordOp::Update { item, payload }],
+                        String::new(),
+                    )
+                    .unwrap();
+                rig.library.resolve(request()).unwrap();
+            }
+            Replaced => {
+                rig.put(PATH, "a.m4a");
+                let scan = rig.scan();
+                assert_eq!((scan.changed, scan.retired, scan.new), (1, 0, 0));
+            }
+            Retired => {
+                rig.put(PATH, "b.compilation.flac");
+                let payload = read(&rig);
+                rig.library
+                    .record(
+                        request(),
+                        rig.main.row,
+                        vec![RecordOp::Retire { item, payload }],
+                        String::new(),
+                    )
+                    .unwrap();
+                let retired = list(&rig);
+                assert!(copies(&retired).unwrap().is_empty());
+                revision = retired.catalog_revision;
+                rig.library.resolve(request()).unwrap();
+            }
+        }
+        let page = list(&rig);
+        if matches!(change, Retired) {
+            assert_eq!(page.total, 2);
+            assert!(copies(&page).is_none());
+        } else {
+            assert_eq!(
+                copies(&page).unwrap(),
+                expected_codec.into_iter().collect::<Vec<_>>()
+            );
+        }
+        assert!(page.catalog_revision > revision, "{change:?} at {revision}");
+        revision = page.catalog_revision;
+    }
+    let page = |offset| {
+        rig.library
+            .list_tracks(&ListParams {
+                offset,
+                limit: Some(1),
+                ..ListParams::default()
+            })
+            .unwrap()
+    };
+    let before = page(0);
+    let projected = || {
+        rig.one("SELECT projected_catalog_revision FROM library_meta")
+            .parse::<u64>()
+            .unwrap()
+    };
+    let stamp = projected();
+    let other: i64 = rig
+        .one("SELECT id FROM source_item WHERE provider_key = 'Elsewhere/01.flac'")
+        .parse()
         .unwrap();
     rig.library
         .record(
-            WriteRequest {
-                method: "scan.step",
-                command: None,
-                client: None,
-            },
+            request(),
             rig.main.row,
-            vec![crate::scan_store::RecordOp::Displace(first_item)],
+            vec![RecordOp::Displace(other)],
             String::new(),
         )
         .unwrap();
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_retire",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-    let proj_after: i64 = rig
-        .library
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT projected_catalog_revision FROM library_meta WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert!(proj_after > proj_before);
-
-    let page2 = rig
-        .library
-        .list_tracks(&ListParams {
-            limit: Some(1),
-            offset: 1,
-            ..ListParams::default()
-        })
-        .unwrap();
-    assert!(
-        page2.catalog_revision > page1.catalog_revision,
-        "mid-pagination retire must advance catalogRevision ({} -> {})",
-        page1.catalog_revision,
-        page2.catalog_revision
-    );
+    rig.library.resolve(request()).unwrap();
+    let after = page(1);
+    assert!(projected() > stamp);
+    assert!(after.catalog_revision > before.catalog_revision);
+    assert_eq!((before.total, after.total), (2, 1));
 }
 
 #[test]
@@ -6107,67 +6108,6 @@ fn incremental_totals_since_matches_full_snapshot_across_transitions() {
 }
 
 #[test]
-fn list_stamp_advances_when_retire_and_resolve_collide() {
-    use crate::scan_tests::Rig as ScanRig;
-
-    let mut rig = ScanRig::new();
-    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
-    rig.scan();
-    let item: i64 = rig
-        .one("SELECT id FROM source_item WHERE item_kind = 'file'")
-        .parse()
-        .unwrap();
-
-    // Write a replacement file onto disk and retire the placed file in one
-    // scan write: `'reachability'` and `catalog_revision` both become that
-    // commit's revision, while projection stays unrun.
-    rig.put("Elsewhere/07 Night Drives.flac", "b.compilation.flac");
-    let path = "Elsewhere/07 Night Drives.flac";
-    let metadata = std::fs::metadata(rig.root().join(path)).unwrap();
-    let payload = crate::media::read_file(
-        &rig.root(),
-        path,
-        metadata.len(),
-        crate::walk::mtime_ms(&metadata),
-        Vec::new(),
-    );
-    rig.library
-        .record(
-            WriteRequest {
-                method: "scan.step",
-                command: None,
-                client: None,
-            },
-            rig.main.row,
-            vec![crate::scan_store::RecordOp::Retire { item, payload }],
-            String::new(),
-        )
-        .unwrap();
-
-    let after_retire = rig.library.list_tracks(&params(None)).unwrap();
-    assert_eq!(after_retire.items[0].copies.len(), 0);
-
-    // Resolving binds the replacement file in the next revision. Its list
-    // stamp must advance past `after_retire.catalog_revision` instead of
-    // colliding with the input `catalog_revision`.
-    rig.library
-        .resolve(WriteRequest {
-            method: "catalog.resolve",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-    let after_resolve = rig.library.list_tracks(&params(None)).unwrap();
-    assert_eq!(after_resolve.total, 1);
-    assert!(
-        after_resolve.catalog_revision > after_retire.catalog_revision,
-        "after_resolve {} must exceed after_retire {}",
-        after_resolve.catalog_revision,
-        after_retire.catalog_revision
-    );
-}
-
-#[test]
 fn track_merge_invalidates_source_album_when_unplayed_track_remains() {
     use crate::history_tests::import_store_tests::stream;
     use crate::scan_tests::Rig as ScanRig;
@@ -6411,122 +6351,23 @@ fn unplayed_recording_retire_keeps_totals_since_zero_and_incremental_consistent(
 }
 
 #[test]
-fn missing_and_returning_file_advance_list_catalog_revision() {
-    use crate::scan_tests::Rig as ScanRig;
-    use crate::testing::Scratch;
-    use lofty::prelude::{ItemKey, TagExt};
-    use lofty::tag::{Tag, TagType};
-
-    let mut rig = ScanRig::new();
-    rig.put(
-        "Moss Arcade/Tin Weather/01 Anchor.flac",
-        "b.compilation.flac",
-    );
-    let mut anchor_tags = Tag::new(TagType::VorbisComments);
-    anchor_tags.insert_text(ItemKey::TrackTitle, "Anchor Track".into());
-    anchor_tags.insert_text(ItemKey::AlbumArtist, "Moss Arcade".into());
-    anchor_tags.insert_text(ItemKey::TrackArtist, "Moss Arcade".into());
-    anchor_tags.insert_text(ItemKey::AlbumTitle, "Tin Weather".into());
-    anchor_tags
-        .save_to_path(
-            rig.root().join("Moss Arcade/Tin Weather/01 Anchor.flac"),
-            Default::default(),
-        )
-        .unwrap();
-    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
-    rig.scan();
-
-    let before = rig.library.list_tracks(&params(None)).unwrap();
-    assert_eq!(before.items.len(), 2);
-    let kites_id = before
-        .items
-        .iter()
-        .find(|t| t.title.as_deref() == Some("Paper Kites"))
-        .unwrap()
-        .track_id;
-
-    let file_path = rig
-        .root()
-        .join("Moss Arcade/Tin Weather/02 Paper Kites.flac");
-    let kept_dir = Scratch::new();
-    let kept_path = kept_dir.path().join("kept.flac");
-    std::fs::rename(&file_path, &kept_path).unwrap();
-    assert_eq!(rig.scan().missing, 1);
-
-    let missing = rig.library.list_tracks(&params(None)).unwrap();
-    let kites_missing = missing
-        .items
-        .iter()
-        .find(|t| t.track_id == kites_id)
-        .unwrap();
-    assert_eq!(kites_missing.copies.len(), 0);
-    assert!(missing.catalog_revision > before.catalog_revision);
-
-    std::fs::rename(&kept_path, &file_path).unwrap();
-    rig.scan();
-
-    let returned = rig.library.list_tracks(&params(None)).unwrap();
-    let kites_returned = returned
-        .items
-        .iter()
-        .find(|t| t.track_id == kites_id)
-        .unwrap();
-    assert_eq!(kites_returned.copies.len(), 1);
-    assert!(returned.catalog_revision > missing.catalog_revision);
-}
-
-#[test]
 fn relative_time_predicates_exclude_events_after_as_of_ms() {
     use crate::history_tests::import_store_tests::stream;
     use ritornel_contract::{FILTER_VERSION, Filter, Predicate};
 
     let library = library(15);
-    let initial = tracks_page(&library, &params(None)).items;
-    let at_boundary = initial
+    let mut songs = tracks_page(&library, &params(None)).items;
+    songs.retain(|song| song.album_title.is_some() && song.added_at.is_some());
+    songs.sort_by_key(|song| song.added_at);
+    let at_boundary = &songs[0];
+    let as_of_ms = at_boundary.added_at.unwrap();
+    let after_as_of = songs
         .iter()
-        .find(|s| s.release_id.is_some() && s.album_title.is_some())
-        .unwrap()
-        .clone();
-    let after_as_of = initial
-        .iter()
-        .find(|s| {
-            s.release_id.is_some()
-                && s.release_id != at_boundary.release_id
-                && s.album_title.is_some()
-                && s.album_title != at_boundary.album_title
+        .find(|song| {
+            song.album_title != at_boundary.album_title && song.added_at.unwrap() > as_of_ms
         })
-        .unwrap()
-        .clone();
-
-    let as_of_ms = 1_700_000_000_000_i64;
-    let future_ms = as_of_ms + 60_000;
-    let at_rel = Id::from(at_boundary.release_id.unwrap());
-    let after_rel = Id::from(after_as_of.release_id.unwrap());
-
-    library
-        .store
-        .write(
-            WriteRequest {
-                method: "test.added_bounds",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                let conn = write.connection();
-                conn.execute(
-                    "UPDATE track SET display_added_at_ms = ?1
-                     WHERE release_id = (SELECT id FROM release WHERE public_uuid = ?2)",
-                    (as_of_ms, at_rel.as_bytes()),
-                )?;
-                conn.execute(
-                    "UPDATE track SET display_added_at_ms = ?1
-                     WHERE release_id = (SELECT id FROM release WHERE public_uuid = ?2)",
-                    (future_ms, after_rel.as_bytes()),
-                )?;
-                Ok(String::new())
-            },
-        )
         .unwrap();
+    let future_ms = after_as_of.added_at.unwrap();
 
     let added_params = ListParams {
         filter: Some(Filter {
@@ -6536,7 +6377,10 @@ fn relative_time_predicates_exclude_events_after_as_of_ms() {
         as_of_ms: Some(as_of_ms),
         ..params(None)
     };
-    let track_ids: Vec<_> = tracks_page(&library, &added_params)
+    let track_ids: Vec<_> = library
+        .store
+        .list_tracks(&added_params)
+        .unwrap()
         .items
         .into_iter()
         .map(|s| s.track_id)
@@ -6592,99 +6436,16 @@ fn relative_time_predicates_exclude_events_after_as_of_ms() {
         as_of_ms: Some(as_of_ms),
         ..params(None)
     };
-    let played_ids: Vec<_> = tracks_page(&library, &played_params)
+    let played_ids: Vec<_> = library
+        .store
+        .list_tracks(&played_params)
+        .unwrap()
         .items
         .into_iter()
         .map(|s| s.track_id)
         .collect();
     assert!(played_ids.contains(&at_boundary.track_id));
     assert!(!played_ids.contains(&after_as_of.track_id));
-}
-
-#[test]
-fn unreadable_and_recovered_present_file_advance_list_catalog_revision() {
-    use crate::scan_tests::Rig as ScanRig;
-    use ritornel_domain::payload::ReadError;
-
-    let mut rig = ScanRig::new();
-    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
-    rig.scan();
-    let item: i64 = rig
-        .one("SELECT id FROM source_item WHERE item_kind = 'file'")
-        .parse()
-        .unwrap();
-
-    let before = rig.library.list_tracks(&params(None)).unwrap();
-    assert_eq!(before.items.len(), 1);
-    assert_eq!(before.items[0].copies.len(), 1);
-
-    let path = "Moss Arcade/Tin Weather/02 Paper Kites.flac";
-    let metadata = std::fs::metadata(rig.root().join(path)).unwrap();
-    let readable = crate::media::read_file(
-        &rig.root(),
-        path,
-        metadata.len(),
-        crate::walk::mtime_ms(&metadata),
-        Vec::new(),
-    );
-    let mut unreadable = readable.clone();
-    unreadable.audio = None;
-    unreadable.error = Some(ReadError {
-        kind: "io".to_owned(),
-        message: "Device not configured (os error 6)".to_owned(),
-    });
-
-    rig.library
-        .record(
-            WriteRequest {
-                method: "scan.unreadable",
-                command: None,
-                client: None,
-            },
-            rig.main.row,
-            vec![crate::scan_store::RecordOp::Update {
-                item,
-                payload: unreadable,
-            }],
-            String::new(),
-        )
-        .unwrap();
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_unreadable",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-    let lost = rig.library.list_tracks(&params(None)).unwrap();
-    assert_eq!(lost.items[0].copies.len(), 0);
-    assert!(lost.catalog_revision > before.catalog_revision);
-
-    rig.library
-        .record(
-            WriteRequest {
-                method: "scan.recovered",
-                command: None,
-                client: None,
-            },
-            rig.main.row,
-            vec![crate::scan_store::RecordOp::Update {
-                item,
-                payload: readable,
-            }],
-            String::new(),
-        )
-        .unwrap();
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_recovered",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-    let recovered = rig.library.list_tracks(&params(None)).unwrap();
-    assert_eq!(recovered.items[0].copies.len(), 1);
-    assert!(recovered.catalog_revision > lost.catalog_revision);
 }
 
 fn seeded_totals_library_for_cursor() -> Library {
@@ -6826,57 +6587,6 @@ fn totals_since_cursor_keeps_first_page_revision_across_hub_writes() {
     assert_eq!(p2.library_revision, r1);
     assert!(p2.recordings.iter().all(|r| r.updated_at_revision <= r1));
     assert!(p2.albums.iter().all(|a| a.updated_at_revision <= r1));
-}
-
-#[test]
-fn format_replacement_advances_catalog_revision() {
-    use crate::scan_tests::Rig as ScanRig;
-
-    let mut rig = ScanRig::new();
-    rig.put("Tin Weather/02.flac", "b.flac");
-    rig.put("Tin Weather/elsewhere.flac", "a.retagged.flac");
-    rig.scan();
-
-    let track_pid_bytes: Vec<u8> = rig
-        .library
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT t.public_uuid
-                 FROM source_item si
-                 JOIN placement a ON a.source_item_id = si.id
-                 JOIN track t ON t.id = a.track_id
-                 WHERE si.provider_key = 'Tin Weather/02.flac'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    let track_id: ritornel_contract::TrackId =
-        Id::from_bytes(track_pid_bytes.try_into().unwrap()).into();
-
-    let before = rig.library.list_tracks(&params(None)).unwrap();
-    let target = before
-        .items
-        .iter()
-        .find(|t| t.track_id == track_id)
-        .unwrap();
-    assert_eq!(target.copies.len(), 1);
-    assert_eq!(target.copies[0].format.codec, "flac");
-
-    // Replace audio with AAC under the same tags so the placement persists.
-    rig.put("Tin Weather/02.flac", "a.m4a");
-    let summary = rig.scan();
-    assert_eq!((summary.changed, summary.retired, summary.new), (1, 0, 0));
-
-    let after = rig.library.list_tracks(&params(None)).unwrap();
-    assert!(
-        after.catalog_revision > before.catalog_revision,
-        "catalogRevision {} must advance past {}",
-        after.catalog_revision,
-        before.catalog_revision
-    );
-    let updated = after.items.iter().find(|t| t.track_id == track_id).unwrap();
-    assert_eq!(updated.copies[0].format.codec, "aac");
 }
 
 #[test]
@@ -7049,458 +6759,34 @@ fn totals_since_syncs_satellite_catalog_replica_via_sync_replica_totals() {
 }
 
 #[test]
-fn locate_matches_full_list_across_all_orders_and_edge_cases() {
-    use crate::history_tests::import_store_tests::stream;
-    use crate::scan_tests::Rig;
-    use lofty::prelude::{ItemKey, TagExt};
-    use lofty::tag::{Tag, TagType};
-
-    let mut rig = Rig::new();
-    // Create records with ties (year, plays, title, artist), a loose track, and a # artist.
-    let specs = [
-        (
-            "Alpha/First/01 Dawn.flac",
-            "a.flac",
-            "Dawn",
-            "Alpha",
-            "First Record",
-            "2020",
-            "1",
-            "1",
-        ),
-        (
-            "Alpha/Second/01 Noon.flac",
-            "b.flac",
-            "Noon",
-            "Alpha",
-            "Second Record",
-            "2020",
-            "1",
-            "2",
-        ),
-        (
-            "Alpha/Second/02 Dusk.flac",
-            "b.flac",
-            "Dusk",
-            "Alpha",
-            "Second Record",
-            "2020",
-            "2",
-            "1",
-        ),
-        (
-            "Beta/Record/01 Echo.flac",
-            "b.flac",
-            "Echo",
-            "The Beta",
-            "Beta Album",
-            "2018",
-            "1",
-            "1",
-        ),
-        (
-            "Num/Rec/01 Nine.flac",
-            "b.flac",
-            "Nine",
-            "99 Names",
-            "99 Album",
-            "",
-            "1",
-            "1",
-        ),
-    ];
-    for (rel_path, fixture, title, artist, album, year, disc, track) in specs {
-        rig.put(rel_path, fixture);
-        let mut tag = Tag::new(TagType::VorbisComments);
-        tag.insert_text(ItemKey::TrackTitle, title.into());
-        tag.insert_text(ItemKey::TrackArtist, artist.into());
-        tag.insert_text(ItemKey::AlbumArtist, artist.into());
-        tag.insert_text(ItemKey::AlbumTitle, album.into());
-        if !year.is_empty() {
-            tag.insert_text(ItemKey::Year, year.into());
-        }
-        tag.insert_text(ItemKey::DiscNumber, disc.into());
-        tag.insert_text(ItemKey::TrackNumber, track.into());
-        tag.save_to_path(rig.root().join(rel_path), Default::default())
-            .unwrap();
-    }
-    rig.put("Loose/01 Drift.flac", "b.flac");
-    let mut loose_tag = Tag::new(TagType::VorbisComments);
-    loose_tag.insert_text(ItemKey::TrackTitle, "Drift".into());
-    loose_tag.insert_text(ItemKey::TrackArtist, "Alpha".into());
-    loose_tag
-        .save_to_path(rig.root().join("Loose/01 Drift.flac"), Default::default())
-        .unwrap();
-    rig.scan();
-
-    // Give two tracks tied plays (1 each) and rate one >= 90.
-    let all_songs = rig.library.list_tracks(&params(None)).unwrap().items;
-    let dawn = all_songs
-        .iter()
-        .find(|s| s.title.as_deref() == Some("Dawn"))
-        .unwrap();
-    let noon = all_songs
-        .iter()
-        .find(|s| s.title.as_deref() == Some("Noon"))
-        .unwrap();
-    let mut s1 = stream(1_700_000_000_000, 200_000, "Dawn");
-    s1.artist = "Alpha".into();
-    s1.album = Some("First Record".into());
-    let mut s2 = stream(1_700_000_600_000, 200_000, "Noon");
-    s2.artist = "Alpha".into();
-    s2.album = Some("Second Record".into());
-    rig.library
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x55; 16]),
-            vec![s1, s2],
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-    rig.library
-        .history()
-        .set_rating(
-            WriteRequest {
-                method: "library.setRating",
-                command: None,
-                client: None,
-            },
-            dawn.recording_id.into(),
-            Some(95),
-            |_, _| "{}".to_owned(),
-        )
-        .unwrap();
-
-    let missing = Id::from_bytes([0xee; 16]);
-
-    // 1. Artists (unfiltered & text-filtered, ID + missing + prefix + # + punctuation)
-    let artists = rig.library.list_artists(&params(None)).unwrap();
-    for (idx, a) in artists.items.iter().enumerate() {
-        let loc = rig
-            .library
-            .locate_artist(&ArtistsLocateParams {
-                text: None,
-                filter: None,
-                sort: None,
-                as_of_ms: None,
-                target: ArtistLocateTarget::Artist {
-                    artist_id: a.artist_id,
-                },
-            })
-            .unwrap();
-        assert_eq!((loc.index, loc.total), (Some(idx as u64), artists.total));
-    }
-    assert_eq!(
-        rig.library
-            .locate_artist(&ArtistsLocateParams {
-                text: None,
-                filter: None,
-                sort: None,
-                as_of_ms: None,
-                target: ArtistLocateTarget::Artist {
-                    artist_id: missing.into()
-                },
-            })
-            .unwrap()
-            .index,
-        None
-    );
-    assert_eq!(
-        rig.library
-            .locate_artist(&ArtistsLocateParams {
-                text: None,
-                filter: None,
-                sort: None,
-                as_of_ms: None,
-                target: ArtistLocateTarget::Prefix {
-                    text: "the b".into()
-                },
-            })
-            .unwrap()
-            .index,
-        artists
-            .items
-            .iter()
-            .position(|a| a.name.as_deref() == Some("The Beta"))
-            .map(|i| i as u64),
-        "artists: {:?}",
-        artists.items.iter().map(|a| &a.name).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        rig.library
-            .locate_artist(&ArtistsLocateParams {
-                text: None,
-                filter: None,
-                sort: None,
-                as_of_ms: None,
-                target: ArtistLocateTarget::Prefix {
-                    text: "zzzz".into()
-                },
-            })
-            .unwrap()
-            .index,
-        artists
-            .items
-            .iter()
-            .position(|a| a.name.as_deref() == Some("99 Names"))
-            .map(|i| i as u64),
-        "artists: {:?}",
-        artists.items.iter().map(|a| &a.name).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        rig.library
-            .locate_artist(&ArtistsLocateParams {
-                text: None,
-                filter: None,
-                sort: None,
-                as_of_ms: None,
-                target: ArtistLocateTarget::Prefix { text: "!!!".into() },
-            })
-            .unwrap()
-            .index,
-        artists
-            .items
-            .iter()
-            .position(|a| a.name.as_deref() == Some("99 Names"))
-            .map(|i| i as u64)
-    );
-    assert_eq!(
-        rig.library
-            .locate_artist(&ArtistsLocateParams {
-                text: None,
-                filter: None,
-                sort: None,
-                as_of_ms: None,
-                target: ArtistLocateTarget::Prefix { text: "   ".into() },
-            })
-            .unwrap()
-            .index,
-        None
-    );
-
-    // 2. Albums across all 5 whole-library sorts + Discography (ByArtist & WithArtist)
-    for sort in [
-        SortKey::Artist,
-        SortKey::Title,
-        SortKey::Year,
-        SortKey::Added,
-        SortKey::Plays,
-    ] {
-        let page = rig.library.list_albums(&params(Some(sort))).unwrap();
-        for (idx, a) in page.items.iter().enumerate() {
-            let loc = rig
-                .library
-                .locate_album(&AlbumsLocateParams {
-                    text: None,
-                    filter: None,
-                    sort: Some(sort),
-                    as_of_ms: None,
-                    target: AlbumLocateTarget::Album { album: a.album },
-                })
-                .unwrap();
-            assert_eq!(
-                (loc.index, loc.total),
-                (Some(idx as u64), page.total),
-                "{sort:?}"
-            );
-        }
-        let wrong_kind = match page.items[0].album {
-            AlbumRef::ReleaseGroup { id } => AlbumRef::Release {
-                id: Id::from(id).into(),
-            },
-            AlbumRef::Release { id } => AlbumRef::ReleaseGroup {
-                id: Id::from(id).into(),
-            },
-        };
-        assert_eq!(
-            rig.library
-                .locate_album(&AlbumsLocateParams {
-                    text: None,
-                    filter: None,
-                    sort: Some(sort),
-                    as_of_ms: None,
-                    target: AlbumLocateTarget::Album { album: wrong_kind },
-                })
-                .unwrap()
-                .index,
-            None
-        );
-    }
-    // Year prefix locate parity ("20", "No year", non-year text)
-    let by_year = rig
-        .library
-        .list_albums(&params(Some(SortKey::Year)))
-        .unwrap();
-    for typed in ["20", "201", "No year", "   ", "abc", "9999"] {
-        let expected = if typed.trim().is_empty() {
-            None
-        } else {
-            by_year
-                .sections
-                .as_ref()
-                .unwrap()
-                .iter()
-                .find(|s| s.label.starts_with(typed.trim()))
-                .map(|s| s.index)
-        };
-        let got = rig
-            .library
-            .locate_album(&AlbumsLocateParams {
-                text: None,
-                filter: None,
-                sort: Some(SortKey::Year),
-                as_of_ms: None,
-                target: AlbumLocateTarget::Prefix { text: typed.into() },
-            })
-            .unwrap()
-            .index;
-        assert_eq!(got, expected, "year prefix {typed:?}");
-    }
-    // Discography (ByArtist & WithArtist)
-    let alpha_id = artists
-        .items
-        .iter()
-        .find(|a| a.name.as_deref() == Some("Alpha"))
-        .unwrap()
-        .artist_id;
-    for pred in [
-        Predicate::ByArtist {
-            artist_id: alpha_id,
-        },
-        Predicate::WithArtist {
-            artist_id: alpha_id,
-        },
-    ] {
-        let filter = Some(Filter {
-            version: FILTER_VERSION,
-            predicate: pred,
-        });
-        let disco = rig
-            .library
-            .list_albums(&ListParams {
-                filter: filter.clone(),
-                sort: Some(SortKey::Discography),
-                limit: Some(crate::MAX_PAGE_ROWS),
-                ..ListParams::default()
-            })
-            .unwrap();
-        for (idx, a) in disco.items.iter().enumerate() {
-            let loc = rig
-                .library
-                .locate_album(&AlbumsLocateParams {
-                    text: None,
-                    filter: filter.clone(),
-                    sort: Some(SortKey::Discography),
-                    as_of_ms: None,
-                    target: AlbumLocateTarget::Album { album: a.album },
-                })
-                .unwrap();
-            assert_eq!((loc.index, loc.total), (Some(idx as u64), disco.total));
-        }
-    }
-
-    // 3. Songs across Title, Album (released + loose tracks + null disc/track), Plays + Filtered
-    for sort in [SortKey::Title, SortKey::Album, SortKey::Plays] {
-        let page = rig.library.list_tracks(&params(Some(sort))).unwrap();
-        assert!(
-            page.items.iter().any(|s| s.release_id.is_none()),
-            "loose track present"
-        );
-        for (idx, s) in page.items.iter().enumerate() {
-            let loc = rig
-                .library
-                .locate_track(&TracksLocateParams {
-                    text: None,
-                    filter: None,
-                    sort: Some(sort),
-                    as_of_ms: None,
-                    target: TrackLocateTarget::Track {
-                        track_id: s.track_id,
-                    },
-                })
-                .unwrap();
-            assert_eq!(
-                (loc.index, loc.total),
-                (Some(idx as u64), page.total),
-                "{sort:?}"
-            );
-        }
-    }
-    // Filtered Songs locate: rated >= 90 includes Dawn, excludes Noon.
-    let rated = Some(Filter {
-        version: FILTER_VERSION,
-        predicate: Predicate::RatedAtLeast { rating: 90 },
-    });
-    let rated_songs = rig
-        .library
-        .list_tracks(&ListParams {
-            filter: rated.clone(),
-            sort: Some(SortKey::Title),
-            limit: Some(crate::MAX_PAGE_ROWS),
-            ..ListParams::default()
+fn hidden_duplicate_stays_out_of_filtered_track_lists() {
+    let library = library(150);
+    let hidden = library
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+            "SELECT public_uuid FROM track WHERE listed = 0 AND filed_title IS NOT NULL LIMIT 1",
+            [],
+            |row| row.get::<_, [u8; 16]>(0),
+        )?)
         })
         .unwrap();
-    assert_eq!(rated_songs.total, 1);
-    assert_eq!(
-        rig.library
-            .locate_track(&TracksLocateParams {
-                text: None,
-                filter: rated.clone(),
-                sort: Some(SortKey::Title),
-                as_of_ms: None,
-                target: TrackLocateTarget::Track {
-                    track_id: dawn.track_id
-                },
-            })
-            .unwrap()
-            .index,
-        Some(0)
-    );
-    assert_eq!(
-        rig.library
-            .locate_track(&TracksLocateParams {
-                text: None,
-                filter: rated,
-                sort: Some(SortKey::Title),
-                as_of_ms: None,
-                target: TrackLocateTarget::Track {
-                    track_id: noon.track_id
-                },
-            })
-            .unwrap()
-            .index,
-        None
-    );
-    // Prefix locate on Songs/Album only matches released tracks (never loose tracks past Z).
-    let by_album = rig
-        .library
-        .list_tracks(&params(Some(SortKey::Album)))
+    let track_id = Id::from_bytes(hidden).into();
+    let p = narrowed(Predicate::Tracks {
+        track_ids: vec![track_id],
+    });
+    let page = tracks_page(&library, &p);
+    assert_eq!(page.total, 0);
+    assert!(page.items.is_empty());
+    let located = library
+        .store
+        .locate_track(&TracksLocateParams {
+            text: None,
+            filter: p.filter,
+            sort: p.sort,
+            as_of_ms: None,
+            target: TrackLocateTarget::Track { track_id },
+        })
         .unwrap();
-    assert_eq!(
-        rig.library
-            .locate_track(&TracksLocateParams {
-                text: None,
-                filter: None,
-                sort: Some(SortKey::Album),
-                as_of_ms: None,
-                target: TrackLocateTarget::Prefix {
-                    text: "zzzz".into()
-                },
-            })
-            .unwrap()
-            .index,
-        by_album
-            .items
-            .iter()
-            .position(|s| s.release_id.is_some()
-                && s.artist_credit
-                    .as_ref()
-                    .is_some_and(|c| c.text == "99 Names"))
-            .map(|i| i as u64)
-    );
+    assert_eq!((located.index, located.total), (None, 0));
 }

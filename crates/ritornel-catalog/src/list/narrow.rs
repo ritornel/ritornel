@@ -2,9 +2,9 @@
 //! records: their ratings, their plays, when they came, what kind they are,
 //! and sets of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use ritornel_contract::{AlbumRef, Id, MAX_FILTER_IDS, Predicate, RecordType};
+use ritornel_contract::{AlbumRef, Id, ListKind, MAX_FILTER_IDS, Predicate, RecordType};
 use rusqlite::{Connection, ToSql};
 
 use super::ListError;
@@ -48,20 +48,19 @@ fn kind_name(kind: RecordType) -> &'static str {
     }
 }
 
-/// The canonical keys of the rows of `table` with these public IDs, as a JSON
-/// array for `json_each`, following `entity_successor`.
-fn keys_json(
+/// Canonical row keys for public IDs, following `entity_successor`.
+fn canonical_keys(
     connection: &Connection,
     table: &str,
     ids: impl Iterator<Item = Id>,
-) -> Result<String, Error> {
-    let mut keys: Vec<i64> = Vec::new();
+) -> Result<HashSet<i64>, Error> {
+    let mut keys = HashSet::new();
     for id in ids {
         if let Some(key) = super::canonical_id(connection, table, id)? {
-            keys.push(key);
+            keys.insert(key);
         }
     }
-    Ok(serde_json::to_string(&keys)?)
+    Ok(keys)
 }
 
 /// The groups and the releases a set of records names, each as a JSON array.
@@ -75,8 +74,8 @@ fn album_keys(connection: &Connection, albums: &[AlbumRef]) -> Result<(String, S
         AlbumRef::ReleaseGroup { .. } => None,
     });
     Ok((
-        keys_json(connection, "release_group", groups)?,
-        keys_json(connection, "release", releases)?,
+        serde_json::to_string(&canonical_keys(connection, "release_group", groups)?)?,
+        serde_json::to_string(&canonical_keys(connection, "release", releases)?)?,
     ))
 }
 
@@ -85,241 +84,177 @@ const CREDITS: &str = "SELECT acn.artist_credit_id FROM artist_credit_name acn
      LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
      WHERE coalesce(sa.successor_id, acn.artist_id) IN (SELECT value FROM json_each(?1))";
 
-/// A song by its key, with the release it is on.
-type Found = (i64, Option<i64>);
-
-fn found(connection: &Connection, sql: &str, with: &[&dyn ToSql]) -> Result<Vec<Found>, Error> {
-    let mut statement = connection.prepare(sql)?;
-    let rows = statement.query_map(with, |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+fn keys(connection: &Connection, sql: &str, params: &[&dyn ToSql]) -> Result<HashSet<i64>, Error> {
+    Ok(connection
+        .prepare_cached(sql)?
+        .query_map(params, |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
 }
 
-/// The songs a predicate holds of. What is said or heard of a song says
-/// something of its record, so for that a song is only one a file reaches:
-/// the rest are narrowed again by whoever asked.
-fn songs(connection: &Connection, predicate: &Predicate, now_ms: i64) -> Result<Vec<Found>, Error> {
+pub(super) fn artist_members(
+    connection: &Connection,
+    kind: ListKind,
+    artist: Option<i64>,
+    appears: bool,
+) -> Result<HashSet<i64>, Error> {
+    if kind == ListKind::Albums {
+        return keys(
+            connection,
+            "SELECT tile_key FROM artist_tile_shelf WHERE artist_id = ?1 AND (?2 OR shelf < 4)",
+            &[&artist, &appears],
+        );
+    }
+    keys(
+        connection,
+        "SELECT id FROM track WHERE display_artist_credit_id IN (
+           SELECT acn.artist_credit_id FROM artist_credit_name acn
+           LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+           WHERE coalesce(sa.successor_id, acn.artist_id) = ?1)",
+        &[&artist],
+    )
+}
+
+// A live song on any edition can qualify its tile.
+fn history_members(
+    connection: &Connection,
+    albums: bool,
+    condition: &str,
+    params: &[&dyn ToSql],
+) -> Result<HashSet<i64>, Error> {
+    let source = if albums {
+        "SELECT r.tile_key FROM track t JOIN release r ON r.id = t.release_id
+         AND r.tile_key IS NOT NULL"
+    } else {
+        "SELECT t.id FROM track t"
+    };
+    let sql = format!(
+        "{source}
+         LEFT JOIN entity_successor sr ON sr.entity_id = t.recording_id
+         WHERE t.filed_title IS NOT NULL AND coalesce(sr.successor_id, t.recording_id) IN (
+           SELECT recording_id FROM listener_recording_state
+           WHERE listener_id = (SELECT min(id) FROM listener) AND {condition})"
+    );
+    keys(connection, &sql, params)
+}
+
+pub(super) fn members(
+    connection: &Connection,
+    kind: ListKind,
+    predicate: &Predicate,
+    now_ms: i64,
+) -> Result<HashSet<i64>, Error> {
+    let albums = kind == ListKind::Albums;
     match predicate {
         Predicate::RatedAtLeast { rating } => {
-            // Never decide from ratings a rebuild has half derived.
-            ritornel_store::HistorySnapshotToken::take(connection)?;
-            found(
-                connection,
-                "SELECT ta.id, ta.release_id FROM track ta
-                 LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-                 WHERE coalesce(sr.successor_id, ta.recording_id) IN (
-                   SELECT recording_id FROM listener_recording_state
-                   WHERE listener_id = (SELECT min(id) FROM listener)
-                     AND rating >= ?1)
-                   AND ta.filed_title IS NOT NULL",
-                &[&i64::from(*rating)],
-            )
+            history_members(connection, albums, "rating >= ?1", &[&i64::from(*rating)])
         }
-        Predicate::AddedWithin { days } => found(
+        Predicate::PlayedWithin { days } => history_members(
             connection,
-            "SELECT id, release_id FROM track
-             WHERE display_added_at_ms >= ?1 AND display_added_at_ms <= ?2",
+            albums,
+            "last_played_at_ms BETWEEN ?1 AND ?2",
             &[&since(now_ms, *days), &now_ms],
         ),
-        Predicate::PlayedWithin { days } => {
-            // Never decide from plays a rebuild has half derived.
-            ritornel_store::HistorySnapshotToken::take(connection)?;
-            found(
-                connection,
-                "SELECT ta.id, ta.release_id FROM track ta
-                 LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-                 WHERE coalesce(sr.successor_id, ta.recording_id) IN (
-                   SELECT recording_id FROM listener_recording_state
-                   WHERE listener_id = (SELECT min(id) FROM listener)
-                     AND last_played_at_ms >= ?1 AND last_played_at_ms <= ?2)
-                   AND ta.filed_title IS NOT NULL",
-                &[&since(now_ms, *days), &now_ms],
-            )
-        }
-        Predicate::OfKind { kind } => found(
+        Predicate::AddedWithin { days } => keys(
             connection,
-            "SELECT ta.id, ta.release_id FROM track ta
-             JOIN release r ON r.id = ta.release_id
-             JOIN release_group rg ON rg.id = r.release_group_id
-             WHERE rg.display_primary_type = ?1",
+            if albums {
+                "SELECT tile_key FROM release WHERE listed = 1 AND added_at_ms BETWEEN ?1 AND ?2"
+            } else {
+                "SELECT id FROM track WHERE display_added_at_ms BETWEEN ?1 AND ?2"
+            },
+            &[&since(now_ms, *days), &now_ms],
+        ),
+        Predicate::OfKind { kind } => keys(
+            connection,
+            if albums {
+                "SELECT r.tile_key FROM release r
+                 JOIN release_group rg ON rg.id = r.release_group_id
+                 WHERE r.listed = 1 AND rg.display_primary_type = ?1"
+            } else {
+                "SELECT t.id FROM track t JOIN release r ON r.id = t.release_id
+                 JOIN release_group rg ON rg.id = r.release_group_id
+                 WHERE rg.display_primary_type = ?1"
+            },
             &[&kind_name(*kind)],
         ),
         Predicate::Artists { artist_ids } => {
-            let keys = keys_json(connection, "artist", artist_ids.iter().map(|&id| id.into()))?;
-            found(
-                connection,
-                &format!(
-                    "SELECT ta.id, ta.release_id FROM track ta
-                     LEFT JOIN release r ON r.id = ta.release_id
-                     WHERE ta.display_artist_credit_id IN ({CREDITS})
-                        OR r.display_artist_credit_id IN ({CREDITS})"
-                ),
-                &[&keys],
-            )
+            let ids = canonical_keys(connection, "artist", artist_ids.iter().map(|&id| id.into()))?;
+            let sql = if albums {
+                format!(
+                    "SELECT tile_key FROM release WHERE listed = 1
+                         AND display_artist_credit_id IN ({CREDITS})"
+                )
+            } else {
+                format!(
+                    "SELECT t.id FROM track t LEFT JOIN release r ON r.id = t.release_id
+                         WHERE t.display_artist_credit_id IN ({CREDITS})
+                            OR r.display_artist_credit_id IN ({CREDITS})"
+                )
+            };
+            keys(connection, &sql, &[&serde_json::to_string(&ids)?])
         }
-        Predicate::Albums { albums } => {
-            let (groups, releases) = album_keys(connection, albums)?;
-            found(
-                connection,
-                "SELECT ta.id, ta.release_id FROM track ta
-                 JOIN release r ON r.id = ta.release_id
-                 LEFT JOIN entity_successor srel ON srel.entity_id = r.id
+        Predicate::Albums { albums: refs } => {
+            let (groups, releases) = album_keys(connection, refs)?;
+            let sql = if albums {
+                "SELECT tile_key FROM release WHERE tile_key IS NOT NULL AND
+                 (release_group_id IN (SELECT value FROM json_each(?1))
+                  OR id IN (SELECT value FROM json_each(?2)))"
+            } else {
+                "SELECT t.id FROM track t JOIN release r ON r.id = t.release_id
+                 LEFT JOIN entity_successor s ON s.entity_id = r.id
                  WHERE r.release_group_id IN (SELECT value FROM json_each(?1))
-                    OR coalesce(srel.successor_id, r.id) IN (SELECT value FROM json_each(?2))",
-                &[&groups, &releases],
-            )
+                    OR coalesce(s.successor_id, r.id) IN (SELECT value FROM json_each(?2))"
+            };
+            keys(connection, sql, &[&groups, &releases])
         }
+        Predicate::NoRecord => keys(
+            connection,
+            "SELECT id FROM track WHERE release_id IS NULL",
+            &[],
+        ),
         Predicate::Tracks { track_ids } => {
-            let keys = keys_json(connection, "track", track_ids.iter().map(|&id| id.into()))?;
-            found(
-                connection,
-                "SELECT id, release_id FROM track
-                 WHERE id IN (SELECT value FROM json_each(?1))",
-                &[&keys],
-            )
+            canonical_keys(connection, "track", track_ids.iter().map(|&id| id.into()))
         }
-        Predicate::ByArtist { .. }
-        | Predicate::WithArtist { .. }
-        | Predicate::NoRecord
-        | Predicate::All { .. } => Err(Error::Invalid("not a predicate that narrows")),
+        _ => Err(Error::Invalid("not a predicate that narrows")),
     }
 }
 
-/// The songs every one of the predicates holds of. `None` when there are no
-/// predicates.
-pub(super) fn songs_of(
+pub(super) fn text_members(
     connection: &Connection,
-    predicates: &[Predicate],
-    now_ms: i64,
-) -> Result<Option<HashSet<i64>>, Error> {
-    let mut held: Option<HashSet<i64>> = None;
-    for predicate in predicates {
-        let next = songs(connection, predicate, now_ms)?
-            .into_iter()
-            .map(|(song, _)| song);
-        held = Some(match held {
-            Some(before) => next.filter(|song| before.contains(song)).collect(),
-            None => next.collect(),
-        });
+    kind: ListKind,
+    needle: &str,
+) -> Result<HashSet<i64>, Error> {
+    if kind == ListKind::Songs && needle.chars().count() >= 3 {
+        let phrase = format!("\"{}\"", needle.replace('"', "\"\""));
+        return keys(
+            connection,
+            "SELECT rowid FROM search_text WHERE search_text MATCH ?1",
+            &[&phrase],
+        );
     }
-    Ok(held)
-}
-
-/// What a record is told by, to a predicate about it.
-pub(super) struct Record<'a> {
-    /// Its release group.
-    pub(super) group: i64,
-    /// The release its tile shows.
-    pub(super) shown: i64,
-    /// Every release the tile stands for.
-    pub(super) releases: &'a [i64],
-    /// Its kind, as stored.
-    pub(super) kind: Option<&'a str>,
-    /// When it came into the library.
-    pub(super) added: Option<i64>,
-}
-
-/// One predicate worked out, to ask of each record.
-pub(super) enum Records {
-    /// Any of its releases is one of these.
-    Any(HashSet<i64>),
-    /// The release shown is one of these.
-    Shown(HashSet<i64>),
-    /// Its group or any of its releases is one of these.
-    Set(HashSet<i64>, HashSet<i64>),
-    /// It is of this kind.
-    Kind(&'static str),
-    /// It came within `[since, until]`.
-    Added(i64, i64),
-}
-
-impl Records {
-    pub(super) fn of(
-        connection: &Connection,
-        predicate: &Predicate,
-        now_ms: i64,
-    ) -> Result<Self, Error> {
-        Ok(match predicate {
-            Predicate::OfKind { kind } => Self::Kind(kind_name(*kind)),
-            Predicate::AddedWithin { days } => Self::Added(since(now_ms, *days), now_ms),
-            Predicate::Albums { albums } => {
-                let (groups, releases) = album_keys(connection, albums)?;
-                Self::Set(
-                    serde_json::from_str(&groups)?,
-                    serde_json::from_str(&releases)?,
-                )
-            }
-            Predicate::Artists { artist_ids } => {
-                let keys = keys_json(connection, "artist", artist_ids.iter().map(|&id| id.into()))?;
-                let sql =
-                    format!("SELECT id FROM release WHERE display_artist_credit_id IN ({CREDITS})");
-                Self::Shown(
-                    connection
-                        .prepare(&sql)?
-                        .query_map([keys], |row| row.get(0))?
-                        .collect::<Result<_, _>>()?,
-                )
-            }
-            _ => Self::Any(
-                songs(connection, predicate, now_ms)?
-                    .into_iter()
-                    .filter_map(|(_, release)| release)
-                    .collect(),
-            ),
-        })
-    }
-
-    pub(super) fn holds(&self, record: &Record<'_>) -> bool {
-        match self {
-            Self::Any(releases) => record.releases.iter().any(|one| releases.contains(one)),
-            Self::Shown(releases) => releases.contains(&record.shown),
-            Self::Set(groups, releases) => {
-                groups.contains(&record.group)
-                    || record.releases.iter().any(|one| releases.contains(one))
-            }
-            Self::Kind(kind) => record.kind == Some(kind),
-            Self::Added(since, until) => {
-                record.added.is_some_and(|at| at >= *since && at <= *until)
-            }
+    let sql = match kind {
+        ListKind::Artists => {
+            "SELECT id, display_name, display_sort_name FROM artist WHERE listed = 1"
         }
-    }
-}
-
-/// How many plays of each canonical recording count.
-pub(super) fn plays(connection: &Connection) -> Result<HashMap<i64, u64>, Error> {
-    // Never sort from plays a rebuild has half derived.
-    ritornel_store::HistorySnapshotToken::take(connection)?;
-    let mut statement = connection.prepare(
-        "SELECT recording_id, plays FROM listener_recording_state
-         WHERE listener_id = (SELECT min(id) FROM listener) AND plays > 0",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get(0)?,
-            u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-        ))
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
-/// The recordings with plays on each release.
-pub(super) fn played_on(
-    connection: &Connection,
-    plays: &HashMap<i64, u64>,
-) -> Result<HashMap<i64, Vec<i64>>, Error> {
-    let mut on: HashMap<i64, Vec<i64>> = HashMap::new();
-    let mut statement = connection.prepare(
-        "SELECT DISTINCT ta.release_id, coalesce(sr.successor_id, ta.recording_id)
-         FROM track ta
-         LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
-         WHERE ta.release_id IS NOT NULL
-           AND ta.filed_title IS NOT NULL",
-    )?;
+        ListKind::Albums => {
+            "SELECT r.tile_key, r.display_title, ac.display_text
+             FROM release r LEFT JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
+             WHERE r.listed = 1"
+        }
+        ListKind::Songs => "SELECT rowid, title, artist, album FROM search_text",
+    };
+    let mut found = HashSet::new();
+    let mut statement = connection.prepare_cached(sql)?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let recording: i64 = row.get(1)?;
-        if plays.contains_key(&recording) {
-            on.entry(row.get(0)?).or_default().push(recording);
+        for col in 1..row.as_ref().column_count() {
+            if row
+                .get::<_, Option<String>>(col)?
+                .is_some_and(|s| super::fold::matches(&s, needle))
+            {
+                found.insert(row.get(0)?);
+                break;
+            }
         }
     }
-    Ok(on)
+    Ok(found)
 }

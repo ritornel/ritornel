@@ -30,9 +30,7 @@ pub(super) fn artist(
 
 /// What a release group is, as an album's page needs it.
 struct Group {
-    key: i64,
     public_id: Id,
-    display: Option<i64>,
     primary: Option<String>,
     marks: Option<String>,
 }
@@ -40,31 +38,29 @@ struct Group {
 fn group(connection: &Connection, key: i64) -> Result<Option<Group>, Error> {
     Ok(connection
         .query_row(
-            "SELECT id, display_release_id, display_primary_type, display_secondary_types_json,
-                    public_uuid
+            "SELECT public_uuid, display_primary_type, display_secondary_types_json
              FROM release_group WHERE id = ?1",
             [key],
             |row| {
                 Ok(Group {
-                    key: row.get(0)?,
-                    display: row.get(1)?,
-                    primary: row.get(2)?,
-                    marks: row.get(3)?,
-                    public_id: Id::from_bytes(row.get(4)?),
+                    primary: row.get(1)?,
+                    marks: row.get(2)?,
+                    public_id: Id::from_bytes(row.get(0)?),
                 })
             },
         )
         .optional()?)
 }
 
-/// A release of a group: its key, its ID, its title and its year.
-type Version = (i64, Id, Option<String>, Option<i64>);
+/// A live version with its public metadata and whether the group tile shows it.
+type Version = (i64, Id, Option<String>, Option<i64>, bool);
 
 /// The live releases of a group, oldest first: by year, those with none
 /// last, then by when they came into the catalogue.
 fn versions(connection: &Connection, group: i64) -> Result<Vec<Version>, Error> {
     let mut statement = connection.prepare(
-        "SELECT id, public_uuid, display_title, display_year FROM release
+        "SELECT id, public_uuid, display_title, display_year, listed = 1 AND tile_key = ?1
+         FROM release
          WHERE release_group_id = ?1 AND tile_key IS NOT NULL
          ORDER BY display_year IS NULL, display_year, id",
     )?;
@@ -76,6 +72,7 @@ fn versions(connection: &Connection, group: i64) -> Result<Vec<Version>, Error> 
             Id::from_bytes(row.get(1)?),
             row.get(2)?,
             row.get(3)?,
+            row.get(4)?,
         ));
     }
     Ok(found)
@@ -91,17 +88,9 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
             let Some(key) = super::canonical_id(connection, "release_group", id.into())? else {
                 return Ok(None);
             };
-            let Some(group) = group(connection, key)? else {
+            let Some(&shown) = super::listed_releases(connection, &[key])?.get(&key) else {
                 return Ok(None);
             };
-            let live = versions(connection, key)?;
-            // The release the group is set to show if it is live, or else
-            // its oldest, as the Albums list chooses.
-            let shown = group
-                .display
-                .filter(|display| live.iter().any(|(id, ..)| id == display))
-                .or_else(|| live.iter().map(|(id, ..)| *id).min());
-            let Some(shown) = shown else { return Ok(None) };
             (key, shown)
         }
         AlbumRef::Release { id } => {
@@ -127,7 +116,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
     };
     // The tile, as the Albums list would draw it.
     let tile_key = match album {
-        AlbumRef::ReleaseGroup { .. } => group.key,
+        AlbumRef::ReleaseGroup { .. } => group_key,
         AlbumRef::Release { .. } => -release_key,
     };
     let Some(mut tile) = rows::albums(connection, &[tile_key])?.pop().flatten() else {
@@ -165,7 +154,7 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
         .collect();
 
     // The other versions, each with how many tracks and its best copy.
-    let live = versions(connection, group.key)?;
+    let live = versions(connection, group_key)?;
     let others: Vec<i64> = live
         .iter()
         .map(|(key, ..)| *key)
@@ -184,20 +173,16 @@ pub(super) fn album(connection: &Connection, album: AlbumRef) -> Result<Option<A
         },
     )?;
     let qualities = rows::qualities(connection, &release_of)?;
-    let shown_by_group = group
-        .display
-        .filter(|display| live.iter().any(|(id, ..)| id == display))
-        .or_else(|| live.iter().map(|(id, ..)| *id).min());
     let versions = live
         .into_iter()
         .filter(|(key, ..)| *key != release_key)
-        .map(|(key, id, title, year)| AlbumVersion {
+        .map(|(key, id, title, year, shown)| AlbumVersion {
             release_id: id.into(),
             title,
             year,
             track_count: counts.get(&key).map_or(0, |(count, _)| *count),
             quality: qualities.get(&key).cloned(),
-            shown: shown_by_group == Some(key),
+            shown,
         })
         .collect();
 

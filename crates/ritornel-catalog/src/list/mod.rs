@@ -6,17 +6,15 @@
 //! read the rows in the same snapshot transaction, and stamp `catalogRevision`
 //! from `projected_catalog_revision`.
 //!
-//! The order is worked out here and not in SQL, because it is the order a
-//! person files things in (`fold`), which SQLite's collations do not know:
-//! a leading article set aside, accents and case ignored, names that start
-//! with no letter after Z.
+//! Indexed SQL orders rows by their stored filing keys. Filters restrict membership
+//! in that same order for list pages, sections, playback and locating.
 
 pub mod discography;
 pub mod fold;
 mod narrow;
 mod open;
 #[cfg(feature = "test-helpers")]
-pub use open::{HOT_LIST_QUERIES, by_name_for_tests};
+pub use open::HOT_LIST_QUERIES;
 mod pages;
 mod rows;
 mod search;
@@ -377,11 +375,7 @@ pub fn row_tracks(
             on.entry(release).or_default().push((track, Some(release)));
         }
     }
-    let releases = open::releases(connection, None)?;
-    let shown: HashMap<i64, i64> = open::tiles(&releases)
-        .into_iter()
-        .filter_map(|tile| Some((tile.key, releases.get(tile.shown)?.id)))
-        .collect();
+    let shown = listed_releases(connection, &ids)?;
     Ok(ids
         .into_iter()
         .map(|key| {
@@ -392,6 +386,21 @@ pub fn row_tracks(
                 .unwrap_or_default()
         })
         .collect())
+}
+
+/// The release shown by each listed tile key.
+fn listed_releases(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, i64>, Error> {
+    let mut shown = HashMap::new();
+    for_each_in(
+        connection,
+        "SELECT tile_key, id FROM release WHERE tile_key IN ({}) AND listed = 1",
+        keys,
+        |row| {
+            shown.insert(row.get(0)?, row.get(1)?);
+            Ok(())
+        },
+    )?;
+    Ok(shown)
 }
 
 /// The Albums tiles of these release groups, in the same order, read on a
@@ -502,7 +511,6 @@ mod tests {
                     plain_title, filed_artist, listed, plays, rev)
                  VALUES (21, randomblob(16), 20, 20, 'Album A', 'album a', 'artist', 1, 0, 1),
                         (23, randomblob(16), 22, 22, 'Album B', 'album b', 'artist', 1, 0, 1);
-                 UPDATE release_group SET display_release_id = id + 1 WHERE id IN (20, 22);
                  INSERT INTO track
                    (id, public_uuid, recording_id, release_id, display_title,
                     filed_title, listed, plays, rev)
