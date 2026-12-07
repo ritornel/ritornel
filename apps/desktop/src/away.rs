@@ -57,7 +57,7 @@ fn away_of(hub: Option<&HubStatus>) -> Option<Away> {
     let hub = hub?;
     (hub.answers == Some(false)).then(|| Away {
         hub: hub.name.clone(),
-        since_ms: hub.since_ms.unwrap_or(0),
+        since_ms: hub.since_at_ms.unwrap_or(0),
     })
 }
 
@@ -170,7 +170,7 @@ mod tests {
             routes: Vec::new(),
             linked_at_ms: 0,
             answers: Some(answers),
-            since_ms: Some(since_ms),
+            since_at_ms: Some(since_ms),
             route: None,
             problem: None,
         }

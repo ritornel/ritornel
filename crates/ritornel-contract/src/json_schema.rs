@@ -22,13 +22,33 @@ use serde_json::{Map, Value, json};
 use crate::methods::{Method, MethodKind, MethodVisitor, OnSatellite, visit_methods};
 use crate::typescript::{CAPABILITIES, ROUTES, committed_is};
 use crate::{
-    ART_SIZES, CONTRACT_VERSION, EVENT_METHOD, Event, FILTER_VERSION, LinkGranted, LinkRequest,
+    CONTRACT_VERSION, EVENT_METHOD, Event, FILTER_VERSION, IMAGE_SIZES, LinkGranted, LinkRequest,
     MAX_CLIENT_TEXT, MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NONCE_PARAM, Permission,
     PublicDescriptor, Receipt, RpcError, SocketTicket, TICKET_PARAM, TokenRole, Topic, route,
 };
 
 #[path = "tests/source_audit.rs"]
 mod source_audit;
+
+#[path = "tests/wire_rules.rs"]
+mod wire_rules;
+
+#[path = "tests/stored_at_rest.rs"]
+mod stored_at_rest;
+
+/// Types that a call's params read strictly, though serde reads them
+/// tolerantly elsewhere, as from a stored row.
+const STRICT_WITHIN_PARAMS: &[&str] = &[
+    "AlbumRef",
+    "Filter",
+    "HandoffEntry",
+    "HandoffSnapshot",
+    "PlayContext",
+    "Predicate",
+    "Query",
+    "Sort",
+    "SyncRuleSpec",
+];
 
 /// The file, from the repository root.
 const FILE: &str = "contract/contract.json";
@@ -246,20 +266,7 @@ pub(super) fn document(backwards: bool) -> Value {
         .collect();
 
     let mut input = sides.to_server.take_definitions(true);
-    deny_unknown_on_to_server(
-        &mut input,
-        &[
-            "AlbumRef",
-            "Filter",
-            "HandoffEntry",
-            "HandoffSnapshot",
-            "PlayContext",
-            "Predicate",
-            "Query",
-            "Sort",
-            "SyncRuleSpec",
-        ],
-    );
+    deny_unknown_on_to_server(&mut input, STRICT_WITHIN_PARAMS);
     in_name_order(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": DESCRIPTION,
@@ -273,7 +280,7 @@ pub(super) fn document(backwards: bool) -> Value {
         "capabilityInfo": capability_info,
         "eventMethod": EVENT_METHOD,
         "maxClientText": MAX_CLIENT_TEXT,
-        "artSizes": ART_SIZES,
+        "imageSizes": IMAGE_SIZES,
         "filterVersion": FILTER_VERSION,
         "permissions": names(Permission::ALL),
         "tokenRoles": token_roles,
@@ -380,8 +387,8 @@ fn the_rows_follow_the_method_table_and_the_topics() {
         })
     );
     assert_eq!(methods["albums.list"]["onSatellite"], "forward");
-    assert_eq!(methods["link.snapshot"]["onSatellite"], "local");
-    assert_eq!(methods["link.snapshot"]["linkOnly"], true);
+    assert_eq!(methods["link.tracks"]["onSatellite"], "local");
+    assert_eq!(methods["link.tracks"]["linkOnly"], true);
     let topics: Vec<_> = document["topics"].as_object().unwrap().keys().collect();
     let mut all: Vec<_> = Topic::ALL.iter().map(|topic| topic.as_str()).collect();
     all.sort_unstable();
@@ -429,7 +436,7 @@ fn each_direction_is_the_type_as_serde_has_it_that_way() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|variant| &variant["properties"]["outcome"]["const"])
+        .map(|variant| &variant["properties"]["type"]["const"])
         .collect();
     assert_eq!(outcomes, ["encoded", "passed_through", "blocked", "failed"]);
 }

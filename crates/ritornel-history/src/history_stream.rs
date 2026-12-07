@@ -185,7 +185,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     }
     let Some(&start) = first.iter().min() else {
         return Ok(HistoryStream {
-            from: None,
+            from_month: None,
             months: 0,
             total: Vec::new(),
             layers: Vec::new(),
@@ -248,7 +248,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
         })
         .collect();
     Ok(HistoryStream {
-        from: Some(format!(
+        from_month: Some(format!(
             "{:04}-{:02}",
             start.div_euclid(12),
             start.rem_euclid(12) + 1

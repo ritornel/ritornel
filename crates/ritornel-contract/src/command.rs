@@ -138,7 +138,7 @@ impl_command_result!(
 /// The params of `library.create`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LibraryCreateParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,

@@ -428,7 +428,7 @@ fn compute(
         attention.push(DeviceAttentionReason {
             reason: DeviceAttentionCode::LogTooLong,
             level: DeviceAttentionLevel::NeedsYou,
-            since_ms: None,
+            since_at_ms: None,
         });
     }
     let fingerprint = preview_fingerprint(&plan, &target, basis.state, unread);
@@ -584,7 +584,7 @@ fn plan_attention(
     let ask = |reason: DeviceAttentionCode| DeviceAttentionReason {
         reason,
         level: DeviceAttentionLevel::NeedsYou,
-        since_ms: None,
+        since_at_ms: None,
     };
     let mut reasons: Vec<_> = breakers(plan, &inputs.settings.room)
         .into_iter()
@@ -716,8 +716,12 @@ fn offered(plays: &[&str]) -> Vec<DeviceFormat> {
     }
     if plays.contains(&"mp3") {
         targets.extend(
-            [wire::Mp3::Cbr(320), wire::Mp3::V0, wire::Mp3::V2]
-                .map(|mode| DeviceLossyTarget::Mp3 { mode }),
+            [
+                wire::Mp3::Cbr { bitrate_kbps: 320 },
+                wire::Mp3::V0,
+                wire::Mp3::V2,
+            ]
+            .map(|mode| DeviceLossyTarget::Mp3 { mode }),
         );
     }
     formats.extend(

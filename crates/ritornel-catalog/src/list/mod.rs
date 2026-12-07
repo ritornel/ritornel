@@ -26,9 +26,8 @@ use std::fmt;
 
 use ritornel_contract::{
     AlbumLocateTarget, AlbumPage, AlbumRef, AlbumTile, AlbumsLocateParams, ArtistLocateTarget,
-    ArtistRow, ArtistsLocateParams, Filter, Id, LinkTotalsSince, LinkTotalsSinceParams, ListKind,
-    ListParams, Located, Page, Query, QueryCollection, Section, SongRow, SortKey, TrackId,
-    TrackLocateTarget, TracksLocateParams,
+    ArtistRow, ArtistsLocateParams, Filter, Id, ListKind, ListParams, Located, Page, Query,
+    QueryCollection, Section, SongRow, SortKey, TrackId, TrackLocateTarget, TracksLocateParams,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -113,7 +112,7 @@ impl Catalog {
             params.sort,
         )?;
         let include_sections = params.include_sections.unwrap_or(false);
-        let now_ms = params.as_of_ms.unwrap_or_else(|| self.now_ms());
+        let now_ms = params.as_of_at_ms.unwrap_or_else(|| self.now_ms());
         self.read_snapshot(move |connection| {
             let resolved = open::resolve(
                 connection,
@@ -185,7 +184,7 @@ impl Catalog {
         };
         self.locate_in(
             ListKind::Artists,
-            (&p.text, &p.filter, p.sort, p.as_of_ms),
+            (&p.text, &p.filter, p.sort, p.as_of_at_ms),
             target,
         )
     }
@@ -201,7 +200,7 @@ impl Catalog {
         };
         self.locate_in(
             ListKind::Albums,
-            (&p.text, &p.filter, p.sort, p.as_of_ms),
+            (&p.text, &p.filter, p.sort, p.as_of_at_ms),
             target,
         )
     }
@@ -217,7 +216,7 @@ impl Catalog {
         };
         self.locate_in(
             ListKind::Songs,
-            (&p.text, &p.filter, p.sort, p.as_of_ms),
+            (&p.text, &p.filter, p.sort, p.as_of_at_ms),
             target,
         )
     }
@@ -274,26 +273,6 @@ impl Catalog {
         })
         .map_err(ListError::Engine)?
         .map_err(ListError::NotFound)
-    }
-
-    /// Reads one chunk of recording and album totals updated after
-    /// `params.since_revision`.
-    pub fn totals_since_page(
-        &self,
-        params: &LinkTotalsSinceParams,
-    ) -> Result<LinkTotalsSince, Error> {
-        let params = params.clone();
-        self.read_snapshot(move |connection| ritornel_store::read_totals_since(connection, &params))
-    }
-
-    /// Reads recording and album totals updated after `since_revision`.
-    #[cfg(feature = "test-helpers")]
-    pub fn totals_since(&self, since_revision: u64) -> Result<LinkTotalsSince, Error> {
-        self.totals_since_page(&LinkTotalsSinceParams {
-            since_revision,
-            cursor: None,
-            limit: None,
-        })
     }
 
     /// Validates that `query` is well-formed for `kind`.
@@ -485,16 +464,14 @@ where
 #[cfg(test)]
 mod tests {
     use ritornel_contract::{ListKind, Query, Sort, SortKey};
-    use ritornel_store::{
-        REPLICA_SCHEMA, ReplicaAlbumTotal, ReplicaRecordingState, sync_replica_totals,
-    };
+    use ritornel_store::REPLICA_SCHEMA;
     use rusqlite::Connection;
 
     use super::{open, rows};
 
     #[test]
-    fn sync_replica_totals_ignores_secondary_listener_for_sort_and_rows() {
-        let mut replica = Connection::open_in_memory().unwrap();
+    fn secondary_listener_is_ignored_for_sort_and_rows() {
+        let replica = Connection::open_in_memory().unwrap();
         replica.execute_batch(REPLICA_SCHEMA).unwrap();
         replica
             .execute_batch(
@@ -531,34 +508,25 @@ mod tests {
             )
             .unwrap();
 
-        let rec = |listener_id, recording_id, plays| ReplicaRecordingState {
-            listener_id,
-            recording_id,
-            plays,
-            last_played_at_ms: None,
-            last_played_date_ymd: None,
-            rating: None,
-            loved_sources: 0,
-            updated_at_revision: 12,
-            rev: 12,
-        };
-        let alb = |listener_id, tile_key, plays| ReplicaAlbumTotal {
-            listener_id,
-            tile_key,
-            plays,
-            last_played_at_ms: None,
-            last_played_date_ymd: None,
-            updated_at_revision: 12,
-            rev: 12,
-        };
-        // Listener 1 (active: min(id) = 1) has 9 > 5; listener 2 has reversed 1 < 20.
-        sync_replica_totals(
-            &mut replica,
-            12,
-            &[rec(1, 10, 9), rec(1, 11, 5), rec(2, 10, 1), rec(2, 11, 20)],
-            &[alb(1, 20, 9), alb(1, 22, 5), alb(2, 20, 1), alb(2, 22, 20)],
-        )
-        .unwrap();
+        // What a hub's projection writes for the first listener (min(id) = 1):
+        // 9 > 5. The second listener's reversed 1 < 20 must not leak into the
+        // sort or the rows.
+        replica
+            .execute_batch(
+                "INSERT INTO listener_recording_state
+                   (listener_id, recording_id, plays, loved_sources, updated_at_revision, rev)
+                 VALUES (1, 10, 9, 0, 12, 12), (1, 11, 5, 0, 12, 12),
+                        (2, 10, 1, 0, 12, 12), (2, 11, 20, 0, 12, 12);
+                 INSERT INTO album_play_totals
+                   (listener_id, tile_key, plays, updated_at_revision, rev)
+                 VALUES (1, 20, 9, 12, 12), (1, 22, 5, 12, 12),
+                        (2, 20, 1, 12, 12), (2, 22, 20, 12, 12);
+                 UPDATE track SET plays = 9 WHERE id = 30;
+                 UPDATE track SET plays = 5 WHERE id = 31;
+                 UPDATE release SET plays = 9 WHERE id = 21;
+                 UPDATE release SET plays = 5 WHERE id = 23;",
+            )
+            .unwrap();
 
         let q = Query {
             sort: Some(vec![Sort {

@@ -465,7 +465,7 @@ impl Core {
             m.to.into(),
             LinkHandoffParams::Load {
                 movement: m,
-                attempt: attempt.into(),
+                handoff_id: attempt.into(),
                 snapshot: Some(snapshot),
             },
             load_wait,
@@ -515,7 +515,7 @@ impl Core {
         let m = journal.movement;
         let check = LinkHandoffParams::Load {
             movement: m,
-            attempt: journal.attempt.into(),
+            handoff_id: journal.attempt.into(),
             snapshot: None,
         };
         match self.handoff_step(m.to.into(), check, within)? {

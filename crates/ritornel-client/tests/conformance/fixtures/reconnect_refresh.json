@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 17,
+  "contractVersion": 18,
   "name": "reconnect_refresh",
   "description": "Two real ritornel-server sessions proving missed mutations during disconnect are recovered via snapshot refresh on reconnect.",
   "sessions": [
@@ -13,9 +13,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 17,
+              "contractVersion": 18,
               "kind": "cli",
-              "minContractVersion": 17,
+              "minContractVersion": 18,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -27,7 +27,16 @@
             "id": 1,
             "jsonrpc": "2.0",
             "result": {
-              "artSizes": [
+              "capabilities": [
+                "link",
+                "players",
+                "devices",
+                "playback",
+                "curation.lookup",
+                "lastfm"
+              ],
+              "contractVersion": 18,
+              "imageSizes": [
                 64,
                 96,
                 128,
@@ -38,18 +47,6 @@
                 768,
                 1024
               ],
-              "capabilities": [
-                "events.servers",
-                "events.library",
-                "media.art",
-                "link",
-                "players",
-                "devices",
-                "playback",
-                "curation.lookup",
-                "lastfm"
-              ],
-              "contractVersion": 17,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxPageRows": 500
@@ -105,7 +102,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 17,
+              "minContractVersion": 18,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",
@@ -147,9 +144,6 @@
             "result": {
               "server": {
                 "capabilities": [
-                  "events.servers",
-                  "events.library",
-                  "media.art",
                   "link",
                   "players",
                   "devices",
@@ -245,9 +239,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 17,
+              "contractVersion": 18,
               "kind": "cli",
-              "minContractVersion": 17,
+              "minContractVersion": 18,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -259,7 +253,16 @@
             "id": 1,
             "jsonrpc": "2.0",
             "result": {
-              "artSizes": [
+              "capabilities": [
+                "link",
+                "players",
+                "devices",
+                "playback",
+                "curation.lookup",
+                "lastfm"
+              ],
+              "contractVersion": 18,
+              "imageSizes": [
                 64,
                 96,
                 128,
@@ -270,18 +273,6 @@
                 768,
                 1024
               ],
-              "capabilities": [
-                "events.servers",
-                "events.library",
-                "media.art",
-                "link",
-                "players",
-                "devices",
-                "playback",
-                "curation.lookup",
-                "lastfm"
-              ],
-              "contractVersion": 17,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxPageRows": 500
@@ -337,7 +328,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 17,
+              "minContractVersion": 18,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",
@@ -379,9 +370,6 @@
             "result": {
               "server": {
                 "capabilities": [
-                  "events.servers",
-                  "events.library",
-                  "media.art",
                   "link",
                   "players",
                   "devices",

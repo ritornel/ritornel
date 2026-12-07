@@ -353,9 +353,9 @@ fn records_hash(streams: &[Stream]) -> Vec<u8> {
     // own, so that the same archive has the same hash whatever is stored.
     let mut order: Vec<SpotifyStream> = streams.iter().map(|stream| kept(&stream.record)).collect();
     order.sort_by(|a, b| {
-        (a.ended_at, a.ms_played, &a.track_uri, repeat_order(a)).cmp(&(
-            b.ended_at,
-            b.ms_played,
+        (a.ended_at_ms, a.played_ms, &a.track_uri, repeat_order(a)).cmp(&(
+            b.ended_at_ms,
+            b.played_ms,
             &b.track_uri,
             repeat_order(b),
         ))
@@ -496,7 +496,7 @@ fn apply_in(
                 stream.key,
                 item,
                 listener,
-                r.ended_at,
+                r.ended_at_ms,
                 write.now_ms(),
                 ritornel_domain::history::stream_start_ms(r),
                 write.rev(),

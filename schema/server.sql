@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  b0ae8f1e6e5fbaf0a93695f862a1f171fbff9360d1b7b2eb7809331fe3664fff
+--   0001_initial  49834004e21df3cf0142cc8f7299edabf2341474d19244e26dbeec759714cf14
 
 CREATE TABLE schema_migration (
   version       INTEGER PRIMARY KEY,
@@ -50,7 +50,7 @@ CREATE TABLE session (
   label                   TEXT NOT NULL,
   is_local_owner          INTEGER NOT NULL DEFAULT 0 CHECK (is_local_owner IN (0, 1)),
   role                    TEXT CHECK (
-    role IS NULL OR role IN ('owner', 'personal', 'player', 'satellite', 'guest', 'monitor')
+    role IS NULL OR role IN ('owner', 'personal', 'satellite', 'guest', 'monitor')
   ),
   permissions_json        TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(permissions_json)),
   secret_token_hash       BLOB NOT NULL UNIQUE CHECK (length(secret_token_hash) = 32),

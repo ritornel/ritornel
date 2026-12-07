@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn unsent_player_events_coalesce_and_unsubscribe_within_one_player_only() {
         use ritornel_contract::QueueEvent;
-        let session = Session::new(1, SessionGrant::for_role(TokenRole::Player));
+        let session = Session::new(1, SessionGrant::for_role(TokenRole::Satellite));
         let remote = Some(Id::from_bytes([5; 16]));
         let another = Some(Id::from_bytes([6; 16]));
         for player in [None, remote, another] {

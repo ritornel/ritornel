@@ -41,7 +41,7 @@ fn date(yyyymmdd: i64) -> String {
 fn play(row: PlayRow) -> Play {
     Play {
         play_id: row.play_id.into(),
-        at: row.at_ms,
+        played_at_ms: row.at_ms,
         local_date: row.local_date.map(date),
         local_hour: row.local_hour.and_then(|hour| u32::try_from(hour).ok()),
         zone: row.zone,
@@ -56,7 +56,7 @@ fn play(row: PlayRow) -> Play {
             artist: row.artist,
             album: row.album,
         },
-        ms_played: row.ms_played.map(unsigned),
+        played_ms: row.ms_played.map(unsigned),
         duration_ms: row.track_duration_ms.map(unsigned),
         outcome: match row.outcome.as_str() {
             "listened" => PlayOutcome::Listened,
@@ -71,13 +71,13 @@ fn play(row: PlayRow) -> Play {
             .into_iter()
             .map(|listen| PlayedListen {
                 observation_id: listen.listen_id.into(),
-                started_at: listen.started_at_ms,
-                ended_at: listen.ended_at_ms,
+                started_at_ms: listen.started_at_ms,
+                ended_at_ms: listen.ended_at_ms,
                 start_reason: listen.start_reason,
                 end_reason: listen.end_reason,
                 start_position_ms: unsigned(listen.start_position_ms),
                 end_position_ms: unsigned(listen.end_position_ms),
-                ms_played: unsigned(listen.ms_played),
+                played_ms: unsigned(listen.ms_played),
                 continues: listen.continues.map(Into::into),
                 zone: listen.zone,
             })
@@ -131,7 +131,7 @@ impl Core {
     ) -> Result<RecentPlays, RpcError> {
         let limit = params.limit.unwrap_or(20).clamp(1, MAX_PLAYS);
         let after = params.before.map(|cursor| ritornel_engine::PlayCursor {
-            at_ms: cursor.at,
+            at_ms: cursor.played_at_ms,
             play_id: cursor.play_id.into(),
         });
         // Counted before the plays are read: a delivery commits to the
@@ -148,7 +148,7 @@ impl Core {
         let next = plays.last().filter(|_| full).map(|last| {
             let cursor = last.cursor();
             PlayCursor {
-                at: cursor.at_ms,
+                played_at_ms: cursor.at_ms,
                 play_id: cursor.play_id.into(),
             }
         });
@@ -335,8 +335,8 @@ impl Core {
                 .periods
                 .into_iter()
                 .map(|period| TimeZonePeriod {
-                    from: period.from_ms.and_then(|at| day_of(at, &period.zone)),
-                    until: period.to_ms.and_then(|at| day_of(at, &period.zone)),
+                    from_date: period.from_ms.and_then(|at| day_of(at, &period.zone)),
+                    until_date: period.to_ms.and_then(|at| day_of(at, &period.zone)),
                     zone: period.zone,
                 })
                 .collect(),
@@ -370,8 +370,8 @@ impl Core {
             };
             periods.push(ZonePeriodRow {
                 zone: period.zone.clone(),
-                from_ms: bound(&period.from)?,
-                to_ms: bound(&period.until)?,
+                from_ms: bound(&period.from_date)?,
+                to_ms: bound(&period.until_date)?,
             });
         }
         let key = params.command_id;
@@ -418,13 +418,13 @@ impl Core {
             artist: found.artist,
             album: found.album,
             plays: unsigned(found.plays),
-            last_played: found.last_played_ms,
+            last_played_at_ms: found.last_played_ms,
             loves: found
                 .loves
                 .into_iter()
                 .map(|love| TrackLove {
                     by: love.by,
-                    at: love.at_ms,
+                    loved_at_ms: love.at_ms,
                 })
                 .collect(),
         })

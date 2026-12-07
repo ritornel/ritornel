@@ -25,7 +25,7 @@ fn read(predicate: serde_json::Value) -> Predicate {
 
 #[test]
 fn earlier_by_artist_rule_reads() {
-    let predicate = read(json!({ "is": "by_artist", "artistId": ARTIST }));
+    let predicate = read(json!({ "type": "by_artist", "artistId": ARTIST }));
     assert_eq!(
         predicate,
         Predicate::ByArtist {
@@ -36,7 +36,7 @@ fn earlier_by_artist_rule_reads() {
 
 #[test]
 fn earlier_tracks_rule_reads_appearance_ids() {
-    let predicate = read(json!({ "is": "tracks", "appearanceIds": [TRACK] }));
+    let predicate = read(json!({ "type": "tracks", "appearanceIds": [TRACK] }));
     assert_eq!(
         predicate,
         Predicate::Tracks {
@@ -47,9 +47,9 @@ fn earlier_tracks_rule_reads_appearance_ids() {
 
 #[test]
 fn earlier_nested_artists_and_albums_rule_reads() {
-    let predicate = read(json!({ "is": "all", "of": [
-        { "is": "artists", "artistIds": [ARTIST] },
-        { "is": "albums", "albums": [
+    let predicate = read(json!({ "type": "all", "of": [
+        { "type": "artists", "artistIds": [ARTIST] },
+        { "type": "albums", "albums": [
             { "type": "release_group", "id": ARTIST },
             { "type": "release", "id": TRACK },
         ] },
@@ -99,8 +99,8 @@ fn new_rule_is_stored_bare() {
     assert_eq!(
         stored["query"]["filter"]["where"]["of"],
         json!([
-            { "is": "by_artist", "artistId": ARTIST },
-            { "is": "tracks", "appearanceIds": [TRACK] },
+            { "type": "by_artist", "artistId": ARTIST },
+            { "type": "tracks", "appearanceIds": [TRACK] },
         ])
     );
     assert_eq!(SavedQuery::read(&stored.to_string()).unwrap(), saved);

@@ -543,7 +543,7 @@ fn db_summary(
         schema_version,
         file_bytes: file_sizes.map(|(main, _)| main),
         wal_bytes: file_sizes.map(|(_, wal)| wal),
-        page_size: unsigned(page_size),
+        page_size_bytes: unsigned(page_size),
         page_count: unsigned(page_count),
         freelist_count: unsigned(freelist_count),
         migrations,
@@ -639,7 +639,7 @@ impl ServerStore {
             )?
             .into_iter()
             .map(|row| InspectedOutboxItem {
-                id: row.id,
+                row_id: row.id,
                 kind: "history.ingest".to_owned(),
                 dedupe_key: format_key(&row.listen_uuid),
                 attempts: unsigned_u32(row.attempts),

@@ -89,7 +89,7 @@ impl DevicesPage {
         for row in &music.rows {
             match row {
                 DeviceMusicRow::Group(group) => {
-                    let expanded = open.music.expanded.contains(&group.group_id);
+                    let expanded = open.music.expanded.contains(&group.group_key);
                     list = list.child(self.music_group(open, detail, group, expanded, cx));
                     if expanded {
                         list = list.children(tracks(music, group));
@@ -134,7 +134,7 @@ impl DevicesPage {
         cx: &Context<Self>,
     ) -> AnyElement {
         let by = open.music.by;
-        let title = group_title(open, detail, by, &group.group_id, group.title.as_deref());
+        let title = group_title(open, detail, by, &group.group_key, group.title.as_deref());
         let sub = group_sub(
             by,
             group.artist.as_deref(),
@@ -145,7 +145,7 @@ impl DevicesPage {
             .pending
             .as_ref()
             .and_then(|pending| words::pending(pending, group.tracks));
-        let id = group.group_id.clone();
+        let id = group.group_key.clone();
         let label = title.clone();
         let row = Row::new(title)
             .lead(self.thumbs.of_group(by, group.image_id.map(Into::into)))
@@ -192,7 +192,7 @@ impl DevicesPage {
             "Not Ritornel’s. A sync leaves them where they are.",
         ));
         for file in files {
-            let at = file.modified_ms.map(|at| when(at, clock));
+            let at = file.modified_at_ms.map(|at| when(at, clock));
             view = view.child(
                 Row::new(file.path.clone())
                     .lead(icon("file", 18., theme::faint()))
@@ -232,7 +232,7 @@ fn title(track: &DeviceMusicTrackRow) -> String {
 
 /// The tracks of an open group, each under its group's title.
 fn tracks(music: &Music, group: &DeviceMusicGroupRow) -> Vec<Div> {
-    let Some(tracks) = music.groups.get(&group.group_id) else {
+    let Some(tracks) = music.groups.get(&group.group_key) else {
         return Vec::new();
     };
     // Where they all wait for the same, the group has said it.

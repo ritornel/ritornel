@@ -45,7 +45,7 @@ fn add(
     match found {
         Ok(Some(failing)) => problems.push(HealthProblem {
             kind,
-            since: failing.since_ms,
+            began_at_ms: failing.since_ms,
             count: failing.count,
             detail: failing.detail,
             dismissable,
@@ -65,7 +65,7 @@ fn add(
 fn unreadable(unread: &[String], since: i64) -> Option<HealthProblem> {
     (!unread.is_empty()).then(|| HealthProblem {
         kind: HealthProblemKind::Unreadable,
-        since,
+        began_at_ms: since,
         count: 1,
         detail: Some(unread.join("; ")),
         dismissable: false,
@@ -223,7 +223,7 @@ impl Core {
             signs.unreadable_since.unwrap_or(now_ms)
         };
         problems.extend(unreadable(&unread, since));
-        problems.sort_by_key(|problem| problem.since);
+        problems.sort_by_key(|problem| problem.began_at_ms);
         // What no one can act on is not a warning: it is said as a note,
         // and does not stop the record.
         let (notes, problems) = problems.into_iter().partition(|problem| {
@@ -309,7 +309,7 @@ mod tests {
             unreadable(&unread, 5),
             Some(HealthProblem {
                 kind: HealthProblemKind::Unreadable,
-                since: 5,
+                began_at_ms: 5,
                 count: 1,
                 detail: Some("disk I/O error".to_owned()),
                 dismissable: false,

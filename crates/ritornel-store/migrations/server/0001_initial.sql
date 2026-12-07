@@ -54,7 +54,7 @@ CREATE TABLE session (
   label                   TEXT NOT NULL,
   is_local_owner          INTEGER NOT NULL DEFAULT 0 CHECK (is_local_owner IN (0, 1)),
   role                    TEXT CHECK (
-    role IS NULL OR role IN ('owner', 'personal', 'player', 'satellite', 'guest', 'monitor')
+    role IS NULL OR role IN ('owner', 'personal', 'satellite', 'guest', 'monitor')
   ),
   permissions_json        TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(permissions_json)),
   secret_token_hash       BLOB NOT NULL UNIQUE CHECK (length(secret_token_hash) = 32),

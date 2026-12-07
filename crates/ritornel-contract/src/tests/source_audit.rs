@@ -115,6 +115,8 @@ struct PatchAndSecretAudit {
     bad_patch_attrs: Vec<String>,
     nested_optionals: Vec<String>,
     raw_secret_fields: Vec<String>,
+    /// Fields named `type` on the wire, the name kept for enum tags.
+    type_fields: Vec<String>,
 }
 
 fn skip_meta_value(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
@@ -325,8 +327,12 @@ impl PatchAndSecretAudit {
                 }
             }
             if serde_type {
+                let wire_names = effective_wire_names(field, rename_all);
+                if wire_names.iter().any(|wire| wire == "type") {
+                    self.type_fields.push(format!("{owner}::{name}"));
+                }
                 let mut candidates = vec![name.trim_start_matches("r#").to_ascii_lowercase()];
-                for wire in effective_wire_names(field, rename_all) {
+                for wire in wire_names {
                     candidates.push(wire.to_ascii_lowercase());
                 }
                 let is_invite_link = candidates.iter().any(|c| c == "link")
@@ -442,6 +448,11 @@ fn exactly_the_patch_fields_have_patch_schemas_and_zero_nested_optionals() {
         "secret wire fields must use SecretString or SecretUrl: {:?}",
         audit.raw_secret_fields
     );
+    assert!(
+        audit.type_fields.is_empty(),
+        "`type` is kept for enum tags, and no field is named it: {:?}",
+        audit.type_fields
+    );
     assert!(!audit.patch_paths.is_empty(), "no Patch<T> fields found");
     let mut annotated = BTreeSet::new();
     patch_paths(&super::document(false), "", &mut annotated);
@@ -461,6 +472,36 @@ fn exactly_the_patch_fields_have_patch_schemas_and_zero_nested_optionals() {
     let mut neg = PatchAndSecretAudit::default();
     neg.visit_file(&bad);
     assert_eq!(neg.bad_patch_attrs, vec!["Bad::icon_key"]);
+
+    // Negative check: a field named `type` on the wire, by its own name or a
+    // rename, in a struct or a variant, is caught too.
+    let typed = syn::parse_file(
+        r#"
+        #[derive(Serialize, Deserialize)]
+        struct Own {
+            r#type: String,
+        }
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Renamed {
+            #[serde(rename = "type")]
+            kind: String,
+            type_name: String,
+        }
+        #[derive(Serialize, Deserialize)]
+        #[serde(tag = "type")]
+        enum Tagged {
+            One { r#type: String },
+        }
+        "#,
+    )
+    .unwrap();
+    let mut neg = PatchAndSecretAudit::default();
+    neg.visit_file(&typed);
+    assert_eq!(
+        neg.type_fields,
+        vec!["Own::r#type", "Renamed::kind", "Tagged::r#type"]
+    );
 }
 
 fn collect_secret_properties(ty_name: &str, node: &Value, found: &mut BTreeSet<(String, String)>) {

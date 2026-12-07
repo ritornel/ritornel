@@ -26,7 +26,7 @@ use ritornel_client::contract::methods::{
     TracksList,
 };
 use ritornel_client::contract::{
-    ART_SIZES, CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Event, HelloParams, Id,
+    CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, Event, HelloParams, IMAGE_SIZES, Id,
     JobCancelParams, JobGetParams, JobState, JobTarget, LibraryCreateParams, LibraryStatus, Limits,
     ListParams, ListSupport, NoParams, OpsConflictsParams, OpsDb, OpsEntityParams, OpsOrder,
     OpsPlayParams, OpsRevisionsParams, OpsTableParams, Permission, PermissionSet, PublicDescriptor,
@@ -83,23 +83,18 @@ fn public_descriptor(running: &Running) -> PublicDescriptor {
         revision: 1,
         contract_version: CONTRACT_VERSION,
         min_contract_version: ritornel_contract::MIN_CONTRACT_VERSION,
-        capabilities: [
-            capability::EVENTS_SERVERS,
-            capability::EVENTS_LIBRARY,
-            capability::MEDIA_ART,
-            capability::LINK,
-        ]
-        .into_iter()
-        // A server built with MusicBrainz can ask it.
-        .chain(cfg!(feature = "musicbrainz").then_some(capability::CURATION_LOOKUP))
-        .map(str::to_owned)
-        .collect(),
+        capabilities: [capability::LINK]
+            .into_iter()
+            // A server built with MusicBrainz can ask it.
+            .chain(cfg!(feature = "musicbrainz").then_some(capability::CURATION_LOOKUP))
+            .map(str::to_owned)
+            .collect(),
         limits: Limits {
             max_message_bytes: 1 << 20,
             max_page_rows: 500,
         },
         lists: ListSupport::all(),
-        art_sizes: ART_SIZES.to_vec(),
+        image_sizes: IMAGE_SIZES.to_vec(),
         public_key: Some(running.server.public_key()),
         proof: None,
     }
@@ -259,9 +254,9 @@ async fn hello_answers_with_the_descriptor(via: Via) {
     assert_eq!(
         fields,
         [
-            "artSizes",
             "capabilities",
             "contractVersion",
+            "imageSizes",
             "limits",
             "lists",
             "minContractVersion",
@@ -706,7 +701,7 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
         (2, 1, 1, 2)
     );
     assert_eq!(
-        (stats.appearances, stats.loose_tracks, stats.needs_review),
+        (stats.tracks, stats.loose_tracks, stats.needs_review),
         (3, 1, 0)
     );
     assert_eq!(

@@ -7,6 +7,7 @@ use ritornel_contract::LinkPlayerEvent;
 use ritornel_contract::{
     ClientKind, ErrorCode, Event, HelloParams, Id, MediaTarget, PlaybackState, PlaybackStatus,
     PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello, RpcError,
+    SetMediaTargetParams,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
@@ -131,7 +132,7 @@ fn row(
         name,
         is_local: local,
         reachable,
-        since_ms,
+        since_at_ms: since_ms,
         status: state.map(|s| s.status),
         output: state.and_then(|s| s.output.clone()),
         title: state.and_then(|s| s.title.clone()),
@@ -144,14 +145,14 @@ pub(super) fn unreachable(name: &str, since: i64, problem: &str) -> RpcError {
     RpcError::new(ErrorCode::Unavailable, format!("{name} {problem}"))
         .with_detail("reason", "player_unreachable")
         .with_detail("name", name.to_owned())
-        .with_detail("sinceMs", since)
+        .with_detail("sinceAtMs", since)
 }
 
 fn server_unreachable(name: &str, since: i64, problem: &str) -> RpcError {
     RpcError::new(ErrorCode::Unavailable, format!("{name} {problem}"))
         .with_detail("reason", "server_unreachable")
         .with_detail("name", name.to_owned())
-        .with_detail("sinceMs", since)
+        .with_detail("sinceAtMs", since)
 }
 
 fn online_player(
@@ -208,7 +209,7 @@ impl Core {
     pub(super) fn set_media_target(
         &self,
         session: &Session,
-        params: MediaTarget,
+        params: SetMediaTargetParams,
     ) -> Result<MediaTarget, RpcError> {
         if !self.is_local_client(session) {
             return Err(RpcError::new(
@@ -423,7 +424,7 @@ impl Core {
         &self,
         session: &Session,
         report: LinkPlayerEvent,
-    ) -> Result<ritornel_contract::NoParams, RpcError> {
+    ) -> Result<ritornel_contract::Acknowledged, RpcError> {
         let peer = session.peer().ok_or_else(|| {
             RpcError::new(ErrorCode::Forbidden, "link.event needs a satellite link")
         })?;
@@ -439,7 +440,7 @@ impl Core {
         }
         // Order publication against replacement so a stale socket cannot publish after its successor.
         self.publish_player_event(Some(peer), report);
-        Ok(ritornel_contract::NoParams {})
+        Ok(ritornel_contract::Acknowledged {})
     }
 
     pub(crate) fn player_updates(&self) -> watch::Receiver<Option<(u64, PlayerSummary)>> {
@@ -985,7 +986,7 @@ mod tests {
 
         // Broken output whose sample rate is 0 must still surface its problem.
         let problem = OutputProblem {
-            since: 1_700_000_000_000,
+            began_at_ms: 1_700_000_000_000,
             detail: "device unplugged".to_owned(),
             reason: None,
             source: None,
@@ -1008,7 +1009,7 @@ mod tests {
         let peer = Id::from_bytes([8; 16]);
         let link = peer_session(&core, peer);
         announce(&core, &link, "Kitchen");
-        let target = |player| MediaTarget { player_id: player };
+        let target = |player| SetMediaTargetParams { player_id: player };
         // Another's session, though it may control playback, and the
         // session a hub's calls come on, which is no client's.
         let other = Client {
@@ -1037,7 +1038,7 @@ mod tests {
             assert_eq!(
                 core.set_media_target(&local, target(player.map(Into::into)))
                     .unwrap(),
-                target(None)
+                MediaTarget { player_id: None }
             );
         }
         let unknown = Some(Id::from_bytes([0x77; 16]));
@@ -1191,7 +1192,7 @@ mod tests {
         assert_eq!(error.data.details["name"], "Desk");
         assert!(
             (earliest..=core.clock.now_ms())
-                .contains(&error.data.details["sinceMs"].as_i64().unwrap())
+                .contains(&error.data.details["sinceAtMs"].as_i64().unwrap())
         );
         desk.answered(late);
         assert!(!desk.is_closed());

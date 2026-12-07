@@ -104,14 +104,14 @@ fn a_page_counts_the_bound_plays_of_its_artist_and_its_album_as_counting_by_hand
     );
     assert_eq!(
         history
-            .first_played
+            .first_played_date
             .as_deref()
             .map(|day| day.replace('-', "")),
         Some(first.to_string())
     );
     assert_eq!(
         history
-            .last_played
+            .last_played_date
             .as_deref()
             .map(|day| day.replace('-', "")),
         Some(last.to_string())
@@ -123,7 +123,7 @@ fn a_page_counts_the_bound_plays_of_its_artist_and_its_album_as_counting_by_hand
             .all(|pair| pair[0].year < pair[1].year)
     );
     let span = history.span.unwrap();
-    assert_eq!((span.from, span.to), (2014, 2026));
+    assert_eq!((span.from_year, span.to_year), (2014, 2026));
     assert!(said(&history.sentence).starts_with("With you since "));
 
     // The records under the picture: most played first, each an Albums
@@ -267,7 +267,7 @@ fn the_span_holds_every_local_year_played_across_the_date_line() {
     let years: Vec<i32> = history.years.iter().map(|year| year.year).collect();
     assert_eq!((years.first(), years.last()), (Some(&2019), Some(&2027)));
     let span = history.span.unwrap();
-    assert_eq!((span.from, span.to), (2019, 2027));
+    assert_eq!((span.from_year, span.to_year), (2019, 2027));
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn a_first_or_last_play_with_no_local_date_has_no_day_but_keeps_its_month() {
         .artist_history(listener, artist, TODAY)
         .unwrap()
         .unwrap();
-    assert!(before.first_played.is_some() && before.last_played.is_some());
+    assert!(before.first_played_date.is_some() && before.last_played_date.is_some());
     tamper(
         store,
         &format!(
@@ -292,8 +292,12 @@ fn a_first_or_last_play_with_no_local_date_has_no_day_but_keeps_its_month() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        (&after.first_played, &after.last_played, &after.sentence),
-        (&before.first_played, &None, &before.sentence)
+        (
+            &after.first_played_date,
+            &after.last_played_date,
+            &after.sentence
+        ),
+        (&before.first_played_date, &None, &before.sentence)
     );
     tamper(
         store,
@@ -308,7 +312,11 @@ fn a_first_or_last_play_with_no_local_date_has_no_day_but_keeps_its_month() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        (&after.first_played, &after.last_played, &after.sentence),
+        (
+            &after.first_played_date,
+            &after.last_played_date,
+            &after.sentence
+        ),
         (&None, &None, &before.sentence)
     );
 

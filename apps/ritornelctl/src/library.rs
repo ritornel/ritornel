@@ -104,7 +104,7 @@ fn render_stats(stats: &LibraryStats) -> String {
         ("Release groups", stats.release_groups.to_string()),
         ("Releases", stats.releases.to_string()),
         ("Recordings", stats.recordings.to_string()),
-        ("Track appearances", stats.appearances.to_string()),
+        ("Track appearances", stats.tracks.to_string()),
         ("Loose tracks", stats.loose_tracks.to_string()),
         ("Need review", share(stats.needs_review, bound)),
         (
@@ -122,7 +122,7 @@ fn render_stats(stats: &LibraryStats) -> String {
                 stats.groups_with_first_year,
             ),
         ),
-        ("Pictures", stats.pictures.to_string()),
+        ("Pictures", stats.images.to_string()),
         (
             "With a cover",
             share(stats.releases_with_cover, stats.releases),
@@ -171,7 +171,7 @@ mod tests {
             release_groups: 1_150,
             releases: 1_200,
             recordings: 13_500,
-            appearances: 13_900,
+            tracks: 13_900,
             loose_tracks: 40,
             decisions: vec![
                 count("new", 13_500),
@@ -183,7 +183,7 @@ mod tests {
             kinds: vec![count("album", 100), count("ep", 15)],
             groups_with_first_year: 1_100,
             groups_with_first_year_from_tag: 110,
-            pictures: 1_300,
+            images: 1_300,
             releases_with_cover: 1_100,
         };
         assert_eq!(

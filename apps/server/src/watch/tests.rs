@@ -339,7 +339,10 @@ fn a_clock_set_back_while_changes_settle_does_not_hold_the_rescan_up() {
     rig.changed(&[rig.music().join("Tin Weather/03.flac")]);
     rig.look();
     assert_eq!(rig.jobs().len(), 1);
-    assert_eq!(rig.status()["folders"][0]["pendingSince"], T0 + 10 * SECOND);
+    assert_eq!(
+        rig.status()["folders"][0]["pendingSinceAtMs"],
+        T0 + 10 * SECOND
+    );
     // The wall clock goes back an hour, and the folder stays quiet for as
     // long as a rescan waits, by the clock that does not go back.
     rig.set_back(HOUR);
@@ -369,7 +372,10 @@ fn a_new_file_is_picked_up_once_the_folder_is_quiet() {
     rig.at(T0 + 13 * SECOND);
     rig.look();
     assert_eq!(rig.jobs().len(), 1);
-    assert_eq!(rig.status()["folders"][0]["pendingSince"], T0 + 10 * SECOND);
+    assert_eq!(
+        rig.status()["folders"][0]["pendingSinceAtMs"],
+        T0 + 10 * SECOND
+    );
 
     rig.at(T0 + 14 * SECOND);
     rig.look();
@@ -392,7 +398,7 @@ fn a_new_file_is_picked_up_once_the_folder_is_quiet() {
         (&music["name"], &music["kind"], &music["state"]),
         (&json!("music"), &json!("music"), &json!("watching"))
     );
-    assert_eq!(music.get("pendingSince"), None);
+    assert_eq!(music.get("pendingSinceAtMs"), None);
     assert_eq!(music["lastAuto"]["trigger"], "change");
     assert_eq!(music["lastAuto"]["state"], "succeeded");
 }
@@ -768,7 +774,7 @@ fn a_picture_folder_with_a_music_roots_name_is_watched_beside_it() {
         shown,
         [
             (&json!("music"), &json!("music"), &json!("watching")),
-            (&json!("music"), &json!("pictures"), &json!("watching")),
+            (&json!("music"), &json!("images"), &json!("watching")),
         ]
     );
     // The picture folder is imported once, by the timer, and the root is
@@ -932,13 +938,16 @@ fn a_picture_import_runs_apart_and_changes_meanwhile_wait_for_it() {
     rig.at(T0 + 30 * SECOND);
     rig.look_only();
     assert_eq!(rig.jobs().len(), 2, "the music root is rescanned");
-    assert_eq!(rig.status()["folders"][1]["pendingSince"], T0 + 21 * SECOND);
+    assert_eq!(
+        rig.status()["folders"][1]["pendingSinceAtMs"],
+        T0 + 21 * SECOND
+    );
     assert_eq!(rig.import(), 1, "one import, asked once");
     // Once it ends, what waited is imported in turn.
     rig.at(T0 + 31 * SECOND);
     rig.look_only();
     assert_eq!(rig.import(), 1);
-    assert_eq!(rig.status()["folders"][1].get("pendingSince"), None);
+    assert_eq!(rig.status()["folders"][1].get("pendingSinceAtMs"), None);
 }
 
 #[test]
@@ -1047,7 +1056,7 @@ fn a_picture_added_to_a_picture_folder_is_imported() {
     rig.call("events.subscribe", json!({ "topics": ["library"] }));
     rig.session.drain();
     assert_eq!(folders[1]["name"], "pictures");
-    assert_eq!(folders[1]["kind"], WatchedKind::Pictures.as_str());
+    assert_eq!(folders[1]["kind"], WatchedKind::Images.as_str());
     let revision = rig.stats()["libraryRevision"].clone();
 
     let dir = pictures.join(MOSS_ARCADE);
@@ -1506,7 +1515,7 @@ mod running {
                 .watch
                 .into_iter()
                 .flat_map(|watch| watch.folders)
-                .find(|folder| folder.kind == WatchedKind::Pictures);
+                .find(|folder| folder.kind == WatchedKind::Images);
             if shown.as_ref().is_some_and(&holds) {
                 return;
             }
@@ -1615,7 +1624,7 @@ fn fast_off_on_watching_toggle_between_passes_rotates_epoch_and_discards_old_imp
     let (_, shown) = rig.core.watching().unwrap().shown();
     let pic = shown
         .iter()
-        .find(|f| f.kind == WatchedKind::Pictures)
+        .find(|f| f.kind == WatchedKind::Images)
         .unwrap();
     assert_eq!(pic.imported, None);
 }

@@ -1,6 +1,6 @@
 //! `link.invite`, `link.manage`, and `link.status`, the hub's side of a
 //! satellite joining and of replacing its token (`link.renew` and
-//! `link.confirm`), what a hub tells a satellite's player (`link.snapshot` and
+//! `link.confirm`), what a hub tells a satellite's player (`link.tracks` and
 //! `link.copies`), and the listens it takes from one (`link.observation`).
 //! See "Hub and satellites" in docs/internals/linking.md.
 
@@ -13,10 +13,9 @@ use ritornel_contract::{
     CONTRACT_VERSION, ContractRange, ErrorCode, HubCopy, HubOnly, HubStatus, Id, InviteLink,
     LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams, LinkManageParams,
     LinkManaged, LinkObservationParams, LinkObserved, LinkPingParams, LinkPinged, LinkRenewParams,
-    LinkRenewed, LinkRequest, LinkSnapshot, LinkSnapshotParams, LinkStatus, LinkTotalsSince,
-    LinkTotalsSinceParams, MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken,
-    Receipt, RpcError, SatelliteStatus, SecretString, SecretUrl, ServerRole, hex, link_renew_proof,
-    link_request_proof,
+    LinkRenewed, LinkRequest, LinkStatus, LinkTracks, LinkTracksParams, MAX_CLIENT_TEXT,
+    MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken, Receipt, RpcError, SatelliteStatus,
+    SecretString, SecretUrl, ServerRole, hex, link_renew_proof, link_request_proof,
 };
 use ritornel_engine::{
     Clock, Command, Fingerprint, HubLink, Ingested, LISTEN_RECORD_VERSION, ListenRecord,
@@ -34,7 +33,7 @@ use crate::link::{self, INVITE_LIFE, Peer};
 use crate::session::{Session, SessionGrant};
 use crate::uplink::Uplink;
 
-/// The most tracks one `link.snapshot` answers for, so that no answer
+/// The most tracks one `link.tracks` answers for, so that no answer
 /// outgrows a frame.
 const MAX_TRACKS_ASKED: usize = 1000;
 
@@ -351,7 +350,7 @@ impl Core {
         }
         let grant = match (&params.role, &params.permissions) {
             (None, None) => {
-                crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Player)
+                crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Satellite)
             }
             (Some(role), None) => crate::session::SessionGrant::for_role(*role),
             (None, Some(perms)) => {
@@ -1032,7 +1031,7 @@ impl Core {
                 attempt,
             ));
             let asked = LinkRenewParams {
-                attempt: attempt.into(),
+                command_id: attempt.into(),
                 proof: hex::encode(&proof),
             };
             // Over the link's pinned TLS, which is all an uplink dials.
@@ -1102,7 +1101,7 @@ impl Core {
                     self.server_id,
                     peer,
                     &held.token_hash,
-                    params.attempt.into(),
+                    params.command_id.into(),
                 ),
                 &proof,
             )
@@ -1114,7 +1113,7 @@ impl Core {
             ));
         }
         let attempt = Command {
-            id: params.attempt.into(),
+            id: params.command_id.into(),
             fingerprint: Fingerprint::of(LinkRenew::NAME, current.as_bytes()),
         };
         let (session, token) = stores
@@ -1180,12 +1179,12 @@ impl Core {
         Ok(())
     }
 
-    /// `link.snapshot`, on a hub.
+    /// `link.tracks`, on a hub.
     pub(super) fn link_tracks(
         &self,
         stores: &Stores,
-        params: &LinkSnapshotParams,
-    ) -> Result<LinkSnapshot, RpcError> {
+        params: &LinkTracksParams,
+    ) -> Result<LinkTracks, RpcError> {
         let library = stores
             .library
             .read()
@@ -1216,29 +1215,12 @@ impl Core {
                 .map(|tracks| tracks.iter().map(super::playback::track).collect()),
             None => None,
         };
-        Ok(LinkSnapshot {
+        Ok(LinkTracks {
             tracks,
             release,
             listener_id: (Catalog::first_listener(library.store()).map_err(internal)?)
                 .map(Into::into),
         })
-    }
-
-    /// `link.totalsSince`, on a hub: recording and album totals updated after
-    /// `since_revision`.
-    pub(super) fn link_totals_since(
-        &self,
-        stores: &Stores,
-        params: &LinkTotalsSinceParams,
-    ) -> Result<LinkTotalsSince, RpcError> {
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let library = library.as_ref().ok_or_else(not_a_hub)?;
-        library
-            .totals_since_page(params)
-            .map_err(super::calls::in_library)
     }
 
     /// `link.copies`, on a hub: the masters it can serve, best first.
@@ -1323,7 +1305,7 @@ impl Core {
         })
     }
 
-    pub(super) fn link_listen(
+    pub(super) fn link_observation(
         &self,
         stores: &Stores,
         session: &Session,
@@ -1500,7 +1482,7 @@ impl Core {
                     routes: link.routes,
                     linked_at_ms: link.linked_at_ms,
                     answers: None,
-                    since_ms: None,
+                    since_at_ms: None,
                     route: None,
                     problem: None,
                 }),
@@ -1560,8 +1542,7 @@ mod tests {
         for (method, params) in [
             ("server.hello", json!({})),
             ("players.list", json!({})),
-            ("link.snapshot", json!({})),
-            ("link.totalsSince", json!({})),
+            ("link.tracks", json!({})),
             ("link.copies", json!({})),
             ("link.observation", json!({})),
             ("link.event", json!({})),

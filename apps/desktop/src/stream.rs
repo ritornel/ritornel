@@ -74,7 +74,7 @@ pub(crate) struct Drawn {
 
 /// The first month, as a number that counts months: year × 12 + month from 0.
 pub(crate) fn base(stream: &HistoryStream) -> i32 {
-    let from = stream.from.as_deref().unwrap_or("1970-01");
+    let from = stream.from_month.as_deref().unwrap_or("1970-01");
     let mut parts = from.split('-').map(|part| part.parse::<i32>().ok());
     let year = parts.next().flatten().unwrap_or(1970);
     let month = parts.next().flatten().unwrap_or(1);
@@ -487,7 +487,7 @@ mod tests {
         let old: Vec<u64> = (0..months).map(|at| if at < 3 { 10 } else { 20 }).collect();
         let found: Vec<u64> = (0..months).map(|at| if at < 14 { 0 } else { 30 }).collect();
         HistoryStream {
-            from: Some("2008-11".to_owned()),
+            from_month: Some("2008-11".to_owned()),
             months: months as u32,
             total: old.iter().zip(&found).map(|(a, b)| a + b).collect(),
             layers: vec![

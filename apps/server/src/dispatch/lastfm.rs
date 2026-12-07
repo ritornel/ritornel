@@ -65,8 +65,8 @@ impl Core {
             configured: false,
             account: None,
             sign_in_again: false,
-            scrobbling_since: None,
-            waiting_for_import_since: None,
+            scrobbling_since_at_ms: None,
+            waiting_for_import_since_at_ms: None,
             deliveries: Vec::new(),
             imported: 0,
             zones_set: false,
@@ -249,10 +249,10 @@ mod enabled {
                 configured: lastfm.configured(),
                 account: session.as_ref().map(|s| s.account_name.clone()),
                 sign_in_again: session.as_ref().is_some_and(|s| s.sign_in_again),
-                scrobbling_since,
+                scrobbling_since_at_ms: scrobbling_since,
                 // Said only while it holds something back: not while a new
                 // sign-in holds everything back anyway.
-                waiting_for_import_since: held
+                waiting_for_import_since_at_ms: held
                     .filter(|_| {
                         scrobbling_since.is_some()
                             && !session.as_ref().is_some_and(|s| s.sign_in_again)
@@ -381,11 +381,11 @@ mod enabled {
                 })
             };
             ImportSchedule {
-                next: after(IMPORT_EVERY),
-                on_open_after: after(IMPORT_ON_OPEN_AFTER),
+                next_at_ms: after(IMPORT_EVERY),
+                on_open_after_at_ms: after(IMPORT_ON_OPEN_AFTER),
                 last: last.as_ref().and_then(|ended| {
                     Some(LastImport {
-                        ended: ended.finished_at_ms?,
+                        ended_at_ms: ended.finished_at_ms?,
                         state: crate::dispatch::calls::job_state(ended.state),
                         failure: ended.error.clone(),
                     })
@@ -409,7 +409,8 @@ mod enabled {
                 fingerprint: fingerprint::<LastfmSync>(params)?,
             };
             let asked = SyncJobParams {
-                params: *params,
+                command_id: params.command_id,
+                full: params.full,
                 asked_by: client.into(),
             };
             let new = NewJob {
@@ -427,14 +428,12 @@ mod enabled {
                 .server()
                 .start_job_upgrading(command, LastfmSync::NAME, new, move |active| {
                     let active = serde_json::from_str::<SyncJobParams>(active).ok()?;
-                    if !asked.params.full || active.params.full {
+                    if !asked.full || active.full {
                         return None;
                     }
                     serde_json::to_string(&SyncJobParams {
-                        params: LastfmSyncParams {
-                            full: true,
-                            ..active.params
-                        },
+                        command_id: active.command_id,
+                        full: true,
                         ..asked
                     })
                     .ok()
@@ -651,7 +650,7 @@ mod enabled {
             }
             Ok(ScrobblingSet {
                 receipt: receipt(params.command_id, ReceiptStatus::Done),
-                scrobbling_since,
+                scrobbling_since_at_ms: scrobbling_since,
             })
         }
 
@@ -699,8 +698,8 @@ mod enabled {
                     .collect(),
                 loved: unsigned(report.loved),
                 loved_matched: unsigned(report.loved_matched),
-                first: report.first_ms,
-                last: report.last_ms,
+                first_play_at_ms: report.first_ms,
+                last_play_at_ms: report.last_ms,
             })
         }
     }
@@ -977,7 +976,8 @@ mod tests {
             }
         };
         let on = || {
-            call(&core, &cli, "lastfm.status", json!({})).unwrap()["scrobblingSince"].is_number()
+            call(&core, &cli, "lastfm.status", json!({})).unwrap()["scrobblingSinceAtMs"]
+                .is_number()
         };
         // On with A, off with B, then A again, as a client retrying a reply
         // it lost would: it stays off.
@@ -985,7 +985,7 @@ mod tests {
         scrobbling(0xb1, false).await.unwrap();
         let again = scrobbling(0xa1, true).await.unwrap();
         assert!(!on());
-        assert_eq!(again["scrobblingSince"], Value::Null);
+        assert_eq!(again["scrobblingSinceAtMs"], Value::Null);
         // The same key with other params is refused.
         assert_eq!(
             scrobbling(0xb1, true).await,
@@ -1071,10 +1071,10 @@ mod tests {
         assert_eq!(
             schedule(&core, &cli),
             json!({
-                "last": { "ended": T0, "state": "succeeded" },
+                "last": { "endedAtMs": T0, "state": "succeeded" },
                 "running": false,
-                "next": T0 + 6 * HOUR,
-                "onOpenAfter": T0 + HOUR,
+                "nextAtMs": T0 + 6 * HOUR,
+                "onOpenAfterAtMs": T0 + HOUR,
             })
         );
         clock.set(T0 + 6 * HOUR - MINUTE);
@@ -1137,7 +1137,7 @@ mod tests {
         clock.set(T0 + 10 * MINUTE);
         hello(&core, "desktop");
         assert_eq!(tick(&core, false), Auto::NotDue);
-        assert_eq!(schedule(&core, &cli)["last"]["ended"], T0);
+        assert_eq!(schedule(&core, &cli)["last"]["endedAtMs"], T0);
     }
 
     #[tokio::test]
@@ -1376,8 +1376,33 @@ mod tests {
             "commandId": CommandId::from(ritornel_contract::Id::from_bytes([1; 16])), "full": true
         });
         let read: crate::lastfm::SyncJobParams = serde_json::from_value(old).unwrap();
-        assert!(read.params.full);
+        assert!(read.full);
         assert_eq!(read.asked_by.client(), None);
+    }
+
+    #[test]
+    fn a_sync_job_keeps_its_row_shape_and_reads_what_it_does_not_know() {
+        let command = CommandId::from(ritornel_contract::Id::from_bytes([1; 16]));
+        let session = ritornel_contract::Id::from_bytes([2; 16]);
+        let kept = crate::lastfm::SyncJobParams {
+            command_id: command,
+            full: true,
+            asked_by: crate::jobs::AskedBy::default(),
+        };
+        let shape = json!({
+            "commandId": command, "full": true, "session": null, "sessionKind": null
+        });
+        assert_eq!(serde_json::to_value(kept).unwrap(), shape);
+        // A row a later server wrote, with a field this one does not know
+        // and who asked, still reads.
+        let later = json!({
+            "commandId": command, "full": true, "session": session,
+            "sessionKind": "agent", "futureField": 1
+        });
+        let read: crate::lastfm::SyncJobParams = serde_json::from_value(later).unwrap();
+        assert!(read.full);
+        assert_eq!(read.command_id, command);
+        assert!(read.asked_by.client().is_some());
     }
 
     #[tokio::test]
@@ -1415,7 +1440,7 @@ mod tests {
         end(&core, JobState::Failed, Some("Last.fm: offline"));
         assert_eq!(
             schedule(&core, &cli)["last"],
-            json!({ "ended": T0, "state": "failed", "failure": "Last.fm: offline" })
+            json!({ "endedAtMs": T0, "state": "failed", "failure": "Last.fm: offline" })
         );
 
         // Not tried again straight away, nor on an app opening within the
@@ -1446,7 +1471,7 @@ mod tests {
         assert_eq!(tick(&core, false), refused);
         let after = schedule(&core, &cli);
         assert_eq!(after["off"], "Last.fm refused the session: sign in again");
-        assert_eq!(after.get("next"), None);
+        assert_eq!(after.get("nextAtMs"), None);
         assert_eq!(syncs(&core).len(), 2);
         sign_in(&core);
         assert!(matches!(tick(&core, false), Auto::Started(_)));
@@ -1545,13 +1570,16 @@ mod tests {
 
         // Account A is held; releasing Account A clears only Account A.
         let status_a_held = call(&core, &cli, "lastfm.status", json!({})).unwrap();
-        assert_eq!(status_a_held["waitingForImportSince"], json!(restored_at));
+        assert_eq!(
+            status_a_held["waitingForImportSinceAtMs"],
+            json!(restored_at)
+        );
         assert!(
             core.with_library(|_, library| library.history().release_hold(first).unwrap())
                 .unwrap()
         );
         let status_a_free = call(&core, &cli, "lastfm.status", json!({})).unwrap();
-        assert_eq!(status_a_free["waitingForImportSince"], Value::Null);
+        assert_eq!(status_a_free["waitingForImportSinceAtMs"], Value::Null);
 
         // Switching to Account B shows Account B is still held and schedules an
         // immediate import even though B synced only 15 minutes earlier.
@@ -1562,8 +1590,8 @@ mod tests {
             .await
             .unwrap();
         let status_b = call(&core, &cli, "lastfm.status", json!({})).unwrap();
-        assert_eq!(status_b["waitingForImportSince"], json!(restored_at));
-        assert_eq!(status_b["import"]["next"], json!(restored_at));
+        assert_eq!(status_b["waitingForImportSinceAtMs"], json!(restored_at));
+        assert_eq!(status_b["import"]["nextAtMs"], json!(restored_at));
 
         // A timer tick starts B's post-restore import immediately.
         assert!(matches!(tick(&core, false), Auto::Started(_)));
@@ -1577,7 +1605,7 @@ mod tests {
                 .unwrap()
         );
         let status_b_free = call(&core, &cli, "lastfm.status", json!({})).unwrap();
-        assert_eq!(status_b_free["waitingForImportSince"], Value::Null);
+        assert_eq!(status_b_free["waitingForImportSinceAtMs"], Value::Null);
     }
 
     #[test]

@@ -10,19 +10,19 @@ use std::time::Duration;
 
 use ritornel_client::contract::methods::{
     AlbumsList, LibraryCreate, LibraryScan, LibrarySetRating, LibraryStats, LinkInvite, LinkManage,
-    LinkObservation, LinkPing, LinkStatusCall, LinkTotalsSinceCall, PlaybackGet, PlaybackPause,
-    PlaybackPlay, QueueWindow, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList,
-    SourcesAdd, TracksList,
+    LinkObservation, LinkPing, LinkStatusCall, PlaybackGet, PlaybackPause, PlaybackPlay,
+    QueueWindow, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList, SourcesAdd,
+    TracksList,
 };
 use ritornel_client::contract::{
     Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, ImageId, InviteLink,
     LibraryCreateParams, LinkInviteParams, LinkManageParams, LinkObservationParams, LinkPingParams,
-    LinkRequest, LinkStatus, LinkTotalsSinceParams, ListParams, MIN_CONTRACT_VERSION, NoParams,
-    ObservationTaken, Permission, PermissionSet, PlaySource, PlaybackCommandParams,
-    PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind, QueryCollection, QueueOrder,
-    QueueWindowParams, RatingSetParams, ScanStartParams, SecretString, SecretUrl, ServerRole,
-    SetBy, SetServerSettingsParams, SongRow, SourcesAddParams, TokenRole, Topic, TrackId,
-    capability, hex, link_request_proof, route,
+    LinkRequest, LinkStatus, ListParams, MIN_CONTRACT_VERSION, NoParams, ObservationTaken,
+    Permission, PermissionSet, PlaySource, PlaybackCommandParams, PlaybackGetParams,
+    PlaybackPlayParams, PlaybackStatus, PlayerKind, QueryCollection, QueueOrder, QueueWindowParams,
+    RatingSetParams, ScanStartParams, SecretString, SecretUrl, ServerRole, SetBy,
+    SetServerSettingsParams, SongRow, SourcesAddParams, TokenRole, Topic, TrackId, capability, hex,
+    link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -834,7 +834,7 @@ async fn a_satellite_reads_the_hubs_library_through_its_link() {
         assert_eq!(status.library.unwrap().library_id, library.library_id);
         let hub = status.hub.unwrap();
         assert_eq!(hub.answers, Some(true));
-        assert!(hub.since_ms.is_some() && hub.problem.is_none());
+        assert!(hub.since_at_ms.is_some() && hub.problem.is_none());
     })
     .await;
 }
@@ -1014,7 +1014,7 @@ async fn while_the_hub_is_away_a_satellite_says_so_and_comes_back_with_it() {
         };
         assert_eq!(error.kind(), ErrorCode::Unavailable);
         assert_eq!(error.data.details["reason"], "hub_unreachable");
-        assert!(error.data.details.contains_key("sinceMs"));
+        assert!(error.data.details.contains_key("sinceAtMs"));
         let hub_status = desk_client
             .call::<ServerStatus>(&NoParams {})
             .await
@@ -3034,7 +3034,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
                 .unwrap();
             assert_eq!(p.is_local, p.server_id == desk.server_id().into());
             assert_eq!(p.kind, PlayerKind::Server);
-            assert_eq!(p.since_ms, from_hub.since_ms);
+            assert_eq!(p.since_at_ms, from_hub.since_at_ms);
         }
         desk_client.subscribe(&[Topic::Players]).await.unwrap();
         hub.rename("Hall speakers").unwrap();
@@ -3076,7 +3076,7 @@ async fn players_are_listed_from_either_server_and_the_local_player_stays_availa
                 .find(|p| p.server_id == desk.server_id().into())
                 .unwrap();
             assert!(row.reachable);
-            assert_eq!(row.since_ms, before.since_ms);
+            assert_eq!(row.since_at_ms, before.since_at_ms);
             if row.name == "Desk speakers" {
                 break;
             }
@@ -3311,7 +3311,7 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
         assert_eq!(error.kind(), ErrorCode::Unavailable);
         assert_eq!(error.data.details["reason"], "player_unreachable");
         assert_eq!(error.data.details["name"], away.name);
-        assert_eq!(error.data.details["sinceMs"], away.since_ms);
+        assert_eq!(error.data.details["sinceAtMs"], away.since_at_ms);
     })
     .await;
 }
@@ -4179,20 +4179,20 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
         let (receipt, ()) = tokio::join!(h.call_raw("playback.move", inbound.clone()), async {
             loop {
                 let r = requests.recv().await.unwrap();
-                if r.params.as_ref().unwrap()["step"] == "take" {
-                    respond(&peer, r, Ok(json!({"step":"taken","snapshot":snapshot}))).await;
+                if r.params.as_ref().unwrap()["type"] == "take" {
+                    respond(&peer, r, Ok(json!({"type":"taken","snapshot":snapshot}))).await;
                     break;
                 }
-                respond(&peer, r, Ok(json!({"step":"notLoaded"}))).await;
+                respond(&peer, r, Ok(json!({"type": "not_loaded"}))).await;
             }
         });
         let receipt = receipt.unwrap();
         loop {
             let r = requests.recv().await.unwrap();
-            if r.params.as_ref().unwrap()["step"] == "release" {
+            if r.params.as_ref().unwrap()["type"] == "release" {
                 break;
             }
-            respond(&peer, r, Ok(json!({"step":"notLoaded"}))).await;
+            respond(&peer, r, Ok(json!({"type": "not_loaded"}))).await;
         }
         drop(peer);
         drop(db);
@@ -4203,12 +4203,12 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
         let (again, mut requests) = scripted_peer(&scratch, &hub).await;
         loop {
             let r = requests.recv().await.unwrap();
-            if r.params.as_ref().unwrap()["step"] == "release" {
+            if r.params.as_ref().unwrap()["type"] == "release" {
                 assert_eq!(r.params.as_ref().unwrap()["movement"], inbound);
-                respond(&again, r, Ok(json!({"step":"released"}))).await;
+                respond(&again, r, Ok(json!({"type":"released"}))).await;
                 break;
             }
-            respond(&again, r, Ok(json!({"step":"notLoaded"}))).await;
+            respond(&again, r, Ok(json!({"type": "not_loaded"}))).await;
         }
         assert_eq!(h.call_raw("playback.move", inbound).await.unwrap(), receipt);
     })
@@ -4248,10 +4248,10 @@ async fn recover_lost_load(destination_kept_queue: bool) {
             controller.call_raw("playback.move", movement.clone()),
             async {
                 let load = requests.recv().await.unwrap().params.unwrap();
-                assert_eq!(load["step"], "load");
+                assert_eq!(load["type"], "load");
                 assert!(load["snapshot"].is_object());
                 drop(peer);
-                load["attempt"].clone()
+                load["handoffId"].clone()
             }
         );
         assert_eq!(code(&lost.unwrap_err()), Some(ErrorCode::Unavailable));
@@ -4263,10 +4263,10 @@ async fn recover_lost_load(destination_kept_queue: bool) {
         let (again, mut requests) = scripted_peer(&scratch, &hub).await;
         let probe = requests.recv().await.unwrap();
         let params = probe.params.unwrap();
-        assert_eq!(params["attempt"], attempt);
+        assert_eq!(params["handoffId"], attempt);
         assert!(params["snapshot"].is_null());
         let outcome = if destination_kept_queue {
-            Ok(json!({"step": "loaded"}))
+            Ok(json!({"type": "loaded"}))
         } else {
             Err(
                 ritornel_contract::RpcError::new(ErrorCode::Unsupported, "the player was removed")
@@ -4507,7 +4507,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
         let err = hub_client
             .call::<LinkInvite>(&LinkInviteParams {
                 routes: vec![hub.endpoint().to_string()],
-                role: Some(TokenRole::Player),
+                role: Some(TokenRole::Satellite),
                 permissions: Some(vec![Permission::LibraryRead, Permission::StatusRead]),
             })
             .await
@@ -4541,7 +4541,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             .await
             .unwrap();
         assert_eq!(status.satellites.len(), 1);
-        assert_eq!(status.satellites[0].token_role, Some(TokenRole::Player));
+        assert_eq!(status.satellites[0].token_role, Some(TokenRole::Satellite));
         assert_eq!(
             status.satellites[0].permissions,
             vec![Permission::LibraryRead, Permission::StatusRead]
@@ -4558,10 +4558,10 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
         let player_cred = Credential::new(&player_token);
         // Player has status:read -> /v1/health is 200.
         assert_eq!(get_linked(&hub, route::HEALTH, &player_cred).await, 200);
-        // Player has library:read -> /v1/art/* is NOT 403 (404 for unknown art ID).
+        // Satellite has library:read -> /v1/images/* is NOT 403 (404 for unknown art ID).
         let art_path = format!(
             "{}/{}/96",
-            route::ART,
+            route::IMAGES,
             ImageId::from(ritornel_client::contract::Id::from_bytes([1; 16]))
         );
         assert_eq!(get_linked(&hub, &art_path, &player_cred).await, 404);
@@ -4630,7 +4630,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
 
         // Monitor has status:read -> /v1/health is 200.
         assert_eq!(get_linked(&hub, route::HEALTH, &monitor_cred).await, 200);
-        // Monitor lacks library:read -> /v1/art/*, /v1/audio/*, /v1/cache/* are 403.
+        // Monitor lacks library:read -> /v1/images/*, /v1/audio/*, /v1/cache/* are 403.
         assert_eq!(get_linked(&hub, &art_path, &monitor_cred).await, 403);
         let audio_path = format!(
             "{}/{}/{}/1",
@@ -4642,7 +4642,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
         let cache_path = format!("{}/{}", route::CACHE_DERIVATIVE, "00".repeat(32));
         assert_eq!(get_linked(&hub, &cache_path, &monitor_cred).await, 403);
 
-        // Over WebSocket, a Monitor link can ping, but is refused link.snapshot,
+        // Over WebSocket, a Monitor link can ping, but is refused link.tracks,
         // link.copies, and link.observation.
         let monitor_ws = linked_socket(&hub, &monitor_cred).await;
         monitor_ws
@@ -4671,7 +4671,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             })
             .await
             .unwrap();
-        for forbidden_method in ["link.snapshot", "link.copies", "link.observation"] {
+        for forbidden_method in ["link.tracks", "link.copies", "link.observation"] {
             let err = monitor_ws
                 .call_raw(forbidden_method, serde_json::json!({}))
                 .await
@@ -4941,7 +4941,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         scan_folder(&mut hub_client, &music).await;
 
         // Loopback TCP proxy between satellite and hub that can stall all
-        // forwarded traffic mid-session (freezing `link.snapshot` / `link.copies`
+        // forwarded traffic mid-session (freezing `link.tracks` / `link.copies`
         // RPCs in flight) while keeping sockets open.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = listener.local_addr().unwrap();
@@ -5065,7 +5065,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         // All of it is here, so that it plays on while the hub is stalled.
         kept_masters(&scratch, &[first]).await;
 
-        // Freeze the proxy so the next `playback.play`'s `link.snapshot` validation
+        // Freeze the proxy so the next `playback.play`'s `link.tracks` validation
         // RPC stalls in flight.
         pause_tx.send(true).unwrap();
         let play_call = tokio::spawn({
@@ -5087,7 +5087,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         // Wait until the stalled call has actually sent bytes into the frozen proxy.
         stalled_rx.recv().await.unwrap();
 
-        // While `link.snapshot` is stalled mid-flight, local playback controls on a
+        // While `link.tracks` is stalled mid-flight, local playback controls on a
         // second client must not block on the player lock.
         let started = std::time::Instant::now();
         let state = desk_ctl
@@ -5116,7 +5116,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
         );
         assert!(
             !play_call.is_finished(),
-            "link.snapshot call should still be stalled while local controls finished"
+            "link.tracks call should still be stalled while local controls finished"
         );
 
         // Unpause the proxy so the in-flight play completes cleanly.
@@ -5475,15 +5475,15 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
         });
         let (moved, ()) = tokio::join!(controller.call_raw("playback.move", movement), async {
             let load = requests.recv().await.unwrap();
-            assert_eq!(load.params.as_ref().unwrap()["step"], "load");
+            assert_eq!(load.params.as_ref().unwrap()["type"], "load");
             assert!(load.params.as_ref().unwrap()["snapshot"].is_object());
             // Do not reply to Load; wait for the hub's immediate probe after STEP_WAIT.
             let probe = requests.recv().await.unwrap();
-            assert_eq!(probe.params.as_ref().unwrap()["step"], "load");
+            assert_eq!(probe.params.as_ref().unwrap()["type"], "load");
             assert!(probe.params.as_ref().unwrap()["snapshot"].is_null());
             peer.respond(Response {
                 id: Some(probe.id),
-                outcome: Ok(json!({"step": "loaded"})),
+                outcome: Ok(json!({"type": "loaded"})),
             })
             .await
             .unwrap();
@@ -5502,14 +5502,14 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
         });
         let (failed, ()) = tokio::join!(controller.call_raw("playback.move", movement2), async {
             let load = requests.recv().await.unwrap();
-            assert_eq!(load.params.as_ref().unwrap()["step"], "load");
+            assert_eq!(load.params.as_ref().unwrap()["type"], "load");
             assert!(load.params.as_ref().unwrap()["snapshot"].is_object());
             let probe = requests.recv().await.unwrap();
-            assert_eq!(probe.params.as_ref().unwrap()["step"], "load");
+            assert_eq!(probe.params.as_ref().unwrap()["type"], "load");
             assert!(probe.params.as_ref().unwrap()["snapshot"].is_null());
             peer.respond(Response {
                 id: Some(probe.id),
-                outcome: Ok(json!({"step": "notLoaded"})),
+                outcome: Ok(json!({"type": "not_loaded"})),
             })
             .await
             .unwrap();
@@ -5707,20 +5707,20 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
         let (moved, ()) = tokio::join!(controller.call_raw("playback.move", inbound), async {
             loop {
                 let r = requests.recv().await.unwrap();
-                if r.params.as_ref().unwrap()["step"] == "take" {
-                    respond(&peer, r, Ok(json!({"step": "taken", "snapshot": snapshot}))).await;
+                if r.params.as_ref().unwrap()["type"] == "take" {
+                    respond(&peer, r, Ok(json!({"type": "taken", "snapshot": snapshot}))).await;
                     break;
                 }
-                respond(&peer, r, Ok(json!({"step": "notLoaded"}))).await;
+                respond(&peer, r, Ok(json!({"type": "not_loaded"}))).await;
             }
         });
         assert_eq!(moved.unwrap()["status"], "done");
         loop {
             let r = requests.recv().await.unwrap();
-            if r.params.as_ref().unwrap()["step"] == "release" {
+            if r.params.as_ref().unwrap()["type"] == "release" {
                 break;
             }
-            respond(&peer, r, Ok(json!({"step": "notLoaded"}))).await;
+            respond(&peer, r, Ok(json!({"type": "not_loaded"}))).await;
         }
         drop(peer);
         drop(controller);
@@ -5808,15 +5808,15 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
         wait_for_player(&mut controller, desk_id).await;
         loop {
             let release = requests.recv().await.unwrap();
-            if release.params.as_ref().unwrap()["step"] == "release" {
+            if release.params.as_ref().unwrap()["type"] == "release" {
                 assert_eq!(
                     release.params.as_ref().unwrap()["movement"]["commandId"],
                     json!(CommandId::from(move_key))
                 );
-                respond(&peer, release, Ok(json!({"step": "released"}))).await;
+                respond(&peer, release, Ok(json!({"type": "released"}))).await;
                 break;
             }
-            respond(&peer, release, Ok(json!({"step": "notLoaded"}))).await;
+            respond(&peer, release, Ok(json!({"type": "not_loaded"}))).await;
         }
         loop {
             let left: i64 = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db"))
@@ -6004,14 +6004,17 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
         );
         let hub_caps = connected.hub_capabilities.as_ref().unwrap();
         assert!(
-            hub_caps.iter().any(|c| c == capability::EVENTS_LIBRARY),
+            hub_caps.iter().any(|c| c == capability::LINK),
             "{hub_caps:?}"
         );
         assert!(connected.hub_permissions.is_some());
         assert!(desk_client.can::<LibraryStats>());
         assert!(desk_client.can::<LinkManage>());
         assert!(!desk_client.can::<SourcesAdd>());
-        assert!(desk_client.can_feature(ritornel_contract::Capability::EventsLibrary));
+        assert!(
+            desk_client.can_feature(ritornel_contract::Capability::Devices)
+                == cfg!(feature = "portable-sync")
+        );
         assert!(
             desk_client.can_feature(ritornel_contract::Capability::Lastfm)
                 == cfg!(feature = "lastfm")
@@ -6030,7 +6033,7 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
         assert_eq!(away.hub_capabilities, None);
         assert_eq!(away.hub_permissions, None);
         assert!(!desk_client.can::<LibraryStats>());
-        assert!(!desk_client.can_feature(ritornel_contract::Capability::EventsLibrary));
+        assert!(!desk_client.can_feature(ritornel_contract::Capability::Devices));
         assert!(desk_client.can::<LinkManage>());
 
         // A second client that says hello while the hub is away and subscribes
@@ -6038,7 +6041,7 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
         // `events.subscribe` without calling `server.hello` again.
         let late_online = client(&scratch, "desk", &desk).await;
         assert!(!late_online.can::<LibraryStats>());
-        assert!(!late_online.can_feature(ritornel_contract::Capability::EventsLibrary));
+        assert!(!late_online.can_feature(ritornel_contract::Capability::Devices));
 
         // Restart the hub on the same port: the open client refreshes its
         // cached descriptor via `servers` without another `server.hello`.
@@ -6050,12 +6053,18 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
         assert!(back.hub_capabilities.is_some());
         assert!(back.hub_permissions.is_some());
         assert!(desk_client.can::<LibraryStats>());
-        assert!(desk_client.can_feature(ritornel_contract::Capability::EventsLibrary));
+        assert!(
+            desk_client.can_feature(ritornel_contract::Capability::Devices)
+                == cfg!(feature = "portable-sync")
+        );
 
         // Now `late_online` subscribes after the hub already came back.
         late_online.subscribe(&[Topic::Servers]).await.unwrap();
         assert!(late_online.can::<LibraryStats>());
-        assert!(late_online.can_feature(ritornel_contract::Capability::EventsLibrary));
+        assert!(
+            late_online.can_feature(ritornel_contract::Capability::Devices)
+                == cfg!(feature = "portable-sync")
+        );
         assert_eq!(
             late_online.descriptor().unwrap().hub_contract_version,
             Some(CONTRACT_VERSION)
@@ -6069,7 +6078,7 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
         hub_answers(&mut desk_client, false).await;
         late_away.subscribe(&[Topic::Servers]).await.unwrap();
         assert!(!late_away.can::<LibraryStats>());
-        assert!(!late_away.can_feature(ritornel_contract::Capability::EventsLibrary));
+        assert!(!late_away.can_feature(ritornel_contract::Capability::Devices));
         assert_eq!(late_away.descriptor().unwrap().hub_contract_version, None);
 
         desk.stop().await.unwrap();
@@ -6253,94 +6262,6 @@ async fn satellite_ratings_set_updates_playing_track_stars() {
             .unwrap();
         assert_eq!(after.track.as_ref().and_then(|t| t.rating), Some(80));
 
-        desk.stop().await.unwrap();
-        hub.stop().await.unwrap();
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn link_totals_since_returns_delta_for_link_sessions() {
-    bounded(async {
-        let scratch = Scratch::new();
-        let (hub, hub_client, desk, desk_client) = linked(&scratch).await;
-
-        // Normal client cannot call link.totalsSince.
-        let err = hub_client
-            .call::<LinkTotalsSinceCall>(&LinkTotalsSinceParams {
-                since_revision: 0,
-                cursor: None,
-                limit: None,
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(code(&err), Some(ErrorCode::Forbidden));
-
-        let token: String = rusqlite::Connection::open(scratch.data_dir("desk").join("server.db"))
-            .unwrap()
-            .query_row("SELECT secret_token FROM hub_link", [], |row| row.get(0))
-            .unwrap();
-        let link_ws = linked_socket(&hub, &Credential::new(&token)).await;
-        link_ws
-            .hello(&HelloParams {
-                presence: None,
-                name: "totals".to_owned(),
-                kind: ClientKind::Server,
-                version: "1".to_owned(),
-                contract_version: CONTRACT_VERSION,
-                min_contract_version: MIN_CONTRACT_VERSION,
-            })
-            .await
-            .unwrap();
-
-        let baseline = link_ws
-            .call::<LinkTotalsSinceCall>(&LinkTotalsSinceParams {
-                since_revision: 0,
-                cursor: None,
-                limit: None,
-            })
-            .await
-            .unwrap();
-        assert!(baseline.recordings.is_empty());
-
-        let song = hub_client.call::<TracksList>(&songs()).await.unwrap().items[0].clone();
-        hub_client
-            .call::<LibrarySetRating>(&RatingSetParams {
-                command_id: key().into(),
-                recording_id: song.recording_id,
-                rating: Some(90),
-            })
-            .await
-            .unwrap();
-
-        let delta = link_ws
-            .call::<LinkTotalsSinceCall>(&LinkTotalsSinceParams {
-                since_revision: baseline.library_revision,
-                cursor: None,
-                limit: None,
-            })
-            .await
-            .unwrap();
-        assert!(delta.library_revision > baseline.library_revision);
-        let rated = delta
-            .recordings
-            .iter()
-            .find(|r| r.recording_id == song.recording_id)
-            .expect("rated recording in totalsSince delta");
-        assert_eq!(rated.rating, Some(90));
-        let full = link_ws
-            .call::<LinkTotalsSinceCall>(&LinkTotalsSinceParams {
-                since_revision: 0,
-                cursor: None,
-                limit: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(full.recordings, delta.recordings);
-
-        drop(link_ws);
-        drop(desk_client);
-        drop(hub_client);
         desk.stop().await.unwrap();
         hub.stop().await.unwrap();
     })
@@ -6676,7 +6597,7 @@ async fn routed_query_retry_across_reconnect_and_cache_eviction_replays_receipt(
         let track_set = |ids: &[TrackId]| {
             json!({
                 "version": 1,
-                "where": { "is": "tracks", "trackIds": ids },
+                "where": { "type": "tracks", "trackIds": ids },
             })
         };
 
@@ -6937,7 +6858,7 @@ async fn as_of_ms_pins_added_within_boundary_across_pages_and_locate() {
                 filter: Some(filter.clone()),
                 offset: 0,
                 limit: Some(500),
-                as_of_ms: Some(pinned_as_of),
+                as_of_at_ms: Some(pinned_as_of),
                 ..ListParams::default()
             })
             .await
@@ -6948,7 +6869,7 @@ async fn as_of_ms_pins_added_within_boundary_across_pages_and_locate() {
                 text: None,
                 filter: Some(filter.clone()),
                 sort: None,
-                as_of_ms: Some(pinned_as_of),
+                as_of_at_ms: Some(pinned_as_of),
                 target: TrackLocateTarget::Track {
                     track_id: target_song.track_id,
                 },

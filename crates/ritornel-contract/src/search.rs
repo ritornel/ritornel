@@ -21,7 +21,7 @@ pub const MAX_SEARCH_RESULTS: u32 = 20;
 /// The params of `library.search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchParams {
     /// What was typed. Case and accents are ignored, as catalog list queries
     /// ignore them, and so is the punctuation between words.
@@ -71,7 +71,7 @@ pub struct SongFound {
     /// The song's row.
     #[serde(flatten)]
     pub song: SongRow,
-    /// Its record's cover, for `GET /v1/art/{artId}/{size}`. `null` when it
+    /// Its record's cover, for `GET /v1/images/{imageId}/{size}`. `null` when it
     /// has none, or the song is on no record.
     pub image_id: Option<ImageId>,
 }

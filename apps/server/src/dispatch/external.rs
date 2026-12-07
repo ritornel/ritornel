@@ -772,7 +772,7 @@ impl Core {
                 server_id: self.server_id.into(),
                 is_local: false,
                 reachable: device.is_some_and(|device| device.reachable),
-                since_ms: seen.since_ms,
+                since_at_ms: seen.since_ms,
                 status: Some(status),
                 title,
                 output,
@@ -1009,7 +1009,7 @@ mod tests {
         fn row_when(&self, status: PlaybackStatus, problem: bool) -> Option<PlayerInfo> {
             let slot = self.core.external_slot(self.device.player_id).unwrap();
             let problem = problem.then(|| OutputProblem {
-                since: 1,
+                began_at_ms: 1,
                 detail: "it does not answer".to_owned(),
                 reason: Some(OutputProblemReason::Unreachable),
                 source: None,
@@ -1050,7 +1050,7 @@ mod tests {
             ..hub.device.clone()
         }));
         let row = hub.row_when(Stopped, false).unwrap();
-        assert_eq!((row.reachable, row.since_ms), (false, 70));
+        assert_eq!((row.reachable, row.since_at_ms), (false, 70));
         hub.finds(None);
         for (status, problem, listed) in [
             (Playing, false, true),
@@ -1062,7 +1062,7 @@ mod tests {
             let row = hub.row_when(status, problem);
             assert_eq!(row.is_some(), listed, "{status:?} {problem}");
             if let Some(row) = row {
-                assert_eq!((row.reachable, row.since_ms), (false, 70));
+                assert_eq!((row.reachable, row.since_at_ms), (false, 70));
                 assert_eq!(row.name, "Studio & Hall");
                 assert_eq!(row.output.unwrap().problem.is_some(), problem);
             }

@@ -13,8 +13,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AlbumRef, AudioAssetId, BootId, CommandId, LibraryId, ListenerId, RecordingId, ReleaseId,
-    ServerId, SourceItemId, TrackId,
+    AudioAssetId, BootId, CommandId, LibraryId, ListenerId, ReleaseId, ServerId, SourceItemId,
+    TrackId,
 };
 use crate::{
     Id, Permission, Receipt, SecretString, SecretUrl, ServerRole, TokenRole, TrackSummary, hex,
@@ -23,7 +23,7 @@ use crate::{
 /// The params of `link.invite`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkInviteParams {
     /// Where the satellite may reach the hub, as `host:port`, in the order
     /// to try: an address on a private network or a tailnet, or a name the
@@ -31,7 +31,7 @@ pub struct LinkInviteParams {
     /// multicast DNS name and the addresses it finds it has.
     #[serde(default)]
     pub routes: Vec<String>,
-    /// The named role to grant the joining satellite. Defaults to `player`
+    /// The named role to grant the joining satellite. Defaults to `satellite`
     /// when neither `role` nor `permissions` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -152,7 +152,7 @@ pub struct LinkStatus {
 /// with it. The display may sleep in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "mode", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Awake {
     /// While a linked server plays, or has made a call within the last
     /// `minutes`: at most [`Awake::MAX_MINUTES`], and none for while one
@@ -210,7 +210,7 @@ pub struct HubStatus {
     /// Since when it has, or has not, as Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub since_ms: Option<i64>,
+    pub since_at_ms: Option<i64>,
     /// How the satellite last reached it: the route as the link names it,
     /// and the address it resolved to where that differs, such as
     /// `studio-mac.local:4747 (192.168.1.20:4747)`.
@@ -263,11 +263,11 @@ pub struct SatelliteStatus {
     pub audio_problem: Option<String>,
 }
 
-/// The params of `link.snapshot`.
+/// The params of `link.tracks`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct LinkSnapshotParams {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinkTracksParams {
     /// Track appearances, each answered in its place.
     #[serde(default)]
     pub track_ids: Vec<TrackId>,
@@ -278,114 +278,12 @@ pub struct LinkSnapshotParams {
     pub release_id: Option<ReleaseId>,
 }
 
-/// The params of `link.totalsSince`: asks the hub for recording and album
-/// totals updated after `sinceRevision`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LinkTotalsSinceParams {
-    /// Highest library revision already applied on the satellite. `0` returns
-    /// all current recording and album totals. Pass the same `sinceRevision`
-    /// on every page while following `nextCursor`, and advance the stored
-    /// watermark only after receiving the final page (`nextCursor` omitted).
-    #[serde(default)]
-    #[cfg_attr(test, ts(optional, as = "Option<u64>"))]
-    pub since_revision: u64,
-    /// Continuation token returned as `nextCursor` from an earlier page.
-    /// Binds both the snapshot `libraryRevision` and `sinceRevision`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub cursor: Option<String>,
-    /// Maximum combined recording and album entries in this response page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub limit: Option<u32>,
-}
-
-/// Current play count, last-played timestamp, and rating/love state for one
-/// listener and canonical recording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct RecordingTotals {
-    /// Listener whose recording state changed.
-    pub listener_id: ListenerId,
-    /// Canonical recording ID.
-    pub recording_id: RecordingId,
-    /// Total counting, non-excluded plays across all editions.
-    pub play_count: u64,
-    /// Timestamp of the most recent dated counting play (Unix milliseconds),
-    /// if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub last_played_at_ms: Option<i64>,
-    /// Local calendar date of that play (`YYYYMMDD`), if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub last_played_date_ymd: Option<i32>,
-    /// Listener star rating (`0..=100`), if set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub rating: Option<u32>,
-    /// Count of independent sources loving this recording (`loved = lovedSources > 0`).
-    pub loved_sources: u32,
-    /// Highest library revision touching this recording's totals or rating.
-    pub updated_at_revision: u64,
-    /// Library revision stamped on the row itself for monotonic tie-breaking.
-    pub rev: u64,
-}
-
-/// Current play count across all tracks of an album tile (a release group
-/// or an expanded release) for one listener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct AlbumTotals {
-    /// Listener whose album play totals changed.
-    pub listener_id: ListenerId,
-    /// The album tile (`release_group` or expanded `release`).
-    #[serde(rename = "ref")]
-    pub album: AlbumRef,
-    /// Total counting, non-excluded plays across the album's tracks.
-    pub play_count: u64,
-    /// Timestamp of the most recent dated counting play (Unix milliseconds),
-    /// if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub last_played_at_ms: Option<i64>,
-    /// Local calendar date of that play (`YYYYMMDD`), if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub last_played_date_ymd: Option<i32>,
-    /// Highest library revision touching this album's play totals.
-    pub updated_at_revision: u64,
-    /// Library revision stamped on the row itself for monotonic tie-breaking.
-    pub rev: u64,
-}
-
-/// The result of `link.totalsSince`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct LinkTotalsSince {
-    /// Hub library revision at the snapshot where totals were read.
-    pub library_revision: u64,
-    /// Recording totals and rating updates since `sinceRevision`.
-    pub recordings: Vec<RecordingTotals>,
-    /// Album play total updates since `sinceRevision`.
-    pub albums: Vec<AlbumTotals>,
-    /// Present when more entries remain at `libraryRevision`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub next_cursor: Option<String>,
-}
-
-/// The result of `link.snapshot`: what a satellite's player reads of the
+/// The result of `link.tracks`: what a satellite's player reads of the
 /// library.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct LinkSnapshot {
+pub struct LinkTracks {
     /// Each appearance asked for, in order: `null` for one the library
     /// does not have.
     pub tracks: Vec<Option<TrackSummary>>,
@@ -403,7 +301,7 @@ pub struct LinkSnapshot {
 /// The params of `link.copies`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkCopiesParams {
     /// The track appearance.
     pub track_id: TrackId,
@@ -443,7 +341,7 @@ pub struct HubCopy {
 /// as its outbox sends it, with the stamps of this send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkObservationParams {
     /// The listen's ID, which is also its source key at the hub: sent
     /// again, it is taken in once.
@@ -490,7 +388,8 @@ pub struct LinkObserved {
 #[serde(
     tag = "topic",
     rename_all = "snake_case",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum LinkPlayerEvent {
     /// A complete player state.
@@ -511,7 +410,7 @@ pub enum LinkPlayerEvent {
 /// What a satellite tells its hub every few seconds with `link.ping`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkPingParams {
     /// Whether the satellite's player is playing.
     pub playing: bool,
@@ -538,12 +437,12 @@ pub struct LinkPinged {
 /// The params of `link.renew`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkRenewParams {
-    /// This attempt's ID, made by the satellite: the command the hub
-    /// answers once. Its token is not kept, so the same attempt again is
+    /// This attempt's command ID, made by the satellite: the command the
+    /// hub answers once. Its token is not kept, so the same attempt again is
     /// refused.
-    pub attempt: CommandId,
+    pub command_id: CommandId,
     /// The signature, as 128 hex digits, of [`link_renew_proof`] with the
     /// key the satellite proved when it joined.
     pub proof: String,
@@ -560,16 +459,16 @@ pub struct LinkRenewed {
 }
 
 /// What a satellite signs to renew its link session: a fixed label, the
-/// hub's ID, its own, the SHA-256 of the token it holds, and the attempt's
-/// ID. The signature is good for replacing that token, once.
-pub fn link_renew_proof(hub: Id, satellite: Id, token_hash: &[u8; 32], attempt: Id) -> Vec<u8> {
+/// hub's ID, its own, the SHA-256 of the token it holds, and the call's
+/// command ID. The signature is good for replacing that token, once.
+pub fn link_renew_proof(hub: Id, satellite: Id, token_hash: &[u8; 32], command: Id) -> Vec<u8> {
     const LABEL: &[u8] = b"ritornel link renew proof v1\0";
     let mut message = Vec::with_capacity(LABEL.len() + 16 + 16 + 32 + 16);
     message.extend_from_slice(LABEL);
     message.extend_from_slice(hub.as_bytes());
     message.extend_from_slice(satellite.as_bytes());
     message.extend_from_slice(token_hash);
-    message.extend_from_slice(attempt.as_bytes());
+    message.extend_from_slice(command.as_bytes());
     message
 }
 
@@ -850,49 +749,5 @@ mod tests {
         ] {
             assert_eq!(InviteLink::parse(&wrong), None, "{wrong}");
         }
-    }
-
-    #[test]
-    fn totals_since_params_rejects_unknown_fields() {
-        let err = serde_json::from_str::<LinkTotalsSinceParams>(
-            r#"{"sinceRevision":4,"extraField":true}"#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("extraField"), "{err}");
-
-        let paged = serde_json::from_str::<LinkTotalsSinceParams>(
-            r#"{"sinceRevision":4,"cursor":"r:9:4:abc","limit":100}"#,
-        )
-        .unwrap();
-        assert_eq!(paged.cursor.as_deref(), Some("r:9:4:abc"));
-        assert_eq!(paged.limit, Some(100));
-    }
-
-    #[test]
-    fn totals_since_wire_formats_ms_timestamp() {
-        let rec = RecordingTotals {
-            listener_id: Id::from_bytes([0x01; 16]).into(),
-            recording_id: Id::from_bytes([0x11; 16]).into(),
-            play_count: 2,
-            last_played_at_ms: Some(1_700_000_000_000),
-            last_played_date_ymd: Some(20231114),
-            rating: None,
-            loved_sources: 0,
-            updated_at_revision: 5,
-            rev: 5,
-        };
-        let wire = serde_json::to_value(rec).unwrap();
-        assert_eq!(wire["lastPlayedAtMs"], 1_700_000_000_000i64);
-        assert_eq!(wire["lastPlayedDateYmd"], 20231114);
-        assert!(wire.get("lastPlayedAt").is_none());
-
-        let resp = LinkTotalsSince {
-            library_revision: 9,
-            recordings: vec![rec],
-            albums: Vec::new(),
-            next_cursor: Some("v2:9:4:r:5:1:1".to_owned()),
-        };
-        let resp_wire = serde_json::to_value(resp).unwrap();
-        assert_eq!(resp_wire["nextCursor"], "v2:9:4:r:5:1:1");
     }
 }

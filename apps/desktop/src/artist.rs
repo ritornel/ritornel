@@ -607,7 +607,7 @@ impl Artist {
     ) {
         let generation = self.fetch_gen;
         let http = Arc::clone(&self.net.art);
-        let sizes = self.net.art_sizes.clone();
+        let sizes = self.net.image_sizes.clone();
         let read = self
             .net
             .rt()
@@ -1745,7 +1745,7 @@ mod tests {
                         break;
                     }
                 }
-                // `GET /v1/art/{imageId}/{size}?token= HTTP/1.1`
+                // `GET /v1/images/{imageId}/{size}?token= HTTP/1.1`
                 let path = first.split(' ').nth(1).unwrap_or_default();
                 let path = path.split('?').next().unwrap_or_default();
                 let mut parts = path.rsplit('/');

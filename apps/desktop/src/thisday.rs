@@ -123,7 +123,7 @@ pub(crate) fn remember(day: &OnThisDay, this_year: i32) -> Vec<Remembered> {
             .filter(|play| play.track.artist.as_deref() == Some(artist))
             .collect();
         let Some(first) = theirs.iter().copied().reduce(|earliest, play| {
-            if play.at.unwrap_or(0) < earliest.at.unwrap_or(0) {
+            if play.played_at_ms.unwrap_or(0) < earliest.played_at_ms.unwrap_or(0) {
                 play
             } else {
                 earliest
@@ -204,7 +204,9 @@ mod tests {
         Play {
             play_id: (Id::new_v7(0, [0; 10])).into(),
             // November 16th of that year, near enough: the order is what counts.
-            at: Some(i64::from(year - 1970) * 31_556_952_000 + i64::from(hour) * 3_600_000),
+            played_at_ms: Some(
+                i64::from(year - 1970) * 31_556_952_000 + i64::from(hour) * 3_600_000,
+            ),
             local_date: Some(format!("{year}-11-16")),
             local_hour: Some(hour),
             zone: None,
@@ -217,7 +219,7 @@ mod tests {
                 artist: Some(artist.to_owned()),
                 album: Some(album.to_owned()),
             },
-            ms_played: None,
+            played_ms: None,
             duration_ms: None,
             outcome: PlayOutcome::Listened,
             counts: true,

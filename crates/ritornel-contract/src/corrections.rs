@@ -12,7 +12,7 @@ use crate::{CommandId, DecisionId, ProposalId, ReleaseId, SourceItemId};
 /// The params of `curation.discs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DiscsParams {
     /// One folder, by its path under its root, with `/` between its parts.
     /// Its discs come with the file at each position. Left out, every
@@ -102,7 +102,7 @@ pub struct DiscList {
 /// folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LookupParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -143,7 +143,7 @@ pub enum LookupOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct CatalogueAlbum {
+pub struct CatalogAlbum {
     /// Its MusicBrainz release group ID.
     pub release_group: String,
     /// Its title.
@@ -172,7 +172,7 @@ pub struct DiscLookup {
     #[cfg_attr(test, ts(optional))]
     pub failure: Option<String>,
     /// The albums its current reply names, if it has one.
-    pub albums: Vec<CatalogueAlbum>,
+    pub albums: Vec<CatalogAlbum>,
 }
 
 /// The result of `curation.lookup`.
@@ -380,7 +380,7 @@ impl CurationApplyParams {
 /// The params of `curation.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProposalGetParams {
     /// The proposal.
     pub proposal_id: ProposalId,
@@ -400,7 +400,7 @@ pub struct ProposalGot {
 /// One proposal with the candidate to preview it with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Choice {
     /// The proposal.
     pub proposal_id: ProposalId,
@@ -418,7 +418,7 @@ pub struct Choice {
 /// The params of `curation.preview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreviewParams {
     /// The proposals, each once with its candidate, previewed together as
     /// one. Choices whose values disagree for one field of one file are
@@ -490,7 +490,7 @@ pub struct PreviewShown {
 /// A yes to one proposal's candidate, naming the proposal as it was shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Confirmation {
     /// The proposal.
     pub proposal_id: ProposalId,
@@ -508,7 +508,7 @@ pub struct Confirmation {
 /// The params of a `curation.apply` that confirms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfirmParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -550,7 +550,7 @@ pub struct Answered {
 /// The params of a `curation.apply` that declines: no to a proposal, as it was shown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeclineParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -577,7 +577,7 @@ pub struct DeclineParams {
 /// The params of a `curation.apply` that keeps apart: two albums never to be one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeepApartParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -589,7 +589,7 @@ pub struct KeepApartParams {
 /// The params of a `curation.apply` that undoes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UndoParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -662,7 +662,7 @@ pub struct Answer {
 /// The params of `curation.answers`: one page of the ledger.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AnswersParams {
     /// The answers older than this one; from the newest when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -693,7 +693,7 @@ pub struct AnswerList {
 /// The params of `curation.answer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AnswerParams {
     /// The answer.
     pub decision_id: DecisionId,

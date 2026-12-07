@@ -49,8 +49,8 @@ fn applied(stored: StoredRun) -> AppliedRun {
         streams: unsigned(stored.streams),
         new_streams: unsigned(stored.new_streams),
         in_force: stored.in_force,
-        applied_at: stored.applied_at_ms,
-        undone_at: stored.undone_at_ms,
+        applied_at_ms: stored.applied_at_ms,
+        undone_at_ms: stored.undone_at_ms,
         reader: stored.reader,
     }
 }
@@ -396,7 +396,7 @@ mod tests {
 
     fn stream() -> Value {
         json!({
-            "endedAt": 1_552_684_449_000_i64, "msPlayed": 221_000,
+            "endedAtMs": 1_552_684_449_000_i64, "playedMs": 221_000,
             "trackUri": "spotify:track:0000000000000000000001", "title": "Low Tide",
             "artist": "Calla Brandt", "platform": "ios",
         })
@@ -407,7 +407,7 @@ mod tests {
         let run = Id::from_bytes([9; 16]);
         let (_, begun_at) = core.staging().streams(run, T0).unwrap().unwrap();
         let report: ImportReport = serde_json::from_value(json!({
-            "madeAt": T0, "grouperVersion": grouper,
+            "madeAtMs": T0, "grouperVersion": grouper,
             "playRuleVersion": ritornel_engine::PLAY_RULE_VERSION, "streams": 1, "events": 1,
             "respelled": 0, "scrobbles": 0, "scrobblesExcluded": 0, "scrobblesEchoes": 0,
             "tiers": [], "years": [], "offline": 0, "offlineTimestamped": 0,

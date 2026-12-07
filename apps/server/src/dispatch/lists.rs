@@ -204,7 +204,7 @@ impl Core {
 
     /// The JPEG from the cache, the satellite's hub, or the local renderer.
     pub(crate) async fn cover(self: &Arc<Self>, art: Id, size: u32) -> Result<Vec<u8>, NoCover> {
-        if !ritornel_contract::ART_SIZES.contains(&size) {
+        if !ritornel_contract::IMAGE_SIZES.contains(&size) {
             return Err(NoCover::NotFound);
         }
         if let Ok(bytes) = tokio::fs::read(self.cover_path(art, size)).await {
@@ -250,7 +250,7 @@ impl Core {
 
         let path = format!(
             "{}/{}/{size}",
-            ritornel_contract::route::ART,
+            ritornel_contract::route::IMAGES,
             ritornel_contract::ImageId::from(art)
         );
         let answer = uplink

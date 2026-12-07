@@ -91,7 +91,7 @@ pub use command::{CommandResult, LibraryCreateParams, LibraryCreated, Receipt, R
 pub use corrections::{
     AlbumShape, Answer, AnswerEvidence, AnswerGot, AnswerList, AnswerParams, AnswerVerb,
     AnswerWritten, Answered, AnsweredCandidate, AnsweredLayout, AnsweredReply, AnswersParams,
-    CatalogueAlbum, Choice, ConfirmParams, Confirmation, CurationApplyParams, CurationList,
+    CatalogAlbum, Choice, ConfirmParams, Confirmation, CurationApplyParams, CurationList,
     CurationSummary, DeclineParams, Disc, DiscFile, DiscList, DiscLookup, DiscsParams, FileValue,
     KeepApartParams, LayoutMethod, LookupDone, LookupOutcome, LookupParams, PreviewParams,
     PreviewShown, Proposal, ProposalCandidate, ProposalChange, ProposalEvidence, ProposalGetParams,
@@ -129,14 +129,14 @@ pub use imports::{
 pub use inspect::{
     ActiveOutputRuntime, AudioRuntime, ColumnSchema, ConflictsReport, DbInspection, DbSummary,
     EntityProvenance, IndexSchema, InspectedAssignment, InspectedAudioAsset, InspectedDelivery,
-    InspectedIdentifierClaim, InspectedIdentityDecision, InspectedIdentityExclusion,
-    InspectedIngestConflict, InspectedMetadataClaim, InspectedObservation, InspectedOutboxItem,
-    InspectedPlayCorrection, InspectedSourceItem, InspectedSourceRevision, LibraryRevisionEntry,
-    LibraryRevisionsPage, LinkRuntime, MAX_INSPECT_ROWS, MasterPullSample, MigrationSummary,
-    OpsConflictsParams, OpsDb, OpsEntityKind, OpsEntityParams, OpsOrder, OpsPlayParams,
-    OpsRevisionsParams, OpsRuntimeParams, OpsTableParams, OutboxDepths, PlayProvenance,
-    QueueDepths, RuntimeCounter, RuntimeSnapshot, StorageStatus, TableLayer, TableObjectKind,
-    TablePage, TableSchema,
+    InspectedEntity, InspectedIdentifierClaim, InspectedIdentityDecision,
+    InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
+    InspectedObservation, InspectedOutboxItem, InspectedPlayCorrection, InspectedSourceItem,
+    InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage, LinkRuntime,
+    MAX_INSPECT_ROWS, MasterPullSample, MigrationSummary, OpsConflictsParams, OpsDb, OpsEntityKind,
+    OpsEntityParams, OpsOrder, OpsPlayParams, OpsRevisionsParams, OpsRuntimeParams, OpsTableParams,
+    OutboxDepths, PlayProvenance, QueueDepths, RuntimeCounter, RuntimeSnapshot, StorageStatus,
+    TableLayer, TableObjectKind, TablePage, TableSchema,
 };
 pub use lastfm::{
     DeliveryCount, DoubtfulTrack, ImportSchedule, KeyParams, LastImport, LastfmReport,
@@ -152,11 +152,10 @@ pub use library::{
     SourceAdded, SourceKind, SourcesAddParams, SourcesList,
 };
 pub use link::{
-    AlbumTotals, Awake, HubCopy, HubStatus, InviteLink, LinkCopies, LinkCopiesParams, LinkGranted,
-    LinkInvite, LinkInviteParams, LinkManageParams, LinkManaged, LinkObservationParams,
-    LinkObserved, LinkPingParams, LinkPinged, LinkPlayerEvent, LinkRenewParams, LinkRenewed,
-    LinkRequest, LinkSnapshot, LinkSnapshotParams, LinkStatus, LinkTotalsSince,
-    LinkTotalsSinceParams, ObservationTaken, RecordingTotals, SatelliteStatus, link_renew_proof,
+    Awake, HubCopy, HubStatus, InviteLink, LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite,
+    LinkInviteParams, LinkManageParams, LinkManaged, LinkObservationParams, LinkObserved,
+    LinkPingParams, LinkPinged, LinkPlayerEvent, LinkRenewParams, LinkRenewed, LinkRequest,
+    LinkStatus, LinkTracks, LinkTracksParams, ObservationTaken, SatelliteStatus, link_renew_proof,
     link_request_proof,
 };
 pub use list::{
@@ -165,7 +164,7 @@ pub use list::{
     ListSupport, Located, MAX_FILTER_IDS, Page, Predicate, PredicateName, Quality, Query, Section,
     Shelf, SongRow, Sort, SortKey, TrackCopy, TrackLocateTarget, TracksLocateParams,
 };
-pub use media::{ART_SIZES, MEDIA_TOKEN_PARAM, MediaToken};
+pub use media::{IMAGE_SIZES, MEDIA_TOKEN_PARAM, MediaToken};
 pub use methods::{
     HubOnly, LinkAccess, METHODS, Method, MethodInfo, MethodKind, MethodVisitor, OnSatellite,
     visit_methods,
@@ -182,19 +181,20 @@ pub use playback::{
     PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus, PlayerLoadTracksParams,
     ProgressEvent, QueryCollection, QueueAddParams, QueueClearParams, QueueEditParams, QueueEntry,
     QueueEvent, QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindow,
-    QueueWindowParams, Repeat, SkipDirection, SourceItems, SourcesItemsParams, TrackSummary,
+    QueueWindowParams, Repeat, SetMediaTargetParams, SkipDirection, SourceItems,
+    SourcesItemsParams, TrackSummary,
 };
 pub use rating::{MAX_RATING, RatingSet, RatingSetParams};
 pub use search::{MAX_SEARCH_RESULTS, SearchParams, SearchResults, SongFound};
 pub use secret::{SecretString, SecretUrl};
 pub use server::{
-    AutoRun, AutoTrigger, BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason,
-    BackupStatus, ClientKind, DEFAULT_LOG_LIMIT, Descriptor, DismissParams, Dismissed, FreeDisk,
-    HealthProblem, HealthProblemKind, HealthReport, HelloParams, LibraryStatus, Limits, LogEntry,
-    MAX_CLIENT_TEXT, MAX_LOG_LIMIT, NONCE_PARAM, NoParams, OpsLogs, OpsLogsParams, PlayerInfo,
-    PlayerKind, PlayerSummary, PlayersList, PresenceHello, PublicDescriptor, ServerInfo,
-    ServerRole, ServerStatus, ServersList, Versions, WatchState, WatchStatus, WatchedFolder,
-    WatchedKind, WatchingParams, WatchingSet, descriptor_proof,
+    Acknowledged, AutoRun, AutoTrigger, BackedUp, BackupFailure, BackupMade, BackupParams,
+    BackupReason, BackupStatus, ClientKind, DEFAULT_LOG_LIMIT, Descriptor, DismissParams,
+    Dismissed, FreeDisk, HealthProblem, HealthProblemKind, HealthReport, HelloParams,
+    LibraryStatus, Limits, LogEntry, MAX_CLIENT_TEXT, MAX_LOG_LIMIT, NONCE_PARAM, NoParams,
+    OpsLogs, OpsLogsParams, PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello,
+    PublicDescriptor, ServerInfo, ServerRole, ServerStatus, ServersList, Versions, WatchState,
+    WatchStatus, WatchedFolder, WatchedKind, WatchingParams, WatchingSet, descriptor_proof,
 };
 pub use settings::{
     LibrarySettings, LibrarySettingsSet, ListenNetwork, ListenOn, LogLevel, ServerSettings,
@@ -208,12 +208,12 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 17;
+pub const CONTRACT_VERSION: u32 = 18;
 
 /// The oldest contract version this build accepts from a peer.
 ///
 /// Matches `min_contract_version` in `contract/version.toml`.
-pub const MIN_CONTRACT_VERSION: u32 = 17;
+pub const MIN_CONTRACT_VERSION: u32 = 18;
 
 /// A peer's advertised contract version and minimum accepted compatibility floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -275,12 +275,6 @@ pub fn legacy_contract_version(raw: &serde_json::Value) -> Option<u32> {
 /// Typed capability flags advertised in a server descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Capability {
-    /// The `servers` event topic.
-    EventsServers,
-    /// The `library` event topic.
-    EventsLibrary,
-    /// Cover serving at `GET /v1/art/{artId}/{size}`.
-    MediaArt,
     /// Linking (`link.invite`, `link.manage`, `link.status`).
     Link,
     /// Local audio output (`playback.*` / `queue.*`).
@@ -298,9 +292,6 @@ pub enum Capability {
 impl Capability {
     /// Every capability flag in registry order.
     pub const ALL: &[Self] = &[
-        Self::EventsServers,
-        Self::EventsLibrary,
-        Self::MediaArt,
         Self::Link,
         Self::Playback,
         Self::Players,
@@ -312,9 +303,6 @@ impl Capability {
     /// The wire string written in `PublicDescriptor.capabilities` and `CAPABILITIES`.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::EventsServers => capability::EVENTS_SERVERS,
-            Self::EventsLibrary => capability::EVENTS_LIBRARY,
-            Self::MediaArt => capability::MEDIA_ART,
             Self::Link => capability::LINK,
             Self::Playback => capability::PLAYBACK,
             Self::Players => capability::PLAYERS,
@@ -331,25 +319,12 @@ impl Capability {
 
     /// Whether a satellite relies on its hub's advertised capability for this feature.
     pub const fn is_forwarded(self) -> bool {
-        matches!(
-            self,
-            Self::EventsLibrary | Self::Devices | Self::CurationLookup | Self::Lastfm
-        )
+        matches!(self, Self::Devices | Self::CurationLookup | Self::Lastfm)
     }
 }
 
 /// The capability flags a server may list in its descriptor.
 pub mod capability {
-    /// The server has the `servers` topic: it sends one server's full
-    /// status whenever it changes.
-    pub const EVENTS_SERVERS: &str = "events.servers";
-
-    /// The server has the `library` topic: a hint after each library write.
-    pub const EVENTS_LIBRARY: &str = "events.library";
-
-    /// The server serves covers at `GET /v1/art/{artId}/{size}`, with the
-    /// media token from `media.token`.
-    pub const MEDIA_ART: &str = "media.art";
     /// The server can be linked to another: `link.invite` on a hub,
     /// `link.manage` on a server with no library, and `link.status`.
     pub const LINK: &str = "link";
@@ -414,10 +389,10 @@ pub mod route {
     /// Whether the server is up: a [`Health`]. It needs a credential.
     pub const HEALTH: &str = "/v1/health";
 
-    /// Covers: `GET /v1/art/{imageId}/{size}` under this prefix. It takes the
+    /// Covers: `GET /v1/images/{imageId}/{size}` under this prefix. It takes the
     /// credential in a header, or a [media token](crate::MediaToken) in the
     /// query string, and nothing else takes a media token.
-    pub const ART: &str = "/v1/art";
+    pub const IMAGES: &str = "/v1/images";
 
     /// The body of [`HEALTH`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

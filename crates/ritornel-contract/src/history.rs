@@ -75,9 +75,9 @@ pub struct PlayedListen {
     /// The listen.
     pub observation_id: ObservationId,
     /// When it began, by the playing server's clock.
-    pub started_at: i64,
+    pub started_at_ms: i64,
     /// When it ended, by the same clock.
-    pub ended_at: i64,
+    pub ended_at_ms: i64,
     /// Why it began: `user_pick`, `auto_advance`, `repeat` or `resume`.
     pub start_reason: String,
     /// Why it ended: `finished`, `next`, `previous`, `jump`, `replaced`,
@@ -88,7 +88,7 @@ pub struct PlayedListen {
     /// Where it ended.
     pub end_position_ms: u64,
     /// Audio actually rendered.
-    pub ms_played: u64,
+    pub played_ms: u64,
     /// The listen it continues after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -111,7 +111,7 @@ pub struct Play {
     /// for a stream or a player's log. Left out for a play with no date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub at: Option<i64>,
+    pub played_at_ms: Option<i64>,
     /// Its local date, as `YYYY-MM-DD`, in `zone`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -138,7 +138,7 @@ pub struct Play {
     /// not known, such as a scrobble or a player's log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub ms_played: Option<u64>,
+    pub played_ms: Option<u64>,
     /// The track's length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -163,7 +163,7 @@ pub struct PlayCursor {
     /// The play's instant. Left out for a play with no date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub at: Option<i64>,
+    pub played_at_ms: Option<i64>,
     /// The play's ID.
     pub play_id: PlayId,
 }
@@ -171,7 +171,7 @@ pub struct PlayCursor {
 /// The params of `history.recent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryRecentParams {
     /// How many plays, at most 500. The default is 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,7 +202,7 @@ pub struct RecentPlays {
 /// The params of `history.onThisDay`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OnThisDayParams {
     /// The day, as `MM-DD`. The default is today, where the server is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,7 +225,7 @@ pub struct OnThisDay {
 /// The params of `history.export`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryExportParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -261,7 +261,7 @@ pub struct HistoryExported {
 /// The params of `history.rebuild`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryRebuildParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -319,9 +319,9 @@ pub struct YearPlays {
 #[serde(rename_all = "camelCase")]
 pub struct YearSpan {
     /// The first year.
-    pub from: i32,
+    pub from_year: i32,
     /// This year.
-    pub to: i32,
+    pub to_year: i32,
 }
 
 /// One of the records of an artist that was played most.
@@ -364,12 +364,12 @@ pub struct HistoryOf {
     /// first nor the last, so both are left out when every play is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub first_played: Option<String>,
+    pub first_played_date: Option<String>,
     /// The local date of the last play, as `YYYY-MM-DD`. Left out when the
     /// last play has no local date, though an earlier one has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub last_played: Option<String>,
+    pub last_played_date: Option<String>,
     /// The plays in the 365 days before now.
     pub last_year: u64,
     /// The dated plays by year, oldest first. A year with none is left out,
@@ -398,7 +398,7 @@ pub struct HistoryOf {
 /// their record was bought still arrives.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryArtistParams {
     /// The library's artist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -454,7 +454,7 @@ pub enum HeardOrder {
 /// The params of `history.artists` and `history.albums`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HeardListParams {
     /// The order. Played most first when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -488,11 +488,11 @@ pub struct Heard {
     /// The local date of the first, as `YYYY-MM-DD`, when one has a date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub first_played: Option<String>,
+    pub first_played_date: Option<String>,
     /// The local date of the last, as `YYYY-MM-DD`, when one has a date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub last_played: Option<String>,
+    pub last_played_date: Option<String>,
 }
 
 /// One artist heard, with files or not.
@@ -562,7 +562,7 @@ pub struct HeardAlbums {
 /// The params of `history.recording`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecordingHistoryParams {
     /// The track: the appearance that is playing, which names its song and
     /// its record.
@@ -658,7 +658,7 @@ pub struct HistoryStream {
     /// The first month, as `YYYY-MM`. Left out while there is no history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub from: Option<String>,
+    pub from_month: Option<String>,
     /// How many months there are, from the first to this one.
     pub months: u32,
     /// All the plays in each month.

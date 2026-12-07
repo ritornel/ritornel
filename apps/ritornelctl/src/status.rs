@@ -115,7 +115,7 @@ fn stopped(problem: &HealthProblem) -> String {
     let mut line = format!(
         "{}, since {}",
         record::what(problem),
-        crate::lastfm::utc(problem.since)
+        crate::lastfm::utc(problem.began_at_ms)
     );
     if let Some(detail) = &problem.detail {
         line.push_str(&format!(": {detail}"));
@@ -137,17 +137,17 @@ fn backups(backup: &BackupStatus, lines: &mut Vec<(&str, String)>) {
         "Backup",
         match &backup.last {
             Some(last) if last.present => match &last.path {
-                Some(path) => format!("{}, {path}", crate::lastfm::utc(last.at)),
-                None => crate::lastfm::utc(last.at),
+                Some(path) => format!("{}, {path}", crate::lastfm::utc(last.made_at_ms)),
+                None => crate::lastfm::utc(last.made_at_ms),
             },
             Some(last) => match &last.path {
                 Some(path) => format!(
                     "none: the last, {}, is no longer at {path}",
-                    crate::lastfm::utc(last.at),
+                    crate::lastfm::utc(last.made_at_ms),
                 ),
                 None => format!(
                     "none: the last, {}, is no longer present",
-                    crate::lastfm::utc(last.at),
+                    crate::lastfm::utc(last.made_at_ms),
                 ),
             },
             None => "none yet: run `ritornelctl backup`".to_owned(),
@@ -156,8 +156,8 @@ fn backups(backup: &BackupStatus, lines: &mut Vec<(&str, String)>) {
     lines.push(("Backup folder", place.clone()));
     if let Some(failed) = &backup.failed {
         let detail = match &failed.message {
-            Some(message) => format!("{}: {message}", crate::lastfm::utc(failed.at)),
-            None => crate::lastfm::utc(failed.at),
+            Some(message) => format!("{}: {message}", crate::lastfm::utc(failed.failed_at_ms)),
+            None => crate::lastfm::utc(failed.failed_at_ms),
         };
         lines.push(("Backup failed", detail));
     }
@@ -190,7 +190,7 @@ fn watched(folder: &WatchedFolder) -> String {
     if let Some(detail) = &folder.detail {
         line.push_str(&format!(" ({detail})"));
     }
-    if let Some(since) = folder.pending_since {
+    if let Some(since) = folder.pending_since_at_ms {
         line.push_str(&format!(
             ", changes waiting since {}",
             crate::lastfm::utc(since)
@@ -198,12 +198,12 @@ fn watched(folder: &WatchedFolder) -> String {
     }
     let what = match folder.kind {
         WatchedKind::Music => "rescan",
-        WatchedKind::Pictures => "import",
+        WatchedKind::Images => "import",
     };
     match &folder.last_auto {
         Some(last) => line.push_str(&format!(
             ", last {what} on its own {} after {}, {}",
-            crate::lastfm::utc(last.started_at),
+            crate::lastfm::utc(last.started_at_ms),
             last.trigger.as_str(),
             last.state.as_str()
         )),
@@ -281,7 +281,7 @@ mod tests {
             routes: vec!["studio-mac.local:4747".to_owned()],
             linked_at_ms: 0,
             answers: Some(true),
-            since_ms: None,
+            since_at_ms: None,
             route: None,
             problem: None,
         });
@@ -347,7 +347,7 @@ Backup folder     /Volumes/Backups/Ritornel
 "
         );
         let last = BackupMade {
-            at,
+            made_at_ms: at,
             path: Some(format!("{place}/ritornel-backup-2025-11-21-170102")),
             reason: BackupReason::OnDemand,
             present: true,
@@ -357,7 +357,7 @@ Backup folder     /Volumes/Backups/Ritornel
                 place: Some(place.clone()),
                 last: Some(last.clone()),
                 failed: Some(BackupFailure {
-                    at: at + 86_400_000,
+                    failed_at_ms: at + 86_400_000,
                     message: Some(
                         "the backup folder /Volumes/Backups/Ritornel is not there: is its \
                          disk connected?"
@@ -408,7 +408,7 @@ Backup failed     2025-11-22 17:01 UTC: the backup folder /Volumes/Backups/Ritor
         let at = 1_763_744_462_000;
         let problem = |kind, count, detail: Option<&str>, dismissable| HealthProblem {
             kind,
-            since: at,
+            began_at_ms: at,
             count,
             detail: detail.map(str::to_owned),
             dismissable,
@@ -481,14 +481,14 @@ Note              1 scrobble may not have reached Last.fm, since 2025-11-21 17:0
             problems: vec![
                 HealthProblem {
                     kind: HealthProblemKind::ImportFailed,
-                    since: 1_763_744_462_000,
+                    began_at_ms: 1_763_744_462_000,
                     count: 3,
                     detail: None,
                     dismissable: false,
                 },
                 HealthProblem {
                     kind: HealthProblemKind::Unreadable,
-                    since: 1_763_744_462_000,
+                    began_at_ms: 1_763_744_462_000,
                     count: 1,
                     detail: Some("disk I/O error".to_owned()),
                     dismissable: false,
@@ -556,11 +556,11 @@ Log path          /srv/ritornel/logs
                     kind: WatchedKind::Music,
                     state: WatchState::Watching,
                     detail: None,
-                    pending_since: Some(1_763_294_410_000),
+                    pending_since_at_ms: Some(1_763_294_410_000),
                     last_auto: Some(AutoRun {
                         trigger: AutoTrigger::Change,
-                        started_at: 1_763_294_400_000,
-                        finished_at: Some(1_763_294_401_000),
+                        started_at_ms: 1_763_294_400_000,
+                        finished_at_ms: Some(1_763_294_401_000),
                         state: JobState::Succeeded,
                         job_id: None,
                     }),
@@ -570,7 +570,7 @@ Log path          /srv/ritornel/logs
                     kind: WatchedKind::Music,
                     state: WatchState::Polling,
                     detail: Some("no events".to_owned()),
-                    pending_since: None,
+                    pending_since_at_ms: None,
                     last_auto: None,
                 },
             ],

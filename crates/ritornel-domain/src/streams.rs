@@ -158,7 +158,7 @@ pub fn pins<'a>(
                 continue;
             };
             let r = &stream.record;
-            let listen = (r.ended_at, r.ms_played, r.track_uri.clone());
+            let listen = (r.ended_at_ms, r.played_ms, r.track_uri.clone());
             for scrobble in correction
                 .targets
                 .iter()
@@ -325,7 +325,7 @@ pub fn events(streams: &[Stream]) -> Vec<Event> {
     let mut by: BTreeMap<(i64, i64, &str), Members<'_>> = BTreeMap::new();
     for (at, stream) in streams.iter().enumerate() {
         let r = &stream.record;
-        by.entry((r.ended_at, r.ms_played, r.track_uri.as_str()))
+        by.entry((r.ended_at_ms, r.played_ms, r.track_uri.as_str()))
             .or_default()
             .push((at, stream));
     }
@@ -752,11 +752,11 @@ pub fn lengths(streams: &[Stream], events: &[Event]) -> HashMap<String, i64> {
         let ran_to_end = std::iter::once(stream)
             .chain(rows)
             .any(|row| row.record.reason_end.as_deref() == Some(TRACK_DONE));
-        if ran_to_end && r.ms_played > THIRTY_SECONDS_MS {
+        if ran_to_end && r.played_ms > THIRTY_SECONDS_MS {
             played
                 .entry(r.track_uri.as_str())
                 .or_default()
-                .push(r.ms_played);
+                .push(r.played_ms);
         }
     }
     played
@@ -840,8 +840,8 @@ mod tests {
         Stream {
             key: format!("sp1:{ended_at}:{ms_played}:{track_uri}:0").into_bytes(),
             record: SpotifyStream {
-                ended_at,
-                ms_played,
+                ended_at_ms: ended_at,
+                played_ms: ms_played,
                 track_uri,
                 title: title.to_owned(),
                 artist: "Calla Brandt".to_owned(),

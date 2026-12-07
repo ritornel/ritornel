@@ -986,7 +986,7 @@ impl LeanBack {
         let px = (COVER * window.scale_factor()).ceil() as u32;
         let name = name.to_owned();
         let read = self.net.clone().map(|net| {
-            let sizes = net.art_sizes.clone();
+            let sizes = net.image_sizes.clone();
             let http = Arc::clone(&net.art);
             crate::covers::AbortOnDrop::new(net.rt().spawn(async move {
                 if let Some(art) = art

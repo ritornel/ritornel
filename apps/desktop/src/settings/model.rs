@@ -303,7 +303,7 @@ fn keep_scan(scans: &mut HashMap<Id, Job>, source: Id, job: Job, from_list: bool
             if scan_progress(&job) <= scan_progress(kept) {
                 return false;
             }
-        } else if !from_list && job.created_at <= kept.created_at {
+        } else if !from_list && job.created_at_ms <= kept.created_at_ms {
             return false;
         }
     }
@@ -479,7 +479,7 @@ impl Model {
                 Err(error) if no_library(&error) => {
                     model.pictures = Some(ImageFolders {
                         folders: Vec::new(),
-                        last_import_at: None,
+                        last_import_at_ms: None,
                         last_import: None,
                     });
                 }
@@ -602,7 +602,7 @@ impl Model {
         if let Some(source) = scanned(&job) {
             let prior = self.scans.get(&source);
             let new_job = prior.is_none_or(|kept| kept.job_id != job.job_id);
-            let tied = prior.is_some_and(|kept| new_job && kept.created_at == job.created_at);
+            let tied = prior.is_some_and(|kept| new_job && kept.created_at_ms == job.created_at_ms);
             let ended = is_ended(&job);
             let changed = keep_scan(&mut self.scans, source, job, false);
             if tied || (changed && (new_job || ended)) {
@@ -1170,8 +1170,8 @@ impl Model {
         };
         let period = TimeZonePeriod {
             zone: adding.zone,
-            from: (!adding.from.is_empty()).then_some(adding.from),
-            until: None,
+            from_date: (!adding.from.is_empty()).then_some(adding.from),
+            until_date: None,
         };
         let mut periods = zones.to_vec();
         periods.push(period);
@@ -1380,7 +1380,7 @@ mod tests {
     fn a_start_reply_after_completion_leaves_the_scan_finished() -> Result<(), serde_json::Error> {
         let id = Id::from_bytes([1; 16]);
         let queued: Job = serde_json::from_value(serde_json::json!({
-            "jobId": JobId::from(id), "kind": "scan", "state": "queued", "createdAt": 1,
+            "jobId": JobId::from(id), "kind": "scan", "state": "queued", "createdAtMs": 1,
             "done": 0, "failed": 0, "skipped": 0, "bytes": 0
         }))?;
         let mut scans = HashMap::new();
@@ -1692,8 +1692,8 @@ mod tests {
                         configured: true,
                         account: Some("pat".to_owned()),
                         sign_in_again: false,
-                        scrobbling_since: None,
-                        waiting_for_import_since: None,
+                        scrobbling_since_at_ms: None,
+                        waiting_for_import_since_at_ms: None,
                         zones_set: !state.zones.is_empty(),
                         imported: 0,
                         import: ImportSchedule::default(),
@@ -1835,9 +1835,9 @@ mod tests {
                             skipped: 0,
                             label: None,
                             error: None,
-                            created_at: 1,
-                            started_at: Some(1),
-                            finished_at: None,
+                            created_at_ms: 1,
+                            started_at_ms: Some(1),
+                            finished_at_ms: None,
                             scan: None,
                             sync: None,
                         };
@@ -1879,8 +1879,8 @@ mod tests {
         fn period(zone: &str, from: Option<&str>) -> TimeZonePeriod {
             TimeZonePeriod {
                 zone: zone.to_owned(),
-                from: from.map(str::to_owned),
-                until: None,
+                from_date: from.map(str::to_owned),
+                until_date: None,
             }
         }
 

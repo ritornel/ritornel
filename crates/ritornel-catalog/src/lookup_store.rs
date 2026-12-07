@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use ritornel_contract::CatalogueAlbum;
+use ritornel_contract::CatalogAlbum;
 use ritornel_domain::key::LookupReplyKey;
 use ritornel_domain::propose::ReplyRelease;
 use ritornel_domain::reply::read_disc_reply;
@@ -197,7 +197,7 @@ fn albums(
     connection: &Connection,
     asked: Asked<'_>,
     keys: &[String],
-) -> Result<HashMap<String, Vec<CatalogueAlbum>>, Error> {
+) -> Result<HashMap<String, Vec<CatalogAlbum>>, Error> {
     let mut by_key = HashMap::new();
     let mut bodies = connection.prepare_cached(
         "SELECT CAST(zstd_decompress(body_zstd) AS TEXT) FROM lookup_response WHERE id = ?1",
@@ -208,13 +208,13 @@ fn albums(
         };
         let body: String = bodies.query_row([reply_id], |row| row.get(0))?;
         let (releases, _) = parse_disc_reply(reply_id, key, status, &body);
-        let mut found: Vec<CatalogueAlbum> = Vec::new();
+        let mut found: Vec<CatalogAlbum> = Vec::new();
         for rel in releases {
             if let Some(album) = found.iter_mut().find(|a| a.release_group == rel.group) {
                 album.releases += 1;
                 continue;
             }
-            found.push(CatalogueAlbum {
+            found.push(CatalogAlbum {
                 release_group: rel.group,
                 title: rel.group_title.or(rel.title).unwrap_or_default(),
                 artist: rel.artist,
@@ -373,7 +373,7 @@ impl Catalog {
         finish: F,
     ) -> Result<Written, Error>
     where
-        F: FnOnce(i64, HashMap<String, Vec<CatalogueAlbum>>) -> String + Send + 'static,
+        F: FnOnce(i64, HashMap<String, Vec<CatalogAlbum>>) -> String + Send + 'static,
     {
         let asked = AskedOwned::of(asked);
         self.write(request, move |write| {

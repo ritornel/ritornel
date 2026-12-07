@@ -2404,7 +2404,7 @@ fn locate_follows_entity_successor_to_canonical_row() {
                 text: None,
                 filter: None,
                 sort: None,
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: TrackLocateTarget::Track {
                     track_id: TrackId::from(bonus_ta_pid),
                 },
@@ -2444,7 +2444,7 @@ fn locate_follows_entity_successor_to_canonical_row() {
             text: None,
             filter: None,
             sort: None,
-            as_of_ms: None,
+            as_of_at_ms: None,
             target: AlbumLocateTarget::Album {
                 album: AlbumRef::ReleaseGroup {
                     id: ReleaseGroupId::from(old_group_pid),
@@ -2458,7 +2458,7 @@ fn locate_follows_entity_successor_to_canonical_row() {
             text: None,
             filter: None,
             sort: None,
-            as_of_ms: None,
+            as_of_at_ms: None,
             target: AlbumLocateTarget::Album {
                 album: AlbumRef::ReleaseGroup {
                     id: ReleaseGroupId::from(main_group_pid),
@@ -2507,7 +2507,7 @@ fn locate_follows_entity_successor_to_canonical_row() {
                 text: None,
                 filter: None,
                 sort: None,
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: AlbumLocateTarget::Album {
                     album: AlbumRef::Release {
                         id: ReleaseId::from(bonus_rel_pid),

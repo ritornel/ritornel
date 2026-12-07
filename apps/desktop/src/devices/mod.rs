@@ -1228,7 +1228,7 @@ impl DevicesPage {
                 continue;
             }
             let (what, then) = words::attention(one.reason);
-            let then = match one.since_ms {
+            let then = match one.since_at_ms {
                 Some(since) if one.reason != DeviceAttentionCode::Connect => {
                     format!(
                         "{then} Since {}.",

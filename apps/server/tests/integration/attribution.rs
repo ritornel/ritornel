@@ -253,8 +253,8 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
             command_id: key().into(),
             periods: vec![TimeZonePeriod {
                 zone: "Europe/London".to_owned(),
-                from: None,
-                until: None,
+                from_date: None,
+                until_date: None,
             }],
             expected_revision: Some(zones.revision),
         })
@@ -334,7 +334,7 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
 
 fn stream() -> SpotifyStream {
     serde_json::from_value(serde_json::json!({
-        "endedAt": 1_552_684_449_000_i64, "msPlayed": 221_000,
+        "endedAtMs": 1_552_684_449_000_i64, "playedMs": 221_000,
         "trackUri": "spotify:track:0000000000000000000001", "title": "Low Tide",
         "artist": "Calla Brandt",
     }))
@@ -495,8 +495,8 @@ async fn zones_decided_on_a_revision_they_have_moved_past_are_refused_and_the_cu
                 command_id: idempotency_key.into(),
                 periods: vec![TimeZonePeriod {
                     zone: zone.to_owned(),
-                    from: None,
-                    until: None,
+                    from_date: None,
+                    until_date: None,
                 }],
                 expected_revision,
             };

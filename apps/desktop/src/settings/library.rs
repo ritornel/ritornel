@@ -118,7 +118,7 @@ fn record(
         // What is wrong or what happened, since when and why, and what to
         // do or what Ritornel does, in the words `ritornelctl status` says
         // too.
-        let since = format!("Since {}", when(problem.since, clock));
+        let since = format!("Since {}", when(problem.began_at_ms, clock));
         let said = match &problem.detail {
             Some(detail) => format!("{since}: {detail}"),
             None => since,
@@ -182,8 +182,8 @@ pub(super) fn render(
     let last = model
         .scans
         .values()
-        .filter(|job| job.finished_at.is_some())
-        .max_by_key(|job| job.finished_at);
+        .filter(|job| job.finished_at_ms.is_some())
+        .max_by_key(|job| job.finished_at_ms);
     let total: u64 = running.iter().filter_map(|job| job.total).sum();
     let done: u64 = running.iter().map(|job| job.done).sum();
     let known = running.iter().all(|job| job.total.is_some()) && total > 0;
@@ -366,7 +366,7 @@ pub(super) fn render(
                 })),
             })
             .children(picture.as_ref().and_then(|(name, _)| {
-                watching(watched(name, WatchedKind::Pictures), watch_on, clock)
+                watching(watched(name, WatchedKind::Images), watch_on, clock)
             }))
             .child(actions().child(push(
                 "choose-pictures",
@@ -407,7 +407,7 @@ pub(super) fn render(
                 );
             div().child(counted).children(
                 pictures
-                    .and_then(|pictures| pictures.last_import_at)
+                    .and_then(|pictures| pictures.last_import_at_ms)
                     .map(|at| sub(format!("Imported {}", when(at, clock)))),
             )
         };

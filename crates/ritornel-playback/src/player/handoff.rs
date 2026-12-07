@@ -57,7 +57,7 @@ impl Player {
             }
             LinkHandoffParams::Load {
                 movement,
-                attempt,
+                handoff_id: attempt,
                 snapshot,
             } => {
                 let command = step(movement, 2, "link.handoff.load")?;

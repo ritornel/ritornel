@@ -229,7 +229,7 @@ pub struct JobsEvent {
 /// The params of `events.subscribe` and `events.unsubscribe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TopicsParams {
     /// The selected player. Omitted for this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -273,8 +273,8 @@ impl Raw {
             .as_deref()
             .map_or((None, None, None), device_words);
         Ok(Row::Music(SpotifyStream {
-            ended_at,
-            ms_played,
+            ended_at_ms: ended_at,
+            played_ms: ms_played,
             track_uri,
             title,
             artist,
@@ -507,8 +507,8 @@ mod tests {
         assert_eq!(
             stream,
             SpotifyStream {
-                ended_at: 1_552_684_449_000,
-                ms_played: 221_000,
+                ended_at_ms: 1_552_684_449_000,
+                played_ms: 221_000,
                 track_uri: "spotify:track:0000000000000000000001".to_owned(),
                 title: "Low Tide".to_owned(),
                 artist: "Calla Brandt".to_owned(),

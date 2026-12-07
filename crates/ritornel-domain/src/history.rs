@@ -2054,7 +2054,7 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
 
 /// When a Spotify stream began: its end instant less the time played.
 pub fn stream_start_ms(stream: &ritornel_contract::SpotifyStream) -> i64 {
-    stream.ended_at.saturating_sub(stream.ms_played)
+    stream.ended_at_ms.saturating_sub(stream.played_ms)
 }
 
 /// When a stream was: its end less the time played, in UTC, read in the
@@ -2214,7 +2214,7 @@ fn derive_streams_of(
             (true, Outcome::Listened, CountBasis::SourceVerdict)
         } else {
             let (counts, outcome) = judge_alone(
-                record.ms_played,
+                record.played_ms,
                 inputs.lengths.get(&record.track_uri).copied(),
                 record.reason_end.as_deref(),
             );
@@ -2259,7 +2259,7 @@ fn derive_streams_of(
             appearance: binding.and_then(|binding| binding.appearance),
             source_item: head.source_item,
             time: stream_time(head, inputs.zone_periods),
-            ms_played: Some(record.ms_played),
+            ms_played: Some(record.played_ms),
             track_duration_ms: None,
             outcome,
             counts,

@@ -34,14 +34,14 @@ pub struct LastfmStatus {
     /// off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub scrobbling_since: Option<i64>,
+    pub scrobbling_since_at_ms: Option<i64>,
     /// Since when nothing is scrobbled until an import from Last.fm has
     /// run, because the library was restored from a backup and Last.fm may
     /// already have plays it holds waiting. The hub imports by itself; the
     /// plays waiting go once it has. Left out when nothing waits for that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub waiting_for_import_since: Option<i64>,
+    pub waiting_for_import_since_at_ms: Option<i64>,
     /// Scrobbles recorded, by state: `pending`, `sending`, `accepted`,
     /// `ignored`, `refused` or `unknown`.
     #[serde(default)]
@@ -77,12 +77,12 @@ pub struct ImportSchedule {
     /// and while none will start on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub next: Option<i64>,
-    /// From this time on, a client opening starts one. Left out as `next`
-    /// is.
+    pub next_at_ms: Option<i64>,
+    /// From this time on, a client opening starts one. Left out as
+    /// `nextAtMs` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub on_open_after: Option<i64>,
+    pub on_open_after_at_ms: Option<i64>,
     /// Why none starts on its own, when none will: this server is not the
     /// hub, has no API key, is not signed in, was refused its session, or
     /// the listener has no zones.
@@ -97,7 +97,7 @@ pub struct ImportSchedule {
 #[serde(rename_all = "camelCase")]
 pub struct LastImport {
     /// When it ended.
-    pub ended: i64,
+    pub ended_at_ms: i64,
     /// `succeeded`, `failed` or `cancelled`.
     pub state: JobState,
     /// Why it failed.
@@ -132,7 +132,7 @@ pub struct SignInStarted {
 /// The params of `lastfm.signInFinish`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignInFinishParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -158,7 +158,7 @@ pub struct SignInFinished {
 /// The params of a command that takes nothing but its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeyParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -179,7 +179,7 @@ pub struct SignedOut {
 /// The params of `lastfm.sync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LastfmSyncParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -233,7 +233,7 @@ pub struct SyncSummary {
 /// The params of `lastfm.setScrobbling`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScrobblingParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -252,13 +252,13 @@ pub struct ScrobblingSet {
     /// Plays from this time on are scrobbled. Left out when it is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub scrobbling_since: Option<i64>,
+    pub scrobbling_since_at_ms: Option<i64>,
 }
 
 /// The params of `lastfm.report`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LastfmReportParams {
     /// How many doubtful tracks to list, at most 1000. The default is 50.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,11 +347,11 @@ pub struct LastfmReport {
     /// The first and the last play imported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub first: Option<i64>,
-    /// See `first`.
+    pub first_play_at_ms: Option<i64>,
+    /// See `firstPlayAtMs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub last: Option<i64>,
+    pub last_play_at_ms: Option<i64>,
 }
 
 /// One stretch of time the listener spent in one zone.
@@ -365,12 +365,12 @@ pub struct TimeZonePeriod {
     /// before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub from: Option<String>,
+    pub from_date: Option<String>,
     /// The day after the last, as `YYYY-MM-DD` in that zone. Left out for
     /// every day after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub until: Option<String>,
+    pub until_date: Option<String>,
 }
 
 /// The result of `history.timeZones`. Where periods overlap, the one that
@@ -389,7 +389,7 @@ pub struct TimeZonePeriods {
 /// The params of `history.setTimeZones`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetTimeZonesParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -419,7 +419,7 @@ pub struct TimeZonesSet {
 /// The params of `tracks.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrackGetParams {
     /// The track.
     pub track_id: TrackId,
@@ -433,7 +433,7 @@ pub struct TrackLove {
     /// Who said it: a service and account, as `lastfm:name`, or `you`.
     pub by: String,
     /// When.
-    pub at: i64,
+    pub loved_at_ms: i64,
 }
 
 /// The result of `tracks.get`: one track, its plays and its loves.
@@ -462,7 +462,7 @@ pub struct TrackDetail {
     /// The last of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub last_played: Option<i64>,
+    pub last_played_at_ms: Option<i64>,
     /// The loves in force.
     pub loves: Vec<TrackLove>,
 }

@@ -611,7 +611,7 @@ impl Rig {
                 exclude_done: false,
                 sync_rule_id: None,
                 group_by: None,
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 500,
             })
@@ -828,7 +828,7 @@ async fn a_folder_is_set_up_synced_and_the_second_sync_has_nothing_to_do() {
                 exclude_done: false,
                 sync_rule_id: None,
                 group_by: None,
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 500,
             })
@@ -1167,7 +1167,7 @@ async fn rows_are_grouped_filtered_and_paged_and_formats_are_on_offer() {
                 exclude_done: false,
                 sync_rule_id: None,
                 group_by: None,
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 500,
             };
@@ -1192,7 +1192,7 @@ async fn rows_are_grouped_filtered_and_paged_and_formats_are_on_offer() {
             }
             let inside = ask(&|params| {
                 params.group_by = Some(by);
-                params.parent_id = Some(group.group_id.clone());
+                params.parent_key = Some(group.group_key.clone());
                 params.offset = 1;
                 params.limit = 1;
             })
@@ -1905,7 +1905,7 @@ async fn a_run_that_is_stopped_leaves_nothing_half_written_and_holds_its_device_
                 exclude_done: false,
                 sync_rule_id: None,
                 group_by: Some(DeviceGroupBy::Album),
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 50,
             })
@@ -2086,7 +2086,7 @@ async fn a_sync_that_an_earlier_server_left_is_failed_and_stands_in_for_none() {
             .await
             .unwrap()
             .job;
-        assert_eq!((found.state, found.started_at), (JobState::Failed, None));
+        assert_eq!((found.state, found.started_at_ms), (JobState::Failed, None));
         let started = rig.sync(device, |_| {}).await.unwrap();
         assert_ne!(started.job.job_id, left.into());
         assert_eq!(
@@ -2772,11 +2772,11 @@ async fn a_setting_that_changes_as_a_device_is_synced_is_planned_for_once_it_is_
         let found = rig.ready(device).await;
         assert_eq!(found.plan.unwrap().counts.remove.tracks, 3);
         // What it was already is no change, and it does not come again.
-        let since = found.device.connection.since_ms;
+        let since = found.device.connection.since_at_ms;
         let device_revision = found.device.device_revision;
         rig.set(device, |set| set.ignored = Some(false)).await;
         let same = rig.get(device).await;
-        assert!(same.device.connection.attached && same.device.connection.since_ms == since);
+        assert!(same.device.connection.attached && same.device.connection.since_at_ms == since);
         assert_eq!(same.device.activity, DeviceActivity::Idle);
         assert!(same.device.device_revision >= device_revision);
         // What is wanted again is read as if it had just come.
@@ -4070,7 +4070,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
                 .call::<DevicesMusic>(&DeviceMusicParams {
                     device_id: device.into(),
                     group_by,
-                    parent_id,
+                    parent_key: parent_id,
                     offset,
                     limit,
                 })
@@ -4091,7 +4091,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
             .call::<DevicesMusic>(&DeviceMusicParams {
                 device_id: (Id::from_bytes([0xee; 16])).into(),
                 group_by: None,
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 50,
             })
@@ -4162,7 +4162,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
                 assert_eq!(group.title.as_deref(), Some("Tin Weather"));
                 assert_eq!(group.album_tracks, Some(3));
             }
-            let expanded = ask(&rig.client, Some(by), Some(group.group_id.clone()), 1, 1)
+            let expanded = ask(&rig.client, Some(by), Some(group.group_key.clone()), 1, 1)
                 .await
                 .unwrap();
             assert_eq!(
@@ -4172,7 +4172,7 @@ async fn music_on_device_is_listed_grouped_annotated_and_forwarded_through_a_sat
             let DeviceMusicRow::Track(track) = &expanded.rows[0] else {
                 panic!("expected track row under group");
             };
-            assert_eq!(track.parent_id.as_deref(), Some(group.group_id.as_str()));
+            assert_eq!(track.parent_key.as_deref(), Some(group.group_key.as_str()));
         }
 
         // Add a 4th track to the same album: album group gains a pending Add
@@ -4353,7 +4353,7 @@ async fn exclude_done_hides_finished_actions_and_counters_report_partial_failure
                     exclude_done,
                     sync_rule_id: None,
                     group_by,
-                    parent_id: None,
+                    parent_key: None,
                     offset: 0,
                     limit: 500,
                 })
@@ -4564,7 +4564,7 @@ async fn music_pending_survives_pre_freeze_matches_in_window_actions_and_updates
             .call::<DevicesMusic>(&DeviceMusicParams {
                 device_id: device.into(),
                 group_by: Some(DeviceGroupBy::Album),
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 500,
             })
@@ -4617,7 +4617,7 @@ async fn music_pending_survives_pre_freeze_matches_in_window_actions_and_updates
                 exclude_done: true,
                 sync_rule_id: None,
                 group_by: None,
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 500,
             })
@@ -4630,7 +4630,7 @@ async fn music_pending_survives_pre_freeze_matches_in_window_actions_and_updates
             .call::<DevicesMusic>(&DeviceMusicParams {
                 device_id: device.into(),
                 group_by: Some(DeviceGroupBy::Album),
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 500,
             })
@@ -4653,7 +4653,7 @@ async fn music_pending_survives_pre_freeze_matches_in_window_actions_and_updates
             .call::<DevicesMusic>(&DeviceMusicParams {
                 device_id: device.into(),
                 group_by: None,
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 500,
             })
@@ -4835,7 +4835,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
             .call::<DevicesMusic>(&DeviceMusicParams {
                 device_id: device.into(),
                 group_by: Some(DeviceGroupBy::Album),
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 500,
             })
@@ -4876,7 +4876,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
             .call::<DevicesMusic>(&DeviceMusicParams {
                 device_id: device.into(),
                 group_by: Some(DeviceGroupBy::Album),
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 500,
             })
@@ -4921,7 +4921,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
                 exclude_done: false,
                 sync_rule_id: None,
                 group_by: None,
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 50,
             })
@@ -4974,7 +4974,7 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
                 exclude_done: false,
                 sync_rule_id: None,
                 group_by: None,
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 50,
             })
@@ -5282,7 +5282,7 @@ mod scrobbled {
             rig.synced(device, |ask| ask.begin_again = true).await;
             let probe = rig.get(device).await.probe.unwrap();
             assert!(probe.clock.is_some());
-            assert!(rig.get(device).await.device.connect_by_ms.is_none());
+            assert!(rig.get(device).await.device.connect_by_at_ms.is_none());
             let replug = async || {
                 rig.machine.unplug();
                 rig.until(device, "away", |found| !found.device.connection.attached)
@@ -5304,7 +5304,7 @@ mod scrobbled {
                 })
                 .await;
             assert_eq!(delivered.plays.unwrap().count, 1);
-            assert!(delivered.device.connect_by_ms.is_some());
+            assert!(delivered.device.connect_by_at_ms.is_some());
             replug().await;
             assert_eq!(fake.scrobbled().len(), 1);
             // Turned off, what is played after stays here.
@@ -5695,7 +5695,7 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
                 exclude_done: false,
                 sync_rule_id: None,
                 group_by: Some(DeviceGroupBy::Artist),
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 50,
             })
@@ -5726,7 +5726,7 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
             .call::<DevicesMusic>(&DeviceMusicParams {
                 device_id: device.into(),
                 group_by: Some(DeviceGroupBy::Artist),
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 50,
             })
@@ -5834,7 +5834,7 @@ async fn spent_plan_is_hidden_during_post_run_read() {
                 exclude_done: false,
                 sync_rule_id: None,
                 group_by: Some(DeviceGroupBy::Album),
-                parent_id: None,
+                parent_key: None,
                 offset: 0,
                 limit: 50,
             })
@@ -7740,8 +7740,8 @@ async fn zune_mtp_end_to_end_sync_retag_counters_loves_replace_carry_and_forget_
         assert_eq!(plays.total, 2);
         for play in &plays.plays {
             assert_eq!(play.at_ms, None);
-            assert!(play.not_before_ms.is_some());
-            assert!(play.not_after_ms.is_some());
+            assert!(play.not_before_at_ms.is_some());
+            assert!(play.not_after_at_ms.is_some());
             assert_eq!(
                 play.delivery,
                 DeviceDelivery::NotSent {

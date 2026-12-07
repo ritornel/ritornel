@@ -206,8 +206,8 @@ pub(super) fn render(
         .children(model.problems.get(&Group::Account).cloned().map(problem));
 
     // ---- Scrobbling
-    let on = status.scrobbling_since.is_some();
-    let scrobbling_said = match status.scrobbling_since {
+    let on = status.scrobbling_since_at_ms.is_some();
+    let scrobbling_said = match status.scrobbling_since_at_ms {
         Some(since) => format!(
             "On since {}{}",
             when(since, clock),
@@ -232,7 +232,7 @@ pub(super) fn render(
             ),
         ]))
         .children(model.problems.get(&Group::Scrobbling).cloned().map(problem))
-        .children(status.waiting_for_import_since.map(|since| {
+        .children(status.waiting_for_import_since_at_ms.map(|since| {
             note(format!(
                 "Nothing has been sent since {}, when this library was restored from a backup: \
                  Last.fm may already have plays sent after it was taken. {}",

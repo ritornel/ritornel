@@ -206,7 +206,7 @@ async fn renew_as(
     greeted(hub, held)
         .await
         .call::<LinkRenew>(&LinkRenewParams {
-            attempt: attempt.into(),
+            command_id: attempt.into(),
             proof: proof(scratch, hub.server_id(), desk, held, attempt),
         })
         .await
@@ -1073,7 +1073,7 @@ async fn both_tokens_work_until_the_new_one_is_used() {
         ] {
             let refused = socket
                 .call::<LinkRenew>(&LinkRenewParams {
-                    attempt: attempt.into(),
+                    command_id: attempt.into(),
                     proof: wrong,
                 })
                 .await
@@ -1194,7 +1194,7 @@ async fn a_link_token_seen_in_plain_http_is_revoked_at_once() {
         // Each route a token may come to in the open, those that ask for no
         // credential among them.
         // and each place a credential may ride.
-        let art = format!("{}/{}/64", route::ART, key());
+        let art = format!("{}/{}/64", route::IMAGES, key());
         for (path, in_query) in [
             (route::HEALTH, None),
             (route::DESCRIPTOR, None),

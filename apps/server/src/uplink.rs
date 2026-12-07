@@ -417,7 +417,7 @@ impl Uplink {
             routes: self.link.routes.clone(),
             linked_at_ms: self.link.linked_at_ms,
             answers: reach.answers,
-            since_ms: reach.since_ms,
+            since_at_ms: reach.since_ms,
             route: reach.route.map(|address| match reach.via {
                 Some(via) if via != address => format!("{via} ({address})"),
                 _ => address,
@@ -441,7 +441,7 @@ impl Uplink {
         .with_detail("reason", "hub_unreachable")
         .with_detail("hub", self.link.hub_name.clone());
         if let Some(since) = reach.since_ms {
-            error = error.with_detail("sinceMs", since);
+            error = error.with_detail("sinceAtMs", since);
         }
         if let Some(problem) = reach.problem {
             error = error.with_detail("problem", problem);
@@ -1694,7 +1694,7 @@ mod relay_tests {
                     "role": "hub",
                     "isThisServer": true,
                     "reachable": true,
-                    "sinceMs": null,
+                    "sinceAtMs": null,
                     "contractVersion": 14,
                     "minContractVersion": 14,
                     "capabilities": [],

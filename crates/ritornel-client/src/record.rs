@@ -136,7 +136,7 @@ mod tests {
     fn problem(kind: HealthProblemKind, count: u64) -> HealthProblem {
         HealthProblem {
             kind,
-            since: 0,
+            began_at_ms: 0,
             count,
             detail: None,
             dismissable: false,

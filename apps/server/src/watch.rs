@@ -202,7 +202,7 @@ impl Folder {
     fn kind(&self) -> WatchedKind {
         match self.source {
             Some(_) => WatchedKind::Music,
-            None => WatchedKind::Pictures,
+            None => WatchedKind::Images,
         }
     }
 }
@@ -888,7 +888,7 @@ pub(crate) fn tick(core: &Core, watch: &mut Watch, now: Now) {
             // folder is looked at when the hub starts whatever its age.
             None => {
                 let due = watched.imported.as_ref().is_none_or(|last| {
-                    now.wall_ms.saturating_sub(last.started_at) >= ms(RESCAN_EVERY)
+                    now.wall_ms.saturating_sub(last.started_at_ms) >= ms(RESCAN_EVERY)
                 });
                 if due {
                     due_imports.push((key.clone(), folder));
@@ -1349,8 +1349,8 @@ pub(crate) fn auto_run(job: &ritornel_engine::Job) -> Option<AutoRun> {
     let params: Params = serde_json::from_str(&job.params_json).ok()?;
     Some(AutoRun {
         trigger: params.trigger,
-        started_at: job.started_at_ms.unwrap_or(job.created_at_ms),
-        finished_at: job.finished_at_ms,
+        started_at_ms: job.started_at_ms.unwrap_or(job.created_at_ms),
+        finished_at_ms: job.finished_at_ms,
         state: crate::dispatch::job_state(job.state),
         job_id: Some(job.public_id.into()),
     })
@@ -1360,8 +1360,8 @@ pub(crate) fn auto_run(job: &ritornel_engine::Job) -> Option<AutoRun> {
 pub(crate) fn imported(trigger: AutoTrigger, started_at: i64, now_ms: i64, ok: bool) -> AutoRun {
     AutoRun {
         trigger,
-        started_at,
-        finished_at: Some(now_ms),
+        started_at_ms: started_at,
+        finished_at_ms: Some(now_ms),
         state: if ok {
             JobState::Succeeded
         } else {

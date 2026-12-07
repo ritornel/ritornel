@@ -60,13 +60,13 @@ impl Core {
         BackupStatus {
             place,
             last: last.map(|taken| BackupMade {
-                at: taken.at_ms,
+                made_at_ms: taken.at_ms,
                 present: std::path::Path::new(&taken.path).is_dir(),
                 path: show_paths.then_some(taken.path),
                 reason: BackupReason::from_wire(&taken.reason).unwrap_or(BackupReason::OnDemand),
             }),
             failed: failed.map(|failed| BackupFailure {
-                at: failed.at_ms,
+                failed_at_ms: failed.at_ms,
                 message: show_paths.then_some(failed.message),
             }),
         }
@@ -105,7 +105,7 @@ impl Core {
         Ok(BackedUp {
             receipt: Receipt::done(params.command_id, None),
             backup: BackupMade {
-                at: taken.at_ms,
+                made_at_ms: taken.at_ms,
                 path: show_paths.then(|| taken.path.to_string_lossy().into_owned()),
                 reason: taken.reason,
                 present: true,

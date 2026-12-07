@@ -42,20 +42,27 @@ pub enum Vbr {
     HardCbr,
 }
 
-/// LAME quality preset or constant bitrate in kbps.
+/// LAME quality preset or constant bitrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Mp3 {
+    /// LAME's `-V0` preset.
     V0,
+    /// LAME's `-V2` preset.
     V2,
-    Cbr(u16),
+    /// A constant bitrate.
+    Cbr {
+        /// The bitrate in kbps.
+        #[serde(rename = "bitrateKbps")]
+        bitrate_kbps: u16,
+    },
 }
 
 /// Output codec and its encoder options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "codec", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Target {
     Mp3 {
         /// Quality preset or constant bitrate.
@@ -119,7 +126,7 @@ pub struct TranscodeStatus {
 /// Encode a batch into the hub's cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TranscodeParams {
     /// Client-generated command ID, reused on retry.
     pub command_id: CommandId,
@@ -132,7 +139,7 @@ pub struct TranscodeParams {
 /// Evict all currently unpinned entries on the hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TranscodePruneParams {
     /// Client-generated command ID, reused on retry.
     pub command_id: CommandId,
@@ -187,7 +194,7 @@ pub struct TranscodeItem {
 /// nothing of the others.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranscodeOutcome {
     /// An encode is in the cache. The job keeps the key after eviction, so a later download can return 404.
     #[serde(rename_all = "camelCase")]

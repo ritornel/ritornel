@@ -511,7 +511,7 @@ methods! {
     /// control and its system shows as playing. Kept in memory, and always
     /// about the server called: it is never forwarded.
     PlaybackSetMediaTarget: "playback.setMediaTarget", Session, needs: [PlaybackControl],
-    MediaTarget => MediaTarget, on_satellite: Local;
+    SetMediaTargetParams => MediaTarget, on_satellite: Local;
 
     /// `playback.play`: replaces the queue with what it names and plays it.
     PlaybackPlay: "playback.play", Command, needs: [PlaybackControl],
@@ -773,16 +773,11 @@ methods! {
     LinkStatusCall: "link.status", Query, needs: [StatusRead],
     NoParams => LinkStatus, on_satellite: Local;
 
-    /// `link.snapshot`: on a hub, what a satellite's player reads of the
+    /// `link.tracks`: on a hub, what a satellite's player reads of the
     /// library: what tracks show, a release's tracks in order, and whom a
     /// player plays for.
-    LinkSnapshotCall: "link.snapshot", Query, needs: [LibraryRead],
-    LinkSnapshotParams => LinkSnapshot, on_satellite: Local, link_only: true;
-
-    /// `link.totalsSince`: on a hub, recording and album play/rating totals
-    /// updated since a given library revision.
-    LinkTotalsSinceCall: "link.totalsSince", Query, needs: [LibraryRead],
-    LinkTotalsSinceParams => LinkTotalsSince, on_satellite: Local, link_only: true;
+    LinkTracksCall: "link.tracks", Query, needs: [LibraryRead],
+    LinkTracksParams => LinkTracks, on_satellite: Local, link_only: true;
 
     /// `link.copies`: on a hub, the masters of a track, best first, for a
     /// satellite to fetch and play.
@@ -798,7 +793,7 @@ methods! {
 
     /// `link.event`: a live player event from a satellite's presence connection.
     LinkEvent: "link.event", Session, needs: [LibraryRead, StatusRead],
-    LinkPlayerEvent => NoParams, on_satellite: Local, link_only: true;
+    LinkPlayerEvent => Acknowledged, on_satellite: Local, link_only: true;
 
     /// `link.handoff`: one step of a move, accepted only from the player's hub.
     LinkHandoff: "link.handoff", Session, needs: [PlaybackControl],
@@ -823,7 +818,7 @@ methods! {
     /// the new session does the same, so a satellite that stopped in
     /// between confirms as it reconnects.
     LinkConfirm: "link.confirm", Session, needs: [],
-    NoParams => NoParams, on_satellite: Local, link_only: true;
+    NoParams => Acknowledged, on_satellite: Local, link_only: true;
 
     /// `server.settings`: the settings of the server called, each with
     /// what gave it. A satellite answers with its own. Paths are omitted
@@ -1101,8 +1096,7 @@ mod tests {
                 "link.invite",
                 "link.manage",
                 "link.status",
-                "link.snapshot",
-                "link.totalsSince",
+                "link.tracks",
                 "link.copies",
                 "link.observation",
                 "link.event",

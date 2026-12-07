@@ -429,8 +429,8 @@ fn an_artist_with_no_files_is_heard_by_their_name_spelled_as_played_most() {
         [("odile castellan", 3, false)]
     );
     let odile = &artists[0];
-    assert_eq!(odile.heard.first_played.as_deref(), Some("2026-11-12"));
-    assert_eq!(odile.heard.last_played.as_deref(), Some("2026-11-14"));
+    assert_eq!(odile.heard.first_played_date.as_deref(), Some("2026-11-12"));
+    assert_eq!(odile.heard.last_played_date.as_deref(), Some("2026-11-14"));
     let albums = rig.albums();
     assert_eq!(albums.len(), 1);
     assert_eq!(
@@ -853,10 +853,13 @@ fn a_play_stamped_after_today_is_never_first_or_last_heard() {
     let artists = rig.artists();
     let odile = &artists[0];
     assert_eq!(odile.heard.plays, 3);
-    assert_eq!(odile.heard.first_played.as_deref(), Some("2026-11-13"));
-    assert_eq!(odile.heard.last_played.as_deref(), Some("2026-11-13"));
+    assert_eq!(odile.heard.first_played_date.as_deref(), Some("2026-11-13"));
+    assert_eq!(odile.heard.last_played_date.as_deref(), Some("2026-11-13"));
     let albums = rig.albums();
-    assert_eq!(albums[0].heard.last_played.as_deref(), Some("2026-11-13"));
+    assert_eq!(
+        albums[0].heard.last_played_date.as_deref(),
+        Some("2026-11-13")
+    );
 }
 
 #[test]

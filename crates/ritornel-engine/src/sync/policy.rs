@@ -47,7 +47,7 @@ fn target(target: DeviceLossyTarget) -> Target {
             mode: match mode {
                 wire::Mp3::V0 => Mp3::V0,
                 wire::Mp3::V2 => Mp3::V2,
-                wire::Mp3::Cbr(kbps) => Mp3::Cbr(kbps),
+                wire::Mp3::Cbr { bitrate_kbps } => Mp3::Cbr(bitrate_kbps),
             },
         },
         DeviceLossyTarget::Opus {
@@ -192,7 +192,7 @@ mod tests {
     fn a_format_no_device_can_have_is_refused() {
         let odd = DeviceFormat::Encode {
             target: DeviceLossyTarget::Mp3 {
-                mode: wire::Mp3::Cbr(123),
+                mode: wire::Mp3::Cbr { bitrate_kbps: 123 },
             },
         };
         assert!(matches!(Policy::of(&odd, ALL), Err(BadFormat::Settings(_))));

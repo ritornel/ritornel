@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// A move of one current queue entry between two places from `players.list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlaybackMoveParams {
     /// Retry this move using the same key.
     pub command_id: CommandId,
@@ -62,7 +62,7 @@ pub struct HandoffSnapshot {
 /// A request on the player's authenticated connection to its hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "step", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum LinkHandoffParams {
     Take {
         movement: PlaybackMoveParams,
@@ -70,7 +70,8 @@ pub enum LinkHandoffParams {
     /// A probe without a snapshot returns the load receipt or retires this attempt.
     Load {
         movement: PlaybackMoveParams,
-        attempt: HandoffId,
+        #[serde(rename = "handoffId")]
+        handoff_id: HandoffId,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -87,7 +88,7 @@ pub enum LinkHandoffParams {
 /// The durable outcome of a step, or a load whose receipt is still absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "step", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum HandoffResult {
     /// The source is paused and still owns the queue.
     Taken { snapshot: HandoffSnapshot },
@@ -141,7 +142,7 @@ mod tests {
     fn taken_response_tolerates_additive_play_context_fields() {
         let id = |b: u8| Id::from_bytes([b; 16]);
         let wire = json!({
-            "step": "taken",
+            "type": "taken",
             "snapshot": {
                 "entries": [{
                     "entryId": QueueEntryId::from(id(1)),
@@ -175,14 +176,14 @@ mod tests {
     fn load_params_rejects_unknown_fields_in_snapshot_entry_context() {
         let id = |b: u8| Id::from_bytes([b; 16]);
         let wire = json!({
-            "step": "load",
+            "type": "load",
             "movement": {
                 "commandId": CommandId::from(id(1)),
                 "from": PlayerId::from(id(2)),
                 "to": PlayerId::from(id(3)),
                 "entryId": QueueEntryId::from(id(4)),
             },
-            "attempt": HandoffId::from(id(5)),
+            "handoffId": HandoffId::from(id(5)),
             "snapshot": {
                 "entries": [{
                     "entryId": QueueEntryId::from(id(4)),
@@ -218,14 +219,14 @@ mod tests {
         });
         for wire in [
             json!({
-                "step": "load",
+                "type": "load",
                 "movement": movement,
-                "attempt": HandoffId::from(id(5)),
+                "handoffId": HandoffId::from(id(5)),
             }),
             json!({
-                "step": "load",
+                "type": "load",
                 "movement": movement,
-                "attempt": HandoffId::from(id(5)),
+                "handoffId": HandoffId::from(id(5)),
                 "snapshot": null,
             }),
         ] {

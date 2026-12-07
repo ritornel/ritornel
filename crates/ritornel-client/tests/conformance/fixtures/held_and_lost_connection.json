@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 17,
+  "contractVersion": 18,
   "name": "held_and_lost_connection",
   "description": "Real ritornel-server targeted player subscriptions, mid-flight held calls lost on abrupt disconnect, and idempotent retry on reconnect.",
   "sessions": [
@@ -13,9 +13,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 17,
+              "contractVersion": 18,
               "kind": "cli",
-              "minContractVersion": 17,
+              "minContractVersion": 18,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -27,7 +27,13 @@
             "id": 1,
             "jsonrpc": "2.0",
             "result": {
-              "artSizes": [
+              "capabilities": [
+                "link",
+                "playback",
+                "curation.lookup"
+              ],
+              "contractVersion": 18,
+              "imageSizes": [
                 64,
                 96,
                 128,
@@ -38,15 +44,6 @@
                 768,
                 1024
               ],
-              "capabilities": [
-                "events.servers",
-                "events.library",
-                "media.art",
-                "link",
-                "playback",
-                "curation.lookup"
-              ],
-              "contractVersion": 17,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxPageRows": 500
@@ -102,7 +99,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 17,
+              "minContractVersion": 18,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",
@@ -238,9 +235,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 17,
+              "contractVersion": 18,
               "kind": "cli",
-              "minContractVersion": 17,
+              "minContractVersion": 18,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -252,7 +249,13 @@
             "id": 1,
             "jsonrpc": "2.0",
             "result": {
-              "artSizes": [
+              "capabilities": [
+                "link",
+                "playback",
+                "curation.lookup"
+              ],
+              "contractVersion": 18,
+              "imageSizes": [
                 64,
                 96,
                 128,
@@ -263,15 +266,6 @@
                 768,
                 1024
               ],
-              "capabilities": [
-                "events.servers",
-                "events.library",
-                "media.art",
-                "link",
-                "playback",
-                "curation.lookup"
-              ],
-              "contractVersion": 17,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxPageRows": 500
@@ -327,7 +321,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 17,
+              "minContractVersion": 18,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",

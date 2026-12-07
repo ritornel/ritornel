@@ -125,7 +125,7 @@ fn player(n: u8, name: &str) -> DeviceDetail {
             },
         },
         "settings": {
-            "format": { "kind": "lossless", "hiRes": "cd" },
+            "format": { "type": "lossless", "hiRes": "cd" },
             "coverPx": 500, "id3v1": false, "reserveBytes": null, "limitBytes": null,
             "whenFull": "ask", "onConnect": "ask", "readPlays": true, "scrobblePlays": true,
             "remindAfterDays": null,
@@ -153,7 +153,7 @@ fn player(n: u8, name: &str) -> DeviceDetail {
             "encodesNeeded": 0, "encodesCached": 0, "byRule": [],
         },
         "run": ended(3, "complete", 46, 46),
-        "plays": { "lastReadMs": NOW, "count": 0, "deliveries": [] },
+        "plays": { "lastReadAtMs": NOW, "count": 0, "deliveries": [] },
     }))
 }
 
@@ -255,7 +255,7 @@ fn asks(device: &mut DeviceDetail, level: DeviceAttentionLevel, reasons: &[&str]
         .map(|reason| DeviceAttentionReason {
             reason: read!(json!(reason)),
             level,
-            since_ms: None,
+            since_at_ms: None,
         })
         .collect();
 }
@@ -494,7 +494,7 @@ impl Fake {
                     }
                     None => &there.run_rows,
                 };
-                let group = params["groupBy"] != "track" && params["parentId"].is_null();
+                let group = params["groupBy"] != "track" && params["parentKey"].is_null();
                 let left_out = params["excludeDone"] == json!(true);
                 let rows: Vec<&DeviceTrackRow> = rows
                     .iter()
@@ -506,7 +506,7 @@ impl Fake {
                     let bytes: u64 = rows.iter().map(|row| row.bytes).sum();
                     page(
                         vec![json!({
-                            "row": "group", "groupId": "album:one", "title": "Invented Album",
+                            "type": "group", "groupKey": "album:one", "title": "Invented Album",
                             "artist": "Invented Artist", "tracks": rows.len(), "albumTracks": 12,
                             "bytes": bytes, "bytesDone": 0, "state": "waiting",
                         })],
@@ -522,11 +522,11 @@ impl Fake {
             }
             "devices.music" => {
                 let device = device.ok_or_else(none)?;
-                let group = params["groupBy"] != "track" && params["parentId"].is_null();
+                let group = params["groupBy"] != "track" && params["parentKey"].is_null();
                 let rows = if group && !there.music.is_empty() {
                     let bytes: u64 = there.music.iter().map(|row| row.bytes).sum();
                     let mut row = json!({
-                        "row": "group", "groupId": "album:one", "title": "Invented Album",
+                        "type": "group", "groupKey": "album:one", "title": "Invented Album",
                         "artist": "Invented Artist", "tracks": there.music.len(),
                         "albumTracks": 12, "bytes": bytes,
                     });
@@ -540,14 +540,14 @@ impl Fake {
                         .iter()
                         .map(|track| {
                             let mut row = json!(track);
-                            row["row"] = json!("track");
+                            row["type"] = json!("track");
                             row
                         })
                         .collect()
                 };
                 let mut page = page(rows, "rows");
                 let mut rev = device.device.device_revision;
-                if there.drift_music_once && !params["parentId"].is_null() {
+                if there.drift_music_once && !params["parentKey"].is_null() {
                     there.drift_music_once = false;
                     rev += 1;
                 }
@@ -567,7 +567,7 @@ impl Fake {
                     "job": {
                         "jobId": JobId::from(id(104)), "kind": "device_sync", "state": "queued",
                         "done": 0,
-                        "bytes": 0, "failed": 0, "skipped": 0, "createdAt": NOW,
+                        "bytes": 0, "failed": 0, "skipped": 0, "createdAtMs": NOW,
                     },
                 }))
             }
@@ -1920,13 +1920,13 @@ fn a_folder_has_no_history_and_no_eject_and_a_player_that_logs_nothing_says_so_i
 fn plays_are_read_as_their_view_opens_and_more_are_read_when_asked_for(cx: &mut TestAppContext) {
     let mut device = player(1, "Player");
     device.device.connection.attached = false;
-    device.device.connect_by_ms = Some(crate::away::now_ms() + 3 * DAY);
+    device.device.connect_by_at_ms = Some(crate::away::now_ms() + 3 * DAY);
     let fake = Fake::with(vec![device]);
     fake.there().plays = (0..150)
         .map(|n| {
             json!({
                 "title": format!("Invented Song {n}"), "atMs": NOW,
-                "delivery": { "state": "accepted" },
+                "delivery": { "type": "accepted" },
             })
         })
         .collect();
@@ -3231,7 +3231,7 @@ fn the_tiles_say_how_each_part_stands_in_a_figure_and_a_few_words() {
     // History says whether plays are imported, and how many were.
     let mut played = pending.clone();
     played.plays = Some(read!(
-        json!({ "lastReadMs": NOW, "count": 214, "deliveries": [] })
+        json!({ "lastReadAtMs": NOW, "count": 214, "deliveries": [] })
     ));
     assert_eq!(
         said_by(&tiles_of(&played, None), View::History).0,
@@ -3384,13 +3384,13 @@ fn the_music_on_it_is_read_once_it_is_looked_at_and_grouped_opened_and_paged(
         (asked["groupBy"].clone(), asked["limit"].clone()),
         (json!("album"), json!(100))
     );
-    assert!(asked["parentId"].is_null());
+    assert!(asked["parentKey"].is_null());
     assert!(open.drawn("music-group") && !open.drawn("nested-row"));
 
     // A group opens to its tracks, and one that is gone is not asked for.
     open.act(|devices, cx| devices.toggle_music_group("album:one", cx));
     assert_eq!(
-        open.fake.last("devices.music")["parentId"],
+        open.fake.last("devices.music")["parentKey"],
         json!("album:one")
     );
     assert!(open.drawn("nested-row"));
@@ -3903,7 +3903,7 @@ fn a_devices_state_says_what_it_does_then_what_is_wrong_then_where_it_is() {
         column(&say(&device)),
         (Mark::away(Status::Quiet), "Not connected")
     );
-    device.device.connect_by_ms = Some(NOW + 3 * DAY);
+    device.device.connect_by_at_ms = Some(NOW + 3 * DAY);
     let by = say(&device);
     assert_eq!(by.mark, Mark::away(Status::Need));
     assert!(
@@ -3911,7 +3911,7 @@ fn a_devices_state_says_what_it_does_then_what_is_wrong_then_where_it_is() {
         "{by:?}"
     );
     // Past the scrobble window, the reminder stays amber and warns it is overdue.
-    device.device.connect_by_ms = Some(NOW - DAY);
+    device.device.connect_by_at_ms = Some(NOW - DAY);
     assert_eq!(
         column(&say(&device)),
         (Mark::away(Status::Need), "Time to connect it")
@@ -3949,7 +3949,7 @@ fn a_device_that_was_ejected_is_safe_to_unplug_for_five_minutes_and_then_not_con
     let mut clock = clock();
     let mut device = player(1, "Player");
     device.device.connection.attached = false;
-    device.device.connection.since_ms = Some(NOW - 60_000);
+    device.device.connection.since_at_ms = Some(NOW - 60_000);
     device.device.connection.ejected_at_ms = Some(NOW - 60_000);
     // Whatever else is to be said of it, for as long as it is in the hand.
     asks(&mut device, DeviceAttentionLevel::Failed, &["sync_failed"]);
@@ -4001,7 +4001,7 @@ fn a_device_that_was_ejected_is_safe_to_unplug_for_five_minutes_and_then_not_con
             .is_some_and(|said| said.starts_with("since today at ")),
         "{since:?}"
     );
-    device.device.connection.since_ms = None;
+    device.device.connection.since_at_ms = None;
     assert_eq!(words::away(&device.device, &pulled, &clock), None);
     // Under another state, that it is away is said beside it.
     let unset = new(device.clone());
@@ -4117,7 +4117,7 @@ fn database_manual(name: &str) -> DeviceDetail {
     if let Some(probe) = &mut device.probe {
         probe.notes = vec![DeviceProbeNote::DatabaseManual];
     }
-    device.device.connection.since_ms = Some(NOW - 60_000);
+    device.device.connection.since_at_ms = Some(NOW - 60_000);
     ended_as(&mut device, 4, "complete", 46, 46);
     device
 }
@@ -4166,12 +4166,12 @@ fn ejecting_a_player_written_to_since_it_was_connected_says_to_update_its_databa
     }
     // Connected again, nothing has been written since, until something is.
     let again = |device: &mut DeviceDetail| {
-        device.device.connection.since_ms = Some(NOW + 1);
+        device.device.connection.since_at_ms = Some(NOW + 1);
     };
     assert_eq!(ejecting(again).as_deref(), plain);
     let part = |device: &mut DeviceDetail| {
         ended_as(device, 8, "stopped", 4, 47);
-        device.device.connection.since_ms = Some(NOW);
+        device.device.connection.since_at_ms = Some(NOW);
     };
     assert_eq!(ejecting(part).as_deref(), hint);
 }
@@ -4408,7 +4408,7 @@ fn each_delivery_of_a_play_is_said_in_words_and_only_a_refusal_in_red() {
 fn connect_by_is_said_while_a_player_is_away_and_its_plays_are_sent() {
     let clock = clock();
     let mut device = player(1, "Player");
-    device.device.connect_by_ms = Some(NOW + 2 * DAY);
+    device.device.connect_by_at_ms = Some(NOW + 2 * DAY);
     let say = |device: &DeviceDetail| super::history::connect_by(device, &clock);
     assert_eq!(say(&device), None, "it is here");
     device.device.connection.attached = false;
@@ -4416,7 +4416,7 @@ fn connect_by_is_said_while_a_player_is_away_and_its_plays_are_sent() {
     assert!(ahead.is_some_and(|(status, what, _)| {
         status == Status::Need && what.starts_with("Connect Player by ")
     }));
-    device.device.connect_by_ms = Some(NOW - DAY);
+    device.device.connect_by_at_ms = Some(NOW - DAY);
     assert!(say(&device).is_some_and(|(_, what, _)| what.contains("was due by")));
     device.settings.scrobble_plays = false;
     assert_eq!(say(&device), None, "nothing is to be sent");
@@ -4762,8 +4762,8 @@ fn a_clock_is_said_to_be_off_by_the_hubs_measure_and_never_by_its_face() {
     let read = |device: &mut DeviceDetail, device_ms: i64, skew_ms: Option<i64>| {
         if let Some(probe) = &mut device.probe {
             probe.clock = Some(DeviceClock {
-                device_ms,
-                host_ms: NOW,
+                device_at_ms: device_ms,
+                host_at_ms: NOW,
                 skew_ms,
             });
         }
@@ -4811,8 +4811,8 @@ fn a_clock_is_said_to_be_off_by_the_hubs_measure_and_never_by_its_face() {
     // Plays read while it was wrong are a quiet note once it is right, and
     // while it is still wrong that is what is said.
     device.plays = Some(read!(json!({
-        "lastReadMs": NOW, "count": 3,
-        "deliveries": [{ "delivery": { "state": "not_sent", "why": "clock_wrong" }, "count": 3 }],
+        "lastReadAtMs": NOW, "count": 3,
+        "deliveries": [{ "delivery": { "type": "not_sent", "why": "clock_wrong" }, "count": 3 }],
     })));
     assert!(warned(&device).is_some_and(|(status, ..)| status == Status::Need));
     read(&mut device, NOW, Some(1_000));
@@ -5682,10 +5682,10 @@ fn zune(n: u8, name: &str) -> DeviceDetail {
         plan.counts = device.device.counts.unwrap_or_default();
     }
     device.plays = Some(read!(json!({
-        "lastReadMs": NOW,
+        "lastReadAtMs": NOW,
         "count": 3,
         "deliveries": [
-            { "delivery": { "state": "not_sent", "why": "undated" }, "count": 3 },
+            { "delivery": { "type": "not_sent", "why": "undated" }, "count": 3 },
         ],
     })));
     device
@@ -5859,11 +5859,11 @@ fn a_zune_s_words_tiles_retags_and_counter_play_windows_are_said_cleanly() {
         read!(json!({
             "playId": PlayId::from(id(10)),
             "atMs": null,
-            "notBeforeMs": from,
-            "notAfterMs": to,
+            "notBeforeAtMs": from,
+            "notAfterAtMs": to,
             "title": "Song",
             "artist": "Artist",
-            "delivery": { "state": "not_sent", "why": "undated" },
+            "delivery": { "type": "not_sent", "why": "undated" },
         }))
     };
     let uk = clock();
@@ -5924,7 +5924,7 @@ fn a_zune_s_words_tiles_retags_and_counter_play_windows_are_said_cleanly() {
     away.device.connection.attached = false;
     away.capabilities.scrobble = false;
     away.settings.scrobble_plays = true;
-    away.device.connect_by_ms = Some(NOW + 2 * DAY);
+    away.device.connect_by_at_ms = Some(NOW + 2 * DAY);
     assert_eq!(super::history::connect_by(&away, &clock()), None);
 }
 
@@ -5942,11 +5942,11 @@ fn a_zune_hides_unsupported_controls_omits_retag_sizes_and_keeps_counter_history
     fake.there().plays = vec![read!(json!({
         "playId": PlayId::from(id(20)),
         "atMs": null,
-        "notBeforeMs": NOW - 2 * DAY,
-        "notAfterMs": NOW,
+        "notBeforeAtMs": NOW - 2 * DAY,
+        "notAfterAtMs": NOW,
         "title": "Harbor Light",
         "artist": "Invented Artist",
-        "delivery": { "state": "not_sent", "why": "undated" },
+        "delivery": { "type": "not_sent", "why": "undated" },
     }))];
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
@@ -5993,11 +5993,11 @@ fn a_zune_hides_unsupported_controls_omits_retag_sizes_and_keeps_counter_history
     open.fake.change(1, |zune| {
         zune.device.device_revision = 3;
         zune.plays = Some(read!(json!({
-            "lastReadMs": NOW,
+            "lastReadAtMs": NOW,
             "count": 4,
             "deliveries": [
-                { "delivery": { "state": "not_sent", "why": "undated" }, "count": 3 },
-                { "delivery": { "state": "not_sent", "why": "unmatched" }, "count": 1 },
+                { "delivery": { "type": "not_sent", "why": "undated" }, "count": 3 },
+                { "delivery": { "type": "not_sent", "why": "unmatched" }, "count": 1 },
             ],
         })));
     });

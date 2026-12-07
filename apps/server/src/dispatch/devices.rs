@@ -132,7 +132,7 @@ pub(crate) fn track_row(row: &PlanRow, show_paths: bool) -> DeviceTrackRow {
     let state = state_of(row);
     DeviceTrackRow {
         sync_action_id: row.id.into(),
-        parent_id: None,
+        parent_key: None,
         kind: row.kind,
         reason: row.reason,
         sync_rule_id: row.rule.map(Into::into),
@@ -279,8 +279,8 @@ fn groups(
                 portraits,
             );
             Some(DeviceRow::Group(DeviceGroupRow {
-                group_id,
-                parent_id: None,
+                group_key: group_id,
+                parent_key: None,
                 kind: same_kind.then_some(first.kind),
                 reason: same_reason.then_some(first.reason),
                 title,
@@ -516,8 +516,8 @@ fn music_groups(
                 portraits,
             );
             Some(DeviceMusicGroupRow {
-                group_id,
-                parent_id: None,
+                group_key: group_id,
+                parent_key: None,
                 title,
                 artist,
                 image_id: art_id.map(Into::into),
@@ -538,18 +538,18 @@ fn music_groups(
                 .then_with(|| {
                     opt_text_key(a.title.as_deref()).cmp(&opt_text_key(b.title.as_deref()))
                 })
-                .then_with(|| a.group_id.cmp(&b.group_id))
+                .then_with(|| a.group_key.cmp(&b.group_key))
         }),
         DeviceGroupBy::Artist => built.sort_by(|a, b| {
             opt_text_key(a.title.as_deref())
                 .cmp(&opt_text_key(b.title.as_deref()))
-                .then_with(|| a.group_id.cmp(&b.group_id))
+                .then_with(|| a.group_key.cmp(&b.group_key))
         }),
         DeviceGroupBy::Rule => built.sort_by(|a, b| {
             let rank = |id: &str| rule_rank.get(id).copied().unwrap_or(usize::MAX);
-            rank(&a.group_id)
-                .cmp(&rank(&b.group_id))
-                .then_with(|| a.group_id.cmp(&b.group_id))
+            rank(&a.group_key)
+                .cmp(&rank(&b.group_key))
+                .then_with(|| a.group_key.cmp(&b.group_key))
         }),
         DeviceGroupBy::Track => {}
     }
@@ -724,7 +724,7 @@ impl Shown<'_> {
             connection: DeviceConnection {
                 attached,
                 host_server_id: host.map(Into::into),
-                since_ms: now.since_ms,
+                since_at_ms: now.since_ms,
                 ejected_at_ms: if attached {
                     None
                 } else {
@@ -748,7 +748,7 @@ impl Shown<'_> {
             to_copy_bytes: plan.map(|(_, summary)| summary.plan.figures.to_copy_bytes),
             counts: plan.map(|(_, summary)| summary.plan.counts),
             last_sync: last,
-            connect_by_ms,
+            connect_by_at_ms: connect_by_ms,
             device_revision: now.revision,
         })
     }
@@ -768,7 +768,7 @@ impl Shown<'_> {
             DeviceAttentionReason {
                 reason,
                 level,
-                since_ms,
+                since_at_ms: since_ms,
             }
         };
         if target.setup == DeviceSetup::Ignored {
@@ -947,8 +947,8 @@ impl Shown<'_> {
                             )
                             .map_err(in_library)?;
                         Some(DeviceClock {
-                            device_ms,
-                            host_ms,
+                            device_at_ms: device_ms,
+                            host_at_ms: host_ms,
                             skew_ms,
                         })
                     }
@@ -1322,8 +1322,8 @@ impl Core {
             })
             .collect();
         let by = params.group_by.unwrap_or(DeviceGroupBy::Track);
-        let portraits = artist_portraits(at, by, params.parent_id.as_deref())?;
-        let found: Vec<DeviceRow> = match (&params.parent_id, by) {
+        let portraits = artist_portraits(at, by, params.parent_key.as_deref())?;
+        let found: Vec<DeviceRow> = match (&params.parent_key, by) {
             (None, DeviceGroupBy::Track) => shown
                 .into_iter()
                 .map(|(_, row)| DeviceRow::Track(Box::new(row)))
@@ -1333,7 +1333,7 @@ impl Core {
                 .into_iter()
                 .filter(|(row, _)| group_of(row, by).0 == *parent)
                 .map(|(_, mut row)| {
-                    row.parent_id = Some(parent.clone());
+                    row.parent_key = Some(parent.clone());
                     DeviceRow::Track(Box::new(row))
                 })
                 .collect(),
@@ -1353,8 +1353,8 @@ impl Core {
     ) -> Result<DeviceMusic, RpcError> {
         limited(params.limit)?;
         let by = params.group_by.unwrap_or(DeviceGroupBy::Track);
-        if params.parent_id.is_some() && by == DeviceGroupBy::Track {
-            return Err(invalid("parentId", "parentId requires groupBy"));
+        if params.parent_key.is_some() && by == DeviceGroupBy::Track {
+            return Err(invalid("parentKey", "parentKey requires groupBy"));
         }
         let target = self.target(at, params.device_id.into())?;
         let (device_revision, overlay) = {
@@ -1362,7 +1362,7 @@ impl Core {
             let state = device.state();
             (state.revision(), state.run.as_ref().map(LiveOverlay::of))
         };
-        let with_album_counts = by == DeviceGroupBy::Album && params.parent_id.is_none();
+        let with_album_counts = by == DeviceGroupBy::Album && params.parent_key.is_none();
         let mut items = at
             .library
             .sync_music(target.id, with_album_counts)
@@ -1396,7 +1396,7 @@ impl Core {
                 .and_then(|rows| summarize_pending(rows));
             DeviceMusicRow::Track(Box::new(DeviceMusicTrackRow {
                 track_id: item.appearance_id.into(),
-                parent_id,
+                parent_key: parent_id,
                 title: item.title.clone(),
                 artist: item.artist.clone().or_else(|| item.album_artist.clone()),
                 album: item.album.clone(),
@@ -1409,8 +1409,8 @@ impl Core {
             }))
         };
 
-        let portraits = artist_portraits(at, by, params.parent_id.as_deref())?;
-        let found: Vec<DeviceMusicRow> = match (&params.parent_id, by) {
+        let portraits = artist_portraits(at, by, params.parent_key.as_deref())?;
+        let found: Vec<DeviceMusicRow> = match (&params.parent_key, by) {
             (None, DeviceGroupBy::Track) => items.iter().map(|item| to_track(item, None)).collect(),
             (None, by) => music_groups(
                 &items,
@@ -1504,7 +1504,7 @@ impl Core {
                 .map(|object| DeviceUnmanagedFile {
                     path: object.path.clone(),
                     bytes: object.bytes,
-                    modified_ms: object.modified_ms,
+                    modified_at_ms: object.modified_ms,
                 })
                 .collect();
             page(files, params.offset, params.limit)

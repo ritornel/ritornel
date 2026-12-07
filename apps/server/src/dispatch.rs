@@ -16,8 +16,8 @@ use ritornel_contract::methods::{
     LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime, ServerBackup,
 };
 use ritornel_contract::{
-    ART_SIZES, CONTRACT_VERSION, ContractRange, Descriptor, ErrorCode, Event, Frame, FreeDisk,
-    HelloParams, Id, LibraryCreateParams, LibraryCreated, LibraryStatus, Limits, ListSupport,
+    CONTRACT_VERSION, ContractRange, Descriptor, ErrorCode, Event, Frame, FreeDisk, HelloParams,
+    IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated, LibraryStatus, Limits, ListSupport,
     MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, OnSatellite, Permission, PublicDescriptor,
     QueueEditParams, Receipt, Request, Response, RpcError, ServerInfo, ServerRole, ServersEvent,
     Topic, Versions, capability, descriptor_proof, hex, legacy_contract_version,
@@ -995,14 +995,7 @@ impl Core {
     /// The capability flags this server currently advertises for a consistent
     /// `this` topology snapshot.
     fn capabilities_for(&self, this: &This) -> Vec<String> {
-        let mut capabilities = [
-            capability::EVENTS_SERVERS,
-            capability::EVENTS_LIBRARY,
-            capability::MEDIA_ART,
-            capability::LINK,
-        ]
-        .map(str::to_owned)
-        .to_vec();
+        let mut capabilities = vec![capability::LINK.to_owned()];
         // Every hub speaks players.list. A satellite also serves its local
         // fallback, including before the first connection after startup.
         if matches!(this.role, ServerRole::Hub | ServerRole::Satellite) {
@@ -1045,7 +1038,7 @@ impl Core {
                 max_page_rows: MAX_PAGE_ROWS as u32,
             },
             lists: ListSupport::all(),
-            art_sizes: ART_SIZES.to_vec(),
+            image_sizes: IMAGE_SIZES.to_vec(),
             public_key: Some(self.public_key()),
             proof: nonce.map(|nonce| {
                 hex::encode(&self.signer.sign(&descriptor_proof(
@@ -2138,14 +2131,9 @@ impl Core {
                     self.link_status(stores)
                 })
             }
-            MethodId::LinkSnapshotCall => {
-                self.run_stored::<methods::LinkSnapshotCall>(external, params, |stores, params| {
+            MethodId::LinkTracksCall => {
+                self.run_stored::<methods::LinkTracksCall>(external, params, |stores, params| {
                     self.link_tracks(stores, &params)
-                })
-            }
-            MethodId::LinkTotalsSinceCall => {
-                self.run_stored::<methods::LinkTotalsSinceCall>(external, params, |stores, p| {
-                    self.link_totals_since(stores, &p)
                 })
             }
             MethodId::LinkCopiesCall => {
@@ -2155,7 +2143,7 @@ impl Core {
             }
             MethodId::LinkObservation => {
                 self.run_stored::<methods::LinkObservation>(external, params, |stores, params| {
-                    self.link_listen(stores, session, params)
+                    self.link_observation(stores, session, params)
                 })
             }
             MethodId::LinkEvent => {
@@ -2176,7 +2164,7 @@ impl Core {
             MethodId::LinkConfirm => {
                 self.run_stored::<methods::LinkConfirm>(external, params, |stores, _| {
                     self.link_confirm(stores, session)?;
-                    Ok(ritornel_contract::NoParams {})
+                    Ok(ritornel_contract::Acknowledged {})
                 })
             }
             MethodId::ServerSettingsCall => {
@@ -2350,10 +2338,16 @@ impl Core {
         let stores = stores
             .as_ref()
             .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?;
-        // Older peers (< v14) omit `minContractVersion`. Surface an explicit
-        // incompatible-version refusal so they report "update this server"
-        // instead of a generic parameter parse error.
-        if params.as_ref().and_then(legacy_contract_version).is_some() {
+        // Older peers (< v14) omit `minContractVersion`, and peers of a
+        // version this one does not speak may send fields it cannot read.
+        // Both are told the versions differ, so they report "update this
+        // server" instead of a generic parameter parse error.
+        let raw = params.as_ref();
+        if raw.and_then(legacy_contract_version).is_some()
+            || raw
+                .and_then(crate::link::range_in)
+                .is_some_and(|peer| !ContractRange::CURRENT.overlaps(peer))
+        {
             return Err(RpcError::new(
                 ErrorCode::Unsupported,
                 "this server speaks an incompatible version of the contract",
@@ -3165,13 +3159,13 @@ mod tests {
                 "revision": 1,
                 "contractVersion": CONTRACT_VERSION,
                 "minContractVersion": MIN_CONTRACT_VERSION,
-                "capabilities": ["events.servers", "events.library", "media.art", "link"],
+                "capabilities": ["link"],
                 "limits": {
                     "maxMessageBytes": 1_048_576,
                     "maxPageRows": 500,
                 },
                 "lists": serde_json::to_value(ListSupport::all()).unwrap(),
-                "artSizes": ART_SIZES,
+                "imageSizes": IMAGE_SIZES,
                 "publicKey": core.public_key(),
                 "permissions": ["library:read", "playback:control"],
                 "tokenRole": "guest",
@@ -3251,6 +3245,27 @@ mod tests {
         overlapping["minContractVersion"] = json!(MIN_CONTRACT_VERSION);
         call(&core, &session, "server.hello", Some(overlapping)).unwrap();
         assert!(session.greeted());
+    }
+
+    #[test]
+    fn hello_from_a_newer_contract_is_unsupported_whatever_else_it_sends() {
+        let (core, _scratch) = core();
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        let mut newer = hello();
+        newer["contractVersion"] = json!(CONTRACT_VERSION + 2);
+        newer["minContractVersion"] = json!(CONTRACT_VERSION + 2);
+        newer["futureField"] = json!(true);
+        assert_eq!(
+            call(&core, &session, "server.hello", Some(newer)),
+            Err((
+                ErrorCode::Unsupported,
+                json!({
+                    "contractVersion": CONTRACT_VERSION,
+                    "minContractVersion": MIN_CONTRACT_VERSION,
+                })
+            ))
+        );
+        assert!(!session.greeted());
     }
 
     #[test]
@@ -3415,7 +3430,7 @@ mod tests {
         // Link-only methods are refused to non-peer sessions, even an owner.
         let owner = greeted(&core, SessionGrant::OWNER);
         for method in [
-            "link.snapshot",
+            "link.tracks",
             "link.copies",
             "link.observation",
             "link.event",
@@ -3996,13 +4011,7 @@ mod tests {
         with_player(&core);
         assert_eq!(
             core.public_descriptor(None).capabilities,
-            [
-                "events.servers",
-                "events.library",
-                "media.art",
-                "link",
-                "playback"
-            ]
+            ["link", "playback"]
         );
         // Controlling playback is open to a limited session.
         let state = call(&core, &session, "playback.get", None).unwrap();
@@ -4337,12 +4346,7 @@ mod tests {
                         "reachable": true,
                         "revision": 2,
                     },
-                    "capabilities": [
-                        capability::EVENTS_SERVERS,
-                        capability::EVENTS_LIBRARY,
-                        capability::MEDIA_ART,
-                        capability::LINK,
-                    ],
+                    "capabilities": [capability::LINK],
                 })),
             })
             .encode()
@@ -4611,17 +4615,29 @@ mod tests {
             "importRunId": ImportRunId::from(Id::from_bytes([2; 16])),
             "piece": 0,
             "pieces": 1,
+            "reader": "ritornelctl 0.1.0",
             "streams": [{
-                "endedAt": 1, "msPlayed": 1, "trackUri": "spotify:track:1",
+                "endedAtMs": 1, "playedMs": 1, "trackUri": "spotify:track:1",
                 "title": "Low Tide", "artist": "Calla Brandt", "shuffle": "MARKED_VALUE",
             }],
         });
-        let refused = run::<ImportsStage>(Some(params.clone()), |_| unreachable!()).unwrap_err();
+        // The marked value is all that is wrong: the same stream with a
+        // boolean is read.
+        let mut boolean = params.clone();
+        boolean["streams"][0]["shuffle"] = json!(true);
+        read_params::<ImportsStage>(Some(boolean.clone())).unwrap();
+        let refused = run::<ImportsStage>(Some(params), |_| unreachable!()).unwrap_err();
+        assert_eq!(refused.data.code, ErrorCode::Invalid);
         assert!(!refused.message.contains("MARKED"), "{}", refused.message);
-        let mut unknown = params;
+        let mut unknown = boolean;
         unknown["archivePath"] = json!("MARKED_PATH");
         let refused = run::<ImportsStage>(Some(unknown), |_| unreachable!()).unwrap_err();
         assert!(!refused.message.contains("MARKED"), "{}", refused.message);
+        assert!(
+            !refused.message.contains("archivePath"),
+            "{}",
+            refused.message
+        );
     }
 
     #[tokio::test]
@@ -4655,7 +4671,7 @@ mod tests {
             permissions: vec![Permission::LibraryRead],
             contract_version: CONTRACT_VERSION,
             min_contract_version: MIN_CONTRACT_VERSION,
-            capabilities: vec![capability::EVENTS_LIBRARY.to_owned()],
+            capabilities: vec![capability::LINK.to_owned()],
         });
         let answered = greet();
         assert_eq!(answered.server.revision, 2);
@@ -4667,7 +4683,7 @@ mod tests {
         );
         assert_eq!(
             answered.hub_capabilities.as_deref(),
-            Some(&[capability::EVENTS_LIBRARY.to_owned()][..])
+            Some(&[capability::LINK.to_owned()][..])
         );
         assert_eq!(core.public_descriptor(None).revision, 2);
 

@@ -2,16 +2,16 @@
 //! cannot carry a header presents. See "Media" in
 //! docs/internals/contract.md.
 //!
-//! A cover is `GET /v1/art/{artId}/{size}`, where `artId` is a row's art ID
-//! and `size` is one of [`ART_SIZES`], the buckets the descriptor lists. The
+//! A cover is `GET /v1/images/{imageId}/{size}`, where `imageId` is a row's image
+//! ID and `size` is one of [`IMAGE_SIZES`], the buckets the descriptor lists. The
 //! answer is a JPEG at most that many pixels on its longer side, sent as
-//! immutable: a changed image is a new art ID. A native client presents the
+//! immutable: a changed image is a new image ID. A native client presents the
 //! credential in an `Authorization` header. A page cannot set one on an
 //! `<img>`, so it asks for a [`MediaToken`] over the socket and puts it in
 //! the query string:
 //!
 //! ```text
-//! GET /v1/art/<artId>/256?token=<token>
+//! GET /v1/images/<imageId>/256?token=<token>
 //! ```
 //!
 //! The media token opens media routes and no other. It is never the session
@@ -29,7 +29,7 @@ pub const MEDIA_TOKEN_PARAM: &str = "token";
 /// The sizes a cover is served at, in pixels on its longer side: what
 /// `{size}` in the route may be. A client asks for the smallest that is at
 /// least what it draws, so that caches hit.
-pub const ART_SIZES: &[u32] = &[64, 96, 128, 192, 256, 384, 512, 768, 1024];
+pub const IMAGE_SIZES: &[u32] = &[64, 96, 128, 192, 256, 384, 512, 768, 1024];
 
 /// The result of `media.token`: what a page puts in the query string of a
 /// media URL.
@@ -63,8 +63,8 @@ mod tests {
 
     #[test]
     fn the_sizes_run_from_64_to_1024_in_order() {
-        assert_eq!(ART_SIZES.first(), Some(&64));
-        assert_eq!(ART_SIZES.last(), Some(&1024));
-        assert!(ART_SIZES.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(IMAGE_SIZES.first(), Some(&64));
+        assert_eq!(IMAGE_SIZES.last(), Some(&1024));
+        assert!(IMAGE_SIZES.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

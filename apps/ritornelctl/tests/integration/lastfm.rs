@@ -147,8 +147,8 @@ fn page_agrees_with_the_plays(data_dir: &Path, what: &str, name: &str, plays: &V
         23,
         "the album's two songs ten times each, the play of 2009 and the two heard here"
     );
-    assert_eq!(page["firstPlayed"], days[0]);
-    assert_eq!(page["lastPlayed"], *days.last().unwrap());
+    assert_eq!(page["firstPlayedDate"], days[0]);
+    assert_eq!(page["lastPlayedDate"], *days.last().unwrap());
     let mut years = std::collections::BTreeMap::<String, u64>::new();
     for day in &days {
         *years.entry(day[..4].to_owned()).or_default() += 1;
@@ -176,7 +176,9 @@ fn page_agrees_with_the_plays(data_dir: &Path, what: &str, name: &str, plays: &V
     );
     let recent = mine
         .iter()
-        .filter(|play| play["at"].as_i64().unwrap() > (now_s() as i64 - 365 * 86_400) * 1000)
+        .filter(|play| {
+            play["playedAtMs"].as_i64().unwrap() > (now_s() as i64 - 365 * 86_400) * 1000
+        })
         .count();
     assert_eq!(page["lastYear"], recent);
     if said.contains("in the last year") {
@@ -250,7 +252,7 @@ fn a_last_fm_history_is_imported_through_a_kill_and_a_play_is_scrobbled_once() {
         ok(&data_dir, zone);
     }
     let zones = json(&data_dir, &["history", "zones"]);
-    assert_eq!(zones["periods"][1]["from"], "2009-06-01");
+    assert_eq!(zones["periods"][1]["fromDate"], "2009-06-01");
 
     // Started, it dies part way.
     ok(&data_dir, &["lastfm", "sync", "--no-wait"]);
@@ -409,7 +411,7 @@ fn the_hub_imports_on_its_own_when_it_starts_and_a_failure_waits_for_the_next_tr
     let zone = ["history", "zone", "add", "America/New_York"];
     ok(&data_dir, &zone);
     let status = json(&data_dir, &["lastfm", "status"]);
-    assert!(status["import"]["next"].is_i64(), "{status}");
+    assert!(status["import"]["nextAtMs"].is_i64(), "{status}");
     server.stop();
 
     // Last.fm cannot be reached: the import the hub starts with fails,
@@ -432,11 +434,11 @@ fn the_hub_imports_on_its_own_when_it_starts_and_a_failure_waits_for_the_next_tr
     });
     let status = json(&data_dir, &["lastfm", "status"]);
     let import = &status["import"];
-    let ended = import["last"]["ended"].as_i64().unwrap();
+    let ended = import["last"]["endedAtMs"].as_i64().unwrap();
     assert_eq!(import["last"]["state"], "failed", "{status}");
     assert!(import["last"]["failure"].is_string(), "{status}");
-    assert_eq!(import["next"], ended + 6 * 3_600_000, "{status}");
-    assert_eq!(import["onOpenAfter"], ended + 3_600_000, "{status}");
+    assert_eq!(import["nextAtMs"], ended + 6 * 3_600_000, "{status}");
+    assert_eq!(import["onOpenAfterAtMs"], ended + 3_600_000, "{status}");
     let text = ok(&data_dir, &["lastfm", "status"]);
     assert!(text.contains(", failed: Last.fm: "), "{text}");
     assert!(text.contains(", or when the app opens after "), "{text}");
@@ -584,7 +586,7 @@ fn a_copied_or_restored_data_directory_scrobbles_nothing_until_scrobbling_is_tur
     std::fs::create_dir_all(&place).unwrap();
     let backups = [("RITORNEL_BACKUP_DIR", place.to_str().unwrap())];
     let fake = FakeLastfm::start("someone", Vec::new());
-    let since = |dir: &Path| json(dir, &["lastfm", "status"])["scrobblingSince"].clone();
+    let since = |dir: &Path| json(dir, &["lastfm", "status"])["scrobblingSinceAtMs"].clone();
     let plays = |dir: &Path| json(dir, &["history"])["plays"].as_array().unwrap().len();
 
     let server = start(&data_dir, &fake, &backups);
@@ -620,7 +622,7 @@ fn a_copied_or_restored_data_directory_scrobbles_nothing_until_scrobbling_is_tur
     copy_dir(&data_dir, &copy);
     let server = start(&copy, &fake, &[]);
     let status = json(&copy, &["lastfm", "status"]);
-    assert_eq!(status.get("scrobblingSince"), None, "{status}");
+    assert_eq!(status.get("scrobblingSinceAtMs"), None, "{status}");
     assert_eq!(status["deliveries"], serde_json::json!([]), "{status}");
     assert!(logs(&copy).contains("copied or moved from"));
     // Turned on there, it scrobbles what is played from then on, and never

@@ -294,7 +294,7 @@ async fn server_logs_filters_caps_handles_missing_and_enforces_permissions() {
         }
 
         // Low-privilege roles cannot read server logs or runtime diagnostics.
-        for role in [TokenRole::Guest, TokenRole::Player, TokenRole::Monitor] {
+        for role in [TokenRole::Guest, TokenRole::Satellite, TokenRole::Monitor] {
             let low = connect_role(&server, role).await;
             let err = low
                 .call::<OpsLogsCall>(&OpsLogsParams::default())
@@ -468,12 +468,12 @@ async fn hub_routes_runtime_and_logs_to_satellite_tracks_health_and_blocks_satel
         let sat_id = sat.server_id();
         let sat_client = connect_owner(&sat, &sat_dir).await;
 
-        // Invite satellite with default `player` role using the hub's loopback endpoint.
+        // Invite satellite with default `satellite` role using the hub's loopback endpoint.
         let hub_addr = std::net::SocketAddr::from(([127, 0, 0, 1], hub.endpoint().port()));
         let invite = hub_client
             .call::<LinkInvite>(&LinkInviteParams {
                 routes: vec![hub_addr.to_string()],
-                role: Some(TokenRole::Player),
+                role: Some(TokenRole::Satellite),
                 permissions: None,
             })
             .await

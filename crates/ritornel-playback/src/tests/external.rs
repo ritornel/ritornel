@@ -396,7 +396,7 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
     };
     let load = LinkHandoffParams::Load {
         movement,
-        attempt: id(0xb4).into(),
+        handoff_id: id(0xb4).into(),
         snapshot: Some(snapshot),
     };
     assert_eq!(device.handoff(&rig, load.clone()), HandoffResult::Loaded);
@@ -454,7 +454,7 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
         .handoff(
             LinkHandoffParams::Load {
                 movement: back,
-                attempt: id(0xb5).into(),
+                handoff_id: id(0xb5).into(),
                 snapshot: Some(snapshot),
             },
             &rig.server,

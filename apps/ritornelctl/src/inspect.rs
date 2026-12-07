@@ -202,7 +202,7 @@ fn render_runtime(snap: &RuntimeSnapshot) -> String {
                 format!(
                     "{} (since {})",
                     server::safe_text(&problem.detail),
-                    crate::lastfm::utc(problem.since)
+                    crate::lastfm::utc(problem.began_at_ms)
                 ),
             ));
         }
@@ -389,7 +389,7 @@ mod tests {
                 dropped_callback_events: RuntimeCounter::default(),
                 output: None,
                 problem: Some(OutputProblem {
-                    since: 1_763_744_462_000,
+                    began_at_ms: 1_763_744_462_000,
                     detail: "unplugged\x1b[2J\r\n".to_owned(),
                     reason: None,
                     source: None,

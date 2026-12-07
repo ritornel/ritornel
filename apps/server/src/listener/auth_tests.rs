@@ -141,10 +141,10 @@ impl Fixture {
         match token {
             Some(token) => format!(
                 "{}/{}/128?{MEDIA_TOKEN_PARAM}={token}",
-                route::ART,
+                route::IMAGES,
                 ImageId::from(self.art_id)
             ),
-            None => format!("{}/{}/128", route::ART, ImageId::from(self.art_id)),
+            None => format!("{}/{}/128", route::IMAGES, ImageId::from(self.art_id)),
         }
     }
 
@@ -1245,7 +1245,7 @@ mod head_parity {
 
         let missing = format!(
             "{}/{}/128?{MEDIA_TOKEN_PARAM}={}",
-            route::ART,
+            route::IMAGES,
             ImageId::from(Id::from_bytes([9; 16])),
             fixture.media_token
         );

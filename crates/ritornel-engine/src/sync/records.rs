@@ -1273,7 +1273,7 @@ impl LibraryStore {
                 Ok(DeviceUnmanagedFile {
                     path: row.get(0)?,
                     bytes: unsigned(row.get(1)?).unwrap_or(0),
-                    modified_ms: row.get(2)?,
+                    modified_at_ms: row.get(2)?,
                 })
             })?;
             Ok((

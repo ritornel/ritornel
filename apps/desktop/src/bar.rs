@@ -1142,7 +1142,10 @@ fn output_trouble(
         "" | "default" => "Sound output",
         name => name,
     };
-    let mut wrong = format!("{what} isn’t working since {}", when(problem.since, clock));
+    let mut wrong = format!(
+        "{what} isn’t working since {}",
+        when(problem.began_at_ms, clock)
+    );
     let detail = problem.detail.trim();
     if !detail.is_empty() {
         wrong = format!("{wrong}: {detail}");
@@ -1322,7 +1325,7 @@ mod tests {
             },
         };
         let mut problem = OutputProblem {
-            since,
+            began_at_ms: since,
             detail: "no device is there".to_owned(),
             reason: None,
             source: None,

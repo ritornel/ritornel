@@ -839,9 +839,9 @@ mod tests {
 
     /// Issues `peer` a session, as joining does.
     fn joined(store: &ServerStore, peer: Id) -> Id {
-        let player = PermissionSet::for_role(TokenRole::Player);
+        let satellite = PermissionSet::for_role(TokenRole::Satellite);
         store
-            .issue_link_session(peer, [7; 32], "desk", Some(TokenRole::Player), player)
+            .issue_link_session(peer, [7; 32], "desk", Some(TokenRole::Satellite), satellite)
             .unwrap()
             .0
     }
@@ -857,6 +857,30 @@ mod tests {
     fn active(store: &ServerStore) -> Vec<Id> {
         let sessions = store.link_sessions().unwrap();
         sessions.iter().map(|held| held.session).collect()
+    }
+
+    /// A link session is stored as `satellite`, and `server.db` refuses
+    /// the role's name from before contract 18.
+    #[test]
+    fn link_session_role_is_satellite_and_player_is_refused() {
+        let store = store();
+        let session = joined(&store, Id::from_bytes([0x55; 16]));
+        let role: Option<String> = store
+            .read(move |connection| {
+                let sql = "SELECT role FROM session WHERE public_uuid = ?1";
+                Ok(connection.query_row(sql, [session.as_bytes()], sql_row::scalar)?)
+            })
+            .unwrap();
+        assert_eq!(role, Some("satellite".to_owned()));
+        assert_eq!(
+            store.link_sessions().unwrap()[0].role,
+            Some(TokenRole::Satellite)
+        );
+        let refused = store.transact(move |transaction, _, _| {
+            let sql = "UPDATE session SET role = 'player' WHERE public_uuid = ?1";
+            Ok(transaction.execute(sql, [session.as_bytes()])?)
+        });
+        assert!(refused.is_err(), "server.db stored a `player` role");
     }
 
     #[test]

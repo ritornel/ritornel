@@ -1215,8 +1215,8 @@ impl crate::History<'_> {
                     path: appearance.is_none().then(|| sent.path.clone()),
                     image_id: id(row, 17)?.map(Into::into),
                     at_ms: sent.at_ms,
-                    not_before_ms: undated.map(|(from, _)| from),
-                    not_after_ms: undated.map(|(_, to)| to),
+                    not_before_at_ms: undated.map(|(from, _)| from),
+                    not_after_at_ms: undated.map(|(_, to)| to),
                     delivery: sent.delivery(sending, now_ms),
                 };
                 Ok(sent.listed.then_some(play))
@@ -1257,7 +1257,7 @@ impl crate::History<'_> {
             let rows =
                 statement.query_map((target.as_bytes(), endpoint), |row| sent(row, 0, &periods))?;
             let mut counts = DevicePlayCounts {
-                last_read_ms,
+                last_read_at_ms: last_read_ms,
                 count: 0,
                 deliveries: Vec::new(),
             };

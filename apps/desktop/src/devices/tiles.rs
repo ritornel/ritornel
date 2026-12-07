@@ -280,7 +280,7 @@ fn history(detail: &DeviceDetail, settings: &DeviceSettings, clock: &Clock) -> T
         return tile("Off".to_owned(), "plays not imported".to_owned());
     }
     let plays = detail.plays.as_ref();
-    let read = plays.and_then(|plays| plays.last_read_ms);
+    let read = plays.and_then(|plays| plays.last_read_at_ms);
     let count = plays.map_or(0, |plays| plays.count);
     let value = if read.is_some() || count > 0 {
         plural(count, "play")

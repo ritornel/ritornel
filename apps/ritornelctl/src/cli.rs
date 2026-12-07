@@ -376,7 +376,7 @@ pub(crate) struct AwakeArgs {
 /// The role granted by `ritornelctl link invite --role`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum InviteRole {
-    Player,
+    Satellite,
     Personal,
 }
 
@@ -385,7 +385,7 @@ pub(crate) struct InviteArgs {
     /// Where the hub is reached, in order.
     #[arg(long, value_name = "route")]
     pub(crate) route: Vec<String>,
-    /// Role to grant the joining satellite (default: player).
+    /// Role to grant the joining satellite (default: satellite).
     #[arg(long, value_enum, value_name = "role")]
     pub(crate) role: Option<InviteRole>,
     #[command(flatten)]
@@ -904,7 +904,7 @@ fn usage(error: &clap::Error) -> Error {
             "--data-dir needs a directory"
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation if names(error, "--role") => {
-            "--role must be player or personal"
+            "--role must be satellite or personal"
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation if names(error, "--level") => {
             "--level must be error, warn, info, debug, or trace"
@@ -1779,7 +1779,7 @@ mod tests {
     #[test]
     fn link_invite_accepts_role_override_and_rejects_unknown_roles() {
         for (raw, expected) in [
-            ("player", InviteRole::Player),
+            ("satellite", InviteRole::Satellite),
             ("personal", InviteRole::Personal),
         ] {
             let parsed = parse(args(&["link", "invite", "--role", raw])).unwrap();
@@ -1792,10 +1792,10 @@ mod tests {
                 }))
             );
         }
-        for rejected in ["guest", "monitor", "owner"] {
+        for rejected in ["player", "guest", "monitor", "owner"] {
             let (code, _, err) = program(&["link", "invite", "--role", rejected]);
             assert_eq!(code, EXIT_USAGE);
-            assert_eq!(err, "ritornelctl: --role must be player or personal\n");
+            assert_eq!(err, "ritornelctl: --role must be satellite or personal\n");
         }
     }
 

@@ -1484,8 +1484,8 @@ pub(crate) fn stream(
     title: &str,
 ) -> ritornel_contract::SpotifyStream {
     ritornel_contract::SpotifyStream {
-        ended_at: start_ms + played_ms,
-        ms_played: played_ms,
+        ended_at_ms: start_ms + played_ms,
+        played_ms,
         track_uri: format!("spotify:track:{}", title.replace(' ', "")),
         title: title.to_owned(),
         artist: "Moss Arcade".to_owned(),
@@ -1691,7 +1691,7 @@ fn an_apply_reports_what_it_did_as_the_dry_run_would_and_a_second_reports_nothin
     let mut report = report.expect("an apply that writes reports what it did");
     // Worked out as the dry run is, from the library as the write saw it,
     // which nothing changed in between.
-    (before.made_at, report.made_at) = (0, 0);
+    (before.made_at_ms, report.made_at_ms) = (0, 0);
     assert_eq!(report, before);
     let (_, again) = rig
         .library
@@ -2671,7 +2671,7 @@ fn streams_of_one_track_keep_each_its_own_spelling() {
     early.album = Some("Low Tide".to_owned());
     // The same track, under the same URI, as Spotify spelled it later.
     let mut late = early.clone();
-    late.ended_at = T0 - 2 * HOUR;
+    late.ended_at_ms = T0 - 2 * HOUR;
     late.title = "NIGHT FERRY".to_owned();
     late.artist = "CALLA BRANDT".to_owned();
     late.album = Some("LOW TIDE".to_owned());

@@ -357,7 +357,7 @@ async fn locate_wall(
                 text: None,
                 filter: None,
                 sort: Some(sort),
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target,
             };
             Ok(Some(client.call::<ArtistsLocate>(&params).await?))
@@ -372,7 +372,7 @@ async fn locate_wall(
                 text: None,
                 filter: None,
                 sort: Some(sort),
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target,
             };
             Ok(Some(client.call::<AlbumsLocate>(&params).await?))

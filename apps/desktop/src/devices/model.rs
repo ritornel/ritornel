@@ -800,7 +800,7 @@ pub(crate) fn badge(devices: &[Device]) -> Option<Status> {
 
 /// Keeps that a device's last run wrote something since it was connected.
 fn note_written(written: &mut HashMap<Id, i64>, device: &Device) {
-    if let (Some(since), Some(last)) = (device.connection.since_ms, device.last_sync)
+    if let (Some(since), Some(last)) = (device.connection.since_at_ms, device.last_sync)
         && device.connection.attached
         && last.actions_done > 0
         && since <= last.at_ms
@@ -1619,7 +1619,7 @@ impl Devices {
                 move |parent_id, offset, limit| {
                     let client = Arc::clone(&client);
                     let params = SyncActionsParams {
-                        parent_id,
+                        parent_key: parent_id,
                         offset,
                         limit,
                         ..base.clone()
@@ -1660,7 +1660,7 @@ impl Devices {
         match answer {
             Ok(Ok(rows)) => {
                 open.rows.finish(rows, |row| match row {
-                    DeviceRow::Group(group) => Some(group.group_id.as_str()),
+                    DeviceRow::Group(group) => Some(group.group_key.as_str()),
                     DeviceRow::Track(_) => None,
                 });
                 // The plan moved, or the run settled, while they were read.
@@ -1732,7 +1732,7 @@ impl Devices {
                     let params = DeviceMusicParams {
                         device_id: id.into(),
                         group_by: Some(by),
-                        parent_id,
+                        parent_key: parent_id,
                         offset,
                         limit,
                     };
@@ -1759,7 +1759,7 @@ impl Devices {
                 match flat(answer) {
                     Ok(Some(music)) => {
                         open.music.finish(music, |row| match row {
-                            DeviceMusicRow::Group(group) => Some(group.group_id.as_str()),
+                            DeviceMusicRow::Group(group) => Some(group.group_key.as_str()),
                             DeviceMusicRow::Track(_) => None,
                         });
                     }
@@ -2180,8 +2180,9 @@ impl Devices {
     /// connected, as long as it is.
     pub(crate) fn wrote(&self, device: &Device) -> bool {
         device.connection.attached
-            && device.connection.since_ms.is_some()
-            && self.written.get(&Id::from(device.device_id)).copied() == device.connection.since_ms
+            && device.connection.since_at_ms.is_some()
+            && self.written.get(&Id::from(device.device_id)).copied()
+                == device.connection.since_at_ms
     }
 
     pub(crate) fn eject(&mut self, cx: &mut Context<Self>) {
@@ -2833,7 +2834,7 @@ fn action_params(
         exclude_done,
         sync_rule_id: None,
         group_by: Some(group_by),
-        parent_id: None,
+        parent_key: None,
         offset: 0,
         limit: 0,
     }

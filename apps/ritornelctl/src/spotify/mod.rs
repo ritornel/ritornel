@@ -122,7 +122,7 @@ impl Archive {
                 }
             };
             tally.music += 1;
-            let thirty = stream.ms_played >= THIRTY_SECONDS_MS;
+            let thirty = stream.played_ms >= THIRTY_SECONDS_MS;
             tally.thirty += u64::from(thirty);
             *tally
                 .platforms
@@ -137,10 +137,14 @@ impl Archive {
                 .entry(stream.hardware_kind.map_or(UNKNOWN, HardwareKind::as_str))
                 .or_default() += 1;
             tally.span = Some(match tally.span {
-                None => (stream.ended_at, stream.ended_at),
-                Some((from, to)) => (from.min(stream.ended_at), to.max(stream.ended_at)),
+                None => (stream.ended_at_ms, stream.ended_at_ms),
+                Some((from, to)) => (from.min(stream.ended_at_ms), to.max(stream.ended_at_ms)),
             });
-            let signature = (stream.ended_at, stream.ms_played, stream.track_uri.clone());
+            let signature = (
+                stream.ended_at_ms,
+                stream.played_ms,
+                stream.track_uri.clone(),
+            );
             match first.get(&signature) {
                 Some(&earlier) => {
                     tally.repeats += 1;
@@ -484,8 +488,8 @@ mod tests {
         // Each kept record has the kept fields and no other, by a list
         // written here rather than taken from the type.
         let allowed = [
-            "endedAt",
-            "msPlayed",
+            "endedAtMs",
+            "playedMs",
             "trackUri",
             "title",
             "artist",

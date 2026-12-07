@@ -1057,8 +1057,8 @@ fn a_listeners_stream_is_offered_that_listeners_scrobbles_alone() {
         source_item: si(9),
         key: b"sp1:low-tide".to_vec(),
         record: ritornel_contract::SpotifyStream {
-            ended_at,
-            ms_played: played,
+            ended_at_ms: ended_at,
+            played_ms: played,
             track_uri: "spotify:track:0000000000000000000001".to_owned(),
             title: "Low Tide".to_owned(),
             artist: "Calla Brandt".to_owned(),
@@ -1984,8 +1984,8 @@ fn derive_sets_is_ours_by_primary_observation_kind() {
         listener: lis(1),
         source_item: si(100),
         record: ritornel_contract::SpotifyStream {
-            ended_at: WALL * 1000,
-            ms_played: 200_000,
+            ended_at_ms: WALL * 1000,
+            played_ms: 200_000,
             title: "Song".into(),
             artist: "Artist".into(),
             album: None,

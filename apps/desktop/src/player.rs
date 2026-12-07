@@ -25,12 +25,12 @@ use ritornel_contract::methods::{
     QueueWindow,
 };
 use ritornel_contract::{
-    AlbumGetParams, AlbumRef, ContextKind, ErrorCode, FILTER_VERSION, Filter, Id, MediaTarget,
-    PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackJumpParams,
-    PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState,
-    PlaybackStatus, Predicate, ProgressEvent, QueryCollection, QueueAddParams, QueueEditParams,
-    QueueEntry, QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindowParams,
-    RatingSetParams, Repeat, SkipDirection, SortKey, Topic, TrackSummary,
+    AlbumGetParams, AlbumRef, ContextKind, ErrorCode, FILTER_VERSION, Filter, Id, PlayContext,
+    PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackJumpParams, PlaybackPlayParams,
+    PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus,
+    Predicate, ProgressEvent, QueryCollection, QueueAddParams, QueueEditParams, QueueEntry,
+    QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindowParams, RatingSetParams,
+    Repeat, SetMediaTargetParams, SkipDirection, SortKey, Topic, TrackSummary,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -357,7 +357,7 @@ async fn follow_places(
         if want != keys {
             // A server that cannot leaves the keys where they were, which
             // the place played on does not depend on.
-            let target = MediaTarget {
+            let target = SetMediaTargetParams {
                 player_id: want.map(Into::into),
             };
             let _ = client.call::<PlaybackSetMediaTarget>(&target).await;

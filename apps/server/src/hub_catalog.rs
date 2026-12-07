@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
-use ritornel_contract::methods::{LinkCopiesCall, LinkSnapshotCall, Method};
+use ritornel_contract::methods::{LinkCopiesCall, LinkTracksCall, Method};
 use ritornel_contract::{
-    ErrorCode, HubCopy, Id, LinkCopies, LinkCopiesParams, LinkSnapshot, LinkSnapshotParams,
+    ErrorCode, HubCopy, Id, LinkCopies, LinkCopiesParams, LinkTracks, LinkTracksParams,
     MasterPullSample, RpcError, TrackSummary,
 };
 use ritornel_engine::Error;
@@ -24,7 +24,7 @@ use tracing::warn;
 use crate::masters::{CutOff, Master, Masters};
 use crate::uplink::Uplink;
 
-/// The most tracks one `link.snapshot` asks for.
+/// The most tracks one `link.tracks` asks for.
 const TRACKS_PER_CALL: usize = 500;
 
 /// The most uncached track summaries kept in memory for quick local display.
@@ -764,8 +764,8 @@ impl HubCatalog {
         Ok(serde_json::from_value(answer)?)
     }
 
-    fn read(&self, params: &LinkSnapshotParams) -> Result<LinkSnapshot, Error> {
-        self.call::<LinkSnapshotCall>(params)
+    fn read(&self, params: &LinkTracksParams) -> Result<LinkTracks, Error> {
+        self.call::<LinkTracksCall>(params)
     }
 
     /// The copies the hub offers of an appearance, best first, distinguishing
@@ -1093,7 +1093,7 @@ impl Catalog for HubCatalog {
         let mut shown = Vec::with_capacity(appearances.len());
         let mut to_cache = Vec::new();
         for chunk in appearances.chunks(TRACKS_PER_CALL) {
-            let read = self.read(&LinkSnapshotParams {
+            let read = self.read(&LinkTracksParams {
                 track_ids: chunk.iter().map(|&id| id.into()).collect(),
                 release_id: None,
             })?;
@@ -1120,7 +1120,7 @@ impl Catalog for HubCatalog {
     }
 
     fn first_listener(&self) -> Result<Option<Id>, Error> {
-        let listener = self.read(&LinkSnapshotParams::default())?.listener_id;
+        let listener = self.read(&LinkTracksParams::default())?.listener_id;
         if let Some(listener) = listener {
             self.learn(|index| index.record_listener(listener.into()));
         }
@@ -1154,7 +1154,7 @@ impl Catalog for HubCatalog {
     }
 
     fn release_tracks(&self, release: Id) -> Result<Option<Vec<TrackDisplay>>, Error> {
-        let read = self.read(&LinkSnapshotParams {
+        let read = self.read(&LinkTracksParams {
             track_ids: Vec::new(),
             release_id: Some(release.into()),
         })?;

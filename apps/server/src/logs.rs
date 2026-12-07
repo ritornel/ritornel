@@ -17,7 +17,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ritornel_contract::{LogEntry, LogLevel};
+use ritornel_contract::{BootId, LogEntry, LogLevel};
 use ritornel_engine::{Clock, Id};
 use tracing::field::{Field, Visit};
 use tracing::span;
@@ -712,8 +712,10 @@ fn parse_log_line(raw: &[u8], min_level: Option<LogLevel>, since_ms: Option<i64>
     if min_level.is_some_and(|min| parsed_level.severity() < min.severity()) {
         return ParsedLine::Skip;
     }
+    // A line keeps the bare hyphenated form it was always written in; the
+    // wire gives it its `boot_` prefix.
     let boot_id = match obj.remove("boot_id") {
-        Some(serde_json::Value::String(id)) => Some(id),
+        Some(serde_json::Value::String(id)) => id.parse::<Id>().ok().map(BootId::from),
         _ => None,
     };
     let target = match obj.remove("target") {
@@ -731,8 +733,7 @@ fn parse_log_line(raw: &[u8], min_level: Option<LogLevel>, since_ms: Option<i64>
         fields.insert(k, v);
     }
     ParsedLine::Entry(LogEntry {
-        ts,
-        ts_ms,
+        logged_at_ms: ts_ms,
         level: parsed_level,
         boot_id,
         target,
@@ -1252,12 +1253,14 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let dir = scratch.path();
         let path = dir.join("server.2026-11-15.jsonl");
+        let boot = Id::from_bytes([2; 16]);
         let valid_first = format!(
-            "{{\"ts\":\"{}\",\"level\":\"info\",\"message\":\"first\"}}\n",
+            "{{\"ts\":\"{}\",\"level\":\"info\",\"boot_id\":\"{boot}\",\"message\":\"first\"}}\n",
             utc(T0)
         );
+        // A boot ID that is no ID is left out, and the line still read.
         let valid_unterminated = format!(
-            "{{\"ts\":\"{}\",\"level\":\"warn\",\"message\":\"no-newline\"}}",
+            "{{\"ts\":\"{}\",\"level\":\"warn\",\"boot_id\":\"b0b0\",\"message\":\"no-newline\"}}",
             utc(T0 + 1_000)
         );
         fs::write(&path, format!("{valid_first}{valid_unterminated}")).unwrap();
@@ -1265,6 +1268,8 @@ pub(crate) mod tests {
         assert!(!truncated);
         let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(msgs, ["first", "no-newline"]);
+        assert_eq!(entries[0].boot_id, Some(BootId::from(boot)));
+        assert_eq!(entries[1].boot_id, None);
 
         // Now append a torn JSON fragment at EOF (simulating a mid-write crash).
         fs::write(

@@ -171,7 +171,7 @@ pub struct ServerSettings {
 /// out to keep it as it is. At least one is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetServerSettingsParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -211,7 +211,7 @@ pub struct LibrarySettings {
 /// out to keep it as it is. At least one is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetLibrarySettingsParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -248,7 +248,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(setting).unwrap(),
-            serde_json::json!({ "value": { "mode": "never" }, "setBy": "call" })
+            serde_json::json!({ "value": { "type": "never" }, "setBy": "call" })
         );
         let level = Setting {
             value: LogLevel::Warn,

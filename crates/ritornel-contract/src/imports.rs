@@ -18,9 +18,9 @@ use crate::{HardwareKind, Job, Platform, PlayedVia, Receipt};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpotifyStream {
     /// When the stream ended, in Unix milliseconds, to the second.
-    pub ended_at: i64,
-    /// How long it played.
-    pub ms_played: i64,
+    pub ended_at_ms: i64,
+    /// How long it played, in milliseconds.
+    pub played_ms: i64,
     /// The track, as `spotify:track:` and its ID.
     pub track_uri: String,
     /// The track's title.
@@ -103,10 +103,10 @@ impl SpotifyStream {
         if self.artist.is_empty() {
             return Err("master_metadata_album_artist_name");
         }
-        if !(0..LATEST_STREAM_END).contains(&self.ended_at) {
+        if !(0..LATEST_STREAM_END).contains(&self.ended_at_ms) {
             return Err("ts");
         }
-        if !(0..=LONGEST_STREAM_MS).contains(&self.ms_played) {
+        if !(0..=LONGEST_STREAM_MS).contains(&self.played_ms) {
             return Err("ms_played");
         }
         Ok(())
@@ -156,7 +156,7 @@ pub struct ImportsStaged {
 /// The params of `imports.run`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportsRunParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -182,7 +182,7 @@ pub enum ImportAction {
 /// The params of `imports.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportsGetParams {
     /// The run.
     pub import_run_id: ImportRunId,
@@ -216,11 +216,11 @@ pub struct AppliedRun {
     /// held it is.
     pub in_force: bool,
     /// When it was applied.
-    pub applied_at: i64,
+    pub applied_at_ms: i64,
     /// When it was last undone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub undone_at: Option<i64>,
+    pub undone_at_ms: Option<i64>,
     /// What read its archive.
     pub reader: String,
 }
@@ -250,7 +250,7 @@ pub struct ImportRun {
     /// The streams in those pieces.
     pub streams: u64,
     /// When the hub removes it.
-    pub expires_at: i64,
+    pub expires_at_ms: i64,
     /// The last report, once a dry run or an apply has finished: an
     /// apply works its report out again in the write that applies it, and
     /// that one is what applying did.
@@ -353,7 +353,7 @@ pub struct JoinSample {
     /// The scrobble's stamp less the stream's worked-out start.
     pub from_start_ms: i64,
     /// How long the stream played.
-    pub ms_played: i64,
+    pub played_ms: i64,
 }
 
 /// What stands in the way of applying a run, and what to do about it.
@@ -373,7 +373,7 @@ pub enum ImportProblem {
 #[serde(rename_all = "camelCase")]
 pub struct ImportReport {
     /// When it was worked out.
-    pub made_at: i64,
+    pub made_at_ms: i64,
     /// The grouper's version, which the stream matcher is part of. An
     /// apply is refused when it has changed since the dry run.
     pub grouper_version: i64,
@@ -426,8 +426,8 @@ mod tests {
 
     fn stream() -> serde_json::Value {
         json!({
-            "endedAt": 1_552_684_449_000_i64,
-            "msPlayed": 221_000,
+            "endedAtMs": 1_552_684_449_000_i64,
+            "playedMs": 221_000,
             "trackUri": "spotify:track:0000000000000000000001",
             "title": "Low Tide",
             "artist": "Calla Brandt",

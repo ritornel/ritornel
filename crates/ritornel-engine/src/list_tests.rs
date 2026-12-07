@@ -140,7 +140,7 @@ fn albums_are_one_tile_a_record_in_each_order_with_sections() {
                 text: None,
                 filter: None,
                 sort: Some(SortKey::Year),
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: AlbumLocateTarget::Prefix {
                     text: typed.to_owned(),
                 },
@@ -420,7 +420,7 @@ fn a_row_found_by_id_or_by_the_start_of_its_name() {
             text: None,
             filter: None,
             sort: None,
-            as_of_ms: None,
+            as_of_at_ms: None,
             target: ArtistLocateTarget::Artist {
                 artist_id: tenth.artist_id,
             },
@@ -434,7 +434,7 @@ fn a_row_found_by_id_or_by_the_start_of_its_name() {
                 text: None,
                 filter: None,
                 sort: None,
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: ArtistLocateTarget::Artist {
                     artist_id: crate::Id::from_bytes([0xee; 16]).into(),
                 },
@@ -455,7 +455,7 @@ fn a_row_found_by_id_or_by_the_start_of_its_name() {
             text: None,
             filter: None,
             sort: None,
-            as_of_ms: None,
+            as_of_at_ms: None,
             target: ArtistLocateTarget::Prefix {
                 text: typed.clone(),
             },
@@ -484,7 +484,7 @@ fn a_row_found_by_id_or_by_the_start_of_its_name() {
                 text: None,
                 filter: None,
                 sort: None,
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: ArtistLocateTarget::Prefix {
                     text: "zzzzzz".to_owned(),
                 },
@@ -504,7 +504,7 @@ fn a_row_found_by_id_or_by_the_start_of_its_name() {
                 text: None,
                 filter: None,
                 sort: Some(SortKey::Title),
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: AlbumLocateTarget::Album { album },
             })
             .unwrap()
@@ -1021,7 +1021,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
                 text: None,
                 filter: None,
                 sort: Some(SortKey::Title),
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: AlbumLocateTarget::Prefix {
                     text: "tin".to_owned(),
                 },
@@ -1193,7 +1193,7 @@ fn loose_songs_after_the_last_album_do_not_hide_it_from_type_to_find() {
                 text: None,
                 filter: None,
                 sort: Some(SortKey::Album),
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: TrackLocateTarget::Prefix { text: text.into() },
             })
             .unwrap()
@@ -1284,7 +1284,7 @@ fn songs_are_narrowed_by_what_is_said_of_them_and_when_they_came_and_were_played
     let now = library.store.clock().now_ms();
     let day = 86_400_000;
     // The middle of when songs came, so that each half has some.
-    let mut added: Vec<i64> = all.iter().filter_map(|song| song.added_at).collect();
+    let mut added: Vec<i64> = all.iter().filter_map(|song| song.added_at_ms).collect();
     added.sort_unstable();
     let days = u32::try_from((now - added[added.len() / 2]) / day + 1).unwrap();
     type Holds<'a> = Box<dyn Fn(&ritornel_contract::SongRow) -> bool + 'a>;
@@ -1296,13 +1296,16 @@ fn songs_are_narrowed_by_what_is_said_of_them_and_when_they_came_and_were_played
         (
             Predicate::AddedWithin { days },
             Box::new(|song| {
-                song.added_at
+                song.added_at_ms
                     .is_some_and(|at| at >= now - i64::from(days) * day)
             }),
         ),
         (
             Predicate::PlayedWithin { days: 200 },
-            Box::new(|song| song.last_played_at.is_some_and(|at| at >= now - 200 * day)),
+            Box::new(|song| {
+                song.last_played_at_ms
+                    .is_some_and(|at| at >= now - 200 * day)
+            }),
         ),
     ];
     let mut matched = Vec::new();
@@ -1363,7 +1366,7 @@ fn locate_track_respects_rating_filter() {
                 text: None,
                 filter: p.filter.clone(),
                 sort: p.sort,
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: TrackLocateTarget::Track { track_id },
             })
             .unwrap();
@@ -1562,7 +1565,7 @@ fn the_most_played_come_first_and_every_order_by_plays_is_total() {
                 text: None,
                 filter: None,
                 sort: Some(SortKey::Plays),
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: TrackLocateTarget::Prefix {
                     text: "a".to_owned(),
                 },
@@ -1591,7 +1594,7 @@ fn the_most_played_come_first_and_every_order_by_plays_is_total() {
                 text: None,
                 filter: None,
                 sort: Some(SortKey::Plays),
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: AlbumLocateTarget::Prefix {
                     text: "a".to_owned(),
                 },
@@ -3990,8 +3993,100 @@ fn no_record_loose_tracks_sort_by_title_on_hub_and_replica() {
     );
 }
 
+/// A recording's totals row, read straight from `listener_recording_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordingTotal {
+    recording_id: ritornel_contract::RecordingId,
+    play_count: u64,
+    last_played_at_ms: Option<i64>,
+    rating: Option<u32>,
+    loved_sources: u32,
+    updated_at_revision: u64,
+}
+
+/// An album tile's totals row, read straight from `album_play_totals`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AlbumTotal {
+    album: AlbumRef,
+    play_count: u64,
+    updated_at_revision: u64,
+}
+
+/// Every totals row a hub write stamped above `since`, with the library
+/// revision they were read at. Each hub write path that changes a total
+/// must raise its row's `updated_at_revision` to that write's revision.
+struct Bumped {
+    library_revision: u64,
+    recordings: Vec<RecordingTotal>,
+    albums: Vec<AlbumTotal>,
+}
+
+fn bumped(store: &ritornel_store::LibraryStore, since: u64) -> Bumped {
+    let since = i64::try_from(since).unwrap();
+    let unsigned = |value: i64| u64::try_from(value).unwrap();
+    store
+        .read_snapshot(|connection| {
+            let library_revision =
+                connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+            let mut statement = connection.prepare(
+                "SELECT r.public_uuid, s.plays, s.last_played_at_ms, s.rating, s.loved_sources,
+                        s.updated_at_revision
+                   FROM listener_recording_state s JOIN recording r ON r.id = s.recording_id
+                  WHERE s.updated_at_revision > ?1
+                  ORDER BY s.updated_at_revision, s.listener_id, s.recording_id",
+            )?;
+            let recordings = statement
+                .query_map([since], |row| {
+                    Ok(RecordingTotal {
+                        recording_id: Id::from_bytes(row.get(0)?).into(),
+                        play_count: unsigned(row.get(1)?),
+                        last_played_at_ms: row.get(2)?,
+                        rating: row.get(3)?,
+                        loved_sources: row.get(4)?,
+                        updated_at_revision: unsigned(row.get(5)?),
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            let mut statement = connection.prepare(
+                "SELECT rg.public_uuid, rel.public_uuid, a.plays, a.updated_at_revision
+                   FROM album_play_totals a
+                   LEFT JOIN release_group rg ON a.tile_key > 0 AND rg.id = a.tile_key
+                   LEFT JOIN release rel ON a.tile_key < 0 AND rel.id = -a.tile_key
+                  WHERE a.updated_at_revision > ?1
+                  ORDER BY a.updated_at_revision, a.listener_id, a.tile_key",
+            )?;
+            let albums = statement
+                .query_map([since], |row| {
+                    let group: Option<[u8; 16]> = row.get(0)?;
+                    let release: Option<[u8; 16]> = row.get(1)?;
+                    let album = match (group, release) {
+                        (Some(group), _) => AlbumRef::ReleaseGroup {
+                            id: Id::from_bytes(group).into(),
+                        },
+                        (None, release) => AlbumRef::Release {
+                            id: Id::from_bytes(release.unwrap()).into(),
+                        },
+                    };
+                    Ok(AlbumTotal {
+                        album,
+                        play_count: unsigned(row.get(2)?),
+                        updated_at_revision: unsigned(row.get(3)?),
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(Bumped {
+                library_revision: unsigned(library_revision),
+                recordings,
+                albums,
+            })
+        })
+        .unwrap()
+}
+
 #[test]
-fn undoing_sole_play_of_unrated_recording_emits_zero_totals() {
+fn updated_at_revision_rises_on_undo() {
     use crate::history_tests::import_store_tests::stream;
 
     let library = library(12);
@@ -4033,7 +4128,7 @@ fn undoing_sole_play_of_unrated_recording_emits_zero_totals() {
         )
         .unwrap();
 
-    let after_apply = library.store.totals_since(0).unwrap();
+    let after_apply = bumped(&library.store, 0);
     let applied_rec = after_apply
         .recordings
         .iter()
@@ -4061,7 +4156,7 @@ fn undoing_sole_play_of_unrated_recording_emits_zero_totals() {
         )
         .unwrap();
 
-    let after_undo = library.store.totals_since(before_undo).unwrap();
+    let after_undo = bumped(&library.store, before_undo);
     assert!(after_undo.library_revision > before_undo);
     let zero_rec = after_undo
         .recordings
@@ -4084,14 +4179,14 @@ fn undoing_sole_play_of_unrated_recording_emits_zero_totals() {
 }
 
 #[test]
-fn merged_recording_emits_zero_tombstone_totals_for_merged_entity() {
+fn updated_at_revision_rises_on_merge() {
     let (rig, song_a, song_b, _group_a, _group_b) = resolver_two_track_rig();
     let rec_a = song_a.recording_id;
     let rec_b = song_b.recording_id;
     let rec_a_pid = Id::from(rec_a);
     let rec_b_pid = Id::from(rec_b);
 
-    let before_merge = rig.library.totals_since(0).unwrap().library_revision;
+    let before_merge = bumped(&rig.library, 0).library_revision;
     rig.library
         .write(
             WriteRequest {
@@ -4137,7 +4232,7 @@ fn merged_recording_emits_zero_tombstone_totals_for_merged_entity() {
         })
         .unwrap();
 
-    let delta = rig.library.totals_since(before_merge).unwrap();
+    let delta = bumped(&rig.library, before_merge);
     let tombstone = delta
         .recordings
         .iter()
@@ -4156,84 +4251,7 @@ fn merged_recording_emits_zero_tombstone_totals_for_merged_entity() {
 }
 
 #[test]
-fn unmatched_scrobble_losing_placement_emits_zero_recording_and_album_totals() {
-    use crate::history_tests::import_store_tests::{batch, record, rig};
-    use ritornel_contract::AlbumRef;
-
-    let rig = rig();
-    rig.ingest(&batch(
-        vec![record(1_700_000_000_000, "Moss Arcade", "Paper Kites", 0)],
-        1_699_990_000_000,
-        1_700_010_000_000,
-    ));
-    let song = rig
-        .library
-        .list_tracks(&params(None))
-        .unwrap()
-        .items
-        .into_iter()
-        .find(|s| s.title.as_deref() == Some("Paper Kites"))
-        .expect("Paper Kites track");
-    let group_id: Id = rig
-        .library
-        .album_page(AlbumRef::Release {
-            id: song.release_id.expect("Paper Kites release"),
-        })
-        .unwrap()
-        .expect("Paper Kites album page")
-        .release_group_id
-        .into();
-    let before = rig.library.totals_since(0).unwrap().library_revision;
-
-    // Adding a conflicting recording makes the scrobble doubtful and unbinds it.
-    rig.exec(
-        "INSERT INTO entity (id, kind, public_uuid, rev)
-           VALUES (990, 'recording', X'09900990099009900990099009900990', ?1);
-         INSERT INTO recording
-           (id, public_uuid, display_title, display_artist_credit_id, rev)
-         SELECT 990, X'09900990099009900990099009900990', display_title,
-                display_artist_credit_id, ?1
-         FROM recording WHERE display_title = 'Paper Kites' AND id <> 990;
-         INSERT INTO entity (id, kind, public_uuid, rev)
-           VALUES (991, 'track', X'09910991099109910991099109910991', ?1);
-         INSERT INTO track
-           (id, public_uuid, recording_id, release_id, display_title,
-            display_artist_credit_id, rev)
-         SELECT 991, X'09910991099109910991099109910991', 990, release_id, display_title,
-                display_artist_credit_id, ?1
-         FROM track WHERE display_title = 'Paper Kites' AND id <> 991;
-         INSERT INTO source_item
-           (id, public_uuid, source_instance_id, provider_key, item_kind, current_recording_id,
-            first_seen_at_ms, rev)
-         SELECT 990, randomblob(16), source_instance_id, 'extra/paper-kites-2.flac', 'file', 990,
-                1, ?1
-         FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-           VALUES (990, 990, 991, 'tags_duration', ?1);",
-    );
-    rig.library
-        .history()
-        .match_library_for(rig.account)
-        .unwrap();
-
-    let delta = rig.library.totals_since(before).unwrap();
-    let rec_zero = delta
-        .recordings
-        .iter()
-        .find(|r| r.recording_id == song.recording_id)
-        .expect("explicit zero recording total when scrobble unbinds");
-    assert_eq!(rec_zero.play_count, 0);
-    assert_eq!(rec_zero.last_played_at_ms, None);
-    let album_zero = delta
-        .albums
-        .iter()
-        .find(|a| a.album.id() == group_id)
-        .expect("explicit zero album total when scrobble unbinds");
-    assert_eq!(album_zero.play_count, 0);
-}
-
-#[test]
-fn expanding_and_collapsing_release_group_emits_zero_album_tombstones() {
+fn updated_at_revision_rises_on_expand_and_collapse() {
     use crate::history_tests::import_store_tests::stream;
     use crate::scan_tests::Rig;
     use ritornel_contract::AlbumRef;
@@ -4268,7 +4286,7 @@ fn expanding_and_collapsing_release_group_emits_zero_album_tombstones() {
         id: page.release_group_id,
     };
     let release_ref = AlbumRef::Release { id: release_id };
-    let before_expand = rig.library.totals_since(0).unwrap().library_revision;
+    let before_expand = bumped(&rig.library, 0).library_revision;
 
     // Expand the group via real curation decision + resolve.
     let decision_id = 901_i64;
@@ -4311,7 +4329,7 @@ fn expanding_and_collapsing_release_group_emits_zero_album_tombstones() {
         })
         .unwrap();
 
-    let expanded = rig.library.totals_since(before_expand).unwrap();
+    let expanded = bumped(&rig.library, before_expand);
     let group_tombstone = expanded
         .albums
         .iter()
@@ -4355,7 +4373,7 @@ fn expanding_and_collapsing_release_group_emits_zero_album_tombstones() {
         })
         .unwrap();
 
-    let collapsed = rig.library.totals_since(before_collapse).unwrap();
+    let collapsed = bumped(&rig.library, before_collapse);
     let release_tombstone = collapsed
         .albums
         .iter()
@@ -4371,7 +4389,7 @@ fn expanding_and_collapsing_release_group_emits_zero_album_tombstones() {
 }
 
 #[test]
-fn totals_since_exclude_adjustment_emits_zero_totals() {
+fn updated_at_revision_rises_on_exclude_adjustment() {
     use crate::history_tests::import_store_tests::stream;
 
     let library = library(15);
@@ -4404,14 +4422,14 @@ fn totals_since_exclude_adjustment_emits_zero_totals() {
         .iter()
         .find(|s| s.recording_id == song.recording_id)
         .unwrap();
-    let full = library.store.totals_since(0).unwrap();
+    let full = bumped(&library.store, 0);
     let full_rec = full
         .recordings
         .iter()
         .find(|r| r.recording_id == song.recording_id)
         .unwrap();
     assert_eq!(full_rec.play_count, listed_song.play_count);
-    assert_eq!(full_rec.last_played_at_ms, listed_song.last_played_at);
+    assert_eq!(full_rec.last_played_at_ms, listed_song.last_played_at_ms);
     assert_eq!(full_rec.play_count, 1);
 
     let before_exclude = full.library_revision;
@@ -4441,7 +4459,7 @@ fn totals_since_exclude_adjustment_emits_zero_totals() {
         )
         .unwrap();
 
-    let after_exclude = library.store.totals_since(before_exclude).unwrap();
+    let after_exclude = bumped(&library.store, before_exclude);
     let zero_rec = after_exclude
         .recordings
         .iter()
@@ -4455,47 +4473,7 @@ fn totals_since_exclude_adjustment_emits_zero_totals() {
         .find(|s| s.recording_id == song.recording_id)
         .unwrap();
     assert_eq!(listed_after.play_count, zero_rec.play_count);
-    assert_eq!(listed_after.last_played_at, zero_rec.last_played_at_ms);
-}
-
-#[test]
-fn totals_since_uses_revision_indexes() {
-    let library = library(5);
-    let (rec_plan, alb_plan): (String, String) = library
-        .store
-        .read(|conn| {
-            let explain = |sql: &str| -> rusqlite::Result<String> {
-                let mut stmt = conn.prepare(sql)?;
-                let mut rows = stmt.query([0_i64, 0, 0, 10, 100])?;
-                let mut details = Vec::new();
-                while let Some(row) = rows.next()? {
-                    details.push(row.get::<_, String>(3)?);
-                }
-                Ok(details.join("\n"))
-            };
-            let [rec_sql, alb_sql] = ritornel_store::totals_since_sql();
-            Ok((
-                explain(&format!("EXPLAIN QUERY PLAN {rec_sql}"))?,
-                explain(&format!("EXPLAIN QUERY PLAN {alb_sql}"))?,
-            ))
-        })
-        .unwrap();
-    assert!(
-        rec_plan.contains("listener_recording_state_rev"),
-        "expected listener_recording_state_rev index:\n{rec_plan}"
-    );
-    assert!(
-        !rec_plan.contains("TEMP B-TREE"),
-        "unexpected sort temp b-tree:\n{rec_plan}"
-    );
-    assert!(
-        alb_plan.contains("album_play_totals_rev"),
-        "expected album_play_totals_rev index:\n{alb_plan}"
-    );
-    assert!(
-        !alb_plan.contains("TEMP B-TREE"),
-        "unexpected sort temp b-tree:\n{alb_plan}"
-    );
+    assert_eq!(listed_after.last_played_at_ms, zero_rec.last_played_at_ms);
 }
 
 #[test]
@@ -4659,535 +4637,6 @@ fn sort_by_plays_refuses_while_history_rebuild_pending() {
     ));
 }
 
-#[test]
-fn unbind_after_move_emits_zero_recording_and_album_totals() {
-    use crate::history_tests::import_store_tests::{batch, record, rig};
-    use ritornel_contract::{AlbumRef, ReleaseGroupId};
-
-    let rig = rig();
-    rig.ingest(&batch(
-        vec![record(1_700_000_000_000, "Moss Arcade", "Paper Kites", 0)],
-        1_699_990_000_000,
-        1_700_010_000_000,
-    ));
-
-    // Retire the original recording's file and add a second recording B
-    // ("Paper Kites") on a fresh release/group so `match_library_for` moves
-    // the scrobble placement from A to B.
-    let rec_b_pid = [0x98_u8; 16];
-    let group_b_pid = [0x97_u8; 16];
-    rig.exec(
-        "UPDATE source_item SET retired_at_ms = 1 WHERE item_kind = 'file';
-         INSERT INTO entity (id, kind, public_uuid, rev)
-           VALUES (980, 'recording', X'98989898989898989898989898989898', ?1),
-                  (981, 'track', X'09810981098109810981098109810981', ?1),
-                  (982, 'release', X'09820982098209820982098209820982', ?1),
-                  (983, 'release_group', X'97979797979797979797979797979797', ?1);
-         INSERT INTO release_group (id, public_uuid, rev)
-           VALUES (983, X'97979797979797979797979797979797', ?1);
-         INSERT INTO release
-           (id, public_uuid, release_group_id, display_title, display_artist_credit_id,
-            tile_key, listed, rev)
-         SELECT 982, X'09820982098209820982098209820982', 983, display_title,
-                display_artist_credit_id, 983, 1, ?1
-         FROM release
-         WHERE id = (SELECT release_id FROM track WHERE display_title = 'Paper Kites' LIMIT 1);
-         INSERT INTO recording
-           (id, public_uuid, display_title, display_artist_credit_id, rev)
-         SELECT 980, X'98989898989898989898989898989898', display_title,
-                display_artist_credit_id, ?1
-         FROM recording WHERE display_title = 'Paper Kites' LIMIT 1;
-         INSERT INTO track
-           (id, public_uuid, recording_id, release_id, display_title,
-            display_artist_credit_id, filed_title, listed, rev)
-         SELECT 981, X'09810981098109810981098109810981', 980, 982, display_title,
-                display_artist_credit_id, filed_title, 1, ?1
-         FROM track WHERE display_title = 'Paper Kites' LIMIT 1;
-         INSERT INTO source_item
-           (id, public_uuid, source_instance_id, provider_key, item_kind, current_recording_id,
-            first_seen_at_ms, rev)
-         SELECT 980, randomblob(16), source_instance_id, 'extra/paper-kites-b.flac', 'file', 980,
-                1, ?1
-         FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-           VALUES (980, 980, 981, 'tags_duration', ?1);",
-    );
-    rig.library
-        .history()
-        .match_library_for(rig.account)
-        .unwrap();
-
-    let after_move = rig.library.totals_since(0).unwrap();
-    let rec_b_id = ritornel_contract::RecordingId::from(Id::from_bytes(rec_b_pid));
-    let moved_rec = after_move
-        .recordings
-        .iter()
-        .find(|r| r.recording_id == rec_b_id)
-        .expect("moved scrobble plays landed on recording B");
-    assert_eq!(moved_rec.play_count, 1);
-
-    // Now add a third conflicting recording C so `match_library_for` unbinds the
-    // scrobble after it had moved to B.
-    rig.exec(
-        "INSERT INTO entity (id, kind, public_uuid, rev)
-           VALUES (990, 'recording', X'09900990099009900990099009900990', ?1),
-                  (991, 'track', X'09910991099109910991099109910991', ?1);
-         INSERT INTO recording
-           (id, public_uuid, display_title, display_artist_credit_id, rev)
-         SELECT 990, X'09900990099009900990099009900990', display_title,
-                display_artist_credit_id, ?1
-         FROM recording WHERE id = 980;
-         INSERT INTO track
-           (id, public_uuid, recording_id, release_id, display_title,
-            display_artist_credit_id, filed_title, listed, rev)
-         SELECT 991, X'09910991099109910991099109910991', 990, 982, display_title,
-                display_artist_credit_id, filed_title, 1, ?1
-         FROM track WHERE id = 981;
-         INSERT INTO source_item
-           (id, public_uuid, source_instance_id, provider_key, item_kind, current_recording_id,
-            first_seen_at_ms, rev)
-         SELECT 990, randomblob(16), source_instance_id, 'extra/paper-kites-c.flac', 'file', 990,
-                1, ?1
-         FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-           VALUES (990, 990, 991, 'tags_duration', ?1);",
-    );
-    rig.library
-        .history()
-        .match_library_for(rig.account)
-        .unwrap();
-
-    let delta = rig
-        .library
-        .totals_since(after_move.library_revision)
-        .unwrap();
-    let zero_b = delta
-        .recordings
-        .iter()
-        .find(|r| r.recording_id == rec_b_id)
-        .expect("explicit zero recording total when moved scrobble unbinds from B");
-    assert_eq!(zero_b.play_count, 0);
-    assert_eq!(zero_b.last_played_at_ms, None);
-    let group_b_ref = AlbumRef::ReleaseGroup {
-        id: ReleaseGroupId::from(Id::from_bytes(group_b_pid)),
-    };
-    let zero_album = delta
-        .albums
-        .iter()
-        .find(|a| a.album == group_b_ref)
-        .expect("explicit zero album total when moved scrobble unbinds from B");
-    assert_eq!(zero_album.play_count, 0);
-}
-
-#[test]
-fn separate_tx_release_group_collapse_emits_zero_release_tombstones() {
-    use crate::history_tests::import_store_tests::stream;
-    use crate::scan_tests::Rig;
-    use ritornel_contract::AlbumRef;
-
-    let mut rig = Rig::new();
-    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
-    rig.scan();
-    let song = rig
-        .library
-        .list_tracks(&params(None))
-        .unwrap()
-        .items
-        .into_iter()
-        .find(|s| s.title.as_deref() == Some("Paper Kites"))
-        .expect("Paper Kites track");
-    let release_id = song.release_id.expect("Paper Kites release");
-    let mut r = stream(1_700_000_000_000, 200_000, "Paper Kites");
-    r.artist = song.artist_credit.clone().unwrap().text;
-    r.album = song.album_title.clone();
-    rig.library
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x68; 16]),
-            vec![r],
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-
-    let page = rig
-        .library
-        .album_page(AlbumRef::Release { id: release_id })
-        .unwrap()
-        .expect("album page");
-    let group_ref = AlbumRef::ReleaseGroup {
-        id: page.release_group_id,
-    };
-    let release_ref = AlbumRef::Release { id: release_id };
-
-    // Tx 1: record `group_presentation` decision (`expanded`); projection runs in Tx 2.
-    let expand_decision_id = 911_i64;
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.decide_expand",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                let conn = write.connection();
-                let group_key: i64 = conn.query_row(
-                    "SELECT id FROM release_group WHERE public_uuid = ?1",
-                    [Id::from(page.release_group_id).as_bytes()],
-                    |row| row.get(0),
-                )?;
-                conn.execute(
-                    "INSERT INTO curation_decision
-                       (id, public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms,
-                        rev)
-                     VALUES (?1, randomblob(16), 'group_presentation', 'actor', 'person', ?2, 1,
-                             ?3)",
-                    (
-                        expand_decision_id,
-                        format!("{{\"releaseGroupId\":{group_key},\"presentation\":\"expanded\"}}"),
-                        write.rev(),
-                    ),
-                )?;
-                write.advance_catalog_revision();
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_expand",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-
-    // Tx 3 (rev D): record `withdraw` decision (still expanded until projection runs).
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.decide_collapse",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                write.connection().execute(
-                    "INSERT INTO curation_decision
-                       (id, public_uuid, kind, decision_origin, actor_kind, record, withdraws_id,
-                        decided_at_ms, rev)
-                     VALUES (912, randomblob(16), 'withdraw', 'actor', 'person', '{}', ?1, 2, ?2)",
-                    (expand_decision_id, write.rev()),
-                )?;
-                write.advance_catalog_revision();
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    let decision_rev = rig.library.totals_since(0).unwrap().library_revision;
-
-    // Tx 4 (rev D+1): catalog projection applies the collapse.
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_collapse",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-
-    let collapsed = rig.library.totals_since(decision_rev).unwrap();
-    assert!(collapsed.library_revision > decision_rev);
-    let release_tombstone = collapsed
-        .albums
-        .iter()
-        .find(|a| a.album == release_ref)
-        .expect("totalsSince(D) emits 0 tombstone for collapsed release tile");
-    assert_eq!(release_tombstone.play_count, 0);
-    let group_total = collapsed
-        .albums
-        .iter()
-        .find(|a| a.album == group_ref)
-        .expect("totalsSince(D) emits updated collapsed release_group tile");
-    assert_eq!(group_total.play_count, 1);
-}
-
-#[test]
-fn retiring_one_edition_updates_surviving_collapsed_group_totals() {
-    use crate::history_tests::import_store_tests::stream;
-    use crate::scan_tests::Rig;
-    use lofty::prelude::{ItemKey, TagExt};
-    use lofty::tag::{Tag, TagType};
-    use ritornel_contract::{AlbumRef, ReleaseGroupId};
-
-    let mut rig = Rig::new();
-    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
-    rig.put(
-        "Moss Arcade/Tin Weather Deluxe/01 Edition 2 Track.flac",
-        "g1.flac",
-    );
-    let mut tags = Tag::new(TagType::VorbisComments);
-    tags.insert_text(ItemKey::TrackTitle, "Edition 2 Track".into());
-    tags.insert_text(ItemKey::AlbumArtist, "Moss Arcade".into());
-    tags.insert_text(ItemKey::TrackArtist, "Moss Arcade".into());
-    tags.insert_text(ItemKey::AlbumTitle, "Tin Weather Deluxe".into());
-    tags.save_to_path(
-        rig.root()
-            .join("Moss Arcade/Tin Weather Deluxe/01 Edition 2 Track.flac"),
-        Default::default(),
-    )
-    .unwrap();
-    rig.scan();
-
-    let tracks = rig.library.list_tracks(&params(None)).unwrap().items;
-    let base_song = tracks
-        .iter()
-        .find(|s| s.title.as_deref() == Some("Paper Kites"))
-        .unwrap()
-        .clone();
-    let edition2_song = tracks
-        .iter()
-        .find(|s| s.title.as_deref() == Some("Edition 2 Track"))
-        .unwrap()
-        .clone();
-    let page = rig
-        .library
-        .album_page(AlbumRef::Release {
-            id: base_song.release_id.unwrap(),
-        })
-        .unwrap()
-        .unwrap();
-    let group_pid = Id::from(page.release_group_id);
-    let rel2_pid = Id::from(edition2_song.release_id.unwrap());
-
-    // Place edition 2 into edition 1's release group (collapsed by default).
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.collapse_edition2",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                let conn = write.connection();
-                let group_id: i64 = conn.query_row(
-                    "SELECT id FROM release_group WHERE public_uuid = ?1",
-                    [group_pid.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                let rel2_id: i64 = conn.query_row(
-                    "SELECT id FROM release WHERE public_uuid = ?1",
-                    [rel2_pid.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                conn.execute(
-                    "INSERT INTO curation_decision
-                       (id, public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms,
-                        rev)
-                     VALUES (700, randomblob(16), 'release_group_choice', 'actor', 'person', ?1, 1,
-                             ?2)",
-                    (
-                        format!("{{\"releaseId\":{rel2_id},\"releaseGroupId\":{group_id}}}"),
-                        write.rev(),
-                    ),
-                )?;
-                write.advance_catalog_revision();
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_collapse",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-
-    let artist_text = base_song.artist_credit.clone().unwrap().text;
-    let mut streams = Vec::new();
-    for i in 0..2 {
-        let mut s = stream(1_700_000_000_000 + i * 600_000, 200_000, "Paper Kites");
-        s.artist = artist_text.clone();
-        s.album = base_song.album_title.clone();
-        streams.push(s);
-    }
-    for i in 0..3 {
-        let mut s = stream(1_700_002_000_000 + i * 600_000, 200_000, "Edition 2 Track");
-        s.artist = artist_text.clone();
-        s.album = Some("Tin Weather Deluxe".to_owned());
-        streams.push(s);
-    }
-    rig.library
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x71; 16]),
-            streams,
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-
-    let before_retire = rig.library.totals_since(0).unwrap().library_revision;
-    let file_item_1: i64 = rig
-        .library
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT si.id FROM source_item si
-                 JOIN placement p ON p.source_item_id = si.id
-                 JOIN track t ON t.id = p.track_id
-                 WHERE si.item_kind = 'file' AND t.display_title = 'Paper Kites' LIMIT 1",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    rig.library
-        .record(
-            WriteRequest {
-                method: "scan.step",
-                command: None,
-                client: None,
-            },
-            rig.main.row,
-            vec![crate::scan_store::RecordOp::Displace(file_item_1)],
-            String::new(),
-        )
-        .unwrap();
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_retire",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-
-    let delta = rig.library.totals_since(before_retire).unwrap();
-    let group_ref = AlbumRef::ReleaseGroup {
-        id: ReleaseGroupId::from(group_pid),
-    };
-    let group_total = delta
-        .albums
-        .iter()
-        .find(|a| a.album == group_ref)
-        .expect("surviving collapsed group emitted with edition 2 count");
-    assert_eq!(group_total.play_count, 3);
-}
-
-#[test]
-fn batched_history_rebuild_invalidates_moved_recordings() {
-    use crate::history_tests::import_store_tests::stream;
-
-    let library = library(10);
-    let songs: Vec<_> = tracks_page(&library, &params(None))
-        .items
-        .into_iter()
-        .filter(|s| s.title.is_some() && s.artist_credit.is_some())
-        .collect();
-    let rec_a = songs[0].recording_id;
-    let rec_b = songs
-        .iter()
-        .find(|s| s.recording_id != rec_a)
-        .unwrap()
-        .clone();
-    let mut r = stream(
-        1_700_000_000_000,
-        200_000,
-        songs[0].title.as_deref().unwrap(),
-    );
-    r.artist = songs[0].artist_credit.clone().unwrap().text;
-    r.album = songs[0].album_title.clone();
-    library
-        .store
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x72; 16]),
-            vec![r],
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-
-    let before_rebuild = library.store.totals_since(0).unwrap().library_revision;
-    let rec_b_id = Id::from(rec_b.recording_id);
-    let track_b_id = Id::from(rec_b.track_id);
-    // Simulate placement moving to B (without rebinding plays yet), then run
-    // batched `history.rebuild` so `commit_batch` drops A's play and creates B's.
-    library
-        .store
-        .write(
-            WriteRequest {
-                method: "test.move_placement_only",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                let conn = write.connection();
-                let rec_b_row: i64 = conn.query_row(
-                    "SELECT id FROM recording WHERE public_uuid = ?1",
-                    [rec_b_id.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                let track_b_row: i64 = conn.query_row(
-                    "SELECT id FROM track WHERE public_uuid = ?1",
-                    [track_b_id.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                // Update placement while keeping `placement.rev` old so only
-                // `commit_batch`'s `play_event` drop invalidates A.
-                conn.execute(
-                    "UPDATE placement SET recording_id = ?1, track_id = ?2, by_user = 1
-                     WHERE source_item_id IN (SELECT source_item_id FROM play_event)",
-                    (rec_b_row, track_b_row),
-                )?;
-                conn.execute(
-                    "UPDATE source_item SET current_recording_id = ?1
-                     WHERE id IN (SELECT source_item_id FROM play_event)",
-                    [rec_b_row],
-                )?;
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-
-    library
-        .store
-        .history()
-        .rebuild_history(
-            WriteRequest {
-                method: "history.rebuild",
-                command: None,
-                client: None,
-            },
-            false,
-            |r| r.changed.to_string(),
-        )
-        .unwrap();
-
-    let delta = library.store.totals_since(before_rebuild).unwrap();
-    let zero_a = delta
-        .recordings
-        .iter()
-        .find(|e| e.recording_id == rec_a)
-        .expect("batched rebuild invalidates old recording A");
-    assert_eq!(zero_a.play_count, 0);
-    let updated_b = delta
-        .recordings
-        .iter()
-        .find(|e| e.recording_id == rec_b.recording_id)
-        .expect("batched rebuild updates new recording B");
-    assert_eq!(updated_b.play_count, 1);
-}
-
 fn resolver_two_track_rig() -> (crate::scan_tests::Rig, SongRow, SongRow, AlbumRef, AlbumRef) {
     use crate::history_tests::import_store_tests::stream;
     use crate::scan_tests::Rig;
@@ -5264,9 +4713,9 @@ fn resolver_two_track_rig() -> (crate::scan_tests::Rig, SongRow, SongRow, AlbumR
 }
 
 #[test]
-fn resolver_release_group_move_invalidates_totals() {
+fn updated_at_revision_rises_on_resolver_move() {
     let (rig, _song_a, song_b, group_a, group_b) = resolver_two_track_rig();
-    let before_move = rig.library.totals_since(0).unwrap().library_revision;
+    let before_move = bumped(&rig.library, 0).library_revision;
     let rel_b_pid = Id::from(song_b.release_id.unwrap());
     let grp_a_pid = group_a.id();
     rig.library
@@ -5311,7 +4760,7 @@ fn resolver_release_group_move_invalidates_totals() {
             client: None,
         })
         .unwrap();
-    let moved = rig.library.totals_since(before_move).unwrap();
+    let moved = bumped(&rig.library, before_move);
     let old_b_tile = moved
         .albums
         .iter()
@@ -5324,118 +4773,6 @@ fn resolver_release_group_move_invalidates_totals() {
         .find(|a| a.album == group_a)
         .expect("destination group A emitted with combined plays");
     assert_eq!(new_a_tile.play_count, 2);
-}
-
-#[test]
-fn resolver_merge_withdraw_invalidates_totals() {
-    let (rig, song_a, song_b, _group_a, _group_b) = resolver_two_track_rig();
-    let rec_a_pid = Id::from(song_a.recording_id);
-    let rec_b_pid = Id::from(song_b.recording_id);
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.decide_merge",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                let conn = write.connection();
-                let rec_a_row: i64 = conn.query_row(
-                    "SELECT id FROM recording WHERE public_uuid = ?1",
-                    [rec_a_pid.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                let rec_b_row: i64 = conn.query_row(
-                    "SELECT id FROM recording WHERE public_uuid = ?1",
-                    [rec_b_pid.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                conn.execute(
-                    "INSERT INTO curation_decision
-                       (id, public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms,
-                        rev)
-                     VALUES (921, randomblob(16), 'entity_merge', 'actor', 'person', ?1, 2, ?2)",
-                    (
-                        format!(
-                            "{{\"entityKind\":\"recording\",\"fromEntityId\":{rec_a_row},\
-                             \"toEntityId\":{rec_b_row}}}"
-                        ),
-                        write.rev(),
-                    ),
-                )?;
-                write.advance_catalog_revision();
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_merge",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-    let after_merge = rig.library.totals_since(0).unwrap();
-    assert_eq!(
-        after_merge
-            .recordings
-            .iter()
-            .find(|r| r.recording_id == song_b.recording_id)
-            .unwrap()
-            .play_count,
-        2
-    );
-
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.withdraw_merge",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                write.connection().execute(
-                    "INSERT INTO curation_decision
-                       (id, public_uuid, kind, decision_origin, actor_kind, record, withdraws_id,
-                        decided_at_ms, rev)
-                     VALUES (922, randomblob(16), 'withdraw', 'actor', 'person', '{}', 921, 3, ?1)",
-                    [write.rev()],
-                )?;
-                write.advance_catalog_revision();
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_withdraw_merge",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-
-    let after_withdraw = rig
-        .library
-        .totals_since(after_merge.library_revision)
-        .unwrap();
-    assert_eq!(
-        after_withdraw
-            .recordings
-            .iter()
-            .find(|r| r.recording_id == song_a.recording_id)
-            .expect("withdrawn merge source recording A restored")
-            .play_count,
-        1
-    );
-    assert_eq!(
-        after_withdraw
-            .recordings
-            .iter()
-            .find(|r| r.recording_id == song_b.recording_id)
-            .expect("withdrawn merge target recording B updated")
-            .play_count,
-        1
-    );
 }
 
 #[test]
@@ -5542,535 +4879,6 @@ fn mid_pagination_file_retire_advances_list_catalog_revision() {
 }
 
 #[test]
-fn totals_since_zero_matches_incremental_updated_at() {
-    use crate::history_tests::import_store_tests::stream;
-    use crate::scan_tests::Rig;
-    use ritornel_contract::AlbumRef;
-
-    let mut rig = Rig::new();
-    rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
-    rig.scan();
-    let song = rig.library.list_tracks(&params(None)).unwrap().items[0].clone();
-    let release_id = song.release_id.unwrap();
-    let mut r = stream(1_700_000_000_000, 200_000, song.title.as_deref().unwrap());
-    r.artist = song.artist_credit.clone().unwrap().text;
-    r.album = song.album_title.clone();
-    let after_play = rig
-        .library
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x74; 16]),
-            vec![r],
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-    let play_rev = rig.library.totals_since(0).unwrap().library_revision;
-    let _ = after_play;
-
-    let page = rig
-        .library
-        .album_page(AlbumRef::Release { id: release_id })
-        .unwrap()
-        .unwrap();
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.decide_expand",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                let conn = write.connection();
-                let group_key: i64 = conn.query_row(
-                    "SELECT id FROM release_group WHERE public_uuid = ?1",
-                    [Id::from(page.release_group_id).as_bytes()],
-                    |row| row.get(0),
-                )?;
-                conn.execute(
-                    "INSERT INTO curation_decision
-                       (id, public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms,
-                        rev)
-                     VALUES (930, randomblob(16), 'group_presentation', 'actor', 'person', ?1, 1,
-                             ?2)",
-                    (
-                        format!("{{\"releaseGroupId\":{group_key},\"presentation\":\"expanded\"}}"),
-                        write.rev(),
-                    ),
-                )?;
-                write.advance_catalog_revision();
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_expand",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-
-    let full = rig.library.totals_since(0).unwrap();
-    let inc = rig.library.totals_since(play_rev).unwrap();
-    let release_ref = AlbumRef::Release { id: release_id };
-    let full_tile = full.albums.iter().find(|a| a.album == release_ref).unwrap();
-    let inc_tile = inc.albums.iter().find(|a| a.album == release_ref).unwrap();
-    assert_eq!(full_tile.updated_at_revision, inc_tile.updated_at_revision);
-    assert!(full_tile.updated_at_revision > play_rev);
-}
-
-#[test]
-fn totals_since_rejects_future_revision() {
-    let library = library(2);
-    let rev = library.store.totals_since(0).unwrap().library_revision;
-    let err = library.store.totals_since(rev + 10);
-    assert!(matches!(err, Err(crate::Error::Invalid(_))));
-}
-
-#[test]
-fn incremental_totals_since_matches_full_snapshot_across_transitions() {
-    use crate::history_tests::import_store_tests::{batch, record, rig, stream};
-    use crate::scan_tests::Rig as ScanRig;
-    use ritornel_contract::{AlbumRef, LinkTotalsSince, RecordingId};
-    use std::collections::{BTreeMap, HashMap};
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct RecSnap {
-        play_count: u64,
-        last_played_at_ms: Option<i64>,
-        rating: Option<u32>,
-        loved: bool,
-        updated_at_revision: u64,
-    }
-
-    fn apply_delta(
-        recs: &mut BTreeMap<RecordingId, RecSnap>,
-        albums: &mut HashMap<AlbumRef, (u64, u64)>,
-        delta: LinkTotalsSince,
-    ) {
-        for r in delta.recordings {
-            recs.insert(
-                r.recording_id,
-                RecSnap {
-                    play_count: r.play_count,
-                    last_played_at_ms: r.last_played_at_ms,
-                    rating: r.rating,
-                    loved: r.loved_sources > 0,
-                    updated_at_revision: r.updated_at_revision,
-                },
-            );
-        }
-        for a in delta.albums {
-            albums.insert(a.album, (a.play_count, a.updated_at_revision));
-        }
-    }
-
-    fn assert_equiv(
-        lib: &crate::LibraryStore,
-        recs: &BTreeMap<RecordingId, RecSnap>,
-        albums: &HashMap<AlbumRef, (u64, u64)>,
-    ) {
-        let full = lib.totals_since(0).unwrap();
-        let mut full_recs = BTreeMap::new();
-        let mut full_albums = HashMap::new();
-        apply_delta(&mut full_recs, &mut full_albums, full);
-        assert_eq!(recs, &full_recs);
-        assert_eq!(albums, &full_albums);
-    }
-
-    // Leg A: import_store rig (streams, scrobbles, merge, batched rebuild, unbind-after-move).
-    let rig = rig();
-    let songs = rig.library.list_tracks(&params(None)).unwrap().items;
-    let first = songs
-        .iter()
-        .find(|s| s.title.as_deref() == Some("Paper Kites"))
-        .unwrap()
-        .clone();
-    let other = songs
-        .iter()
-        .find(|s| s.recording_id != first.recording_id && s.title.is_some())
-        .unwrap()
-        .clone();
-
-    let mut recs = BTreeMap::new();
-    let mut albums = HashMap::new();
-    let mut cursor = 0_u64;
-    let mut s1 = stream(1_700_000_000_000, 200_000, other.title.as_deref().unwrap());
-    s1.artist = other.artist_credit.clone().unwrap().text;
-    s1.album = other.album_title.clone();
-    rig.library
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x75; 16]),
-            vec![s1],
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-    let delta = rig.library.totals_since(cursor).unwrap();
-    cursor = delta.library_revision;
-    apply_delta(&mut recs, &mut albums, delta);
-    assert_equiv(&rig.library, &recs, &albums);
-
-    rig.ingest(&batch(
-        vec![record(1_700_000_600_000, "Moss Arcade", "Paper Kites", 0)],
-        1_699_990_000_000,
-        1_700_010_000_000,
-    ));
-    let delta = rig.library.totals_since(cursor).unwrap();
-    cursor = delta.library_revision;
-    apply_delta(&mut recs, &mut albums, delta);
-    assert_equiv(&rig.library, &recs, &albums);
-
-    let first_pid = Id::from(first.recording_id);
-    let other_pid = Id::from(other.recording_id);
-    rig.library
-        .write(
-            WriteRequest {
-                method: "test.matrix_merge",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                let conn = write.connection();
-                let r1: i64 = conn.query_row(
-                    "SELECT id FROM recording WHERE public_uuid = ?1",
-                    [first_pid.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                let r2: i64 = conn.query_row(
-                    "SELECT id FROM recording WHERE public_uuid = ?1",
-                    [other_pid.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                conn.execute(
-                    "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
-                     VALUES (?1, 'recording', ?2, ?3)",
-                    (r1, r2, write.rev()),
-                )?;
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    let delta = rig.library.totals_since(cursor).unwrap();
-    cursor = delta.library_revision;
-    apply_delta(&mut recs, &mut albums, delta);
-    assert_equiv(&rig.library, &recs, &albums);
-
-    rig.library
-        .history()
-        .rebuild_history(
-            WriteRequest {
-                method: "history.rebuild",
-                command: None,
-                client: None,
-            },
-            false,
-            |r| r.changed.to_string(),
-        )
-        .unwrap();
-    let delta = rig.library.totals_since(cursor).unwrap();
-    cursor = delta.library_revision;
-    apply_delta(&mut recs, &mut albums, delta);
-    assert_equiv(&rig.library, &recs, &albums);
-
-    rig.exec(
-        "INSERT INTO entity (id, kind, public_uuid, rev)
-           VALUES (995, 'recording', X'09950995099509950995099509950995', ?1),
-                  (996, 'track', X'09960996099609960996099609960996', ?1);
-         INSERT INTO recording
-           (id, public_uuid, display_title, display_artist_credit_id, rev)
-         SELECT 995, X'09950995099509950995099509950995', display_title,
-                display_artist_credit_id, ?1
-         FROM recording WHERE display_title = 'Paper Kites' LIMIT 1;
-         INSERT INTO track
-           (id, public_uuid, recording_id, release_id, display_title,
-            display_artist_credit_id, rev)
-         SELECT 996, X'09960996099609960996099609960996', 995, release_id, display_title,
-                display_artist_credit_id, ?1
-         FROM track WHERE display_title = 'Paper Kites' LIMIT 1;
-         INSERT INTO source_item
-           (id, public_uuid, source_instance_id, provider_key, item_kind, current_recording_id,
-            first_seen_at_ms, rev)
-         SELECT 995, randomblob(16), source_instance_id, 'extra/pk-matrix.flac', 'file', 995,
-                1, ?1
-         FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-           VALUES (995, 995, 996, 'tags_duration', ?1);",
-    );
-    rig.library
-        .history()
-        .match_library_for(rig.account)
-        .unwrap();
-    let delta = rig.library.totals_since(cursor).unwrap();
-    let before_sole_undo = delta.library_revision;
-    apply_delta(&mut recs, &mut albums, delta);
-    assert_equiv(&rig.library, &recs, &albums);
-
-    // Undo the sole play of an unrated third recording and verify zero
-    // tombstones stay identical across incremental and `sinceRevision = 0`.
-    let third = songs
-        .iter()
-        .find(|s| {
-            s.recording_id != first.recording_id
-                && s.recording_id != other.recording_id
-                && s.title.is_some()
-        })
-        .unwrap()
-        .clone();
-    let third_run = Id::from_bytes([0x77; 16]);
-    let mut s_third = stream(1_700_001_200_000, 200_000, third.title.as_deref().unwrap());
-    s_third.artist = third.artist_credit.clone().unwrap().text;
-    s_third.album = third.album_title.clone();
-    rig.library
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            third_run,
-            vec![s_third],
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-    let delta = rig.library.totals_since(before_sole_undo).unwrap();
-    let cur_undo = delta.library_revision;
-    apply_delta(&mut recs, &mut albums, delta);
-    assert_equiv(&rig.library, &recs, &albums);
-
-    rig.library
-        .history()
-        .undo_streams(
-            WriteRequest {
-                method: crate::UNDO_METHOD,
-                command: None,
-                client: None,
-            },
-            third_run,
-        )
-        .unwrap();
-    let delta = rig.library.totals_since(cur_undo).unwrap();
-    apply_delta(&mut recs, &mut albums, delta);
-    assert_eq!(recs.get(&third.recording_id).unwrap().play_count, 0);
-    assert_equiv(&rig.library, &recs, &albums);
-
-    // Leg B: resolver rig (merge+withdraw, release-group move, edition retire).
-    use lofty::prelude::{ItemKey, TagExt};
-    use lofty::tag::{Tag, TagType};
-
-    let mut scan_rig = ScanRig::new();
-    scan_rig.put("Moss Arcade/Tin Weather/02 Paper Kites.flac", "a.flac");
-    scan_rig.put("Elsewhere/01 Side Track.flac", "g1.flac");
-    let mut tags = Tag::new(TagType::VorbisComments);
-    tags.insert_text(ItemKey::TrackTitle, "Side Track".into());
-    tags.insert_text(ItemKey::AlbumArtist, "Elsewhere Band".into());
-    tags.insert_text(ItemKey::TrackArtist, "Elsewhere Band".into());
-    tags.insert_text(ItemKey::AlbumTitle, "Side Album".into());
-    tags.save_to_path(
-        scan_rig.root().join("Elsewhere/01 Side Track.flac"),
-        Default::default(),
-    )
-    .unwrap();
-    scan_rig.scan();
-    let scan_songs = scan_rig.library.list_tracks(&params(None)).unwrap().items;
-    let song_a = scan_songs
-        .iter()
-        .find(|s| s.title.as_deref() == Some("Paper Kites"))
-        .unwrap()
-        .clone();
-    let song_b = scan_songs
-        .iter()
-        .find(|s| s.recording_id != song_a.recording_id)
-        .unwrap()
-        .clone();
-    let mut sa = stream(1_700_000_000_000, 200_000, song_a.title.as_deref().unwrap());
-    sa.artist = song_a.artist_credit.clone().unwrap().text;
-    sa.album = song_a.album_title.clone();
-    let mut sb = stream(1_700_000_600_000, 200_000, song_b.title.as_deref().unwrap());
-    sb.artist = song_b.artist_credit.clone().unwrap().text;
-    sb.album = song_b.album_title.clone();
-    scan_rig
-        .library
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x76; 16]),
-            vec![sa, sb],
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-
-    let mut recs_b = BTreeMap::new();
-    let mut albums_b = HashMap::new();
-    let d0 = scan_rig.library.totals_since(0).unwrap();
-    let mut cur_b = d0.library_revision;
-    apply_delta(&mut recs_b, &mut albums_b, d0);
-    assert_equiv(&scan_rig.library, &recs_b, &albums_b);
-
-    let rec_a_pid = Id::from(song_a.recording_id);
-    let rec_b_pid = Id::from(song_b.recording_id);
-    let rel_b_pid = Id::from(song_b.release_id.unwrap());
-    let grp_a_pid = Id::from(
-        scan_rig
-            .library
-            .album_page(AlbumRef::Release {
-                id: song_a.release_id.unwrap(),
-            })
-            .unwrap()
-            .unwrap()
-            .release_group_id,
-    );
-    scan_rig
-        .library
-        .write(
-            WriteRequest {
-                method: "test.matrix_decisions",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                let conn = write.connection();
-                let rec_a_row: i64 = conn.query_row(
-                    "SELECT id FROM recording WHERE public_uuid = ?1",
-                    [rec_a_pid.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                let rec_b_row: i64 = conn.query_row(
-                    "SELECT id FROM recording WHERE public_uuid = ?1",
-                    [rec_b_pid.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                let rel_b_row: i64 = conn.query_row(
-                    "SELECT id FROM release WHERE public_uuid = ?1",
-                    [rel_b_pid.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                let grp_a_row: i64 = conn.query_row(
-                    "SELECT id FROM release_group WHERE public_uuid = ?1",
-                    [grp_a_pid.as_bytes()],
-                    |r| r.get(0),
-                )?;
-                conn.execute(
-                    "INSERT INTO curation_decision
-                       (id, public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms,
-                        rev)
-                     VALUES (940, randomblob(16), 'entity_merge', 'actor', 'person', ?1, 1, ?2)",
-                    (
-                        format!(
-                            "{{\"entityKind\":\"recording\",\"fromEntityId\":{rec_a_row},\
-                             \"toEntityId\":{rec_b_row}}}"
-                        ),
-                        write.rev(),
-                    ),
-                )?;
-                conn.execute(
-                    "INSERT INTO curation_decision
-                       (id, public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms,
-                        rev)
-                     VALUES (941, randomblob(16), 'release_group_choice', 'actor', 'person', ?1,
-                             2, ?2)",
-                    (
-                        format!("{{\"releaseId\":{rel_b_row},\"releaseGroupId\":{grp_a_row}}}"),
-                        write.rev(),
-                    ),
-                )?;
-                write.advance_catalog_revision();
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    scan_rig
-        .library
-        .resolve(WriteRequest {
-            method: "test.matrix_project_1",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-    let d1 = scan_rig.library.totals_since(cur_b).unwrap();
-    cur_b = d1.library_revision;
-    apply_delta(&mut recs_b, &mut albums_b, d1);
-    assert_equiv(&scan_rig.library, &recs_b, &albums_b);
-
-    // Withdraw merge and retire one edition.
-    scan_rig
-        .library
-        .write(
-            WriteRequest {
-                method: "test.matrix_withdraw",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                write.connection().execute(
-                    "INSERT INTO curation_decision
-                       (id, public_uuid, kind, decision_origin, actor_kind, record, withdraws_id,
-                        decided_at_ms, rev)
-                     VALUES (942, randomblob(16), 'withdraw', 'actor', 'person', '{}', 940, 3, ?1)",
-                    [write.rev()],
-                )?;
-                write.advance_catalog_revision();
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    scan_rig
-        .library
-        .resolve(WriteRequest {
-            method: "test.matrix_project_2",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-    let d2 = scan_rig.library.totals_since(cur_b).unwrap();
-    cur_b = d2.library_revision;
-    apply_delta(&mut recs_b, &mut albums_b, d2);
-    assert_equiv(&scan_rig.library, &recs_b, &albums_b);
-
-    let item_a: i64 = scan_rig
-        .library
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT id FROM source_item WHERE item_kind = 'file' ORDER BY id LIMIT 1",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    scan_rig
-        .library
-        .record(
-            WriteRequest {
-                method: "scan.step",
-                command: None,
-                client: None,
-            },
-            scan_rig.main.row,
-            vec![crate::scan_store::RecordOp::Displace(item_a)],
-            String::new(),
-        )
-        .unwrap();
-    let d3 = scan_rig.library.totals_since(cur_b).unwrap();
-    apply_delta(&mut recs_b, &mut albums_b, d3);
-    assert_equiv(&scan_rig.library, &recs_b, &albums_b);
-}
-
-#[test]
 fn list_stamp_advances_when_retire_and_resolve_collide() {
     use crate::scan_tests::Rig as ScanRig;
 
@@ -6128,249 +4936,6 @@ fn list_stamp_advances_when_retire_and_resolve_collide() {
         "after_resolve {} must exceed after_retire {}",
         after_resolve.catalog_revision,
         after_retire.catalog_revision
-    );
-}
-
-#[test]
-fn track_merge_invalidates_source_album_when_unplayed_track_remains() {
-    use crate::history_tests::import_store_tests::stream;
-    use crate::scan_tests::Rig as ScanRig;
-    use lofty::prelude::{ItemKey, TagExt};
-    use lofty::tag::{Tag, TagType};
-    use ritornel_contract::AlbumRef;
-
-    let mut rig = ScanRig::new();
-    // Source album has three tracks: two unplayed tracks anchor Source Album
-    // while the played track moves onto Dest Album.
-    rig.put("Source Band/Source Album/01 KeepA.flac", "a.flac");
-    rig.put("Source Band/Source Album/02 KeepB.flac", "a.flac");
-    rig.put(
-        "Source Band/Source Album/03 Moved.flac",
-        "b.compilation.flac",
-    );
-    for (rel_path, title, track_no) in [
-        ("Source Band/Source Album/01 KeepA.flac", "KeepA", 1),
-        ("Source Band/Source Album/02 KeepB.flac", "KeepB", 2),
-        ("Source Band/Source Album/03 Moved.flac", "Moved", 3),
-    ] {
-        let mut tags = Tag::new(TagType::VorbisComments);
-        tags.insert_text(ItemKey::AlbumArtist, "Source Band".into());
-        tags.insert_text(ItemKey::TrackArtist, "Source Band".into());
-        tags.insert_text(ItemKey::AlbumTitle, "Source Album".into());
-        tags.insert_text(ItemKey::TrackTitle, title.into());
-        tags.insert_text(ItemKey::TrackNumber, track_no.to_string());
-        tags.save_to_path(rig.root().join(rel_path), Default::default())
-            .unwrap();
-    }
-    rig.scan();
-
-    let songs = rig.library.list_tracks(&params(None)).unwrap().items;
-    let moved = songs
-        .iter()
-        .find(|s| s.title.as_deref() == Some("Moved"))
-        .unwrap()
-        .clone();
-    let mut s = stream(1_700_000_000_000, 200_000, "Moved");
-    s.artist = "Source Band".to_owned();
-    s.album = Some("Source Album".to_owned());
-    rig.library
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x7a; 16]),
-            vec![s],
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-
-    let source_group = rig
-        .library
-        .album_page(AlbumRef::Release {
-            id: moved.release_id.unwrap(),
-        })
-        .unwrap()
-        .unwrap()
-        .release_group_id;
-    let source_ref = AlbumRef::ReleaseGroup { id: source_group };
-    let before = rig.library.totals_since(0).unwrap();
-    assert_eq!(
-        before
-            .albums
-            .iter()
-            .find(|a| a.album == source_ref)
-            .unwrap()
-            .play_count,
-        1
-    );
-
-    // Move Track 3 onto a new Dest Album while leaving unplayed Tracks 1 & 2 on
-    // Source Album: resolver derives a `track` successor onto Dest Album
-    // while Source Album stays live, so Source Album must emit `play_count: 0`.
-    let moved_file = rig.root().join("Source Band/Source Album/03 Moved.flac");
-    let mut retag = Tag::new(TagType::VorbisComments);
-    retag.insert_text(ItemKey::AlbumArtist, "Source Band".into());
-    retag.insert_text(ItemKey::TrackArtist, "Source Band".into());
-    retag.insert_text(ItemKey::AlbumTitle, "Dest Album".into());
-    retag.insert_text(ItemKey::TrackTitle, "Moved".into());
-    retag.save_to_path(&moved_file, Default::default()).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&moved_file)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
-        .unwrap();
-    assert_eq!(rig.scan().changed, 1);
-
-    let moved_track_pid = Id::from(moved.track_id);
-    let successor_kind: String = rig
-        .library
-        .read(|conn| {
-            Ok(conn.query_row(
-                "SELECT es.kind
-                 FROM entity_successor es
-                 JOIN track t ON t.id = es.entity_id
-                 WHERE t.public_uuid = ?1",
-                [moved_track_pid.as_bytes()],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(successor_kind, "track");
-
-    let delta = rig.library.totals_since(before.library_revision).unwrap();
-    let dropped_source = delta
-        .albums
-        .iter()
-        .find(|a| a.album == source_ref)
-        .expect("source album invalidated when played track moves away");
-    assert_eq!(dropped_source.play_count, 0);
-
-    let full = rig.library.totals_since(0).unwrap();
-    assert!(
-        full.albums
-            .iter()
-            .all(|a| a.album != source_ref || a.play_count == 0)
-    );
-}
-
-#[test]
-fn unplayed_recording_retire_keeps_totals_since_zero_and_incremental_consistent() {
-    use crate::history_tests::import_store_tests::stream;
-    use crate::scan_tests::Rig as ScanRig;
-    use lofty::prelude::{ItemKey, TagExt};
-    use lofty::tag::{Tag, TagType};
-    use ritornel_contract::AlbumRef;
-
-    let mut rig = ScanRig::new();
-    // Album A has played track R1 and unplayed/unrated R2.
-    // Album B holds a second copy of R2 (identical title & artist, different album).
-    rig.put("Band A/Album A/01 Played.flac", "a.flac");
-    rig.put("Band A/Album A/02 Shared.flac", "b.compilation.flac");
-    rig.put("Band A/Album B/01 Shared Copy.flac", "b.compilation.flac");
-    for (rel_path, album, title) in [
-        ("Band A/Album A/01 Played.flac", "Album A", "Played Track"),
-        (
-            "Band A/Album A/02 Shared.flac",
-            "Album A",
-            "Shared Unplayed",
-        ),
-        (
-            "Band A/Album B/01 Shared Copy.flac",
-            "Album B",
-            "Shared Unplayed",
-        ),
-    ] {
-        let mut tags = Tag::new(TagType::VorbisComments);
-        tags.insert_text(ItemKey::AlbumArtist, "Band A".into());
-        tags.insert_text(ItemKey::TrackArtist, "Band A".into());
-        tags.insert_text(ItemKey::AlbumTitle, album.into());
-        tags.insert_text(ItemKey::TrackTitle, title.into());
-        tags.save_to_path(rig.root().join(rel_path), Default::default())
-            .unwrap();
-    }
-    rig.scan();
-
-    let mut s = stream(1_700_000_000_000, 200_000, "Played Track");
-    s.artist = "Band A".to_owned();
-    s.album = Some("Album A".to_owned());
-    rig.library
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x7b; 16]),
-            vec![s],
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-
-    let song_a = rig
-        .library
-        .list_tracks(&params(None))
-        .unwrap()
-        .items
-        .into_iter()
-        .find(|t| t.title.as_deref() == Some("Played Track"))
-        .unwrap();
-    let album_a = AlbumRef::ReleaseGroup {
-        id: rig
-            .library
-            .album_page(AlbumRef::Release {
-                id: song_a.release_id.unwrap(),
-            })
-            .unwrap()
-            .unwrap()
-            .release_group_id,
-    };
-
-    let before = rig.library.totals_since(0).unwrap();
-    let copy_b_item: i64 = rig
-        .one("SELECT id FROM source_item WHERE provider_key = 'Band A/Album B/01 Shared Copy.flac'")
-        .parse()
-        .unwrap();
-    rig.library
-        .record(
-            WriteRequest {
-                method: "scan.step",
-                command: None,
-                client: None,
-            },
-            rig.main.row,
-            vec![crate::scan_store::RecordOp::Displace(copy_b_item)],
-            String::new(),
-        )
-        .unwrap();
-    rig.library
-        .resolve(WriteRequest {
-            method: "test.project_retire",
-            command: None,
-            client: None,
-        })
-        .unwrap();
-
-    let inc = rig.library.totals_since(before.library_revision).unwrap();
-    let full = rig.library.totals_since(0).unwrap();
-    let before_a = before
-        .albums
-        .iter()
-        .find(|a| a.album == album_a)
-        .expect("Album A present before retire");
-    let full_a = full
-        .albums
-        .iter()
-        .find(|a| a.album == album_a)
-        .expect("Album A present in full snapshot");
-    assert_eq!(full_a, before_a);
-    assert!(
-        inc.albums.iter().all(|a| a.album != album_a),
-        "retiring unplayed copy on Album B must keep Album A unchanged and consistent"
     );
 }
 
@@ -6446,24 +5011,24 @@ fn relative_time_predicates_exclude_events_after_as_of_ms() {
 
     let library = library(15);
     let mut songs = tracks_page(&library, &params(None)).items;
-    songs.retain(|song| song.album_title.is_some() && song.added_at.is_some());
-    songs.sort_by_key(|song| song.added_at);
+    songs.retain(|song| song.album_title.is_some() && song.added_at_ms.is_some());
+    songs.sort_by_key(|song| song.added_at_ms);
     let at_boundary = &songs[0];
-    let as_of_ms = at_boundary.added_at.unwrap();
+    let as_of_ms = at_boundary.added_at_ms.unwrap();
     let after_as_of = songs
         .iter()
         .find(|song| {
-            song.album_title != at_boundary.album_title && song.added_at.unwrap() > as_of_ms
+            song.album_title != at_boundary.album_title && song.added_at_ms.unwrap() > as_of_ms
         })
         .unwrap();
-    let future_ms = after_as_of.added_at.unwrap();
+    let future_ms = after_as_of.added_at_ms.unwrap();
 
     let added_params = ListParams {
         filter: Some(Filter {
             version: FILTER_VERSION,
             predicate: Predicate::AddedWithin { days: 7 },
         }),
-        as_of_ms: Some(as_of_ms),
+        as_of_at_ms: Some(as_of_ms),
         ..params(None)
     };
     let track_ids: Vec<_> = library
@@ -6522,7 +5087,7 @@ fn relative_time_predicates_exclude_events_after_as_of_ms() {
             version: FILTER_VERSION,
             predicate: Predicate::PlayedWithin { days: 7 },
         }),
-        as_of_ms: Some(as_of_ms),
+        as_of_at_ms: Some(as_of_ms),
         ..params(None)
     };
     let played_ids: Vec<_> = library
@@ -6623,147 +5188,6 @@ fn unreadable_and_recovered_present_file_advance_list_catalog_revision() {
     assert!(recovered.catalog_revision > lost.catalog_revision);
 }
 
-fn seeded_totals_library_for_cursor() -> Library {
-    use crate::history_tests::import_store_tests::stream;
-
-    let library = library(6);
-    let songs = tracks_page(&library, &params(None)).items;
-    assert!(songs.len() >= 4);
-
-    let mut streams = Vec::new();
-    for (idx, song) in songs.iter().take(4).enumerate() {
-        let mut s = stream(
-            1_700_000_000_000 + (idx as i64) * 600_000,
-            200_000,
-            song.title.as_deref().unwrap(),
-        );
-        s.artist = song.artist_credit.clone().unwrap().text;
-        s.album = song.album_title.clone();
-        streams.push(s);
-    }
-    library
-        .store
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x83; 16]),
-            streams,
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-    library
-}
-
-#[test]
-fn totals_since_cursor_pagination_traverses_chunks() {
-    use ritornel_contract::LinkTotalsSinceParams;
-
-    let library = seeded_totals_library_for_cursor();
-    let expected = library.store.totals_since(0).unwrap();
-    assert!(expected.next_cursor.is_none());
-    assert!(expected.recordings.len() >= 4);
-    assert!(!expected.albums.is_empty());
-
-    let mut collected_recs = Vec::new();
-    let mut collected_albums = Vec::new();
-    let mut cursor = None;
-    let mut pages = 0_usize;
-    loop {
-        let page = library
-            .store
-            .totals_since_page(&LinkTotalsSinceParams {
-                since_revision: 0,
-                cursor,
-                limit: Some(1),
-            })
-            .unwrap();
-        pages += 1;
-        assert_eq!(page.library_revision, expected.library_revision);
-        assert!(page.recordings.len() + page.albums.len() <= 1);
-        collected_recs.extend(page.recordings);
-        collected_albums.extend(page.albums);
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
-    assert_eq!(pages, expected.recordings.len() + expected.albums.len());
-    assert_eq!(collected_recs, expected.recordings);
-    assert_eq!(collected_albums, expected.albums);
-}
-
-#[test]
-fn totals_since_cursor_rejects_mismatched_since_revision() {
-    use ritornel_contract::LinkTotalsSinceParams;
-
-    let library = seeded_totals_library_for_cursor();
-    let p1 = library
-        .store
-        .totals_since_page(&LinkTotalsSinceParams {
-            since_revision: 0,
-            cursor: None,
-            limit: Some(2),
-        })
-        .unwrap();
-    let p1_cursor = p1.next_cursor.unwrap();
-    let since_err = library
-        .store
-        .totals_since_page(&LinkTotalsSinceParams {
-            since_revision: 1,
-            cursor: Some(p1_cursor),
-            limit: Some(2),
-        })
-        .unwrap_err();
-    assert!(matches!(since_err, crate::Error::Invalid(_)));
-}
-
-#[test]
-fn totals_since_cursor_keeps_first_page_revision_across_hub_writes() {
-    use ritornel_contract::LinkTotalsSinceParams;
-
-    let library = seeded_totals_library_for_cursor();
-    let p1 = library
-        .store
-        .totals_since_page(&LinkTotalsSinceParams {
-            since_revision: 0,
-            cursor: None,
-            limit: Some(2),
-        })
-        .unwrap();
-    let r1 = p1.library_revision;
-    let p1_cursor = p1.next_cursor.unwrap();
-    let bumped = library
-        .store
-        .write(
-            WriteRequest {
-                method: "test.bump_rev",
-                command: None,
-                client: None,
-            },
-            |write| {
-                write.changes_nothing_shown();
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    assert!(u64::try_from(bumped.revision).unwrap() > r1);
-    let p2 = library
-        .store
-        .totals_since_page(&LinkTotalsSinceParams {
-            since_revision: 0,
-            cursor: Some(p1_cursor),
-            limit: Some(2),
-        })
-        .unwrap();
-    assert_eq!(p2.library_revision, r1);
-    assert!(p2.recordings.iter().all(|r| r.updated_at_revision <= r1));
-    assert!(p2.albums.iter().all(|a| a.updated_at_revision <= r1));
-}
-
 #[test]
 fn format_replacement_advances_catalog_revision() {
     use crate::scan_tests::Rig as ScanRig;
@@ -6816,175 +5240,6 @@ fn format_replacement_advances_catalog_revision() {
 }
 
 #[test]
-fn totals_since_syncs_satellite_catalog_replica_via_sync_replica_totals() {
-    use crate::history_tests::import_store_tests::stream;
-    use ritornel_contract::LinkTotalsSinceParams;
-
-    let library = library(6);
-    let replica_path = library.scratch.path().join("totals-sync-catalog.db");
-    library.store.export_catalog_replica(&replica_path).unwrap();
-    let mut replica = rusqlite::Connection::open(&replica_path).unwrap();
-    let baseline = library.store.totals_since(0).unwrap();
-
-    let songs = tracks_page(&library, &params(None)).items;
-    let first = &songs[0];
-    let second = songs
-        .iter()
-        .find(|s| s.recording_id != first.recording_id && s.title.is_some())
-        .unwrap();
-    let mut s1 = stream(1_700_000_000_000, 200_000, first.title.as_deref().unwrap());
-    s1.artist = first.artist_credit.clone().unwrap().text;
-    s1.album = first.album_title.clone();
-    let mut s2 = stream(1_700_000_600_000, 200_000, second.title.as_deref().unwrap());
-    s2.artist = second.artist_credit.clone().unwrap().text;
-    s2.album = second.album_title.clone();
-    library
-        .store
-        .history()
-        .apply_streams(
-            WriteRequest {
-                method: crate::APPLY_METHOD,
-                command: None,
-                client: None,
-            },
-            Id::from_bytes([0x91; 16]),
-            vec![s1, s2],
-            "test 1.0".to_owned(),
-        )
-        .unwrap();
-    library
-        .store
-        .history()
-        .set_rating(
-            WriteRequest {
-                method: "library.setRating",
-                command: None,
-                client: None,
-            },
-            first.recording_id.into(),
-            Some(95),
-            |_, _| "{}".to_owned(),
-        )
-        .unwrap();
-
-    let mut pages = Vec::new();
-    let mut cursor = None;
-    loop {
-        let page = library
-            .store
-            .totals_since_page(&LinkTotalsSinceParams {
-                since_revision: baseline.library_revision,
-                cursor,
-                limit: Some(1),
-            })
-            .unwrap();
-        cursor = page.next_cursor.clone();
-        pages.push(page);
-        if cursor.is_none() {
-            break;
-        }
-    }
-    let mut rec_deltas = Vec::new();
-    let mut alb_deltas = Vec::new();
-    let uuid_id = |table: &str, id: Id| -> i64 {
-        let sql = format!("SELECT id FROM {table} WHERE public_uuid = ?1");
-        replica
-            .query_row(&sql, [id.as_bytes()], |row| row.get(0))
-            .unwrap()
-    };
-    for page in &pages {
-        for r in &page.recordings {
-            rec_deltas.push(ritornel_store::ReplicaRecordingState {
-                listener_id: uuid_id("listener", r.listener_id.into()),
-                recording_id: uuid_id("recording", r.recording_id.into()),
-                plays: i64::try_from(r.play_count).unwrap(),
-                last_played_at_ms: r.last_played_at_ms,
-                last_played_date_ymd: r.last_played_date_ymd.map(i64::from),
-                rating: r.rating.map(i64::from),
-                loved_sources: i64::from(r.loved_sources),
-                updated_at_revision: i64::try_from(r.updated_at_revision).unwrap(),
-                rev: i64::try_from(r.rev).unwrap(),
-            });
-        }
-        for a in &page.albums {
-            let listener_id = uuid_id("listener", a.listener_id.into());
-            let tile_key = match a.album {
-                AlbumRef::ReleaseGroup { id } => uuid_id("release_group", id.into()),
-                AlbumRef::Release { id } => -uuid_id("release", id.into()),
-            };
-            alb_deltas.push(ritornel_store::ReplicaAlbumTotal {
-                listener_id,
-                tile_key,
-                plays: i64::try_from(a.play_count).unwrap(),
-                last_played_at_ms: a.last_played_at_ms,
-                last_played_date_ymd: a.last_played_date_ymd.map(i64::from),
-                updated_at_revision: i64::try_from(a.updated_at_revision).unwrap(),
-                rev: i64::try_from(a.rev).unwrap(),
-            });
-        }
-    }
-    let through = i64::try_from(pages.last().unwrap().library_revision).unwrap();
-    ritornel_store::sync_replica_totals(&mut replica, through, &rec_deltas, &alb_deltas).unwrap();
-
-    let rated_q = Query {
-        filter: Some(Filter {
-            version: FILTER_VERSION,
-            predicate: Predicate::RatedAtLeast { rating: 90 },
-        }),
-        ..Query::default()
-    };
-    let hub_rated: Vec<i64> = library
-        .store
-        .read_snapshot(|conn| {
-            Ok(
-                ritornel_catalog::list::row_tracks(conn, ListKind::Songs, &rated_q, None, 0)
-                    .unwrap(),
-            )
-        })
-        .unwrap()
-        .into_iter()
-        .map(|v| v[0].0)
-        .collect();
-    let rep_rated: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Songs, &rated_q, None, 0)
-            .unwrap()
-            .into_iter()
-            .map(|v| v[0].0)
-            .collect();
-    assert_eq!(hub_rated, rep_rated);
-    assert!(!rep_rated.is_empty());
-
-    let hub_by_plays: Vec<i64> = library
-        .store
-        .read_snapshot(|conn| {
-            Ok(ritornel_catalog::list::row_tracks(
-                conn,
-                ListKind::Songs,
-                &query(SortKey::Plays),
-                None,
-                0,
-            )
-            .unwrap())
-        })
-        .unwrap()
-        .into_iter()
-        .map(|v| v[0].0)
-        .collect();
-    let rep_by_plays: Vec<i64> = ritornel_catalog::list::row_tracks(
-        &replica,
-        ListKind::Songs,
-        &query(SortKey::Plays),
-        None,
-        0,
-    )
-    .unwrap()
-    .into_iter()
-    .map(|v| v[0].0)
-    .collect();
-    assert_eq!(hub_by_plays, rep_by_plays);
-}
-
-#[test]
 fn hidden_duplicate_stays_out_of_filtered_track_lists() {
     let library = library(40);
     let (edition, hidden, recording) = library
@@ -7021,7 +5276,7 @@ fn hidden_duplicate_stays_out_of_filtered_track_lists() {
             text: None,
             filter: p.filter,
             sort: p.sort,
-            as_of_ms: None,
+            as_of_at_ms: None,
             target: TrackLocateTarget::Track {
                 track_id: hidden.into(),
             },

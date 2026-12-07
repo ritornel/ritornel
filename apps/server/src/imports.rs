@@ -269,7 +269,7 @@ impl Staging {
             pieces: meta.pieces,
             received: u32::try_from(meta.received.len()).unwrap_or(u32::MAX),
             streams: meta.received.values().sum(),
-            expires_at: meta.begun_at + KEEP_MS,
+            expires_at_ms: meta.begun_at + KEEP_MS,
             report: read_json(&self.run_dir(run).join("report.json"))
                 .ok()
                 .flatten(),
@@ -771,8 +771,8 @@ mod tests {
 
     fn stream(title: &str) -> SpotifyStream {
         SpotifyStream {
-            ended_at: 1_552_684_449_000,
-            ms_played: 221_000,
+            ended_at_ms: 1_552_684_449_000,
+            played_ms: 221_000,
             track_uri: "spotify:track:0000000000000000000001".to_owned(),
             title: title.to_owned(),
             artist: "Calla Brandt".to_owned(),
@@ -805,7 +805,7 @@ mod tests {
         let first = vec![stream("Low Tide"), stream("Night Ferry")];
         let shown = staging.stage(run(), 0, 2, READER, &first, NOW).unwrap();
         assert_eq!(
-            (shown.received, shown.streams, shown.expires_at),
+            (shown.received, shown.streams, shown.expires_at_ms),
             (2, 3, NOW + KEEP_MS)
         );
         let (whole, _) = staging.streams(run(), NOW).unwrap().unwrap();
@@ -866,9 +866,9 @@ mod tests {
         let scratch = Scratch::new();
         let staging = Staging::start(scratch.path().join("imports")).unwrap();
         let mut long = stream("Low Tide");
-        long.ms_played = i64::MAX;
+        long.played_ms = i64::MAX;
         let mut late = stream("Low Tide");
-        late.ended_at = i64::MAX;
+        late.ended_at_ms = i64::MAX;
         for wrong in [long, late] {
             assert!(matches!(
                 staging.stage(run(), 0, 1, READER, &[wrong], NOW),
@@ -916,7 +916,7 @@ mod tests {
             )
             .unwrap();
         let report = ImportReport {
-            made_at: NOW,
+            made_at_ms: NOW,
             grouper_version: 1,
             play_rule_version: 1,
             streams: 1,

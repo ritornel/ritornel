@@ -157,7 +157,7 @@ pub enum OutputProblemReason {
 #[serde(rename_all = "camelCase")]
 pub struct OutputProblem {
     /// When it first failed, as Unix milliseconds.
-    pub since: i64,
+    pub began_at_ms: i64,
     /// What it said the last time. Display text only.
     pub detail: String,
     /// Why, where it is one of these.
@@ -468,7 +468,7 @@ pub struct PlayerLoadTracksParams {
 /// The params of `playback.get`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlaybackGetParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -476,15 +476,26 @@ pub struct PlaybackGetParams {
     pub player_id: Option<PlayerId>,
 }
 
-/// The params and the result of `playback.setMediaTarget`: the player the
-/// machine's media keys control.
+/// The params of `playback.setMediaTarget`: the player the machine's media
+/// keys are to control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetMediaTargetParams {
+    /// A player from `players.list`. Left out for the server's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub player_id: Option<PlayerId>,
+}
+
+/// The result of `playback.setMediaTarget`: the player the machine's media
+/// keys control.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MediaTarget {
-    /// A player from `players.list`. Left out for the server's own. In a
-    /// result it is what the call came to: left out by a server that holds
-    /// no media session, whatever was asked.
+    /// What the call came to: left out for the server's own, and by a
+    /// server that holds no media session, whatever was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub player_id: Option<PlayerId>,
@@ -527,7 +538,7 @@ pub struct PlaybackPlayParams {
 /// The params of `playback.jump`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlaybackJumpParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -542,7 +553,7 @@ pub struct PlaybackJumpParams {
 /// The params of `playback.pause`, `playback.resume` and `playback.stop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlaybackCommandParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -555,7 +566,7 @@ pub struct PlaybackCommandParams {
 /// The params of `playback.seek`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlaybackSeekParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -584,7 +595,7 @@ pub enum SkipDirection {
 /// The params of `playback.skip`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlaybackSkipParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -603,7 +614,7 @@ pub struct PlaybackSkipParams {
 /// One left out stays as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlaybackSetParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -668,7 +679,7 @@ pub enum QueueOrder {
 /// The params of `queue.window`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueueWindowParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -761,7 +772,7 @@ pub struct QueueAddParams {
 /// The params of a `queue.edit` that removes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueueRemoveParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -781,7 +792,7 @@ pub struct QueueRemoveParams {
 /// The params of a `queue.edit` that moves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueueMoveParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -804,7 +815,7 @@ pub struct QueueMoveParams {
 /// The params of a `queue.edit` that clears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueueClearParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -938,7 +949,7 @@ pub struct QueueEvent {
 /// The params of `sources.items`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourcesItemsParams {
     /// An absolute path on the server: a folder in one of its roots, or a
     /// file.
@@ -971,12 +982,12 @@ mod tests {
             assert_eq!(serde_json::to_value(mode).unwrap(), json!(word));
         }
         let mut problem = OutputProblem {
-            since: 1,
+            began_at_ms: 1,
             detail: "no device is there".to_owned(),
             reason: None,
             source: None,
         };
-        let plain = json!({ "since": 1, "detail": "no device is there" });
+        let plain = json!({ "beganAtMs": 1, "detail": "no device is there" });
         assert_eq!(serde_json::to_value(&problem).unwrap(), plain);
         assert_eq!(
             serde_json::from_value::<OutputProblem>(plain).unwrap(),
@@ -990,7 +1001,7 @@ mod tests {
         ] {
             problem.reason = Some(reason);
             let wire = json!({
-                "since": 1,
+                "beganAtMs": 1,
                 "detail": "no device is there",
                 "reason": word,
                 "source": "Evening Radio",
@@ -1051,6 +1062,16 @@ mod tests {
     }
 
     #[test]
+    fn media_target_params_refuse_unknown_fields_and_its_result_reads_them() {
+        let player = PlayerId::from(Id::from_bytes([0xd3; 16]));
+        let sent = json!({ "playerId": player, "futureField": true });
+        let err = serde_json::from_value::<SetMediaTargetParams>(sent.clone()).unwrap_err();
+        assert!(err.to_string().contains("futureField"), "{err}");
+        let read = serde_json::from_value::<MediaTarget>(sent).unwrap();
+        assert_eq!(read.player_id, Some(player));
+    }
+
+    #[test]
     fn load_tracks_params_rejects_unknown_fields() {
         let track_id = TrackId::from(Id::from_bytes([0xd1; 16]));
         let command_id = CommandId::from(Id::from_bytes([0xd2; 16]));
@@ -1082,7 +1103,7 @@ mod tests {
         let query_err = serde_json::from_value::<PlaySource>(json!({
             "type": "query",
             "collection": "tracks",
-            "filters": { "version": 1, "where": { "is": "no_record" } },
+            "filters": { "version": 1, "where": { "type": "no_record" } },
         }))
         .unwrap_err();
         assert!(query_err.to_string().contains("filters"), "{query_err}");

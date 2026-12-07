@@ -599,7 +599,7 @@ async fn an_artist_takes_their_portrait_from_a_picture_folder(via: Via) {
     let trio = artist(&client, "Bram Kowal Trio").await;
     assert_eq!((trio.image_id, trio.portrait), (None, false));
     let none = client.call::<ImagesFolders>(&NoParams {}).await.unwrap();
-    assert!(none.folders.is_empty() && none.last_import_at.is_none());
+    assert!(none.folders.is_empty() && none.last_import_at_ms.is_none());
 
     // A picture folder whose one portrait is an invented cover.
     let folder = running.scratch.0.join("artists");
@@ -640,7 +640,7 @@ async fn an_artist_takes_their_portrait_from_a_picture_folder(via: Via) {
             portraits: 1,
         }]
     );
-    assert!(listed.last_import_at.is_some());
+    assert!(listed.last_import_at_ms.is_some());
     assert_eq!(listed.last_import, Some(imported.clone()));
 
     // Their row and their page draw them with it, in its colour.
