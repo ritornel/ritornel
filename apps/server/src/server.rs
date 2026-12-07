@@ -252,22 +252,25 @@ impl Server {
         }
 
         let restored_held = if let Some(library) = &library {
-            // Each is one transaction, so one that fails leaves the library
-            // as it was. The server does not start on it: what it would
+            // The catalog first, since plays are derived against it. The
+            // server does not start on either unfinished: what it would
             // serve is derived under another build's rules, while what it
             // derived from then on would be under this one's.
-            history_rule(library, &steps).inspect_err(|failed| {
-                error!(
-                    error = %failed,
-                    "the listening history could not be derived again under this build's play \
-                     rule: the library is unchanged, and the server does not start on it"
-                );
-            })?;
             catalog_catch_up(library).inspect_err(|failed| {
                 error!(
                     error = %failed,
                     "the derived catalog projections could not catch up at startup: \
                      the server does not start on it"
+                );
+            })?;
+            // A rebuild commits in batches and stays marked until its last
+            // one, so one cut off is begun again at the next start.
+            history_rule(library, &steps).inspect_err(|failed| {
+                error!(
+                    error = %failed,
+                    "the listening history could not be derived again under this build's play \
+                     rule: it is derived again at the next start, and the server does not \
+                     start on it"
                 );
             })?;
             // Nothing served today stands on it, and what is not read yet
@@ -886,6 +889,84 @@ mod tests {
         let (caught_up, projected, tracks) = state();
         assert_eq!((caught_up, projected), (catalog, catalog));
         assert!(tracks > 0);
+    }
+
+    /// A library left with its catalog unprojected, as by a crash mid-scan,
+    /// and a history rebuild cut off starts with the catalog projected
+    /// first, so the plays are derived against it and come out as they were.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_projects_catalog_before_rebuilding_history() {
+        let scratch = Scratch::new();
+        let (data, root) = (scratch.path().join("data"), scratch.path().join("music"));
+        let args = ["invent", "--data-dir", data.to_str().unwrap()]
+            .into_iter()
+            .chain(["--root", root.to_str().unwrap(), "--albums", "3"])
+            .chain(["--cover-min", "100", "--cover-max", "140"])
+            .chain(["--plays", "60", "--years", "1", "--zone", "UTC"]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = crate::run(args.map(Into::into), &|_| None, &mut out, &mut err);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        let path = data.join("library.db");
+        let state = || -> (String, String, String, bool) {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT
+                       (SELECT group_concat(hex(public_uuid) || ':' || id) FROM
+                         (SELECT * FROM track ORDER BY public_uuid)),
+                       (SELECT group_concat(hex(public_uuid) || ':' || ifnull(track_id, '')
+                         || ':' || ifnull(recording_id, '') || ':' || counts) FROM
+                         (SELECT * FROM play_event ORDER BY public_uuid)),
+                       (SELECT group_concat(tile_key || ':' || plays) FROM
+                         (SELECT * FROM album_play_totals ORDER BY listener_id, tile_key)),
+                       projected_catalog_revision = catalog_revision
+                         AND history_rebuild_pending = 0
+                     FROM library_meta",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap()
+        };
+        let normal = state();
+        assert!(normal.3 && normal.1.contains(':'), "{normal:?}");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DELETE FROM search_text;
+                 DELETE FROM artist_tile_shelf;
+                 DELETE FROM track;
+                 DELETE FROM release;
+                 DELETE FROM release_group;
+                 UPDATE library_meta SET projected_catalog_revision = 0;",
+            )
+            .unwrap();
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers = ServerStore::open(&data.join("server.db"), clock.clone(), entropy.clone());
+        let servers = servers.unwrap();
+        let hub = servers.ensure_identity("desk").unwrap().0.server_id;
+        servers.close().unwrap();
+        let library = ritornel_engine::LibraryStore::open(&path, hub, clock, entropy).unwrap();
+        let request = ritornel_engine::WriteRequest {
+            method: "history.rebuild",
+            command: None,
+            client: None,
+        };
+        library.start_history_rebuild(request, None).unwrap();
+        library.close().unwrap();
+        let held = HeldDir::take(data.clone()).unwrap();
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let listen = Listen::on_port(0);
+        let server = Server::start_run(
+            held,
+            listen,
+            clock,
+            entropy,
+            Bounds::default(),
+            Run::default(),
+        );
+        server.await.unwrap().stop().await.unwrap();
+        assert_eq!(state(), normal);
     }
 
     #[test]
