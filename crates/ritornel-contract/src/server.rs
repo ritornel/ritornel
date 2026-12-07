@@ -815,7 +815,7 @@ pub enum WatchedKind {
     /// Music: a source's root, rescanned.
     Music,
     /// Artist pictures, imported again.
-    Pictures,
+    Images,
 }
 
 impl WatchedKind {
@@ -823,7 +823,7 @@ impl WatchedKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Music => "music",
-            Self::Pictures => "pictures",
+            Self::Images => "images",
         }
     }
 }

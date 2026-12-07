@@ -202,7 +202,7 @@ impl Folder {
     fn kind(&self) -> WatchedKind {
         match self.source {
             Some(_) => WatchedKind::Music,
-            None => WatchedKind::Pictures,
+            None => WatchedKind::Images,
         }
     }
 }

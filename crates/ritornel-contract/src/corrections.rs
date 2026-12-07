@@ -143,7 +143,7 @@ pub enum LookupOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct CatalogueAlbum {
+pub struct CatalogAlbum {
     /// Its MusicBrainz release group ID.
     pub release_group: String,
     /// Its title.
@@ -172,7 +172,7 @@ pub struct DiscLookup {
     #[cfg_attr(test, ts(optional))]
     pub failure: Option<String>,
     /// The albums its current reply names, if it has one.
-    pub albums: Vec<CatalogueAlbum>,
+    pub albums: Vec<CatalogAlbum>,
 }
 
 /// The result of `curation.lookup`.

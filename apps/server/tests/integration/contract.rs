@@ -701,7 +701,7 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
         (2, 1, 1, 2)
     );
     assert_eq!(
-        (stats.appearances, stats.loose_tracks, stats.needs_review),
+        (stats.tracks, stats.loose_tracks, stats.needs_review),
         (3, 1, 0)
     );
     assert_eq!(

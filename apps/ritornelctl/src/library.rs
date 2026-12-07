@@ -104,7 +104,7 @@ fn render_stats(stats: &LibraryStats) -> String {
         ("Release groups", stats.release_groups.to_string()),
         ("Releases", stats.releases.to_string()),
         ("Recordings", stats.recordings.to_string()),
-        ("Track appearances", stats.appearances.to_string()),
+        ("Track appearances", stats.tracks.to_string()),
         ("Loose tracks", stats.loose_tracks.to_string()),
         ("Need review", share(stats.needs_review, bound)),
         (
@@ -171,7 +171,7 @@ mod tests {
             release_groups: 1_150,
             releases: 1_200,
             recordings: 13_500,
-            appearances: 13_900,
+            tracks: 13_900,
             loose_tracks: 40,
             decisions: vec![
                 count("new", 13_500),

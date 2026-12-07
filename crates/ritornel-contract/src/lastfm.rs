@@ -78,8 +78,8 @@ pub struct ImportSchedule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub next_at_ms: Option<i64>,
-    /// From this time on, a client opening starts one. Left out as `next`
-    /// is.
+    /// From this time on, a client opening starts one. Left out as
+    /// `nextAtMs` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub on_open_after_at_ms: Option<i64>,
@@ -348,7 +348,7 @@ pub struct LastfmReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub first_play_at_ms: Option<i64>,
-    /// See `first`.
+    /// See `firstPlayAtMs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub last_play_at_ms: Option<i64>,

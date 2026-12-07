@@ -168,11 +168,7 @@ fn a_scan_cut_off_when_the_server_dies_is_taken_up_by_the_next_run_and_finishes(
     assert_eq!(stats["files"], 4);
     assert_eq!(stats["unresolved"], 0);
     assert_eq!(
-        (
-            &stats["recordings"],
-            &stats["releases"],
-            &stats["appearances"]
-        ),
+        (&stats["recordings"], &stats["releases"], &stats["tracks"]),
         (&Value::from(2), &Value::from(1), &Value::from(3))
     );
     // No step was done twice. The run that died wrote two files in two

@@ -4850,7 +4850,7 @@ public struct BackupStatus: Codable, Hashable, Sendable {
     }
 }
 
-public struct CatalogueAlbum: Codable, Hashable, Sendable {
+public struct CatalogAlbum: Codable, Hashable, Sendable {
     public var artist: String
     public var firstYear: Int64?
     public var releaseGroup: String
@@ -4979,17 +4979,17 @@ public struct DbSummary: Codable, Hashable, Sendable {
     public var freelistCount: Int64
     public var migrations: [MigrationSummary]
     public var pageCount: Int64
-    public var pageSize: Int64
+    public var pageSizeBytes: Int64
     public var schemaVersion: Int64
     public var tables: [TableSchema]
     public var walBytes: Int64?
-    public init(db: OpsDb, fileBytes: Int64? = nil, freelistCount: Int64, migrations: [MigrationSummary], pageCount: Int64, pageSize: Int64, schemaVersion: Int64, tables: [TableSchema], walBytes: Int64? = nil) {
+    public init(db: OpsDb, fileBytes: Int64? = nil, freelistCount: Int64, migrations: [MigrationSummary], pageCount: Int64, pageSizeBytes: Int64, schemaVersion: Int64, tables: [TableSchema], walBytes: Int64? = nil) {
         self.db = db
         self.fileBytes = fileBytes
         self.freelistCount = freelistCount
         self.migrations = migrations
         self.pageCount = pageCount
-        self.pageSize = pageSize
+        self.pageSizeBytes = pageSizeBytes
         self.schemaVersion = schemaVersion
         self.tables = tables
         self.walBytes = walBytes
@@ -6766,11 +6766,11 @@ public struct DiscList: Codable, Hashable, Sendable {
 }
 
 public struct DiscLookup: Codable, Hashable, Sendable {
-    public var albums: [CatalogueAlbum]
+    public var albums: [CatalogAlbum]
     public var discId: String
     public var failure: String?
     public var outcome: LookupOutcome
-    public init(albums: [CatalogueAlbum], discId: String, failure: String? = nil, outcome: LookupOutcome) {
+    public init(albums: [CatalogAlbum], discId: String, failure: String? = nil, outcome: LookupOutcome) {
         self.albums = albums
         self.discId = discId
         self.failure = failure
@@ -8486,7 +8486,6 @@ public struct LibrarySettingsSet: Codable, Hashable, Sendable {
 }
 
 public struct LibraryStats: Codable, Hashable, Sendable {
-    public var appearances: Int64
     public var artists: Int64
     public var codecs: [Count]
     public var decisions: [Count]
@@ -8508,10 +8507,10 @@ public struct LibraryStats: Codable, Hashable, Sendable {
     public var releaseGroups: Int64
     public var releases: Int64
     public var releasesWithCover: Int64
+    public var tracks: Int64
     public var unreadableReasons: [Count]
     public var unresolved: Int64
-    public init(appearances: Int64, artists: Int64, codecs: [Count], decisions: [Count], fileBytes: Int64, files: Int64, filesMissing: Int64, filesRetired: Int64, filesUnreadable: Int64, filesWithMusicbrainzId: Int64, groupsWithFirstYear: Int64, groupsWithFirstYearFromTag: Int64, groupsWithKind: Int64, images: Int64, kinds: [Count], libraryRevision: Int64, looseTracks: Int64, needsReview: Int64, recordings: Int64, releaseGroups: Int64, releases: Int64, releasesWithCover: Int64, unreadableReasons: [Count], unresolved: Int64) {
-        self.appearances = appearances
+    public init(artists: Int64, codecs: [Count], decisions: [Count], fileBytes: Int64, files: Int64, filesMissing: Int64, filesRetired: Int64, filesUnreadable: Int64, filesWithMusicbrainzId: Int64, groupsWithFirstYear: Int64, groupsWithFirstYearFromTag: Int64, groupsWithKind: Int64, images: Int64, kinds: [Count], libraryRevision: Int64, looseTracks: Int64, needsReview: Int64, recordings: Int64, releaseGroups: Int64, releases: Int64, releasesWithCover: Int64, tracks: Int64, unreadableReasons: [Count], unresolved: Int64) {
         self.artists = artists
         self.codecs = codecs
         self.decisions = decisions
@@ -8533,6 +8532,7 @@ public struct LibraryStats: Codable, Hashable, Sendable {
         self.releaseGroups = releaseGroups
         self.releases = releases
         self.releasesWithCover = releasesWithCover
+        self.tracks = tracks
         self.unreadableReasons = unreadableReasons
         self.unresolved = unresolved
     }
@@ -11343,19 +11343,19 @@ public struct WatchedFolder: Codable, Hashable, Sendable {
 
 public enum WatchedKind: RawRepresentable, Codable, Hashable, Sendable {
     case music
-    case pictures
+    case images
     case unrecognized(String)
     public init(rawValue: String) {
         switch rawValue {
         case "music": self = .music
-        case "pictures": self = .pictures
+        case "images": self = .images
         default: self = .unrecognized(rawValue)
         }
     }
     public var rawValue: String {
         switch self {
         case .music: return "music"
-        case .pictures: return "pictures"
+        case .images: return "images"
         case let .unrecognized(s): return s
         }
     }

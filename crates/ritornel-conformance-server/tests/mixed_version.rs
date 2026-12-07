@@ -438,6 +438,13 @@ async fn assert_satellite_pairs_with_synthetic_hub(
     expected_hub_range: ContractRange,
     seed: u8,
 ) {
+    // One forwarded capability, so that clearing the hub has one to drop.
+    hub.set_capabilities(vec![
+        capability::LINK.to_owned(),
+        capability::PLAYERS.to_owned(),
+        capability::CURATION_LOOKUP.to_owned(),
+    ])
+    .await;
     let dir = scratch_dir();
     let sat = start_real_server(dir.path()).await;
     let mut sat_client = connect_local_owner(dir.path(), &sat).await;
@@ -475,17 +482,17 @@ async fn assert_satellite_pairs_with_synthetic_hub(
     assert_eq!(desc.hub_contract_version, Some(expected_hub_range.version));
     assert_eq!(desc.hub_min_contract_version, Some(expected_hub_range.min));
 
-    // Supported forwarded calls and the satellite's own features stay
+    // Supported forwarded calls and features, and the satellite's own, stay
     // enabled; capabilities omitted by the hub degrade cleanly to false.
     assert!(sat_client.can::<LibraryStats>());
     assert!(sat_client.can::<LinkManage>());
     assert!(sat_client.can_feature(Capability::Players));
+    assert!(sat_client.can_feature(Capability::CurationLookup));
+    assert!(sat_client.can::<CurationLookup>());
     assert!(!sat_client.can::<LastfmReportCall>());
     assert!(!sat_client.can_feature(Capability::Lastfm));
     assert!(!sat_client.can::<DevicesList>());
     assert!(!sat_client.can_feature(Capability::Devices));
-    assert!(!sat_client.can::<CurationLookup>());
-    assert!(!sat_client.can_feature(Capability::CurationLookup));
     assert!(!sat_client.can::<SourcesAdd>());
 
     let hub_stats = hub.stats().await;
@@ -498,6 +505,8 @@ async fn assert_satellite_pairs_with_synthetic_hub(
     let _ = sat_client.call::<LibraryStats>(&NoParams {}).await;
     wait_for_hub_cleared(&mut sat_client).await;
     assert!(!sat_client.can::<LibraryStats>());
+    assert!(!sat_client.can_feature(Capability::CurationLookup));
+    assert!(!sat_client.can::<CurationLookup>());
     assert!(sat_client.can::<LinkManage>());
     assert!(sat_client.can_feature(Capability::Players));
 

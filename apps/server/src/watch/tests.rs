@@ -774,7 +774,7 @@ fn a_picture_folder_with_a_music_roots_name_is_watched_beside_it() {
         shown,
         [
             (&json!("music"), &json!("music"), &json!("watching")),
-            (&json!("music"), &json!("pictures"), &json!("watching")),
+            (&json!("music"), &json!("images"), &json!("watching")),
         ]
     );
     // The picture folder is imported once, by the timer, and the root is
@@ -1056,7 +1056,7 @@ fn a_picture_added_to_a_picture_folder_is_imported() {
     rig.call("events.subscribe", json!({ "topics": ["library"] }));
     rig.session.drain();
     assert_eq!(folders[1]["name"], "pictures");
-    assert_eq!(folders[1]["kind"], WatchedKind::Pictures.as_str());
+    assert_eq!(folders[1]["kind"], WatchedKind::Images.as_str());
     let revision = rig.stats()["libraryRevision"].clone();
 
     let dir = pictures.join(MOSS_ARCADE);
@@ -1515,7 +1515,7 @@ mod running {
                 .watch
                 .into_iter()
                 .flat_map(|watch| watch.folders)
-                .find(|folder| folder.kind == WatchedKind::Pictures);
+                .find(|folder| folder.kind == WatchedKind::Images);
             if shown.as_ref().is_some_and(&holds) {
                 return;
             }
@@ -1624,7 +1624,7 @@ fn fast_off_on_watching_toggle_between_passes_rotates_epoch_and_discards_old_imp
     let (_, shown) = rig.core.watching().unwrap().shown();
     let pic = shown
         .iter()
-        .find(|f| f.kind == WatchedKind::Pictures)
+        .find(|f| f.kind == WatchedKind::Images)
         .unwrap();
     assert_eq!(pic.imported, None);
 }

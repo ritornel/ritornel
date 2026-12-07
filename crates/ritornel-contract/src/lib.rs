@@ -91,7 +91,7 @@ pub use command::{CommandResult, LibraryCreateParams, LibraryCreated, Receipt, R
 pub use corrections::{
     AlbumShape, Answer, AnswerEvidence, AnswerGot, AnswerList, AnswerParams, AnswerVerb,
     AnswerWritten, Answered, AnsweredCandidate, AnsweredLayout, AnsweredReply, AnswersParams,
-    CatalogueAlbum, Choice, ConfirmParams, Confirmation, CurationApplyParams, CurationList,
+    CatalogAlbum, Choice, ConfirmParams, Confirmation, CurationApplyParams, CurationList,
     CurationSummary, DeclineParams, Disc, DiscFile, DiscList, DiscLookup, DiscsParams, FileValue,
     KeepApartParams, LayoutMethod, LookupDone, LookupOutcome, LookupParams, PreviewParams,
     PreviewShown, Proposal, ProposalCandidate, ProposalChange, ProposalEvidence, ProposalGetParams,

@@ -522,7 +522,7 @@ impl PeerCore {
             release_groups: 1,
             releases: 1,
             recordings: 2,
-            appearances: 2,
+            tracks: 2,
             loose_tracks: 0,
             decisions: Vec::new(),
             needs_review: 0,

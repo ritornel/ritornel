@@ -1420,7 +1420,7 @@
           },
           "type": "object"
         },
-        "CatalogueAlbum": {
+        "CatalogAlbum": {
           "description": "One album a reply names.",
           "properties": {
             "artist": {
@@ -1803,7 +1803,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "pageSize": {
+            "pageSizeBytes": {
               "description": "SQLite page size in bytes.",
               "format": "uint64",
               "minimum": 0,
@@ -1835,7 +1835,7 @@
           "required": [
             "db",
             "schemaVersion",
-            "pageSize",
+            "pageSizeBytes",
             "pageCount",
             "freelistCount",
             "migrations",
@@ -2480,7 +2480,7 @@
           ]
         },
         "DeviceClock": {
-          "description": "A device's clock and its host's, read at the same moment.\n\n`hostMs` is Unix milliseconds (UTC). `deviceMs` is the raw reading as the device showed it, its face value encoded as though it were Unix milliseconds; the hub interprets it using the device's stored `logClock` (and the listener's or host's time zone when `\"local\"`). Clients should read `skewMs` rather than subtracting `deviceMs - hostMs`, because under `\"local\"` the raw difference includes the time zone offset.",
+          "description": "A device's clock and its host's, read at the same moment.\n\n`hostAtMs` is Unix milliseconds (UTC). `deviceAtMs` is the raw reading as the device showed it, its face value encoded as though it were Unix milliseconds; the hub interprets it using the device's stored `logClock` (and the listener's or host's time zone when `\"local\"`). Clients should read `skewMs` rather than subtracting `deviceAtMs - hostAtMs`, because under `\"local\"` the raw difference includes the time zone offset.",
           "properties": {
             "deviceAtMs": {
               "description": "The device's raw reading, its face value encoded as though UTC milliseconds.",
@@ -2493,7 +2493,7 @@
               "type": "integer"
             },
             "skewMs": {
-              "description": "Signed skew (`interpreted_device_ms - host_ms`): positive when the device's clock is ahead of the host's, negative when behind. Omitted when `logClock` is `\"local\"` and no time zone is known to interpret it.",
+              "description": "Signed skew (the interpreted `deviceAtMs` - `hostAtMs`): positive when the device's clock is ahead of the host's, negative when behind. Omitted when `logClock` is `\"local\"` and no time zone is known to interpret it.",
               "format": "int64",
               "type": [
                 "integer",
@@ -2589,7 +2589,7 @@
               "type": "boolean"
             },
             "ejectedAtMs": {
-              "description": "When it was ejected, where that is how it went away. Left out while attached, and when it disconnected without being ejected. Persists across hub restarts until the device is attached again; `sinceMs` may be absent or later after a restart.",
+              "description": "When it was ejected, where that is how it went away. Left out while attached, and when it disconnected without being ejected. Persists across hub restarts until the device is attached again; `sinceAtMs` may be absent or later after a restart.",
               "format": "int64",
               "type": [
                 "integer",
@@ -5171,7 +5171,7 @@
             "albums": {
               "description": "The albums its current reply names, if it has one.",
               "items": {
-                "$ref": "#/$defs/fromServer/$defs/CatalogueAlbum"
+                "$ref": "#/$defs/fromServer/$defs/CatalogAlbum"
               },
               "type": "array"
             },
@@ -7181,7 +7181,7 @@
               ]
             },
             "onOpenAfterAtMs": {
-              "description": "From this time on, a client opening starts one. Left out as `next` is.",
+              "description": "From this time on, a client opening starts one. Left out as `nextAtMs` is.",
               "format": "int64",
               "type": [
                 "integer",
@@ -8909,7 +8909,7 @@
               "type": "integer"
             },
             "lastPlayAtMs": {
-              "description": "See `first`.",
+              "description": "See `firstPlayAtMs`.",
               "format": "int64",
               "type": [
                 "integer",
@@ -9384,12 +9384,6 @@
         "LibraryStats": {
           "description": "The result of `library.stats`: what the library holds, and what the scans made of it.",
           "properties": {
-            "appearances": {
-              "description": "Track appearances with a file bound to them.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
             "artists": {
               "description": "Artists with something credited to them.",
               "format": "uint64",
@@ -9484,7 +9478,7 @@
               "type": "integer"
             },
             "looseTracks": {
-              "description": "Of them, appearances on no release.",
+              "description": "Of them, tracks on no release.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -9519,6 +9513,12 @@
               "minimum": 0,
               "type": "integer"
             },
+            "tracks": {
+              "description": "Tracks with a file bound to them.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "unreadableReasons": {
               "description": "Why, most common first.",
               "items": {
@@ -9548,7 +9548,7 @@
             "releaseGroups",
             "releases",
             "recordings",
-            "appearances",
+            "tracks",
             "looseTracks",
             "decisions",
             "needsReview",
@@ -17018,7 +17018,7 @@
               "type": "string"
             },
             {
-              "const": "pictures",
+              "const": "images",
               "description": "Artist pictures, imported again.",
               "type": "string"
             }

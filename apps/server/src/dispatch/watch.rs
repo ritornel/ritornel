@@ -306,7 +306,7 @@ impl Core {
                         .ok()
                         .flatten()
                         .and_then(|job| crate::watch::auto_run(&job)),
-                    WatchedKind::Pictures => shown.imported,
+                    WatchedKind::Images => shown.imported,
                 };
                 WatchedFolder {
                     name: shown.name,

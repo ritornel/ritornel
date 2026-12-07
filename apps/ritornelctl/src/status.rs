@@ -198,7 +198,7 @@ fn watched(folder: &WatchedFolder) -> String {
     }
     let what = match folder.kind {
         WatchedKind::Music => "rescan",
-        WatchedKind::Pictures => "import",
+        WatchedKind::Images => "import",
     };
     match &folder.last_auto {
         Some(last) => line.push_str(&format!(

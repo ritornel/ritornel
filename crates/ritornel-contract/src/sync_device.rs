@@ -133,7 +133,7 @@ pub struct DeviceConnection {
     pub since_at_ms: Option<i64>,
     /// When it was ejected, where that is how it went away. Left out while
     /// attached, and when it disconnected without being ejected. Persists
-    /// across hub restarts until the device is attached again; `sinceMs` may
+    /// across hub restarts until the device is attached again; `sinceAtMs` may
     /// be absent or later after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -431,11 +431,11 @@ pub enum DeviceLogging {
 
 /// A device's clock and its host's, read at the same moment.
 ///
-/// `hostMs` is Unix milliseconds (UTC). `deviceMs` is the raw reading as the
-/// device showed it, its face value encoded as though it were Unix
+/// `hostAtMs` is Unix milliseconds (UTC). `deviceAtMs` is the raw reading as
+/// the device showed it, its face value encoded as though it were Unix
 /// milliseconds; the hub interprets it using the device's stored `logClock`
 /// (and the listener's or host's time zone when `"local"`). Clients should read
-/// `skewMs` rather than subtracting `deviceMs - hostMs`, because under
+/// `skewMs` rather than subtracting `deviceAtMs - hostAtMs`, because under
 /// `"local"` the raw difference includes the time zone offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -446,7 +446,7 @@ pub struct DeviceClock {
     pub device_at_ms: i64,
     /// Its host's clock in Unix milliseconds (UTC).
     pub host_at_ms: i64,
-    /// Signed skew (`interpreted_device_ms - host_ms`): positive when the
+    /// Signed skew (the interpreted `deviceAtMs` - `hostAtMs`): positive when the
     /// device's clock is ahead of the host's, negative when behind. Omitted
     /// when `logClock` is `"local"` and no time zone is known to interpret it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

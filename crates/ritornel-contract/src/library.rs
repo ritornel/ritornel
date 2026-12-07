@@ -544,9 +544,9 @@ pub struct LibraryStats {
     pub releases: u64,
     /// Recordings with a file bound to them.
     pub recordings: u64,
-    /// Track appearances with a file bound to them.
-    pub appearances: u64,
-    /// Of them, appearances on no release.
+    /// Tracks with a file bound to them.
+    pub tracks: u64,
+    /// Of them, tracks on no release.
     pub loose_tracks: u64,
     /// Current bindings by how they were decided.
     pub decisions: Vec<Count>,

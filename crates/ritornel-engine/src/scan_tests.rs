@@ -390,7 +390,7 @@ fn a_first_scan_records_every_file_and_resolves_the_ones_it_can_read() {
         (5, 2, 0)
     );
     assert_eq!(
-        (stats.recordings, stats.appearances, stats.loose_tracks),
+        (stats.recordings, stats.tracks, stats.loose_tracks),
         (2, 3, 1)
     );
     assert_eq!(

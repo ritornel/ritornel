@@ -174,7 +174,7 @@ pub struct DbSummary {
     #[cfg_attr(test, ts(optional))]
     pub wal_bytes: Option<u64>,
     /// SQLite page size in bytes.
-    pub page_size: u64,
+    pub page_size_bytes: u64,
     /// Total SQLite pages allocated.
     pub page_count: u64,
     /// Unused pages on SQLite's freelist.

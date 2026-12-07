@@ -1254,12 +1254,14 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let dir = scratch.path();
         let path = dir.join("server.2026-11-15.jsonl");
+        let boot = Id::from_bytes([2; 16]);
         let valid_first = format!(
-            "{{\"ts\":\"{}\",\"level\":\"info\",\"message\":\"first\"}}\n",
+            "{{\"ts\":\"{}\",\"level\":\"info\",\"boot_id\":\"{boot}\",\"message\":\"first\"}}\n",
             utc(T0)
         );
+        // A boot ID that is no ID is left out, and the line still read.
         let valid_unterminated = format!(
-            "{{\"ts\":\"{}\",\"level\":\"warn\",\"message\":\"no-newline\"}}",
+            "{{\"ts\":\"{}\",\"level\":\"warn\",\"boot_id\":\"b0b0\",\"message\":\"no-newline\"}}",
             utc(T0 + 1_000)
         );
         fs::write(&path, format!("{valid_first}{valid_unterminated}")).unwrap();
@@ -1267,6 +1269,8 @@ pub(crate) mod tests {
         assert!(!truncated);
         let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(msgs, ["first", "no-newline"]);
+        assert_eq!(entries[0].boot_id, Some(BootId::from(boot)));
+        assert_eq!(entries[1].boot_id, None);
 
         // Now append a torn JSON fragment at EOF (simulating a mid-write crash).
         fs::write(

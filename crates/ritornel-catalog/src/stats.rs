@@ -112,7 +112,7 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
              FROM live
              LEFT JOIN entity_successor sr ON sr.entity_id = live.recording",
         )?,
-        appearances: live("SELECT count(*) FROM apps")?,
+        tracks: live("SELECT count(*) FROM apps")?,
         loose_tracks: live(
             "SELECT count(*) FROM apps JOIN track ta ON ta.id = apps.id
               WHERE ta.release_id IS NULL",

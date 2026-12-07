@@ -2690,13 +2690,20 @@ fn revision(revision: i64) -> u64 {
 /// requests that differ only in white space or in the order of their fields
 /// are then the same request.
 fn fingerprint<M: Method>(params: &M::Params) -> Result<Fingerprint, RpcError> {
+    fingerprint_as(M::NAME, params)
+}
+
+/// [`fingerprint`] of params as `method` once wrote them: a call whose
+/// params a contract renamed keeps the fingerprint its earlier commands
+/// were recorded under.
+fn fingerprint_as(method: &str, params: &impl serde::Serialize) -> Result<Fingerprint, RpcError> {
     let written = serde_json::to_vec(params).map_err(|error| {
         RpcError::new(
             ErrorCode::Internal,
-            format!("the params of {} could not be written: {error}", M::NAME),
+            format!("the params of {method} could not be written: {error}"),
         )
     })?;
-    Ok(Fingerprint::of(M::NAME, &written))
+    Ok(Fingerprint::of(method, &written))
 }
 
 /// What a client is told when a command failed in the server.

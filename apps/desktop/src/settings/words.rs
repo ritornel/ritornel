@@ -683,7 +683,7 @@ mod tests {
             Some("Rescanned on its own today at 13:41")
         );
         let pictures = WatchedFolder {
-            kind: WatchedKind::Pictures,
+            kind: WatchedKind::Images,
             last_auto: Some(run.clone()),
             ..folder.clone()
         };

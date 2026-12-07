@@ -1,17 +1,20 @@
 //! The structural rules every wire type follows, checked over the generated
 //! JSON Schema so that a new field or enum is held to them when it lands:
 //!
-//! - an instant, a duration and a date say their unit in their name;
+//! - an instant, a duration and a date say their unit in their name, and a
+//!   size in bytes ends in `Bytes`;
 //! - an entity ID names its kind with a one-word prefix, and a bare row
 //!   number never takes an entity ID's name;
-//! - a tagged enum's tag is `type`, which no plain field uses.
+//! - a tagged enum's tag is `type`.
 //!
-//! An exception is a named entry in one of the lists below, each saying why,
-//! and a test fails on an entry that no longer matches anything.
+//! That no plain field is named `type` is read from the source, in
+//! `source_audit.rs`. An exception is a named entry in one of the lists
+//! below, as `Type.field`, each saying why, and a test fails on an entry that
+//! no longer matches anything.
 
 use std::collections::BTreeSet;
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use super::{FROM_SERVER, TO_SERVER, document};
 
@@ -61,16 +64,26 @@ const DURATIONS: &[&str] = &[
     "uptime",
 ];
 
-/// `*Id` fields that hold no entity ID, by field name, and why.
+/// `*Id` fields that hold no entity ID, as `Type.field`, and why.
 const ID_EXCEPTIONS: &[(&str, &str)] = &[
-    (
-        "discId",
-        "a MusicBrainz disc ID, which Ritornel does not mint",
-    ),
-    ("filesWithMusicbrainzId", "a count of files"),
-    ("groupId", "a key in a device's music tree"),
-    ("parentId", "a key in a device's music tree"),
+    ("AnsweredLayout.discId", MUSICBRAINZ_DISC),
+    ("AnsweredReply.discId", MUSICBRAINZ_DISC),
+    ("DeviceGroupRow.groupId", DEVICE_TREE),
+    ("DeviceGroupRow.parentId", DEVICE_TREE),
+    ("DeviceMusicGroupRow.groupId", DEVICE_TREE),
+    ("DeviceMusicGroupRow.parentId", DEVICE_TREE),
+    ("DeviceMusicParams.parentId", DEVICE_TREE),
+    ("DeviceMusicTrackRow.parentId", DEVICE_TREE),
+    ("DeviceTrackRow.parentId", DEVICE_TREE),
+    ("Disc.discId", MUSICBRAINZ_DISC),
+    ("DiscLookup.discId", MUSICBRAINZ_DISC),
+    ("LibraryStats.filesWithMusicbrainzId", "a count of files"),
+    ("ProposalEvidence.discId", MUSICBRAINZ_DISC),
+    ("SyncActionsParams.parentId", DEVICE_TREE),
 ];
+
+const MUSICBRAINZ_DISC: &str = "a MusicBrainz disc ID, which Ritornel does not mint";
+const DEVICE_TREE: &str = "a key in a device's music tree";
 
 /// Enums tagged by something other than `type`, as `Type.tag`, and why. An
 /// empty tag is an externally tagged enum.
@@ -100,13 +113,48 @@ impl Field<'_> {
     }
 }
 
+/// What a rule found: its problems, and the exceptions it used.
+#[derive(Default)]
+struct Found {
+    problems: BTreeSet<String>,
+    used: BTreeSet<&'static str>,
+}
+
+impl Found {
+    /// Notes `problem` at `path`, unless `exceptions` names it.
+    fn check(&mut self, path: String, exceptions: &'static [(&str, &str)], problem: &str) {
+        match exceptions.iter().find(|(name, _)| *name == path) {
+            Some((name, _)) => {
+                self.used.insert(name);
+            }
+            None => {
+                self.problems.insert(format!("{path}: {problem}"));
+            }
+        }
+    }
+
+    /// Fails with each problem, and with each exception nothing needed.
+    fn holds(self, rule: &str, exceptions: &[(&str, &str)]) {
+        let stale: Vec<_> = exceptions
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| !self.used.contains(name))
+            .collect();
+        assert!(
+            self.problems.is_empty() && stale.is_empty(),
+            "{rule}:\n{}\nexceptions that match nothing: {stale:?}",
+            self.problems.into_iter().collect::<Vec<_>>().join("\n")
+        );
+    }
+}
+
 /// Each definition from both directions, by name.
 fn definitions(document: &Value) -> impl Iterator<Item = (&str, &Value)> {
     [TO_SERVER, FROM_SERVER].into_iter().flat_map(move |side| {
         document["$defs"][side]["$defs"]
             .as_object()
-            .unwrap()
-            .iter()
+            .into_iter()
+            .flatten()
             .map(|(name, definition)| (name.as_str(), definition))
     })
 }
@@ -209,8 +257,26 @@ fn sounds_like_a_time(name: &str) -> bool {
     WORDS.iter().any(|word| ends_in(name, word)) || ms_first
 }
 
+/// Whether a number by this name reads as an instant: words that, as a
+/// string, may well be something else, such as a cursor.
+fn sounds_like_an_instant(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "began", "created", "ended", "expires", "finished", "modified", "next", "started",
+        "updated",
+    ];
+    WORDS.iter().any(|word| ends_in(name, word))
+}
+
 fn unit_problem(name: &str, kinds: &BTreeSet<&str>) -> Option<&'static str> {
     let number = kinds.contains("integer") || kinds.contains("number");
+    if ends_in(name, "bytes") {
+        return kinds
+            .contains("string")
+            .then_some("a size in bytes is a number");
+    }
+    if number && ends_in(name, "size") {
+        return Some("a size in bytes ends in `Bytes`");
+    }
     if number && (ends_in(name, "atMs") || ends_in(name, "atS")) {
         return None;
     }
@@ -222,112 +288,90 @@ fn unit_problem(name: &str, kinds: &BTreeSet<&str>) -> Option<&'static str> {
     if kinds.contains("string") && (ends_in(name, "date") || ends_in(name, "month")) {
         return None;
     }
-    (sounds_like_a_time(name) && (number || kinds.contains("string")))
+    let time = sounds_like_a_time(name) && (number || kinds.contains("string"));
+    (time || number && sounds_like_an_instant(name))
         .then_some("an instant ends in `AtMs` or `AtS`, a duration in `Ms`, a date in `Date`")
 }
 
-/// Fails with each problem, and with each exception nothing needed.
-fn holds(
-    rule: &str,
-    problems: BTreeSet<String>,
-    exceptions: &[(&str, &str)],
-    used: &BTreeSet<&str>,
-) {
-    let stale: Vec<_> = exceptions
-        .iter()
-        .map(|(name, _)| *name)
-        .filter(|name| !used.contains(name))
-        .collect();
-    assert!(
-        problems.is_empty() && stale.is_empty(),
-        "{rule}:\n{}\nexceptions that match nothing: {stale:?}",
-        problems.into_iter().collect::<Vec<_>>().join("\n")
-    );
-}
-
-#[test]
-fn every_instant_duration_and_date_says_its_unit() {
-    let document = document(false);
-    let mut problems = BTreeSet::new();
-    let mut used = BTreeSet::new();
-    for field in fields(&document) {
+fn units(document: &Value) -> Found {
+    let mut found = Found::default();
+    for field in fields(document) {
         if prefix(field.schema).is_some() {
             continue;
         }
-        let Some(problem) = unit_problem(field.name, &kinds(field.schema)) else {
-            continue;
-        };
-        let path = field.path();
-        match UNIT_EXCEPTIONS.iter().find(|(name, _)| *name == path) {
-            Some((name, _)) => {
-                used.insert(*name);
-            }
-            None => {
-                problems.insert(format!("{path}: {problem}"));
-            }
+        if let Some(problem) = unit_problem(field.name, &kinds(field.schema)) {
+            found.check(field.path(), UNIT_EXCEPTIONS, problem);
         }
     }
-    holds(
-        "a time field without its unit",
-        problems,
-        UNIT_EXCEPTIONS,
-        &used,
-    );
+    found
 }
 
-#[test]
-fn every_entity_id_names_its_kind_and_no_row_number_takes_its_name() {
-    let document = document(false);
-    let mut problems = BTreeSet::new();
-    let mut used = BTreeSet::new();
+fn ids(document: &Value) -> Found {
+    let mut found = Found::default();
     each_schema(&document["$defs"], &mut |schema| {
         if let Some(prefix) = schema["x-ritornel-id-prefix"].as_str()
             && (prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_lowercase()))
         {
-            problems.insert(format!("the prefix {prefix:?} is not one lower-case word"));
+            let problem = format!("the prefix {prefix:?} is not one lower-case word");
+            found.problems.insert(problem);
         }
     });
-    for field in fields(&document) {
+    let fields = fields(document);
+    let entity_ids: BTreeSet<&str> = fields
+        .iter()
+        .filter(|field| prefix(field.schema).is_some())
+        .map(|field| field.name)
+        .collect();
+    for field in &fields {
         let name = field.name;
-        if !(ends_in(name, "id") || ends_in(name, "ids")) {
+        if !(ends_in(name, "id") || ends_in(name, "ids")) || prefix(field.schema).is_some() {
             continue;
         }
-        if prefix(field.schema).is_some() {
-            continue;
-        }
-        let kinds = kinds(field.schema);
-        if kinds.contains("integer") && ends_in(name, "rowId") {
-            continue;
-        }
-        match ID_EXCEPTIONS
-            .iter()
-            .find(|(exception, _)| *exception == name)
-        {
-            Some((exception, _)) => {
-                used.insert(*exception);
-            }
-            None if kinds.contains("integer") => {
-                problems.insert(format!("{}: a row number ends in `RowId`", field.path()));
-            }
-            None => {
-                problems.insert(format!("{}: an ID without an entity prefix", field.path()));
-            }
+        let row = kinds(field.schema).contains("integer");
+        if row && entity_ids.contains(name) {
+            // No exception covers this: a client would read one for the other.
+            let problem = format!("{}: a row number takes an entity ID's name", field.path());
+            found.problems.insert(problem);
+        } else if row && !ends_in(name, "rowId") {
+            found.check(field.path(), ID_EXCEPTIONS, "a row number ends in `RowId`");
+        } else if !row {
+            found.check(
+                field.path(),
+                ID_EXCEPTIONS,
+                "an ID without an entity prefix",
+            );
         }
     }
-    holds(
-        "an ID that does not say its kind",
-        problems,
-        ID_EXCEPTIONS,
-        &used,
-    );
+    found
 }
 
-#[test]
-fn every_tagged_enum_is_tagged_by_type_and_no_plain_field_is_named_type() {
-    let document = document(false);
-    let mut problems = BTreeSet::new();
-    let mut used = BTreeSet::new();
-    for (owner, definition) in definitions(&document) {
+/// The tag of an enum whose variants have these properties: `type` where
+/// every variant carries it as a constant, else the first other constant
+/// they all carry, else empty, as for an externally tagged enum.
+fn tag<'a>(variants: &[&'a Map<String, Value>]) -> &'a str {
+    let carried = |name: &str| {
+        variants.iter().all(|variant| {
+            variant
+                .get(name)
+                .is_some_and(|schema| schema.get("const").is_some())
+        })
+    };
+    if carried("type") {
+        return "type";
+    }
+    variants
+        .first()
+        .into_iter()
+        .flat_map(|first| first.iter())
+        .filter(|(_, schema)| schema.get("const").is_some())
+        .map(|(name, _)| name.as_str())
+        .find(|name| carried(name))
+        .unwrap_or("")
+}
+
+fn tags(document: &Value) -> Found {
+    let mut found = Found::default();
+    for (owner, definition) in definitions(document) {
         each_schema(definition, &mut |schema| {
             let Some(variants) = schema["oneOf"].as_array().or(schema["anyOf"].as_array()) else {
                 return;
@@ -339,41 +383,134 @@ fn every_tagged_enum_is_tagged_by_type_and_no_plain_field_is_named_type() {
             if variants.is_empty() {
                 return;
             }
-            // The tag is the one constant every variant carries. An
-            // externally tagged enum has none, so its tag is empty here.
-            let tag = variants[0]
-                .iter()
-                .filter(|(_, schema)| schema.get("const").is_some())
-                .map(|(name, _)| name.as_str())
-                .find(|name| {
-                    variants
-                        .iter()
-                        .all(|variant| variant[*name].get("const").is_some())
-                })
-                .unwrap_or("");
-            if tag == "type" {
-                return;
-            }
-            let path = format!("{owner}.{tag}");
-            match TAG_EXCEPTIONS.iter().find(|(name, _)| *name == path) {
-                Some((name, _)) => {
-                    used.insert(*name);
-                }
-                None => {
-                    problems.insert(format!("{path}: a tagged enum's tag is `type`"));
-                }
+            let tag = tag(&variants);
+            if tag != "type" {
+                found.check(
+                    format!("{owner}.{tag}"),
+                    TAG_EXCEPTIONS,
+                    "a tagged enum's tag is `type`",
+                );
             }
         });
     }
-    for field in fields(&document) {
-        if field.name == "type" && field.schema.get("const").is_none() {
-            problems.insert(format!("{}: `type` is kept for enum tags", field.path()));
-        }
+    found
+}
+
+#[test]
+fn every_instant_duration_date_and_size_says_its_unit() {
+    units(&document(false)).holds("a time or size without its unit", UNIT_EXCEPTIONS);
+}
+
+#[test]
+fn every_entity_id_names_its_kind_and_no_row_number_takes_its_name() {
+    ids(&document(false)).holds("an ID that does not say its kind", ID_EXCEPTIONS);
+}
+
+#[test]
+fn every_tagged_enum_is_tagged_by_type() {
+    tags(&document(false)).holds("an enum not tagged by `type`", TAG_EXCEPTIONS);
+}
+
+/// A document of one definition to the server, `Wire`, with these
+/// properties.
+fn wire(properties: Value) -> Value {
+    json!({ "$defs": { TO_SERVER: { "$defs": { "Wire": { "properties": properties } } } } })
+}
+
+#[test]
+fn a_time_or_size_without_its_unit_is_found() {
+    let integer = BTreeSet::from(["integer"]);
+    let string = BTreeSet::from(["string"]);
+    for name in [
+        "next",
+        "ended",
+        "began",
+        "startedAt",
+        "since",
+        "sinceMs",
+        "msPlayed",
+        "pageSize",
+        "fileSize",
+    ] {
+        assert!(unit_problem(name, &integer).is_some(), "{name}");
     }
-    holds(
-        "an enum not tagged by `type`",
-        problems,
-        TAG_EXCEPTIONS,
-        &used,
+    for name in ["from", "until", "day", "fileBytes"] {
+        assert!(unit_problem(name, &string).is_some(), "{name}");
+    }
+    for name in [
+        "nextAtMs",
+        "endedAtMs",
+        "sentAtS",
+        "playedMs",
+        "durationMs",
+        "pageSizeBytes",
+        "count",
+    ] {
+        assert_eq!(unit_problem(name, &integer), None, "{name}");
+    }
+    // A cursor named `next` is no time, nor is a date that says it is one.
+    for name in ["next", "fromDate", "fromMonth", "imageSize"] {
+        assert_eq!(unit_problem(name, &string), None, "{name}");
+    }
+    let found = units(&wire(json!({ "pageSize": { "type": "integer" } })));
+    assert_eq!(
+        found.problems,
+        BTreeSet::from(["Wire.pageSize: a size in bytes ends in `Bytes`".to_owned()])
     );
+}
+
+#[test]
+fn an_id_is_held_to_its_kind_wherever_an_exception_does_not_name_it() {
+    let document = json!({ "$defs": {
+        TO_SERVER: { "$defs": {
+            "Wire": { "properties": {
+                "groupId": { "type": "integer" },
+                "discId": { "type": "string" },
+                "trackId": { "type": "string", "x-ritornel-id-prefix": "track" },
+                "decisionRowId": { "type": "integer" },
+                "mixId": { "type": "string", "x-ritornel-id-prefix": "Mix" },
+            } },
+            // Named as an exception, but a row number by an entity ID's name.
+            "DeviceGroupRow": { "properties": { "groupId": { "type": "integer" } } },
+        } },
+        FROM_SERVER: { "$defs": {
+            "Proposal": { "properties": {
+                "groupId": { "type": "string", "x-ritornel-id-prefix": "proposal" },
+            } },
+        } },
+    } });
+    let found = ids(&document);
+    assert_eq!(
+        found.problems,
+        BTreeSet::from([
+            "DeviceGroupRow.groupId: a row number takes an entity ID's name".to_owned(),
+            "Wire.discId: an ID without an entity prefix".to_owned(),
+            "Wire.groupId: a row number takes an entity ID's name".to_owned(),
+            "the prefix \"Mix\" is not one lower-case word".to_owned(),
+        ])
+    );
+    assert!(found.used.is_empty(), "{:?}", found.used);
+}
+
+#[test]
+fn an_enum_s_tag_is_type_first_and_a_variant_without_a_constant_is_no_panic() {
+    let variants = |each: Value| -> Vec<Map<String, Value>> {
+        let each = each.as_array().unwrap();
+        each.iter()
+            .map(|v| v.as_object().unwrap().clone())
+            .collect()
+    };
+    let read = |each: &[Map<String, Value>]| tag(&each.iter().collect::<Vec<_>>()).to_owned();
+    let both = variants(json!([
+        { "kind": { "const": "a" }, "type": { "const": "one" } },
+        { "kind": { "const": "b" }, "type": { "const": "two" } },
+    ]));
+    assert_eq!(read(&both), "type");
+    let uneven = variants(json!([
+        { "only": { "const": "a" }, "step": { "const": "one" } },
+        { "step": { "const": "two" }, "value": { "type": "string" } },
+    ]));
+    assert_eq!(read(&uneven), "step");
+    let external = variants(json!([{ "one": { "type": "string" } }, {}]));
+    assert_eq!(read(&external), "");
 }

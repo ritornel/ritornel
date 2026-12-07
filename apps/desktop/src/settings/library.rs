@@ -366,7 +366,7 @@ pub(super) fn render(
                 })),
             })
             .children(picture.as_ref().and_then(|(name, _)| {
-                watching(watched(name, WatchedKind::Pictures), watch_on, clock)
+                watching(watched(name, WatchedKind::Images), watch_on, clock)
             }))
             .child(actions().child(push(
                 "choose-pictures",

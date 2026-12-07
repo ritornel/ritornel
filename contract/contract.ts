@@ -1477,7 +1477,7 @@ export type BackupStatus = {
 /**
  * One album a reply names.
  */
-export type CatalogueAlbum = {
+export type CatalogAlbum = {
   /**
    * Its MusicBrainz release group ID.
    */
@@ -1778,7 +1778,7 @@ export type DbSummary = {
   /**
    * SQLite page size in bytes.
    */
-  pageSize: number,
+  pageSizeBytes: number,
   /**
    * Total SQLite pages allocated.
    */
@@ -2132,11 +2132,11 @@ export type DeviceChoice = "keep_library" | "keep_device" | "skip";
 /**
  * A device's clock and its host's, read at the same moment.
  *
- * `hostMs` is Unix milliseconds (UTC). `deviceMs` is the raw reading as the
- * device showed it, its face value encoded as though it were Unix
+ * `hostAtMs` is Unix milliseconds (UTC). `deviceAtMs` is the raw reading as
+ * the device showed it, its face value encoded as though it were Unix
  * milliseconds; the hub interprets it using the device's stored `logClock`
  * (and the listener's or host's time zone when `"local"`). Clients should read
- * `skewMs` rather than subtracting `deviceMs - hostMs`, because under
+ * `skewMs` rather than subtracting `deviceAtMs - hostAtMs`, because under
  * `"local"` the raw difference includes the time zone offset.
  */
 export type DeviceClock = {
@@ -2150,7 +2150,7 @@ export type DeviceClock = {
    */
   hostAtMs: number,
   /**
-   * Signed skew (`interpreted_device_ms - host_ms`): positive when the
+   * Signed skew (the interpreted `deviceAtMs` - `hostAtMs`): positive when the
    * device's clock is ahead of the host's, negative when behind. Omitted
    * when `logClock` is `"local"` and no time zone is known to interpret it.
    */
@@ -2231,7 +2231,7 @@ export type DeviceConnection = {
   /**
    * When it was ejected, where that is how it went away. Left out while
    * attached, and when it disconnected without being ejected. Persists
-   * across hub restarts until the device is attached again; `sinceMs` may
+   * across hub restarts until the device is attached again; `sinceAtMs` may
    * be absent or later after a restart.
    */
   ejectedAtMs?: number,
@@ -3667,7 +3667,7 @@ export type DiscLookup = {
   /**
    * The albums its current reply names, if it has one.
    */
-  albums: Array<CatalogueAlbum>,
+  albums: Array<CatalogAlbum>,
 };
 
 /**
@@ -5000,8 +5000,8 @@ export type ImportSchedule = {
    */
   nextAtMs?: number,
   /**
-   * From this time on, a client opening starts one. Left out as `next`
-   * is.
+   * From this time on, a client opening starts one. Left out as
+   * `nextAtMs` is.
    */
   onOpenAfterAtMs?: number,
   /**
@@ -6207,7 +6207,7 @@ export type LastfmReport = {
    */
   firstPlayAtMs?: number,
   /**
-   * See `first`.
+   * See `firstPlayAtMs`.
    */
   lastPlayAtMs?: number,
 };
@@ -6563,11 +6563,11 @@ export type LibraryStats = {
    */
   recordings: number,
   /**
-   * Track appearances with a file bound to them.
+   * Tracks with a file bound to them.
    */
-  appearances: number,
+  tracks: number,
   /**
-   * Of them, appearances on no release.
+   * Of them, tracks on no release.
    */
   looseTracks: number,
   /**
@@ -11871,7 +11871,7 @@ export type WatchedFolder = {
 /**
  * What a watched folder holds.
  */
-export type WatchedKind = "music" | "pictures";
+export type WatchedKind = "music" | "images";
 
 /**
  * The params of `sources.setWatching`.
