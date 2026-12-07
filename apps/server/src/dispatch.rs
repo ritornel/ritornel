@@ -2815,7 +2815,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::testing::core;
+    use crate::testing::{core, with_player};
 
     fn hello() -> Value {
         json!({
@@ -3969,35 +3969,6 @@ mod tests {
                 "revision": 1,
             }] })
         );
-    }
-
-    /// Gives the core a player on the null output, which opens nothing
-    /// until a track is played.
-    fn with_player(core: &Core) {
-        use ritornel_playback::{LocalAudioBackend, Output, Player, PlayerSetup, SystemTimekeeper};
-        let player = core
-            .with_stores(|stores| {
-                let setup = PlayerSetup {
-                    server_id: core.server_id(),
-                    player_id: core.server_id(),
-                    device: None,
-                    platform: Some(ritornel_playback::current_platform()),
-                    run: Id::from_bytes([0xb0; 16]),
-                    clock: Arc::new(SystemClock),
-                    timekeeper: Arc::new(SystemTimekeeper),
-                    entropy: Arc::new(OsEntropy),
-                    checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
-                    close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
-                    fail_at_position_ms: None,
-                    fail_saves_after_ms: None,
-                };
-                let renderer = Box::new(LocalAudioBackend::new(Output::Null { speed: 1 }));
-                Player::restore(setup, renderer, stores.server(), None)
-            })
-            .unwrap()
-            .unwrap()
-            .0;
-        core.set_player(player);
     }
 
     #[tokio::test]

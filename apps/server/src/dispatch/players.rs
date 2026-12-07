@@ -1,6 +1,7 @@
 //! Local and linked players visible to the picker.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use ritornel_contract::LinkPlayerEvent;
@@ -364,9 +365,9 @@ impl Core {
                     self.player_load_tracks(&handles, &slot, session, &p)
                 })
             }
-            Some(MethodId::LinkHandoff) => {
-                super::run::<LinkHandoff>(request.params, |p| self.local_handoff(self.server_id, p))
-            }
+            Some(MethodId::LinkHandoff) => super::run::<LinkHandoff>(request.params, |p| {
+                self.local_handoff(self.server_id, p, &AtomicBool::new(false))
+            }),
             Some(id @ (MethodId::OpsRuntime | MethodId::OpsLogsCall)) => {
                 if has_field("serverId") {
                     Err(RpcError::new(

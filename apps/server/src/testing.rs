@@ -25,6 +25,36 @@ pub(crate) fn core() -> (Arc<Core>, Scratch) {
     core_with(CoreServices::default())
 }
 
+/// Gives the core a player on the null output, which opens nothing
+/// until a track is played.
+pub(crate) fn with_player(core: &Core) {
+    use ritornel_contract::Id;
+    use ritornel_playback::{LocalAudioBackend, Output, Player, PlayerSetup, SystemTimekeeper};
+    let player = core
+        .with_stores(|stores| {
+            let setup = PlayerSetup {
+                server_id: core.server_id(),
+                player_id: core.server_id(),
+                device: None,
+                platform: Some(ritornel_playback::current_platform()),
+                run: Id::from_bytes([0xb0; 16]),
+                clock: Arc::new(SystemClock),
+                timekeeper: Arc::new(SystemTimekeeper),
+                entropy: Arc::new(OsEntropy),
+                checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
+                close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
+                fail_at_position_ms: None,
+                fail_saves_after_ms: None,
+            };
+            let renderer = Box::new(LocalAudioBackend::new(Output::Null { speed: 1 }));
+            Player::restore(setup, renderer, stores.server(), None)
+        })
+        .unwrap()
+        .unwrap()
+        .0;
+    core.set_player(player);
+}
+
 /// As [`core`], wiring caller-provided [`CoreServices`] at construction time.
 pub(crate) fn core_with(services: CoreServices) -> (Arc<Core>, Scratch) {
     core_with_clock(services, Arc::new(SystemClock))

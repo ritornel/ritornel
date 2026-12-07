@@ -9,8 +9,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, mpsc};
-use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -19,12 +18,16 @@ use super::output::{Callback, Shared};
 use super::{Ends, Running};
 use crate::renderer::{OpenCancel, OpenGate, OpenScope, RenderError};
 
+/// How long dropping an output waits for its thread to close the stream.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The running device. Dropping it stops the stream.
 #[derive(Debug)]
 pub(super) struct DeviceOutput {
     name: String,
     stop: Option<mpsc::SyncSender<()>>,
-    thread: Option<JoinHandle<()>>,
+    /// Closes once the thread has closed the stream.
+    closed: mpsc::Receiver<()>,
 }
 
 impl Running for DeviceOutput {}
@@ -33,15 +36,29 @@ impl DeviceOutput {
     pub(super) fn name(&self) -> String {
         self.name.clone()
     }
+
+    /// Stops the stream, waiting up to `within` for its thread to close it.
+    /// The thread is never joined: one still closing is left to finish on
+    /// its own, so that a system driver that never returns cannot hold the
+    /// player up, and nor can the thread's teardown after the stream (on
+    /// Windows, cpal's `CoUninitialize`).
+    fn stop_within(&mut self, within: Duration) {
+        // The thread waits on this channel, and ends when it closes.
+        if self.stop.take().is_none() {
+            return;
+        }
+        if let Err(mpsc::RecvTimeoutError::Timeout) = self.closed.recv_timeout(within) {
+            tracing::warn!(
+                output = %self.name,
+                "the audio output is still closing; left to finish"
+            );
+        }
+    }
 }
 
 impl Drop for DeviceOutput {
     fn drop(&mut self) {
-        // The thread waits on this channel, and ends when it closes.
-        self.stop = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.stop_within(CLOSE_TIMEOUT);
     }
 }
 
@@ -147,11 +164,14 @@ pub(super) fn start(
     let (ready_tx, ready_rx) =
         mpsc::sync_channel::<Result<(OutputSpec, String, Ends), RenderError>>(1);
     let (stop, stopped) = mpsc::sync_channel::<()>(1);
+    let (ending, closed) = mpsc::sync_channel::<()>(0);
     let errors = Arc::clone(shared);
     let wake = Arc::clone(cancel);
-    let thread = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("ritornel-output".to_owned())
         .spawn(move || {
+            // Dropped once the stream is, before the thread's own teardown.
+            let _ending = ending;
             let guard = guard;
             let wake = WakeOnDrop(wake);
             let open = || -> Result<(cpal::Stream, OutputSpec, String, Ends), RenderError> {
@@ -220,13 +240,16 @@ pub(super) fn start(
     let output = DeviceOutput {
         name,
         stop: Some(stop),
-        thread: Some(thread),
+        closed,
     };
     Ok((output, spec, ends))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use cpal::traits::{DeviceTrait, HostTrait};
 
     use super::float_config;
@@ -269,6 +292,102 @@ mod tests {
             sample.sample().unwrap().0,
             ErrorKind::DeviceNotAvailable.to_string()
         );
+    }
+
+    /// Holds its thread's end, after the stream is closed, until its sender
+    /// is dropped, as cpal's `CoUninitialize` on Windows can.
+    struct Teardown(mpsc::Receiver<()>);
+
+    impl Drop for Teardown {
+        fn drop(&mut self) {
+            let _ = self.0.recv();
+        }
+    }
+
+    thread_local! {
+        static TEARDOWN: std::cell::RefCell<Option<Teardown>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// What a test holds of an output's thread.
+    struct Held {
+        /// Sent or dropped, lets the stopped thread close its stream.
+        unwedge: mpsc::SyncSender<()>,
+        /// Says the stream has been closed.
+        closed: mpsc::Receiver<()>,
+        /// Dropped, lets the thread's teardown finish.
+        teardown: mpsc::SyncSender<()>,
+    }
+
+    /// An output whose thread, once stopped, closes its stream only when
+    /// let, and then holds its teardown until let.
+    fn wedgeable() -> (super::DeviceOutput, Held) {
+        let (stop, stopped) = mpsc::sync_channel::<()>(1);
+        let (ending, ended) = mpsc::sync_channel::<()>(0);
+        let (unwedge, wedged) = mpsc::sync_channel::<()>(1);
+        let (closing, closed) = mpsc::sync_channel::<()>(1);
+        let (teardown, tearing) = mpsc::sync_channel::<()>(0);
+        std::thread::Builder::new()
+            .spawn(move || {
+                TEARDOWN.with(|held| *held.borrow_mut() = Some(Teardown(tearing)));
+                let _ending = ending;
+                let _ = stopped.recv();
+                let _ = wedged.recv();
+                let _ = closing.send(());
+            })
+            .unwrap();
+        let output = super::DeviceOutput {
+            name: "test".to_owned(),
+            stop: Some(stop),
+            closed: ended,
+        };
+        let held = Held {
+            unwedge,
+            closed,
+            teardown,
+        };
+        (output, held)
+    }
+
+    /// Runs `stop_within(within)` on a thread of its own, and says whether
+    /// it returned within a minute.
+    fn stops(mut output: super::DeviceOutput, within: Duration) -> bool {
+        let (returned, stopped) = mpsc::sync_channel::<()>(1);
+        let _stopping = std::thread::Builder::new()
+            .spawn(move || {
+                output.stop_within(within);
+                let _ = returned.send(());
+            })
+            .unwrap();
+        stopped.recv_timeout(Duration::from_secs(60)).is_ok()
+    }
+
+    /// Stopping the output returns while its thread is wedged closing the
+    /// stream, and leaves the thread to finish on its own.
+    #[test]
+    fn stop_leaves_wedged_thread() {
+        let (output, held) = wedgeable();
+        assert!(
+            stops(output, Duration::from_millis(10)),
+            "stopping the output never returned"
+        );
+        assert!(held.closed.try_recv().is_err(), "the stream closed early");
+        held.unwedge.send(()).unwrap();
+        held.closed.recv().unwrap();
+    }
+
+    /// Stopping the output waits for the stream to close, and not for the
+    /// teardown of its thread after that.
+    #[test]
+    fn stop_waits_for_close_not_teardown() {
+        let (output, held) = wedgeable();
+        drop(held.unwedge);
+        assert!(
+            stops(output, Duration::from_secs(60)),
+            "stopping the output waited on the thread's teardown"
+        );
+        held.closed.try_recv().unwrap();
+        drop(held.teardown);
     }
 
     /// Opens the system's default output and builds a stream on it, never
