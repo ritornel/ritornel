@@ -86,9 +86,6 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         watch: crate::WatchRun::on(),
         backup_dir: settings.backup_dir.clone(),
         keep_awake: true,
-        legacy_name: env("RITORNEL_TEST_LEGACY_COMPUTER_NAME")
-            .and_then(|name| name.to_str().map(str::to_owned))
-            .or_else(crate::platform::legacy_computer_name),
         // `RITORNEL_TEST_COMPUTER_NAME`, for the tests alone, stands in
         // for the machine's name, so that a test need not know it.
         computer_name: env("RITORNEL_TEST_COMPUTER_NAME")
@@ -267,9 +264,10 @@ fn playback(output: Option<&str>, volume_curve: VolumeCurve, env: Env<'_>) -> Pl
 }
 
 /// How this run reaches Last.fm. The API key and secret are read from the
-/// environment, as `scrobl`'s own tool reads its key, and failing that from
-/// a file in the data directory. Four more variables are for the tests
-/// alone: none is a setting, and none is in the help.
+/// environment, as `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET`
+/// or else as `scrobl`'s own tool reads them, and failing that from a file in
+/// the data directory. Four more variables are for the tests alone: none is
+/// a setting, and none is in the help.
 ///
 /// - `RITORNEL_TEST_LASTFM_URL`: a loopback address to send every request
 ///   to, with no pause between them. `scrobl` refuses any other.
@@ -284,18 +282,7 @@ fn lastfm(env: Env<'_>) -> crate::LastfmRun {
     let number = |name: &str| text(name).and_then(|value| value.parse::<u64>().ok());
     crate::LastfmRun {
         #[cfg(feature = "lastfm")]
-        credentials: match (
-            text(ritornel_lastfm::KEY_VARIABLE),
-            text(ritornel_lastfm::SECRET_VARIABLE),
-        ) {
-            (Some(key), Some(secret)) if !key.trim().is_empty() && !secret.trim().is_empty() => {
-                Some(ritornel_lastfm::ApiCredentials::new(
-                    key.trim(),
-                    secret.trim(),
-                ))
-            }
-            _ => None,
-        },
+        credentials: ritornel_lastfm::ApiCredentials::from_env(text),
         base_url: text("RITORNEL_TEST_LASTFM_URL"),
         chunk: number("RITORNEL_TEST_LASTFM_CHUNK"),
         page_size: number("RITORNEL_TEST_LASTFM_PAGE").and_then(|page| u32::try_from(page).ok()),

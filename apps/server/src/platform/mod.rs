@@ -146,13 +146,6 @@ pub(crate) fn machine_id() -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-/// The name an older build took from this computer, where it differs from
-/// how the name is read now (`COMPUTERNAME` on Windows): a server still
-/// carrying it takes the computer's name as it is read now.
-pub(crate) fn legacy_computer_name() -> Option<String> {
-    system::legacy_computer_name()
-}
-
 /// The name this machine answers to on the local network by multicast DNS
 /// (Bonjour), such as `studio-mac.local`, when it answers to one: what an
 /// invite offers first, so that a hub whose address changes is still
@@ -209,8 +202,8 @@ mod other_unix {
         HAS_MEDIA_SESSION, MediaControls, STOP_MEDIA_SESSION_WITH_SERVER,
     };
     pub(crate) use super::fallback::{
-        computer_name, install_service, legacy_computer_name, machine_id, mdns_host, run_service,
-        service_status, stay_awake, uninstall_service, wait,
+        computer_name, install_service, machine_id, mdns_host, run_service, service_status,
+        stay_awake, uninstall_service, wait,
     };
     #[cfg(feature = "portable-sync")]
     pub(crate) use super::fallback::{
@@ -269,11 +262,6 @@ mod fallback {
 
     /// The machine's identity is not read here yet.
     pub(crate) fn machine_id() -> Option<String> {
-        None
-    }
-
-    /// No older build named a server otherwise here.
-    pub(crate) fn legacy_computer_name() -> Option<String> {
         None
     }
 

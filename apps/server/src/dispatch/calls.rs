@@ -6,8 +6,8 @@ use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{ImagesImport, JobsCancel, LibraryScan, Method, SourcesAdd};
 use ritornel_contract::{
-    CommandId, ErrorCode, Event, Id, ImageFolder, ImageFolders, ImagesImported, ImportImagesParams,
-    Job, JobCancelParams, JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget,
+    ErrorCode, Event, ImageFolder, ImageFolders, ImagesImported, ImportImagesParams, Job,
+    JobCancelParams, JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget,
     JobsEvent, JobsList, LibraryStats, Receipt, ReviewList, RpcError, ScanStartParams, ScanStarted,
     Source, SourceAdded, SourceId, SourceKind, SourcesAddParams, SourcesList,
 };
@@ -128,27 +128,8 @@ pub(super) fn transcode_replay(
     Ok((command, started))
 }
 
-/// What came of one appearance of an encode batch, as `job.checkpoint_json`
-/// keeps it: by its bare appearance ID, as it always has.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct KeptItem {
-    pub(super) appearance_id: Id,
-    #[serde(flatten)]
-    pub(super) outcome: ritornel_contract::TranscodeOutcome,
-}
-
-impl From<KeptItem> for ritornel_contract::TranscodeItem {
-    fn from(kept: KeptItem) -> Self {
-        Self {
-            track_id: kept.appearance_id.into(),
-            outcome: kept.outcome,
-        }
-    }
-}
-
-/// What came of each appearance of an encode batch that has ended. Why one
-/// failed can name a path.
+/// What came of each appearance of an encode batch that has ended, as
+/// `job.checkpoint_json` keeps it. Why one failed can name a path.
 fn transcodes(
     job: &ritornel_engine::Job,
     show_paths: bool,
@@ -157,14 +138,13 @@ fn transcodes(
     if job.kind != ENCODE_JOB || job.state != ritornel_engine::JobState::Succeeded {
         return Ok(Vec::new());
     }
-    let kept: Vec<KeptItem> = job
+    let mut items: Vec<TranscodeItem> = job
         .checkpoint_json
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
         .map_err(|_| RpcError::new(ErrorCode::Internal, "invalid transcode job result"))?
         .unwrap_or_default();
-    let mut items: Vec<TranscodeItem> = kept.into_iter().map(Into::into).collect();
     if !show_paths {
         for item in &mut items {
             if let TranscodeOutcome::Failed { reason } = &mut item.outcome {
@@ -207,63 +187,12 @@ fn stored_result<T: serde::de::DeserializeOwned>(
     method: &str,
     written: &ritornel_engine::Written,
 ) -> Result<T, RpcError> {
-    kept_result(&written.result_json).map_err(|error| {
+    serde_json::from_str(&written.result_json).map_err(|error| {
         RpcError::new(
             ErrorCode::Internal,
             format!("the stored result of {method} could not be read: {error}"),
         )
     })
-}
-
-/// A result as the library keeps it: its command and source named bare and
-/// its revision as `revision`, the form results have always been kept in.
-fn kept<T: serde::Serialize>(result: &T) -> String {
-    let mut value = serde_json::to_value(result).unwrap_or_default();
-    if let Some(result) = value.as_object_mut() {
-        name_ids(result, true);
-        if let Some(revision) = result.remove("libraryRevision") {
-            result.insert("revision".to_owned(), revision);
-        }
-    }
-    value.to_string()
-}
-
-/// A result the library kept, read as it is shown now.
-fn kept_result<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, serde_json::Error> {
-    let mut value: serde_json::Value = serde_json::from_str(json)?;
-    if let Some(result) = value.as_object_mut() {
-        name_ids(result, false);
-        if let Some(revision) = result.remove("revision") {
-            result.entry("libraryRevision").or_insert(revision);
-        }
-    }
-    serde_json::from_value(value)
-}
-
-/// Names a result's command and source bare, or by their kind.
-fn name_ids(result: &mut serde_json::Map<String, serde_json::Value>, bare: bool) {
-    name_id::<CommandId>(result, "commandId", bare);
-    if let Some(source) = result.get_mut("source").and_then(|s| s.as_object_mut()) {
-        name_id::<SourceId>(source, "sourceId", bare);
-    }
-}
-
-fn name_id<T>(object: &mut serde_json::Map<String, serde_json::Value>, field: &str, bare: bool)
-where
-    T: std::str::FromStr + std::fmt::Display + From<Id> + Into<Id>,
-{
-    let Some(text) = object.get(field).and_then(|id| id.as_str()) else {
-        return;
-    };
-    let Ok(id) = (text.parse::<T>().map(Into::into)).or_else(|_| text.parse::<Id>()) else {
-        return;
-    };
-    let named = if bare {
-        id.to_string()
-    } else {
-        T::from(id).to_string()
-    };
-    object.insert(field.to_owned(), named.into());
 }
 
 /// A root's name, trimmed, after checking it and the folder's path.
@@ -536,7 +465,7 @@ impl Core {
                 };
                 // Writing these few fields cannot fail. If it did, the
                 // result would not read back, and the call would say so.
-                kept(&added)
+                serde_json::to_string(&added).unwrap_or_default()
             };
             library
                 .add_source(request, &name, receipt)
@@ -575,7 +504,7 @@ impl Core {
             // A receipt that will not read is as good as one pruned.
             last_import: last
                 .and_then(|last| last.result_json)
-                .and_then(|json| kept_result(&json).ok()),
+                .and_then(|json| serde_json::from_str(&json).ok()),
         })
     }
 
@@ -632,7 +561,7 @@ impl Core {
                     dropped: counts.dropped,
                     ambiguous: counts.ambiguous,
                 };
-                kept(&imported)
+                serde_json::to_string(&imported).unwrap_or_default()
             };
             library
                 .import_artist_pictures(request, &name, &folder, receipt)
@@ -671,8 +600,8 @@ impl Core {
             dedupe_key: source.name,
             target_kind: "source",
             target: source.public_id,
-            // Kept bare, as `job` keeps every ID; nothing reads it back.
-            params_json: serde_json::json!({ "sourceId": source.public_id }).to_string(),
+            params_json: serde_json::json!({ "sourceId": SourceId::from(source.public_id) })
+                .to_string(),
             session: session.public_id(),
         };
         let (started, created) = stores
@@ -824,57 +753,6 @@ mod tests {
             started_at_ms: None,
             finished_at_ms: None,
         }
-    }
-
-    #[test]
-    fn encode_result_kept_before_upgrade_reads() {
-        let bare = Id::from_bytes([0x0b; 16]);
-        let mut ended = job(super::ENCODE_JOB, ritornel_engine::JobState::Succeeded);
-        ended.checkpoint_json = Some(format!(
-            r#"[{{"appearanceId":"{bare}","type":"passed_through"}}]"#
-        ));
-        let items = transcodes(&ended, true).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(Id::from(items[0].track_id), bare);
-        assert_eq!(
-            items[0].outcome,
-            ritornel_contract::TranscodeOutcome::PassedThrough
-        );
-    }
-
-    #[test]
-    fn import_receipt_kept_before_upgrade_reads() {
-        let bare = Id::from_bytes([0x0c; 16]);
-        let kept = format!(
-            r#"{{"commandId":"{bare}","status":"done","revision":7,"artists":3,"byMbid":1,
-                "byName":1,"without":1,"unreadable":0,"dropped":0,"ambiguous":0}}"#
-        );
-        let read: ImagesImported = kept_result(&kept).unwrap();
-        assert_eq!(read.receipt.command_id, CommandId::from(bare));
-        assert_eq!(read.receipt.library_revision, Some(7));
-        assert_eq!(read.artists, 3);
-    }
-
-    #[test]
-    fn source_added_is_kept_bare() {
-        let (command, source) = (Id::from_bytes([0x0d; 16]), Id::from_bytes([0x0e; 16]));
-        let added = SourceAdded {
-            receipt: Receipt::done(command.into(), Some(4)),
-            source: Source {
-                source_id: source.into(),
-                name: "Invented".to_owned(),
-                kind: SourceKind::Folder,
-                path: None,
-            },
-        };
-        let stored: serde_json::Value = serde_json::from_str(&kept(&added)).unwrap();
-        assert_eq!(stored["commandId"], command.to_string());
-        assert_eq!(stored["source"]["sourceId"], source.to_string());
-        assert_eq!(stored["revision"], 4);
-        assert_eq!(
-            kept_result::<SourceAdded>(&stored.to_string()).unwrap(),
-            added
-        );
     }
 
     #[test]

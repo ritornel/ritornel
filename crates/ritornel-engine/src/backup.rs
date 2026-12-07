@@ -799,9 +799,8 @@ mod tests {
         assert_eq!(check(&server), PlaceCheck::Same);
         drop(server);
 
-        // Put back, even where it was taken, it scrobbles nothing, as an
-        // older build that knows no place finds it too; this one says so
-        // once. Turned on again, it scrobbles there.
+        // Put back, even where it was taken, it scrobbles nothing, and says
+        // so once. Turned on again, it scrobbles there.
         let restored = open(&copy);
         let session = restored.service_session("lastfm").unwrap().unwrap();
         assert_eq!(session.scrobble_from_ms, None);
@@ -867,20 +866,6 @@ mod tests {
             Arc::new(OsEntropy),
         )
         .unwrap();
-        // The backup copy also keeps the legacy global key for downgrade/revert
-        // safety; opening on this binary expands and removes the global key.
-        let has_legacy = || {
-            restored
-                .read(|connection| {
-                    Ok(connection.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM library_setting WHERE key = ?1)",
-                        [ritornel_history::test_helpers::HELD_SETTING],
-                        |row| row.get::<_, bool>(0),
-                    )?)
-                })
-                .unwrap()
-        };
-        assert!(has_legacy());
         let held = Some(Held {
             taken_at_ms: 1_762_000_000_000,
             since_ms: Some(1_763_000_000_000),
@@ -889,7 +874,6 @@ mod tests {
             restored.history().opened_restored(Some(first)).unwrap(),
             held
         );
-        assert!(!has_legacy());
         clock.set(1_763_000_500_000);
         assert_eq!(
             restored.history().opened_restored(Some(first)).unwrap(),

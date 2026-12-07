@@ -2,8 +2,7 @@
 
 use super::*;
 use crate::Fingerprint;
-use crate::KeptMovement;
-use crate::move_store::{forget_take, taken, taken_at};
+use crate::move_store::{forget_take, taken};
 use crate::queue::{GAP, QueueWrite};
 use crate::store::record_command;
 use ritornel_contract::{
@@ -15,7 +14,7 @@ use ritornel_store::step_command;
 fn step(movement: PlaybackMoveParams, n: i64, name: &str) -> Result<Command, Error> {
     Ok(Command {
         id: step_command(movement.command_id.into(), n),
-        fingerprint: Fingerprint::of(name, &serde_json::to_vec(&KeptMovement::from(movement))?),
+        fingerprint: Fingerprint::of(name, &serde_json::to_vec(&movement)?),
     })
 }
 
@@ -70,7 +69,7 @@ impl Player {
                         id: attempt.into(),
                         fingerprint: Fingerprint::of(
                             "link.handoff.probe",
-                            &serde_json::to_vec(&KeptMovement::from(movement))?,
+                            &serde_json::to_vec(&movement)?,
                         ),
                     };
                     if server.stored_result(probe)?.is_some() {
@@ -103,8 +102,10 @@ impl Player {
                     // Once more, so that the take is judged on the last the
                     // output said before its track is let go.
                     self.sync(server, events);
-                    let held = (taken_at(server, self.setup.player_id, take.id)?)
-                        .is_some_and(|(entry, revision)| self.still_at(entry, revision));
+                    let held = matches!(
+                        taken(server, self.setup.player_id, take)?,
+                        Some(HandoffResult::Taken { snapshot }) if self.still_taken(&snapshot)
+                    );
                     if held {
                         self.recorder.handoff_end = self.taken_at.take();
                         let done =
@@ -122,14 +123,12 @@ impl Player {
     }
 
     fn still_taken(&self, s: &HandoffSnapshot) -> bool {
-        self.still_at(s.entry_id.into(), s.queue_revision)
-    }
-
-    fn still_at(&self, entry: Id, revision: u64) -> bool {
         self.status() == Status::Paused
             && !self.went_on
-            && u64::try_from(self.queue_revision).ok() == Some(revision)
-            && self.entry().is_some_and(|e| e.entry_id == entry)
+            && u64::try_from(self.queue_revision).ok() == Some(s.queue_revision)
+            && self
+                .entry()
+                .is_some_and(|e| e.entry_id == Id::from(s.entry_id))
     }
 
     fn take(

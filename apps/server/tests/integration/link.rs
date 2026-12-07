@@ -2114,8 +2114,8 @@ async fn a_satellite_renamed_after_its_computer_is_listed_by_its_new_name() {
             .unwrap();
         assert_ne!(before.satellites[0].name, "Studio PC");
 
-        // Started again where an older build had named it after the
-        // computer otherwise, it takes the computer's name as read now.
+        // Started again on a computer with a name, it takes that name over
+        // the default.
         drop(desk_client);
         desk.stop().await.unwrap();
         let desk = Server::start_run(
@@ -2126,7 +2126,6 @@ async fn a_satellite_renamed_after_its_computer_is_listed_by_its_new_name() {
             Bounds::default(),
             Run {
                 computer_name: Some("Studio PC".to_owned()),
-                legacy_name: Some(before.satellites[0].name.clone()),
                 ..Run::default()
             },
         )
@@ -5726,9 +5725,7 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
         drop(controller);
         hub.stop().await.unwrap();
 
-        // Age the confirmed `Done` journal far past STALE_MOVE_AGE_MS, and
-        // keep its receipt as contract 14 did: the command named bare, the
-        // fingerprint taken over the movement in that contract's words.
+        // Age the confirmed `Done` journal far past STALE_MOVE_AGE_MS.
         {
             let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
             let raw: String = db
@@ -5748,26 +5745,6 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
                 ),
             )
             .unwrap();
-            let entry = entry_id.as_str().unwrap();
-            let entry = Id::from(entry.parse::<ritornel_contract::QueueEntryId>().unwrap());
-            let movement = format!(
-                r#"{{"idempotencyKey":"{}","from":"{}","to":"{}","entryId":"{}"}}"#,
-                move_key, desk_id, hub_id, entry
-            );
-            let fingerprint =
-                ritornel_engine::Fingerprint::of("playback.move", movement.as_bytes());
-            let kept = db
-                .execute(
-                    "UPDATE command_receipt SET request_fingerprint = ?2, result_json = ?3
-                     WHERE command_uuid = ?1 AND method = 'playback.move'",
-                    (
-                        move_key.as_bytes(),
-                        fingerprint.as_bytes(),
-                        format!(r#"{{"commandId":"{move_key}","status":"done"}}"#),
-                    ),
-                )
-                .unwrap();
-            assert_eq!(kept, 1);
         }
 
         // Restart hub while `desk` remains offline.

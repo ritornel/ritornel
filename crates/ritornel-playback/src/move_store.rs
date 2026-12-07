@@ -1,6 +1,6 @@
 //! Durable move intent and the source releases still owed by the hub.
 
-use ritornel_contract::{Id, PlaybackMoveParams, QueueEntryId, Receipt};
+use ritornel_contract::{HandoffResult, Id, PlaybackMoveParams, Receipt};
 use ritornel_store::Command;
 use ritornel_store::jobs::{receipt, record_receipt};
 use rusqlite::OptionalExtension;
@@ -11,66 +11,10 @@ use crate::{Error, ServerStore};
 /// A load that may have reached the destination and whose source still needs release.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct PendingMove {
-    #[serde(with = "kept")]
     pub movement: PlaybackMoveParams,
     pub attempt: Id,
-    /// When the load attempt was journaled, as Unix milliseconds. Zero for
-    /// journals recorded before this field existed, in which case
-    /// [`pending_moves`] falls back to `command_receipt.created_at_ms`.
-    #[serde(default)]
+    /// When the load attempt was journaled, as Unix milliseconds.
     pub created_at_ms: i64,
-}
-
-/// A move as it is kept: bare IDs under the names it has always had, so a
-/// move journaled before an upgrade is still owed, and each player step's
-/// fingerprint, taken over these bytes, still matches its receipt.
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct KeptMovement {
-    idempotency_key: Id,
-    from: Id,
-    to: Id,
-    entry_id: Id,
-}
-
-impl From<PlaybackMoveParams> for KeptMovement {
-    fn from(m: PlaybackMoveParams) -> Self {
-        Self {
-            idempotency_key: m.command_id.into(),
-            from: m.from.into(),
-            to: m.to.into(),
-            entry_id: m.entry_id.into(),
-        }
-    }
-}
-
-impl From<KeptMovement> for PlaybackMoveParams {
-    fn from(m: KeptMovement) -> Self {
-        Self {
-            command_id: m.idempotency_key.into(),
-            from: m.from.into(),
-            to: m.to.into(),
-            entry_id: m.entry_id.into(),
-        }
-    }
-}
-
-mod kept {
-    use super::{KeptMovement, PlaybackMoveParams};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(
-        m: &PlaybackMoveParams,
-        s: S,
-    ) -> Result<S::Ok, S::Error> {
-        KeptMovement::from(*m).serialize(s)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<PlaybackMoveParams, D::Error> {
-        KeptMovement::deserialize(d).map(Into::into)
-    }
 }
 
 /// Reserve the caller's key before touching either player.
@@ -93,11 +37,8 @@ pub fn begin_move(server: &ServerStore, command: Command) -> Result<Receipt, Err
 
 /// Remember whom to check before sending load. A lost answer is resolved
 /// by asking for its receipt, without replaying audio on either player.
-pub fn expect_load(server: &ServerStore, mut pending: PendingMove) -> Result<(), Error> {
-    server.transact(move |tx, now, _| {
-        if pending.created_at_ms == 0 {
-            pending.created_at_ms = now;
-        }
+pub fn expect_load(server: &ServerStore, pending: PendingMove) -> Result<(), Error> {
+    server.transact(move |tx, _, _| {
         tx.execute(
             "INSERT INTO server_setting(key,value_json) VALUES (?1,?2)",
             (
@@ -124,9 +65,7 @@ pub fn accepted_load(server: &ServerStore, movement: PlaybackMoveParams) -> Resu
     })
 }
 
-/// What a move's receipt says. The request is not checked against it: a
-/// receipt kept before an upgrade fingerprinted it in the words of its
-/// time, and names its command bare.
+/// What a move's receipt says. The request is not checked against it.
 pub fn move_receipt(
     server: &ServerStore,
     movement: PlaybackMoveParams,
@@ -141,12 +80,7 @@ pub fn move_receipt(
             )
             .optional()?)
     })?;
-    Ok(saved.and_then(|json| {
-        let mut value: serde_json::Value = serde_json::from_str(&json).ok()?;
-        let named = serde_json::to_value(movement.command_id).ok()?;
-        value.as_object_mut()?.insert("commandId".to_owned(), named);
-        serde_json::from_value(value).ok()
-    }))
+    Ok(saved.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
 pub fn pending_moves(server: &ServerStore) -> Result<Vec<PendingMove>, Error> {
@@ -158,26 +92,12 @@ pub fn pending_moves(server: &ServerStore) -> Result<Vec<PendingMove>, Error> {
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (key, value) = row?;
             // One row that does not read never holds up the moves that do.
-            let mut pending: PendingMove = match serde_json::from_str(&value) {
-                Ok(pending) => pending,
+            match serde_json::from_str(&value) {
+                Ok(pending) => moves.push(pending),
                 Err(error) => {
                     tracing::warn!(%key, %error, "skipping a move journal that does not read");
-                    continue;
                 }
-            };
-            if pending.created_at_ms == 0
-                && let Some(created) = db
-                    .query_row(
-                        "SELECT created_at_ms FROM command_receipt
-                         WHERE command_uuid = ?1 AND method = 'playback.move'",
-                        [pending.movement.command_id.as_bytes()],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .optional()?
-            {
-                pending.created_at_ms = created;
             }
-            moves.push(pending);
         }
         Ok(moves)
     })
@@ -251,46 +171,25 @@ pub(crate) fn taken(
     server: &ServerStore,
     player: Id,
     command: Command,
-) -> Result<Option<ritornel_contract::HandoffResult>, Error> {
-    server.read(|db| {
-        let saved: Option<String> = db
-            .query_row(
-                "SELECT value_json FROM server_setting WHERE key=?1",
-                [take_key(player, command.id)],
-                |row| row.get(0),
-            )
-            .optional()?;
-        saved
-            .map(|s| serde_json::from_str(&s).map_err(Error::from))
-            .transpose()
-    })
-}
-
-/// Where the queue stood when `take` took it from `player`: its current
-/// entry and its revision. A snapshot kept before an upgrade names the
-/// entry bare.
-pub(crate) fn taken_at(
-    server: &ServerStore,
-    player: Id,
-    take: Id,
-) -> Result<Option<(Id, u64)>, Error> {
+) -> Result<Option<HandoffResult>, Error> {
+    let key = take_key(player, command.id);
     let saved: Option<String> = server.read(|db| {
         Ok(db
             .query_row(
                 "SELECT value_json FROM server_setting WHERE key=?1",
-                [take_key(player, take)],
+                [&key],
                 |row| row.get(0),
             )
             .optional()?)
     })?;
-    Ok(saved.and_then(|json| {
-        let value: serde_json::Value = serde_json::from_str(&json).ok()?;
-        let snapshot = value.get("snapshot")?;
-        let entry = snapshot.get("entryId")?.as_str()?;
-        let entry = (entry.parse::<QueueEntryId>().map(Id::from))
-            .or_else(|_| entry.parse::<Id>())
-            .ok()?;
-        Some((entry, snapshot.get("queueRevision")?.as_u64()?))
+    // A take receipt that does not read is treated as missing, so it never
+    // wedges the release, reconcile or retry of a confirmed move.
+    Ok(saved.and_then(|json| match serde_json::from_str(&json) {
+        Ok(result) => Some(result),
+        Err(error) => {
+            tracing::warn!(%key, %error, "ignoring a take receipt that does not read");
+            None
+        }
     }))
 }
 
@@ -392,7 +291,7 @@ mod tests {
         let pending = PendingMove {
             movement,
             attempt: id(10),
-            created_at_ms: 0,
+            created_at_ms: T0,
         };
         begin_move(&store, command(1, "move")).unwrap();
         expect_load(&store, pending).unwrap();
@@ -452,56 +351,6 @@ mod tests {
     }
 
     #[test]
-    fn move_journaled_before_upgrade_is_still_owed() {
-        let clock = Arc::new(FixedClock::at(T0));
-        let store = store(&clock);
-        let movement = format!(
-            r#"{{"idempotencyKey":"{}","from":"{}","to":"{}","entryId":"{}"}}"#,
-            id(1),
-            id(20),
-            id(21),
-            id(22)
-        );
-        let journal = format!(
-            r#"{{"movement":{movement},"attempt":"{}","created_at_ms":{T0}}}"#,
-            id(10)
-        );
-        let receipt = format!(r#"{{"commandId":"{}","status":"done"}}"#, id(1));
-        let moved = Command {
-            id: id(1),
-            fingerprint: Fingerprint::of("playback.move", movement.as_bytes()),
-        };
-        let rows = [
-            (format!("move.{}", id(1)), journal.clone()),
-            (format!("move.{}", id(2)), "{\"movement\":7}".to_owned()),
-        ];
-        store
-            .transact(move |tx, now, _| {
-                record_receipt(tx, &moved, "playback.move", &receipt, now)?;
-                for (key, value) in rows {
-                    tx.execute(
-                        "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
-                        (key, value),
-                    )?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        let moves = pending_moves(&store).unwrap();
-        assert_eq!(moves.len(), 1, "the row that does not read is skipped");
-        let pending = moves[0];
-        assert_eq!(Id::from(pending.movement.command_id), id(1));
-        assert_eq!(Id::from(pending.movement.to), id(21));
-        assert_eq!((pending.attempt, pending.created_at_ms), (id(10), T0));
-        assert_eq!(serde_json::to_string(&pending).unwrap(), journal);
-        let receipt = move_receipt(&store, pending.movement).unwrap().unwrap();
-        assert_eq!(receipt.command_id, pending.movement.command_id);
-        assert_eq!(receipt.status, ritornel_contract::ReceiptStatus::Done);
-        forget_move(&store, pending).unwrap();
-        assert!(pending_moves(&store).unwrap().is_empty());
-    }
-
-    #[test]
     fn forget_move_rejects_malformed_json() {
         let clock = Arc::new(FixedClock::at(T0));
         let store = store(&clock);
@@ -546,38 +395,50 @@ mod tests {
     }
 
     #[test]
-    fn take_kept_before_upgrade_reads_where_it_stood() {
+    fn pending_moves_skips_unreadable_journal_row() {
         let clock = Arc::new(FixedClock::at(T0));
         let store = store(&clock);
-        let entry = ritornel_contract::QueueEntryId::from(id(22));
-        let rows = [
-            (
-                2,
-                format!(
-                    r#"{{"type":"taken","snapshot":{{"entryId":"{}","queueRevision":3}}}}"#,
-                    id(22)
-                ),
-            ),
-            (
-                3,
-                format!(
-                    r#"{{"type":"taken","snapshot":{{"entryId":"{entry}","queueRevision":4}}}}"#
-                ),
-            ),
-        ];
+        let pending = PendingMove {
+            movement: PlaybackMoveParams {
+                command_id: id(1).into(),
+                from: id(20).into(),
+                to: id(21).into(),
+                entry_id: id(22).into(),
+            },
+            attempt: id(10),
+            created_at_ms: T0,
+        };
+        expect_load(&store, pending).unwrap();
         store
-            .transact(move |tx, _, _| {
-                for (take, value) in rows {
-                    tx.execute(
-                        "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
-                        (format!("handoff.take.{}.{}", id(1), id(take)), value),
-                    )?;
-                }
+            .transact(|tx, _, _| {
+                tx.execute(
+                    "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
+                    (format!("move.{}", id(2)), r#"{"movement":7}"#),
+                )?;
                 Ok(())
             })
             .unwrap();
-        assert_eq!(taken_at(&store, id(1), id(2)).unwrap(), Some((id(22), 3)));
-        assert_eq!(taken_at(&store, id(1), id(3)).unwrap(), Some((id(22), 4)));
-        assert_eq!(taken_at(&store, id(1), id(4)).unwrap(), None);
+        let moves = pending_moves(&store).unwrap();
+        assert_eq!(moves.len(), 1, "the row that does not read is skipped");
+        assert_eq!(Id::from(moves[0].movement.command_id), id(1));
+        assert_eq!((moves[0].attempt, moves[0].created_at_ms), (id(10), T0));
+    }
+
+    #[test]
+    fn taken_treats_unreadable_take_receipt_as_missing() {
+        let clock = Arc::new(FixedClock::at(T0));
+        let store = store(&clock);
+        let take = command(4, "link.handoff.take");
+        let key = take_key(id(20), take.id);
+        store
+            .transact(move |tx, _, _| {
+                tx.execute(
+                    "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
+                    (key, "{not-valid-json"),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(taken(&store, id(20), take).unwrap().is_none());
     }
 }

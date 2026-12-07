@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::database::{Database, Input};
 use crate::{Layout, Result};
 
-const GLOBAL: &str = "scrobbling.held_until_import";
+const HELD: &str = "scrobbling.held_until_import";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,20 +109,15 @@ fn holds(db: &Connection, backup: &Path) -> Result<Option<i64>> {
             None => fallback,
         })
     };
-    let base = earlier(GLOBAL, taken)?;
-    let mut earliest = base;
     let mut insert = db.prepare(
         "INSERT INTO protected_library_setting(key,value_json,rev)
         SELECT ?1,json_object('takenAtMs',?2),coalesce(max(rev),0) FROM library_revision WHERE true
         ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,rev=excluded.rev",
     )?;
     for account in accounts {
-        let key = format!("{GLOBAL}.{}", Id::from_bytes(account));
-        let time = earlier(&key, base)?;
-        insert.execute((&key, time))?;
-        earliest = earliest.min(time);
+        let key = format!("{HELD}.{}", Id::from_bytes(account));
+        insert.execute((&key, earlier(&key, taken)?))?;
     }
-    insert.execute((GLOBAL, earliest))?;
     db.execute(
         "DELETE FROM protected_library_setting WHERE key>='scrobbling.restored.'
         AND key<'scrobbling.restored/'",

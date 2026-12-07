@@ -138,8 +138,7 @@ test_helper! {
 test_helper! {
     /// What an `unknown` delivery waiting to be sent again says. It stays
     /// `unknown`, so that its echo still joins its play should one come back
-    /// first, and is told from the others by this alone: an older build left
-    /// `next_attempt_at_ms` set on an `unknown` row, which says nothing.
+    /// first, and is told from the others by this alone.
     const SEND_AGAIN: &str = "an import found that the service does not have it";
 }
 
@@ -1548,13 +1547,6 @@ impl crate::History<'_> {
     }
 }
 
-test_helper! {
-    /// The legacy global setting key written by older backups before restore
-    /// holds were scoped per account. Retained for reading and expanding older
-    /// backups cleanly on open or release.
-    const HELD_SETTING: &str = "scrobbling.held_until_import";
-}
-
 /// Prefix for account-scoped restore reconciliation holds in
 /// `library_setting`: `scrobbling.held_until_import.<account-public-id>`.
 const HELD_PREFIX: &str = "scrobbling.held_until_import.";
@@ -1601,16 +1593,15 @@ struct RestoredWindowSetting {
 
 fn settings_in<T: serde::de::DeserializeOwned>(
     connection: &Connection,
-    exact: Option<&str>,
     prefix: &str,
     end: &str,
 ) -> Result<Vec<(String, T)>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT key, value_json FROM library_setting
-         WHERE (?1 IS NOT NULL AND key = ?1) OR (key >= ?2 AND key < ?3)
+         WHERE key >= ?1 AND key < ?2
          ORDER BY key",
     )?;
-    let rows = statement.query_map((exact, prefix, end), |row| {
+    let rows = statement.query_map((prefix, end), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     let mut found = Vec::new();
@@ -1648,14 +1639,11 @@ fn upsert_setting<T: serde::Serialize>(
 }
 
 fn held_of(connection: &Connection, account: Id) -> Result<Option<Held>, Error> {
-    if let Some(held) = setting(connection, &held_key(account))? {
-        return Ok(Some(held));
-    }
-    setting(connection, HELD_SETTING)
+    setting(connection, &held_key(account))
 }
 
 fn any_held(connection: &Connection) -> Result<Option<Held>, Error> {
-    let rows = settings_in::<Held>(connection, Some(HELD_SETTING), HELD_PREFIX, HELD_PREFIX_END)?;
+    let rows = settings_in::<Held>(connection, HELD_PREFIX, HELD_PREFIX_END)?;
     let Some(taken_at_ms) = rows.iter().map(|(_, h)| h.taken_at_ms).min() else {
         return Ok(None);
     };
@@ -1671,58 +1659,6 @@ fn any_held(connection: &Connection) -> Result<Option<Held>, Error> {
         taken_at_ms,
         since_ms,
     }))
-}
-
-/// Upserts a per-account hold row at `key`, keeping the earliest `takenAtMs`
-/// and earliest `sinceMs` across any existing row and the incoming values.
-fn upsert_hold(
-    connection: &Connection,
-    key: &str,
-    taken_at_ms: i64,
-    since_ms: Option<i64>,
-    rev: i64,
-) -> Result<(), Error> {
-    let existing: Option<Held> = setting(connection, key)?;
-    let taken_at_ms = existing.map_or(taken_at_ms, |h| h.taken_at_ms.min(taken_at_ms));
-    let since_ms = match (existing.and_then(|h| h.since_ms), since_ms) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-    upsert_setting(
-        connection,
-        key,
-        &Held {
-            taken_at_ms,
-            since_ms,
-        },
-        rev,
-    )
-}
-
-/// Expands a legacy global [`HELD_SETTING`] row into per-account holds for
-/// every `service_account`, preserving the earliest `takenAtMs` and any
-/// `sinceMs`, then deletes the global key.
-fn expand_legacy_hold(write: &crate::library_store::Write<'_>) -> Result<(), Error> {
-    let connection = write.connection();
-    let Some(legacy) = setting::<Held>(connection, HELD_SETTING)? else {
-        return Ok(());
-    };
-    let accounts = service_accounts(connection)?;
-    if accounts.is_empty() {
-        return Ok(());
-    }
-    for account in accounts {
-        upsert_hold(
-            connection,
-            &held_key(account),
-            legacy.taken_at_ms,
-            legacy.since_ms,
-            write.rev(),
-        )?;
-    }
-    connection.execute("DELETE FROM library_setting WHERE key = ?1", [HELD_SETTING])?;
-    Ok(())
 }
 
 /// Writes per-account restore holds into the library at `connection`, a
@@ -1754,15 +1690,11 @@ pub fn hold_sending(connection: &Connection, taken_at_ms: i64) -> Result<bool, E
         [],
         |row| row.get(0),
     )?;
-    let legacy_taken = setting::<Held>(connection, HELD_SETTING)?.map(|h| h.taken_at_ms);
-    let base_taken = legacy_taken.map_or(taken_at_ms, |legacy| legacy.min(taken_at_ms));
-    let mut earliest_taken = base_taken;
     for account in accounts {
         let key = held_key(account);
         let existing_taken = setting::<Held>(connection, &key)?.map(|h| h.taken_at_ms);
         let effective_taken =
-            existing_taken.map_or(base_taken, |existing| existing.min(base_taken));
-        earliest_taken = earliest_taken.min(effective_taken);
+            existing_taken.map_or(taken_at_ms, |existing| existing.min(taken_at_ms));
         // On a fresh backup copy, clear any prior `sinceMs` so the restored
         // server stamps its own start time when opened.
         upsert_setting(
@@ -1776,18 +1708,6 @@ pub fn hold_sending(connection: &Connection, taken_at_ms: i64) -> Result<bool, E
         )?;
     }
     unmark_restored(connection, None, taken_at_ms, rev)?;
-    // Also write the legacy global hold key so older binaries (or a revert)
-    // still hold scrobbling on restore; newer binaries expand and remove it
-    // on first open (`opened_restored` / `release_hold`).
-    upsert_setting(
-        connection,
-        HELD_SETTING,
-        &Held {
-            taken_at_ms: earliest_taken,
-            since_ms: None,
-        },
-        rev,
-    )?;
     // Clear any post-restore window from an earlier restore so a restore of
     // this new backup reconciles cleanly after its own import finishes.
     connection.execute(
@@ -2243,12 +2163,9 @@ fn unmark_restored(
 fn prune_expired_restored_windows(connection: &Connection, now_ms: i64) -> Result<(), Error> {
     let cutoff = now_ms.saturating_sub(SEND_WITHIN_MS);
     let mut del = connection.prepare_cached("DELETE FROM library_setting WHERE key = ?1")?;
-    for (key, parsed) in settings_in::<RestoredWindowSetting>(
-        connection,
-        None,
-        RESTORED_PREFIX,
-        RESTORED_PREFIX_END,
-    )? {
+    for (key, parsed) in
+        settings_in::<RestoredWindowSetting>(connection, RESTORED_PREFIX, RESTORED_PREFIX_END)?
+    {
         if parsed.reconciled_at_ms < cutoff {
             del.execute([&key])?;
         }
@@ -2280,12 +2197,8 @@ pub(crate) fn reconcile_late_listens(
         return Ok(());
     }
     let connection = write.connection();
-    let windows = settings_in::<RestoredWindowSetting>(
-        connection,
-        None,
-        RESTORED_PREFIX,
-        RESTORED_PREFIX_END,
-    )?;
+    let windows =
+        settings_in::<RestoredWindowSetting>(connection, RESTORED_PREFIX, RESTORED_PREFIX_END)?;
     if windows.is_empty() {
         return Ok(());
     }
@@ -2466,23 +2379,20 @@ impl crate::History<'_> {
     }
 
     /// At start: every account held in a library restored from a backup is
-    /// stamped as held from now on, if it was not already (and any legacy
-    /// global hold is expanded to per-account holds).
+    /// stamped as held from now on, if it was not already.
     ///
     /// Returns the hold relevant to this startup: if `active_account` is
     /// `Some`, that account's hold (if still active); if `active_account` is
-    /// `None`, the earliest hold only when this open newly stamped or expanded
-    /// a hold. That keeps dormant holds on unused accounts persisted without
+    /// `None`, the earliest hold only when this open newly stamped a hold.
+    /// That keeps dormant holds on unused accounts persisted without
     /// reporting a restore on every subsequent start.
     pub fn opened_restored(&self, active_account: Option<Id>) -> Result<Option<Held>, Error> {
         let needs_write = self.read(|connection| {
-            let has_legacy_to_expand = setting::<Held>(connection, HELD_SETTING)?.is_some()
-                && !service_accounts(connection)?.is_empty();
-            let has_unstamped =
-                settings_in::<Held>(connection, Some(HELD_SETTING), HELD_PREFIX, HELD_PREFIX_END)?
+            Ok(
+                settings_in::<Held>(connection, HELD_PREFIX, HELD_PREFIX_END)?
                     .into_iter()
-                    .any(|(_, held)| held.since_ms.is_none());
-            Ok(has_legacy_to_expand || has_unstamped)
+                    .any(|(_, held)| held.since_ms.is_none()),
+            )
         })?;
         if needs_write {
             self.write(
@@ -2492,19 +2402,15 @@ impl crate::History<'_> {
                     client: None,
                 },
                 |write| {
-                    expand_legacy_hold(write)?;
                     let connection = write.connection();
                     let mut update = connection.prepare_cached(
                         "UPDATE library_setting SET value_json = ?2, rev = ?3 WHERE key = ?1",
                     )?;
                     let now = write.now_ms();
                     let rev = write.rev();
-                    for (key, mut held) in settings_in::<Held>(
-                        connection,
-                        Some(HELD_SETTING),
-                        HELD_PREFIX,
-                        HELD_PREFIX_END,
-                    )? {
+                    for (key, mut held) in
+                        settings_in::<Held>(connection, HELD_PREFIX, HELD_PREFIX_END)?
+                    {
                         if held.since_ms.is_none() {
                             held.since_ms = Some(now);
                             update.execute((key, serde_json::to_string(&held)?, rev))?;
@@ -2566,7 +2472,6 @@ impl crate::History<'_> {
                 // Never reconcile against plays a rebuild has half derived:
                 // the hold stays until it can.
                 let whole = HistorySnapshotToken::take(write.connection())?;
-                expand_legacy_hold(write)?;
                 let connection = write.connection();
                 let Some(held) = held_of(connection, account)? else {
                     return Ok("0".to_owned());

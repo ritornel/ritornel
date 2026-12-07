@@ -51,7 +51,6 @@ pub use audio::{
 pub use catalog::{
     Catalog, Copy, TrackDisplay, folder_tracks, ranked_copies, release_tracks, track_art,
 };
-use move_store::KeptMovement;
 pub use move_store::{
     PendingMove, accepted_load, begin_move, expect_load, forget_move, move_receipt, pending_moves,
 };

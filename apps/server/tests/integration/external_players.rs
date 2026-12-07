@@ -822,6 +822,8 @@ impl Process {
             .env_remove("RITORNEL_LOG_LEVEL")
             .env_remove("RITORNEL_BACKUP_DIR")
             .env_remove("RITORNEL_NAME")
+            .env_remove("RITORNEL_LASTFM_API_KEY")
+            .env_remove("RITORNEL_LASTFM_API_SECRET")
             .env_remove("SCROBL_API_KEY")
             .env_remove("SCROBL_API_SECRET")
             .stdin(Stdio::null())

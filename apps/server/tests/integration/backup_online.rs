@@ -187,8 +187,8 @@ fn online_backup_succeeds_under_concurrent_writes_without_busy() {
 
         assert!(!backup_path.join("lastfm.env").exists());
         let readme = std::fs::read_to_string(backup_path.join("README.txt")).unwrap();
-        assert!(readme.contains("SCROBL_API_KEY"));
-        assert!(readme.contains("SCROBL_API_SECRET"));
+        assert!(readme.contains("RITORNEL_LASTFM_API_KEY"));
+        assert!(readme.contains("RITORNEL_LASTFM_API_SECRET"));
         assert!(readme.contains("lastfm.env"));
 
         let manifest: Value =

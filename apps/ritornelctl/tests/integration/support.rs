@@ -251,8 +251,8 @@ pub(crate) fn server_binary() -> PathBuf {
 /// A `ritornel-server serve` command on `data_dir` and a system-picked port,
 /// clearing ambient settings and credentials (`RITORNEL_DATA_DIR`,
 /// `RITORNEL_LISTEN`, `RITORNEL_LOG_LEVEL`, `RITORNEL_BACKUP_DIR`,
-/// `RITORNEL_NAME`, `RITORNEL_CACHE_SIZE`, `RITORNEL_VOLUME_CURVE`,
-/// `SCROBL_API_KEY`, and `SCROBL_API_SECRET`).
+/// `RITORNEL_NAME`, `RITORNEL_CACHE_SIZE`, `RITORNEL_VOLUME_CURVE`, and the
+/// Last.fm API key and secret under both their names).
 pub(crate) fn server_command(data_dir: &Path) -> Command {
     let mut command = Command::new(server_binary());
     command
@@ -267,6 +267,8 @@ pub(crate) fn server_command(data_dir: &Path) -> Command {
         .env_remove("RITORNEL_NAME")
         .env_remove("RITORNEL_CACHE_SIZE")
         .env_remove("RITORNEL_VOLUME_CURVE")
+        .env_remove("RITORNEL_LASTFM_API_KEY")
+        .env_remove("RITORNEL_LASTFM_API_SECRET")
         .env_remove("SCROBL_API_KEY")
         .env_remove("SCROBL_API_SECRET")
         // The machine's own players and cards are no test's.

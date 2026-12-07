@@ -1,7 +1,7 @@
 //! Resident in-RAM catalog state, snapshot hydration, incremental sync, and
 //! post-commit state application.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use ritornel_audio::gain::GainTags;
@@ -13,13 +13,10 @@ use ritornel_domain::library::{
     ArtistKeyKind, Current, ExistingArtistKey, ExistingCredit, ExistingGroup, ExistingRelease,
     Item, Kind, Library, Method, Ref, follow_merge,
 };
-use ritornel_domain::payload::{PAYLOAD_VERSION, Payload, Tag};
-use ritornel_domain::{
-    Claim, EXTRACTOR_VERSION, Facts, NORMALIZER_VERSION, Policy, Scope, Source, extract,
-};
+use ritornel_domain::payload::Payload;
+use ritornel_domain::{Claim, EXTRACTOR_VERSION, Facts, NORMALIZER_VERSION, Policy, extract};
 use ritornel_store::CatalogDurableDelta;
 use rusqlite::{Connection, OptionalExtension};
-use serde::Deserialize;
 
 use super::plan::CommittedPatch;
 use super::{Text, rows, watermarks};
@@ -86,73 +83,12 @@ pub fn facts_upsert(revision_id: i64, claims: &[Claim]) -> Result<FactsUpsert, E
     })
 }
 
-/// Legacy pre-0016 `invent` payload format (`{"invented":true,...}`), preserved
-/// so existing invented libraries hydrate cleanly after migration `0016`.
-#[derive(Deserialize)]
-struct LegacyInventedPayload {
-    invented: bool,
-    #[serde(default)]
-    path: String,
-    #[serde(default)]
-    tags: BTreeMap<String, String>,
-}
-
-fn extract_from_payload(
-    payload_json: &str,
-    duration_ms: Option<i64>,
-) -> Result<(Vec<Claim>, GainTags), Error> {
-    match serde_json::from_str::<Payload>(payload_json) {
-        Ok(payload) => Ok((
-            extract(&payload),
-            crate::replay_gain::from_payload(&payload),
-        )),
-        Err(err) => {
-            if let Ok(legacy) = serde_json::from_str::<LegacyInventedPayload>(payload_json)
-                && legacy.invented
-            {
-                if legacy.path.is_empty() && legacy.tags.is_empty() {
-                    return Ok((Vec::new(), GainTags::default()));
-                }
-                let tags = legacy
-                    .tags
-                    .into_iter()
-                    .filter(|(_, value)| !value.is_empty())
-                    .map(|(key, value)| Tag {
-                        key: key.to_ascii_uppercase(),
-                        block: Some("vorbis".to_owned()),
-                        sub: None,
-                        values: vec![value],
-                        binary_len: None,
-                    })
-                    .collect();
-                let payload = Payload {
-                    v: PAYLOAD_VERSION,
-                    path: legacy.path,
-                    size: 0,
-                    mtime_ms: 0,
-                    container: None,
-                    audio: None,
-                    tags,
-                    pictures: Vec::new(),
-                    folder_images: Vec::new(),
-                    error: None,
-                };
-                let mut claims = extract(&payload);
-                if let Some(ms) = duration_ms.filter(|&ms| ms > 0) {
-                    claims.push(Claim {
-                        identifier: false,
-                        scope: Scope::TrackAppearance,
-                        name: "duration_ms".to_owned(),
-                        value: ms.to_string(),
-                        ordinal: 0,
-                        source: Source::FileTags,
-                    });
-                }
-                return Ok((claims, crate::replay_gain::from_payload(&payload)));
-            }
-            Err(err.into())
-        }
-    }
+fn extract_from_payload(payload_json: &str) -> Result<(Vec<Claim>, GainTags), Error> {
+    let payload: Payload = serde_json::from_str(payload_json)?;
+    Ok((
+        extract(&payload),
+        crate::replay_gain::from_payload(&payload),
+    ))
 }
 
 /// Reads extracted claims for `revision_id` from `source_item_facts`, falling
@@ -169,21 +105,19 @@ pub fn claims_for_revision(connection: &Connection, revision_id: i64) -> Result<
     {
         return Ok(serde_json::from_str(json)?);
     }
-    let payload: Option<(String, Option<i64>)> = connection
+    let payload: Option<String> = connection
         .prepare_cached(
-            "SELECT CAST(zstd_decompress(sr.payload_zstd) AS TEXT), aa.duration_ms
-             FROM source_item_revision sr
-             LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-             WHERE sr.id = ?1",
+            "SELECT CAST(zstd_decompress(payload_zstd) AS TEXT)
+             FROM source_item_revision WHERE id = ?1",
         )?
-        .query_row([revision_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row([revision_id], |row| row.get(0))
         .optional()?;
     match payload {
-        Some((json, _)) if json.trim() == "{}" => match cached {
+        Some(json) if json.trim() == "{}" => match cached {
             Some((_, saved)) => Ok(serde_json::from_str(&saved)?),
             None => Ok(Vec::new()),
         },
-        Some((json, duration_ms)) => Ok(extract_from_payload(&json, duration_ms)?.0),
+        Some(json) => Ok(extract_from_payload(&json)?.0),
         None => Ok(Vec::new()),
     }
 }
@@ -236,7 +170,7 @@ fn load_items(
 ) -> Result<Vec<Item>, Error> {
     let mut item_stmt = connection.prepare_cached(
         "SELECT si.id, si.source_instance_id, si.provider_key, si.current_revision_id,
-                sr.audio_asset_id, coalesce(aa.lossless, 0), aa.duration_ms,
+                sr.audio_asset_id, coalesce(aa.lossless, 0),
                 si.retired_at_ms IS NOT NULL, si.first_seen_at_ms
          FROM source_item si
          LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
@@ -253,9 +187,8 @@ fn load_items(
                 row.get::<_, Option<i64>>(3)?,
                 row.get::<_, Option<i64>>(4)?.map(AudioAssetKey::from_raw),
                 row.get::<_, bool>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-                row.get::<_, bool>(7)?,
-                row.get::<_, i64>(8)?,
+                row.get::<_, bool>(6)?,
+                row.get::<_, i64>(7)?,
             ))
         })?
         .collect::<Result<_, _>>()?;
@@ -302,9 +235,7 @@ fn load_items(
                      FROM source_item_revision WHERE id = ?1",
     )?;
     let mut items = Vec::with_capacity(raw_items.len());
-    for (id, source, path, rev_id, audio, lossless, duration_ms, retired, first_seen_ms) in
-        raw_items
-    {
+    for (id, source, path, rev_id, audio, lossless, retired, first_seen_ms) in raw_items {
         let facts = match rev_id {
             Some(rev_id) => {
                 let cached = match cached_facts {
@@ -329,7 +260,7 @@ fn load_items(
                         };
                         (claims, None)
                     } else {
-                        let (claims, gain) = extract_from_payload(&json, duration_ms)?;
+                        let (claims, gain) = extract_from_payload(&json)?;
                         (claims, Some(gain))
                     };
                     let mut upsert = facts_upsert(rev_id, &claims)?;

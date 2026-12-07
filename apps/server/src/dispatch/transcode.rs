@@ -1,13 +1,13 @@
 //! Hub-local transcode jobs and the cache served to linked clients.
 
-use super::calls::{ENCODE_JOB, KeptItem, PRUNE_JOB, transcode_replay};
+use super::calls::{ENCODE_JOB, PRUNE_JOB, transcode_replay};
 use super::settings::set_by;
 use super::{Core, Stores};
 use crate::session::Session;
 use ritornel_contract::methods::{Method, TranscodeRun};
 use ritornel_contract::transcode::{
-    EncoderCapability, JobStarted, TranscodeBlocked, TranscodeOutcome, TranscodeParams,
-    TranscodeRunParams, TranscodeStatus,
+    EncoderCapability, JobStarted, TranscodeBlocked, TranscodeItem, TranscodeOutcome,
+    TranscodeParams, TranscodeRunParams, TranscodeStatus,
 };
 use ritornel_contract::{ErrorCode, Id, RpcError, Setting};
 use ritornel_engine::{
@@ -263,8 +263,8 @@ impl Core {
                 .appearances
                 .into_iter()
                 .zip(outcomes.into_iter().flatten())
-                .map(|(appearance_id, outcome)| KeptItem {
-                    appearance_id,
+                .map(|(appearance_id, outcome)| TranscodeItem {
+                    track_id: appearance_id.into(),
                     outcome,
                 })
                 .collect();

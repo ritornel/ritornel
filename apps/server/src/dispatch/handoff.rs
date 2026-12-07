@@ -343,14 +343,8 @@ impl Core {
     fn unaccepted_age_ms(&self, pending: &PendingMove) -> i64 {
         let mut seen = lock(&self.moves.seen);
         let (first_seen, initial_age_ms) = *seen.entry(pending.attempt).or_insert_with(|| {
-            let prior_age = if pending.created_at_ms > 0 {
-                self.started_at_ms
-                    .saturating_sub(pending.created_at_ms)
-                    .max(0)
-            } else {
-                0
-            };
-            (self.started_at, prior_age)
+            let prior_age = self.started_at_ms.saturating_sub(pending.created_at_ms);
+            (self.started_at, prior_age.max(0))
         });
         let elapsed_ms = i64::try_from(first_seen.elapsed().as_millis()).unwrap_or(i64::MAX);
         initial_age_ms.saturating_add(elapsed_ms)

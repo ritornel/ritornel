@@ -72,10 +72,6 @@ pub struct Run {
     /// `config.toml`. `server.settings` reports it. A value given here with
     /// no origin, as by a test, is reported as the default.
     pub origins: crate::Origins,
-    /// The name an older build took from the computer, where that differs
-    /// from `computer_name` (`COMPUTERNAME` on Windows): a server still
-    /// carrying it takes `computer_name`.
-    pub legacy_name: Option<String>,
     /// Whether this run asks the system to keep the machine awake when its
     /// wake setting says to. `serve` does. A server in a test does not, so
     /// that a test neither changes the machine's power settings nor starts

@@ -4867,7 +4867,7 @@ fn equal_second_distinct_listens_pair_echoes_one_to_one_without_duplicates() {
 }
 
 #[test]
-fn restore_holds_are_isolated_per_account_and_expand_legacy_global_hold() {
+fn restore_holds_are_isolated_per_account() {
     let at = library();
     let first = at
         .library
@@ -4899,32 +4899,9 @@ fn restore_holds_are_isolated_per_account_and_expand_legacy_global_hold() {
         2
     );
 
-    // Seed a legacy global hold row from an older backup.
+    // A backup's copy holds every account.
     let backup_at = at.clock.now_ms();
-    at.library
-        .write(
-            WriteRequest {
-                method: "test.legacy_hold",
-                command: None,
-                client: None,
-            },
-            move |write| {
-                write.connection().execute(
-                    "INSERT INTO library_setting (key, value_json, rev)
-                     VALUES ('scrobbling.held_until_import', json_object('takenAtMs', ?1), ?2)",
-                    (backup_at, write.rev()),
-                )?;
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-    assert!(
-        at.library
-            .history()
-            .held_for_import(first)
-            .unwrap()
-            .is_some()
-    );
+    hold(&at, backup_at);
     assert!(
         at.library
             .history()
@@ -4933,7 +4910,7 @@ fn restore_holds_are_isolated_per_account_and_expand_legacy_global_hold() {
             .is_some()
     );
 
-    // Opening the restored library expands the legacy key into per-account holds.
+    // Opening the restored library stamps each account's hold.
     let opened = at
         .library
         .history()
@@ -4942,10 +4919,6 @@ fn restore_holds_are_isolated_per_account_and_expand_legacy_global_hold() {
         .unwrap();
     assert_eq!(opened.taken_at_ms, backup_at);
     assert!(opened.since_ms.is_some());
-    assert_eq!(
-        at.count("SELECT count(*) FROM library_setting WHERE key = 'scrobbling.held_until_import'"),
-        0
-    );
 
     // Both accounts are held back initially.
     assert!(

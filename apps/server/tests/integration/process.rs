@@ -42,6 +42,8 @@ fn serve(data_dir: &Path, extra: &[&str]) -> Command {
         .env_remove("RITORNEL_NAME")
         .env_remove("RITORNEL_VOLUME_CURVE")
         // Never the API key and secret of whoever runs the tests.
+        .env_remove("RITORNEL_LASTFM_API_KEY")
+        .env_remove("RITORNEL_LASTFM_API_SECRET")
         .env_remove("SCROBL_API_KEY")
         .env_remove("SCROBL_API_SECRET")
         .stdin(Stdio::piped())
