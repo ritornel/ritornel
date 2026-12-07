@@ -123,7 +123,9 @@ impl Core {
 
 #[cfg(feature = "lastfm")]
 mod enabled {
-    use ritornel_contract::methods::{LastfmSetScrobbling, LastfmSignOut, LastfmSync, Method};
+    use ritornel_contract::methods::{
+        LastfmSetScrobbling, LastfmSignInFinish, LastfmSignOut, LastfmSync, Method,
+    };
     use ritornel_contract::{
         DeliveryCount, DoubtfulTrack, ErrorCode, ImportSchedule, LastImport, NearlyMatched,
         Receipt, ReceiptStatus,
@@ -131,6 +133,7 @@ mod enabled {
     use ritornel_engine::{Command, LibraryStore, NewJob, ServiceSession, SettingChange};
 
     use super::*;
+    use crate::backup::Backups;
     use crate::dispatch::calls::job_for;
     use crate::dispatch::fingerprint;
     use crate::dispatch::playback::refused;
@@ -488,13 +491,38 @@ mod enabled {
             params: SignInFinishParams,
         ) -> Result<SignInFinished, RpcError> {
             let lastfm = self.lastfm_or_refuse()?;
-            self.blocking_stores(|_, _| Ok(())).await?;
+            let command = Command {
+                id: params.command_id.into(),
+                fingerprint: fingerprint::<LastfmSignInFinish>(&params)?,
+            };
+            // A sign-in this command finished, before a restart too, is
+            // answered as it was, and nothing is signed in again.
+            let kept = self
+                .blocking_stores(move |_, stores| {
+                    stores.server().stored_receipt(command).map_err(refused)
+                })
+                .await?;
+            if let Some(kept) = kept {
+                let account = serde_json::from_str(&kept).map_err(|error| {
+                    RpcError::new(
+                        ErrorCode::Internal,
+                        format!("the stored result of {}: {error}", LastfmSignInFinish::NAME),
+                    )
+                })?;
+                return Ok(SignInFinished {
+                    receipt: receipt(params.command_id, ReceiptStatus::Done),
+                    account: Some(account),
+                });
+            }
             let client = session.client();
             let account = lastfm
                 .finish_sign_in(params.service_auth_id.into(), |account| async move {
-                    self.blocking_stores(move |_, stores| {
+                    self.blocking_stores(move |core, stores| {
+                        // The account in `library.db` and the session in
+                        // `server.db`: a backup waits for both.
+                        let _both = core.backups().map(Backups::writing_both);
                         Self::library(stores, |library| {
-                            keep_session(stores.server(), library, &account, client)
+                            keep_session(stores.server(), library, &account, client, command)
                                 .map_err(refused)
                         })
                     })
@@ -750,12 +778,24 @@ mod tests {
         let scratch = Scratch::new();
         let dir = configure_dir(DataDir::prepare(scratch.path().join("data")).unwrap());
         let store = ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap();
+        let core = core_on(clock, &dir, Arc::new(store), base_url);
+        (core, scratch)
+    }
+
+    /// A server on `store`, as it starts: with Last.fm set up, nothing in
+    /// memory, and no library open.
+    fn core_on(
+        clock: &Arc<SetClock>,
+        dir: &DataDir,
+        store: Arc<ServerStore>,
+        base_url: String,
+    ) -> Arc<Core> {
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
-        let core = Core::new(
+        Core::new(
             Stores::new(store, None),
             &identity,
-            &dir,
+            dir,
             verifier,
             clock.clone(),
             Arc::new(OsEntropy),
@@ -770,11 +810,11 @@ mod tests {
                     },
                     dir.root(),
                 )),
+                backups: Some(crate::backup::Backups::new(None)),
                 ..Default::default()
             },
         )
-        .unwrap();
-        (core, scratch)
+        .unwrap()
     }
 
     async fn call_async(
@@ -1871,6 +1911,103 @@ mod tests {
             call_async(&core, &cli, "lastfm.signInFinish", stale).await,
             Err(ErrorCode::NotFound)
         );
+    }
+
+    #[tokio::test]
+    async fn sign_in_finish_waits_for_a_backup() {
+        use ritornel_lastfm::fake::FakeLastfm;
+        let fake = FakeLastfm::start("someone", Vec::new());
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, _scratch) = server_at(&clock, fake.base_url());
+        let cli = hello(&core, "cli");
+        call(&core, &cli, "library.create", key(0xc0)).unwrap();
+        let started = call_async(&core, &cli, "lastfm.signInStart", json!({}))
+            .await
+            .unwrap();
+        let mut finish = key(0x31);
+        finish["serviceAuthId"] = started["serviceAuthId"].clone();
+        // A backup is taken, on a thread of its own, until it is let go.
+        let (taken, taking) = std::sync::mpsc::channel();
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        let backup = std::thread::spawn({
+            let core = Arc::clone(&core);
+            move || {
+                let _alone = core.backups().unwrap().alone();
+                taken.send(()).unwrap();
+                going.recv().unwrap();
+            }
+        });
+        taking.recv().unwrap();
+        let mut finishing = tokio::spawn({
+            let (core, cli) = (Arc::clone(&core), Arc::clone(&cli));
+            async move { call_async(&core, &cli, "lastfm.signInFinish", finish).await }
+        });
+        // Given time to, the account and its session are not kept while a
+        // backup is taken. The wait proves only that, and is far longer
+        // than keeping them takes.
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut finishing);
+        let early = early.await;
+        go.send(()).unwrap();
+        backup.join().unwrap();
+        assert!(
+            early.is_err(),
+            "a sign-in was kept while a backup was taken"
+        );
+        let done = finishing.await.unwrap().unwrap();
+        assert_eq!(done["account"], "someone");
+    }
+
+    #[tokio::test]
+    async fn sign_in_finish_replays_its_receipt_after_a_restart() {
+        use ritornel_lastfm::fake::FakeLastfm;
+        let fake = FakeLastfm::start("someone", Vec::new());
+        let clock = Arc::new(SetClock::at(T0));
+        let scratch = Scratch::new();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let store =
+            Arc::new(ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap());
+        let core = core_on(&clock, &dir, Arc::clone(&store), fake.base_url());
+        let cli = hello(&core, "cli");
+        call(&core, &cli, "library.create", key(0xc0)).unwrap();
+        let finish = async |core: &Arc<Core>, cli: &Arc<Session>| {
+            let started = call_async(core, cli, "lastfm.signInStart", json!({}))
+                .await
+                .unwrap();
+            let mut finish = key(0x31);
+            finish["serviceAuthId"] = started["serviceAuthId"].clone();
+            (
+                call_async(core, cli, "lastfm.signInFinish", finish.clone()).await,
+                finish,
+            )
+        };
+        let (done, finished) = finish(&core, &cli).await;
+        assert_eq!(done.unwrap()["account"], "someone");
+        let exchanged = || {
+            fake.seen()
+                .into_iter()
+                .filter(|seen| seen.method.eq_ignore_ascii_case("auth.getSession"))
+                .count()
+        };
+        assert_eq!(exchanged(), 1);
+        // Its key again, for another sign-in, is refused, and signs nothing
+        // in.
+        let (other, _) = finish(&core, &cli).await;
+        assert_eq!(other, Err(ErrorCode::IdempotencyMismatch));
+        assert_eq!(exchanged(), 1);
+        // Sent again to the server started again, it is answered as it was.
+        let restarted = core_on(&clock, &dir, store, fake.base_url());
+        let cli = hello(&restarted, "cli");
+        let again = call_async(&restarted, &cli, "lastfm.signInFinish", finished).await;
+        assert_eq!(again.unwrap(), done_as("someone"));
+        assert_eq!(exchanged(), 1);
+    }
+
+    fn done_as(account: &str) -> Value {
+        json!({
+            "commandId": CommandId::from(ritornel_contract::Id::from_bytes([0x31; 16])),
+            "status": "done",
+            "account": account,
+        })
     }
 
     #[tokio::test]

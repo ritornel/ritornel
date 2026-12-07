@@ -29,6 +29,7 @@ use tracing::{error, info, warn};
 
 use super::{Core, Stores, failed, fingerprint, lock};
 use crate::Error;
+use crate::backup::Backups;
 use crate::link::{self, INVITE_LIFE, Peer};
 use crate::session::{Session, SessionGrant};
 use crate::uplink::Uplink;
@@ -278,6 +279,9 @@ impl Core {
             return;
         }
         let _one_at_a_time = lock(&self.naming);
+        // Its name is kept in `server.db` and in `library.db`: a backup
+        // waits for both.
+        let _both = self.backups().map(Backups::writing_both);
         let relabelled = stores
             .server
             .relabel_link_session(peer, &name)
@@ -480,6 +484,9 @@ impl Core {
         let stores = stores
             .as_ref()
             .ok_or_else(|| refused(503, "the server is stopping"))?;
+        // The satellite is registered in `library.db` and its session kept
+        // in `server.db`: a backup waits for both.
+        let _both = self.backups().map(Backups::writing_both);
         let library = stores
             .library
             .read()

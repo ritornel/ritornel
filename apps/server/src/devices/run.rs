@@ -862,6 +862,8 @@ impl<'a> Run<'a> {
             .identities
             .first()
             .and_then(|identity| identity.root);
+        // The epoch in the library and the folder bound by its root here are
+        // written under one hold, so no backup holds one without the other.
         let begun = self
             .core
             .writing_both(|server, library| -> Result<_, Error> {
@@ -873,18 +875,18 @@ impl<'a> Run<'a> {
                     server.expect_sync_root(self.device.id, held, root)?;
                 }
                 let epoch = library.begin_sync_epoch(self.run, beyond, root)?;
-                Ok((root, epoch))
+                if !self.core.synced().at(RunPoint::EpochBegun) {
+                    return Ok(None);
+                }
+                if let Some(volume) = here.as_ref().and_then(|here| here.volume()) {
+                    server.bind_sync_root(root, &volume.root)?;
+                }
+                Ok(Some((root, epoch)))
             });
-        let (root, epoch) = begun.ok_or(Ended::CutOff)??;
+        let (root, epoch) = begun.ok_or(Ended::CutOff)??.ok_or(Ended::Crashed)?;
         self.core
             .synced()
             .changed(self.device, &[DeviceChange::State, DeviceChange::Music]);
-        self.at(RunPoint::EpochBegun)?;
-        if let Some(here) = here
-            && let Some(volume) = here.volume()
-        {
-            self.library(|server, _| server.bind_sync_root(root, &volume.root))?;
-        }
         let authority = Authority {
             inventory: read.inventory,
             root,

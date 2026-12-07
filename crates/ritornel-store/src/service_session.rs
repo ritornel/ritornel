@@ -129,6 +129,35 @@ pub(crate) fn remove_session(connection: &Connection, service: &str) -> Result<b
     Ok(connection.execute("DELETE FROM service_session WHERE service = ?1", [service])? > 0)
 }
 
+/// Keeps the session at `service`, in place of any before it.
+fn save_session(
+    connection: &Connection,
+    now_ms: i64,
+    service: &str,
+    account: Id,
+    name: &str,
+    key: &str,
+    subscriber: bool,
+) -> Result<(), Error> {
+    connection.execute(
+        "INSERT INTO service_session
+           (service, service_account_uuid, account_name, secret_session_key, subscriber,
+            signed_in_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (service) DO UPDATE SET
+           service_account_uuid = excluded.service_account_uuid,
+           account_name = excluded.account_name,
+           secret_session_key = excluded.secret_session_key,
+           subscriber = excluded.subscriber,
+           signed_in_at_ms = excluded.signed_in_at_ms,
+           scrobble_from_ms = CASE WHEN service_account_uuid = excluded.service_account_uuid
+                                   THEN scrobble_from_ms END,
+           sign_in_again = 0",
+        rusqlite::params![service, account.as_bytes(), name, key, subscriber, now_ms],
+    )?;
+    Ok(())
+}
+
 /// Turns scrobbling to `service` on from `now_ms`, unless it is on, bound to
 /// the place it is turned on in, or off and bound to none. Whether there is
 /// a session to turn it on or off for.
@@ -240,22 +269,54 @@ impl ServerStore {
             key.expose().to_owned(),
         );
         self.transact(move |transaction, now_ms, _| {
-            transaction.execute(
-                "INSERT INTO service_session
-                   (service, service_account_uuid, account_name, secret_session_key, subscriber, signed_in_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (service) DO UPDATE SET
-                   service_account_uuid = excluded.service_account_uuid,
-                   account_name = excluded.account_name,
-                   secret_session_key = excluded.secret_session_key,
-                   subscriber = excluded.subscriber,
-                   signed_in_at_ms = excluded.signed_in_at_ms,
-                   scrobble_from_ms = CASE WHEN service_account_uuid = excluded.service_account_uuid
-                                           THEN scrobble_from_ms END,
-                   sign_in_again = 0",
-                rusqlite::params![service, account.as_bytes(), name, key, subscriber, now_ms],
+            save_session(
+                transaction,
+                now_ms,
+                &service,
+                account,
+                &name,
+                &key,
+                subscriber,
+            )
+        })
+    }
+
+    /// As [`Self::save_service_session`], once for the command that finished
+    /// signing in, and the call it was (`once`): its receipt, the account's
+    /// name as JSON, is written with the session. The same command again,
+    /// after a restart too, writes nothing, and the same ID with other params
+    /// is refused as [`Error::CommandMismatch`]; [`Self::stored_receipt`]
+    /// reads the receipt.
+    pub fn save_service_session_once(
+        &self,
+        once: (crate::Command, &'static str),
+        service: &str,
+        account: Id,
+        account_name: &str,
+        key: &ServiceKey,
+        subscriber: bool,
+    ) -> Result<(), Error> {
+        let (service, name, key) = (
+            service.to_owned(),
+            account_name.to_owned(),
+            key.expose().to_owned(),
+        );
+        let result = serde_json::to_string(&name)?;
+        let (command, method) = once;
+        self.transact(move |transaction, now_ms, _| {
+            if crate::jobs::receipt(transaction, &command)?.is_some() {
+                return Ok(());
+            }
+            save_session(
+                transaction,
+                now_ms,
+                &service,
+                account,
+                &name,
+                &key,
+                subscriber,
             )?;
-            Ok(())
+            crate::jobs::record_receipt(transaction, &command, method, &result, now_ms)
         })
     }
 

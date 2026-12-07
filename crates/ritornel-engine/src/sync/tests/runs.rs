@@ -602,7 +602,11 @@ fn marker_read_before_run_ends_leaves_its_outcome() {
                 .unwrap();
         });
         held.recv().unwrap();
-        scope.spawn(move || looked.send(library.sync_marker(target, Some(text))).unwrap());
+        scope.spawn(move || {
+            looked
+                .send(library.sync_marker(target, Some(text)))
+                .unwrap()
+        });
         // Given time to, the look reads the run as it was before it ended,
         // and then waits for the write. The wait proves only that it cannot
         // finish while the run is ending.

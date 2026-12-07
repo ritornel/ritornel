@@ -9,7 +9,7 @@ use ritornel_engine::EXPORT_VERSION;
 use tracing::{info, warn};
 
 use super::{Core, Stores};
-use crate::backup::{publish, reserve_named, stamp};
+use crate::backup::{is_inside, publish, reserve_named, stamp};
 use crate::platform::close_to_others;
 
 impl Core {
@@ -37,6 +37,17 @@ impl Core {
                 format!("{} is not a folder that is there", folder.display()),
             )
             .with_detail("reason", "export_folder_missing"));
+        }
+        // Never inside the data directory, where no backup is written
+        // either: the record would be lost with the databases it was read
+        // from.
+        if is_inside(folder, self.dir.root()) {
+            return Err(RpcError::new(
+                ErrorCode::Invalid,
+                format!("{} is inside the data directory", folder.display()),
+            )
+            .with_detail("field", "folder")
+            .with_detail("reason", "export_folder_inside"));
         }
         let at_ms = self.clock.now_ms();
         Self::library(stores, |library| {

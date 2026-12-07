@@ -159,7 +159,7 @@ pub enum RunPoint {
     /// cannot.
     Spawning,
     /// After a new epoch was begun in the library, before this machine binds
-    /// a folder by its root.
+    /// a folder by its root. A backup waits while a test holds it here.
     EpochBegun,
     /// Before the device is asked for an action, after it was written down.
     BeforeAction(u64),

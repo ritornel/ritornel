@@ -2600,6 +2600,15 @@ impl Core {
             }),
             client: session.client(),
         };
+        // A new library is written to `library.db` and then claimed in
+        // `server.db`: a backup waits for both. That is taken before the
+        // library, as every call that writes both takes the two, and only
+        // while there is none: once made, a library is there until the
+        // server stops, and a call sent again is not held up by a backup.
+        let creating = stores.library_read().is_none();
+        let _both = creating
+            .then(|| self.backups().map(crate::backup::Backups::writing_both))
+            .flatten();
         let mut library = stores
             .library
             .write()
@@ -2996,6 +3005,137 @@ mod tests {
             drop(backup);
             waits.join().unwrap();
         }
+    }
+
+    /// Runs `work` while a backup is taken, and answers what it did: it
+    /// writes both databases, so it waits for the backup.
+    fn waiting_for_a_backup<T: Send + 'static>(
+        core: &Core,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let backup = core.backups().unwrap().alone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(work()).unwrap());
+        // Given time to, it does not finish while the backup is taken. The
+        // wait proves only that, and is far longer than the write takes.
+        let early = finished.recv_timeout(std::time::Duration::from_millis(500));
+        drop(backup);
+        assert!(early.is_err(), "a write to both databases beat a backup");
+        finished.recv().unwrap()
+    }
+
+    fn backed_up() -> (Arc<Core>, crate::testing::Scratch, Arc<Session>) {
+        let (core, scratch) = crate::testing::core_with(CoreServices {
+            backups: Some(crate::backup::Backups::new(None)),
+            ..Default::default()
+        });
+        let session = greeted(&core, SessionGrant::OWNER);
+        (core, scratch, session)
+    }
+
+    #[test]
+    fn library_create_waits_for_a_backup() {
+        let (core, _scratch, session) = backed_up();
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([9; 16])) });
+        let worker = Arc::clone(&core);
+        waiting_for_a_backup(&core, move || {
+            call(&worker, &session, "library.create", Some(create))
+        })
+        .unwrap();
+        let claimed = core.with_stores(|stores| stores.server().identity().unwrap().unwrap());
+        assert_eq!(claimed.unwrap().role, ritornel_engine::Role::Hub);
+    }
+
+    /// A satellite's request to join through an invite `core` made.
+    fn link_request(core: &Core, session: &Session, seed: u8) -> ritornel_contract::LinkRequest {
+        use ritornel_contract::{SecretString, hex, link_request_proof};
+        let routes = json!({ "routes": ["127.0.0.1:4747"] });
+        let invited = call(core, session, "link.invite", Some(routes)).unwrap();
+        let link = ritornel_contract::InviteLink::parse(invited["link"].as_str().unwrap()).unwrap();
+        let server_id = Id::from_bytes([seed; 16]);
+        let signer = ritornel_engine::Signer::from_seed([seed; 32]);
+        ritornel_contract::LinkRequest {
+            secret: SecretString::new(hex::encode(&link.secret)),
+            server_id: server_id.into(),
+            name: format!("sat-{seed}"),
+            public_key: hex::encode(&signer.public_key()),
+            proof: hex::encode(&signer.sign(&link_request_proof(
+                link.hub.into(),
+                server_id,
+                CONTRACT_VERSION,
+                MIN_CONTRACT_VERSION,
+                &link.secret,
+            ))),
+            contract_version: CONTRACT_VERSION,
+            min_contract_version: MIN_CONTRACT_VERSION,
+        }
+    }
+
+    #[test]
+    fn link_grant_waits_for_a_backup() {
+        let (core, _scratch, session) = backed_up();
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([9; 16])) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+        let asked = link_request(&core, &session, 7);
+        let worker = Arc::clone(&core);
+        assert!(waiting_for_a_backup(&core, move || worker
+            .grant_link(&asked)
+            .is_ok()));
+        let peer = Id::from_bytes([7; 16]);
+        let named = core.with_library(|_, library| library.server_name(peer).unwrap());
+        assert_eq!(named.flatten().as_deref(), Some("sat-7"));
+    }
+
+    #[test]
+    fn satellite_renaming_waits_for_a_backup() {
+        let (core, _scratch, session) = backed_up();
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([9; 16])) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+        core.grant_link(&link_request(&core, &session, 7)).unwrap();
+        let peer = Id::from_bytes([7; 16]);
+        let worker = Arc::clone(&core);
+        waiting_for_a_backup(&core, move || {
+            worker.with_stores(|stores| worker.satellite_named(stores, &session, peer, "den"))
+        });
+        let named = core.with_library(|_, library| library.server_name(peer).unwrap());
+        assert_eq!(named.flatten().as_deref(), Some("den"));
+    }
+
+    #[test]
+    fn history_export_refuses_the_data_directory() {
+        let (core, scratch) = crate::testing::core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let create = json!({ "commandId": CommandId::from(Id::from_bytes([9; 16])) });
+        call(&core, &session, "library.create", Some(create)).unwrap();
+        let data = scratch.path().join("data");
+        let within = data.join("records");
+        std::fs::create_dir_all(&within).unwrap();
+        for (key, folder) in [(1_u8, &data), (2, &within)] {
+            let params = json!({
+                "commandId": CommandId::from(Id::from_bytes([key; 16])),
+                "folder": folder.to_str().unwrap(),
+            });
+            let (code, details) = call(&core, &session, "history.export", Some(params))
+                .expect_err("an export into the data directory is refused");
+            assert_eq!(code, ErrorCode::Invalid);
+            assert_eq!(details["reason"], "export_folder_inside");
+            let records = std::fs::read_dir(folder)
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().contains("ritornel-record-")
+                })
+                .count();
+            assert_eq!(records, 0, "{}", folder.display());
+        }
+        // Beside it, the record is written.
+        let beside = scratch.path().join("beside");
+        std::fs::create_dir_all(&beside).unwrap();
+        let params = json!({
+            "commandId": CommandId::from(Id::from_bytes([3; 16])),
+            "folder": beside.to_str().unwrap(),
+        });
+        call(&core, &session, "history.export", Some(params)).unwrap();
     }
 
     #[cfg(feature = "transcode")]

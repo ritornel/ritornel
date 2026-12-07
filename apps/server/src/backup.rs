@@ -22,9 +22,9 @@
 //! while it is taken. The two are copied one after the other, not at one
 //! moment: a listen open in the copy of `server.db` may already be in the
 //! copy of `library.db`, which keeps its own and records the other as a
-//! conflict when the listen is delivered after a restore. A root, written
-//! to `server.db` and then to `library.db` by `sources.add` and
-//! `images.import`, is never half in a backup: those writes hold
+//! conflict when the listen is delivered after a restore. A write to both,
+//! such as a root that `sources.add` writes to `server.db` and then to
+//! `library.db`, is never half in a backup: every such write holds
 //! [`Backups::writing_both`], and a backup waits for them and holds them
 //! off while it copies. The folder is
 //! written under a name that begins with a dot and is renamed once

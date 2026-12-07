@@ -2446,6 +2446,91 @@ async fn a_folder_that_begins_again_is_found_after_a_crash_in_the_middle_of_it()
     .await;
 }
 
+#[tokio::test]
+async fn backup_holds_new_epoch_with_its_folder_bound() {
+    use ritornel_client::contract::BackupParams;
+    use ritornel_client::contract::methods::ServerBackup;
+    bounded(async {
+        let place = tempfile::Builder::new()
+            .prefix("ritornel-devices-backups-")
+            .tempdir()
+            .unwrap();
+        // The run waits where the library has begun its epoch, until the
+        // test lets it go on.
+        let reached = Arc::new(Notify::new());
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        let going = Mutex::new(going);
+        let here = Arc::clone(&reached);
+        let hook = once_at(
+            |point| point == RunPoint::EpochBegun,
+            move || {
+                here.notify_one();
+                going.lock().unwrap().recv().unwrap();
+                true
+            },
+        );
+        let run = Run {
+            backup_dir: Some(place.path().to_owned()),
+            ..Run::default()
+        };
+        let rig = Rig::with(run, Some(hook)).await;
+        let (device, _) = rig.folder("car").await;
+        rig.want_everything(device).await;
+        let started = rig
+            .sync(device, |ask| ask.begin_again = true)
+            .await
+            .unwrap();
+        reached.notified().await;
+        let backer = owner(rig.server.as_ref().unwrap()).await;
+        let mut backing_up = tokio::spawn(async move {
+            loop {
+                let asked = backer
+                    .call::<ServerBackup>(&BackupParams {
+                        command_id: key().into(),
+                    })
+                    .await;
+                match asked.map_err(refusal) {
+                    Ok(done) => break done,
+                    // The library settles what the scan left, and is asked
+                    // again once it has.
+                    Err((_, Some(reason))) if reason == "library_settling" => tick().await,
+                    Err(refused) => panic!("the backup failed: {refused:?}"),
+                }
+            }
+        });
+        // Given time to, the backup does not finish while the epoch is begun
+        // and its folder is not bound. The wait proves only that, and is far
+        // longer than a backup of a small library takes.
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut backing_up).await;
+        go.send(()).unwrap();
+        assert!(
+            early.is_err(),
+            "a backup was taken with an epoch half written"
+        );
+        let made = backing_up.await.unwrap();
+        rig.ended(started.job.job_id.into()).await;
+        // What the library's open epoch names, the backup's server.db binds.
+        let path = PathBuf::from(made.backup.path.unwrap());
+        let read = |file: &str, sql: &str| -> Vec<Vec<u8>> {
+            let connection = rusqlite::Connection::open(path.join(file)).unwrap();
+            let mut statement = connection.prepare(sql).unwrap();
+            let rows = statement.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let epochs = read(
+            "library.db",
+            "SELECT root_uuid FROM device_epoch WHERE ended_at_ms IS NULL",
+        );
+        let bound = read(
+            "server.db",
+            "SELECT root_uuid FROM root WHERE kind = 'sync'",
+        );
+        assert_eq!(epochs.len(), 1);
+        assert_eq!(bound, epochs);
+    })
+    .await;
+}
+
 // ------------------------------------------------------------ what it stands on
 
 #[tokio::test]
