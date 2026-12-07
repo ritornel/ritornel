@@ -329,8 +329,6 @@ impl Backups {
             to_place(dir, place, at_ms, reason, about)?
         };
         if reason == BackupReason::OnDemand
-            && about.server_id.is_some()
-            && about.library_id.is_some()
             && let Err(error) = prune(place, dir.root(), about, DEFAULT_KEEP, Some(&taken.path))
         {
             warn!(%error, "could not prune older backups");
@@ -509,7 +507,9 @@ fn inferred(place: &Path) -> Result<Owner, BackupError> {
 #[serde(rename_all = "camelCase")]
 struct BackupIdentity {
     server_id: Id,
-    library_id: Id,
+    // Require the key: only an explicit null identifies a backup without a library.
+    #[serde(deserialize_with = "Option::deserialize")]
+    library_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1259,7 +1259,7 @@ fn validate_backup_dir(
             });
     if !name_ok
         || !m.identity.is_some_and(|id| {
-            Some(id.server_id) == about.server_id && Some(id.library_id) == about.library_id
+            Some(id.server_id) == about.server_id && id.library_id == about.library_id
         })
         || m.format != "ritornel-backup"
         || m.version != MANIFEST_VERSION
@@ -2889,7 +2889,13 @@ mod tests {
         let other_id = json!(Id::from_bytes([0x99; 16]));
         let mut preserved = Vec::new();
         for field in ["serverId", "libraryId"] {
-            for value in [None, Some(json!(null)), Some(other_id.clone())] {
+            for value in [
+                None,
+                Some(json!(null)),
+                Some(json!("")),
+                Some(json!("not-a-uuid")),
+                Some(other_id.clone()),
+            ] {
                 let name = format!("ritornel-backup-{}-{}", stamp(AT), preserved.len() + 2);
                 let folder = place.join(name);
                 copy_all(&original.path, &folder);
@@ -2913,7 +2919,7 @@ mod tests {
     }
 
     #[test]
-    fn server_without_library_preserves_its_server_only_backup() {
+    fn server_without_library_keeps_its_newest_matching_backups() {
         let scratch = Scratch::new();
         let dir = data(&scratch);
         let place = elsewhere(&scratch);
@@ -2921,13 +2927,49 @@ mod tests {
             server_id: recorded(&dir.server_db(), Database::Server),
             ..About::default()
         };
-        let taken = backup(&dir, &place, about).unwrap();
-        assert_eq!(
-            manifest_of(&taken.path).get("libraryId"),
-            Some(&json!(null))
-        );
-        assert_eq!(prune(&place, dir.root(), about, 0, None).unwrap(), 0);
-        assert!(taken.path.join("server.db").is_file());
+        let oldest = backup(&dir, &place, about).unwrap().path;
+        let manifest = manifest_of(&oldest);
+        assert_eq!(manifest.get("libraryId"), Some(&json!(null)));
+
+        let other_id = json!(Id::from_bytes([0x99; 16]));
+        let mut expected = Vec::new();
+        for (field, value) in [
+            ("serverId", Some(other_id.clone())),
+            ("libraryId", Some(other_id)),
+            ("libraryId", None),
+        ] {
+            let mut other = manifest.clone();
+            if let Some(value) = value {
+                other[field] = value;
+            } else {
+                other.as_object_mut().unwrap().remove(field);
+                let parsed: Manifest = serde_json::from_value(other.clone()).unwrap();
+                assert_eq!(
+                    parsed.identity, None,
+                    "missing libraryId must be ineligible"
+                );
+            }
+            let name = format!("ritornel-backup-{}-{}", stamp(AT), expected.len() + 2);
+            let folder = place.join(name);
+            copy_all(&oldest, &folder);
+            std::fs::write(
+                folder.join("backup.json"),
+                serde_json::to_vec(&other).unwrap(),
+            )
+            .unwrap();
+            expected.push(folder);
+        }
+
+        let backups = Backups::new(Some(place.clone()));
+        for i in 1..=DEFAULT_KEEP {
+            let at = AT + i as i64 * 1_000;
+            let taken = backups
+                .take(&dir, at, BackupReason::OnDemand, about)
+                .unwrap();
+            expected.push(taken.path);
+        }
+        assert!(!oldest.exists());
+        assert_eq!(finished(&place), expected);
     }
 
     #[test]

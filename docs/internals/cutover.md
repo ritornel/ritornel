@@ -27,7 +27,7 @@ On the running `v0.1` hub, before anything is stopped:
 
 Each `v0.2` server starts on a new, empty data directory and writes its backups to a new, empty backup folder that no `v0.1` server has used.
 
-The first line of `ritornel-data-dir.txt` records the canonical path of the data directory that claimed the backup folder. A new hub at a different path is refused the folder (`backup_place_foreign`). A new hub at the same path can write there if it inherits the backup setting. Retention counts only validated on-demand backups with matching `serverId` and `libraryId`. An absent or null value for either ID makes the backup ineligible. Backups from `v0.1` already lack the required `includesDerivedTables`, `canonicalFrom` and `digests` fields. A fresh `config.toml` and a distinct backup folder keep the rollback archive separate. See "Backups and pre-migration snapshots" in `docs/internals/server.md`.
+The first line of `ritornel-data-dir.txt` records the canonical path of the data directory that claimed the backup folder. A new hub at a different path is refused the folder (`backup_place_foreign`). A new hub at the same path can write there if it inherits the backup setting. Retention counts only validated on-demand backups with matching `serverId` and `libraryId`. A missing or null `serverId`, or a missing `libraryId` key, makes the backup ineligible. An explicit `libraryId: null` matches only a server with no local library. Backups from `v0.1` already lack the required `includesDerivedTables`, `canonicalFrom` and `digests` fields. A fresh `config.toml` and a distinct backup folder keep the rollback archive separate. See "Backups and pre-migration snapshots" in `docs/internals/server.md`.
 
 ### Hub binary
 
