@@ -365,12 +365,9 @@ impl Core {
                     self.player_load_tracks(&handles, &slot, session, &p)
                 })
             }
-            Some(MethodId::LinkHandoff) => {
-                super::run::<LinkHandoff>(request.params, |p| {
-                    // The hub that asked waits for the answer, whenever it comes.
-                    self.local_handoff(self.server_id, p, &AtomicBool::new(false))
-                })
-            }
+            Some(MethodId::LinkHandoff) => super::run::<LinkHandoff>(request.params, |p| {
+                self.local_handoff(self.server_id, p, &AtomicBool::new(false))
+            }),
             Some(id @ (MethodId::OpsRuntime | MethodId::OpsLogsCall)) => {
                 if has_field("serverId") {
                     Err(RpcError::new(

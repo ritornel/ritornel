@@ -257,7 +257,9 @@ impl Core {
                 }));
                 let done = match tokio::time::timeout(within, &mut step).await {
                     Ok(done) => done,
-                    // The step began in time, so its answer stands.
+                    // The step began in time, so its answer stands, however
+                    // long it takes. Reported failed, a take could leave the
+                    // source paused with no journal to find it by.
                     Err(_) if decided.swap(true, Ordering::AcqRel) => step.await,
                     Err(_) => return Err(late()),
                 };
