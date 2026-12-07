@@ -1,6 +1,6 @@
 # Linking
 
-Every `ritornel-server` creates a durable cryptographic identity on first start, enforces a single-writer hub boundary on `library.db`, authenticates clients with owner-only session credentials, single-use socket tickets, and session-scoped media tokens, and carries every satellite link over TLS pinned to the hub's identity key. Identity and session storage live in `crates/ritornel-engine/src/{server_store,library_store,secret}.rs`; credential management, library opening, listener limits, tickets, media tokens and link TLS live in `apps/server/src/{credential,library,config,listener,ticket,media,dispatch,tls}.rs`; contract types live in `crates/ritornel-contract/src/{server,ticket}.rs`.
+Every `ritornel-server` creates a durable cryptographic identity on first start, enforces a single-writer hub boundary on `library.db`, authenticates clients with owner-only session credentials, single-use socket tickets, and session-scoped media tokens, and carries every satellite link over TLS pinned to the hub's identity key. Identity and session storage live in `crates/ritornel-store/src/{server_store,library_store,secret}.rs`; credential management, library opening, listener limits, tickets, media tokens and link TLS live in `apps/server/src/{credential,library,config,listener,ticket,media,dispatch,tls}.rs`; contract types live in `crates/ritornel-contract/src/{server,ticket}.rs`.
 
 See [`docs/internals/server.md`](server.md) for the data directory and storage split, [`docs/internals/contract.md`](contract.md) for HTTP routes and origin checks, and [`docs/internals/schema.md`](schema.md) for the `server.db` and `library.db` table definitions.
 
@@ -81,7 +81,7 @@ A hub owns `library.db`. A satellite is another server that plays and records th
 
 ## v0.1 satellite cutover
 
-A satellite's v0.1 `server.db` is not carried to this version. The satellite starts this version on an empty data directory and joins with a new invite (`ritornelctl link join --link-file -`), after `ritornelctl link unlink <satellite>` on the hub ends its old link, once its outbox is empty. To empty it, start the v0.1 server while it is still linked, which closes any listen a stop left open and delivers what waits, then stop it and run its `ritornel-server outbox list --data-dir <its data directory>`, which needs the server stopped. Unless it says `the outbox is empty`, keep the old link and data directory until those listens are delivered. It joins as a new server, so its queue, playback state, client sessions, settings and service sign-ins are not kept.
+A `v0.1` satellite cannot join a `v0.2` hub ("Compatible contract range" above), and its `server.db` is not carried over. Each satellite delivers its outbox to the `v0.1` hub before that hub is archived, then starts `v0.2` on an empty data directory and joins the new hub with a new invite (`ritornelctl link join --link-file -`). It joins as a new server, so its queue, playback state, client sessions, settings and service sign-ins start empty. [`docs/internals/cutover.md`](cutover.md) has the whole order.
 
 ## Decisions
 
