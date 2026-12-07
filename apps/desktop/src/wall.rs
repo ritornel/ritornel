@@ -608,9 +608,17 @@ impl Wall {
         wall
     }
 
+    fn accept_revision(&mut self, revision: u64) {
+        if self.revision != revision {
+            self.revision = revision;
+            self.covers.retry_missing();
+        }
+    }
+
     /// A session began: the covers are loaded through it, and the view is
     /// opened again. Where the wall was is kept.
     fn start(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
+        self.covers.retry_missing();
         let net_holds = net.holds;
         let (wants, mut arrived, loader) = covers::start(Arc::clone(&net));
         self.arrivals = Some(cx.spawn(async move |this, cx| {
@@ -681,6 +689,7 @@ impl Wall {
     /// an open list held through the hub, which went with it, is refreshed,
     /// keeping the row at the top where it is. What failed is asked for again.
     fn resume(&mut self, cx: &mut Context<Self>) {
+        self.covers.retry_missing();
         self.retrying = None;
         self.failures = 0;
         self.pages.retain(|_, page| !matches!(page, Page::Failed));
@@ -1559,7 +1568,7 @@ impl Wall {
                         _ => None,
                     };
                     crate::debug(format_args!("list: refreshed, anchor at {anchor_index:?}"));
-                    wall.revision = page.catalog_revision;
+                    wall.accept_revision(page.catalog_revision);
                     wall.heard_revision = wall.heard_revision.max(max_rev);
                     wall.reveal_at = None;
                     wall.open = true;
@@ -1660,7 +1669,7 @@ impl Wall {
                                 used: 0,
                             },
                         );
-                        wall.revision = page.catalog_revision;
+                        wall.accept_revision(page.catalog_revision);
                         wall.reveal_at = None;
                         wall.open = true;
                         wall.retrying = None;
@@ -1928,7 +1937,11 @@ impl Wall {
                 self.fetch_page(page, cx);
             }
         }
-        let wants = Wants { ids, px };
+        let wants = Wants {
+            ids,
+            px,
+            missing_epoch: self.covers.missing_epoch,
+        };
         if let Some(sender) = &self.wants
             && **sender.borrow() != wants
         {
@@ -3043,6 +3056,7 @@ mod tests {
     /// with an error, as a satellite does whose hub has gone.
     #[derive(Clone, Default)]
     struct Fake {
+        images: Vec<Id>,
         opens: Arc<Mutex<HashMap<String, usize>>>,
         pages: Arc<Mutex<HashMap<String, usize>>>,
         /// Calls received and not yet answered.
@@ -3060,7 +3074,7 @@ mod tests {
     const ROWS: u64 = 1_000;
     const PAGES: usize = ROWS as usize / PAGE;
 
-    fn artists(offset: u64, limit: u64) -> Vec<ArtistRow> {
+    fn artists(offset: u64, limit: u64, images: &[Id]) -> Vec<ArtistRow> {
         (offset..(offset + limit).min(ROWS))
             .map(|index| {
                 let mut id = [0; 16];
@@ -3071,7 +3085,7 @@ mod tests {
                     sort_name: None,
                     album_count: 1,
                     track_count: 1,
-                    image_id: None,
+                    image_id: images.get(index as usize).copied().map(Into::into),
                     portrait: false,
                 }
             })
@@ -3207,7 +3221,7 @@ mod tests {
                     let rev = self.catalog_revision.load(Ordering::SeqCst).max(1);
                     if method == "artists.list" {
                         serde_json::to_value(ritornel_contract::Page {
-                            items: artists(offset, limit),
+                            items: artists(offset, limit, &self.images),
                             total: ROWS,
                             offset,
                             catalog_revision: rev,
@@ -3560,6 +3574,100 @@ mod tests {
             wall.revision == 2 && wall.replacing.is_none()
         });
         assert_eq!(fake.asked_opens("artists.list"), 2);
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn missing_cover_is_fetched_again_after_a_refresh(cx: &mut gpui::TestAppContext) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let art = Id::from_bytes([42; 16]);
+        let good = Id::from_bytes([43; 16]);
+        let fake = Fake {
+            images: vec![art, good],
+            ..Default::default()
+        };
+        let rt = crate::net::rt();
+        let listener = rt
+            .block_on(TcpListener::bind("127.0.0.1:0"))
+            .expect("bind image server");
+        let endpoint = listener.local_addr().expect("image server address");
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let (hold, held) = std::sync::mpsc::channel();
+        let _server = covers::AbortOnDrop::new(rt.spawn(async move {
+            let good_path = format!("/{}/", ritornel_contract::ImageId::from(good));
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut socket = BufReader::new(stream);
+                let mut line = String::new();
+                socket.read_line(&mut line).await?;
+                let good = line.contains(&good_path);
+                line.clear();
+                while socket.read_line(&mut line).await? > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                if good {
+                    hold.send(socket.into_inner()).expect("hold image request");
+                } else {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let response =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
+                    socket.get_mut().write_all(response).await?;
+                }
+            }
+            Ok::<_, std::io::Error>(())
+        }));
+
+        let session = || Net::satellite(fake.client(), true).with_art(endpoint, vec![256]);
+        let (wall, cx) = wall(session(), cx);
+        let missing = |wall: &Wall| wall.covers.missing.contains(&art);
+        until(&wall, &fake, cx, missing);
+        draw(&wall, &fake, 3, cx);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let mut pending = held
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pending cover");
+
+        fake.catalog_revision.store(2, Ordering::SeqCst);
+        wall.update(cx, |wall, cx| wall.heard_library(2, cx));
+        until(&wall, &fake, cx, |wall| {
+            wall.revision == 2 && missing(wall) && requests.load(Ordering::SeqCst) == 2
+        });
+
+        // Finish the original request across the refresh. A replacement request gets no answer.
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image::RgbImage::new(16, 16))
+            .expect("encode cover");
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            jpeg.len()
+        );
+        rt.block_on(async {
+            pending.write_all(header.as_bytes()).await?;
+            pending.write_all(&jpeg).await
+        })
+        .expect("answer original request");
+        until(&wall, &fake, cx, |wall| wall.covers.image(good).is_some());
+
+        // After eviction the same cover decodes from the compressed cache on resume.
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |wall, cx| {
+            wall.covers.drain(None, cx);
+            wall.resume(cx);
+        });
+        until(&wall, &fake, cx, |wall| {
+            wall.covers.image(good).is_some()
+                && missing(wall)
+                && requests.load(Ordering::SeqCst) == 3
+        });
+        assert!(held.try_recv().is_err());
+
+        wall.update(cx, |wall, cx| wall.start(Arc::new(session()), cx));
+        until(&wall, &fake, cx, |wall| {
+            missing(wall) && requests.load(Ordering::SeqCst) == 4
+        });
     }
 
     #[gpui::test]
