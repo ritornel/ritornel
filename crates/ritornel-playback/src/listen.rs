@@ -106,7 +106,9 @@ pub(crate) struct Span {
     /// decided with the span.
     pub(crate) listen: Started,
     /// The listen it carries on, where that is still open as the span
-    /// begins: a seek's.
+    /// begins: a seek's. Named while the span it replaces is not yet heard,
+    /// it is that span's own listen, which stands for whichever listen that
+    /// span turns out to open or carry on: see [`Recorder::listen_of`].
     pub(crate) continues: Option<Id>,
     /// Where in the track it starts.
     pub(crate) from_ms: i64,
@@ -234,7 +236,7 @@ pub(crate) struct Recorder {
     last: Option<(Id, EndReason)>,
     /// The open listen, paused, whose output was closed: the end of the span
     /// playing it leaves it open, for a span that carries it on once the
-    /// output is opened again.
+    /// output is opened again. Named as a span's continues is.
     held: Option<Id>,
     /// A delayed release closes the listen at the pause that handed it off.
     pub(super) handoff_end: Option<(Id, (i64, i64))>,
@@ -292,10 +294,38 @@ impl Recorder {
             })
     }
 
-    /// The output is closed under the open listen, paused: it stays open
-    /// as the span playing it ends.
-    pub(crate) fn hold(&mut self) {
-        self.held = self.open.as_ref().map(|listen| listen.started.listen_id);
+    /// The listen span `span` is heard in: the one open, while `span` plays
+    /// it, or else, while the output has not yet been heard to begin `span`,
+    /// `span`'s own, which stands for whichever listen `span` opens or
+    /// carries on once it has. A seek's span is handed down while the output
+    /// may already have begun the span it replaces, unheard by the recorder.
+    pub(crate) fn listen_of(&self, span: u64) -> Option<Id> {
+        match &self.open {
+            Some(open) if open.live == Some(span) => Some(open.started.listen_id),
+            _ => self.spans.get(&span).map(|spec| spec.listen.listen_id),
+        }
+    }
+
+    /// The output is closed under the listen of span `span`, paused: it
+    /// stays open as the span ends.
+    pub(crate) fn hold(&mut self, span: u64) {
+        self.held = self.listen_of(span);
+    }
+
+    /// A span whose own listen is `own` is heard in `listen`: what named
+    /// `own`, standing for it, names `listen`.
+    fn heard_in(&mut self, own: Id, listen: Id) {
+        if own == listen {
+            return;
+        }
+        for spec in self.spans.values_mut() {
+            if spec.continues == Some(own) {
+                spec.continues = Some(listen);
+            }
+        }
+        if self.held == Some(own) {
+            self.held = Some(listen);
+        }
     }
 
     /// What the held listen records, while one is held.
@@ -368,10 +398,12 @@ impl Recorder {
             return;
         };
         if let Some(open) = &mut self.open {
-            if open.live.is_none() && spec.continues == Some(open.started.listen_id) {
+            let id = open.started.listen_id;
+            if open.live.is_none() && spec.continues == Some(id) {
                 open.live = Some(span);
                 open.folded_count = 0;
-                self.held = None;
+                self.held = self.held.filter(|held| *held != id);
+                self.heard_in(spec.listen.listen_id, id);
                 return;
             }
             // A span begins only once the one before has ended; were one
@@ -406,6 +438,7 @@ impl Recorder {
             // Not its listen's: a span that was never heard.
             return;
         }
+        self.heard_in(spec.listen.listen_id, id);
         // Replaced by a seek, it carries on in the span that continues it.
         let carried = matches!(end, End::Replaced)
             .then(|| {
@@ -416,7 +449,7 @@ impl Recorder {
                     .map(|(_, spec)| spec.from_ms)
             })
             .flatten();
-        if let Some(to) = carried {
+        if let (Some(to), Some(open)) = (carried, &mut self.open) {
             open.seek(to);
             self.changed = true;
             return;
@@ -611,24 +644,31 @@ mod tests {
             let mut in_hand: Option<(u64, u64, bool)> = None;
             let mut listens = 0_u8;
             let mut closed = Vec::new();
-            let register =
-                |recorder: &mut Recorder, span: u64, listens: &mut u8, draws: &mut Draws| {
-                    // A seek carries on the open listen; anything else opens one.
-                    let continues = recorder
-                        .open()
-                        .map(|open| open.started.listen_id)
-                        .filter(|_| draws.below(3) == 0);
-                    *listens += 1;
-                    recorder.register(
-                        span,
-                        Span {
-                            listen: started(*listens),
-                            continues,
-                            from_ms: i64::try_from(draws.below(100_000)).unwrap(),
-                            end: None,
-                        },
-                    );
-                };
+            // A seek in place of span `of` carries on its listen, whether or
+            // not the output has yet been heard to begin it, and anything
+            // else may name the open one: either may instead open its own.
+            let register = |recorder: &mut Recorder,
+                            span: u64,
+                            of: Option<u64>,
+                            listens: &mut u8,
+                            draws: &mut Draws| {
+                let continues = of
+                    .map_or_else(
+                        || recorder.open().map(|open| open.started.listen_id),
+                        |of| recorder.listen_of(of),
+                    )
+                    .filter(|_| draws.below(3) == 0);
+                *listens += 1;
+                recorder.register(
+                    span,
+                    Span {
+                        listen: started(*listens),
+                        continues,
+                        from_ms: i64::try_from(draws.below(100_000)).unwrap(),
+                        end: None,
+                    },
+                );
+            };
             for _ in 0..60 {
                 clock += draws.below(5_000);
                 match draws.below(6) {
@@ -637,7 +677,8 @@ mod tests {
                         // registered before the output says so, as a seek's
                         // span is: one that carries the listen on keeps it.
                         recorder.note(EndReason::Next);
-                        register(&mut recorder, next, &mut listens, &mut draws);
+                        let of = in_hand.map(|(span, ..)| span);
+                        register(&mut recorder, next, of, &mut listens, &mut draws);
                         if let Some((span, frames, _)) = in_hand.take() {
                             say(
                                 &mut recorder,
@@ -673,7 +714,7 @@ mod tests {
                     3 => {
                         // It ends into one queued after it.
                         if let Some((span, frames, _)) = in_hand.take() {
-                            register(&mut recorder, next, &mut listens, &mut draws);
+                            register(&mut recorder, next, None, &mut listens, &mut draws);
                             let end = End::Joined { next };
                             say(
                                 &mut recorder,
@@ -709,7 +750,7 @@ mod tests {
                     }
                     _ => {
                         // One queued and let go before it was reached.
-                        register(&mut recorder, next, &mut listens, &mut draws);
+                        register(&mut recorder, next, None, &mut listens, &mut draws);
                         say(
                             &mut recorder,
                             Event::Ended {
@@ -783,6 +824,111 @@ mod tests {
         assert!(sought > 100, "{sought} listens carried across a seek");
     }
 
+    /// Spans 1 to `spans`, each after the first a seek handed down before
+    /// the output was heard to say anything, as each is named then.
+    fn sought_unheard(spans: u64) -> Recorder {
+        let mut recorder = Recorder::default();
+        for span in 1..=spans {
+            let continues = recorder.listen_of(span - 1);
+            let listen = started(u8::try_from(span).unwrap());
+            let from_ms = i64::try_from(span).unwrap() * 10_000;
+            let end = None;
+            let spec = Span {
+                listen,
+                continues,
+                from_ms,
+                end,
+            };
+            recorder.register(span, spec);
+        }
+        recorder
+    }
+
+    fn time(at: u64) -> (i64, i64) {
+        (i64::try_from(at).unwrap(), i64::try_from(at).unwrap())
+    }
+
+    /// Span `span` ends, a second in if it was heard, for `end`.
+    fn heard(recorder: &mut Recorder, span: u64, began: bool, end: End) {
+        let at = span * 10_000;
+        if began {
+            recorder.fold(&Event::Began { span, at }, &time);
+        }
+        let played = Played::Millis(if began { 1_000 } else { 0 });
+        let at = at + 1_000;
+        recorder.fold(
+            &Event::Ended {
+                span,
+                played,
+                at,
+                end,
+            },
+            &time,
+        );
+    }
+
+    #[test]
+    fn seeks_handed_down_before_any_span_is_heard_carry_one_listen_on() {
+        for heard_mask in 0_u8..8 {
+            let mut recorder = sought_unheard(3);
+            let began = |span: u64| heard_mask & (1 << (span - 1)) != 0;
+            for span in 1..=3 {
+                let end = if span == 3 {
+                    End::Drained
+                } else {
+                    End::Replaced
+                };
+                heard(&mut recorder, span, began(span), end);
+            }
+            let saved = recorder.unsaved(Played::default());
+            let Some(first) = (1..=3).find(|&span| began(span)) else {
+                assert!(saved.is_empty(), "nothing heard, nothing kept");
+                continue;
+            };
+            let [saved] = saved.try_into().unwrap();
+            let first_id = started(u8::try_from(first).unwrap()).listen_id;
+            let ended = saved.ended.unwrap();
+            assert_eq!(
+                (
+                    saved.started.listen_id,
+                    saved.heard.ms_played,
+                    saved.heard.seek_count,
+                    ended.end_reason,
+                ),
+                (
+                    first_id,
+                    1_000 * i64::from(heard_mask.count_ones()),
+                    3 - i64::try_from(first).unwrap(),
+                    EndReason::Finished,
+                ),
+                "spans heard: {heard_mask:03b}"
+            );
+        }
+    }
+
+    #[test]
+    fn seek_handed_down_as_its_track_ran_out_opens_a_listen_of_its_own() {
+        let mut recorder = sought_unheard(3);
+        // Span 1 ran out before the seek took; span 3 then sought within 2.
+        heard(&mut recorder, 1, true, End::Drained);
+        heard(&mut recorder, 2, true, End::Replaced);
+        heard(&mut recorder, 3, true, End::Drained);
+        let [first, second] = recorder.unsaved(Played::default()).try_into().unwrap();
+        let ids = (first.started.listen_id, second.started.listen_id);
+        assert_eq!(ids, (started(1).listen_id, started(2).listen_id));
+        let heard = |saved: &Saved| (saved.heard.ms_played, saved.heard.seek_count);
+        assert_eq!((heard(&first), heard(&second)), ((1_000, 0), (2_000, 1)));
+    }
+
+    #[test]
+    fn listen_held_before_its_span_is_heard_stays_open_as_the_span_ends() {
+        let mut recorder = sought_unheard(1);
+        recorder.hold(1);
+        heard(&mut recorder, 1, true, End::Replaced);
+        let held = recorder.held().map(|held| held.listen_id);
+        assert_eq!(held, Some(started(1).listen_id));
+    }
+
     #[test]
     fn a_listen_held_across_a_closed_output_carries_on_at_the_rate_it_is_opened_again_at() {
         let mut recorder = Recorder::default();
@@ -797,7 +943,7 @@ mod tests {
         recorder.register(1, span(0, None));
         recorder.fold(&Event::Began { span: 1, at: 0 }, &time);
         recorder.paused();
-        recorder.hold();
+        recorder.hold(1);
         let replaced = |span, frames, rate, at| Event::Ended {
             span,
             played: Played::frames(frames, rate),
@@ -851,7 +997,7 @@ mod tests {
             },
         );
         recorder.fold(&Event::Began { span: 1, at: 0 }, &time);
-        recorder.hold();
+        recorder.hold(1);
         recorder.note(EndReason::Next);
         let ended = Event::Ended {
             span: 1,
