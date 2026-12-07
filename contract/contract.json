@@ -5436,7 +5436,7 @@
           "type": "object"
         },
         "ErrorCode": {
-          "description": "What went wrong, from a closed set. A client decides what to do by this and never by the message.",
+          "description": "What went wrong. A client decides what to do by this and never by the message.\n\nThe set is open: a newer server may send a code an older client does not know, which that client reads as a failure it cannot act on rather than failing to read the whole response.",
           "oneOf": [
             {
               "const": "invalid",
@@ -5483,7 +5483,8 @@
               "description": "A bug in the server.",
               "type": "string"
             }
-          ]
+          ],
+          "x-ritornel-enum-class": "open"
         },
         "ErrorData": {
           "description": "The `data` of an error: what a client acts on.",

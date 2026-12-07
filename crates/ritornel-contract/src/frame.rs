@@ -8,7 +8,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::RpcError;
+use crate::{ErrorCode, RpcError};
 
 /// The `jsonrpc` member of every frame.
 const VERSION: &str = "2.0";
@@ -322,7 +322,13 @@ fn call(object: &mut Map<String, Value>, method: &str, params: Option<&Value>) {
 /// fail.
 fn error_value(error: &RpcError) -> Value {
     let mut data = Map::new();
-    data.insert("code".to_owned(), Value::from(error.data.code.as_str()));
+    // A code this side does not know, as a newer hub may send a satellite,
+    // goes on as `internal`: a server never writes one it cannot name.
+    let code = match error.data.code {
+        ErrorCode::Unrecognized => ErrorCode::Internal,
+        code => code,
+    };
+    data.insert("code".to_owned(), Value::from(code.as_str()));
     data.insert("retryable".to_owned(), Value::from(error.data.retryable));
     data.insert(
         "details".to_owned(),
@@ -340,7 +346,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::ErrorCode;
 
     fn value(frame: &Frame) -> Value {
         serde_json::from_str(&frame.encode()).unwrap()
@@ -424,6 +429,22 @@ mod tests {
         let error =
             RpcError::new(ErrorCode::Unavailable, "the hub is offline").with_detail("after", 3);
         assert_eq!(error_value(&error), serde_json::to_value(&error).unwrap());
+    }
+
+    #[test]
+    fn unknown_error_code_is_read_and_written_on_as_internal() {
+        let text = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"later",
+            "data":{"code":"quota_spent","retryable":false,"details":{}}}}"#;
+        let Ok(Frame::Response(response)) = Frame::decode(text) else {
+            panic!("not a response");
+        };
+        let Err(error) = &response.outcome else {
+            panic!("not an error");
+        };
+        assert_eq!(error.kind(), ErrorCode::Unrecognized);
+        assert!(serde_json::to_value(error).is_err());
+        let written = value(&Frame::Response(response));
+        assert_eq!(written["error"]["data"]["code"], "internal");
     }
 
     #[test]

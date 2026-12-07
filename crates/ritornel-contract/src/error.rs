@@ -6,10 +6,15 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// What went wrong, from a closed set. A client decides what to do by this
-/// and never by the message.
+/// What went wrong. A client decides what to do by this and never by the
+/// message.
+///
+/// The set is open: a newer server may send a code an older client does not
+/// know, which that client reads as a failure it cannot act on rather than
+/// failing to read the whole response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[cfg_attr(test, schemars(extend("x-ritornel-enum-class" = "open")))]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     /// The call is wrong: its frame, its params, or its place in the
@@ -34,6 +39,12 @@ pub enum ErrorCode {
     IdempotencyMismatch,
     /// A bug in the server.
     Internal,
+    /// A code this side does not know, from a newer server. It is read and
+    /// never written: serializing it fails, and a frame carries it on as
+    /// `internal`. The client acts as on a failure it cannot fix.
+    #[serde(other, skip_serializing)]
+    #[cfg_attr(test, ts(untagged, type = "(string & {})"))]
+    Unrecognized,
 }
 
 impl ErrorCode {
@@ -51,7 +62,8 @@ impl ErrorCode {
         Self::Internal,
     ];
 
-    /// The code as it is written on the wire.
+    /// The code as it is written on the wire, and `unrecognized`, which
+    /// never is, for one this side does not know.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Invalid => "invalid",
@@ -63,6 +75,7 @@ impl ErrorCode {
             Self::Unsupported => "unsupported",
             Self::IdempotencyMismatch => "idempotency_mismatch",
             Self::Internal => "internal",
+            Self::Unrecognized => "unrecognized",
         }
     }
 
@@ -194,7 +207,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_codes_are_the_closed_set_in_snake_case() {
+    fn the_codes_are_snake_case_and_an_unknown_one_is_read_only() {
         let written: Vec<_> = ErrorCode::ALL
             .iter()
             .map(|code| serde_json::to_value(code).unwrap())
@@ -220,7 +233,10 @@ mod tests {
                 *code
             );
         }
-        assert!(serde_json::from_value::<ErrorCode>(json!("transport")).is_err());
+        // A code a newer server adds is read, and never written.
+        let later = serde_json::from_value::<ErrorCode>(json!("transport")).unwrap();
+        assert_eq!(later, ErrorCode::Unrecognized);
+        assert!(serde_json::to_value(later).is_err());
     }
 
     #[test]

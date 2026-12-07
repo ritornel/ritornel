@@ -469,14 +469,12 @@ mod tests {
                 "{field}"
             );
         }
-        // A word it does not know is read as `other`, and never repeated.
+        // A word it does not know is refused, and never repeated.
         for field in ["platform", "hardwareKind", "via"] {
             let mut wire = stream();
             wire[field] = json!("iOS 17.1 (MARKED_DEVICE)");
-            let read: SpotifyStream = serde_json::from_value(wire).unwrap();
-            let written = serde_json::to_string(&read).unwrap();
-            assert!(!written.contains("MARKED"), "{written}");
-            assert!(written.contains("\"other\""), "{written}");
+            let refused = serde_json::from_value::<SpotifyStream>(wire).unwrap_err();
+            assert!(!refused.to_string().contains("MARKED"), "{refused}");
         }
     }
 }

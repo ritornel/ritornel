@@ -10,7 +10,10 @@
 //! - every call's params refuse a field they do not know, as each variant
 //!   of params that are an enum does, but for an event a satellite relays,
 //!   which stays tolerant as every event does, and `server.hello`'s, read
-//!   before either side knows the other's contract version.
+//!   before either side knows the other's contract version;
+//! - every enum and tagged union is closed but for one annotated
+//!   `x-ritornel-enum-class: "open"`, and its Rust reader agrees: a closed
+//!   one refuses a value it does not know, and an open one reads it.
 //!
 //! That no plain field is named `type` is read from the source, in
 //! `source_audit.rs`. An exception is a named entry in one of the lists
@@ -18,12 +21,14 @@
 //! only what that class admits. A test fails on an entry that no longer
 //! matches anything, and on a debt whose contract has come.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
 use super::{FROM_SERVER, TO_SERVER, document};
-use crate::CONTRACT_VERSION;
+use crate::route::HealthStatus;
+use crate::transcode::{Mp3, ReplayGain, Target, Vbr};
+use crate::*;
 
 /// Why a field may break a rule. Each class admits only what its
 /// description says.
@@ -522,6 +527,31 @@ fn tags(document: &Value) -> Found {
     found
 }
 
+/// A value no enum of the contract knows.
+const UNKNOWN: &str = "not_a_word_of_this_contract";
+
+/// Every enum and tagged union of the contract, by its name in the schema,
+/// and whether its Rust reader takes a value it does not know: as a word,
+/// or as an object tagged by `type` or by `topic`.
+macro_rules! readers {
+    ($($kind:ty),* $(,)?) => {
+        BTreeMap::from([$((
+            <$kind as schemars::JsonSchema>::schema_name().into_owned(),
+            [json!(UNKNOWN), json!({ "type": UNKNOWN }), json!({ "topic": UNKNOWN })]
+                .into_iter()
+                .any(|value| serde_json::from_value::<$kind>(value).is_ok()),
+        ),)*])
+    };
+}
+
+/// Every enum and union of the schema, by name, and whether it is open.
+fn enum_classes(document: &Value) -> BTreeMap<String, bool> {
+    definitions(document)
+        .filter(|(_, schema)| schema.get("enum").or(schema.get("oneOf")).is_some())
+        .map(|(name, schema)| (name.to_owned(), schema["x-ritornel-enum-class"] == "open"))
+        .collect()
+}
+
 /// Whether `schema` refuses a property it does not name.
 fn closed(schema: &Value) -> bool {
     schema["additionalProperties"] == Value::Bool(false)
@@ -596,6 +626,151 @@ fn every_calls_params_refuse_unknown_fields() {
     let methods = document["methods"].as_object().unwrap();
     assert_eq!(methods.len(), crate::methods::METHODS.len());
     strict_params(&document).holds("params that take unknown fields", LOOSE_PARAMS);
+}
+
+#[test]
+fn every_enums_class_is_what_its_rust_reader_does() {
+    // A new enum is listed here, and an open one reads what it does not know.
+    let rust = readers![
+        AlbumLocateTarget,
+        AlbumRef,
+        AnswerVerb,
+        ArtistLocateTarget,
+        AutoTrigger,
+        Awake,
+        BackupReason,
+        ClientKind,
+        CopyRole,
+        CurationApplyParams,
+        DeviceActivity,
+        DeviceAttentionCode,
+        DeviceAttentionLevel,
+        DeviceBasis,
+        DeviceChange,
+        DeviceChoice,
+        DeviceDelivery,
+        DeviceFamily,
+        DeviceFormat,
+        DeviceGroupBy,
+        DeviceHiRes,
+        DeviceHow,
+        DeviceKind,
+        DeviceLogClock,
+        DeviceLogging,
+        DeviceLossyTarget,
+        DeviceMode,
+        DeviceMusicRow,
+        DeviceNotSent,
+        DeviceOnConnect,
+        DeviceOnLibraryChange,
+        DeviceOutcome,
+        DeviceProbeNote,
+        DeviceProblemReason,
+        DevicePurpose,
+        DeviceRole,
+        DeviceRow,
+        DeviceSetup,
+        DeviceSpeed,
+        DeviceUnit,
+        DeviceWhenFull,
+        ErrorCode,
+        Event,
+        FactKind,
+        HandoffResult,
+        HardwareKind,
+        HealthProblemKind,
+        HealthStatus,
+        HeardOrder,
+        ImportAction,
+        ImportProblem,
+        InspectedEntity,
+        JobState,
+        JobTarget,
+        LayoutMethod,
+        LibraryChange,
+        LinkHandoffParams,
+        LinkManageParams,
+        LinkPlayerEvent,
+        ListKind,
+        ListenNetwork,
+        LoadTracksAction,
+        LogLevel,
+        LookupOutcome,
+        MetadataField,
+        MetadataTarget,
+        Mp3,
+        ObservationTaken,
+        OpsDb,
+        OpsEntityParams,
+        OpsOrder,
+        OutputMode,
+        OutputProblemReason,
+        Permission,
+        Platform,
+        PlayContext,
+        PlayOutcome,
+        PlaySource,
+        PlaybackStatus,
+        PlayedVia,
+        PlayerKind,
+        Predicate,
+        PredicateName,
+        ProposalChange,
+        QueryCollection,
+        QueueEditParams,
+        QueueOrder,
+        QueuePlace,
+        ReceiptStatus,
+        RecordType,
+        Repeat,
+        ReplayGain,
+        ReviewCause,
+        ServerRole,
+        SetBy,
+        Shelf,
+        SkipDirection,
+        SortKey,
+        SourceKind,
+        StreamTier,
+        SyncActionErrorCode,
+        SyncActionKind,
+        SyncActionReason,
+        SyncActionState,
+        SyncRunErrorCode,
+        SyncRunState,
+        SyncStepName,
+        SyncStepState,
+        TableLayer,
+        TableObjectKind,
+        Target,
+        TokenRole,
+        Topic,
+        TrackLocateTarget,
+        TranscodeBlocked,
+        TranscodeItem,
+        TranscodeRunParams,
+        Vbr,
+        WatchState,
+        WatchedKind
+    ];
+    let document = document(false);
+    let schema = enum_classes(&document);
+    // Only what a server writes is open: it reads only what it knows.
+    let to_server = &document["$defs"][TO_SERVER]["$defs"];
+    let read_open: Vec<_> = schema
+        .iter()
+        .filter(|(name, open)| **open && to_server.get(name.as_str()).is_some())
+        .collect();
+    assert!(read_open.is_empty(), "open in toServer: {read_open:?}");
+    let drift: BTreeSet<_> = schema
+        .keys()
+        .chain(rust.keys())
+        .filter(|name| schema.get(*name) != rust.get(*name))
+        .collect();
+    assert!(
+        drift.is_empty(),
+        "unlisted, or the schema and Rust disagree: {drift:?}"
+    );
 }
 
 #[test]

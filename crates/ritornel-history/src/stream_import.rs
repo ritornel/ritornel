@@ -91,9 +91,22 @@ struct StoredStreamFields {
     offline: Option<bool>,
     offline_timestamp: Option<i64>,
     incognito: Option<bool>,
+    #[serde(default, deserialize_with = "stored_word")]
     platform: Option<Platform>,
+    #[serde(default, deserialize_with = "stored_word")]
     hardware_kind: Option<HardwareKind>,
+    #[serde(default, deserialize_with = "stored_word")]
     via: Option<PlayedVia>,
+}
+
+/// A word of what a stream played on, which a newer server may have kept
+/// though this one does not know it: read as `other`, never refused.
+fn stored_word<'de, D, W>(deserializer: D) -> Result<Option<W>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    W: for<'a> From<&'a str>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.map(|word| W::from(&word)))
 }
 
 #[derive(Deserialize)]
@@ -760,5 +773,17 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stored, expected);
+
+        // A word a newer server kept is refused on the wire, read as `other`.
+        json["via"] = json!("bluetooth");
+        let mut wire = json.clone();
+        wire.as_object_mut().unwrap().remove("futureField");
+        assert!(serde_json::from_value::<SpotifyStream>(wire).is_err());
+        let stored = db
+            .query_row("SELECT ?1 AS record", [json.to_string()], |row| {
+                stored_stream(row, 0)
+            })
+            .unwrap();
+        assert_eq!(stored.via, Some(PlayedVia::Other));
     }
 }
