@@ -18619,8 +18619,7 @@
           ]
         },
         "HelloParams": {
-          "additionalProperties": false,
-          "description": "The params of `server.hello`: who is calling.",
+          "description": "The params of `server.hello`: who is calling.\n\nThe one call whose params take fields they do not know: a hello is read before either side knows the other's contract version, so a peer whose range this build shares is greeted whatever a later contract added, and one whose range it does not share hears `unsupported`, never `invalid`.",
           "properties": {
             "contractVersion": {
               "description": "The [contract version](crate::CONTRACT_VERSION) the program was built with.",

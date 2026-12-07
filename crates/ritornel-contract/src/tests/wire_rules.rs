@@ -9,7 +9,8 @@
 //!   is their `topic`;
 //! - every call's params refuse a field they do not know, as each variant
 //!   of params that are an enum does, but for an event a satellite relays,
-//!   which stays tolerant as every event does.
+//!   which stays tolerant as every event does, and `server.hello`'s, read
+//!   before either side knows the other's contract version.
 //!
 //! That no plain field is named `type` is read from the source, in
 //! `source_audit.rs`. An exception is a named entry in one of the lists
@@ -107,6 +108,11 @@ const TAG_EXCEPTIONS: &[Exception] = &[];
 /// Variants of a call's params that take fields they do not know and relay
 /// no event, as `Type.variant`.
 const LOOSE_PARAMS: &[Exception] = &[];
+
+/// The one call, and its params, that takes fields it does not know: a
+/// hello is read before either side knows the other's contract version, so
+/// a peer outside the range hears `unsupported` whatever new field it sends.
+const HELLO: (&str, &str) = ("server.hello", "HelloParams");
 
 /// The enums of events, which alone are tagged by their `topic`: as the
 /// server sends them, and as a satellite relays its player's.
@@ -529,12 +535,15 @@ fn strict_params(document: &Value) -> Found {
         let name = reference.rsplit('/').next().unwrap_or_default();
         let params = &document["$defs"][TO_SERVER]["$defs"][name];
         let Some(variants) = params["oneOf"].as_array() else {
-            if !closed(params) {
-                let problem = "params take fields they do not know";
-                found
-                    .problems
-                    .insert(format!("{method} ({name}): {problem}"));
-            }
+            let hello = (method.as_str(), name) == HELLO;
+            let problem = match (hello, closed(params)) {
+                (false, false) => "params take fields they do not know",
+                (true, true) => "hello params refuse fields they do not know",
+                _ => continue,
+            };
+            found
+                .problems
+                .insert(format!("{method} ({name}): {problem}"));
             continue;
         };
         for variant in variants.iter().filter(|variant| !closed(variant)) {
@@ -613,6 +622,8 @@ fn strict_params_rule_reads_plain_and_tagged_params() {
             "a.tagged": params("Tagged"),
             "link.event": params("Relayed"),
             "ordinary.edit": params("OrdinaryEdit"),
+            "server.hello": params("HelloParams"),
+            "other.hello": params("HelloParams"),
         },
         "$defs": { TO_SERVER: { "$defs": {
             "Closed": closed,
@@ -624,6 +635,7 @@ fn strict_params_rule_reads_plain_and_tagged_params() {
             ] },
             // A call that is no relay, though a variant is named as a topic.
             "OrdinaryEdit": { "oneOf": [variant("topic", "queue", false)] },
+            "HelloParams": open,
         } } },
     });
     let found = strict_params(&document);
@@ -634,9 +646,31 @@ fn strict_params_rule_reads_plain_and_tagged_params() {
             "Relayed.rumour: a variant of params takes fields it does not know".to_owned(),
             "Tagged.ajar: a variant of params takes fields it does not know".to_owned(),
             "a.open (Open): params take fields they do not know".to_owned(),
+            "other.hello (HelloParams): params take fields they do not know".to_owned(),
         ])
     );
     assert!(found.used.is_empty(), "{:?}", found.used);
+}
+
+#[test]
+fn strict_params_rule_holds_hello_params_tolerant() {
+    let params = json!({ "$ref": format!("#/$defs/{TO_SERVER}/$defs/HelloParams") });
+    let document = |hello: Value| {
+        json!({
+            "methods": { "server.hello": { "params": params } },
+            "$defs": { TO_SERVER: { "$defs": { "HelloParams": hello } } },
+        })
+    };
+    let open = strict_params(&document(json!({ "type": "object" })));
+    assert!(open.problems.is_empty(), "{:?}", open.problems);
+    let closed = json!({ "type": "object", "additionalProperties": false });
+    let closed = strict_params(&document(closed));
+    assert_eq!(
+        closed.problems,
+        BTreeSet::from([
+            "server.hello (HelloParams): hello params refuse fields they do not know".to_owned()
+        ])
+    );
 }
 
 #[test]

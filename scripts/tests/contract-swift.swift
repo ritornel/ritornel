@@ -50,16 +50,15 @@ struct ContractChecks {
 
         let sync = try read(DeviceSyncParams.self, "{" + ids + #","planRevision":0}"#)
         precondition(!sync.beginAgain && !sync.acceptCut && !sync.skipRetags)
-        let future = try read(ServerRole.self, #""future""#)
-        let encodedRole = try json(future)
-        precondition(future == .unrecognized("future") && encodedRole == .string("future"))
+        // An enum not annotated open is closed, as the server's own readers are.
+        precondition((try? read(ServerRole.self, #""future""#)) == nil)
         precondition((try? read(HealthStatus.self, #""future""#)) == nil)
-        for text in [#"{"type":"release_group","id":"releasegroup_\#(raw)"}"#, #"{"type":"future","items":[3,true]}"#] {
-            let album = try read(AlbumRef.self, text)
-            let encoded = try json(album)
-            let original = try read(JSONValue.self, text)
-            precondition(encoded == original)
-        }
+        precondition((try? read(AlbumRef.self, #"{"type":"future","items":[3,true]}"#)) == nil)
+        let text = #"{"type":"release_group","id":"releasegroup_\#(raw)"}"#
+        let album = try read(AlbumRef.self, text)
+        let encoded = try json(album)
+        let original = try read(JSONValue.self, text)
+        precondition(encoded == original)
 
         let peer = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
                                 capabilities: ["playback"], permissions: Set(PERMISSIONS))

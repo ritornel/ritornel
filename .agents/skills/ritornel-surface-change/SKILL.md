@@ -15,8 +15,8 @@ Any pull request that changes the wire contract, SQLite schemas, CLI flags, `con
 Every RPC method, event, permission, route constant, and wire type lives in `crates/ritornel-contract/`.
 
 1. **Define each call once** in `crates/ritornel-contract/src/methods.rs`, including its required `Permission` set and its explicit `ON_SATELLITE` placement (`OnSatellite`: answered on satellite, forwarded to hub, or refused).
-2. **Preserve wire compatibility rules:** Keep `from_server` response/event types tolerant of additive unknown fields and variants, and keep `to_server` request types strict where `deny_unknown_fields` applies (see [`docs/internals/contract.md`](../../../docs/internals/contract.md)).
-3. **Update version constants when wire or replica surface changes:** Raise `CONTRACT_VERSION` in `crates/ritornel-contract/src/lib.rs` once above the trunk merge-base (`origin/main` or `origin/v0.2`), and update `MIN_CONTRACT_VERSION` and `contract/version.toml` only when intentionally moving the compatibility floor. One version bump covers every PR of a change.
+2. **Preserve wire compatibility rules:** Keep `from_server` response/event types tolerant of additive unknown fields, and keep `to_server` request types strict where `deny_unknown_fields` applies (every call's params but `HelloParams`). Every enum is closed unless annotated `x-ritornel-enum-class: "open"`, so adding a variant to an unmarked one is a breaking change (see [`docs/internals/contract.md`](../../../docs/internals/contract.md)).
+3. **Update version constants when wire or replica surface changes:** Raise `CONTRACT_VERSION` in `crates/ritornel-contract/src/lib.rs` once above the trunk merge-base (`origin/main` or `origin/v0.2`), unless every version in the supported range is above the one `origin/main` carries, in which case the unreleased version is amended in place, and update `MIN_CONTRACT_VERSION` and `contract/version.toml` only when intentionally moving the compatibility floor. One version bump covers every PR of a change.
 4. **Regenerate all contract artifacts:**
    ```sh
    mise run contract

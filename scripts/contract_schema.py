@@ -75,11 +75,9 @@ def without(mapping, *keys):
     return {k: v for k, v in mapping.items() if k not in keys}
 
 
-CLOSED = {"Frame", "HealthStatus", "LinkHandoffParams", "HandoffResult"}
-
-
-def enum_class(node, name):
-    return node.get("x-ritornel-enum-class", "closed" if name in CLOSED else "open")
+def enum_class(node):
+    """An enum or union is closed unless annotated open: readers refuse an unknown value."""
+    return node.get("x-ritornel-enum-class", "closed")
 
 
 def validate(doc):
@@ -166,11 +164,9 @@ class Comparison:
             left = resolve(self.old, a["$ref"])
             right = resolve(self.new, b["$ref"])
             if a["$ref"] != b["$ref"]:
-                old_name = a["$ref"].rsplit("/", 1)[-1]
-                new_name = b["$ref"].rsplit("/", 1)[-1]
-                if isinstance(left, dict) and isinstance(right, dict) and enum_class(left, old_name) != enum_class(right, new_name):
+                if isinstance(left, dict) and isinstance(right, dict) and enum_class(left) != enum_class(right):
                     return path + ".$ref enum class"
-                issue = self.compare(left, right, side, path + "." + new_name, seen)
+                issue = self.compare(left, right, side, path + "." + b["$ref"].rsplit("/", 1)[-1], seen)
                 if issue:
                     return issue
             # Draft 2020-12 applies siblings of $ref as constraints too.
@@ -188,7 +184,7 @@ class Comparison:
             for key in new_props.keys() - props.keys():
                 if not self.stamped(new_props[key], "x-ritornel-since"):
                     return f"{path}.{key} needs x-ritornel-since"
-        closed = enum_class(b, path.rsplit(".", 1)[-1]) == "closed"
+        closed = enum_class(b) == "closed"
         if "enum" in a and a["enum"] != b.get("enum"):
             old_values = {canonical(v) for v in a["enum"]}
             new_values = {canonical(v) for v in b.get("enum", [])}

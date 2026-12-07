@@ -3291,6 +3291,31 @@ mod tests {
     }
 
     #[test]
+    fn hello_takes_unknown_fields_and_refuses_only_an_unshared_range() {
+        let (core, _scratch) = core();
+        let ranges = [
+            (CONTRACT_VERSION, MIN_CONTRACT_VERSION, true),
+            (CONTRACT_VERSION + 1, MIN_CONTRACT_VERSION, true),
+            (CONTRACT_VERSION + 2, CONTRACT_VERSION + 1, false),
+            (MIN_CONTRACT_VERSION - 1, MIN_CONTRACT_VERSION - 1, false),
+        ];
+        for (version, floor, shared) in ranges {
+            let session = core.open_session(SessionGrant::OWNER).unwrap();
+            let mut params = hello();
+            params["contractVersion"] = json!(version);
+            params["minContractVersion"] = json!(floor);
+            params["futureField"] = json!(true);
+            let answer = call(&core, &session, "server.hello", Some(params));
+            if shared {
+                answer.unwrap();
+            } else {
+                assert_eq!(answer.unwrap_err().0, ErrorCode::Unsupported, "{version}");
+            }
+            assert_eq!(session.greeted(), shared, "{version}");
+        }
+    }
+
+    #[test]
     fn a_method_the_server_does_not_have_is_unsupported() {
         let (core, _scratch) = core();
         for session in [
