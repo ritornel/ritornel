@@ -49,7 +49,7 @@ Every RPC method, event, permission, route constant, and wire type lives in `cra
    ```sh
    mise run schema
    ```
-   This regenerates `schema/library.sql` and `schema/server.sql`. If any `replica = true` table or column changed, update `schema/replica.sql` and `REPLICA_SCHEMA` in `crates/ritornel-store/src/replica.rs` (remember `scripts/check-contract.py` also tracks `schema/replica.sql` compatibility).
+   This regenerates `schema/library.sql` and `schema/server.sql`. If any `replica = true` table or column changed, update `schema/replica.sql` (written by hand and embedded as `REPLICA_SCHEMA`) and export logic in `crates/ritornel-store/src/replica.rs` (remember `scripts/check-contract.py` also tracks `schema/replica.sql` compatibility).
 5. **Run schema, budget, and snapshot checks:**
    ```sh
    mise run schema-check

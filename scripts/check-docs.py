@@ -84,148 +84,52 @@ def collapse_comment_lines(text: str, ext: str) -> str:
     return " ".join(out)
 
 
-TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[A-Za-z0-9_]+::)*test(?:\b|\s*\()")
-FN_DECL_RE = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+RUST_TEST_RE = re.compile(
+    r"(?m)(?P<attrs>^[ \t]*#\[[^\]]*\][ \t]*(?://[^\n]*)?\r?\n"
+    r"(?:^[ \t]*(?:#\[[^\]]*\][ \t]*(?://[^\n]*)?|//[^\n]*|[ \t]*)\r?\n)*)"
+    r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b"
 )
-MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-BARE_TEST_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
-INVARIANTS_HEADING_RE = re.compile(r"^##\s+Invariants\s+(?:and|&)\s+[Cc]hecks\s*$")
+TEST_ATTR_RE = re.compile(r"#\[(?:[A-Za-z0-9_]+::)*test(?:\b|\s*\()")
+IGNORE_ATTR_RE = re.compile(r"#\[\s*(?:ignore\b|cfg_attr\([^)]*,\s*ignore\b)")
 
 
-def strip_line_comment(line: str) -> str:
-    """Strip a `//` line comment outside double-quoted string literals."""
-    in_string = False
-    escaped = False
-    for i, ch in enumerate(line):
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
-            return line[:i]
-    return line
+def rust_tests_in(rs_path: pathlib.Path) -> dict[str, bool]:
+    """Map Rust test function names in `rs_path` to whether they are `#[ignore]`d."""
+    found: dict[str, bool] = {}
+    for m in RUST_TEST_RE.finditer(rs_path.read_text(encoding="utf-8", errors="replace")):
+        attrs = re.sub(r"(?m)^[ \t]*//[^\n]*", "", m.group("attrs"))
+        if TEST_ATTR_RE.search(attrs):
+            name = m.group("name")
+            found[name] = found.get(name, False) or bool(IGNORE_ATTR_RE.search(attrs))
+    return found
 
 
-def extract_rust_tests(rs_path: pathlib.Path) -> tuple[set[str], set[str]]:
-    """Return `(test_fn_names, mod_names)` declared in a Rust source file."""
-    test_fns: set[str] = set()
-    mods: set[str] = set()
-    pending_test = False
-    attr_depth = 0
-
-    for line in rs_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        code = strip_line_comment(line)
-        stripped = code.strip()
-
-        m_mod = MOD_DECL_RE.match(stripped)
-        if m_mod:
-            mods.add(m_mod.group(1))
-
-        if attr_depth > 0:
-            attr_depth += stripped.count("[") - stripped.count("]")
-            if attr_depth < 0:
-                attr_depth = 0
-            continue
-
-        if not stripped:
-            continue
-
-        if stripped.startswith("#["):
-            if TEST_ATTR_RE.match(stripped):
-                pending_test = True
-            depth = stripped.count("[") - stripped.count("]")
-            if depth > 0:
-                attr_depth = depth
-            continue
-
-        if pending_test:
-            m_fn = FN_DECL_RE.match(stripped)
-            if m_fn:
-                test_fns.add(m_fn.group(1))
-            pending_test = False
-
-    return test_fns, mods
-
-
-def split_markdown_row(line: str) -> list[str]:
-    """Split a Markdown table row into stripped cells, respecting escaped pipes."""
-    s = line.strip()
-    if s.startswith("|"):
-        s = s[1:]
-    if s.endswith("|") and not s.endswith(r"\|"):
-        s = s[:-1]
-    cells: list[str] = []
-    buf: list[str] = []
-    escaped = False
-    for ch in s:
-        if escaped:
-            buf.append(ch)
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == "|":
-            cells.append("".join(buf).strip())
-            buf = []
-        else:
-            buf.append(ch)
-    if escaped:
-        buf.append("\\")
-    cells.append("".join(buf).strip())
-    return cells
-
-
-def extract_invariants_table(arch_path: pathlib.Path) -> list[tuple[int, list[str]]] | None:
-    """Extract `(line_no, cells)` rows from ARCHITECTURE.md's Invariants and checks table."""
-    lines = arch_path.read_text(encoding="utf-8").splitlines()
-    fence_char = None
-    in_section = False
-    rows: list[tuple[int, list[str]]] = []
-
-    for lineno, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if fence_char is None:
-            if stripped.startswith("```"):
-                fence_char = "`"
-                continue
-            if stripped.startswith("~~~"):
-                fence_char = "~"
-                continue
-        else:
-            if stripped.startswith(fence_char * 3):
-                fence_char = None
-            continue
-
-        if not in_section:
-            if INVARIANTS_HEADING_RE.match(stripped):
-                in_section = True
-            continue
-
-        if re.match(r"^#{1,2}\s+", stripped):
-            break
-
-        if stripped.startswith("|"):
-            rows.append((lineno, split_markdown_row(stripped)))
-        elif rows:
-            break
-
-    return rows if in_section else None
-
-
-def check_architecture_invariants(all_files: list[pathlib.Path]) -> None:
+def check_architecture_invariants() -> None:
     arch_path = ROOT / "ARCHITECTURE.md"
     if not arch_path.is_file():
         errors.append("ARCHITECTURE.md: file is missing")
         return
 
-    rows = extract_invariants_table(arch_path)
-    if rows is None:
+    in_section = False
+    saw_gap = False
+    rows: list[tuple[int, list[str]]] = []
+    for lineno, line in enumerate(arch_path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = line.strip()
+        if not in_section:
+            if stripped.lower() == "## invariants and checks":
+                in_section = True
+            continue
+        if re.match(r"^#{1,2}\s+", stripped):
+            break
+        if stripped.startswith("|"):
+            if saw_gap:
+                errors.append(f"ARCHITECTURE.md:{lineno}: blank line inside 'Invariants and checks' table")
+                saw_gap = False
+            rows.append((lineno, [c.strip() for c in stripped.strip("|").split("|")]))
+        elif rows:
+            saw_gap = True
+
+    if not in_section:
         errors.append("ARCHITECTURE.md: missing '## Invariants and checks' section")
         return
     if len(rows) < 3:
@@ -235,38 +139,12 @@ def check_architecture_invariants(all_files: list[pathlib.Path]) -> None:
     header_lineno, header = rows[0]
     enforced_idx = next((i for i, col in enumerate(header) if col.lower() == "enforced by"), None)
     if enforced_idx is None:
-        errors.append(
-            f"ARCHITECTURE.md:{header_lineno}: 'Invariants and checks' table missing 'Enforced by' column"
-        )
+        errors.append(f"ARCHITECTURE.md:{header_lineno}: table missing 'Enforced by' column")
         return
 
-    mise_path = ROOT / "mise.toml"
-    mise_tasks: set[str] = set()
-    if mise_path.is_file():
-        mise_data = tomllib.loads(mise_path.read_text(encoding="utf-8"))
-        tasks = mise_data.get("tasks", {})
-        if isinstance(tasks, dict):
-            mise_tasks = set(tasks)
+    mise_tasks = set(tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8")).get("tasks", {}))
+    test_cache: dict[pathlib.Path, dict[str, bool]] = {}
 
-    file_test_cache: dict[pathlib.Path, tuple[set[str], set[str]]] = {}
-    all_rust_tests: set[str] | None = None
-
-    def tests_in_file(path: pathlib.Path) -> tuple[set[str], set[str]]:
-        if path not in file_test_cache:
-            file_test_cache[path] = extract_rust_tests(path)
-        return file_test_cache[path]
-
-    def repo_rust_tests() -> set[str]:
-        nonlocal all_rust_tests
-        if all_rust_tests is None:
-            names: set[str] = set()
-            for p in all_files:
-                if p.suffix == ".rs":
-                    names.update(tests_in_file(p)[0])
-            all_rust_tests = names
-        return all_rust_tests
-
-    # Skip header (row 0) and Markdown separator (row 1).
     for lineno, cells in rows[2:]:
         if enforced_idx >= len(cells):
             errors.append(f"ARCHITECTURE.md:{lineno}: table row missing 'Enforced by' cell")
@@ -276,8 +154,7 @@ def check_architecture_invariants(all_files: list[pathlib.Path]) -> None:
         if not refs:
             if not re.search(r"\b(?:prose|manual)\b", cell, re.IGNORECASE):
                 errors.append(
-                    f"ARCHITECTURE.md:{lineno}: 'Enforced by' cell must cite a backticked check "
-                    f"or explicitly mark itself as prose/manual (got {cell!r})"
+                    f"ARCHITECTURE.md:{lineno}: 'Enforced by' cell must cite a backticked check or prose/manual"
                 )
             continue
 
@@ -285,52 +162,25 @@ def check_architecture_invariants(all_files: list[pathlib.Path]) -> None:
             if ref.startswith("mise run "):
                 task = ref.removeprefix("mise run ").strip()
                 if task not in mise_tasks:
-                    errors.append(
-                        f"ARCHITECTURE.md:{lineno}: cites missing mise task {task!r} ({ref!r})"
-                    )
+                    errors.append(f"ARCHITECTURE.md:{lineno}: cites missing mise task {task!r}")
             elif "::" in ref:
-                file_part, symbol_part = ref.split("::", 1)
-                if not file_part.endswith(".rs") or ".." in pathlib.Path(file_part).parts:
-                    errors.append(
-                        f"ARCHITECTURE.md:{lineno}: invalid Rust test citation {ref!r}"
-                    )
-                    continue
+                file_part, fn_name = ref.split("::", 1)
                 target = ROOT / file_part
-                if not target.is_file():
-                    errors.append(
-                        f"ARCHITECTURE.md:{lineno}: cites missing Rust test file {file_part!r}"
-                    )
+                if not file_part.endswith(".rs") or not target.is_file():
+                    errors.append(f"ARCHITECTURE.md:{lineno}: cites missing Rust test file {file_part!r}")
                     continue
-                parts = symbol_part.split("::")
-                if not all(IDENT_RE.fullmatch(part) for part in parts):
-                    errors.append(
-                        f"ARCHITECTURE.md:{lineno}: invalid Rust test symbol in {ref!r}"
-                    )
-                    continue
-                fn_name = parts[-1]
-                mod_names = parts[:-1]
-                file_fns, file_mods = tests_in_file(target)
-                for mod_name in mod_names:
-                    if mod_name not in file_mods:
-                        errors.append(
-                            f"ARCHITECTURE.md:{lineno}: cites missing module {mod_name!r} in {file_part}"
-                        )
-                if fn_name not in file_fns:
-                    errors.append(
-                        f"ARCHITECTURE.md:{lineno}: cites missing Rust test {fn_name!r} in {file_part}"
-                    )
+                if target not in test_cache:
+                    test_cache[target] = rust_tests_in(target)
+                tests = test_cache[target]
+                if fn_name not in tests:
+                    errors.append(f"ARCHITECTURE.md:{lineno}: cites missing Rust test {fn_name!r} in {file_part}")
+                elif tests[fn_name]:
+                    errors.append(f"ARCHITECTURE.md:{lineno}: cited Rust test {fn_name!r} in {file_part} is #[ignore]")
             elif "/" in ref:
-                if ".." in pathlib.Path(ref).parts or not (ROOT / ref).is_file():
+                if not (ROOT / ref).is_file():
                     errors.append(f"ARCHITECTURE.md:{lineno}: cites missing check file {ref!r}")
-            elif BARE_TEST_RE.fullmatch(ref):
-                if ref not in repo_rust_tests():
-                    errors.append(
-                        f"ARCHITECTURE.md:{lineno}: cites missing Rust test {ref!r}"
-                    )
             else:
-                errors.append(
-                    f"ARCHITECTURE.md:{lineno}: unrecognized check citation {ref!r} in 'Invariants and checks' table"
-                )
+                errors.append(f"ARCHITECTURE.md:{lineno}: unrecognized check citation {ref!r}")
 
 
 # 1. Validate docs/internals/*.md structure and hygiene
@@ -395,7 +245,7 @@ for p in all_repo_files:
             errors.append(f"{posix}: cites missing heading {heading!r} in docs/internals/{name}")
 
 # 3. Validate ARCHITECTURE.md Invariants and checks table citations.
-check_architecture_invariants(all_repo_files)
+check_architecture_invariants()
 
 if errors:
     for e in errors:

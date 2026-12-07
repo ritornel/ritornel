@@ -29,9 +29,7 @@ Changes touching these paths require two independent reviews and explicit verifi
 
 ## What CI checks vs. what reviewers must check
 
-`mise run check` already enforces mechanical invariants listed in [`ARCHITECTURE.md`](../../../ARCHITECTURE.md) ("Invariants and checks"): crate dependency direction (`scripts/check-deps.py`), crate registration and LOC/exemption/surface caps (`scripts/check-budgets.py`), per-crate Clippy bans (`scripts/check-clippy-config.py`), SQL JSON extraction and `schema/tables.toml` parity (`scripts/check-schema.py`), contract snapshots and version compatibility (`scripts/check-contract.py`), test sleep justifications (`scripts/check-test-sleeps.py`), doc citations (`scripts/check-docs.py`), build versions (`scripts/check-build-version.py`), and commit trailers (`scripts/check-commit-trailers.py`).
-
-Focus human and agent review time on what CI cannot catch:
+`mise run check` already enforces the mechanical invariants listed in [`ARCHITECTURE.md`](../../../ARCHITECTURE.md) ("Invariants and checks"); do not spend review cycles re-checking what those scripts catch. Focus human and agent review time on what CI cannot verify:
 
 - **Transaction and persistence boundaries:** Verify no I/O happens inside a SQLite transaction, idempotency receipts commit atomically with their mutations, cross-database operations (`server.db` + `library.db`) tolerate a crash between files, and append-only tables are never mutated or replaced.
 - **Concurrency and lock ordering:** Check shared lock order (for example `Stores::registering` -> `Backups::writing_both` -> library; device claim vs. database locks), bounded channels/task lifecycles, shutdown drain behavior, and `await_holding_lock` hazards.
@@ -42,7 +40,7 @@ Focus human and agent review time on what CI cannot catch:
 
 - **No test-only seams in shipped code.** Never add production runtime flags, public mutators, bypass hooks, or `#[cfg(test)]`-branching control flow solely to poke internal state from tests. Test through real boundaries: pure functions in `ritornel-domain`, injected `Clock`/`Entropy` traits, in-memory `ServerStore`/`LibraryStore`, `LocalAudioBackend::stepped`, or in-process `ritornel-server` + `ritornel-client`.
 - **Keep Rust lines readable and within 100 columns.** Run `cargo fmt --all --check` (`rustfmt` defaults to 100 columns) and break up dense chains, wide signatures, or deeply nested expressions that obscure intent.
-- **Do not weaken tests or accumulate exemptions.** `scripts/pr-summary.py` flags net-removed tests/assertions and newly added `#[ignore]` attributes; `scripts/check-budgets.py` enforces `max_lint_exemptions` in `budgets.toml` and `scripts/check-clippy-config.py` forbids relaxing `disallowed_methods`/`disallowed_types`. Every sleep in test code needs a `// sleep:` justification (`scripts/check-test-sleeps.py`).
+- **Do not weaken tests or accumulate exemptions.** `scripts/pr-summary.py` flags net-removed tests/assertions and newly added `#[ignore]` attributes; follow the test-hygiene rules in [`AGENTS.md`](../../../AGENTS.md) and the budget/Clippy caps in [`ARCHITECTURE.md`](../../../ARCHITECTURE.md).
 - **Invented test data only.** Verify fixtures and examples contain only invented artists, albums, tracks, and listening histories, with zero personal file paths.
 
 ## Threat model
@@ -52,9 +50,7 @@ Ritornel is a single-user music player running on a non-hostile local machine an
 - **Enforce the real boundaries strictly:** Loopback-or-TLS gating for owner credentials and WebSocket tickets, TLS-only Ed25519-pinned transport for link sessions (with immediate revocation if a link token appears over plain HTTP), constant-time token comparison, `0600` secret file permissions on Unix, `OpsConnection` `SQLITE_DENY` isolation for all `secret_*` columns, and zero credentials in backups or logs (see [`docs/internals/linking.md`](../../../docs/internals/linking.md) and [`docs/internals/server.md`](../../../docs/internals/server.md)).
 - **Reject speculative hardening:** Do not add multi-tenant tenancy layers, unnecessary cryptography, or defensive boilerplate for threat models Ritornel does not serve.
 
-## Documentation, commits, and PR readiness
+## Documentation and PR readiness
 
-- **Same-PR documentation:** Any change to invariants, wire behavior, schemas, platform behavior, or crate layout updates the matching `docs/internals/<area>.md` and [`ARCHITECTURE.md`](../../../ARCHITECTURE.md) in the same PR (see [`.agents/skills/ritornel-docs/SKILL.md`](../ritornel-docs/SKILL.md)).
-- **Surface changes:** If the PR modifies the wire contract, SQLite schema, CLI flags, `config.toml`, or HTTP routes, verify every item in [`.agents/skills/ritornel-surface-change/SKILL.md`](../ritornel-surface-change/SKILL.md).
-- **Complete, reversible landings:** Partial or half-built work stays off the trunk branch. Features changing the contract use one `CONTRACT_VERSION` bump and collapse new migrations not yet on trunk.
-- **Zero AI `Co-Authored-By:` commit trailers:** Never include AI model or agent `Co-Authored-By:` trailers on commits or squash merges (`scripts/check-commit-trailers.py`; reserve `Co-Authored-By:` for human co-authors). Record the contributing model and harness in the PR description instead.
+- **Same-PR documentation and surface checks:** Verify matching updates to `docs/internals/<area>.md` and [`ARCHITECTURE.md`](../../../ARCHITECTURE.md) per [`.agents/skills/ritornel-docs/SKILL.md`](../ritornel-docs/SKILL.md), and run through [`.agents/skills/ritornel-surface-change/SKILL.md`](../ritornel-surface-change/SKILL.md) when contracts, schemas, CLI/config, or HTTP routes change.
+- **PR and commit rules:** Verify the pull-request, reversibility, migration/contract-bump, and commit-trailer rules in [`AGENTS.md`](../../../AGENTS.md) ("Pull requests").
