@@ -23,8 +23,8 @@ use ritornel_contract::{
     Topic, Versions, capability, descriptor_proof, hex, legacy_contract_version,
 };
 use ritornel_engine::{
-    Clock, Command, Entropy, Fingerprint, LibraryStore, Role, SQLITE_VERSION, ServerIdentity,
-    ServerStore, SessionToken, WriteRequest, Written,
+    Clock, Command, Entropy, Fingerprint, LibraryStore, MAX_PAGE_ROWS, Role, SQLITE_VERSION,
+    ServerIdentity, ServerStore, SessionToken, WriteRequest, Written,
 };
 use ritornel_playback::reschedule_transient_deliveries;
 use serde_json::{Map, Value};
@@ -40,7 +40,6 @@ use crate::hub_catalog::DEFAULT_CACHE_BYTES;
 use crate::media::{CoverPool, MediaTokens};
 use crate::session::{Caller, Session, SessionGrant};
 use crate::transport::{self, Wire};
-use crate::views::{MAX_VIEWS, MAX_WINDOW_ROWS, VIEW_IDLE};
 use crate::{Bounds, Error};
 
 mod backup;
@@ -397,6 +396,8 @@ pub(crate) struct Core {
     pub(crate) answering: Mutex<()>,
     /// What the record's sign knows only while the server runs.
     signs: Mutex<record::Signs>,
+    /// Caches rewritten hub-to-satellite playback/queue calls across reconnects.
+    rewrites: Mutex<routed_source::Rewrites>,
     /// The system's media session, attached on the main thread when enabled.
     #[cfg(feature = "media-session")]
     media_session: Mutex<Option<Arc<crate::media_session::MediaSession>>>,
@@ -576,6 +577,7 @@ impl Core {
             lookup: tokio::sync::Mutex::new(()),
             answering: Mutex::new(()),
             signs: Mutex::default(),
+            rewrites: Mutex::default(),
             #[cfg(feature = "media-session")]
             media_session: Mutex::default(),
             #[cfg(feature = "media-session")]
@@ -996,7 +998,6 @@ impl Core {
         let mut capabilities = [
             capability::EVENTS_SERVERS,
             capability::EVENTS_LIBRARY,
-            capability::LISTS,
             capability::MEDIA_ART,
             capability::LINK,
         ]
@@ -1041,9 +1042,7 @@ impl Core {
             capabilities,
             limits: Limits {
                 max_message_bytes: MAX_MESSAGE_BYTES as u64,
-                max_views: MAX_VIEWS as u32,
-                max_window_rows: MAX_WINDOW_ROWS as u32,
-                view_idle_ms: VIEW_IDLE.as_millis() as u64,
+                max_page_rows: MAX_PAGE_ROWS as u32,
             },
             lists: ListSupport::all(),
             art_sizes: ART_SIZES.to_vec(),
@@ -1653,7 +1652,7 @@ impl Core {
     ) -> Result<Value, RpcError> {
         #[cfg(feature = "media-session")]
         let plays = media_target::plays_on(method, params.as_ref());
-        let answer = self.call_with_known_tracks(session, method, params, false)?;
+        let answer = self.dispatch_call(session, method, params)?;
         #[cfg(feature = "media-session")]
         if let Some(player) = plays {
             self.media_follows_play(session, player);
@@ -1661,12 +1660,11 @@ impl Core {
         Ok(answer)
     }
 
-    fn call_with_known_tracks(
+    fn dispatch_call(
         &self,
         session: &Session,
         method: &str,
         mut params: Option<Value>,
-        tracks_known: bool,
     ) -> Result<Value, RpcError> {
         let method_id = self.check_call(session, method, params.as_ref())?;
         let row = method_id.info();
@@ -1724,8 +1722,16 @@ impl Core {
                 let rt = self.runtime.as_ref().ok_or_else(|| {
                     RpcError::new(ErrorCode::Unavailable, "the server is stopping")
                 })?;
-                let params = self.prepare_player_call(session, target, method, params)?;
-                return rt.block_on(self.call_player(target, method, params));
+                let (routed_method, routed_params, fallback_err) =
+                    self.prepare_player_call(target, row.name, params)?;
+                let answer = rt.block_on(self.call_player(target, routed_method, routed_params));
+                if let Err(ref err) = answer
+                    && routed_source::is_query_session_closed_fallback(err)
+                    && let Some(hub_err) = fallback_err
+                {
+                    return Err(hub_err);
+                }
+                return answer;
             }
         }
         if let Some(uplink) = self.uplink() {
@@ -1763,6 +1769,10 @@ impl Core {
             MethodId::LinkHandoff => Err(RpcError::new(
                 ErrorCode::Forbidden,
                 "only the verified hub can hand off a queue",
+            )),
+            MethodId::PlayerLoadTracks => Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "only the verified hub can load resolved tracks",
             )),
             MethodId::PlaybackMove => {
                 run::<methods::PlaybackMove>(params, |p| self.move_playback(p))
@@ -1943,29 +1953,34 @@ impl Core {
                     self.corrections_answer(stores, &params)
                 })
             }
-            MethodId::ListOpen => {
-                self.run_stored::<methods::ListOpen>(external, params, |stores, params| {
-                    self.list_open(stores, session, params)
+            MethodId::ArtistsList => {
+                self.run_stored::<methods::ArtistsList>(external, params, |stores, p| {
+                    Self::read_list(stores, |l| l.list_artists(&p))
                 })
             }
-            MethodId::ListWindowCall => {
-                self.run_stored::<methods::ListWindowCall>(external, params, |stores, params| {
-                    Self::list_window(stores, session, params)
+            MethodId::AlbumsList => {
+                self.run_stored::<methods::AlbumsList>(external, params, |stores, p| {
+                    Self::read_list(stores, |l| l.list_albums(&p))
                 })
             }
-            MethodId::ListSectionsCall => {
-                self.run_stored::<methods::ListSectionsCall>(external, params, |_, params| {
-                    Self::list_sections(session, &params)
+            MethodId::TracksList => {
+                self.run_stored::<methods::TracksList>(external, params, |stores, p| {
+                    Self::read_list(stores, |l| l.list_tracks(&p))
                 })
             }
-            MethodId::ListLocate => {
-                self.run_stored::<methods::ListLocate>(external, params, |stores, params| {
-                    Self::list_locate(stores, session, &params)
+            MethodId::ArtistsLocate => {
+                self.run_stored::<methods::ArtistsLocate>(external, params, |stores, p| {
+                    Self::read_list(stores, |l| l.locate_artist(&p))
                 })
             }
-            MethodId::ListClose => {
-                self.run_stored::<methods::ListClose>(external, params, |_, params| {
-                    Ok(Self::list_close(session, &params))
+            MethodId::AlbumsLocate => {
+                self.run_stored::<methods::AlbumsLocate>(external, params, |stores, p| {
+                    Self::read_list(stores, |l| l.locate_album(&p))
+                })
+            }
+            MethodId::TracksLocate => {
+                self.run_stored::<methods::TracksLocate>(external, params, |stores, p| {
+                    Self::read_list(stores, |l| l.locate_track(&p))
                 })
             }
             MethodId::LibrarySearch => {
@@ -1996,9 +2011,7 @@ impl Core {
             MethodId::PlaybackPlay => self.run_player::<methods::PlaybackPlay>(
                 external,
                 params,
-                |core, handles, slot, params| {
-                    core.playback_play(handles, slot, session, params, tracks_known)
-                },
+                |core, handles, slot, params| core.playback_play(handles, slot, session, params),
             ),
             MethodId::PlaybackPause => {
                 self.run_player::<methods::PlaybackPause>(external, params, Self::playback_pause)
@@ -2037,9 +2050,7 @@ impl Core {
                 external,
                 params,
                 |core, handles, slot, edit| match edit {
-                    QueueEditParams::Add(add) => {
-                        core.queue_add(handles, slot, session, edit, add, tracks_known)
-                    }
+                    QueueEditParams::Add(add) => core.queue_add(handles, slot, session, edit, add),
                     QueueEditParams::Remove(remove) => {
                         core.queue_remove(handles, slot, edit, remove)
                     }
@@ -2130,6 +2141,11 @@ impl Core {
             MethodId::LinkSnapshotCall => {
                 self.run_stored::<methods::LinkSnapshotCall>(external, params, |stores, params| {
                     self.link_tracks(stores, &params)
+                })
+            }
+            MethodId::LinkTotalsSinceCall => {
+                self.run_stored::<methods::LinkTotalsSinceCall>(external, params, |stores, p| {
+                    self.link_totals_since(stores, &p)
                 })
             }
             MethodId::LinkCopiesCall => {
@@ -3149,12 +3165,10 @@ mod tests {
                 "revision": 1,
                 "contractVersion": CONTRACT_VERSION,
                 "minContractVersion": MIN_CONTRACT_VERSION,
-                "capabilities": ["events.servers", "events.library", "lists", "media.art", "link"],
+                "capabilities": ["events.servers", "events.library", "media.art", "link"],
                 "limits": {
                     "maxMessageBytes": 1_048_576,
-                    "maxViews": 16,
-                    "maxWindowRows": 500,
-                    "viewIdleMs": 600_000,
+                    "maxPageRows": 500,
                 },
                 "lists": serde_json::to_value(ListSupport::all()).unwrap(),
                 "artSizes": ART_SIZES,
@@ -3378,7 +3392,7 @@ mod tests {
         let settings = call(&core, &mgr, "server.settings", None).unwrap();
         assert!(settings["backupDir"]["value"].is_null());
         assert_eq!(
-            call(&core, &monitor, "list.open", None),
+            call(&core, &monitor, "artists.list", None),
             Err((ErrorCode::Forbidden, json!({})))
         );
         assert_eq!(
@@ -3985,7 +3999,6 @@ mod tests {
             [
                 "events.servers",
                 "events.library",
-                "lists",
                 "media.art",
                 "link",
                 "playback"
@@ -4327,7 +4340,6 @@ mod tests {
                     "capabilities": [
                         capability::EVENTS_SERVERS,
                         capability::EVENTS_LIBRARY,
-                        capability::LISTS,
                         capability::MEDIA_ART,
                         capability::LINK,
                     ],
@@ -4643,7 +4655,7 @@ mod tests {
             permissions: vec![Permission::LibraryRead],
             contract_version: CONTRACT_VERSION,
             min_contract_version: MIN_CONTRACT_VERSION,
-            capabilities: vec![capability::LISTS.to_owned()],
+            capabilities: vec![capability::EVENTS_LIBRARY.to_owned()],
         });
         let answered = greet();
         assert_eq!(answered.server.revision, 2);
@@ -4655,7 +4667,7 @@ mod tests {
         );
         assert_eq!(
             answered.hub_capabilities.as_deref(),
-            Some(&[capability::LISTS.to_owned()][..])
+            Some(&[capability::EVENTS_LIBRARY.to_owned()][..])
         );
         assert_eq!(core.public_descriptor(None).revision, 2);
 

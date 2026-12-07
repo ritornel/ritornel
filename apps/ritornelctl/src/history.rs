@@ -2,23 +2,22 @@
 //! of the derived tables. See "Queries" and "Incremental updates and
 //! rebuilds" in docs/internals/history.md.
 //!
-//! It reads history through two direct calls, `history.recent` and
-//! `history.onThisDay`, until list views arrive with `list.open` and
-//! `kind: "history"`.
+//! It reads history through `history.recent` and `history.onThisDay`, and
+//! resolves artist or album arguments via `{artists,albums}.list`.
 
 use std::fmt;
 use std::io::Write;
 
 use ritornel_client::contract::methods::{
-    HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists, HistoryOnThisDay, HistoryRebuild,
-    HistoryRecent, HistorySetTimeZones, HistoryTimeZones, ListClose, ListOpen, ListWindowCall,
+    AlbumsList, ArtistsList, HistoryAlbum, HistoryAlbums, HistoryArtist, HistoryArtists,
+    HistoryOnThisDay, HistoryRebuild, HistoryRecent, HistorySetTimeZones, HistoryTimeZones,
 };
 use ritornel_client::contract::{
-    AlbumRef, ArtistId, Heard, HeardAlbums, HeardArtists, HeardListParams, HeardOrder,
-    HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryRebuildParams, HistoryRebuilt,
-    HistoryRecentParams, ListKind, ListOpenParams, ListWindowParams, NoParams, OnThisDay,
-    OnThisDayParams, Play, PlayOutcome, Query, RecentPlays, Row, SetTimeZonesParams,
-    TimeZonePeriod, TimeZonePeriods, ViewParams, Window,
+    AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardListParams,
+    HeardOrder, HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryRebuildParams,
+    HistoryRebuilt, HistoryRecentParams, ListKind, ListParams, NoParams, OnThisDay,
+    OnThisDayParams, Play, PlayOutcome, RecentPlays, SetTimeZonesParams, TimeZonePeriod,
+    TimeZonePeriods,
 };
 use ritornel_client::{Client, local};
 
@@ -274,95 +273,56 @@ async fn named(
     if let Ok(id) = id {
         return Ok(Named::One(id));
     }
-    let opened = client
-        .call::<ListOpen>(&ListOpenParams {
-            kind,
-            query: Query {
-                text: Some(name.to_owned()),
-                ..Query::default()
-            },
-            window: Some(Window {
-                offset: 0,
-                limit: LOOKUP,
-            }),
-            replaces: None,
-        })
-        .await?;
-    let found = async {
-        let mut rows = opened.rows;
-        let mut found = Vec::new();
-        let mut offset = 0;
-        loop {
-            offset += rows.len() as u64;
-            found.extend(rows.into_iter().filter_map(candidate));
-            if offset >= opened.total {
-                break;
-            }
-            let window = client
-                .call::<ListWindowCall>(&ListWindowParams {
-                    view: opened.view.clone(),
-                    offset,
-                    limit: LOOKUP,
-                })
-                .await?;
-            if window.offset != offset || window.rows.is_empty() {
-                return Err(ritornel_client::Error::Protocol(
-                    "incomplete name search results".into(),
-                ));
-            }
-            rows = window.rows;
-        }
-        Ok(found)
-    }
-    .await;
-    let _ = client
-        .call::<ListClose>(&ViewParams {
-            view: opened.view.clone(),
-        })
-        .await;
-    let found = found?;
+    let params = ListParams {
+        text: Some(name.to_owned()),
+        limit: Some(LOOKUP),
+        ..ListParams::default()
+    };
+    let found: Vec<(Target, String, String)> = match kind {
+        ListKind::Artists => client
+            .read_all_pages::<ArtistsList, ArtistRow>(&params)
+            .await?
+            .items
+            .into_iter()
+            .map(|a| {
+                let name = a.name.unwrap_or_default();
+                (Target::Artist(a.artist_id), name.clone(), name)
+            })
+            .collect(),
+        _ => client
+            .read_all_pages::<AlbumsList, AlbumTile>(&params)
+            .await?
+            .items
+            .into_iter()
+            .map(|t| {
+                let title = t.title.unwrap_or_default();
+                let by = t
+                    .artist_credit
+                    .map(|c| format!(" — {}", c.text))
+                    .unwrap_or_default();
+                (
+                    Target::Album(t.album),
+                    title.clone(),
+                    format!("{title}{by}"),
+                )
+            })
+            .collect(),
+    };
     let wanted = name.to_lowercase();
     let exact: Vec<_> = found
         .iter()
-        .filter(|candidate| candidate.name.to_lowercase() == wanted)
+        .filter(|(_, n, _)| n.to_lowercase() == wanted)
         .collect();
     Ok(match (exact.as_slice(), found.as_slice()) {
-        ([one], _) => Named::One(one.id),
-        ([], [one]) => Named::One(one.id),
-        _ => Named::Choose(found.into_iter().map(|row| (row.id, row.label)).collect()),
+        ([one], _) => Named::One(one.0),
+        ([], [one]) => Named::One(one.0),
+        _ => Named::Choose(
+            found
+                .into_iter()
+                .map(|(id, _, label)| (id, label))
+                .collect(),
+        ),
     })
-}
-
-struct Candidate {
-    id: Target,
-    name: String,
-    label: String,
-}
-
-fn candidate(row: Row) -> Option<Candidate> {
-    match row {
-        Row::Artist(artist) => {
-            let name = artist.name.unwrap_or_default();
-            Some(Candidate {
-                id: Target::Artist(artist.artist_id),
-                name: name.clone(),
-                label: name,
-            })
-        }
-        Row::Album(tile) => {
-            let title = tile.title.unwrap_or_default();
-            let by = tile
-                .artist_credit
-                .map(|credit| format!(" — {}", credit.text))
-                .unwrap_or_default();
-            Some(Candidate {
-                id: Target::Album(tile.album),
-                label: format!("{title}{by}"),
-                name: title,
-            })
-        }
-        _ => None,
-    }
 }
 
 /// What `history artists` and `history albums` ask for.
@@ -490,16 +450,15 @@ fn history_of(
                 .iter()
                 .map(|(id, label)| serde_json::json!({"id": id.to_string(), "label": label}))
                 .collect();
+            let text: String = choices
+                .iter()
+                .map(|(id, label)| format!("{id}  {label}\n"))
+                .collect();
             server::print(
                 &args.server,
                 out,
                 &serde_json::json!({"choices": rows}),
-                |_| {
-                    choices
-                        .iter()
-                        .map(|(id, label)| format!("{id}  {label}\n"))
-                        .collect()
-                },
+                |_| text,
             )?;
             Err(Error::Nothing(if album {
                 "that names no one album: name it by one of these IDs"
@@ -662,33 +621,43 @@ mod tests {
         let wanted = Id::from_bytes([42; 16]);
         let artist = |name: &str, id: Id| {
             json!({
-                "type":"artist",
-                "artistId":ArtistId::from(id),
-                "name":name,
-                "albumCount":0,
-                "trackCount":0,
-                "portrait":false,
+                "artistId": ArtistId::from(id),
+                "name": name,
+                "sortName": null,
+                "albumCount": 0,
+                "trackCount": 0,
+                "imageId": null,
+                "portrait": false,
             })
         };
         let serve = async {
             while let Some(text) = requests.recv().await {
                 let call: Value = serde_json::from_str(&text).unwrap();
-                let result = match call["method"].as_str().unwrap() {
-                    "list.open" => {
-                        json!({"view":"artists","total":51,"libraryRevision":1,"offset":0,"rows":vec![artist("A Partial Match", Id::from_bytes([1;16]));50]})
-                    }
-                    "list.window" => {
-                        assert_eq!(call["params"]["offset"], 50);
-                        json!({"view":"artists","offset":50,"rows":[artist("Match", wanted)]})
-                    }
-                    "list.close" => json!({"closed":true}),
-                    method => panic!("unexpected method {method}"),
+                assert_eq!(call["method"].as_str(), Some("artists.list"));
+                let offset = call["params"]["offset"].as_u64().unwrap();
+                let result = if offset == 0 {
+                    json!({
+                        "items": vec![artist("A Partial Match", Id::from_bytes([1; 16])); 50],
+                        "total": 51,
+                        "offset": 0,
+                        "libraryRevision": 1,
+                        "catalogRevision": 1,
+                    })
+                } else {
+                    assert_eq!(offset, 50);
+                    json!({
+                        "items": [artist("Match", wanted)],
+                        "total": 51,
+                        "offset": 50,
+                        "libraryRevision": 1,
+                        "catalogRevision": 1,
+                    })
                 };
                 replies
                     .send(json!({"jsonrpc":"2.0","id":call["id"],"result":result}).to_string())
                     .await
                     .unwrap();
-                if call["method"] == "list.close" {
+                if offset == 50 {
                     break;
                 }
             }

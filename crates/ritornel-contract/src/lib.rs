@@ -100,8 +100,8 @@ pub use corrections::{
 pub use device::{HardwareKind, Platform, PlayedVia};
 pub use error::{ErrorCode, ErrorData, RpcError};
 pub use event::{
-    EVENT_METHOD, Event, JobsEvent, LibraryChange, LibraryEvent, ListEvent, ServersEvent,
-    Subscriptions, Topic, TopicsParams,
+    EVENT_METHOD, Event, JobsEvent, LibraryChange, LibraryEvent, ServersEvent, Subscriptions,
+    Topic, TopicsParams,
 };
 pub use frame::{Frame, Malformed, Notification, Request, RequestId, Response};
 pub use history::{
@@ -152,17 +152,18 @@ pub use library::{
     SourceAdded, SourceKind, SourcesAddParams, SourcesList,
 };
 pub use link::{
-    Awake, HubCopy, HubStatus, InviteLink, LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite,
-    LinkInviteParams, LinkManageParams, LinkManaged, LinkObservationParams, LinkObserved,
-    LinkPingParams, LinkPinged, LinkPlayerEvent, LinkRenewParams, LinkRenewed, LinkRequest,
-    LinkSnapshot, LinkSnapshotParams, LinkStatus, ObservationTaken, SatelliteStatus,
-    link_renew_proof, link_request_proof,
+    AlbumTotals, Awake, HubCopy, HubStatus, InviteLink, LinkCopies, LinkCopiesParams, LinkGranted,
+    LinkInvite, LinkInviteParams, LinkManageParams, LinkManaged, LinkObservationParams,
+    LinkObserved, LinkPingParams, LinkPinged, LinkPlayerEvent, LinkRenewParams, LinkRenewed,
+    LinkRequest, LinkSnapshot, LinkSnapshotParams, LinkStatus, LinkTotalsSince,
+    LinkTotalsSinceParams, ObservationTaken, RecordingTotals, SatelliteStatus, link_renew_proof,
+    link_request_proof,
 };
 pub use list::{
-    AlbumRef, AlbumTile, ArtistRow, CopyRole, Credit, FILTER_VERSION, Filter, Format, GoneRow,
-    ListClosed, ListKind, ListLocateParams, ListLocated, ListOpenParams, ListOpened, ListSections,
-    ListSupport, ListWindow, ListWindowParams, MAX_FILTER_IDS, Predicate, PredicateName, Quality,
-    Query, Replaces, Row, Section, Shelf, SongRow, Sort, SortKey, TrackCopy, ViewParams, Window,
+    AlbumLocateTarget, AlbumRef, AlbumTile, AlbumsLocateParams, ArtistLocateTarget, ArtistRow,
+    ArtistsLocateParams, CopyRole, Credit, FILTER_VERSION, Filter, Format, ListKind, ListParams,
+    ListSupport, Located, MAX_FILTER_IDS, Page, Predicate, PredicateName, Quality, Query, Section,
+    Shelf, SongRow, Sort, SortKey, TrackCopy, TrackLocateTarget, TracksLocateParams,
 };
 pub use media::{ART_SIZES, MEDIA_TOKEN_PARAM, MediaToken};
 pub use methods::{
@@ -175,13 +176,13 @@ pub use pages::{
 pub use patch::Patch;
 pub use permissions::{Permission, PermissionSet, TokenRole};
 pub use playback::{
-    ContextKind, CopyInUse, MediaTarget, OutputInfo, OutputMode, OutputProblem,
+    ContextKind, CopyInUse, LoadTracksAction, MediaTarget, OutputInfo, OutputMode, OutputProblem,
     OutputProblemReason, PlayContext, PlaySource, PlaybackChanged, PlaybackCommandParams,
     PlaybackEvent, PlaybackGetParams, PlaybackJumpParams, PlaybackPlayParams, PlaybackSeekParams,
-    PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus, ProgressEvent,
-    QueueAddParams, QueueClearParams, QueueEditParams, QueueEntry, QueueEvent, QueueMoveParams,
-    QueueOrder, QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams, Repeat,
-    SkipDirection, SourceItems, SourcesItemsParams, TrackSummary,
+    PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus, PlayerLoadTracksParams,
+    ProgressEvent, QueryCollection, QueueAddParams, QueueClearParams, QueueEditParams, QueueEntry,
+    QueueEvent, QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindow,
+    QueueWindowParams, Repeat, SkipDirection, SourceItems, SourcesItemsParams, TrackSummary,
 };
 pub use rating::{MAX_RATING, RatingSet, RatingSetParams};
 pub use search::{MAX_SEARCH_RESULTS, SearchParams, SearchResults, SongFound};
@@ -207,12 +208,12 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 16;
+pub const CONTRACT_VERSION: u32 = 17;
 
 /// The oldest contract version this build accepts from a peer.
 ///
 /// Matches `min_contract_version` in `contract/version.toml`.
-pub const MIN_CONTRACT_VERSION: u32 = 15;
+pub const MIN_CONTRACT_VERSION: u32 = 17;
 
 /// A peer's advertised contract version and minimum accepted compatibility floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -278,8 +279,6 @@ pub enum Capability {
     EventsServers,
     /// The `library` event topic.
     EventsLibrary,
-    /// Stateful list views (`list.*`).
-    Lists,
     /// Cover serving at `GET /v1/art/{artId}/{size}`.
     MediaArt,
     /// Linking (`link.invite`, `link.manage`, `link.status`).
@@ -301,7 +300,6 @@ impl Capability {
     pub const ALL: &[Self] = &[
         Self::EventsServers,
         Self::EventsLibrary,
-        Self::Lists,
         Self::MediaArt,
         Self::Link,
         Self::Playback,
@@ -316,7 +314,6 @@ impl Capability {
         match self {
             Self::EventsServers => capability::EVENTS_SERVERS,
             Self::EventsLibrary => capability::EVENTS_LIBRARY,
-            Self::Lists => capability::LISTS,
             Self::MediaArt => capability::MEDIA_ART,
             Self::Link => capability::LINK,
             Self::Playback => capability::PLAYBACK,
@@ -336,7 +333,7 @@ impl Capability {
     pub const fn is_forwarded(self) -> bool {
         matches!(
             self,
-            Self::EventsLibrary | Self::Lists | Self::Devices | Self::CurationLookup | Self::Lastfm
+            Self::EventsLibrary | Self::Devices | Self::CurationLookup | Self::Lastfm
         )
     }
 }
@@ -349,12 +346,6 @@ pub mod capability {
 
     /// The server has the `library` topic: a hint after each library write.
     pub const EVENTS_LIBRARY: &str = "events.library";
-
-    /// The server reads large lists through views: `list.open`,
-    /// `list.window`, `list.sections`, `list.locate` and `list.close`, and
-    /// the `list` topic. The descriptor's `lists` says which kinds, orders
-    /// and predicates.
-    pub const LISTS: &str = "lists";
 
     /// The server serves covers at `GET /v1/art/{artId}/{size}`, with the
     /// media token from `media.token`.

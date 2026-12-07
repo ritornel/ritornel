@@ -629,6 +629,12 @@ impl Catalog {
             if only_if_changed && !changed && dropped == 0 {
                 return Err(Error::Unchanged);
             }
+            if changed || dropped > 0 {
+                // `artist_image` writes directly to a projected artist display
+                // column; advance both watermarks when caught up so list
+                // `catalogRevision` observes the updated portrait.
+                write.advance_catalog_and_projection();
+            }
             Ok(receipt(&counts, rev))
         })
     }

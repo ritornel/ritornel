@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use ritornel_contract::{Id, ListKind, Row, SearchResults, SongFound};
+use ritornel_contract::{Id, ListKind, SearchResults, SongFound};
 use rusqlite::Connection;
 
 use super::{CHUNK, fold, for_each_in, placeholders, rows};
@@ -587,16 +587,14 @@ impl Catalog {
 }
 
 fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<SearchResults, Error> {
-    let revision: i64 =
-        connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
-            row.get(0)
-        })?;
+    let (library_revision, catalog_revision) = ritornel_store::list_catalog_revisions(connection)?;
     let mut results = SearchResults {
         artists: Vec::new(),
         albums: Vec::new(),
         songs: Vec::new(),
         top: None,
-        library_revision: u64::try_from(revision).unwrap_or(0),
+        library_revision,
+        catalog_revision,
     };
     if typed.is_empty() || limit == 0 {
         return Ok(results);
@@ -614,16 +612,14 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
     .filter_map(|(best, kind)| Some((best?, kind)))
     .min_by_key(|(best, _)| *best)
     .map(|(_, kind)| kind);
-    for row in rows::read(connection, ListKind::Artists, &artists.keys)? {
-        if let Row::Artist(artist) = row {
-            results.artists.push(artist);
-        }
-    }
-    for row in rows::read(connection, ListKind::Albums, &albums.keys)? {
-        if let Row::Album(album) = row {
-            results.albums.push(album);
-        }
-    }
+    results.artists = rows::artists(connection, &artists.keys)?
+        .into_iter()
+        .flatten()
+        .collect();
+    results.albums = rows::albums(connection, &albums.keys)?
+        .into_iter()
+        .flatten()
+        .collect();
     let mut covers: HashMap<i64, Id> = HashMap::new();
     for_each_in(
         connection,
@@ -637,17 +633,12 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
             Ok(())
         },
     )?;
-    for (key, row) in songs
-        .keys
-        .iter()
-        .zip(rows::read(connection, ListKind::Songs, &songs.keys)?)
-    {
-        if let Row::Song(song) = row {
-            results.songs.push(SongFound {
-                song,
-                image_id: covers.get(key).copied().map(Into::into),
-            });
-        }
+    for (key, maybe_song) in songs.keys.iter().zip(rows::songs(connection, &songs.keys)?) {
+        let Some(song) = maybe_song else { continue };
+        results.songs.push(SongFound {
+            song,
+            image_id: covers.get(key).copied().map(Into::into),
+        });
     }
     Ok(results)
 }
@@ -720,5 +711,71 @@ mod tests {
         assert_eq!(tiers(needed(found(&[2, 1, 2, 0]), 3)), [0, 1, 2, 2]);
         assert_eq!(tiers(needed(found(&[1, 1, 1]), 2)), [1, 1, 1]);
         assert_eq!(tiers(needed(found(&[2]), 5)), [2]);
+    }
+
+    #[test]
+    fn rows_songs_preserves_index_alignment_across_missing_keys() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE listener (id INTEGER PRIMARY KEY);
+             INSERT INTO listener VALUES (1);
+             CREATE TABLE entity_successor (entity_id INTEGER PRIMARY KEY, successor_id INTEGER);
+             CREATE TABLE artist_credit (id INTEGER PRIMARY KEY, display_text TEXT NOT NULL);
+             CREATE TABLE artist_credit_name (
+                 artist_credit_id INTEGER, artist_id INTEGER, position INTEGER
+             );
+             CREATE TABLE artist (id INTEGER PRIMARY KEY, public_uuid BLOB NOT NULL);
+             CREATE TABLE recording (id INTEGER PRIMARY KEY, public_uuid BLOB NOT NULL);
+             INSERT INTO recording VALUES (10, zeroblob(16));
+             CREATE TABLE image (id INTEGER PRIMARY KEY, public_uuid BLOB NOT NULL);
+             INSERT INTO image VALUES (50, X'22222222222222222222222222222222');
+             CREATE TABLE release (
+                 id INTEGER PRIMARY KEY, public_uuid BLOB NOT NULL,
+                 display_title TEXT, display_year INTEGER, display_image_id INTEGER
+             );
+             INSERT INTO release VALUES (20, zeroblob(16), 'Night', 1999, 50);
+             CREATE TABLE track (
+                 id INTEGER PRIMARY KEY, public_uuid BLOB NOT NULL, recording_id INTEGER,
+                 release_id INTEGER, display_title TEXT, filed_title TEXT,
+                 display_artist_credit_id INTEGER, display_disc_number INTEGER,
+                 display_track_number INTEGER, display_duration_ms INTEGER,
+                 display_added_at_ms INTEGER
+             );
+             INSERT INTO track VALUES (
+                 2, X'11111111111111111111111111111111', 10, 20, 'Alive', 'alive',
+                 NULL, 1, 1, 1000, 1000
+             );
+             CREATE TABLE source (
+                 id INTEGER PRIMARY KEY, root_id INTEGER, server_id INTEGER, kind TEXT
+             );
+             CREATE TABLE server (id INTEGER PRIMARY KEY, public_uuid BLOB);
+             CREATE TABLE audio_asset (
+                 id INTEGER PRIMARY KEY, codec TEXT, lossless INTEGER,
+                 bit_depth INTEGER, sample_rate_hz INTEGER, bitrate_kbps INTEGER
+             );
+             CREATE TABLE source_item (
+                 id INTEGER PRIMARY KEY, source_instance_id INTEGER, item_kind TEXT,
+                 current_revision_id INTEGER, retired_at_ms INTEGER, missing_since_ms INTEGER
+             );
+             INSERT INTO source_item VALUES (1, 1, 'file', 1, NULL, NULL);
+             CREATE TABLE source_item_revision (id INTEGER PRIMARY KEY, audio_asset_id INTEGER);
+             CREATE TABLE placement (
+                 source_item_id INTEGER, recording_id INTEGER, track_id INTEGER
+             );
+             INSERT INTO placement VALUES (1, 10, 2);
+             CREATE TABLE listener_recording_state (
+                 listener_id INTEGER, recording_id INTEGER, plays INTEGER,
+                 last_played_at_ms INTEGER, rating INTEGER, loved INTEGER
+             );",
+        )
+        .unwrap();
+        // Key 1 is missing/retired; key 2 is live. `rows::songs` must align `None` at index 0
+        // and `Some(track 2)` at index 1 so zipping with `songs.keys` keeps covers aligned.
+        let keys = [1_i64, 2_i64];
+        let songs = rows::songs(&db, &keys).unwrap();
+        assert_eq!(songs.len(), 2);
+        assert!(songs[0].is_none());
+        let second = songs[1].as_ref().expect("live song at index 1");
+        assert_eq!(Id::from(second.track_id), Id::from_bytes([0x11; 16]));
     }
 }

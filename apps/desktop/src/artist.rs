@@ -13,10 +13,10 @@
 //! stays as they scroll; otherwise it goes under them. With no plays of
 //! theirs there is none.
 //!
-//! What it reads: `artists.get`, their records and their songs on no record
-//! as whole lists read through views closed at once, and `history.artist`;
-//! again when the library changes, and after a change of plays alone only
-//! their songs and your history with them.
+//! What it reads: `artists.get`, their records (`albums.list`) and their
+//! songs on no record (`tracks.list`), and `history.artist`; again when the
+//! library changes, and after a change of plays alone only their songs and
+//! your history with them.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -29,15 +29,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, canvas, div, img,
     prelude::FluentBuilder, px,
 };
-use ritornel_client::Client;
-use ritornel_contract::methods::{
-    ArtistsGet, HistoryArtist, ListClose, ListOpen, ListSectionsCall, ListWindowCall,
-};
+use ritornel_client::{Client, WholeList};
+use ritornel_contract::methods::{AlbumsList, ArtistsGet, HistoryArtist, Method, TracksList};
 use ritornel_contract::{
     AlbumTile, ArtistGetParams, ArtistPage, ContextKind, Event, FILTER_VERSION, Filter,
-    HistoryArtistParams, HistoryOf, Id, LibraryChange, ListKind, ListOpenParams, ListWindowParams,
-    PlayContext, Predicate, Query, RecordPlayed, Row, Section, Shelf, SongRow, Sort, SortKey,
-    ViewParams,
+    HistoryArtistParams, HistoryOf, Id, LibraryChange, ListParams, Page, PlayContext, Predicate,
+    RecordPlayed, Section, Shelf, SongRow, SortKey,
 };
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
@@ -80,62 +77,25 @@ pub(crate) enum ArtistEvent {
     Up(Id),
 }
 
-/// A list read whole: its rows and its sections.
-struct Whole {
-    rows: Vec<Row>,
-    sections: Vec<Section>,
-    revision: u64,
-}
-
-/// Reads a whole list through a view of its own, and closes the view.
-async fn read_whole(
+/// Reads a whole list page by page within a single `catalogRevision` snapshot.
+async fn read_whole<M, T>(
     client: &Client,
-    kind: ListKind,
-    query: Query,
-) -> Result<Whole, ritornel_client::Error> {
-    let opened = client
-        .call::<ListOpen>(&ListOpenParams {
-            kind,
-            query,
-            window: Some(ritornel_contract::Window {
-                offset: 0,
-                limit: WINDOW,
-            }),
-            replaces: None,
+    filter: Option<Filter>,
+    sort: Option<SortKey>,
+    with_sections: bool,
+) -> Result<WholeList<T>, ritornel_client::Error>
+where
+    M: Method<Params = ListParams, Result = Page<T>>,
+{
+    client
+        .read_all_pages::<M, T>(&ListParams {
+            filter,
+            sort,
+            limit: Some(WINDOW),
+            include_sections: with_sections.then_some(true),
+            ..ListParams::default()
         })
-        .await?;
-    let mut rows = opened.rows;
-    let read = async {
-        while (rows.len() as u64) < opened.total {
-            let window = client
-                .call::<ListWindowCall>(&ListWindowParams {
-                    view: opened.view.clone(),
-                    offset: rows.len() as u64,
-                    limit: WINDOW,
-                })
-                .await?;
-            if window.rows.is_empty() {
-                break;
-            }
-            rows.extend(window.rows);
-        }
-        client
-            .call::<ListSectionsCall>(&ViewParams {
-                view: opened.view.clone(),
-            })
-            .await
-    };
-    let sections = read.await;
-    let _ = client
-        .call::<ListClose>(&ViewParams {
-            view: opened.view.clone(),
-        })
-        .await;
-    Ok(Whole {
-        rows,
-        sections: sections?.sections,
-        revision: opened.library_revision,
-    })
+        .await
 }
 
 fn filter(predicate: Predicate) -> Option<Filter> {
@@ -145,23 +105,18 @@ fn filter(predicate: Predicate) -> Option<Filter> {
     })
 }
 
-/// Rows into shelves, by the sections that say where each begins.
-fn shelve(rows: &[Row], sections: &[Section]) -> Vec<(Shelf, Vec<AlbumTile>)> {
+/// Albums into shelves, by the sections that say where each begins.
+fn shelve(albums: &[AlbumTile], sections: &[Section]) -> Vec<(Shelf, Vec<AlbumTile>)> {
     let mut shelves = Vec::new();
     for (at, section) in sections.iter().enumerate() {
         let start = section.index as usize;
         let end = sections
             .get(at + 1)
-            .map_or(rows.len(), |next| next.index as usize);
-        let records: Vec<AlbumTile> = rows
-            .get(start..end.min(rows.len()))
+            .map_or(albums.len(), |next| next.index as usize);
+        let records: Vec<AlbumTile> = albums
+            .get(start..end.min(albums.len()))
             .unwrap_or_default()
-            .iter()
-            .filter_map(|row| match row {
-                Row::Album(tile) => Some(tile.clone()),
-                _ => None,
-            })
-            .collect();
+            .to_vec();
         if let Some(shelf) = section.shelf
             && !records.is_empty()
         {
@@ -171,23 +126,13 @@ fn shelve(rows: &[Row], sections: &[Section]) -> Vec<(Shelf, Vec<AlbumTile>)> {
     shelves
 }
 
-fn songs_of(whole: Whole) -> Vec<SongRow> {
-    whole
-        .rows
-        .into_iter()
-        .filter_map(|row| match row {
-            Row::Song(song) => Some(song),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Everything the page reads, at once.
 struct Read {
     artist: Option<ArtistPage>,
     shelves: Option<Vec<(Shelf, Vec<AlbumTile>)>>,
     songs: Vec<SongRow>,
-    songs_revision: u64,
+    songs_revision: Option<u64>,
+    catalog_revision: Option<u64>,
     history: Option<HistoryOf>,
     revision: u64,
 }
@@ -243,6 +188,7 @@ pub(crate) struct Artist {
     /// Which of the artist's header pictures have an active read in flight.
     in_flight_pictures: Unread,
     revision: u64,
+    catalog_revision: u64,
     /// Whether it is behind another page, kept for Back, and what changed
     /// meanwhile.
     freshness: crate::stage::Freshness,
@@ -334,6 +280,7 @@ impl Artist {
                     // Revisions are the server's: another may count from
                     // lower.
                     page.revision = 0;
+                    page.catalog_revision = 0;
                     // What could not be read is asked for again at once.
                     page.covers.reset_session();
                     page.returns += 1;
@@ -354,7 +301,20 @@ impl Artist {
                     false
                 }
                 LinkEvent::Server(Event::Library(event))
-                    if event.library_revision > page.revision =>
+                    if {
+                        let has_catalog = event.changed.is_empty()
+                            || event.changed.iter().any(|change| {
+                                matches!(
+                                    change,
+                                    LibraryChange::Membership | LibraryChange::Metadata
+                                )
+                            });
+                        let has_history_or_ratings = event.changed.iter().any(|change| {
+                            matches!(change, LibraryChange::Stats | LibraryChange::Ratings)
+                        });
+                        (has_catalog && event.catalog_revision > page.catalog_revision)
+                            || (has_history_or_ratings && event.library_revision > page.revision)
+                    } =>
                 {
                     !event.changed.is_empty()
                         && event
@@ -386,6 +346,7 @@ impl Artist {
             fetch_gen: 0,
             in_flight_pictures: Unread::default(),
             revision: 0,
+            catalog_revision: 0,
             freshness: crate::stage::Freshness::default(),
             whole_wanted: false,
             reading: None,
@@ -498,69 +459,71 @@ impl Artist {
             cx.notify();
         }
         let client = Arc::clone(&self.net.client);
-        let artist_id = self.artist_id;
+        let artist_id: ritornel_contract::ArtistId = self.artist_id.into();
         let read = self.net.rt().spawn(async move {
-            let params = ArtistGetParams {
-                artist_id: artist_id.into(),
-            };
-            let loose = read_whole(
+            let loose = read_whole::<TracksList, SongRow>(
                 &client,
-                ListKind::Songs,
-                Query {
-                    filter: filter(Predicate::All {
-                        of: vec![
-                            Predicate::ByArtist {
-                                artist_id: artist_id.into(),
-                            },
-                            Predicate::NoRecord,
-                        ],
-                    }),
-                    ..Query::default()
-                },
+                filter(Predicate::All {
+                    of: vec![Predicate::ByArtist { artist_id }, Predicate::NoRecord],
+                }),
+                None,
+                false,
             );
-            let of = HistoryArtistParams {
-                artist_id: Some(artist_id.into()),
+            let history_p = HistoryArtistParams {
+                artist_id: Some(artist_id),
                 key: None,
             };
-            let history = client.call::<HistoryArtist>(&of);
+            let history = client.call::<HistoryArtist>(&history_p);
             if plays_only {
                 let (loose, history) = tokio::join!(loose, history);
                 let loose = loose?;
+                let history = history.ok();
+                let songs_rev = loose.library_revision;
+                let min_rev = history
+                    .as_ref()
+                    .map_or(songs_rev, |h| songs_rev.min(h.library_revision));
                 return Ok::<_, ritornel_client::Error>(Read {
                     artist: None,
                     shelves: None,
-                    revision: loose.revision,
-                    songs_revision: loose.revision,
-                    songs: songs_of(loose),
-                    history: history.ok(),
+                    revision: min_rev,
+                    songs_revision: Some(songs_rev),
+                    catalog_revision: None,
+                    songs: loose.items,
+                    history,
                 });
             }
-            let records = read_whole(
-                &client,
-                ListKind::Albums,
-                Query {
-                    filter: filter(Predicate::WithArtist {
-                        artist_id: artist_id.into(),
-                    }),
-                    sort: Some(vec![Sort {
-                        key: SortKey::Discography,
-                    }]),
-                    ..Query::default()
-                },
+            let artist_p = ArtistGetParams { artist_id };
+            let (artist, records, loose, history) = tokio::join!(
+                client.call::<ArtistsGet>(&artist_p),
+                read_whole::<AlbumsList, AlbumTile>(
+                    &client,
+                    filter(Predicate::WithArtist { artist_id }),
+                    Some(SortKey::Discography),
+                    true,
+                ),
+                loose,
+                history
             );
-            let (artist, records, loose, history) =
-                tokio::join!(client.call::<ArtistsGet>(&params), records, loose, history);
             let (artist, records, loose) = (artist?, records?, loose?);
+            let history = history.ok();
+            let songs_rev = loose.library_revision;
+            let library_rev = [artist.library_revision, records.library_revision, songs_rev]
+                .into_iter()
+                .chain(history.as_ref().map(|h| h.library_revision))
+                .min()
+                .unwrap_or(songs_rev);
+            let catalog_rev = artist
+                .catalog_revision
+                .min(records.catalog_revision)
+                .min(loose.catalog_revision);
             Ok(Read {
-                revision: artist
-                    .library_revision
-                    .max(records.revision)
-                    .max(loose.revision),
+                revision: library_rev,
                 artist: Some(artist),
-                shelves: Some(shelve(&records.rows, &records.sections)),
-                songs_revision: loose.revision,
-                songs: songs_of(loose),
-                history: history.ok(),
+                shelves: Some(shelve(&records.items, &records.sections)),
+                songs_revision: Some(songs_rev),
+                catalog_revision: Some(catalog_rev),
+                songs: loose.items,
+                history,
             })
         });
         self.reading = Some(cx.spawn(async move |this, cx| {
@@ -593,11 +556,10 @@ impl Artist {
     }
 
     fn took(&mut self, read: Read, cx: &mut Context<Self>) {
-        self.revision = self.revision.max(read.revision).max(
-            read.history
-                .as_ref()
-                .map_or(0, |history| history.library_revision),
-        );
+        self.revision = self.revision.max(read.revision);
+        if let Some(catalog_revision) = read.catalog_revision {
+            self.catalog_revision = self.catalog_revision.max(catalog_revision);
+        }
         if let Some(history) = read.history {
             self.history = Some(history);
         }
@@ -612,8 +574,9 @@ impl Artist {
             self.measured_area = 0.;
         }
         let context = PlayContext::of(ContextKind::Artist, Some(self.artist_id));
+        let songs_rev = read.songs_revision.unwrap_or(self.revision);
         self.tracks.update(cx, |tracks, cx| {
-            tracks.set(read.songs, read.songs_revision, None, context, cx)
+            tracks.set(read.songs, songs_rev, None, context, cx)
         });
         self.problem = None;
     }
@@ -1877,12 +1840,16 @@ mod tests {
                         "portrait": true,
                         "dominantColor": null,
                         "libraryRevision": 1,
+                        "catalogRevision": 1,
                     })),
-                    "list.open" => Ok(json!({
-                        "view": "view", "total": 0, "libraryRevision": 1, "offset": 0, "rows": [],
+                    "albums.list" => Ok(json!({
+                        "total": 0, "offset": 0, "catalogRevision": 1, "libraryRevision": 1,
+                        "items": [], "sections": [],
                     })),
-                    "list.sections" => Ok(json!({ "sections": [] })),
-                    "list.close" => Ok(json!({ "closed": true })),
+                    "tracks.list" => Ok(json!({
+                        "total": 0, "offset": 0, "catalogRevision": 1, "libraryRevision": 1,
+                        "items": [],
+                    })),
                     _ => Err(ritornel_contract::RpcError::new(
                         ritornel_contract::ErrorCode::Unsupported,
                         "not in this test",
@@ -2306,12 +2273,141 @@ mod tests {
                     shelves: None,
                     revision: 1,
                     songs: Vec::new(),
-                    songs_revision: 1,
+                    songs_revision: Some(1),
+                    catalog_revision: Some(1),
                     history: None,
                 },
                 cx,
             );
             assert!(page.problem.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn artist_plays_only_refresh_does_not_advance_catalog_revision(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, hub};
+
+        let (net, _asked) = hub(Vec::new(), Answers::default());
+        let (page, _link, cx) = open(net, cx);
+        page.update(cx, |page, cx| {
+            page.took(
+                Read {
+                    artist: None,
+                    shelves: None,
+                    revision: 1,
+                    songs: Vec::new(),
+                    songs_revision: Some(1),
+                    catalog_revision: Some(2),
+                    history: None,
+                },
+                cx,
+            );
+            assert_eq!(page.catalog_revision, 2);
+
+            // A plays-only refresh (`catalog_revision: None`) leaves the
+            // header/discography watermark at 2 instead of advancing it.
+            page.took(
+                Read {
+                    artist: None,
+                    shelves: None,
+                    revision: 5,
+                    songs: Vec::new(),
+                    songs_revision: Some(5),
+                    catalog_revision: None,
+                    history: None,
+                },
+                cx,
+            );
+            assert_eq!(page.catalog_revision, 2);
+            assert_eq!(page.revision, 5);
+        });
+    }
+
+    #[gpui::test]
+    fn artist_plays_only_stamps_loose_revision_and_keeps_oldest_watermark(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use serde_json::json;
+
+        let (send, mut calls) = tokio::sync::mpsc::channel::<String>(64);
+        let (answer, receive) = tokio::sync::mpsc::channel(64);
+        let _runtime = crate::net::rt().enter();
+        let client = Arc::new(ritornel_client::Client::over_memory(send, receive));
+        let tracks_rev = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let history_rev = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let tr = Arc::clone(&tracks_rev);
+        let hr = Arc::clone(&history_rev);
+        crate::net::rt().spawn(async move {
+            while let Some(text) = calls.recv().await {
+                let Ok(ritornel_contract::Frame::Request(request)) =
+                    ritornel_contract::Frame::decode(&text)
+                else {
+                    continue;
+                };
+                let outcome = match request.method.as_str() {
+                    "artists.get" => Ok(json!({
+                        "artistId": ArtistId::from(ARTIST),
+                        "name": "Invented Artist",
+                        "sortName": null,
+                        "albumCount": 0,
+                        "trackCount": 0,
+                        "imageId": null,
+                        "portrait": false,
+                        "dominantColor": null,
+                        "libraryRevision": 1,
+                        "catalogRevision": 1,
+                    })),
+                    "albums.list" => Ok(json!({
+                        "total": 0, "offset": 0, "catalogRevision": 1, "libraryRevision": 1,
+                        "items": [], "sections": [],
+                    })),
+                    "tracks.list" => Ok(json!({
+                        "total": 0, "offset": 0, "catalogRevision": 4,
+                        "libraryRevision": tr.load(std::sync::atomic::Ordering::Relaxed),
+                        "items": [],
+                    })),
+                    "history.artist" => Ok(json!({
+                        "plays": 0, "lastYear": 0, "years": [], "records": [], "sentence": [],
+                        "libraryRevision": hr.load(std::sync::atomic::Ordering::Relaxed),
+                    })),
+                    _ => Err(ritornel_contract::RpcError::new(
+                        ritornel_contract::ErrorCode::Unsupported,
+                        "not in this test",
+                    )),
+                };
+                let frame = ritornel_contract::Frame::Response(ritornel_contract::Response {
+                    id: Some(request.id),
+                    outcome,
+                });
+                if answer.send(frame.encode()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let (_pictures, address) = Pictures::start();
+        let net = Net::satellite(client, Default::default()).with_art(address, SIZES.to_vec());
+        let (page, _link, cx) = open(net, cx);
+        until(&page, cx, "initial load settled", |page| {
+            page.page.is_some()
+        });
+
+        tracks_rev.store(10, std::sync::atomic::Ordering::Relaxed);
+        history_rev.store(12, std::sync::atomic::Ordering::Relaxed);
+        page.update(cx, |page, cx| {
+            page.whole_wanted = false;
+            page.catalog_revision = 4;
+            page.read(true, cx);
+        });
+        until(&page, cx, "plays-only refresh completed", |page| {
+            page.revision == 10
+        });
+        page.read_with(cx, |page, cx| {
+            assert_eq!(
+                page.revision, 10,
+                "oldest revision across loose (10) & history (12)"
+            );
+            assert_eq!(page.catalog_revision, 4);
+            assert_eq!(page.tracks.read(cx).revision(), 10);
         });
     }
 }

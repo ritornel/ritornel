@@ -1,20 +1,22 @@
-//! Resolves a controller's view before a request leaves its hub.
-//! See "Routing playback and queue calls" in docs/internals/contract.md.
+//! Resolves a controller's query before a request leaves its hub via
+//! `player.loadTracks`. See "Routing playback and queue calls" in
+//! docs/internals/contract.md.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use ritornel_contract::methods::{Method, PlaybackPlay, QueueEdit};
+use ritornel_contract::methods::{Method, PlaybackPlay, PlayerLoadTracks, QueueEdit};
 use ritornel_contract::{
-    ErrorCode, Frame, Id, PlaySource, QueueEditParams, Request, RequestId, RpcError,
+    ErrorCode, Frame, Id, LoadTracksAction, PlayContext, PlaySource, PlayerLoadTracksParams,
+    QueueEditParams, Request, RequestId, RpcError,
 };
-use ritornel_engine::Fingerprint;
+use ritornel_engine::{Fingerprint, ListError};
 use ritornel_playback::Catalog;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::playback::{MAX_VIEW_FROM_HUB, refused};
+use super::lists::list_error;
+use super::playback::{MAX_QUERY_FROM_HUB, PLAYBACK_QUERY_SESSION_CLOSED_REASON, refused};
 use super::{Core, MAX_MESSAGE_BYTES, fingerprint, lock, read_params};
-use crate::session::Session;
 
 const REWRITE_TTL: Duration = Duration::from_secs(3 * 60);
 const MAX_REWRITES: usize = 32;
@@ -25,12 +27,15 @@ struct Rewrite {
     player: Id,
     key: Id,
     original: Fingerprint,
+    method: &'static str,
     params: Box<str>,
     created: Instant,
 }
 
-/// A session owns its rewrites just as it owns its views. Only the written
-/// params are kept, with bounds on both their total bytes and entry count.
+/// A hub caches its rewritten hub-to-satellite calls across session reconnects
+/// so retries return the exact resolved `player.loadTracks` payload without
+/// drift. Only the written params are kept, with bounds on both their total
+/// bytes and entry count.
 #[derive(Debug, Default)]
 pub(crate) struct Rewrites(VecDeque<Rewrite>);
 
@@ -41,7 +46,7 @@ impl Rewrites {
         key: Id,
         original: Fingerprint,
         now: Instant,
-    ) -> Result<Option<Value>, RpcError> {
+    ) -> Result<Option<(&'static str, Value)>, RpcError> {
         self.0
             .retain(|r| now.duration_since(r.created) < REWRITE_TTL);
         let Some(saved) = self.0.iter().find(|r| r.player == player && r.key == key) else {
@@ -54,7 +59,7 @@ impl Rewrites {
             ));
         }
         serde_json::from_str(&saved.params)
-            .map(Some)
+            .map(|value| Some((saved.method, value)))
             .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
     }
 
@@ -92,97 +97,162 @@ fn written_params(method: &str, params: &Value) -> Result<Box<str>, RpcError> {
 impl Core {
     pub(super) fn prepare_player_call(
         &self,
-        session: &Session,
         target: Id,
-        method: &str,
+        method: &'static str,
         params: Option<Value>,
-    ) -> Result<Option<Value>, RpcError> {
-        let (key, source, start, original) = match method {
+    ) -> Result<(&'static str, Option<Value>, Option<RpcError>), RpcError> {
+        let (key, source, context, action, original) = match method {
             PlaybackPlay::NAME => {
                 self.require_online_player(target)?;
                 let p = read_params::<PlaybackPlay>(params.clone())?;
-                let original = fingerprint::<PlaybackPlay>(&p)?;
-                (p.command_id, p.source, p.start, original)
+                let fp = fingerprint::<PlaybackPlay>(&p)?;
+                (
+                    p.command_id,
+                    p.source,
+                    p.context,
+                    LoadTracksAction::Play {
+                        start: p.start,
+                        shuffle: p.shuffle,
+                    },
+                    fp,
+                )
             }
             QueueEdit::NAME => {
                 let edit = read_params::<QueueEdit>(params.clone())?;
                 let QueueEditParams::Add(p) = &edit else {
-                    return Ok(params);
+                    return Ok((method, params, None));
                 };
                 self.require_online_player(target)?;
-                let original = fingerprint::<QueueEdit>(&edit)?;
-                (p.command_id, p.source.clone(), None, original)
+                let fp = fingerprint::<QueueEdit>(&edit)?;
+                let act = LoadTracksAction::Add {
+                    place: p.place,
+                    expected_revision: p.expected_revision,
+                    play_if_empty: p.play_if_empty,
+                };
+                (p.command_id, p.source.clone(), p.context, act, fp)
             }
-            _ => return Ok(params),
+            _ => return Ok((method, params, None)),
         };
-        // The typed source above requires an object. Never pass a controller's
-        // claim that its own IDs were checked through to the player.
-        let mut params = params.unwrap_or_default();
-        let fields = params
-            .as_object_mut()
-            .ok_or_else(|| RpcError::new(ErrorCode::Invalid, "a player call needs an object"))?;
-        fields.remove("tracksKnown");
-        let mut rewrites = lock(&session.rewrites);
-        if let Some(saved) = rewrites.get(target, key.into(), original, Instant::now())? {
-            return Ok(Some(saved));
+        if let Some((saved_method, saved)) =
+            lock(&self.rewrites).get(target, key.into(), original, Instant::now())?
+        {
+            return Ok((saved_method, Some(saved), None));
         }
-        match source {
-            PlaySource::View { view } => {
-                let (tracks, _, moved) = self
-                    .with_stores(|stores| {
-                        Self::songs_from_view(
-                            stores.library_read().as_deref(),
-                            session,
-                            &view,
-                            start.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
-                            Some(MAX_VIEW_FROM_HUB),
-                        )
-                    })
-                    .ok_or_else(|| {
-                        RpcError::new(ErrorCode::Unavailable, "the server is stopping")
-                    })??;
-                let track_ids = tracks.into_iter().map(Into::into).collect();
-                fields.insert("source".into(), json!(PlaySource::Tracks { track_ids }));
-                if let Some(moved) = moved {
-                    fields.insert("start".into(), json!(moved));
+        let make_load = |track_ids, ctx, load_action| -> Result<_, RpcError> {
+            let value = serde_json::to_value(PlayerLoadTracksParams {
+                command_id: key,
+                track_ids,
+                context: ctx,
+                action: load_action,
+                command_fingerprint: ritornel_contract::hex::encode(original.as_bytes()),
+            })
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+            let wire = written_params(PlayerLoadTracks::NAME, &value)?;
+            Ok((PlayerLoadTracks::NAME, Some(value), Some(wire)))
+        };
+        let prepared = match source {
+            PlaySource::Query {
+                collection,
+                sort,
+                filter,
+                text,
+                start_track_id,
+            } => {
+                if let LoadTracksAction::Play { start: Some(_), .. } = action
+                    && start_track_id.is_some()
+                {
+                    return Err(RpcError::new(
+                        ErrorCode::Invalid,
+                        "specify either start or startTrackId, not both",
+                    ));
                 }
-                if fields.get("context").is_none_or(Value::is_null) {
-                    fields.insert("context".into(), json!({"type":"query"}));
+                let library = self
+                    .with_stores(|s| s.library_read().clone())
+                    .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?
+                    .ok_or_else(|| list_error(ritornel_engine::Error::NoLibrary.into()))?;
+                let resolved = library.resolve_playback_query(
+                    collection,
+                    sort,
+                    filter.as_ref(),
+                    text.as_deref(),
+                    start_track_id,
+                );
+                match resolved {
+                    Ok((tracks, _)) if tracks.len() > MAX_QUERY_FROM_HUB => {
+                        let too_many = RpcError::new(
+                            ErrorCode::Invalid,
+                            format!("a remote player accepts at most {MAX_QUERY_FROM_HUB} tracks"),
+                        );
+                        return Ok((method, params, Some(too_many)));
+                    }
+                    Ok((tracks, query_start)) => make_load(
+                        tracks.into_iter().map(Into::into).collect(),
+                        context.unwrap_or(PlayContext::Query),
+                        match action {
+                            LoadTracksAction::Play { start, shuffle } => LoadTracksAction::Play {
+                                start: query_start.and_then(|n| u32::try_from(n).ok()).or(start),
+                                shuffle,
+                            },
+                            add @ LoadTracksAction::Add { .. } => add,
+                        },
+                    )?,
+                    // On `NotFound` or `HistoryRebuilding` after cache eviction,
+                    // let the satellite check its stored receipt before returning the error.
+                    Err(
+                        err @ (ListError::NotFound(_)
+                        | ListError::Engine(ritornel_engine::Error::HistoryRebuilding)),
+                    ) => return Ok((method, params, Some(list_error(err)))),
+                    Err(error) => return Err(list_error(error)),
                 }
-                fields.insert("tracksKnown".into(), Value::Bool(true));
-                rewrites.insert(Rewrite {
-                    player: target,
-                    key: key.into(),
-                    original,
-                    params: written_params(method, &params)?,
-                    created: Instant::now(),
-                });
             }
             PlaySource::Tracks { track_ids } => {
-                let ids: Vec<Id> = track_ids.into_iter().map(Into::into).collect();
-                drop(rewrites);
-                // If a row has gone since a first attempt, the player can
-                // still replay its receipt before validating the IDs afresh.
-                if self
+                let ids: Vec<Id> = track_ids.iter().map(|&id| id.into()).collect();
+                let all_known = self
                     .with_library(|_, library| library.unknown_appearance(&ids))
                     .transpose()
                     .map_err(refused)?
-                    == Some(None)
-                {
-                    // The removed player ID leaves room for this flag and the link's request ID.
-                    fields.insert("tracksKnown".into(), Value::Bool(true));
+                    == Some(None);
+                if all_known {
+                    make_load(track_ids, context.unwrap_or(PlayContext::Manual), action)?
+                } else {
+                    let cached = params
+                        .as_ref()
+                        .map(|v| written_params(method, v))
+                        .transpose()?;
+                    (method, params, cached)
                 }
             }
-            PlaySource::Release { .. } => {}
+            PlaySource::Release { .. } => return Ok((method, params, None)),
+        };
+        let (routed_method, routed_params, to_cache) = prepared;
+        if let Some(encoded) = to_cache {
+            let mut rewrites = lock(&self.rewrites);
+            if let Some((m, s)) = rewrites.get(target, key.into(), original, Instant::now())? {
+                return Ok((m, Some(s), None));
+            }
+            rewrites.insert(Rewrite {
+                player: target,
+                key: key.into(),
+                original,
+                method: routed_method,
+                params: encoded,
+                created: Instant::now(),
+            });
         }
-        Ok(Some(params))
+        Ok((routed_method, routed_params, None))
     }
+}
+
+pub(super) fn is_query_session_closed_fallback(err: &RpcError) -> bool {
+    err.data.code == ErrorCode::Unavailable
+        && err.data.details.get("reason").and_then(Value::as_str)
+            == Some(PLAYBACK_QUERY_SESSION_CLOSED_REASON)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ritornel_contract::{CommandId, TrackId};
+    use ritornel_contract::TrackId;
 
     fn id(byte: u8) -> Id {
         Id::from_bytes([byte; 16])
@@ -191,12 +261,13 @@ mod tests {
     #[test]
     fn rewrites_expire_and_evict_the_oldest_at_either_bound() {
         let now = Instant::now();
-        let original = Fingerprint::of("queue.edit", b"view");
+        let original = Fingerprint::of("queue.edit", b"query");
         let rewrite = |key, size| Rewrite {
             player: id(1),
             key: id(key),
             original,
-            params: json!("a".repeat(size)).to_string().into(),
+            method: PlayerLoadTracks::NAME,
+            params: serde_json::json!("a".repeat(size)).to_string().into(),
             created: now,
         };
         let mut saved = Rewrites::default();
@@ -206,7 +277,7 @@ mod tests {
         assert_eq!(saved.get(id(1), id(0), original, now).unwrap(), None);
         assert_eq!(
             saved.get(id(1), id(1), original, now).unwrap(),
-            Some(json!("a"))
+            Some((PlayerLoadTracks::NAME, serde_json::json!("a")))
         );
         assert_eq!(saved.get(id(2), id(1), original, now).unwrap(), None);
 
@@ -226,14 +297,19 @@ mod tests {
 
     #[test]
     fn twenty_thousand_ids_fit_and_the_envelope_counts_toward_the_limit() {
-        let params = json!({
-            "commandId":CommandId::from(id(1)),
-            "source":{"type":"tracks","trackIds":vec![TrackId::from(id(2)); MAX_VIEW_FROM_HUB]},
-            "context":{"type":"query"},
-            "tracksKnown":true,
-        });
-        assert!(written_params(PlaybackPlay::NAME, &params).is_ok());
-        let mut params = json!({"extra":""});
+        let params = serde_json::to_value(PlayerLoadTracksParams {
+            command_id: id(1).into(),
+            track_ids: vec![TrackId::from(id(2)); MAX_QUERY_FROM_HUB],
+            context: PlayContext::Query,
+            action: LoadTracksAction::Play {
+                start: None,
+                shuffle: None,
+            },
+            command_fingerprint: "0".repeat(64),
+        })
+        .unwrap();
+        assert!(written_params(PlayerLoadTracks::NAME, &params).is_ok());
+        let mut params = serde_json::json!({"extra":""});
         let envelope = |params: Value| {
             Frame::Request(Request {
                 id: RequestId::Number(i64::MAX),
@@ -244,9 +320,9 @@ mod tests {
             .len()
         };
         let padding = MAX_MESSAGE_BYTES - envelope(params.clone());
-        params["extra"] = json!("x".repeat(padding));
+        params["extra"] = serde_json::json!("x".repeat(padding));
         assert!(written_params(QueueEdit::NAME, &params).is_ok());
-        params["extra"] = json!("x".repeat(padding + 1));
+        params["extra"] = serde_json::json!("x".repeat(padding + 1));
         assert_eq!(
             written_params(QueueEdit::NAME, &params).unwrap_err().kind(),
             ErrorCode::Invalid

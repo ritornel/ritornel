@@ -9,20 +9,20 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
-    LibraryCreate, LibraryScan, LibrarySetRating, LibraryStats, LinkInvite, LinkManage,
-    LinkObservation, LinkPing, LinkStatusCall, ListClose, ListOpen, ListWindowCall, PlaybackGet,
-    PlaybackPause, PlaybackPlay, QueueWindow, ServerSetSettings, ServerSettingsCall, ServerStatus,
-    ServersList, SourcesAdd,
+    AlbumsList, LibraryCreate, LibraryScan, LibrarySetRating, LibraryStats, LinkInvite, LinkManage,
+    LinkObservation, LinkPing, LinkStatusCall, LinkTotalsSinceCall, PlaybackGet, PlaybackPause,
+    PlaybackPlay, QueueWindow, ServerSetSettings, ServerSettingsCall, ServerStatus, ServersList,
+    SourcesAdd, TracksList,
 };
 use ritornel_client::contract::{
     Awake, CONTRACT_VERSION, ClientKind, ErrorCode, Event, HelloParams, Id, ImageId, InviteLink,
     LibraryCreateParams, LinkInviteParams, LinkManageParams, LinkObservationParams, LinkPingParams,
-    LinkRequest, LinkStatus, ListKind, ListOpenParams, ListWindowParams, MIN_CONTRACT_VERSION,
-    NoParams, ObservationTaken, Permission, PermissionSet, PlaySource, PlaybackCommandParams,
-    PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind, Query, QueueOrder,
-    QueueWindowParams, RatingSetParams, Row, ScanStartParams, SecretString, SecretUrl, ServerRole,
-    SetBy, SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, TrackId, ViewParams,
-    Window, capability, hex, link_request_proof, route,
+    LinkRequest, LinkStatus, LinkTotalsSinceParams, ListParams, MIN_CONTRACT_VERSION, NoParams,
+    ObservationTaken, Permission, PermissionSet, PlaySource, PlaybackCommandParams,
+    PlaybackGetParams, PlaybackPlayParams, PlaybackStatus, PlayerKind, QueryCollection, QueueOrder,
+    QueueWindowParams, RatingSetParams, ScanStartParams, SecretString, SecretUrl, ServerRole,
+    SetBy, SetServerSettingsParams, SongRow, SourcesAddParams, TokenRole, Topic, TrackId,
+    capability, hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -150,15 +150,10 @@ async fn linked(scratch: &Scratch) -> (Server, Client, Server, Client) {
     (hub, hub_client, desk, desk_client)
 }
 
-fn songs() -> ListOpenParams {
-    ListOpenParams {
-        kind: ListKind::Songs,
-        query: Query::default(),
-        window: Some(Window {
-            offset: 0,
-            limit: 100,
-        }),
-        replaces: None,
+fn songs() -> ListParams {
+    ListParams {
+        limit: Some(100),
+        ..ListParams::default()
     }
 }
 
@@ -813,22 +808,19 @@ async fn a_satellite_reads_the_hubs_library_through_its_link() {
             .unwrap();
         assert_eq!(through, at_hub);
 
-        let at_hub = hub_client.call::<ListOpen>(&songs()).await.unwrap();
-        let through = desk_client.call::<ListOpen>(&songs()).await.unwrap();
+        let at_hub = hub_client.call::<TracksList>(&songs()).await.unwrap();
+        let through = desk_client.call::<TracksList>(&songs()).await.unwrap();
         assert!(through.total > 0);
         assert_eq!(through.total, at_hub.total);
-        assert_eq!(through.rows, at_hub.rows);
-        // The view is held at the hub for the satellite's client, and read
-        // through it.
+        assert_eq!(through.items, at_hub.items);
         let window = desk_client
-            .call::<ListWindowCall>(&ListWindowParams {
-                view: through.view.clone(),
-                offset: 0,
-                limit: 10,
+            .call::<TracksList>(&ListParams {
+                limit: Some(10),
+                ..songs()
             })
             .await
             .unwrap();
-        assert_eq!(window.rows, at_hub.rows);
+        assert_eq!(window.items, at_hub.items);
 
         // The satellite says whose library it reads, and that it answers.
         let status = desk_client
@@ -886,20 +878,11 @@ async fn an_embedded_client_reads_album_art_through_its_satellite_and_keeps_it_o
         join(&client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        let albums = client
-            .call::<ListOpen>(&ListOpenParams {
-                kind: ListKind::Albums,
-                ..songs()
-            })
-            .await
-            .unwrap();
+        let albums = client.call::<AlbumsList>(&songs()).await.unwrap();
         let art = albums
-            .rows
+            .items
             .iter()
-            .find_map(|row| match row {
-                Row::Album(album) => album.image_id,
-                _ => None,
-            })
+            .find_map(|album| album.image_id)
             .unwrap();
         let jpeg = satellite.cover(art.into(), 128).await.unwrap();
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
@@ -948,11 +931,7 @@ async fn a_satellites_clients_reach_what_its_link_forwards() {
                 .await
                 .unwrap_or_else(|error| panic!("{method}: {error}"));
         }
-        let opened = desk_client.call::<ListOpen>(&songs()).await.unwrap();
-        desk_client
-            .call_raw("list.close", json!({ "view": opened.view }))
-            .await
-            .unwrap();
+        let _ = desk_client.call::<TracksList>(&songs()).await.unwrap();
         desk_client
             .call::<PlayersListCall>(&NoParams {})
             .await
@@ -967,10 +946,7 @@ async fn the_hubs_library_events_reach_a_satellites_client() {
         let scratch = Scratch::new();
         let (_hub, hub_client, _desk, mut desk_client) = linked(&scratch).await;
         desk_client.subscribe(&[Topic::Library]).await.unwrap();
-        let Row::Song(song) = hub_client.call::<ListOpen>(&songs()).await.unwrap().rows[0].clone()
-        else {
-            panic!("not a song");
-        };
+        let song = hub_client.call::<TracksList>(&songs()).await.unwrap().items[0].clone();
         // A change made at the hub, by any client.
         hub_client
             .call::<LibrarySetRating>(&RatingSetParams {
@@ -1217,15 +1193,8 @@ async fn a_satellite_keeps_no_more_of_the_hubs_music_than_its_cache_size() {
         // pulled, unless it plays.
         let (_hub, _hub_client, _desk, mut desk_client) =
             linked_player_with(&scratch, 100, Some(1)).await;
-        let songs = desk_client.call::<ListOpen>(&songs()).await.unwrap();
-        let ids: Vec<_> = songs
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Song(song) => Some(song.track_id),
-                _ => None,
-            })
-            .collect();
+        let songs = desk_client.call::<TracksList>(&songs()).await.unwrap();
+        let ids: Vec<_> = songs.items.iter().map(|song| song.track_id).collect();
         assert!(ids.len() >= 3, "{ids:?}");
         play_to_the_end(&mut desk_client, PlaySource::Tracks { track_ids: ids }).await;
         // Each played, and only the last is kept, and the one before it if
@@ -1286,7 +1255,13 @@ async fn a_satellite_answers_and_stops_while_a_slow_pull_is_under_way() {
         join(&desk_client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let ids = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
 
         // Each call is answered while the master is pulled, long before
         // the pull could end.
@@ -1412,7 +1387,13 @@ async fn a_satellites_stop_ends_its_pull_and_leaves_nothing_behind() {
         join(&desk_client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let ids = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
                 player_id: None,
@@ -1479,18 +1460,13 @@ async fn a_satellite_discards_an_undecodable_master_and_plays_the_following_song
         join(&client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        let songs = client.call::<ListOpen>(&songs()).await.unwrap();
+        let songs = client.call::<TracksList>(&songs()).await.unwrap();
         let id = |title| {
             songs
-                .rows
+                .items
                 .iter()
-                .find_map(|row| match row {
-                    Row::Song(song) if song.title.as_deref() == Some(title) => {
-                        Some(song.track_id)
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("missing {title:?} from {:?}", songs.rows))
+                .find_map(|song| (song.title.as_deref() == Some(title)).then_some(song.track_id))
+                .unwrap_or_else(|| panic!("missing {title:?} from {:?}", songs.items))
         };
         let ids = vec![id("Paper Kites"), id("Salt Road")];
         play_to_the_end(&mut client, PlaySource::Tracks { track_ids: ids }).await;
@@ -1524,15 +1500,8 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
     bounded(async {
         let scratch = Scratch::new();
         let (hub, _hub_client, _desk, mut desk_client) = linked_player(&scratch).await;
-        let songs = desk_client.call::<ListOpen>(&songs()).await.unwrap();
-        let ids: Vec<_> = songs
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Song(song) => Some(song.track_id),
-                _ => None,
-            })
-            .collect();
+        let songs = desk_client.call::<TracksList>(&songs()).await.unwrap();
+        let ids: Vec<_> = songs.items.iter().map(|song| song.track_id).collect();
         assert!(!ids.is_empty());
         play_to_the_end(
             &mut desk_client,
@@ -1567,10 +1536,8 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
             "{window:?}"
         );
 
-        // An album, and a view held at the hub, play as well.
-        let Row::Song(song) = &songs.rows[0] else {
-            panic!("not a song")
-        };
+        // An album, and a query resolved at the hub, play as well.
+        let song = &songs.items[0];
         play_to_the_end(
             &mut desk_client,
             PlaySource::Release {
@@ -1578,24 +1545,29 @@ async fn a_satellite_plays_the_hubs_music_from_copies_it_pulls() {
             },
         )
         .await;
-        play_to_the_end(&mut desk_client, PlaySource::View { view: songs.view }).await;
-        // A view of albums is not a list of songs, there as here.
-        let albums = desk_client
-            .call::<ListOpen>(&ListOpenParams {
-                kind: ListKind::Albums,
-                ..self::songs()
-            })
-            .await
-            .unwrap();
+        play_to_the_end(
+            &mut desk_client,
+            PlaySource::Query {
+                collection: QueryCollection::Tracks,
+                sort: None,
+                filter: None,
+                text: None,
+                start_track_id: None,
+            },
+        )
+        .await;
+        // A query over an unknown collection is refused as invalid.
         let refused = desk_client
-            .call::<PlaybackPlay>(&PlaybackPlayParams {
-                player_id: None,
-                command_id: key().into(),
-                source: PlaySource::View { view: albums.view },
-                start: None,
-                context: None,
-                shuffle: None,
-            })
+            .call_raw(
+                "playback.play",
+                serde_json::json!({
+                    "commandId": CommandId::from(key()),
+                    "source": {
+                        "type": "query",
+                        "collection": "albums",
+                    },
+                }),
+            )
             .await
             .unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::Invalid), "{refused}");
@@ -1707,13 +1679,8 @@ async fn delivered(scratch: &Scratch) {
     }
 }
 
-fn song_ids(rows: &[Row]) -> Vec<ritornel_client::contract::TrackId> {
-    rows.iter()
-        .filter_map(|row| match row {
-            Row::Song(song) => Some(song.track_id),
-            _ => None,
-        })
-        .collect()
+fn song_ids(rows: &[SongRow]) -> Vec<ritornel_client::contract::TrackId> {
+    rows.iter().map(|song| song.track_id).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1721,7 +1688,13 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
     bounded(async {
         let scratch = Scratch::new();
         let (_hub, _hub_client, desk, mut desk_client) = linked_player(&scratch).await;
-        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let ids = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
         play_to_the_end(
             &mut desk_client,
             PlaySource::Tracks {
@@ -1791,7 +1764,13 @@ async fn listens_wait_while_the_hub_is_away_and_arrive_once_when_it_is_back() {
         super::launch::long_track(&music);
         let (hub, hub_client, desk, mut desk_client) =
             linked_player_of(&scratch, &music, 1, None).await;
-        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let ids = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
 
         // The hub goes while the track plays from the copy pulled for it.
         desk_client.subscribe(&[Topic::Playback]).await.unwrap();
@@ -1851,7 +1830,13 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
     bounded(async {
         let scratch = Scratch::new();
         let (hub, _hub_client, desk, mut desk_client) = linked_player(&scratch).await;
-        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let ids = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
         play_to_the_end(
             &mut desk_client,
             PlaySource::Tracks {
@@ -2531,7 +2516,13 @@ async fn a_satellite_stops_in_time_while_its_hub_does_not_answer_and_its_listens
             .unwrap()
             .link;
         join(&desk_client, link.expose()).await.unwrap();
-        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let ids = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
 
         // The hub stops answering while the first of two plays of a song
         // goes on. The second is ready by then, and the first's listen is
@@ -2594,10 +2585,7 @@ async fn a_satellite_stops_in_time_while_its_hub_does_not_answer_and_its_listens
 
 /// Rates the first song at the hub, as any client of the hub may.
 async fn rate(hub_client: &Client, rating: u32) {
-    let Row::Song(song) = hub_client.call::<ListOpen>(&songs()).await.unwrap().rows[0].clone()
-    else {
-        panic!("not a song");
-    };
+    let song = hub_client.call::<TracksList>(&songs()).await.unwrap().items[0].clone();
     hub_client
         .call::<LibrarySetRating>(&RatingSetParams {
             command_id: key().into(),
@@ -3144,10 +3132,12 @@ async fn the_hub_reports_what_plays_on_the_satellite_and_its_open_output() {
     bounded(async {
         let scratch = Scratch::new();
         let (_hub, mut hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
-        let Row::Song(song) = desk_client.call::<ListOpen>(&songs()).await.unwrap().rows[0].clone()
-        else {
-            panic!("the scanned track is missing");
-        };
+        let song = desk_client
+            .call::<TracksList>(&songs())
+            .await
+            .unwrap()
+            .items[0]
+            .clone();
         let title = song.title.unwrap();
         hub_client.subscribe(&[Topic::Players]).await.unwrap();
         // The same track keeps playing while the hub receives its state.
@@ -3230,10 +3220,8 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
             .await
             .unwrap();
 
-        let songs = limited.call::<ListOpen>(&songs()).await.unwrap();
-        let Row::Song(song) = songs.rows[0].clone() else {
-            panic!("no scanned track");
-        };
+        let songs = limited.call::<TracksList>(&songs()).await.unwrap();
+        let song = songs.items[0].clone();
         let source = PlaySource::Tracks {
             track_ids: vec![song.track_id],
         };
@@ -3251,11 +3239,14 @@ async fn a_limited_controller_routes_to_a_linked_player_and_replays_its_receipt(
             .unwrap();
         assert_eq!(receipt["commandId"], request["commandId"]);
         assert_eq!(
-            limited.call_raw("queue.edit", routed).await.unwrap(),
+            limited
+                .call_raw("queue.edit", routed.clone())
+                .await
+                .unwrap(),
             receipt
         );
         assert_eq!(
-            desk_client.call_raw("queue.edit", request).await.unwrap(),
+            observer.call_raw("queue.edit", routed).await.unwrap(),
             receipt
         );
 
@@ -3359,24 +3350,26 @@ fn add_view_rows(scratch: &Scratch, count: u64) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_remote_view_over_twenty_thousand_rows_is_refused_before_loading_the_player() {
+async fn remote_query_over_twenty_thousand_rows_is_refused_before_loading_the_player() {
     use serde_json::json;
 
     bounded(async {
         let scratch = Scratch::new();
         let (_hub, mut controller, desk, local) = linked_player_at(&scratch, 1).await;
         wait_for_player(&mut controller, desk.server_id()).await;
-        let original = controller.call::<ListOpen>(&songs()).await.unwrap();
+        let original = controller.call::<TracksList>(&songs()).await.unwrap();
         add_view_rows(&scratch, 20_001 - original.total);
-        let opened = controller.call::<ListOpen>(&songs()).await.unwrap();
-        assert_eq!(opened.total, 20_001);
+        let after = controller.call::<TracksList>(&songs()).await.unwrap();
+        assert_eq!(after.total, 20_001);
         let error = controller
             .call_raw(
                 "queue.edit",
                 json!({
-                    "type":"add", "playerId":PlayerId::from(desk.server_id()),
-                    "commandId":CommandId::from(key()),
-                    "source":{"type":"view","view":opened.view}, "place":{"type":"end"}
+                    "type": "add",
+                    "playerId": PlayerId::from(desk.server_id()),
+                    "commandId": CommandId::from(key()),
+                    "source": {"type": "query", "collection": "tracks"},
+                    "place": {"type": "end"}
                 }),
             )
             .await
@@ -3396,7 +3389,7 @@ async fn a_remote_view_over_twenty_thousand_rows_is_refused_before_loading_the_p
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn routed_views_keep_their_order_context_and_receipt_after_close() {
+async fn routed_queries_keep_their_order_context_and_receipt_after_changes() {
     use serde_json::json;
 
     bounded(async {
@@ -3405,14 +3398,13 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
         let target = desk.server_id();
         wait_for_player(&mut controller, target).await;
         add_view_rows(&scratch, 2);
-        let opened = controller.call::<ListOpen>(&songs()).await.unwrap();
-        let mut tracks = song_ids(&opened.rows);
-        let fixtures: Vec<_> = opened
-            .rows
+        let listed = controller.call::<TracksList>(&songs()).await.unwrap();
+        let mut tracks = song_ids(&listed.items);
+        let fixtures: Vec<_> = listed
+            .items
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| {
-                let Row::Song(song) = row else { return None };
+            .filter_map(|(index, song)| {
                 song.title
                     .as_deref()?
                     .starts_with("A fixture")
@@ -3444,28 +3436,37 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
         };
         retire(first.into());
         tracks.remove(gone);
-        let source = json!({"type":"view","view":opened.view});
+        let source = json!({"type": "query", "collection": "tracks"});
+        let with_gone_start = json!({
+            "type": "query",
+            "collection": "tracks",
+            "startTrackId": first,
+        });
         let refused = controller
             .call_raw(
                 "playback.play",
                 json!({
-                    "playerId":PlayerId::from(target), "commandId":CommandId::from(key()),
-                    "source":source, "start":gone
+                    "playerId": PlayerId::from(target),
+                    "commandId": CommandId::from(key()),
+                    "source": with_gone_start,
                 }),
             )
             .await
             .unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::NotFound));
         let play = json!({
-            "playerId":PlayerId::from(target),
-            "commandId":CommandId::from(key()),
-            "source":source,
-            "start":start,
+            "playerId": PlayerId::from(target),
+            "commandId": CommandId::from(key()),
+            "source": source,
+            "start": start - 1,
         });
         let add = json!({
-            "type": "add", "playerId": PlayerId::from(target), "commandId": CommandId::from(key()),
+            "type": "add",
+            "playerId": PlayerId::from(target),
+            "commandId": CommandId::from(key()),
             "source": source,
-            "place": {"type":"end"}, "context": {"type":"artist","artistId":ArtistId::from(key())}
+            "place": {"type": "end"},
+            "context": {"type": "artist", "artistId": ArtistId::from(key())}
         });
         let played = controller
             .call_raw("playback.play", play.clone())
@@ -3493,7 +3494,7 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
             .call_raw("queue.edit", add.clone())
             .await
             .unwrap();
-        // Re-resolving the still-open view would now give a different queue.
+        // Retiring another track does not change already-accepted command receipts.
         retire(second.into());
         assert_eq!(
             controller
@@ -3502,28 +3503,12 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
                 .unwrap(),
             added
         );
-        assert!(
-            controller
-                .call::<ListClose>(&ViewParams {
-                    view: opened.view.clone()
-                })
-                .await
-                .unwrap()
-                .closed
-        );
         assert_eq!(
             controller
                 .call_raw("playback.play", play.clone())
                 .await
                 .unwrap(),
             played
-        );
-        assert_eq!(
-            controller
-                .call_raw("queue.edit", add.clone())
-                .await
-                .unwrap(),
-            added
         );
         let contexts = {
             let db =
@@ -3552,16 +3537,6 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
                 .iter()
                 .all(|(kind, id)| kind == "artist" && id.as_ref() == Some(reference.as_bytes()))
         );
-        let stranger = client(&scratch, "hub", &hub).await;
-        assert_eq!(
-            code(
-                &stranger
-                    .call_raw("playback.play", play.clone())
-                    .await
-                    .unwrap_err()
-            ),
-            Some(ErrorCode::ViewExpired)
-        );
         let mut changed = play;
         changed["start"] = json!(0);
         assert_eq!(
@@ -3574,15 +3549,33 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
             Some(ErrorCode::IdempotencyMismatch)
         );
 
-        // A client cannot certify unknown tracks, even when asking through the hub.
+        // Normal clients cannot call link-only player.loadTracks or bypass track validation.
+        let hub_client = client(&scratch, "hub", &hub).await;
+        assert_eq!(
+            code(
+                &hub_client
+                    .call_raw(
+                        "player.loadTracks",
+                        json!({
+                            "commandId": CommandId::from(key()),
+                            "trackIds": [first],
+                            "context": {"type": "query"},
+                            "action": {"type": "play"},
+                        }),
+                    )
+                    .await
+                    .unwrap_err()
+            ),
+            Some(ErrorCode::Forbidden)
+        );
         for method in ["queue.edit", "playback.play"] {
             let mut invalid = json!({
-                "source":{"type":"tracks","trackIds": [TrackId::from(key())]},
-                "commandId":CommandId::from(key()),
-                "tracksKnown":true, "place":{"type":"end"}
+                "source": {"type": "tracks", "trackIds": [TrackId::from(key())]},
+                "commandId": CommandId::from(key()),
             });
             if method == "queue.edit" {
                 invalid["type"] = json!("add");
+                invalid["place"] = json!({"type": "end"});
             }
             assert_eq!(
                 code(&local.call_raw(method, invalid.clone()).await.unwrap_err()),
@@ -3600,7 +3593,7 @@ async fn routed_views_keep_their_order_context_and_receipt_after_close() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_satellite_controller_can_play_its_song_view_on_another_satellite() {
+async fn satellite_controller_can_play_its_song_query_on_another_satellite() {
     use serde_json::json;
 
     bounded(async {
@@ -3615,26 +3608,21 @@ async fn a_satellite_controller_can_play_its_song_view_on_another_satellite() {
         )
         .await
         .unwrap();
-        let play = |view| {
+        let play = |collection| {
             json!({
-                "playerId": PlayerId::from(desk.server_id()), "commandId": CommandId::from(key()),
-                "source": {"type":"view", "view":view}, "shuffle":true
+                "playerId": PlayerId::from(desk.server_id()),
+                "commandId": CommandId::from(key()),
+                "source": {"type": "query", "collection": collection},
+                "shuffle": true
             })
         };
-        let albums = controller
-            .call::<ListOpen>(&ListOpenParams {
-                kind: ListKind::Albums,
-                ..songs()
-            })
-            .await
-            .unwrap();
         let error = controller
-            .call_raw("playback.play", play(albums.view))
+            .call_raw("playback.play", play("albums"))
             .await
             .unwrap_err();
         assert_eq!(code(&error), Some(ErrorCode::Invalid));
-        let view = controller.call::<ListOpen>(&songs()).await.unwrap();
-        let request = play(view.view.clone());
+        let listed = controller.call::<TracksList>(&songs()).await.unwrap();
+        let request = play("tracks");
         let played = controller
             .call_raw("playback.play", request.clone())
             .await
@@ -3644,16 +3632,7 @@ async fn a_satellite_controller_can_play_its_song_view_on_another_satellite() {
             .await
             .unwrap();
         assert!(state.shuffle);
-        assert_eq!(state.queue_length, view.total);
-        assert!(
-            controller
-                .call::<ListClose>(&ViewParams {
-                    view: view.view.clone()
-                })
-                .await
-                .unwrap()
-                .closed
-        );
+        assert_eq!(state.queue_length, listed.total);
         assert_eq!(
             controller.call_raw("playback.play", request).await.unwrap(),
             played
@@ -3691,9 +3670,9 @@ async fn the_player_loads_hub_checked_tracks_without_validation_round_trips() {
         join(&local, link.expose()).await.unwrap();
         wait_for_player(&mut controller, desk.server_id()).await;
 
-        let current = song_ids(&controller.call::<ListOpen>(&songs()).await.unwrap().rows)[0];
+        let current = song_ids(&controller.call::<TracksList>(&songs()).await.unwrap().items)[0];
         add_view_rows(&scratch, 1);
-        let probe = song_ids(&controller.call::<ListOpen>(&songs()).await.unwrap().rows)
+        let probe = song_ids(&controller.call::<TracksList>(&songs()).await.unwrap().items)
             .into_iter()
             .find(|id| *id != current)
             .unwrap();
@@ -3896,15 +3875,12 @@ async fn move_hub(scratch: &Scratch) -> (Server, Client, ritornel_contract::Id) 
     super::launch::long_track(&scratch.0.0.join("music"));
     scan(scratch, &mut c).await;
     let tone = c
-        .call::<ListOpen>(&songs())
+        .call::<TracksList>(&songs())
         .await
         .unwrap()
-        .rows
+        .items
         .into_iter()
-        .find_map(|r| match r {
-            Row::Song(s) if s.duration_ms == Some(40_000) => Some(s.track_id),
-            _ => None,
-        })
+        .find_map(|s| (s.duration_ms == Some(40_000)).then_some(s.track_id))
         .unwrap();
     (hub, c, tone.into())
 }
@@ -4393,14 +4369,11 @@ async fn a_move_to_a_satellite_and_repeat_one_each_show_a_new_now_playing() {
         tone::write_aiff(&folder.join("01.aiff"), "Paper Kites", "1", 440.0, 40);
         tone::write_aiff(&folder.join("02.aiff"), "River Stones", "2", 660.0, 40);
         scan_folder(&mut h, &folder).await;
-        let tracks = h.call::<ListOpen>(&songs()).await.unwrap().rows;
+        let tracks = h.call::<TracksList>(&songs()).await.unwrap().items;
         let appearance = |title| {
             tracks
                 .iter()
-                .find_map(|row| match row {
-                    Row::Song(song) if song.title.as_deref() == Some(title) => Some(song.track_id),
-                    _ => None,
-                })
+                .find_map(|song| (song.title.as_deref() == Some(title)).then_some(song.track_id))
                 .unwrap()
         };
         fake.approve_after(0);
@@ -4796,15 +4769,7 @@ async fn cached_tracks_stay_playable_offline_and_uncached_tracks_are_not_marked_
         std::fs::create_dir_all(&extra).unwrap();
         std::fs::copy(fixtures.join("a.retagged.flac"), extra.join("01.flac")).unwrap();
         let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
-        let listed = hub_client.call::<ListOpen>(&songs()).await.unwrap();
-        let tracks: Vec<_> = listed
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Song(song) => Some(song.clone()),
-                _ => None,
-            })
-            .collect();
+        let tracks = hub_client.call::<TracksList>(&songs()).await.unwrap().items;
         assert!(tracks.len() >= 2, "need at least two scanned tracks");
         let first = tracks[0].track_id;
         let second = tracks[1].track_id;
@@ -5071,10 +5036,7 @@ async fn local_playback_controls_stay_responsive_while_hub_is_stalled() {
             .link;
         join(&desk_play, invite.expose()).await.unwrap();
 
-        let listed = hub_client.call::<ListOpen>(&songs()).await.unwrap();
-        let Row::Song(song) = &listed.rows[0] else {
-            panic!("expected scanned song");
-        };
+        let song = hub_client.call::<TracksList>(&songs()).await.unwrap().items[0].clone();
         let first = song.track_id;
 
         // Play once so desk is actively playing.
@@ -5410,18 +5372,12 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
         std::fs::create_dir_all(&extra).unwrap();
         std::fs::copy(fixtures.join("a.retagged.flac"), extra.join("01.flac")).unwrap();
         let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
-        let opened = desk_client.call::<ListOpen>(&songs()).await.unwrap();
-        assert!(opened.rows.len() >= 2, "need at least two rows");
-        let Row::Song(first) = &opened.rows[0] else {
-            panic!("expected song row 0");
-        };
-        let Row::Song(second) = &opened.rows[1] else {
-            panic!("expected song row 1");
-        };
-        let first_id = first.track_id;
-        let second_id = second.track_id;
+        let listed = desk_client.call::<TracksList>(&songs()).await.unwrap();
+        assert!(listed.items.len() >= 2, "need at least two rows");
+        let first_id = listed.items[0].track_id;
+        let second_id = listed.items[1].track_id;
 
-        // Retire only row 0's source_item(s) on the hub so list.window returns Row::Gone at index 0.
+        // Retire row 0's source_item(s) on the hub so startTrackId returns NotFound.
         {
             let db =
                 rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
@@ -5444,28 +5400,34 @@ async fn a_satellite_view_handles_gone_rows_at_and_before_start_like_the_hub() {
             .unwrap();
         }
 
-        // Starting on the gone row returns NotFound ("that song is gone"), matching the hub.
+        // Asking for a retired startTrackId returns NotFound, matching the hub.
         let gone_err = desk_client
             .call_raw(
                 "playback.play",
                 json!({
                     "commandId": CommandId::from(key()),
-                    "source": {"type": "view", "view": opened.view},
-                    "start": 0,
+                    "source": {
+                        "type": "query",
+                        "collection": "tracks",
+                        "startTrackId": first_id,
+                    },
                 }),
             )
             .await
             .unwrap_err();
         assert_eq!(code(&gone_err), Some(ErrorCode::NotFound));
 
-        // Starting at index 1 shifts past the gone row and plays second_id at queue index 0.
+        // Asking with the remaining track (`startTrackId: second_id`) plays it at queue index 0.
         desk_client
             .call_raw(
                 "playback.play",
                 json!({
                     "commandId": CommandId::from(key()),
-                    "source": {"type": "view", "view": opened.view},
-                    "start": 1,
+                    "source": {
+                        "type": "query",
+                        "collection": "tracks",
+                        "startTrackId": second_id,
+                    },
                 }),
             )
             .await
@@ -6044,14 +6006,14 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
         );
         let hub_caps = connected.hub_capabilities.as_ref().unwrap();
         assert!(
-            hub_caps.iter().any(|c| c == capability::LISTS),
+            hub_caps.iter().any(|c| c == capability::EVENTS_LIBRARY),
             "{hub_caps:?}"
         );
         assert!(connected.hub_permissions.is_some());
         assert!(desk_client.can::<LibraryStats>());
         assert!(desk_client.can::<LinkManage>());
         assert!(!desk_client.can::<SourcesAdd>());
-        assert!(desk_client.can_feature(ritornel_contract::Capability::Lists));
+        assert!(desk_client.can_feature(ritornel_contract::Capability::EventsLibrary));
         assert!(
             desk_client.can_feature(ritornel_contract::Capability::Lastfm)
                 == cfg!(feature = "lastfm")
@@ -6070,7 +6032,7 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
         assert_eq!(away.hub_capabilities, None);
         assert_eq!(away.hub_permissions, None);
         assert!(!desk_client.can::<LibraryStats>());
-        assert!(!desk_client.can_feature(ritornel_contract::Capability::Lists));
+        assert!(!desk_client.can_feature(ritornel_contract::Capability::EventsLibrary));
         assert!(desk_client.can::<LinkManage>());
 
         // A second client that says hello while the hub is away and subscribes
@@ -6078,7 +6040,7 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
         // `events.subscribe` without calling `server.hello` again.
         let late_online = client(&scratch, "desk", &desk).await;
         assert!(!late_online.can::<LibraryStats>());
-        assert!(!late_online.can_feature(ritornel_contract::Capability::Lists));
+        assert!(!late_online.can_feature(ritornel_contract::Capability::EventsLibrary));
 
         // Restart the hub on the same port: the open client refreshes its
         // cached descriptor via `servers` without another `server.hello`.
@@ -6090,12 +6052,12 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
         assert!(back.hub_capabilities.is_some());
         assert!(back.hub_permissions.is_some());
         assert!(desk_client.can::<LibraryStats>());
-        assert!(desk_client.can_feature(ritornel_contract::Capability::Lists));
+        assert!(desk_client.can_feature(ritornel_contract::Capability::EventsLibrary));
 
         // Now `late_online` subscribes after the hub already came back.
         late_online.subscribe(&[Topic::Servers]).await.unwrap();
         assert!(late_online.can::<LibraryStats>());
-        assert!(late_online.can_feature(ritornel_contract::Capability::Lists));
+        assert!(late_online.can_feature(ritornel_contract::Capability::EventsLibrary));
         assert_eq!(
             late_online.descriptor().unwrap().hub_contract_version,
             Some(CONTRACT_VERSION)
@@ -6109,7 +6071,7 @@ async fn a_satellites_descriptor_tracks_hub_versions_capabilities_and_clears_whe
         hub_answers(&mut desk_client, false).await;
         late_away.subscribe(&[Topic::Servers]).await.unwrap();
         assert!(!late_away.can::<LibraryStats>());
-        assert!(!late_away.can_feature(ritornel_contract::Capability::Lists));
+        assert!(!late_away.can_feature(ritornel_contract::Capability::EventsLibrary));
         assert_eq!(late_away.descriptor().unwrap().hub_contract_version, None);
 
         desk.stop().await.unwrap();
@@ -6244,10 +6206,7 @@ async fn satellite_ratings_set_updates_playing_track_stars() {
         join(&desk_client, &invited.into_inner()).await.unwrap();
         desk_client.subscribe(&[Topic::Playback]).await.unwrap();
 
-        let listed = hub_client.call::<ListOpen>(&songs()).await.unwrap();
-        let Row::Song(song) = listed.rows[0].clone() else {
-            panic!("expected scanned song");
-        };
+        let song = hub_client.call::<TracksList>(&songs()).await.unwrap().items[0].clone();
         desk_client
             .call::<PlaybackPlay>(&PlaybackPlayParams {
                 player_id: None,
@@ -6296,6 +6255,750 @@ async fn satellite_ratings_set_updates_playing_track_stars() {
             .unwrap();
         assert_eq!(after.track.as_ref().and_then(|t| t.rating), Some(80));
 
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn link_totals_since_returns_delta_for_link_sessions() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, desk_client) = linked(&scratch).await;
+
+        // Normal client cannot call link.totalsSince.
+        let err = hub_client
+            .call::<LinkTotalsSinceCall>(&LinkTotalsSinceParams {
+                since_revision: 0,
+                cursor: None,
+                limit: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), Some(ErrorCode::Forbidden));
+
+        let token: String = rusqlite::Connection::open(scratch.data_dir("desk").join("server.db"))
+            .unwrap()
+            .query_row("SELECT secret_token FROM hub_link", [], |row| row.get(0))
+            .unwrap();
+        let link_ws = linked_socket(&hub, &Credential::new(&token)).await;
+        link_ws
+            .hello(&HelloParams {
+                presence: None,
+                name: "totals".to_owned(),
+                kind: ClientKind::Server,
+                version: "1".to_owned(),
+                contract_version: CONTRACT_VERSION,
+                min_contract_version: MIN_CONTRACT_VERSION,
+            })
+            .await
+            .unwrap();
+
+        let baseline = link_ws
+            .call::<LinkTotalsSinceCall>(&LinkTotalsSinceParams {
+                since_revision: 0,
+                cursor: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert!(baseline.recordings.is_empty());
+
+        let song = hub_client.call::<TracksList>(&songs()).await.unwrap().items[0].clone();
+        hub_client
+            .call::<LibrarySetRating>(&RatingSetParams {
+                command_id: key().into(),
+                recording_id: song.recording_id,
+                rating: Some(90),
+            })
+            .await
+            .unwrap();
+
+        let delta = link_ws
+            .call::<LinkTotalsSinceCall>(&LinkTotalsSinceParams {
+                since_revision: baseline.library_revision,
+                cursor: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert!(delta.library_revision > baseline.library_revision);
+        let rated = delta
+            .recordings
+            .iter()
+            .find(|r| r.recording_id == song.recording_id)
+            .expect("rated recording in totalsSince delta");
+        assert_eq!(rated.rating, Some(90));
+        let full = link_ws
+            .call::<LinkTotalsSinceCall>(&LinkTotalsSinceParams {
+                since_revision: 0,
+                cursor: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(full.recordings, delta.recordings);
+
+        drop(link_ws);
+        drop(desk_client);
+        drop(hub_client);
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn satellite_query_from_hub_resolves_merged_start_track_successor() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
+        add_view_rows(&scratch, 1);
+
+        let listed = hub_client.call::<TracksList>(&songs()).await.unwrap();
+        assert!(listed.items.len() >= 2);
+        let successor_track = listed
+            .items
+            .iter()
+            .find(|s| {
+                !s.title
+                    .as_deref()
+                    .unwrap_or_default()
+                    .starts_with("A fixture")
+            })
+            .unwrap()
+            .track_id;
+        let old_track = listed
+            .items
+            .iter()
+            .find(|s| s.track_id != successor_track)
+            .unwrap()
+            .track_id;
+        {
+            let db =
+                rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
+            db.execute(
+                "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+                 VALUES (
+                   (SELECT id FROM track WHERE public_uuid = ?1),
+                   'track',
+                   (SELECT id FROM track WHERE public_uuid = ?2),
+                   (SELECT rev + 1 FROM library_meta WHERE id = 1)
+                 )",
+                [
+                    ritornel_contract::Id::from(old_track).as_bytes(),
+                    ritornel_contract::Id::from(successor_track).as_bytes(),
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE track
+                 SET listed = 0,
+                     filed_title = NULL,
+                     rev = (SELECT rev + 1 FROM library_meta WHERE id = 1)
+                 WHERE public_uuid = ?1",
+                [ritornel_contract::Id::from(old_track).as_bytes()],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE library_meta
+                 SET catalog_revision = catalog_revision + 1,
+                     projected_catalog_revision = catalog_revision + 1
+                 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+
+        let changed = desk_client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player_id: None,
+                command_id: key().into(),
+                source: PlaySource::Query {
+                    collection: QueryCollection::Tracks,
+                    sort: None,
+                    filter: None,
+                    text: None,
+                    start_track_id: Some(old_track),
+                },
+                start: None,
+                context: None,
+                shuffle: Some(false),
+            })
+            .await
+            .unwrap();
+        let window = desk_client
+            .call::<QueueWindow>(&QueueWindowParams {
+                player_id: None,
+                offset: 0,
+                limit: None,
+                order: None,
+            })
+            .await
+            .unwrap();
+        let current = window
+            .entries
+            .iter()
+            .find(|e| Some(e.entry_id) == changed.entry_id)
+            .expect("started entry in queue");
+        assert_eq!(current.track.track_id, successor_track);
+
+        drop(desk_client);
+        drop(hub_client);
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routed_tracks_retry_after_retirement_replays_original_receipt() {
+    use serde_json::json;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, mut controller, desk, local) = linked_player_at(&scratch, 1).await;
+        let target = desk.server_id();
+        wait_for_player(&mut controller, target).await;
+        add_view_rows(&scratch, 1);
+
+        let listed = controller.call::<TracksList>(&songs()).await.unwrap();
+        let track_ids: Vec<_> = listed.items.iter().take(2).map(|s| s.track_id).collect();
+        assert_eq!(track_ids.len(), 2);
+
+        let cmd = CommandId::from(key());
+        let play = json!({
+            "playerId": PlayerId::from(target),
+            "commandId": cmd,
+            "source": {
+                "type": "tracks",
+                "trackIds": track_ids,
+            },
+            "start": 0,
+        });
+        let first_receipt = controller
+            .call_raw("playback.play", play.clone())
+            .await
+            .unwrap();
+
+        // Simulate dropped reply + session reconnect (fresh session without in-memory
+        // rewrites cache) + track retirement on the hub before the controller retries.
+        drop(controller);
+        {
+            let db =
+                rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
+            let retired = db
+                .execute(
+                    "UPDATE source_item SET retired_at_ms = 1
+                     WHERE id IN (
+                       SELECT p.source_item_id FROM placement p
+                       JOIN track t ON t.id = p.track_id
+                       WHERE t.public_uuid = ?1
+                     )",
+                    [ritornel_contract::Id::from(track_ids[0]).as_bytes()],
+                )
+                .unwrap();
+            assert!(retired >= 1);
+        }
+
+        let reconnected = client(&scratch, "hub", &hub).await;
+        let retry_receipt = reconnected.call_raw("playback.play", play).await.unwrap();
+        assert_eq!(retry_receipt, first_receipt);
+
+        // Different params with the same commandId must still be rejected.
+        let mismatched = reconnected
+            .call_raw(
+                "playback.play",
+                json!({
+                    "playerId": PlayerId::from(target),
+                    "commandId": cmd,
+                    "source": {
+                        "type": "tracks",
+                        "trackIds": [track_ids[1]],
+                    },
+                    "start": 0,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&mismatched), Some(ErrorCode::IdempotencyMismatch));
+
+        drop(reconnected);
+        drop(local);
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn satellite_query_from_hub_multi_page_rated_at_least_tracks_consistent_queue() {
+    use ritornel_client::contract::{FILTER_VERSION, Filter, Predicate};
+    use std::collections::HashSet;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
+        let initial = hub_client.call::<TracksList>(&songs()).await.unwrap();
+        let recordings: HashSet<_> = initial.items.iter().map(|s| s.recording_id).collect();
+        for recording_id in recordings {
+            hub_client
+                .call::<LibrarySetRating>(&RatingSetParams {
+                    command_id: key().into(),
+                    recording_id,
+                    rating: Some(90),
+                })
+                .await
+                .unwrap();
+        }
+        add_view_rows(&scratch, 520);
+
+        let rated_filter = Filter {
+            version: FILTER_VERSION,
+            predicate: Predicate::RatedAtLeast { rating: 80 },
+        };
+        let rated_page = hub_client
+            .call::<TracksList>(&ListParams {
+                filter: Some(rated_filter.clone()),
+                limit: Some(500),
+                ..ListParams::default()
+            })
+            .await
+            .unwrap();
+        assert!(rated_page.total >= 520);
+
+        desk_client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player_id: None,
+                command_id: key().into(),
+                source: PlaySource::Query {
+                    collection: QueryCollection::Tracks,
+                    sort: None,
+                    filter: Some(rated_filter),
+                    text: None,
+                    start_track_id: None,
+                },
+                start: Some(0),
+                context: None,
+                shuffle: Some(false),
+            })
+            .await
+            .unwrap();
+
+        let window = desk_client
+            .call::<QueueWindow>(&QueueWindowParams {
+                player_id: None,
+                offset: 0,
+                limit: Some(50),
+                order: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(window.total, rated_page.total);
+
+        drop(desk_client);
+        drop(hub_client);
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routed_query_retry_across_reconnect_and_cache_eviction_replays_receipt() {
+    use serde_json::json;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, mut controller, desk, local) = linked_player_at(&scratch, 1).await;
+        let target = desk.server_id();
+        wait_for_player(&mut controller, target).await;
+        add_view_rows(&scratch, 3);
+
+        let listed = controller.call::<TracksList>(&songs()).await.unwrap();
+        let fixture_ids: Vec<_> = listed
+            .items
+            .iter()
+            .filter(|s| {
+                s.title
+                    .as_deref()
+                    .unwrap_or_default()
+                    .starts_with("A fixture")
+            })
+            .map(|s| s.track_id)
+            .collect();
+        assert_eq!(fixture_ids.len(), 3);
+        let keep = listed
+            .items
+            .iter()
+            .find(|s| !fixture_ids.contains(&s.track_id))
+            .expect("non-fixture track")
+            .track_id;
+
+        let retire_track = |track_id: TrackId| {
+            let db =
+                rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
+            let retired = db
+                .execute(
+                    "UPDATE source_item SET retired_at_ms = 1
+                     WHERE id IN (
+                       SELECT p.source_item_id FROM placement p
+                       JOIN track t ON t.id = p.track_id
+                       WHERE t.public_uuid = ?1
+                     )",
+                    [ritornel_contract::Id::from(track_id).as_bytes()],
+                )
+                .unwrap();
+            assert!(retired >= 1);
+        };
+
+        async fn evict_rewrite_cache(c: &Client, target: Id, keep: TrackId) {
+            use serde_json::json;
+
+            for _ in 0..33 {
+                let err = c
+                    .call_raw(
+                        "queue.edit",
+                        json!({
+                            "type": "add",
+                            "playerId": PlayerId::from(target),
+                            "commandId": CommandId::from(key()),
+                            "source": { "type": "tracks", "trackIds": [keep] },
+                            "place": { "type": "end" },
+                            "expectedRevision": 999_999,
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(code(&err), Some(ErrorCode::Conflict));
+            }
+        }
+
+        let track_set = |ids: &[TrackId]| {
+            json!({
+                "version": 1,
+                "where": { "is": "tracks", "trackIds": ids },
+            })
+        };
+
+        // Case 1: `startTrackId` track is retired after rewrite-cache eviction and reconnect.
+        let cmd1 = CommandId::from(key());
+        let play1 = json!({
+            "playerId": PlayerId::from(target),
+            "commandId": cmd1,
+            "source": {
+                "type": "query",
+                "collection": "tracks",
+                "filter": track_set(&fixture_ids),
+                "startTrackId": fixture_ids[0],
+            },
+        });
+        let first_1 = controller
+            .call_raw("playback.play", play1.clone())
+            .await
+            .unwrap();
+        drop(controller);
+        retire_track(fixture_ids[0]);
+        let c1 = client(&scratch, "hub", &hub).await;
+        evict_rewrite_cache(&c1, target, keep).await;
+        let retry_1 = c1.call_raw("playback.play", play1).await.unwrap();
+        assert_eq!(retry_1, first_1);
+
+        // Case 2: query re-resolves fewer tracks after eviction and reconnect;
+        // `commandFingerprint` still replays the original receipt even when all
+        // remaining tracks later retire (`ListError::NotFound`), and mutated query
+        // params with the same commandId fail with IdempotencyMismatch.
+        let cmd2 = CommandId::from(key());
+        let play2 = json!({
+            "playerId": PlayerId::from(target),
+            "commandId": cmd2,
+            "source": {
+                "type": "query",
+                "collection": "tracks",
+                "filter": track_set(&fixture_ids[1..]),
+            },
+            "start": 0,
+        });
+        let first_2 = c1.call_raw("playback.play", play2.clone()).await.unwrap();
+        drop(c1);
+        retire_track(fixture_ids[1]);
+        let c2 = client(&scratch, "hub", &hub).await;
+        evict_rewrite_cache(&c2, target, keep).await;
+        let retry_2 = c2.call_raw("playback.play", play2.clone()).await.unwrap();
+        assert_eq!(retry_2, first_2);
+
+        retire_track(fixture_ids[2]);
+        let c3 = client(&scratch, "hub", &hub).await;
+        evict_rewrite_cache(&c3, target, keep).await;
+        let retry_empty = c3.call_raw("playback.play", play2).await.unwrap();
+        assert_eq!(retry_empty, first_2);
+
+        let mismatch = c3
+            .call_raw(
+                "playback.play",
+                json!({
+                    "playerId": PlayerId::from(target),
+                    "commandId": cmd2,
+                    "source": {
+                        "type": "query",
+                        "collection": "tracks",
+                        "filter": track_set(&fixture_ids[2..]),
+                    },
+                    "start": 0,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&mismatch), Some(ErrorCode::IdempotencyMismatch));
+
+        // Case 3: `sort: plays` retry after rewrite-cache eviction still replays
+        // stored satellite receipt while hub is rebuilding history.
+        let cmd3 = CommandId::from(key());
+        let play3 = json!({
+            "playerId": PlayerId::from(target),
+            "commandId": cmd3,
+            "source": {
+                "type": "query",
+                "collection": "tracks",
+                "sort": "plays",
+                "filter": track_set(&[keep]),
+            },
+            "start": 0,
+        });
+        let first_3 = c3.call_raw("playback.play", play3.clone()).await.unwrap();
+        drop(c3);
+        let hub_db =
+            rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
+        hub_db
+            .execute(
+                "UPDATE library_meta SET history_rebuild_pending = 1 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        drop(hub_db);
+        let c4 = client(&scratch, "hub", &hub).await;
+        evict_rewrite_cache(&c4, target, keep).await;
+        let retry_3 = c4.call_raw("playback.play", play3).await.unwrap();
+        assert_eq!(retry_3, first_3);
+        let fresh_err = c4
+            .call_raw(
+                "playback.play",
+                json!({
+                    "playerId": PlayerId::from(target),
+                    "commandId": CommandId::from(key()),
+                    "source": {
+                        "type": "query",
+                        "collection": "tracks",
+                        "sort": "plays",
+                        "filter": track_set(&[keep]),
+                    },
+                    "start": 0,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&fresh_err), Some(ErrorCode::Unavailable));
+
+        drop(c2);
+        drop(c4);
+        drop(local);
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routed_query_20000_retry_after_eviction_and_growth_replays_receipt() {
+    use serde_json::json;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, mut controller, desk, local) = linked_player_at(&scratch, 1).await;
+        let target = desk.server_id();
+        wait_for_player(&mut controller, target).await;
+        let initial = controller.call::<TracksList>(&songs()).await.unwrap();
+        let keep = initial.items[0].track_id;
+        add_view_rows(&scratch, 20_000 - initial.total);
+        assert_eq!(
+            controller.call::<TracksList>(&songs()).await.unwrap().total,
+            20_000
+        );
+
+        let cmd = CommandId::from(key());
+        let play = json!({
+            "playerId": PlayerId::from(target),
+            "commandId": cmd,
+            "source": { "type": "query", "collection": "tracks" },
+            "start": 0,
+        });
+        let first_receipt = controller
+            .call_raw("playback.play", play.clone())
+            .await
+            .unwrap();
+
+        // Drop session + evict rewrite cache, then grow catalog past 20,000.
+        drop(controller);
+        add_view_rows(&scratch, 1);
+        assert_eq!(
+            client(&scratch, "hub", &hub)
+                .await
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .total,
+            20_001
+        );
+        let reconnected = client(&scratch, "hub", &hub).await;
+        for _ in 0..33 {
+            let err = reconnected
+                .call_raw(
+                    "queue.edit",
+                    json!({
+                        "type": "add",
+                        "playerId": PlayerId::from(target),
+                        "commandId": CommandId::from(key()),
+                        "source": { "type": "tracks", "trackIds": [keep] },
+                        "place": { "type": "end" },
+                        "expectedRevision": 999_999,
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(code(&err), Some(ErrorCode::Conflict));
+        }
+
+        // Retry with same commandId must replay the stored receipt from satellite.
+        let retry_receipt = reconnected.call_raw("playback.play", play).await.unwrap();
+        assert_eq!(retry_receipt, first_receipt);
+
+        // A fresh commandId against the 20,001-track query is still refused as invalid.
+        let fresh = reconnected
+            .call_raw(
+                "playback.play",
+                json!({
+                    "playerId": PlayerId::from(target),
+                    "commandId": CommandId::from(key()),
+                    "source": { "type": "query", "collection": "tracks" },
+                    "start": 0,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&fresh), Some(ErrorCode::Invalid));
+
+        drop(reconnected);
+        drop(local);
+        desk.stop().await.unwrap();
+        hub.stop().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn as_of_ms_pins_added_within_boundary_across_pages_and_locate() {
+    use ritornel_client::contract::methods::TracksLocate;
+    use ritornel_client::contract::{
+        FILTER_VERSION, Filter, Predicate, TrackLocateTarget, TracksLocateParams,
+    };
+    use ritornel_engine::Clock as _;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, desk, desk_client) = linked_player_at(&scratch, 1).await;
+        add_view_rows(&scratch, 520);
+        let target_song = hub_client
+            .call::<TracksList>(&ListParams {
+                limit: Some(1),
+                ..ListParams::default()
+            })
+            .await
+            .unwrap()
+            .items[0]
+            .clone();
+
+        // Pin exact `as_of_ms` on `tracks.list` and `tracks.locate` at the 1-day cutoff.
+        let boundary_added_ms: i64 = 1_000_000_000;
+        {
+            let db =
+                rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
+            db.execute(
+                "UPDATE track SET display_added_at_ms = ?1",
+                [boundary_added_ms],
+            )
+            .unwrap();
+        }
+        let filter = Filter {
+            version: FILTER_VERSION,
+            predicate: Predicate::AddedWithin { days: 1 },
+        };
+        let pinned_as_of = boundary_added_ms + 86_400_000;
+        let page1 = hub_client
+            .call::<TracksList>(&ListParams {
+                filter: Some(filter.clone()),
+                offset: 0,
+                limit: Some(500),
+                as_of_ms: Some(pinned_as_of),
+                ..ListParams::default()
+            })
+            .await
+            .unwrap();
+        assert!(page1.total >= 520);
+        let located = hub_client
+            .call::<TracksLocate>(&TracksLocateParams {
+                text: None,
+                filter: Some(filter.clone()),
+                sort: None,
+                as_of_ms: Some(pinned_as_of),
+                target: TrackLocateTarget::Track {
+                    track_id: target_song.track_id,
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(located.index, Some(0));
+        assert_eq!(located.total, page1.total);
+
+        // Also exercise multi-page `query_from_hub` with `AddedWithin` + `startTrackId`
+        // (satellite sends pinned `asOfMs` across both `tracks.list` pages and `locate`).
+        let recent_ms = SystemClock.now_ms() - 10_000;
+        {
+            let db =
+                rusqlite::Connection::open(scratch.data_dir("hub").join("library.db")).unwrap();
+            db.execute("UPDATE track SET display_added_at_ms = ?1", [recent_ms])
+                .unwrap();
+        }
+        desk_client
+            .call::<PlaybackPlay>(&PlaybackPlayParams {
+                player_id: None,
+                command_id: key().into(),
+                source: PlaySource::Query {
+                    collection: QueryCollection::Tracks,
+                    sort: None,
+                    filter: Some(filter),
+                    text: None,
+                    start_track_id: Some(target_song.track_id),
+                },
+                start: None,
+                context: None,
+                shuffle: Some(false),
+            })
+            .await
+            .unwrap();
+        let window = desk_client
+            .call::<QueueWindow>(&QueueWindowParams {
+                player_id: None,
+                offset: 0,
+                limit: Some(10),
+                order: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(window.total, page1.total);
+
+        drop(desk_client);
+        drop(hub_client);
         desk.stop().await.unwrap();
         hub.stop().await.unwrap();
     })

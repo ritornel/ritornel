@@ -61,7 +61,6 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
 pub(super) const CAPABILITIES: &[(&str, &str)] = &[
     ("eventsServers", capability::EVENTS_SERVERS),
     ("eventsLibrary", capability::EVENTS_LIBRARY),
-    ("lists", capability::LISTS),
     ("mediaArt", capability::MEDIA_ART),
     ("link", capability::LINK),
     ("playback", capability::PLAYBACK),
@@ -634,10 +633,32 @@ fn the_maps_follow_the_method_table_and_the_topics() {
     assert!(text.contains("export function canFeature("));
     assert!(text.contains("  \"servers\": Extract<Event, { topic: \"servers\" }>;\n"));
     assert!(text.contains("  \"jobs\": Extract<Event, { topic: \"jobs\" }>;\n"));
-    assert!(text.contains("  \"list\": Extract<Event, { topic: \"list\" }>;\n"));
     assert!(text.contains(
-        "export const TOPICS = [\"servers\", \"players\", \"jobs\", \"library\", \"list\", \"playback\", \"progress\", \"queue\", \"devices\"] as const;\n"
+        "export const TOPICS = [\"servers\", \"players\", \"jobs\", \"library\", \"playback\", \
+         \"progress\", \"queue\", \"devices\"] as const;\n"
     ));
+    assert!(text.contains("export type ListParams = {"));
+    let list_params = text.split("export type ListParams = {").nth(1).unwrap();
+    let list_params_body = list_params.split("};").next().unwrap();
+    assert!(
+        list_params_body.contains("  offset?: number,"),
+        "ListParams.offset must be optional in TypeScript:\n{list_params_body}"
+    );
+    let totals_params = text
+        .split("export type LinkTotalsSinceParams = {")
+        .nth(1)
+        .unwrap();
+    let totals_params_body = totals_params.split("};").next().unwrap();
+    assert!(
+        totals_params_body.contains("  sinceRevision?: number,"),
+        "LinkTotalsSinceParams.sinceRevision must be optional in TypeScript:\n{totals_params_body}"
+    );
+    let library_event = text.split("export type LibraryEvent = {").nth(1).unwrap();
+    let library_event_body = library_event.split("};").next().unwrap();
+    assert!(
+        library_event_body.contains("  catalogRevision: number,"),
+        "LibraryEvent.catalogRevision missing:\n{library_event_body}"
+    );
 }
 
 #[test]

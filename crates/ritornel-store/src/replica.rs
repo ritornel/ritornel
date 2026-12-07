@@ -5,10 +5,13 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ritornel_contract::{
+    AlbumRef, AlbumTotals, Id, LinkTotalsSince, LinkTotalsSinceParams, RecordingTotals,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, types::Value};
 
 use crate::sqlite::Location;
-use crate::{Error, LibraryStore};
+use crate::{Error, HistorySnapshotToken, LibraryStore};
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -379,6 +382,256 @@ pub fn sync_replica_totals(
     Ok(())
 }
 
+/// Maximum combined entries per `link.totalsSince` page, keeping worst-case
+/// JSON payloads (~805 KiB) safely under `1 MiB` `MAX_MESSAGE_BYTES`.
+pub const TOTALS_SINCE_MAX_LIMIT: usize = 3_000;
+
+fn parse_totals_cursor(
+    c: &str,
+    current_rev: u64,
+    since_rev: u64,
+    since_i64: i64,
+) -> Result<(u64, bool, Option<Keyset>), Error> {
+    let bad = || Error::Invalid("malformed totalsSince cursor");
+    let parts: Vec<&str> = c.split(':').collect();
+    let [cs, ci, tok, tail @ ..] = parts.as_slice() else {
+        return Err(bad());
+    };
+    let (snap_rev, cur_since): (u64, u64) = (
+        cs.parse().map_err(|_| bad())?,
+        ci.parse().map_err(|_| bad())?,
+    );
+    if cur_since != since_rev {
+        return Err(Error::Invalid(
+            "totalsSince cursor does not match sinceRevision",
+        ));
+    }
+    if snap_rev < since_rev || snap_rev > current_rev {
+        return Err(bad());
+    }
+    let snap_i64 = snap_rev as i64;
+    let key = |u: &str, l: &str, id: &str| -> Result<Keyset, Error> {
+        let u = u.parse().map_err(|_| bad())?;
+        if u <= since_i64 || u > snap_i64 {
+            return Err(bad());
+        }
+        Ok((
+            u,
+            l.parse().map_err(|_| bad())?,
+            id.parse().map_err(|_| bad())?,
+        ))
+    };
+    let (in_recs, after) = match (*tok, tail) {
+        ("r", [u, l, r]) => (true, Some(key(u, l, r)?)),
+        ("a", []) => (false, None),
+        ("a", [u, l, t]) => (false, Some(key(u, l, t)?)),
+        _ => return Err(bad()),
+    };
+    Ok((snap_rev, in_recs, after))
+}
+
+type Keyset = (i64, i64, i64);
+
+fn nonneg<T: TryFrom<i64>>(v: i64) -> Result<T, Error> {
+    T::try_from(v).map_err(|_| Error::Corrupt("negative totals value"))
+}
+
+const SQL_TOTALS_RECORDINGS: &str = "SELECT l.public_uuid, r.public_uuid, lrs.plays, \
+     lrs.last_played_at_ms, lrs.last_played_date_ymd, lrs.rating, lrs.loved_sources, \
+     lrs.updated_at_revision, lrs.rev, lrs.listener_id, lrs.recording_id
+     FROM listener_recording_state lrs
+     JOIN listener l ON l.id = lrs.listener_id
+     JOIN recording r ON r.id = lrs.recording_id
+     WHERE (lrs.updated_at_revision, lrs.listener_id, lrs.recording_id) > (?1, ?2, ?3)
+       AND lrs.updated_at_revision <= ?4
+     ORDER BY lrs.updated_at_revision ASC, lrs.listener_id ASC, lrs.recording_id ASC
+     LIMIT ?5";
+
+const SQL_TOTALS_ALBUMS: &str = "SELECT l.public_uuid, apt.tile_key, rg.public_uuid, \
+     rel.public_uuid, apt.plays, apt.last_played_at_ms, apt.last_played_date_ymd, \
+     apt.updated_at_revision, apt.rev, apt.listener_id
+     FROM album_play_totals apt
+     JOIN listener l ON l.id = apt.listener_id
+     LEFT JOIN release_group rg ON apt.tile_key > 0 AND rg.id = apt.tile_key
+     LEFT JOIN release rel ON apt.tile_key < 0 AND rel.id = -apt.tile_key
+     WHERE (apt.updated_at_revision, apt.listener_id, apt.tile_key) > (?1, ?2, ?3)
+       AND apt.updated_at_revision <= ?4
+     ORDER BY apt.updated_at_revision ASC, apt.listener_id ASC, apt.tile_key ASC
+     LIMIT ?5";
+
+/// Returns the production recording and album `link.totalsSince` SQL queries.
+#[cfg(feature = "test-helpers")]
+pub fn totals_since_sql() -> [String; 2] {
+    [SQL_TOTALS_RECORDINGS.into(), SQL_TOTALS_ALBUMS.into()]
+}
+
+fn collect_keyset<T>(
+    conn: &Connection,
+    sql: &str,
+    (since, snapshot): (i64, i64),
+    after: Option<Keyset>,
+    limit: usize,
+    cols: usize,
+    mut decode: impl FnMut(&mut crate::sql_row::RowCursor<'_, '_>) -> Result<(T, Keyset), Error>,
+) -> Result<(Vec<T>, Option<Keyset>), Error> {
+    let (u, l, k) = after.unwrap_or((since, i64::MAX, i64::MAX));
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query((
+        u,
+        l,
+        k,
+        snapshot,
+        i64::try_from(limit + 1).unwrap_or(i64::MAX),
+    ))?;
+    let (mut items, mut last) = (Vec::new(), None);
+    while let Some(row) = rows.next()? {
+        if items.len() == limit {
+            return Ok((items, Some(last.ok_or(Error::Corrupt("missing keyset"))?)));
+        }
+        let (item, key) = decode(&mut crate::sql_row::RowCursor::new(row, cols)?)?;
+        last = Some(key);
+        items.push(item);
+    }
+    Ok((items, None))
+}
+
+/// Reads one paginated `link.totalsSince` snapshot directly from
+/// `listener_recording_state` and `album_play_totals` using keyset indexes.
+pub fn read_totals_since(
+    connection: &Connection,
+    params: &LinkTotalsSinceParams,
+) -> Result<LinkTotalsSince, Error> {
+    HistorySnapshotToken::take(connection)?;
+    let current_rev: u64 = nonneg(connection.query_row(
+        "SELECT rev FROM library_meta WHERE id = 1",
+        [],
+        crate::sql_row::scalar,
+    )?)?;
+    if params.since_revision > current_rev {
+        return Err(Error::Invalid("sinceRevision exceeds hub libraryRevision"));
+    }
+    if params.limit == Some(0) {
+        return Err(Error::Invalid("limit must be at least 1"));
+    }
+    let limit = params
+        .limit
+        .map_or(TOTALS_SINCE_MAX_LIMIT, |n| {
+            usize::try_from(n).unwrap_or(TOTALS_SINCE_MAX_LIMIT)
+        })
+        .clamp(1, TOTALS_SINCE_MAX_LIMIT);
+    let since_i64 = params.since_revision as i64;
+    let cursor = params
+        .cursor
+        .as_deref()
+        .map(|c| parse_totals_cursor(c, current_rev, params.since_revision, since_i64))
+        .transpose()?;
+    let library_revision = cursor.map_or(current_rev, |c| c.0);
+    let snapshot_i64 = library_revision as i64;
+    let in_recs = cursor.is_none_or(|c| c.1);
+    let since = params.since_revision;
+    let mk_cursor =
+        |tag: &str, (u, l, k): Keyset| format!("{library_revision}:{since}:{tag}:{u}:{l}:{k}");
+    let recordings = if in_recs {
+        let (recs, cut) = collect_keyset(
+            connection,
+            SQL_TOTALS_RECORDINGS,
+            (since_i64, snapshot_i64),
+            cursor.and_then(|c| c.2),
+            limit,
+            11,
+            |c| {
+                let mut row = RecordingTotals {
+                    listener_id: Id::from_bytes(c.next_col()?).into(),
+                    recording_id: Id::from_bytes(c.next_col()?).into(),
+                    play_count: nonneg(c.next_col()?)?,
+                    last_played_at_ms: c.next_col()?,
+                    last_played_date_ymd: c.next_col::<Option<i64>>()?.map(nonneg).transpose()?,
+                    rating: c.next_col::<Option<i64>>()?.map(nonneg).transpose()?,
+                    loved_sources: nonneg(c.next_col()?)?,
+                    updated_at_revision: 0,
+                    rev: 0,
+                };
+                let u_rev: i64 = c.next_col()?;
+                row.updated_at_revision = nonneg(u_rev)?;
+                row.rev = nonneg(c.next_col()?)?;
+                Ok((row, (u_rev, c.next_col()?, c.next_col()?)))
+            },
+        )?;
+        if let Some(key) = cut {
+            return Ok(LinkTotalsSince {
+                library_revision,
+                recordings: recs,
+                albums: Vec::new(),
+                next_cursor: Some(mk_cursor("r", key)),
+            });
+        }
+        recs
+    } else {
+        Vec::new()
+    };
+    let album_limit = limit.saturating_sub(recordings.len());
+    if album_limit == 0 {
+        let has_albums: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM album_play_totals
+             WHERE updated_at_revision > ?1 AND updated_at_revision <= ?2)",
+            [since_i64, snapshot_i64],
+            crate::sql_row::scalar,
+        )?;
+        return Ok(LinkTotalsSince {
+            library_revision,
+            recordings,
+            albums: Vec::new(),
+            next_cursor: has_albums
+                .then(|| format!("{library_revision}:{}:a", params.since_revision)),
+        });
+    }
+    let after = cursor.filter(|c| !c.1).and_then(|c| c.2);
+    let (albums, cut) = collect_keyset(
+        connection,
+        SQL_TOTALS_ALBUMS,
+        (since_i64, snapshot_i64),
+        after,
+        album_limit,
+        10,
+        |c| {
+            let listener_id = Id::from_bytes(c.next_col()?).into();
+            let tile_key: i64 = c.next_col()?;
+            let album = match (
+                tile_key > 0,
+                c.next_col::<Option<[u8; 16]>>()?,
+                c.next_col::<Option<[u8; 16]>>()?,
+            ) {
+                (true, Some(u), _) => AlbumRef::ReleaseGroup {
+                    id: Id::from_bytes(u).into(),
+                },
+                (false, _, Some(u)) if tile_key < 0 => AlbumRef::Release {
+                    id: Id::from_bytes(u).into(),
+                },
+                _ => return Err(Error::Corrupt("album_play_totals missing entity")),
+            };
+            let mut item = AlbumTotals {
+                listener_id,
+                album,
+                play_count: nonneg(c.next_col()?)?,
+                last_played_at_ms: c.next_col()?,
+                last_played_date_ymd: c.next_col::<Option<i64>>()?.map(nonneg).transpose()?,
+                updated_at_revision: 0,
+                rev: 0,
+            };
+            let u_rev: i64 = c.next_col()?;
+            item.updated_at_revision = nonneg(u_rev)?;
+            item.rev = nonneg(c.next_col()?)?;
+            Ok((item, (u_rev, c.next_col()?, tile_key)))
+        },
+    )?;
+    Ok(LinkTotalsSince {
+        library_revision,
+        recordings,
+        albums,
+        next_cursor: cut.map(|key| mk_cursor("a", key)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -723,5 +976,270 @@ mod tests {
         assert!(matches!(mem_err, Error::HistoryRebuilding), "{mem_err:?}");
         assert!(!mem_replica.exists());
         assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 0);
+    }
+
+    fn seed_totals_store() -> (tempfile::TempDir, LibraryStore, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("library.db");
+        let server = ServerIdentity {
+            server_id: Id::from_bytes([1; 16]),
+            public_key: [0; 32],
+            name: "hub".to_owned(),
+            role: Role::Unassigned,
+            library_id: None,
+            created_at_ms: 1_000,
+        };
+        let req = WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        };
+        let (store, _) = LibraryStore::create(
+            &db_path,
+            &server,
+            req,
+            |_| "{}".to_owned(),
+            Arc::new(FixedClock::at(1_000)),
+            Arc::new(CountingEntropy::default()),
+        )
+        .unwrap();
+
+        store
+            .write(
+                WriteRequest {
+                    method: "test.seed",
+                    command: None,
+                    client: None,
+                },
+                |write| {
+                    write.connection().execute_batch(
+                        "INSERT INTO artist_credit (id, display_text, rev)
+                           VALUES (1, 'Artist', 1);
+                         INSERT INTO entity (id, kind, public_uuid, rev) VALUES
+                           (10, 'recording', X'11111111111111111111111111111111', 1),
+                           (11, 'recording', X'12121212121212121212121212121212', 1),
+                           (20, 'release_group', X'21212121212121212121212121212121', 1),
+                           (21, 'release', X'22222222222222222222222222222222', 1),
+                           (22, 'release', X'23232323232323232323232323232323', 1),
+                           (30, 'track', X'31313131313131313131313131313131', 1),
+                           (31, 'track', X'32323232323232323232323232323232', 1);
+                         INSERT INTO recording (id, public_uuid, display_title,
+                           display_artist_credit_id, rev) VALUES
+                           (10, X'11111111111111111111111111111111', 'One', 1, 1),
+                           (11, X'12121212121212121212121212121212', 'Two', 1, 1);
+                         INSERT INTO release_group (id, public_uuid, rev)
+                           VALUES (20, X'21212121212121212121212121212121', 1);
+                         INSERT INTO release (id, public_uuid, release_group_id, display_title,
+                           display_artist_credit_id, tile_key, listed, rev) VALUES
+                           (21, X'22222222222222222222222222222222', 20, 'Rel 1', 1, 20, 1, 1),
+                           (22, X'23232323232323232323232323232323', 20, 'Rel 2', 1, -22, 1, 1);
+                         INSERT INTO track (id, public_uuid, recording_id, release_id,
+                           display_title, display_artist_credit_id, listed, rev) VALUES
+                           (30, X'31313131313131313131313131313131', 10, 21, 'One', 1, 1, 1),
+                           (31, X'32323232323232323232323232323232', 11, 22, 'Two', 1, 1, 1);",
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+
+        let r1 = store
+            .commit_history_projection(
+                WriteRequest {
+                    method: "history.totals",
+                    command: None,
+                    client: None,
+                },
+                false,
+                InvalidationSet::STATS,
+                move |proj| {
+                    let conn = proj.connection();
+                    let rev = proj.rev();
+                    conn.execute(
+                        "INSERT INTO listener_recording_state
+                           (listener_id, recording_id, plays, last_played_at_ms,
+                            last_played_date_ymd, rating, loved_sources, updated_at_revision, rev)
+                         VALUES
+                           (1, 10, 3, 2000, 20260101, 80, 1, ?1, ?1),
+                           (1, 11, 1, 1500, 20260101, NULL, 0, ?1, ?1)",
+                        [rev],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO album_play_totals
+                           (listener_id, tile_key, plays, last_played_at_ms,
+                            last_played_date_ymd, updated_at_revision, rev)
+                         VALUES
+                           (1, 20, 3, 2000, 20260101, ?1, ?1),
+                           (1, -22, 1, 1500, 20260101, ?1, ?1)",
+                        [rev],
+                    )?;
+                    conn.execute(
+                        "UPDATE track SET plays = CASE id WHEN 30 THEN 3 ELSE 1 END, rev = ?1",
+                        [rev],
+                    )?;
+                    conn.execute(
+                        "UPDATE release SET plays = CASE id WHEN 21 THEN 3 ELSE 1 END, rev = ?1",
+                        [rev],
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        (dir, store, r1.revision)
+    }
+
+    #[test]
+    fn read_totals_since_rejects_invalid_bounds_and_cursors() {
+        let (_dir, store, r1) = seed_totals_store();
+        let baseline_rev = u64::try_from(r1).unwrap();
+        for params in [
+            LinkTotalsSinceParams {
+                since_revision: 0,
+                cursor: None,
+                limit: Some(0),
+            },
+            LinkTotalsSinceParams {
+                since_revision: baseline_rev + 1,
+                cursor: None,
+                limit: None,
+            },
+            LinkTotalsSinceParams {
+                since_revision: 0,
+                cursor: Some("bad".to_owned()),
+                limit: Some(1),
+            },
+            LinkTotalsSinceParams {
+                since_revision: 0,
+                cursor: Some(format!("{}:0:r:999:1:10", baseline_rev + 1)),
+                limit: Some(1),
+            },
+        ] {
+            assert!(matches!(
+                store.read(|c| read_totals_since(c, &params)),
+                Err(Error::Invalid(_))
+            ));
+        }
+
+        let p1 = store
+            .read_snapshot(|c| {
+                read_totals_since(
+                    c,
+                    &LinkTotalsSinceParams {
+                        since_revision: 0,
+                        cursor: None,
+                        limit: Some(1),
+                    },
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            store.read(|c| read_totals_since(
+                c,
+                &LinkTotalsSinceParams {
+                    since_revision: 1,
+                    cursor: p1.next_cursor,
+                    limit: Some(1),
+                },
+            )),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn read_totals_since_pins_first_page_revision_across_concurrent_writes() {
+        let (_dir, store, r1) = seed_totals_store();
+        let r1_u64 = u64::try_from(r1).unwrap();
+
+        let p1 = store
+            .read_snapshot(|c| {
+                read_totals_since(
+                    c,
+                    &LinkTotalsSinceParams {
+                        since_revision: 0,
+                        cursor: None,
+                        limit: Some(1),
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(p1.library_revision, r1_u64);
+        assert_eq!(p1.recordings.len(), 1);
+        assert!(p1.albums.is_empty());
+
+        // Concurrent write bumps recording 11 above R1 mid-pagination: remaining
+        // pages stay pinned to R1 (`p1.library_revision`), and recording 11's
+        // post-R1 update arrives cleanly on the next sync starting from R1.
+        let r2 = store
+            .commit_history_projection(
+                WriteRequest {
+                    method: "history.totals",
+                    command: None,
+                    client: None,
+                },
+                false,
+                InvalidationSet::STATS,
+                move |proj| {
+                    let conn = proj.connection();
+                    let rev = proj.rev();
+                    conn.execute(
+                        "UPDATE listener_recording_state
+                         SET plays = 9, updated_at_revision = ?1, rev = ?1
+                         WHERE listener_id = 1 AND recording_id = 11",
+                        [rev],
+                    )?;
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        let r2_u64 = u64::try_from(r2.revision).unwrap();
+        assert!(r2_u64 > r1_u64);
+
+        let mut cursor = p1.next_cursor;
+        let mut all_recs = p1.recordings;
+        let mut all_albums = p1.albums;
+        let mut page_count = 1;
+        while let Some(cur) = cursor.take() {
+            let page = store
+                .read_snapshot(|c| {
+                    read_totals_since(
+                        c,
+                        &LinkTotalsSinceParams {
+                            since_revision: 0,
+                            cursor: Some(cur),
+                            limit: Some(1),
+                        },
+                    )
+                })
+                .unwrap();
+            assert_eq!(page.library_revision, r1_u64);
+            assert!(page.recordings.len() + page.albums.len() <= 1);
+            all_recs.extend(page.recordings);
+            all_albums.extend(page.albums);
+            cursor = page.next_cursor;
+            page_count += 1;
+        }
+        assert_eq!(all_recs.len(), 1);
+        assert_eq!(all_albums.len(), 2);
+        assert_eq!(page_count, 3);
+
+        // Next sync from R1 picks up the post-R1 update at R2 cleanly.
+        let follow_up = store
+            .read_snapshot(|c| {
+                read_totals_since(
+                    c,
+                    &LinkTotalsSinceParams {
+                        since_revision: r1_u64,
+                        cursor: None,
+                        limit: None,
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(follow_up.library_revision, r2_u64);
+        assert_eq!(follow_up.recordings.len(), 1);
+        assert_eq!(follow_up.recordings[0].play_count, 9);
+        assert_eq!(follow_up.recordings[0].updated_at_revision, r2_u64);
+        assert!(follow_up.albums.is_empty());
+        assert!(follow_up.next_cursor.is_none());
     }
 }

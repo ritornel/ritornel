@@ -1381,6 +1381,7 @@ pub fn seed(
                         painted.as_ref(),
                     )?;
                 }
+                write.advance_catalog_and_projection();
                 Ok(tracks.to_string())
             })?;
             invented.tracks += written.result_json.parse::<usize>().unwrap_or_default();
@@ -1555,6 +1556,7 @@ impl Churn {
                         )?;
                     }
                 }
+                write.advance_catalog_and_projection();
                 Ok(String::new())
             })?;
             return Ok(Churned::Added(count));
@@ -1591,6 +1593,7 @@ impl Churn {
                         )?;
                     }
                 }
+                write.advance_catalog_and_projection();
                 Ok(String::new())
             })?;
             return Ok(Churned::Changed(changed));
@@ -1655,6 +1658,7 @@ impl Churn {
                 "UPDATE release SET display_image_id = ?1, rev = ?2 WHERE id = ?3",
                 (picture, write.rev(), release),
             )?;
+            write.advance_catalog_and_projection();
             Ok(String::new())
         })?;
         Ok(Churned::Recovered)
@@ -1708,6 +1712,7 @@ impl Churn {
                 )?;
                 connection.execute("DELETE FROM search_text WHERE rowid = ?1", [appearance])?;
             }
+            write.advance_catalog_and_projection();
             Ok(String::new())
         })?;
         Ok(Churned::Merged)

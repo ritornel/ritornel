@@ -62,11 +62,11 @@ struct ContractChecks {
         }
 
         let peer = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
-                                capabilities: ["playback", "lists"], permissions: Set(PERMISSIONS))
+                                capabilities: ["playback", "events.library"], permissions: Set(PERMISSIONS))
         let headless = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
                                     capabilities: ["players"], permissions: Set(PERMISSIONS))
         let hubWithLookup = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
-                                         capabilities: ["lists", "curation.lookup"], permissions: Set(PERMISSIONS))
+                                         capabilities: ["events.library", "curation.lookup"], permissions: Set(PERMISSIONS))
         let hubWithLastfm = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
                                          capabilities: ["lastfm"], permissions: Set(PERMISSIONS))
         var older = peer
@@ -98,9 +98,13 @@ struct ContractChecks {
         precondition(!can(method: .lastfmSignInStart, on: .hub(peer)))
         precondition(can(method: .lastfmSignInStart, on: .hub(hubWithLastfm)))
         precondition(canFeature(.playback, on: .satellite(peer, hub: older)))
-        precondition(canFeature(.lists, on: .satellite(peer, hub: hubWithLookup)))
-        precondition(!canFeature(.lists, on: .satellite(peer, hub: nil)))
-        precondition(!can(method: .listOpen, on: .satellite(peer, hub: nil)))
+        precondition(canFeature(.eventsLibrary, on: .satellite(peer, hub: hubWithLookup)))
+        precondition(!canFeature(.eventsLibrary, on: .satellite(peer, hub: nil)))
+        precondition(!can(method: .artistsList, on: .satellite(peer, hub: nil)))
+        precondition(can(method: .artistsList, on: .satellite(peer, hub: peer)))
+        precondition(can(method: .albumsLocate, on: .hub(peer)))
+        precondition(!can(method: .linkTotalsSince, on: .hub(peer)))
+        precondition(can(method: .linkTotalsSince, on: .hub(peer), link: true))
         precondition(canFeature(.curationLookup, on: .satellite(peer, hub: hubWithLookup)))
         precondition(!canFeature(.curationLookup, on: .satellite(peer, hub: peer)))
         precondition(!canFeature(.curationLookup, on: .satellite(peer, hub: nil)))
@@ -112,5 +116,18 @@ struct ContractChecks {
         var dumped = ""
         dump(ticket, to: &dumped)
         precondition(!dumped.contains("SENTINEL_SWIFT_TICKET"))
+
+        let pageJson = #"{"items":[],"total":0,"offset":0,"catalogRevision":3,"libraryRevision":5}"#
+        let listPage = try read(Page_of_ArtistRow.self, pageJson)
+        precondition(listPage.catalogRevision == 3 && listPage.libraryRevision == 5)
+        let locatedJson = #"{"index":null,"total":0,"catalogRevision":3,"libraryRevision":5}"#
+        let located = try read(Located.self, locatedJson)
+        precondition(located.catalogRevision == 3 && located.libraryRevision == 5)
+        let searchJson = #"{"artists":[],"albums":[],"songs":[],"top":null,"libraryRevision":5,"catalogRevision":3}"#
+        let search = try read(SearchResults.self, searchJson)
+        precondition(search.catalogRevision == 3 && search.libraryRevision == 5)
+        let artistJson = #"{"artistId":"artist_\#(raw)","name":"N","sortName":null,"albumCount":0,"trackCount":0,"imageId":null,"portrait":false,"dominantColor":null,"libraryRevision":5,"catalogRevision":3}"#
+        let artistPage = try read(ArtistPage.self, artistJson)
+        precondition(artistPage.catalogRevision == 3 && artistPage.libraryRevision == 5)
     }
 }

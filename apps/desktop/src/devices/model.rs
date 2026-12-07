@@ -17,9 +17,9 @@ use std::time::Duration;
 use gpui::{Context, Entity, Subscription, Task};
 use ritornel_client::{Client, Error, idempotency_key};
 use ritornel_contract::methods::{
-    DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
-    DevicesList, DevicesMusic, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync,
-    DevicesUnmanaged, JobsCancel, ListClose, ListOpen, Method,
+    AlbumsList, ArtistsList, DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget,
+    DevicesFormats, DevicesGet, DevicesList, DevicesMusic, DevicesPlays, DevicesResolve,
+    DevicesSet, DevicesSync, DevicesUnmanaged, JobsCancel, Method, TracksList,
 };
 use ritornel_contract::{
     AddDeviceFolderParams, Device, DeviceActivity, DeviceAmount, DeviceAttentionLevel,
@@ -28,9 +28,9 @@ use ritornel_contract::{
     DeviceMusicTrackRow, DeviceOutcome, DevicePageParams, DeviceParams, DevicePlay, DevicePurpose,
     DeviceResolution, DeviceRow, DeviceSettings, DeviceSetup, DeviceSpace, DeviceSyncParams,
     DeviceTrackRow, DeviceUnmanagedFile, DevicesEvent, ErrorCode, Event, Id, JobCancelParams,
-    ListOpenParams, NoParams, Patch, Predicate, ResolveDeviceParams, Row, SetDeviceParams,
+    ListKind, ListParams, NoParams, Patch, Predicate, ResolveDeviceParams, SetDeviceParams,
     SyncActionKind, SyncActionState, SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun,
-    SyncRunState, SyncStepName, SyncStepState, Topic, ViewParams, Window as ListRows,
+    SyncRunState, SyncStepName, SyncStepState, Topic,
 };
 
 use super::words;
@@ -2976,28 +2976,39 @@ async fn name_of(client: &Client, spec: SyncRuleSpec) -> Result<Option<String>, 
             Predicate::ByArtist { .. } | Predicate::WithArtist { .. } | Predicate::Artists { .. }
         )
     });
-    let opened = client
-        .call::<ListOpen>(&ListOpenParams {
-            kind: spec.list,
-            query: spec.query,
-            window: Some(ListRows {
-                offset: 0,
-                limit: 1,
-            }),
-            replaces: None,
-        })
-        .await?;
-    let _ = client
-        .call::<ListClose>(&ViewParams { view: opened.view })
-        .await;
-    Ok(opened.rows.into_iter().next().and_then(|row| match row {
-        Row::Album(tile) if artist => tile.artist_credit.map(|credit| credit.text),
-        Row::Album(tile) => tile.title,
-        Row::Song(song) if artist => song.artist_credit.map(|credit| credit.text),
-        Row::Song(song) => song.title,
-        Row::Artist(row) => row.name,
-        Row::Gone(_) => None,
-    }))
+    let sort = spec
+        .query
+        .sort
+        .and_then(|s| s.into_iter().next())
+        .map(|s| s.key);
+    let params = ListParams {
+        text: spec.query.text,
+        filter: spec.query.filter,
+        sort,
+        limit: Some(1),
+        ..ListParams::default()
+    };
+    let pick = |c: Option<ritornel_contract::Credit>, t| if artist { c.map(|c| c.text) } else { t };
+    Ok(match spec.list {
+        ListKind::Albums => client
+            .call::<AlbumsList>(&params)
+            .await?
+            .items
+            .pop()
+            .and_then(|t| pick(t.artist_credit, t.title)),
+        ListKind::Songs => client
+            .call::<TracksList>(&params)
+            .await?
+            .items
+            .pop()
+            .and_then(|s| pick(s.artist_credit, s.title)),
+        ListKind::Artists => client
+            .call::<ArtistsList>(&params)
+            .await?
+            .items
+            .pop()
+            .and_then(|r| r.name),
+    })
 }
 
 fn code(error: &Error) -> Option<ErrorCode> {

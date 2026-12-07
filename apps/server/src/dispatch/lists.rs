@@ -1,26 +1,20 @@
-//! The calls that read lists through views, `media.token`, covers, and what
+//! Stateless catalog list and locate calls, `media.token`, covers, and what
 //! the server tells sessions after a library write. See "Large lists",
 //! "Events and subscriptions" and "Media" in docs/internals/contract.md.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
-use std::time::Instant;
 
 use ritornel_contract::methods::{
     self, CurationLookup, HistoryRebuild, LibrarySetRating, LibrarySetSettings, Method, SourcesAdd,
 };
-use ritornel_contract::{
-    ErrorCode, Event, Id, LibraryChange, LibraryEvent, ListClosed, ListEvent, ListKind,
-    ListLocateParams, ListLocated, ListOpenParams, ListOpened, ListSections, ListWindow,
-    ListWindowParams, MediaToken, Row, RpcError, ViewParams, Window,
-};
+use ritornel_contract::{ErrorCode, Event, Id, LibraryChange, LibraryEvent, MediaToken, RpcError};
 use ritornel_engine::covers::{CoverError, Rendered};
-use ritornel_engine::{Committed, LibraryStore, ListError, View};
+use ritornel_engine::{Committed, LibraryStore, ListError, MAX_PAGE_ROWS};
 use tracing::{debug, error};
 
 use super::{Core, Stores, revision};
 use crate::session::Session;
-use crate::views::MAX_WINDOW_ROWS;
 
 /// The largest cover a satellite takes from its hub.
 const MAX_COVER_BYTES: usize = 16 << 20;
@@ -79,20 +73,11 @@ impl Fanout {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Tells every session that the library changed: a `library` event to
-    /// those subscribed, and a `list` event for each view of each one that
-    /// the change can have made out of date.
-    ///
-    /// The rule for `reorder` is the coarse one of "Large lists" in
-    /// docs/internals/contract.md:
-    /// a change of play counts or ratings reorders only views that sort or
-    /// filter on them, a change of portraits none, and any other change
-    /// reorders every view. Of the rest, only the views whose rows show what
-    /// changed are told, to read their windows again in place. A listen
-    /// delivered while others browse costs them a window's read in a list of
-    /// songs, and nothing in any other that plays do not choose or order.
+    /// Tells every subscribed session that the library changed, carrying both
+    /// `libraryRevision` and `catalogRevision` plus the kinds of changes.
     pub(crate) fn changed(&self, committed: Committed) {
-        let revision = revision(committed.revision);
+        let library_revision = revision(committed.revision);
+        let catalog_revision = revision(committed.projected_catalog_revision);
         let sessions: Vec<Arc<Session>> = self.lock().values().filter_map(Weak::upgrade).collect();
         // A write that says it changed nothing shown tells no one.
         let changed = if !committed.shown {
@@ -107,43 +92,14 @@ impl Fanout {
         }
         #[cfg(feature = "portable-sync")]
         self.devices.library_changed();
-        // Plays and ratings show only on songs, portraits only on artists.
-        // A view that says when is chosen or ordered by one of the first two.
-        let stats_or_ratings = changed
-            .iter()
-            .all(|change| matches!(change, LibraryChange::Stats | LibraryChange::Ratings));
-        let portraits = is_portraits(committed.method);
         for session in sessions {
             session.publish(Event::Library(LibraryEvent {
-                library_revision: revision,
+                library_revision,
+                catalog_revision,
                 changed: changed.clone(),
             }));
-            for (view, held) in session.held_views() {
-                let reorder = if stats_or_ratings {
-                    (changed.contains(&LibraryChange::Stats) && held.by_plays)
-                        || (changed.contains(&LibraryChange::Ratings) && held.by_ratings)
-                } else {
-                    !portraits
-                };
-                if stats_or_ratings && !reorder && !held.shows_plays()
-                    || portraits && held.kind != ListKind::Artists
-                {
-                    continue;
-                }
-                session.publish(Event::List(ListEvent {
-                    view,
-                    library_revision: revision,
-                    reorder,
-                }));
-            }
         }
     }
-}
-
-/// Whether a write changed artists' portraits and nothing else: an import
-/// of a picture folder, asked for or on its own.
-fn is_portraits(method: &str) -> bool {
-    method == super::watch::IMPORT_PICTURES || method == super::watch::REFRESH_PICTURES
 }
 
 /// Whether a write came from device counter ingestion, which can change both
@@ -185,7 +141,7 @@ fn changes(method: &str) -> Vec<LibraryChange> {
         Vec::new()
     } else if method == SourcesAdd::NAME {
         vec![LibraryChange::Membership]
-    } else if is_portraits(method) {
+    } else if method == super::watch::IMPORT_PICTURES || method == super::watch::REFRESH_PICTURES {
         vec![LibraryChange::Metadata]
     } else if is_counter_ingest(method) {
         vec![LibraryChange::Stats, LibraryChange::Ratings]
@@ -207,179 +163,27 @@ pub(crate) fn hook(library: &LibraryStore, fanout: &Arc<Fanout>) {
     library.on_commit(Arc::new(move |committed| fanout.changed(committed)));
 }
 
-pub(super) fn expired(view: &str) -> RpcError {
-    RpcError::new(ErrorCode::ViewExpired, "the view has ended: open it again")
-        .with_detail("view", view.to_owned())
-}
-
 fn failed(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
 }
 
-fn index(value: u64) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
+pub(super) fn list_error(error: ListError) -> RpcError {
+    match error {
+        ListError::Invalid(why) => RpcError::new(ErrorCode::Invalid, why),
+        ListError::PageTooLarge => RpcError::new(ErrorCode::Invalid, error.to_string())
+            .with_detail("maxPageRows", MAX_PAGE_ROWS),
+        ListError::NotFound(why) => RpcError::new(ErrorCode::NotFound, why),
+        ListError::Unsupported(why) => RpcError::new(ErrorCode::Unsupported, why),
+        ListError::Engine(error) => super::calls::in_library(error),
+    }
 }
 
 impl Core {
-    /// A new view's ID: unique in this run of the server, so that an ID a
-    /// client kept from before a reconnection names nothing.
-    fn new_view_id(&self) -> Result<String, RpcError> {
-        let mut bytes = [0u8; 8];
-        self.entropy.fill(&mut bytes).map_err(failed)?;
-        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-    }
-
-    /// The rows of `resolved` in `window`, read now.
-    fn window(
-        library: &LibraryStore,
-        resolved: &View,
-        window: Window,
-    ) -> Result<(u64, Vec<Row>), RpcError> {
-        if window.limit > MAX_WINDOW_ROWS {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                format!("a window is at most {MAX_WINDOW_ROWS} rows"),
-            )
-            .with_detail("maxWindowRows", MAX_WINDOW_ROWS));
-        }
-        let start = index(window.offset).min(resolved.ids.len());
-        let end = start
-            .saturating_add(index(window.limit))
-            .min(resolved.ids.len());
-        let keys = resolved.ids.get(start..end).unwrap_or_default();
-        let started = Instant::now();
-        let rows = library.list_rows(resolved.kind, keys).map_err(failed)?;
-        debug!(
-            kind = ?resolved.kind,
-            offset = start,
-            rows = rows.len(),
-            ms = started.elapsed().as_secs_f64() * 1000.0,
-            "read a window"
-        );
-        Ok((start as u64, rows))
-    }
-
-    pub(super) fn list_open(
-        &self,
+    pub(super) fn read_list<R>(
         stores: &Stores,
-        session: &Session,
-        params: ListOpenParams,
-    ) -> Result<ListOpened, RpcError> {
-        Self::library(stores, |library| {
-            let started = Instant::now();
-            let resolved = library
-                .list_open(params.kind, &params.query)
-                .map_err(|error| match error {
-                    ListError::Invalid(why) => RpcError::new(ErrorCode::Invalid, why),
-                    ListError::Unsupported(why) => RpcError::new(ErrorCode::Unsupported, why),
-                    ListError::Engine(error) => super::calls::in_library(error),
-                })?;
-            let opened_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let resolved = Arc::new(resolved);
-            let view = self.new_view_id()?;
-            let anchor_index = match params.replaces.as_ref().and_then(|r| r.anchor.as_deref()) {
-                Some(anchor) => library
-                    .list_key(params.kind, anchor)
-                    .map_err(failed)?
-                    .and_then(|key| resolved.ids.iter().position(|id| *id == key))
-                    .map(|position| position as u64),
-                None => None,
-            };
-            let (offset, rows) = match params.window {
-                Some(window) => Self::window(library, &resolved, window)?,
-                None => (0, Vec::new()),
-            };
-            if let Some(replaces) = &params.replaces {
-                session.close_view(&replaces.view);
-            }
-            session.hold_view(view.clone(), Arc::clone(&resolved));
-            debug!(
-                session = session.id(),
-                kind = ?params.kind,
-                rows = resolved.ids.len(),
-                bytes = resolved.bytes(),
-                session_view_bytes = session.view_bytes(),
-                ms = opened_ms,
-                "opened a view"
-            );
-            Ok(ListOpened {
-                view,
-                total: resolved.ids.len() as u64,
-                library_revision: revision(resolved.revision),
-                offset,
-                rows,
-                anchor_index,
-            })
-        })
-    }
-
-    pub(super) fn list_window(
-        stores: &Stores,
-        session: &Session,
-        params: ListWindowParams,
-    ) -> Result<ListWindow, RpcError> {
-        let resolved = session
-            .view(&params.view)
-            .ok_or_else(|| expired(&params.view))?;
-        Self::library(stores, |library| {
-            let window = Window {
-                offset: params.offset,
-                limit: params.limit,
-            };
-            let (offset, rows) = Self::window(library, &resolved, window)?;
-            Ok(ListWindow {
-                view: params.view.clone(),
-                offset,
-                rows,
-            })
-        })
-    }
-
-    pub(super) fn list_sections(
-        session: &Session,
-        params: &ViewParams,
-    ) -> Result<ListSections, RpcError> {
-        let resolved = session
-            .view(&params.view)
-            .ok_or_else(|| expired(&params.view))?;
-        Ok(ListSections {
-            sections: resolved.sections.clone(),
-        })
-    }
-
-    pub(super) fn list_locate(
-        stores: &Stores,
-        session: &Session,
-        params: &ListLocateParams,
-    ) -> Result<ListLocated, RpcError> {
-        let resolved = session
-            .view(&params.view)
-            .ok_or_else(|| expired(&params.view))?;
-        Self::library(stores, |library| {
-            let index = match (&params.id, &params.prefix) {
-                (Some(id), None) => library
-                    .list_key(resolved.kind, id)
-                    .map_err(failed)?
-                    .and_then(|key| resolved.ids.iter().position(|row| *row == key))
-                    .map(|position| position as u64),
-                (None, Some(prefix)) => library
-                    .list_locate_prefix(&resolved, prefix)
-                    .map_err(failed)?,
-                _ => {
-                    return Err(RpcError::new(
-                        ErrorCode::Invalid,
-                        "list.locate takes an id or a prefix, and not both",
-                    ));
-                }
-            };
-            Ok(ListLocated { index })
-        })
-    }
-
-    pub(super) fn list_close(session: &Session, params: &ViewParams) -> ListClosed {
-        ListClosed {
-            closed: session.close_view(&params.view),
-        }
+        read: impl FnOnce(&LibraryStore) -> Result<R, ListError>,
+    ) -> Result<R, RpcError> {
+        Self::library(stores, |library| read(library).map_err(list_error))
     }
 
     pub(super) fn media_token(&self, session: &Session) -> Result<MediaToken, RpcError> {
@@ -535,141 +339,58 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
-    use ritornel_contract::{Frame, LibraryChange, ListKind, Notification, SortKey, Topic};
+    use ritornel_contract::{Frame, LibraryChange, Notification, Topic};
 
     use super::*;
     use crate::session::SessionGrant;
 
-    fn view(kind: ListKind) -> Arc<View> {
-        Arc::new(View {
-            kind,
-            sort: SortKey::Title,
-            by_plays: false,
-            by_ratings: false,
-            revision: 1,
-            ids: vec![1, 2, 3],
-            sections: Vec::new(),
-        })
-    }
-
-    /// A session told of library writes, holding a view of songs and one
-    /// of albums, and the fanout that tells it.
     fn watching() -> (Arc<Session>, Fanout) {
         let session = Arc::new(Session::new(1, SessionGrant::OWNER));
         session.subscribe(&[Topic::Library]);
-        session.hold_view("songs".to_owned(), view(ListKind::Songs));
-        session.hold_view("albums".to_owned(), view(ListKind::Albums));
         let fanout = Fanout::default();
         fanout.add(&session);
         (session, fanout)
     }
 
-    /// The events waiting for `session`, library events first, list events
-    /// by view.
-    fn told(session: &Session) -> (Vec<LibraryEvent>, Vec<ListEvent>) {
-        let (mut library, mut lists) = (Vec::new(), Vec::new());
+    fn told(session: &Session) -> Vec<LibraryEvent> {
+        let mut library = Vec::new();
         for frame in session.drain() {
             let Frame::Notification(Notification { params, .. }) = frame else {
                 continue;
             };
-            match serde_json::from_value(params.unwrap()).unwrap() {
-                Event::Library(event) => library.push(event),
-                Event::List(event) => lists.push(event),
-                _ => {}
+            if let Ok(Event::Library(event)) = serde_json::from_value(params.unwrap()) {
+                library.push(event);
             }
         }
-        lists.sort_by(|a, b| a.view.cmp(&b.view));
-        (library, lists)
+        library
     }
 
     #[test]
-    fn a_listen_taken_in_tells_only_the_views_that_show_plays_to_read_again_in_place() {
+    fn listen_and_rating_write_tell_library_subscribers_stats_or_ratings() {
         let (session, fanout) = watching();
-        fanout.changed(Committed {
-            revision: 9,
-            catalog_revision: 0,
-            method: ritornel_engine::INGEST_METHOD,
-            shown: true,
-            touched: ritornel_engine::InvalidationSet::NONE,
-        });
-        let (library, lists) = told(&session);
-        assert_eq!(library.len(), 1);
-        assert_eq!(library[0].changed, [LibraryChange::Stats]);
-        assert_eq!(
-            lists
-                .iter()
-                .map(|event| (event.view.as_str(), event.reorder))
-                .collect::<Vec<_>>(),
-            [("songs", false)]
-        );
-    }
-
-    #[test]
-    fn a_view_chosen_or_ordered_by_plays_or_ratings_is_reordered_by_a_change_of_them() {
-        let (session, fanout) = watching();
-        let by = |by_plays, by_ratings| {
-            Arc::new(View {
-                by_plays,
-                by_ratings,
-                ..(*view(ListKind::Albums)).clone()
-            })
-        };
-        session.hold_view("most played".to_owned(), by(true, false));
-        session.hold_view("rated".to_owned(), by(false, true));
-        for (method, told_of) in [
-            (ritornel_engine::INGEST_METHOD, ("most played", true)),
+        for (method, expected) in [
+            (ritornel_engine::INGEST_METHOD, LibraryChange::Stats),
             (
                 ritornel_contract::methods::LibrarySetRating::NAME,
-                ("rated", true),
+                LibraryChange::Ratings,
+            ),
+            (
+                ritornel_contract::methods::HistoryRebuild::NAME,
+                LibraryChange::Stats,
             ),
         ] {
             fanout.changed(Committed {
                 revision: 9,
                 catalog_revision: 0,
+                projected_catalog_revision: 0,
                 method,
                 shown: true,
                 touched: ritornel_engine::InvalidationSet::NONE,
             });
-            let (_, lists) = told(&session);
-            assert_eq!(
-                lists
-                    .iter()
-                    .map(|event| (event.view.as_str(), event.reorder))
-                    .collect::<Vec<_>>(),
-                [told_of, ("songs", false)]
-            );
+            let library = told(&session);
+            assert_eq!(library.len(), 1);
+            assert_eq!(library[0].changed, [expected]);
         }
-    }
-
-    #[test]
-    fn a_rebuild_of_history_is_a_change_of_plays_too_and_any_other_write_reorders_every_view() {
-        let (session, fanout) = watching();
-        fanout.changed(Committed {
-            revision: 9,
-            catalog_revision: 0,
-            method: ritornel_contract::methods::HistoryRebuild::NAME,
-            shown: true,
-            touched: ritornel_engine::InvalidationSet::NONE,
-        });
-        let (library, lists) = told(&session);
-        assert_eq!(library[0].changed, [LibraryChange::Stats]);
-        assert_eq!(lists.len(), 1);
-        fanout.changed(Committed {
-            revision: 10,
-            catalog_revision: 0,
-            method: "scan.step",
-            shown: true,
-            touched: ritornel_engine::InvalidationSet::NONE,
-        });
-        let (library, lists) = told(&session);
-        assert_eq!(library[0].changed, LibraryChange::ALL);
-        assert_eq!(
-            lists
-                .iter()
-                .map(|event| (event.view.as_str(), event.reorder))
-                .collect::<Vec<_>>(),
-            [("albums", true), ("songs", true)]
-        );
     }
 
     #[test]
@@ -678,40 +399,31 @@ mod tests {
         fanout.changed(Committed {
             revision: 9,
             catalog_revision: 0,
+            projected_catalog_revision: 0,
             method: ritornel_engine::SIDECARS_METHOD,
             shown: true,
             touched: ritornel_engine::InvalidationSet::NONE,
         });
-        let (library, lists) = told(&session);
-        assert!(
-            library.is_empty() && lists.is_empty(),
-            "{library:?} {lists:?}"
-        );
+        assert!(told(&session).is_empty());
     }
 
     #[test]
-    fn a_portrait_import_tells_only_artists_views_to_read_again_in_place() {
+    fn portrait_import_tells_library_subscribers_metadata_changed() {
         let (session, fanout) = watching();
-        session.hold_view("artists".to_owned(), view(ListKind::Artists));
         use crate::dispatch::watch::{IMPORT_PICTURES, REFRESH_PICTURES};
         for method in [IMPORT_PICTURES, REFRESH_PICTURES] {
             fanout.changed(Committed {
                 revision: 11,
                 catalog_revision: 0,
+                projected_catalog_revision: 11,
                 method,
                 shown: true,
                 touched: ritornel_engine::InvalidationSet::NONE,
             });
-            let (library, lists) = told(&session);
+            let library = told(&session);
             assert_eq!(library.len(), 1);
             assert_eq!(library[0].changed, [LibraryChange::Metadata]);
-            assert_eq!(
-                lists
-                    .iter()
-                    .map(|event| (event.view.as_str(), event.reorder))
-                    .collect::<Vec<_>>(),
-                [("artists", false)]
-            );
+            assert_eq!(library[0].catalog_revision, 11);
         }
     }
 }

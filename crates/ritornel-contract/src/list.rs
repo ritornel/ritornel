@@ -1,25 +1,11 @@
-//! Large lists, read through views. See "Large lists" in
+//! Stateless paginated lists and locating. See "Large lists" in
 //! docs/internals/contract.md.
 //!
-//! `list.open` resolves a query once into an ordered list of row IDs held
-//! by the server, and returns a view ID and an exact total. Membership and
-//! order are frozen in the view; what a row says is read fresh each time
-//! it is asked for. A view is replaced, never changed: when the library
-//! changes the server sends a [`crate::ListEvent`], and a client that must take a
-//! new order opens a successor with [`Replaces`], naming the row it wants
-//! to keep in place.
-//!
-//! - `list.open` takes a [`ListOpenParams`] and returns a [`ListOpened`].
-//! - `list.window` takes a [`ListWindowParams`] and returns a [`ListWindow`].
-//! - `list.sections` takes a [`ViewParams`] and returns [`ListSections`]:
-//!   where each letter, or each stretch of time, begins.
-//! - `list.locate` takes a [`ListLocateParams`] and returns a
-//!   [`ListLocated`]: the index of a row, by ID or by the start of its name.
-//! - `list.close` takes a [`ViewParams`] and returns a [`ListClosed`].
-//!
-//! A row the library no longer has comes back as a [`Row::Gone`] at its
-//! index. A view that has ended fails every call with `view_expired`, and
-//! the client opens it again.
+//! - `artists.list`, `albums.list`, and `tracks.list` take a [`ListParams`]
+//!   and return a [`Page`] stamped with `catalogRevision` (read in the same
+//!   snapshot transaction as the items).
+//! - `artists.locate`, `albums.locate`, and `tracks.locate` take typed locate
+//!   params and return [`Located`]: the index of a row by ID or prefix text.
 
 use serde::{Deserialize, Serialize};
 
@@ -95,7 +81,7 @@ impl ListKind {
 }
 
 /// An order a list can be read in. Every order ends in a fixed tiebreak,
-/// so that it is total and a view of the same query twice has the same
+/// so that it is total and a read of the same query twice has the same
 /// order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -235,7 +221,127 @@ pub enum Predicate {
     },
 }
 
+pub(crate) fn check_fields<E: serde::de::Error>(
+    val: &serde_json::Value,
+    allowed: &[&str],
+) -> Result<(), E> {
+    let map = val
+        .as_object()
+        .ok_or_else(|| E::custom("expected an object"))?;
+    map.keys()
+        .find(|k| !allowed.contains(&k.as_str()))
+        .map_or(Ok(()), |k| Err(E::custom(format!("unknown field `{k}`"))))
+}
+
+pub(crate) fn check_tagged<E: serde::de::Error>(
+    val: &serde_json::Value,
+    tag: &str,
+    variants: &[(&str, &[&str])],
+) -> Result<(), E> {
+    if !val.is_object() {
+        return Err(E::custom("expected an object"));
+    }
+    if let Some(name) = val.get(tag).and_then(serde_json::Value::as_str)
+        && let Some((_, allowed)) = variants.iter().find(|(v, _)| *v == name)
+    {
+        return check_fields(val, allowed);
+    }
+    Ok(())
+}
+
+fn check_strict_predicate<E: serde::de::Error>(val: &serde_json::Value) -> Result<(), E> {
+    check_tagged(
+        val,
+        "is",
+        &[
+            ("by_artist", &["is", "artistId"]),
+            ("with_artist", &["is", "artistId"]),
+            ("no_record", &["is"]),
+            ("rated_at_least", &["is", "rating"]),
+            ("added_within", &["is", "days"]),
+            ("played_within", &["is", "days"]),
+            ("of_kind", &["is", "kind"]),
+            ("artists", &["is", "artistIds"]),
+            ("tracks", &["is", "trackIds"]),
+            ("albums", &["is", "albums"]),
+            ("all", &["is", "of"]),
+        ],
+    )?;
+    if let Some(xs) = val.get("albums").and_then(serde_json::Value::as_array) {
+        xs.iter()
+            .try_for_each(|i| check_fields(i, &["type", "id"]))?;
+    }
+    if let Some(xs) = val.get("of").and_then(serde_json::Value::as_array) {
+        xs.iter().try_for_each(check_strict_predicate)?;
+    }
+    Ok(())
+}
+
+fn check_strict_filter<E: serde::de::Error>(val: &serde_json::Value) -> Result<(), E> {
+    check_fields(val, &["version", "where"])?;
+    val.get("where").map_or(Ok(()), check_strict_predicate)
+}
+
+pub(crate) fn check_strict_query<E: serde::de::Error>(val: &serde_json::Value) -> Result<(), E> {
+    check_fields(val, &["text", "filter", "sort"])?;
+    if let Some(f) = val.get("filter").filter(|v| !v.is_null()) {
+        check_strict_filter(f)?;
+    }
+    if let Some(sorts) = val.get("sort").and_then(serde_json::Value::as_array) {
+        sorts.iter().try_for_each(|s| check_fields(s, &["key"]))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn strict_with<'de, T: serde::de::DeserializeOwned, D: serde::Deserializer<'de>>(
+    d: D,
+    check: impl FnOnce(&serde_json::Value) -> Result<(), D::Error>,
+) -> Result<T, D::Error> {
+    let val = serde_json::Value::deserialize(d)?;
+    check(&val)?;
+    serde_json::from_value(val).map_err(serde::de::Error::custom)
+}
+
+pub(crate) fn strict_opt_with<'de, T: serde::de::DeserializeOwned, D: serde::Deserializer<'de>>(
+    d: D,
+    check: impl FnOnce(&serde_json::Value) -> Result<(), D::Error>,
+) -> Result<Option<T>, D::Error> {
+    let Some(val) = Option::<serde_json::Value>::deserialize(d)? else {
+        return Ok(None);
+    };
+    check(&val)?;
+    serde_json::from_value(val)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+pub(crate) fn strict_filter_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Filter>, D::Error> {
+    strict_opt_with(d, check_strict_filter)
+}
+
 impl Predicate {
+    /// Whether this predicate reads listener state (`rating` or play history)
+    /// that can change while `catalogRevision` stays constant.
+    pub fn reads_mutable_state(&self) -> bool {
+        match self {
+            Self::RatedAtLeast { .. } | Self::PlayedWithin { .. } => true,
+            Self::All { of } => of.iter().any(Self::reads_mutable_state),
+            _ => false,
+        }
+    }
+
+    /// Whether this predicate compares against a relative clock window
+    /// (`added_within` or `played_within`).
+    pub fn reads_relative_time(&self) -> bool {
+        match self {
+            Self::AddedWithin { .. } | Self::PlayedWithin { .. } => true,
+            Self::All { of } => of.iter().any(Self::reads_relative_time),
+            _ => false,
+        }
+    }
+
     /// The predicate's name, as the descriptor lists it.
     pub const fn name(&self) -> PredicateName {
         match self {
@@ -283,6 +389,19 @@ pub enum PredicateName {
     All,
 }
 
+impl Filter {
+    /// Whether this filter reads listener state (`rating` or play history) that
+    /// can change while `catalogRevision` stays constant.
+    pub fn reads_mutable_state(&self) -> bool {
+        self.predicate.reads_mutable_state()
+    }
+
+    /// Whether this filter compares against a relative clock window.
+    pub fn reads_relative_time(&self) -> bool {
+        self.predicate.reads_relative_time()
+    }
+}
+
 /// What a list is of, and in what order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -306,115 +425,264 @@ pub struct Query {
     pub sort: Option<Vec<Sort>>,
 }
 
-/// A stretch of a view's rows: from `offset`, at most `limit` of them.
+/// The params of `artists.list`, `albums.list`, and `tracks.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListParams {
+    /// A substring that the row's title, artist or album must contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub text: Option<String>,
+    /// A condition every row must satisfy.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_filter_opt"
+    )]
+    #[cfg_attr(test, ts(optional))]
+    pub filter: Option<Filter>,
+    /// The order. Left out, the collection takes its default order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub sort: Option<SortKey>,
+    /// The index of the first item to return.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<u64>"))]
+    pub offset: u64,
+    /// Maximum number of items to return, at most `limits.maxPageRows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub limit: Option<u64>,
+    /// Whether to include section jump indices in the response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub include_sections: Option<bool>,
+    /// Optional reference clock timestamp (Unix milliseconds) for relative-time
+    /// predicates so multi-page reads evaluate one instant across pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub as_of_ms: Option<i64>,
+}
+
+impl ListParams {
+    /// Whether this query reads listener state (`plays` sort, `rated_at_least`,
+    /// or `played_within`) that can change while `catalogRevision` stays constant.
+    pub fn reads_mutable_state(&self) -> bool {
+        self.sort == Some(SortKey::Plays)
+            || self
+                .filter
+                .as_ref()
+                .is_some_and(Filter::reads_mutable_state)
+    }
+
+    /// Whether this query compares against a relative clock window.
+    pub fn reads_relative_time(&self) -> bool {
+        self.filter
+            .as_ref()
+            .is_some_and(Filter::reads_relative_time)
+    }
+}
+
+/// One stateless page of list items, stamped with the `catalogRevision` of
+/// the snapshot in which the items were read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[cfg_attr(test, schemars(rename = "Page_of_{T}"))]
+#[serde(rename_all = "camelCase")]
+pub struct Page<T> {
+    /// The items in this page, in order.
+    pub items: Vec<T>,
+    /// Total matching items across the whole list.
+    pub total: u64,
+    /// The index of the first item in `items`.
+    pub offset: u64,
+    /// Projected catalog revision read in the same snapshot as `items`.
+    pub catalog_revision: u64,
+    /// Durable library revision read in the same snapshot as `items`.
+    pub library_revision: u64,
+    /// Section jump indices when `includeSections` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub sections: Option<Vec<Section>>,
+}
+
+/// What `artists.locate` searches for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ArtistLocateTarget {
+    /// Locate a specific artist by ID.
+    Artist {
+        /// The artist ID.
+        artist_id: ArtistId,
+    },
+    /// Locate the first artist whose sort text starts with `text`, or the
+    /// insertion point after where it would be.
+    Prefix {
+        /// Typed prefix text.
+        text: String,
+    },
+}
+
+/// The params of `artists.locate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArtistsLocateParams {
+    /// A substring matching the list query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub text: Option<String>,
+    /// Filter matching the list query.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_filter_opt"
+    )]
+    #[cfg_attr(test, ts(optional))]
+    pub filter: Option<Filter>,
+    /// Sort order matching the list query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub sort: Option<SortKey>,
+    /// Optional reference clock timestamp (Unix milliseconds) for relative-time
+    /// predicates so a `.locate` after paginated reads uses the same instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub as_of_ms: Option<i64>,
+    /// What to locate.
+    pub target: ArtistLocateTarget,
+}
+
+/// What `albums.locate` searches for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum AlbumLocateTarget {
+    /// Locate a specific album (release group or expanded release).
+    Album {
+        /// The album reference.
+        #[serde(rename = "ref", deserialize_with = "strict_album_ref")]
+        album: AlbumRef,
+    },
+    /// Locate the first album whose sort text starts with `text`, or the
+    /// insertion point after where it would be.
+    Prefix {
+        /// Typed prefix text.
+        text: String,
+    },
+}
+
+/// The params of `albums.locate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AlbumsLocateParams {
+    /// A substring matching the list query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub text: Option<String>,
+    /// Filter matching the list query.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_filter_opt"
+    )]
+    #[cfg_attr(test, ts(optional))]
+    pub filter: Option<Filter>,
+    /// Sort order matching the list query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub sort: Option<SortKey>,
+    /// Optional reference clock timestamp (Unix milliseconds) for relative-time
+    /// predicates so a `.locate` after paginated reads uses the same instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub as_of_ms: Option<i64>,
+    /// What to locate.
+    pub target: AlbumLocateTarget,
+}
+
+/// What `tracks.locate` searches for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum TrackLocateTarget {
+    /// Locate a specific track appearance by ID.
+    Track {
+        /// The track ID.
+        track_id: TrackId,
+    },
+    /// Locate the first track whose sort text starts with `text`, or the
+    /// insertion point after where it would be.
+    Prefix {
+        /// Typed prefix text.
+        text: String,
+    },
+}
+
+/// The params of `tracks.locate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TracksLocateParams {
+    /// A substring matching the list query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub text: Option<String>,
+    /// Filter matching the list query.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_filter_opt"
+    )]
+    #[cfg_attr(test, ts(optional))]
+    pub filter: Option<Filter>,
+    /// Sort order matching the list query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub sort: Option<SortKey>,
+    /// Optional reference clock timestamp (Unix milliseconds) for relative-time
+    /// predicates so a `.locate` after paginated reads uses the same instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub as_of_ms: Option<i64>,
+    /// What to locate.
+    pub target: TrackLocateTarget,
+}
+
+/// The result of `artists.locate`, `albums.locate`, and `tracks.locate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct Window {
-    /// The index of the first row.
-    pub offset: u64,
-    /// How many rows, at most the descriptor's `maxWindowRows`.
-    pub limit: u64,
-}
-
-/// The view a new one replaces, and the row to keep in place.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct Replaces {
-    /// The view. It is closed when the new one opens, and calls on it fail
-    /// with `view_expired` from then on.
-    pub view: String,
-    /// The ID of the row the client wants to keep where it is on screen,
-    /// such as the first one visible: an `artistId`, an album's `ref` ID
-    /// or a `trackId`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub anchor: Option<String>,
-}
-
-/// The params of `list.open`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ListOpenParams {
-    /// What the list holds.
-    pub kind: ListKind,
-    /// Which rows, and in what order.
-    #[serde(default)]
-    pub query: Query,
-    /// The rows to send with the answer, so that a screen can draw at once.
-    /// Left out, none are sent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub window: Option<Window>,
-    /// The view this one replaces.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub replaces: Option<Replaces>,
-}
-
-/// The result of `list.open`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ListOpened {
-    /// The view's ID, for the calls that read it.
-    pub view: String,
-    /// How many rows the view has. It never changes: a scrollbar can be
-    /// exact.
+pub struct Located {
+    /// The row's index, or `null` when absent.
+    pub index: Option<u64>,
+    /// Total matching items in the evaluated list.
     pub total: u64,
-    /// The library revision the view was resolved at.
+    /// Projected catalog revision read in the same snapshot.
+    pub catalog_revision: u64,
+    /// Durable library revision read in the same snapshot.
     pub library_revision: u64,
-    /// The index of the first row in `rows`.
-    pub offset: u64,
-    /// The rows of the window asked for, in order. Empty when none was.
-    pub rows: Vec<Row>,
-    /// Where the anchor row of the view this replaces is in this one. It is
-    /// left out when nothing was replaced, no anchor was named, or the
-    /// anchor is not in this view.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub anchor_index: Option<u64>,
 }
 
-/// The params of `list.window`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ListWindowParams {
-    /// The view.
-    pub view: String,
-    /// The index of the first row.
-    pub offset: u64,
-    /// How many rows, at most the descriptor's `maxWindowRows`.
-    pub limit: u64,
-}
-
-/// The result of `list.window`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ListWindow {
-    /// The view.
-    pub view: String,
-    /// The index of the first row in `rows`.
-    pub offset: u64,
-    /// The rows, in order. Fewer than asked for at the end of the view.
-    pub rows: Vec<Row>,
-}
-
-/// The params of a call that names only a view: `list.sections` and
-/// `list.close`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ViewParams {
-    /// The view.
-    pub view: String,
-}
-
-/// Where one section of a view begins.
+/// Where one section of a list begins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -475,80 +743,6 @@ impl Shelf {
     }
 }
 
-/// The result of `list.sections`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ListSections {
-    /// The sections, in the view's order. Letters for an order by name or
-    /// title, years for an order by year, stretches of time for an order
-    /// by when. Empty for an order that has none.
-    pub sections: Vec<Section>,
-}
-
-/// The params of `list.locate`: a view, and a row's ID or the start of its
-/// name. Exactly one of the two is given.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ListLocateParams {
-    /// The view.
-    pub view: String,
-    /// The row's ID: an `artistId`, an album's `ref` ID or a `trackId`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub id: Option<String>,
-    /// The start of what the view is ordered by, as typed, for
-    /// type-to-find. It finds the first row whose sort text begins with it,
-    /// or else the first row after where it would be.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub prefix: Option<String>,
-}
-
-/// The result of `list.locate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ListLocated {
-    /// The row's index, or `null` when the view does not hold it.
-    pub index: Option<u64>,
-}
-
-/// The result of `list.close`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ListClosed {
-    /// Whether a view by that ID was open. Closing one that is not changes
-    /// nothing.
-    pub closed: bool,
-}
-
-/// One row of a view.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Row {
-    /// A row of a list of artists.
-    Artist(ArtistRow),
-    /// A row of a list of records.
-    Album(AlbumTile),
-    /// A row of a list of songs.
-    Song(SongRow),
-    /// A row the library no longer has, at the index it had.
-    Gone(GoneRow),
-}
-
-/// A row the library no longer has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct GoneRow {
-    /// Always `true`.
-    pub gone: bool,
-}
-
 /// An artist credit as it is written, and the artists it names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -600,6 +794,18 @@ pub enum AlbumRef {
         /// The release.
         id: ReleaseId,
     },
+}
+
+pub(crate) fn strict_album_ref<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<AlbumRef, D::Error> {
+    strict_with(deserializer, |v| check_fields(v, &["type", "id"]))
+}
+
+pub(crate) fn strict_album_ref_opt<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AlbumRef>, D::Error> {
+    strict_opt_with(deserializer, |v| check_fields(v, &["type", "id"]))
 }
 
 impl AlbumRef {
@@ -776,63 +982,86 @@ mod tests {
     }
 
     #[test]
-    fn a_query_is_text_a_versioned_filter_and_an_order() {
+    fn list_params_round_trip_with_page() {
         let wire = json!({
-            "kind": "albums",
-            "query": {
-                "text": "night",
-                "filter": {
-                    "version": 1,
-                    "where": { "is": "by_artist", "artistId": ArtistId::from(id(0xa1)) },
-                },
-                "sort": [{ "key": "year" }],
+            "text": "night",
+            "filter": {
+                "version": 1,
+                "where": { "is": "by_artist", "artistId": ArtistId::from(id(0xa1)) },
             },
-            "window": { "offset": 0, "limit": 100 },
-            "replaces": { "view": "v1", "anchor": id(0xb2).to_string() },
+            "sort": "year",
+            "offset": 0,
+            "limit": 100,
+            "includeSections": true,
         });
-        let params: ListOpenParams = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(params.kind, ListKind::Albums);
+        let params: ListParams = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(params.sort, Some(SortKey::Year));
         assert_eq!(
-            params.query.filter.as_ref().unwrap().predicate,
+            params.filter.as_ref().unwrap().predicate,
             Predicate::ByArtist {
                 artist_id: id(0xa1).into()
             }
         );
         assert_eq!(serde_json::to_value(&params).unwrap(), wire);
 
-        // Everything but the kind may be left out.
-        let bare: ListOpenParams = serde_json::from_value(json!({ "kind": "artists" })).unwrap();
-        assert_eq!(bare.query, Query::default());
+        let bare: ListParams = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(bare, ListParams::default());
+        assert_eq!(serde_json::to_value(&bare).unwrap(), json!({ "offset": 0 }));
+
+        let page = Page {
+            items: vec![AlbumTile {
+                album: AlbumRef::ReleaseGroup { id: id(1).into() },
+                title: Some("Night".to_owned()),
+                artist_credit: None,
+                year: Some(1997),
+                track_count: 12,
+                duration_ms: 2_700_000,
+                version_count: 2,
+                image_id: None,
+                quality: None,
+            }],
+            total: 1,
+            offset: 0,
+            catalog_revision: 42,
+            library_revision: 45,
+            sections: None,
+        };
+        let encoded = serde_json::to_value(&page).unwrap();
+        assert_eq!(encoded["catalogRevision"], 42);
+        assert_eq!(encoded["libraryRevision"], 45);
         assert_eq!(
-            serde_json::to_value(&bare).unwrap(),
-            json!({ "kind": "artists", "query": {} })
+            encoded["items"][0]["ref"],
+            json!({ "type": "release_group", "id": ReleaseGroupId::from(id(1)) })
         );
-        assert!(serde_json::from_value::<ListOpenParams>(json!({ "kind": "playlists" })).is_err());
+        assert_eq!(
+            serde_json::from_value::<Page<AlbumTile>>(encoded).unwrap(),
+            page
+        );
     }
 
     #[test]
-    fn a_row_says_what_kind_it_is_and_a_gone_row_says_only_that() {
-        let gone = serde_json::to_value(Row::Gone(GoneRow { gone: true })).unwrap();
-        assert_eq!(gone, json!({ "type": "gone", "gone": true }));
-        let tile = Row::Album(AlbumTile {
-            album: AlbumRef::ReleaseGroup { id: id(1).into() },
-            title: Some("Night".to_owned()),
-            artist_credit: None,
-            year: Some(1997),
-            track_count: 12,
-            duration_ms: 2_700_000,
-            version_count: 2,
-            image_id: None,
-            quality: None,
+    fn locate_params_tag_their_target() {
+        let locate = AlbumsLocateParams {
+            text: None,
+            filter: None,
+            sort: Some(SortKey::Artist),
+            as_of_ms: None,
+            target: AlbumLocateTarget::Album {
+                album: AlbumRef::ReleaseGroup { id: id(2).into() },
+            },
+        };
+        let wire = json!({
+            "sort": "artist",
+            "target": {
+                "type": "album",
+                "ref": { "type": "release_group", "id": ReleaseGroupId::from(id(2)) },
+            },
         });
-        let wire = serde_json::to_value(&tile).unwrap();
-        assert_eq!(wire["type"], "album");
+        assert_eq!(serde_json::to_value(&locate).unwrap(), wire);
         assert_eq!(
-            wire["ref"],
-            json!({ "type": "release_group", "id": ReleaseGroupId::from(id(1)) })
+            serde_json::from_value::<AlbumsLocateParams>(wire).unwrap(),
+            locate
         );
-        assert_eq!(wire["imageId"], json!(null));
-        assert_eq!(serde_json::from_value::<Row>(wire).unwrap(), tile);
     }
 
     #[test]
@@ -945,5 +1174,173 @@ mod tests {
             json!({ "label": "A", "index": 0 })
         );
         assert!(Shelf::ALL.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn list_and_locate_params_reject_unknown_fields() {
+        let err = serde_json::from_str::<ListParams>(r#"{"limit":10,"bogus":true}"#).unwrap_err();
+        assert!(err.to_string().contains("bogus"), "{err}");
+
+        let artist_id = ArtistId::from(id(1));
+        let artists_err = serde_json::from_value::<ArtistsLocateParams>(json!({
+            "target": { "type": "artist", "artistId": artist_id },
+            "bogus": 1,
+        }))
+        .unwrap_err();
+        assert!(artists_err.to_string().contains("bogus"), "{artists_err}");
+        let artist_target_err = serde_json::from_value::<ArtistsLocateParams>(json!({
+            "target": { "type": "prefix", "text": "a", "bogus": 1 },
+        }))
+        .unwrap_err();
+        assert!(
+            artist_target_err.to_string().contains("bogus"),
+            "{artist_target_err}"
+        );
+
+        let albums_err = serde_json::from_value::<AlbumsLocateParams>(json!({
+            "target": { "type": "prefix", "text": "b" },
+            "bogus": 1,
+        }))
+        .unwrap_err();
+        assert!(albums_err.to_string().contains("bogus"), "{albums_err}");
+        let tracks_err = serde_json::from_value::<TracksLocateParams>(json!({
+            "target": { "type": "prefix", "text": "c" },
+            "bogus": 1,
+        }))
+        .unwrap_err();
+        assert!(tracks_err.to_string().contains("bogus"), "{tracks_err}");
+
+        // Shared `Filter`, `Predicate`, `Query`, and `AlbumRef` stay tolerant for
+        // responses while request parameters strictly reject unknown keys.
+        assert!(
+            serde_json::from_value::<Filter>(json!({
+                "version": 1,
+                "where": { "is": "no_record", "futureKey": true },
+                "futureFilterKey": true,
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<Query>(json!({
+                "text": "abc",
+                "futureQueryKey": true,
+            }))
+            .is_ok()
+        );
+
+        let filter_err = serde_json::from_value::<ListParams>(json!({
+            "filter": {
+                "version": 1,
+                "where": { "is": "no_record" },
+                "bogus": true,
+            }
+        }))
+        .unwrap_err();
+        assert!(filter_err.to_string().contains("bogus"), "{filter_err}");
+
+        let pred_err = serde_json::from_value::<ListParams>(json!({
+            "filter": {
+                "version": 1,
+                "where": { "is": "rated_at_least", "rating": 80, "bogus": true },
+            }
+        }))
+        .unwrap_err();
+        assert!(pred_err.to_string().contains("bogus"), "{pred_err}");
+
+        let nested_unit_err = serde_json::from_value::<ArtistsLocateParams>(json!({
+            "filter": {
+                "version": 1,
+                "where": {
+                    "is": "all",
+                    "of": [{ "is": "no_record", "bogus": true }],
+                },
+            },
+            "target": { "type": "prefix", "text": "a" },
+        }))
+        .unwrap_err();
+        assert!(
+            nested_unit_err.to_string().contains("bogus"),
+            "{nested_unit_err}"
+        );
+
+        // AlbumRef tolerates additive response fields in `AlbumTile`, while
+        // `AlbumsLocateParams` and `Predicate::Albums` inside requests reject them.
+        let future_album_ref = json!({
+            "type": "release_group",
+            "id": ReleaseGroupId::from(id(2)),
+            "futureNote": "v17",
+        });
+        let tile = serde_json::from_value::<AlbumTile>(json!({
+            "ref": future_album_ref,
+            "title": "Record",
+            "trackCount": 1,
+            "durationMs": 1000,
+            "versionCount": 1,
+        }))
+        .unwrap();
+        assert_eq!(
+            tile.album,
+            AlbumRef::ReleaseGroup {
+                id: ReleaseGroupId::from(id(2)),
+            }
+        );
+        let locate_album_err = serde_json::from_value::<AlbumsLocateParams>(json!({
+            "target": {
+                "type": "album",
+                "ref": future_album_ref,
+            },
+        }))
+        .unwrap_err();
+        assert!(
+            locate_album_err.to_string().contains("futureNote"),
+            "{locate_album_err}"
+        );
+        let filter_album_err = serde_json::from_value::<ListParams>(json!({
+            "filter": {
+                "version": 1,
+                "where": {
+                    "is": "albums",
+                    "albums": [future_album_ref],
+                }
+            }
+        }))
+        .unwrap_err();
+        assert!(
+            filter_album_err.to_string().contains("futureNote"),
+            "{filter_album_err}"
+        );
+
+        let array_filter_err = serde_json::from_value::<ListParams>(json!({
+            "filter": [1, { "is": "no_record" }]
+        }))
+        .unwrap_err();
+        assert!(
+            array_filter_err.to_string().contains("expected an object"),
+            "{array_filter_err}"
+        );
+
+        let array_pred_err = serde_json::from_value::<ListParams>(json!({
+            "filter": { "version": 1, "where": ["no_record"] }
+        }))
+        .unwrap_err();
+        assert!(
+            array_pred_err.to_string().contains("expected an object"),
+            "{array_pred_err}"
+        );
+
+        let null_query_filter = serde_json::from_value::<Query>(json!({
+            "text": "miles",
+            "filter": null,
+            "sort": [{ "key": "title" }],
+        }))
+        .unwrap();
+        assert!(null_query_filter.filter.is_none());
+
+        let checked_null_query = strict_with::<Query, _>(
+            json!({ "text": null, "filter": null, "sort": null }),
+            check_strict_query,
+        )
+        .unwrap();
+        assert!(checked_null_query.filter.is_none());
     }
 }

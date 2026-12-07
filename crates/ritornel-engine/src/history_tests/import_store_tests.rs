@@ -24,13 +24,13 @@ use crate::{
 const T0: i64 = 1_794_776_400_000;
 const HOUR: i64 = 3_600_000;
 
-struct Rig {
-    library: LibraryStore,
-    account: Id,
-    appearances: Vec<Id>,
+pub(crate) struct Rig {
+    pub(crate) library: LibraryStore,
+    pub(crate) account: Id,
+    pub(crate) appearances: Vec<Id>,
 }
 
-fn rig() -> Rig {
+pub(crate) fn rig() -> Rig {
     let clock = Arc::new(FixedClock::at(T0));
     let entropy = Arc::new(CountingEntropy::default());
     let servers = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
@@ -60,7 +60,7 @@ fn rig() -> Rig {
 }
 
 /// A scrobble at `at_ms` of `title`, by `artist`, on the invented album.
-fn record(at_ms: i64, artist: &str, title: &str, ordinal: u8) -> ImportRecord {
+pub(crate) fn record(at_ms: i64, artist: &str, title: &str, ordinal: u8) -> ImportRecord {
     let mut key = at_ms.to_be_bytes().to_vec();
     key.extend_from_slice(title.as_bytes());
     key.push(ordinal);
@@ -77,7 +77,7 @@ fn record(at_ms: i64, artist: &str, title: &str, ordinal: u8) -> ImportRecord {
     }
 }
 
-fn batch(records: Vec<ImportRecord>, from_ms: i64, to_ms: i64) -> Batch {
+pub(crate) fn batch(records: Vec<ImportRecord>, from_ms: i64, to_ms: i64) -> Batch {
     Batch {
         records,
         span: Span { from_ms, to_ms },
@@ -86,7 +86,7 @@ fn batch(records: Vec<ImportRecord>, from_ms: i64, to_ms: i64) -> Batch {
 }
 
 impl Rig {
-    fn ingest(&self, batch: &Batch) -> ritornel_source::Stored {
+    pub(crate) fn ingest(&self, batch: &Batch) -> ritornel_source::Stored {
         self.read(batch, false)
     }
 
@@ -1028,7 +1028,7 @@ impl Rig {
     }
 
     /// Runs `sql` in a write, with `?1` the revision.
-    fn exec(&self, sql: &'static str) {
+    pub(crate) fn exec(&self, sql: &'static str) {
         self.library
             .write(
                 WriteRequest {

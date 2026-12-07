@@ -64,14 +64,19 @@ pub use library_store::{
     CatalogProjectionCommit, Client, Command, CommitHook, Committed, DERIVED_SCHEMA_VERSION,
     Fingerprint, HistoryInputHook, HistoryInputs, HistoryProjection, HistoryRebuildGuard,
     LibraryMeta, LibraryStore, NORMALIZER_VERSION, OWN_PLAYER, SubjectKind, Write, WriteRequest,
-    Written, add_player_endpoint,
+    Written, add_player_endpoint, list_catalog_revisions,
 };
 pub use link_store::{HubLink, LinkSession};
 pub use ops::{
     LIBRARY_TABLES, LibraryTableManifest, LibraryTableRole, OpsTableError, SERVER_TABLES,
     TableManifest, library_table, server_table,
 };
-pub use replica::{REPLICA_SCHEMA, ReplicaAlbumTotal, ReplicaRecordingState, sync_replica_totals};
+#[cfg(feature = "test-helpers")]
+pub use replica::totals_since_sql;
+pub use replica::{
+    REPLICA_SCHEMA, ReplicaAlbumTotal, ReplicaRecordingState, read_totals_since,
+    sync_replica_totals,
+};
 /// What a server, a session and every stored entity is named by. The type
 /// is the contract's.
 pub use ritornel_contract::Id;

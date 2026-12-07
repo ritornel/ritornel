@@ -416,10 +416,15 @@ pub struct HistoryArtistParams {
 /// records answer with that record.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryAlbumParams {
     /// The library's album.
-    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "ref",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::list::strict_album_ref_opt"
+    )]
     #[cfg_attr(test, ts(optional))]
     pub album: Option<AlbumRef>,
     /// An album heard: its artist's key.
@@ -666,4 +671,34 @@ pub struct HistoryStream {
     pub days_left_out: u64,
     /// The library revision this was read at.
     pub library_revision: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Id, ReleaseGroupId};
+    use serde_json::json;
+
+    #[test]
+    fn history_album_params_rejects_unknown_fields_and_nested_album_ref() {
+        let top_err = serde_json::from_value::<HistoryAlbumParams>(json!({
+            "artistKey": "artist",
+            "bogus": true,
+        }))
+        .unwrap_err();
+        assert!(top_err.to_string().contains("bogus"), "{top_err}");
+
+        let nested_err = serde_json::from_value::<HistoryAlbumParams>(json!({
+            "ref": {
+                "type": "release_group",
+                "id": ReleaseGroupId::from(Id::from_bytes([1; 16])),
+                "futureNote": "v17",
+            }
+        }))
+        .unwrap_err();
+        assert!(
+            nested_err.to_string().contains("futureNote"),
+            "{nested_err}"
+        );
+    }
 }

@@ -3,11 +3,11 @@
 //!
 //! - `artists.get` takes an [`ArtistGetParams`] and returns an
 //!   [`ArtistPage`]: the artist's row and the colour of their picture.
-//!   Their records are a list, read through a view: `list.open` of
-//!   `albums`, filtered [`Predicate::WithArtist`](crate::Predicate) and
-//!   ordered [`SortKey::Discography`](crate::SortKey), whose sections are
-//!   the shelves; their songs on no record are `list.open` of `songs`,
-//!   filtered by artist and [`Predicate::NoRecord`](crate::Predicate).
+//!   Their records are a list, read through `albums.list` filtered
+//!   [`Predicate::WithArtist`](crate::Predicate) and ordered
+//!   [`SortKey::Discography`](crate::SortKey), whose sections are the
+//!   shelves; their songs on no record are `tracks.list`, filtered by
+//!   artist and [`Predicate::NoRecord`](crate::Predicate).
 //! - `albums.get` takes an [`AlbumGetParams`] and returns an [`AlbumPage`]:
 //!   one release with its tracks, in disc and track order, and the other
 //!   versions of its group.
@@ -58,16 +58,18 @@ pub struct ArtistPage {
     pub dominant_color: Option<DominantColor>,
     /// The library revision this was read at.
     pub library_revision: u64,
+    /// The projected catalog revision this was read at.
+    pub catalog_revision: u64,
 }
 
 /// The params of `albums.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AlbumGetParams {
     /// The album: a release group, which gives the release the group is
     /// set to show, or one release.
-    #[serde(rename = "ref")]
+    #[serde(rename = "ref", deserialize_with = "crate::list::strict_album_ref")]
     pub album: AlbumRef,
 }
 
@@ -139,6 +141,8 @@ pub struct AlbumPage {
     pub dominant_color: Option<DominantColor>,
     /// The library revision this was read at.
     pub library_revision: u64,
+    /// The projected catalog revision this was read at.
+    pub catalog_revision: u64,
 }
 
 #[cfg(test)]
@@ -181,6 +185,7 @@ mod tests {
                 saturation: 40,
             }),
             library_revision: 9,
+            catalog_revision: 8,
         };
         let wire = serde_json::to_value(&page).unwrap();
         assert_eq!(
@@ -190,6 +195,8 @@ mod tests {
         assert_eq!(wire["releaseId"], json!(ReleaseId::from(id(2))));
         assert_eq!(wire["recordType"], json!(null));
         assert_eq!(wire["shelf"], "albums");
+        assert_eq!(wire["libraryRevision"], 9);
+        assert_eq!(wire["catalogRevision"], 8);
         assert_eq!(
             wire["dominantColor"],
             json!({ "hue": 212, "saturation": 40 })
@@ -201,5 +208,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(params.album, AlbumRef::Release { id: id(4).into() });
+
+        let bad_param = serde_json::from_value::<AlbumGetParams>(json!({
+            "ref": { "type": "release", "id": ReleaseId::from(id(4)) },
+            "extra": true,
+        }))
+        .unwrap_err();
+        assert!(bad_param.to_string().contains("extra"), "{bad_param}");
+
+        let bad_ref = serde_json::from_value::<AlbumGetParams>(json!({
+            "ref": { "type": "release", "id": ReleaseId::from(id(4)), "futureNote": "v17" },
+        }))
+        .unwrap_err();
+        assert!(bad_ref.to_string().contains("futureNote"), "{bad_ref}");
     }
 }

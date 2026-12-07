@@ -125,7 +125,13 @@ async fn imported_satellite_delivers_its_outbox_once() {
         let scratch = Scratch::new();
         let (_hub, _hub_client, desk, mut desk_client) = linked_player(&scratch).await;
         keep_delivered(&scratch);
-        let ids = song_ids(&desk_client.call::<ListOpen>(&songs()).await.unwrap().rows);
+        let ids = song_ids(
+            &desk_client
+                .call::<TracksList>(&songs())
+                .await
+                .unwrap()
+                .items,
+        );
         play_to_the_end(
             &mut desk_client,
             PlaySource::Tracks {

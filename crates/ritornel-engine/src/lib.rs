@@ -106,7 +106,7 @@ pub use curation_store::is_policy;
 pub use inspect::{
     InspectTableError, LibraryConflicts, LibraryQueueDepths, ServerOutboxPage, ServerQueueDepths,
 };
-pub use list::{ListError, View};
+pub use list::{ListError, MAX_PAGE_ROWS};
 pub use lookup_store::{Asked, KeptReply, reads_as_disc_reply};
 pub use resolver_task::{CATALOG_PROJECT_METHOD, ProjectedWrite, ProjectionWait, Resolved};
 /// What a server, a session and every stored entity is named by. The type
