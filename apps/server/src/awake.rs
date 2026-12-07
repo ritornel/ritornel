@@ -199,6 +199,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn periodic_awake_check_runs_off_the_async_worker() {
         use std::sync::Arc;
+        use std::task::Poll;
         use std::thread::{ThreadId, current};
 
         #[derive(Debug)]
@@ -218,7 +219,8 @@ mod tests {
         let mut reads = clock.0.subscribe();
         let mut check = Box::pin(check(Arc::clone(&core)));
         // Arm the periodic timer before advancing it, then wait for the worker in real time.
-        assert!(futures_util::poll!(&mut check).is_pending());
+        let first_poll = std::future::poll_fn(|cx| Poll::Ready(check.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending());
         tokio::time::advance(CHECK_EVERY + Duration::from_millis(1)).await;
         tokio::time::resume();
         let task = tokio::spawn(check);
