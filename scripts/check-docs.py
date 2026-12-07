@@ -114,12 +114,7 @@ for doc_path in [ROOT / "ARCHITECTURE.md", *sorted((ROOT / "docs").rglob("*.md")
             errors.append(f"{doc_path.as_posix()}: contains local user path {m.group(0)!r}")
 
 # 2. Validate every `docs/internals/<file>.md` citation and paired heading,
-#    and reject legacy `docs/design/` or `docs/plan.md` citations outside
-#    already-frozen migration SQL.
-FROZEN_MIGRATIONS = {
-    "crates/ritornel-migrate/migrations/library/0001_library.sql",
-    "crates/ritornel-migrate/migrations/library/0004_observation_recording_correction.sql",
-}
+#    and reject legacy `docs/design/` or `docs/plan.md` citations.
 path_re = re.compile(r"docs/internals/([A-Za-z0-9._-]+\.md)")
 legacy_doc_re = re.compile(r"docs/(?:design/[A-Za-z0-9._-]+|plan\.md)")
 after_heading_re = re.compile(r'docs/internals/([A-Za-z0-9._-]+\.md),\s*"([^"]+)"')
@@ -132,9 +127,8 @@ for p in repo_files():
     raw = p.read_text(encoding="utf-8", errors="replace")
     collapsed = collapse_comment_lines(raw, p.suffix)
 
-    if posix not in FROZEN_MIGRATIONS:
-        for m in legacy_doc_re.finditer(raw):
-            errors.append(f"{posix}: cites legacy doc {m.group(0)!r} (use docs/internals/)")
+    for m in legacy_doc_re.finditer(raw):
+        errors.append(f"{posix}: cites legacy doc {m.group(0)!r} (use docs/internals/)")
 
     for m in path_re.finditer(raw):
         if m.group(1) not in headings_by_name:

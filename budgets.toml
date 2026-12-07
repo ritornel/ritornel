@@ -125,10 +125,6 @@ shipped = true
 baseline_loc = 891
 shipped = true
 
-[crates."crates/ritornel-migrate"]
-baseline_loc = 0
-shipped = false
-
 [crates."crates/ritornel-musicbrainz"]
 baseline_loc = 207
 shipped = true

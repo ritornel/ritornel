@@ -34,8 +34,6 @@ use super::support::{self, album, bounded, key};
 mod cache;
 /// Ending a link, joining again, and replacing a link's token.
 mod changes;
-/// A satellite carried from v0.1 by `ritornel-migrate`.
-mod cutover;
 /// Masters played as they come from the hub.
 mod progressive;
 

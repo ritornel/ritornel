@@ -304,193 +304,79 @@ fn a_listen_carried_on_between_players_is_one_play_whatever_order_they_arrive_in
 }
 
 #[test]
-fn migrating_schema_ten_names_each_endpoints_player_and_changes_no_listen() {
-    let scratch = crate::testing::Scratch::new();
-    let v01 = scratch.path().join("v01-library.db");
-    // Each listen's record, with when it began, what it carries on and the
-    // revision it was stored at.
-    let listens = |connection: &rusqlite::Connection, sql| -> Vec<(i64, String, String)> {
-        connection
-            .prepare(sql)
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
-    let before = {
-        let mut connection = rusqlite::Connection::open(&v01).unwrap();
-        connection
-            .execute_batch("PRAGMA foreign_keys = ON;")
-            .unwrap();
-        crate::testing::library_at_schema_ten(&mut connection);
-        listens(
-            &connection,
-            "SELECT o.id, o.payload_json,
-                    concat_ws('|', l.started_at_utc_ms, quote(l.continues_source_key), o.rev)
-             FROM history_observation o
-             JOIN observation_listen l ON l.observation_id = o.id ORDER BY o.id",
-        )
-    };
-    assert_eq!(before.len(), 2);
-    let path = crate::testing::import(&v01);
-
-    let (hub, satellite) = (Id::from_bytes([0x01; 16]), Id::from_bytes([0x05; 16]));
-    let clock = Arc::new(FixedClock::at(T0 + 60 * MINUTE));
-    let store = LibraryStore::open(
-        &path,
-        hub,
-        clock.clone(),
-        Arc::new(CountingEntropy::default()),
-    )
-    .unwrap();
-    {
-        let connection = rusqlite::Connection::open(&path).unwrap();
-        let after = listens(
-            &connection,
-            "SELECT id, record, concat_ws('|', played_at_ms, quote(continues_external_key), rev)
-             FROM history_observation WHERE kind = 'capture' ORDER BY id",
-        );
-        assert_eq!(after, before);
-        let said: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM history_observation
-                 WHERE kind = 'capture'
-                   AND (json_extract(record, '$.deviceKind') IS NOT NULL
-                        OR json_extract(record, '$.via') IS NOT NULL)",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(said, 0);
-        let named: Vec<(String, Option<[u8; 16]>)> = connection
-            .prepare("SELECT kind, player_uuid FROM history_endpoint ORDER BY id")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(
-            named,
-            [
-                ("player".to_owned(), Some([0x01; 16])),
-                ("manual".to_owned(), None),
-                ("service".to_owned(), None),
-                ("player".to_owned(), Some([0x05; 16])),
-            ]
-        );
-    }
-
-    // The hub's external player beside its own, and neither twice.
-    store
+fn endpoint_names_one_player_only_when_it_is_a_player() {
+    let at = library();
+    at.library
         .history()
-        .ensure_external_player(hub, KITCHEN, "Kitchen")
+        .ensure_external_player(at.server.server_id, KITCHEN, "Kitchen")
         .unwrap();
-    assert_eq!(
-        endpoints(&store),
-        [
-            ("invented-hub".to_owned(), hub, hub),
-            ("player".to_owned(), satellite, satellite),
-            ("Kitchen".to_owned(), KITCHEN, hub),
-        ]
-    );
+    at.send(&at.listen(1, 0, T0, 240_000), PlayRule::CURRENT);
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.service",
+                command: None,
+                client: None,
+            },
+            |write| {
+                write.connection().execute(
+                    "INSERT INTO history_endpoint (public_uuid, kind, name, rev)
+                     VALUES (randomblob(16), 'service', 'Invented service', 1)",
+                    [],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let player = at.count("SELECT min(id) FROM history_endpoint WHERE kind = 'player'");
+    let service = at.count("SELECT id FROM history_endpoint WHERE kind = 'service'");
+    let server = at.count("SELECT id FROM server LIMIT 1");
     let refused = [
         // A second endpoint of one player, one that names none, and another
         // kind that does.
-        "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev, player_uuid)
-         VALUES (randomblob(16), 'player', 1, 'again', 1, (SELECT player_uuid
-           FROM history_endpoint WHERE id = 1))",
-        "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev)
-         VALUES (randomblob(16), 'player', 1, 'nobody', 1)",
+        format!(
+            "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev, player_uuid)
+             VALUES (randomblob(16), 'player', {server}, 'again', 1, (SELECT player_uuid
+               FROM history_endpoint WHERE id = {player}))"
+        ),
+        format!(
+            "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev)
+             VALUES (randomblob(16), 'player', {server}, 'nobody', 1)"
+        ),
         "INSERT INTO history_endpoint (public_uuid, kind, name, rev, player_uuid)
-         VALUES (randomblob(16), 'service', 'x', 1, randomblob(16))",
-        "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev, player_uuid)
-         VALUES (randomblob(16), 'player', 1, 'short', 1, x'01')",
+         VALUES (randomblob(16), 'service', 'x', 1, randomblob(16))"
+            .to_owned(),
+        format!(
+            "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev, player_uuid)
+             VALUES (randomblob(16), 'player', {server}, 'short', 1, x'01')"
+        ),
         // One that stops naming its player, or becomes another kind, and
         // another kind that comes to name one.
-        "UPDATE history_endpoint SET player_uuid = NULL WHERE id = 1",
-        "UPDATE history_endpoint SET kind = 'import' WHERE id = 1",
-        "UPDATE history_endpoint SET player_uuid = randomblob(16) WHERE id = 3",
-        "UPDATE history_endpoint SET kind = 'player', server_id = 1 WHERE id = 3",
+        format!("UPDATE history_endpoint SET player_uuid = NULL WHERE id = {player}"),
+        format!("UPDATE history_endpoint SET kind = 'import' WHERE id = {player}"),
+        format!("UPDATE history_endpoint SET player_uuid = randomblob(16) WHERE id = {service}"),
+        format!(
+            "UPDATE history_endpoint SET kind = 'player', server_id = {server}
+             WHERE id = {service}"
+        ),
         // A listen is still immutable.
-        "UPDATE history_observation SET record = '{}' WHERE kind = 'capture'",
+        "UPDATE history_observation SET record = '{}' WHERE kind = 'capture'".to_owned(),
     ];
     for sql in refused {
-        let outcome = store.write(
+        let outcome = at.library.write(
             WriteRequest {
                 method: "test.refused",
                 command: None,
                 client: None,
             },
-            move |write| {
-                write.connection().execute(sql, [])?;
-                Ok(String::new())
+            {
+                let sql = sql.clone();
+                move |write| {
+                    write.connection().execute(&sql, [])?;
+                    Ok(String::new())
+                }
             },
         );
         assert!(outcome.is_err(), "{sql}");
     }
-
-    // What was begun at the satellite's player before is carried on at the
-    // external player since.
-    let record = ListenRecord {
-        v: LISTEN_RECORD_VERSION,
-        listen_id: Id::from_bytes([0xd6; 16]),
-        listener: Id::from_bytes([0xa1; 16]),
-        actor_session: None,
-        played_on_server: hub,
-        player: Some(KITCHEN),
-        appearance: Id::from_bytes([0x71; 16]),
-        asset: Id::from_bytes([0x81; 16]),
-        copy_kind: "stream_master".to_owned(),
-        device_kind: Some(HardwareKind::Speaker.into()),
-        via: Some(PlayedVia::Upnp.into()),
-        source_item: Id::from_bytes([0x91; 16]),
-        source_revision: 1,
-        started_at_ms: 1_794_776_715_000,
-        zone: None,
-        started_mono_ms: 3_000_000,
-        boot: Id::from_bytes([0xbe; 16]),
-        start_reason: "resume".to_owned(),
-        continues: Some(Id::from_bytes([0xd5; 16])),
-        start_position_ms: 0,
-        track_duration_ms: 200_000,
-        ms_played: 10_000,
-        heard_ranges: vec![[0, 10_000]],
-        heard_ranges_approximate: false,
-        max_position_ms: 10_000,
-        seek_count: 0,
-        pause_count: 0,
-        end_position_ms: 10_000,
-        end_reason: "stopped".to_owned(),
-        ended_at_ms: 1_794_776_725_000,
-        ended_mono_ms: Some(3_010_000),
-        handoff_mono_ms: None,
-        context_kind: "album".to_owned(),
-        context_ref: None,
-        shuffle: false,
-        output_name: None,
-        platform: None,
-    };
-    clock.set(record.ended_at_ms);
-    assert!(matches!(
-        ingest_from(&store, &record),
-        Ok(Ingested::Stored(_))
-    ));
-    assert_eq!(
-        rendered(&store),
-        [
-            "invented-hub master - -",
-            "player master - -",
-            "Kitchen stream_master speaker upnp"
-        ]
-    );
-    let listener = Id::from_bytes([0xa1; 16]);
-    let chained = store
-        .history()
-        .recent_plays(listener, 10, None)
-        .unwrap()
-        .into_iter()
-        .map(|play| play.listens.len())
-        .max();
-    assert_eq!(chained, Some(3));
 }

@@ -4,11 +4,11 @@ use rusqlite::{Connection, Error};
 
 use crate::testing::{FixedClock, Scratch};
 
-/// A library imported from schema 11, with a ready player in its first
-/// epoch, an open run of it and one file on it.
+/// A scanned library with a ready player in its first epoch, an open run
+/// of it and one file on it.
 fn library() -> (Scratch, Connection) {
     let scratch = Scratch::new();
-    let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_eleven);
+    let path = crate::testing::scanned_library(scratch.path());
     let db = Connection::open(path).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db.execute_batch(
@@ -571,37 +571,8 @@ fn library_device_skip_choice_and_last_observed_enforce_schema_invariants() {
 }
 
 #[test]
-fn schema_twelve_migrates_to_thirteen_preserving_rows_and_enforcing_mtp_and_counter_rules() {
-    let scratch = Scratch::new();
-    let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_twelve);
-    let db = Connection::open(path).unwrap();
-    db.pragma_update(None, "foreign_keys", true).unwrap();
-
-    // The imported unmanaged row keeps the old path as both its key and its display path.
-    let (key, display, size): (String, String, i64) = db
-        .query_row(
-            "SELECT object_key, display_path, size_bytes FROM device_unmanaged WHERE id = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(key, "Podcasts/episode-01.mp3");
-    assert_eq!(display, "Podcasts/episode-01.mp3");
-    assert_eq!(size, 4096);
-
-    // Existing v12 durable rows survived intact.
-    let target_name: String = db
-        .query_row("SELECT name FROM device WHERE id = 1", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(target_name, "Sandisk Clip");
-    let log_count: i64 = db
-        .query_row(
-            "SELECT count(*) FROM history_observation WHERE kind = 'device_log'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(log_count, 1);
+fn mtp_identities_carries_and_counters_hold_their_rules() {
+    let (_scratch, db) = library();
 
     // MTP identity constraints: requires mtp_serial + valid usb_vid/usb_pid and no volume columns.
     refused(

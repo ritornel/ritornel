@@ -88,10 +88,6 @@ only("ritornel-contract")
 only("ritornel-domain", "ritornel-contract")
 forbid("ritornel-domain", "rusqlite")
 
-# The v0.1 importer stands on the store alone and nothing ships with it.
-only("ritornel-migrate", "ritornel-store", "ritornel-domain", "ritornel-contract")
-forbid("ritornel-server", "ritornel-migrate")
-
 # A plugin builds on the traits and on nothing of the core's, and the core
 # builds on no plugin.
 only("ritornel-source")

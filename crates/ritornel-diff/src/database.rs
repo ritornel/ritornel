@@ -75,7 +75,6 @@ impl Input {
         )?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
         crate::library::register_comparison_functions(&db)?;
-        ritornel_store::cold::register(&db)?;
         Ok(db)
     }
 
@@ -245,19 +244,6 @@ pub(crate) fn sidecars(dir: &Path, label: &str, report: &mut Report) -> Result<(
         .checks
         .insert(format!("{label} directory free of sidecars"), clean);
     Ok(())
-}
-
-pub(super) fn fields(
-    db: &Connection,
-    schema: &str,
-) -> rusqlite::Result<BTreeSet<(String, String)>> {
-    db.prepare(
-        "SELECT t.name,c.name FROM pragma_table_list t JOIN pragma_table_xinfo(t.name,?1) c
-        WHERE t.schema=?1 AND t.type IN ('table','virtual','shadow') AND c.hidden<>1
-        AND (t.name NOT GLOB 'sqlite_*' OR t.name='sqlite_sequence')",
-    )?
-    .query_map([schema], |r| Ok((r.get(0)?, r.get(1)?)))?
-    .collect()
 }
 
 #[cfg(test)]
