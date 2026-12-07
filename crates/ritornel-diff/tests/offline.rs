@@ -120,7 +120,11 @@ impl Restore {
         }
     }
     fn check(&self, expected: Option<&Path>) -> Output {
+        self.run(expected, &[])
+    }
+    fn run(&self, expected: Option<&Path>, args: &[&str]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ritornel-diff"));
+        cmd.args(args);
         cmd.arg("restore")
             .arg("--source")
             .arg(&self.source)
@@ -366,7 +370,13 @@ fn restore_allows_reallocated_credit_ids() {
     for dir in [&r.source, &r.backup, &r.restored] {
         Connection::open(dir.join("library.db"))
             .unwrap()
-            .execute_batch("INSERT INTO entity VALUES(11,'artist',zeroblob(16),7)")
+            .execute_batch(
+                "INSERT INTO entity VALUES(11,'artist',zeroblob(16),7),
+                (12,'recording',x'00000000000000000000000000000012',7),
+                (13,'release_group',x'00000000000000000000000000000013',7),
+                (14,'release',x'00000000000000000000000000000014',7),
+                (15,'track',x'00000000000000000000000000000015',7)",
+            )
             .unwrap();
     }
     for dir in [&r.source, &r.restored] {
@@ -374,7 +384,16 @@ fn restore_allows_reallocated_credit_ids() {
             .unwrap()
             .execute_batch(
                 "INSERT INTO artist(id,public_uuid,rev) VALUES(11,zeroblob(16),7);
-                INSERT INTO artist_credit_name VALUES(1,7,0,11,'Invented','',1);",
+                INSERT INTO artist_credit_name VALUES(1,7,0,11,'Invented','',1);
+                INSERT INTO recording(id,public_uuid,display_artist_credit_id,rev)
+                VALUES(12,x'00000000000000000000000000000012',7,7);
+                INSERT INTO release_group(id,public_uuid,rev)
+                VALUES(13,x'00000000000000000000000000000013',7);
+                INSERT INTO release(id,public_uuid,release_group_id,display_artist_credit_id,rev)
+                VALUES(14,x'00000000000000000000000000000014',13,7,7);
+                INSERT INTO track
+                (id,public_uuid,recording_id,release_id,display_artist_credit_id,rev)
+                VALUES(15,x'00000000000000000000000000000015',12,14,7,7);",
             )
             .unwrap();
     }
@@ -383,7 +402,10 @@ fn restore_allows_reallocated_credit_ids() {
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
             UPDATE artist_credit SET id=id+100;
-            UPDATE artist_credit_name SET id=id+100,artist_credit_id=artist_credit_id+100;",
+            UPDATE artist_credit_name SET id=id+100,artist_credit_id=artist_credit_id+100;
+            UPDATE recording SET display_artist_credit_id=display_artist_credit_id+100;
+            UPDATE release SET display_artist_credit_id=display_artist_credit_id+100;
+            UPDATE track SET display_artist_credit_id=display_artist_credit_id+100;",
         )
         .unwrap();
     output(r.check(None), true);
@@ -406,17 +428,122 @@ fn restore_flags_inconsistent_placement_release_links() {
             INSERT INTO placement
                 (source_item_id,recording_id,track_id,release_id,release_group_id,method,rev)
             VALUES (1,1,1,2,3,'new',7),(2,1,1,4,3,'new',7),
-                   (3,1,5,6,8,'new',7),(4,1,7,6,9,'new',7);",
+                   (3,1,5,6,8,'new',7),(4,1,7,6,9,'new',7);
+            INSERT INTO track(id,public_uuid,recording_id,release_id,rev)
+            VALUES (5,x'00000000000000000000000000000005',1,99,7);",
         )
         .unwrap();
     let out = output(r.check(None), false);
     for check in [
         "placements sharing track_id agree on release_id",
         "placements sharing release_id agree on release_group_id",
+        "placements with track_id agree with track.release_id",
     ] {
         assert!(
             out.contains(&format!("restored library {check}: failed")),
             "{check}"
+        );
+    }
+}
+
+#[test]
+fn restore_flags_pending_key_on_mtp_device() {
+    let r = Restore::new();
+    for dir in [&r.source, &r.backup, &r.restored] {
+        Connection::open(dir.join("library.db"))
+            .unwrap()
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                INSERT INTO device_identity(id,device_id,transport,volume_serial,volume_bytes,
+                    first_seen_at_ms,last_seen_at_ms,rev)
+                VALUES(1,1,'mass_storage','VOLUME',1,10,10,7);
+                INSERT INTO sync_action(id,public_uuid,run_id,device_id,ordinal,kind,reason,
+                    object_key,bytes,state,detail_json,rev)
+                VALUES(1,zeroblob(16),1,1,0,'add','new',
+                    'pending:bcbcbcbc-bcbc-bcbc-bcbc-bcbcbcbcbcbc',0,'planned','{}',7);",
+            )
+            .unwrap();
+    }
+    change_evidence(
+        &r.restored,
+        "UPDATE device_identity SET transport='mtp',volume_serial=NULL,volume_bytes=NULL,
+        mtp_serial='player',usb_vendor_id=1,usb_product_id=2",
+    );
+    let out = output(r.check(None), false);
+    // A path device may keep a literal pending key; an MTP device may not.
+    assert!(out.contains("source library MTP keys assigned or NULL: ok"));
+    assert!(out.contains("restored library MTP keys assigned or NULL: failed"));
+}
+
+#[test]
+fn restore_compares_claim_multiset() {
+    let r = Restore::new();
+    for dir in [&r.source, &r.backup, &r.restored] {
+        Connection::open(dir.join("library.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO source_item(id,public_uuid,source_instance_id,item_kind,
+                    provider_key,first_seen_at_ms,rev)
+                VALUES(20,x'00000000000000000000000000000020',3,'file','a.flac',10,7);
+                INSERT INTO source_item_revision(id,source_item_id,revision_no,payload_hash,
+                    payload_zstd,observed_at_ms,rev)
+                VALUES(21,20,1,x'01',x'00',10,7);",
+            )
+            .unwrap();
+    }
+    for dir in [&r.source, &r.restored] {
+        Connection::open(dir.join("library.db"))
+            .unwrap()
+            .execute_batch(
+                r#"INSERT INTO source_item_facts(revision_id,extractor_version,claims_json,
+                    has_mbid,has_original_date_year,rev)
+                VALUES(21,1,'[{"kind":"title","value":"A"},"b",2,2]',0,0,7);"#,
+            )
+            .unwrap();
+    }
+    change_evidence(
+        &r.restored,
+        r#"UPDATE source_item_facts SET claims_json='[2,"b",2,{"kind":"title","value":"A"}]'"#,
+    );
+    output(r.check(None), true);
+    change_evidence(
+        &r.restored,
+        r#"UPDATE source_item_facts SET claims_json='[2,"b",{"kind":"title","value":"A"}]'"#,
+    );
+    mismatches(
+        &output(r.check(None), false),
+        "expected/restored library.source_item_facts",
+    );
+}
+
+#[test]
+fn restore_json_report_omits_session_keys() {
+    let r = Restore::new();
+    Connection::open(r.backup.join("server.db"))
+        .unwrap()
+        .execute(
+            "UPDATE service_session SET secret_session_key='synthetic-changed-key'",
+            [],
+        )
+        .unwrap();
+    let result = r.run(None, &["--format", "json"]);
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let out = output(result, false);
+    for key in ["synthetic-key", "synthetic-changed-key"] {
+        assert!(!out.contains(key), "{key}");
+    }
+    for leg in ["source/backup", "backup/restored"] {
+        let table = format!("{leg} server.service_session");
+        let comparison = report["comparisons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["table"] == table.as_str())
+            .unwrap();
+        assert_eq!(
+            comparison["mismatched_keys"],
+            serde_json::json!([[1]]),
+            "{table}"
         );
     }
 }

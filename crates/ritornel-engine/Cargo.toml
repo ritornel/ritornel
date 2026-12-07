@@ -60,7 +60,6 @@ ritornel-history = { workspace = true, features = ["test-helpers"] }
 tokio = { version = "1.54.1", features = ["rt", "time", "macros"] }
 # Reads a player's log as the server does, so that what is tested is a log.
 ritornel-device-rockbox.workspace = true
-# Brings a library saved at an older schema to this one, as the cutover does.
 
 [lints]
 workspace = true

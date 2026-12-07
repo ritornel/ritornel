@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
-#[command(about = "Compare offline Ritornel database snapshots")]
+#[command(about = "Offline restore verification for Ritornel databases.")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

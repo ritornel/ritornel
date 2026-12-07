@@ -963,9 +963,9 @@ mod tests {
             Some(identity.server_id)
         );
 
-        // A v0.1 library, which this program imports rather than migrates,
-        // and which reading leaves as it was: its ledger runs past this
-        // program's, and it names itself in the column of that time.
+        // A v0.1 library, which this program does not migrate, and which
+        // reading leaves as it was: its ledger runs past this program's, and
+        // it names itself in the column of that time.
         let db = rusqlite::Connection::open(&library).unwrap();
         db.execute_batch(
             "CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, name TEXT NOT NULL,

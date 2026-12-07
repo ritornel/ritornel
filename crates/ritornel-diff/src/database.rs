@@ -15,7 +15,6 @@ pub(super) fn scratch() -> rusqlite::Result<Connection> {
         | OpenFlags::SQLITE_OPEN_URI;
     let db = Connection::open_in_memory_with_flags(flags)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY")?;
-    crate::library::register_comparison_functions(&db)?;
     Ok(db)
 }
 

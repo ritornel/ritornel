@@ -1837,70 +1837,90 @@ fn cold_restart_after_retirement_clears_departed_rows() {
     reopened.close().unwrap();
 }
 
-/// A library whose derived tables predate this program's is derived again
-/// from scratch when it catches up, ratings included.
+/// A library with no files whose derived tables predate this program's is
+/// derived again from scratch when it catches up, ratings included.
 #[test]
-fn derived_schema_zero_catches_up_listener_state() {
+fn derived_schema_zero_catches_up_rating_without_files() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = crate::testing::scanned_library(dir.path());
-    let open = || {
-        crate::LibraryStore::open(
-            &db_path,
-            crate::testing::HUB,
-            std::sync::Arc::new(crate::testing::FixedClock::at(2_000)),
-            std::sync::Arc::new(crate::testing::CountingEntropy::default()),
-        )
-        .unwrap()
+    let db_path = dir.path().join("library.db");
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(2_000));
+    let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+    let hub = crate::ServerIdentity {
+        server_id: crate::testing::HUB,
+        public_key: [0; 32],
+        name: "hub".to_owned(),
+        role: crate::Role::Unassigned,
+        library_id: None,
+        created_at_ms: 1_000,
     };
-    let store = open();
-    let recording: Id = store
-        .read(|c| {
-            Ok(
-                c.query_row("SELECT public_uuid FROM recording LIMIT 1", [], |r| {
-                    Ok(Id::from_bytes(r.get(0)?))
-                })?,
-            )
-        })
-        .unwrap();
-    store
-        .history()
-        .set_rating(req("library.setRating"), recording, Some(80), |_, _| {
-            String::new()
-        })
-        .unwrap();
+    let (store, _) = crate::LibraryStore::create(
+        &db_path,
+        &hub,
+        req("library.create"),
+        |_| String::new(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .unwrap();
     store.close().unwrap();
     rusqlite::Connection::open(&db_path)
         .unwrap()
         .execute_batch(
-            "UPDATE library_meta SET derived_schema_version = 0 WHERE id = 1;
-             DELETE FROM listener_recording_state;",
+            "INSERT INTO listener (id, public_uuid, name, rev)
+             SELECT 41, x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'Invented Listener', max(rev)
+             FROM library_revision;
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT 9, 'recording', x'41414141414141414141414141414141', max(rev)
+             FROM library_revision;
+             INSERT INTO recording (id, public_uuid, display_title, rev)
+             SELECT 9, x'41414141414141414141414141414141', 'Rated Only', max(rev)
+             FROM library_revision;
+             INSERT INTO listener_rating
+               (listener_id, recording_id, kind, value, actor_kind, rated_at_ms, rev)
+             SELECT 41, 9, 'rating', 80, 'person', 1000, max(rev) FROM library_revision;
+             UPDATE library_meta SET derived_schema_version = 0 WHERE id = 1;",
         )
         .unwrap();
 
-    let store = open();
-    let derived = |store: &crate::LibraryStore| -> (i64, Option<i64>) {
-        store
-            .read(|c| {
-                Ok((
-                    c.query_row(
-                        "SELECT derived_schema_version FROM library_meta WHERE id = 1",
-                        [],
-                        |r| r.get(0),
-                    )?,
-                    c.query_row(
-                        "SELECT max(rating) FROM listener_recording_state",
-                        [],
-                        |r| r.get(0),
-                    )?,
-                ))
-            })
-            .unwrap()
-    };
-    assert_eq!(derived(&store), (0, None));
+    let store = crate::LibraryStore::open(&db_path, crate::testing::HUB, clock, entropy).unwrap();
+    let before: (i64, i64, i64, i64) = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT derived_schema_version, catalog_revision, projected_catalog_revision,
+                    (SELECT count(*) FROM source_item)
+                 FROM library_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(before.0, 0);
+    assert_eq!(before.1, before.2, "the catalog is already projected");
+    assert_eq!(before.3, 0, "the library has no files");
     assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+    let after: (i64, Vec<(i64, i64, Option<i64>)>) = store
+        .read(|c| {
+            Ok((
+                c.query_row(
+                    "SELECT derived_schema_version FROM library_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.prepare(
+                    "SELECT listener_id, recording_id, rating FROM listener_recording_state
+                     ORDER BY listener_id, recording_id",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?,
+            ))
+        })
+        .unwrap();
     assert_eq!(
-        derived(&store),
-        (ritornel_store::DERIVED_SCHEMA_VERSION, Some(80))
+        after,
+        (
+            ritornel_store::DERIVED_SCHEMA_VERSION,
+            vec![(41, 9, Some(80))]
+        )
     );
     store.close().unwrap();
 }

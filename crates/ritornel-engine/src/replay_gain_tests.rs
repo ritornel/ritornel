@@ -120,9 +120,11 @@ fn stored_tags_are_read_once_and_file_without_gain_is_not_unread() {
     };
     rig.library
         .write(request, |write| {
-            write
-                .connection()
-                .execute("UPDATE source_item_facts SET gain_read = 0", [])?;
+            write.connection().execute(
+                "UPDATE source_item_facts SET gain_read = 0, track_gain_db = NULL,
+                 track_peak = NULL, album_gain_db = NULL, album_peak = NULL",
+                [],
+            )?;
             write.mark_non_catalog();
             write.changes_nothing_shown();
             Ok(String::new())
