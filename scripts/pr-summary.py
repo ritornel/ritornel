@@ -20,21 +20,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 TEST_ATTR_RE = re.compile(r"^\s*#\[(?:[A-Za-z0-9_]+::)*test\b")
 ASSERT_RE = re.compile(r"\b(?:debug_)?assert(?:_eq|_ne|_matches)?!\s*\(")
-DIRECT_IGNORE_RE = re.compile(r"^\s*#\[ignore(?:\s*=|\s*\(|\s*\])")
-CFG_ATTR_RE = re.compile(r"^\s*#\[cfg_attr\s*\((.*)\)\s*\]\s*$")
 SURFACE_PREFIXES = ("contract/", "schema/")
 SURFACE_FILES = {"budgets.toml", "clippy.template.toml"}
-
-
-def is_ignore_attr(line: str) -> bool:
-    code = line.split("//", 1)[0]
-    if DIRECT_IGNORE_RE.match(code):
-        return True
-    m = CFG_ATTR_RE.match(code)
-    if not m:
-        return False
-    items = gl.split_top_level_commas(m.group(1))
-    return any(re.match(r"^ignore(?:\s*=|\s*\(|$)", item.strip()) for item in items[1:])
 
 
 def glob_to_regex(pattern: str) -> re.Pattern[str]:
@@ -113,7 +100,7 @@ def analyze_rust_test_deltas(
                 test_delta[current_file] = test_delta.get(current_file, 0) + 1
             if ASSERT_RE.search(content):
                 assert_delta[current_file] = assert_delta.get(current_file, 0) + len(ASSERT_RE.findall(content))
-            if is_ignore_attr(content):
+            if gl.is_ignore_attr(content):
                 added_ignores.append((current_file, content.strip()))
         elif line.startswith("-") and not line.startswith("---"):
             content = line[1:]

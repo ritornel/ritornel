@@ -300,7 +300,9 @@ jobs:
       - run: mise run clippy-config
       - run: mise run schema-check
       - run: mise run pr-summary-tests
-      - run: python scripts/check-docs.py
+      - run: |
+          python scripts/check-docs-tests.py
+          python scripts/check-docs.py
       - run: mise run licenses
 
   review-tier:

@@ -16,7 +16,7 @@ Ritornel is a music player for a collection you own: a server, `ritornel-server`
 
 ## Good to know
 
-- Dependencies point strictly one way: `contract ← domain ← {audio, store} ← {catalog, history, transcode, playback} ← engine ← server` (with `store` depending directly on `contract`), and `contract ← client ← {ritornelctl, ritornel-desktop-gpui}` while `ritornel-ui` stays free of `ritornel-client` and server crates. Plugins stand beside the core on `ritornel-source`; portable device families sit on `ritornel-device` and are reached by the server only through `ritornel-sync`. `scripts/check-deps.py` enforces the graph, and every crate in both workspaces must be registered in [`budgets.toml`](budgets.toml).
+- Dependencies point strictly one way, as drawn in [`ARCHITECTURE.md`](ARCHITECTURE.md) ("Workspace and dependency direction"). `scripts/check-deps.py` enforces the graph, and every crate in both workspaces must be registered in [`budgets.toml`](budgets.toml).
 - A call is defined once, in the method table in `crates/ritornel-contract/src/methods.rs` (including its `ON_SATELLITE` placement and required permissions).
 - A shipped migration (one on `main`) is never edited, because the server refuses a database whose recorded checksum differs. A schema change adds a new numbered migration file.
 - The desktop app, `apps/desktop`, is a Cargo workspace of its own (containing `ritornel-desktop-gpui` and `ritornel-ui`), so the server and headless hub build without GPUI or any desktop library.

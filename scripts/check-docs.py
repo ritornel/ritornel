@@ -9,7 +9,13 @@
 #      frozen migration SQL.
 #   6. Every script path, `mise` task, and Rust test identifier cited in
 #      `ARCHITECTURE.md`'s Invariants and checks table exists in the repository.
+#      The table must be well formed (header, separator row, every row starting
+#      with `|`), and a cited test must be a live, non-ignored test: tests are
+#      found with the Rust lexer in scripts/guardrails_lib.py, so commented-out
+#      code never counts, and `#[ignore]` and `#[cfg_attr(..., ignore)]` both
+#      reject a citation.
 
+import argparse
 import os
 import pathlib
 import re
@@ -17,7 +23,12 @@ import subprocess
 import sys
 import tomllib
 
-os.chdir(pathlib.Path(__file__).resolve().parent.parent)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import guardrails_lib as gl
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--root", default=str(pathlib.Path(__file__).resolve().parent.parent))
+os.chdir(parser.parse_args().root)
 
 ROOT = pathlib.Path(".")
 SCAN_EXTS = {".rs", ".sql", ".toml", ".sh", ".ps1", ".py", ".md", ".ts", ".yml", ".yaml"}
@@ -84,24 +95,38 @@ def collapse_comment_lines(text: str, ext: str) -> str:
     return " ".join(out)
 
 
-RUST_TEST_RE = re.compile(
-    r"(?m)(?P<attrs>^[ \t]*#\[[^\]]*\][ \t]*(?://[^\n]*)?\r?\n"
-    r"(?:^[ \t]*(?:#\[[^\]]*\][ \t]*(?://[^\n]*)?|//[^\n]*|[ \t]*)\r?\n)*)"
-    r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b"
+# One attribute, allowing one level of nested brackets (literals are already blanked by the lexer).
+ATTR = r"#\[(?:[^\[\]]|\[[^\[\]]*\])*\]"
+ATTR_RE = re.compile(ATTR)
+RUST_FN_RE = re.compile(
+    rf"(?P<attrs>(?:{ATTR}\s*)+)"
+    r"(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b"
 )
-TEST_ATTR_RE = re.compile(r"#\[(?:[A-Za-z0-9_]+::)*test(?:\b|\s*\()")
-IGNORE_ATTR_RE = re.compile(r"#\[\s*(?:ignore\b|cfg_attr\([^)]*,\s*ignore\b)")
+TEST_ATTR_RE = re.compile(r"#\[\s*(?:[A-Za-z0-9_]+::)*test\s*(?:\]|\()")
 
 
 def rust_tests_in(rs_path: pathlib.Path) -> dict[str, bool]:
-    """Map Rust test function names in `rs_path` to whether they are `#[ignore]`d."""
+    """Map Rust test function names in `rs_path` to whether they are ignored."""
+    lines = rs_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    code = "\n".join(line for line, _ in gl.lex_rust_lines(lines))
     found: dict[str, bool] = {}
-    for m in RUST_TEST_RE.finditer(rs_path.read_text(encoding="utf-8", errors="replace")):
-        attrs = re.sub(r"(?m)^[ \t]*//[^\n]*", "", m.group("attrs"))
-        if TEST_ATTR_RE.search(attrs):
+    for m in RUST_FN_RE.finditer(code):
+        attrs = [" ".join(a.split()) for a in ATTR_RE.findall(m.group("attrs"))]
+        if any(TEST_ATTR_RE.match(a) for a in attrs):
             name = m.group("name")
-            found[name] = found.get(name, False) or bool(IGNORE_ATTR_RE.search(attrs))
+            found[name] = found.get(name, False) or any(gl.is_ignore_attr(a) for a in attrs)
     return found
+
+
+SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
+
+
+def table_cells(line: str) -> list[str]:
+    """Split a Markdown table row on unescaped pipes, dropping its outer pipes."""
+    body = line.strip().removeprefix("|")
+    if body.endswith("|") and not body.endswith("\\|"):
+        body = body[:-1]
+    return [c.strip() for c in re.split(r"(?<!\\)\|", body)]
 
 
 def check_architecture_invariants() -> None:
@@ -111,7 +136,7 @@ def check_architecture_invariants() -> None:
         return
 
     in_section = False
-    saw_gap = False
+    table_done = False
     rows: list[tuple[int, list[str]]] = []
     for lineno, line in enumerate(arch_path.read_text(encoding="utf-8").splitlines(), start=1):
         stripped = line.strip()
@@ -121,22 +146,36 @@ def check_architecture_invariants() -> None:
             continue
         if re.match(r"^#{1,2}\s+", stripped):
             break
-        if stripped.startswith("|"):
-            if saw_gap:
+        if not stripped:
+            table_done = table_done or bool(rows)
+        elif table_done:
+            if stripped.startswith("|"):
                 errors.append(f"ARCHITECTURE.md:{lineno}: blank line inside 'Invariants and checks' table")
-                saw_gap = False
-            rows.append((lineno, [c.strip() for c in stripped.strip("|").split("|")]))
+        elif stripped.startswith("|"):
+            rows.append((lineno, table_cells(stripped)))
         elif rows:
-            saw_gap = True
+            errors.append(f"ARCHITECTURE.md:{lineno}: 'Invariants and checks' table row must start with '|'")
 
     if not in_section:
         errors.append("ARCHITECTURE.md: missing '## Invariants and checks' section")
+        return
+    if not rows:
+        errors.append("ARCHITECTURE.md: 'Invariants and checks' section has no table")
+        return
+
+    header_lineno, header = rows[0]
+    if len(rows) < 2 or len(rows[1][1]) != len(header) or not all(
+        SEPARATOR_CELL_RE.match(c) for c in rows[1][1]
+    ):
+        errors.append(
+            f"ARCHITECTURE.md:{header_lineno}: 'Invariants and checks' table needs a '| --- |' "
+            "separator row under its header"
+        )
         return
     if len(rows) < 3:
         errors.append("ARCHITECTURE.md: 'Invariants and checks' table has no data rows")
         return
 
-    header_lineno, header = rows[0]
     enforced_idx = next((i for i, col in enumerate(header) if col.lower() == "enforced by"), None)
     if enforced_idx is None:
         errors.append(f"ARCHITECTURE.md:{header_lineno}: table missing 'Enforced by' column")
@@ -146,8 +185,8 @@ def check_architecture_invariants() -> None:
     test_cache: dict[pathlib.Path, dict[str, bool]] = {}
 
     for lineno, cells in rows[2:]:
-        if enforced_idx >= len(cells):
-            errors.append(f"ARCHITECTURE.md:{lineno}: table row missing 'Enforced by' cell")
+        if len(cells) != len(header):
+            errors.append(f"ARCHITECTURE.md:{lineno}: table row has {len(cells)} cells, header has {len(header)}")
             continue
         cell = cells[enforced_idx]
         refs = re.findall(r"`([^`]+)`", cell)
@@ -175,7 +214,7 @@ def check_architecture_invariants() -> None:
                 if fn_name not in tests:
                     errors.append(f"ARCHITECTURE.md:{lineno}: cites missing Rust test {fn_name!r} in {file_part}")
                 elif tests[fn_name]:
-                    errors.append(f"ARCHITECTURE.md:{lineno}: cited Rust test {fn_name!r} in {file_part} is #[ignore]")
+                    errors.append(f"ARCHITECTURE.md:{lineno}: cited Rust test {fn_name!r} in {file_part} is ignored")
             elif "/" in ref:
                 if not (ROOT / ref).is_file():
                     errors.append(f"ARCHITECTURE.md:{lineno}: cites missing check file {ref!r}")
