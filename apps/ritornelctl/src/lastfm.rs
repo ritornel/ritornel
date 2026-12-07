@@ -86,12 +86,12 @@ fn render_status(status: &LastfmStatus) -> String {
     }
     lines.push((
         "Scrobbling",
-        status.scrobbling_since.map_or_else(
+        status.scrobbling_since_at_ms.map_or_else(
             || "off".to_owned(),
             |since| format!("on, since {}", utc(since)),
         ),
     ));
-    if let Some(since) = status.waiting_for_import_since {
+    if let Some(since) = status.waiting_for_import_since_at_ms {
         lines.push((
             "",
             format!(
@@ -126,19 +126,19 @@ fn render_status(status: &LastfmStatus) -> String {
         import.last.as_ref().map_or_else(
             || "never".to_owned(),
             |last| match &last.failure {
-                Some(failure) => format!("{}, failed: {failure}", utc(last.ended)),
-                None => format!("{}, {}", utc(last.ended), last.state.as_str()),
+                Some(failure) => format!("{}, failed: {failure}", utc(last.ended_at_ms)),
+                None => format!("{}, {}", utc(last.ended_at_ms), last.state.as_str()),
             },
         ),
     ));
     lines.push((
         "Next import",
-        match (&import.off, import.running, import.next) {
+        match (&import.off, import.running, import.next_at_ms) {
             (_, true, _) => "running now".to_owned(),
             (Some(off), _, _) => format!("only by hand: {off}"),
             (None, false, Some(next)) => {
                 let open = import
-                    .on_open_after
+                    .on_open_after_at_ms
                     .filter(|&after| after < next)
                     .map(|after| format!(", or when the app opens after {}", utc(after)))
                     .unwrap_or_default();
@@ -274,14 +274,17 @@ fn render_track(track: &TrackDetail) -> String {
     }
     lines.push(("Track ID", track.track_id.to_string()));
     lines.push(("Plays", track.plays.to_string()));
-    if let Some(last) = track.last_played {
+    if let Some(last) = track.last_played_at_ms {
         lines.push(("Last played", utc(last)));
     }
     if track.loves.is_empty() {
         lines.push(("Loved", "no".to_owned()));
     }
     for love in &track.loves {
-        lines.push(("Loved", format!("by {}, {}", love.by, utc(love.at))));
+        lines.push((
+            "Loved",
+            format!("by {}, {}", love.by, utc(love.loved_at_ms)),
+        ));
     }
     server::facts(&lines)
 }
@@ -424,7 +427,7 @@ pub(crate) fn lastfm(
                     .await
             })?;
             server::print(&args.server, out, &set, |set: &ScrobblingSet| {
-                match set.scrobbling_since {
+                match set.scrobbling_since_at_ms {
                     Some(since) => format!(
                         "Scrobbling to Last.fm: plays from {} on that count are sent.\n",
                         utc(since)
@@ -475,8 +478,8 @@ mod tests {
             }],
             loved: 3,
             loved_matched: 2,
-            first: None,
-            last: None,
+            first_play_at_ms: None,
+            last_play_at_ms: None,
         };
         let text = render_report(&report);
         assert!(text.contains("Plays matched     6 of 9 (66.7%)"), "{text}");

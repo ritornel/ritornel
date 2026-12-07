@@ -589,7 +589,7 @@ mod tests {
                     max_page_rows: 500,
                 },
                 lists: Vec::new(),
-                art_sizes: Vec::new(),
+                image_sizes: Vec::new(),
                 public_key: None,
                 proof: None,
             },

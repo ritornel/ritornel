@@ -192,7 +192,7 @@ impl DevicesPage {
             "Not Ritornel’s. A sync leaves them where they are.",
         ));
         for file in files {
-            let at = file.modified_ms.map(|at| when(at, clock));
+            let at = file.modified_at_ms.map(|at| when(at, clock));
             view = view.child(
                 Row::new(file.path.clone())
                     .lead(icon("file", 18., theme::faint()))

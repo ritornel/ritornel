@@ -1,5 +1,5 @@
 # The contract version, and a digest of the wire it was set for. Written by
 # `mise run contract`. scripts/check-contract.py refuses a wire that differs
 # from main's under main's version: raise CONTRACT_VERSION, once, for it.
-version 17
-digest f055a45a28a53d3e
+version 18
+digest cc5c2605166b89d9

@@ -773,16 +773,11 @@ methods! {
     LinkStatusCall: "link.status", Query, needs: [StatusRead],
     NoParams => LinkStatus, on_satellite: Local;
 
-    /// `link.snapshot`: on a hub, what a satellite's player reads of the
+    /// `link.tracks`: on a hub, what a satellite's player reads of the
     /// library: what tracks show, a release's tracks in order, and whom a
     /// player plays for.
-    LinkSnapshotCall: "link.snapshot", Query, needs: [LibraryRead],
-    LinkSnapshotParams => LinkSnapshot, on_satellite: Local, link_only: true;
-
-    /// `link.totalsSince`: on a hub, recording and album play/rating totals
-    /// updated since a given library revision.
-    LinkTotalsSinceCall: "link.totalsSince", Query, needs: [LibraryRead],
-    LinkTotalsSinceParams => LinkTotalsSince, on_satellite: Local, link_only: true;
+    LinkTracksCall: "link.tracks", Query, needs: [LibraryRead],
+    LinkTracksParams => LinkTracks, on_satellite: Local, link_only: true;
 
     /// `link.copies`: on a hub, the masters of a track, best first, for a
     /// satellite to fetch and play.
@@ -1101,8 +1096,7 @@ mod tests {
                 "link.invite",
                 "link.manage",
                 "link.status",
-                "link.snapshot",
-                "link.totalsSince",
+                "link.tracks",
                 "link.copies",
                 "link.observation",
                 "link.event",

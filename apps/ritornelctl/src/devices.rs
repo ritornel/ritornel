@@ -926,7 +926,7 @@ fn connected(connection: &DeviceConnection) -> String {
         connection.attached,
         &connection.problem,
         connection.ejected_at_ms,
-        connection.since_ms,
+        connection.since_at_ms,
     ) {
         (true, ..) => "attached".to_owned(),
         (false, Some(problem), _, _) => said(&problem.reason),
@@ -1261,7 +1261,7 @@ fn render_plays(plays: &DevicePlays) -> String {
                 }
                 (None, path) => shown(path.as_deref()),
             };
-            let when = match (play.at_ms, play.not_before_ms, play.not_after_ms) {
+            let when = match (play.at_ms, play.not_before_at_ms, play.not_after_at_ms) {
                 (Some(at), ..) => crate::lastfm::utc(at),
                 (None, Some(after), Some(before)) => {
                     format!(
@@ -1412,7 +1412,7 @@ mod tests {
     fn a_group_with_no_name_is_shown_by_what_is_in_it_and_artist_is_not_doubled() {
         let group = |named: serde_json::Value| {
             let mut row = serde_json::json!({
-                "row": "group", "groupId": "rule:1", "title": null, "artist": null,
+                "type": "group", "groupId": "rule:1", "title": null, "artist": null,
                 "tracks": 3, "bytes": 0, "bytesDone": 0, "state": "waiting",
             });
             for (field, value) in named.as_object().unwrap() {
@@ -1452,8 +1452,8 @@ mod tests {
                 image_id: None,
                 path: None,
                 at_ms: Some(1_700_000_000_000),
-                not_before_ms: None,
-                not_after_ms: None,
+                not_before_at_ms: None,
+                not_after_at_ms: None,
                 delivery: DeviceDelivery::Accepted,
             }],
         });

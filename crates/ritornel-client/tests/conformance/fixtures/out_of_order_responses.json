@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "contractVersion": 17,
+  "contractVersion": 18,
   "name": "out_of_order_responses",
   "description": "Real ritornel-server responses delivered out of request order for concurrent players.list and jobs.list calls.",
   "sessions": [
@@ -13,9 +13,9 @@
             "jsonrpc": "2.0",
             "method": "server.hello",
             "params": {
-              "contractVersion": 17,
+              "contractVersion": 18,
               "kind": "cli",
-              "minContractVersion": 17,
+              "minContractVersion": 18,
               "name": "conformance-client",
               "version": "0.1.0"
             }
@@ -27,7 +27,16 @@
             "id": 1,
             "jsonrpc": "2.0",
             "result": {
-              "artSizes": [
+              "capabilities": [
+                "link",
+                "players",
+                "devices",
+                "playback",
+                "curation.lookup",
+                "lastfm"
+              ],
+              "contractVersion": 18,
+              "imageSizes": [
                 64,
                 96,
                 128,
@@ -38,18 +47,6 @@
                 768,
                 1024
               ],
-              "capabilities": [
-                "events.servers",
-                "events.library",
-                "media.art",
-                "link",
-                "players",
-                "devices",
-                "playback",
-                "curation.lookup",
-                "lastfm"
-              ],
-              "contractVersion": 17,
               "limits": {
                 "maxMessageBytes": 1048576,
                 "maxPageRows": 500
@@ -105,7 +102,7 @@
                   ]
                 }
               ],
-              "minContractVersion": 17,
+              "minContractVersion": 18,
               "name": "Conformance Hub",
               "permissions": [
                 "library:read",
@@ -192,7 +189,7 @@
                   "playerId": "player_00000000000070008000000000000001",
                   "reachable": true,
                   "serverId": "server_00000000000070008000000000000001",
-                  "sinceMs": 1764000000000,
+                  "sinceAtMs": 1764000000000,
                   "status": "stopped"
                 }
               ]

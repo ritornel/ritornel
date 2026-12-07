@@ -310,7 +310,7 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
             .token
             .into_inner();
         let cover = async |art: ImageId, size: u32| {
-            let path = format!("{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={token}", route::ART);
+            let path = format!("{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={token}", route::IMAGES);
             let answer = ritornel_client::get_media(desk.endpoint(), &path, None, 1 << 20)
                 .await
                 .unwrap();
@@ -324,16 +324,16 @@ async fn a_satellite_fetches_covers_on_one_connection_kept_open() {
         }
         // One there is not says so, and leaves the connection open.
         assert_eq!(cover(Id::from_bytes([1; 16]).into(), 128).await, 404);
-        assert_eq!(relay.requests(route::ART), [7]);
+        assert_eq!(relay.requests(route::IMAGES), [7]);
         // One kept here is not asked for again.
         assert_eq!(cover(arts[0], 128).await, 200);
-        assert_eq!(relay.requests(route::ART), [7]);
+        assert_eq!(relay.requests(route::IMAGES), [7]);
 
         // A connection made with a token since replaced is not used again.
         changes::rotate(&desk_client, key()).await.unwrap();
         assert_eq!(cover(Id::from_bytes([2; 16]).into(), 128).await, 404);
         assert_eq!(cover(Id::from_bytes([3; 16]).into(), 128).await, 404);
-        assert_eq!(relay.requests(route::ART), [7, 2]);
+        assert_eq!(relay.requests(route::IMAGES), [7, 2]);
     })
     .await;
 }

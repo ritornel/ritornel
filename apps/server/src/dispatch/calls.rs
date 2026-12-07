@@ -88,9 +88,9 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
         // A scan's progress names the file it is at.
         label: if show_paths { job.label.clone() } else { None },
         error: if show_paths { job.error.clone() } else { None },
-        created_at: job.created_at_ms,
-        started_at: job.started_at_ms,
-        finished_at: job.finished_at_ms,
+        created_at_ms: job.created_at_ms,
+        started_at_ms: job.started_at_ms,
+        finished_at_ms: job.finished_at_ms,
         scan: scan_summary(job),
         sync: (job.kind == crate::lastfm::SYNC_JOB)
             .then(|| serde_json::from_str(job.checkpoint_json.as_deref()?).ok())
@@ -571,7 +571,7 @@ impl Core {
                     portraits: folder.portraits,
                 })
                 .collect(),
-            last_import_at: last.as_ref().map(|last| last.at_ms),
+            last_import_at_ms: last.as_ref().map(|last| last.at_ms),
             // A receipt that will not read is as good as one pruned.
             last_import: last
                 .and_then(|last| last.result_json)

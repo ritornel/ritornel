@@ -31,7 +31,7 @@ use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::methods::{Method, MethodKind, MethodVisitor, OnSatellite, visit_methods};
 use crate::{
-    ART_SIZES, CONTRACT_VERSION, EVENT_METHOD, Event, FILTER_VERSION, MAX_CLIENT_TEXT,
+    CONTRACT_VERSION, EVENT_METHOD, Event, FILTER_VERSION, IMAGE_SIZES, MAX_CLIENT_TEXT,
     MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NONCE_PARAM, Permission, PublicDescriptor, Receipt,
     RpcError, SocketTicket, TICKET_PARAM, TokenRole, Topic, capability, route,
 };
@@ -50,7 +50,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("ticket", route::TICKET),
     ("descriptor", route::DESCRIPTOR),
     ("health", route::HEALTH),
-    ("art", route::ART),
+    ("images", route::IMAGES),
     ("link", route::LINK),
     ("audio", route::AUDIO),
     ("cacheDerivative", route::CACHE_DERIVATIVE),
@@ -59,9 +59,6 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
 /// The capability flags, by the name each has in `CAPABILITIES`. A flag
 /// added to [`capability`] is added here.
 pub(super) const CAPABILITIES: &[(&str, &str)] = &[
-    ("eventsServers", capability::EVENTS_SERVERS),
-    ("eventsLibrary", capability::EVENTS_LIBRARY),
-    ("mediaArt", capability::MEDIA_ART),
     ("link", capability::LINK),
     ("playback", capability::PLAYBACK),
     ("players", capability::PLAYERS),
@@ -388,7 +385,7 @@ export const MEDIA_TOKEN_PARAM = {media_token_param};
  * The sizes a cover is served at, in pixels on its longer side. The
  * descriptor lists the ones a server serves.
  */
-export const ART_SIZES = [{art_sizes}] as const;
+export const IMAGE_SIZES = [{image_sizes}] as const;
 
 /** The version of the filter language a filter is written in. */
 export const FILTER_VERSION = {FILTER_VERSION};
@@ -431,7 +428,7 @@ export type EventMap = {{
         ticket_param = quoted(TICKET_PARAM),
         nonce_param = quoted(NONCE_PARAM),
         media_token_param = quoted(MEDIA_TOKEN_PARAM),
-        art_sizes = ART_SIZES
+        image_sizes = IMAGE_SIZES
             .iter()
             .map(u32::to_string)
             .collect::<Vec<_>>()
@@ -612,7 +609,7 @@ fn the_maps_follow_the_method_table_and_the_topics() {
         "  \"link.invite\": {{ kind: \"session\", needs: [\"access:manage\"], linkOnly: false, linkAccess: \"none\", playerRouted: false, requiresHub: true, requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
     )));
     assert!(text.contains(&format!(
-        "  \"link.snapshot\": {{ kind: \"query\", needs: [\"library:read\"], linkOnly: true, \
+        "  \"link.tracks\": {{ kind: \"query\", needs: [\"library:read\"], linkOnly: true, \
          linkAccess: \"satellite_to_hub\", playerRouted: false, requiresHub: false, \
          requiresCapability: null, onSatellite: \"local\", since: {MIN_CONTRACT_VERSION} }},\n"
     )));
@@ -643,15 +640,6 @@ fn the_maps_follow_the_method_table_and_the_topics() {
     assert!(
         list_params_body.contains("  offset?: number,"),
         "ListParams.offset must be optional in TypeScript:\n{list_params_body}"
-    );
-    let totals_params = text
-        .split("export type LinkTotalsSinceParams = {")
-        .nth(1)
-        .unwrap();
-    let totals_params_body = totals_params.split("};").next().unwrap();
-    assert!(
-        totals_params_body.contains("  sinceRevision?: number,"),
-        "LinkTotalsSinceParams.sinceRevision must be optional in TypeScript:\n{totals_params_body}"
     );
     let library_event = text.split("export type LibraryEvent = {").nth(1).unwrap();
     let library_event_body = library_event.split("};").next().unwrap();

@@ -715,8 +715,8 @@ fn counter_deltas_idle_narrowing_partial_reads_and_unmanaged_filtering() {
     assert_eq!(key2_plays.len(), 1);
     for play in key1_plays {
         assert_eq!(play.at_ms, None);
-        assert_eq!(play.not_before_ms, Some(T0 + HOUR));
-        assert_eq!(play.not_after_ms, Some(T0 + 2 * HOUR));
+        assert_eq!(play.not_before_at_ms, Some(T0 + HOUR));
+        assert_eq!(play.not_after_at_ms, Some(T0 + 2 * HOUR));
         assert_eq!(
             play.delivery,
             DeviceDelivery::NotSent {
@@ -724,8 +724,8 @@ fn counter_deltas_idle_narrowing_partial_reads_and_unmanaged_filtering() {
             }
         );
     }
-    assert_eq!(key2_plays[0].not_before_ms, Some(T0));
-    assert_eq!(key2_plays[0].not_after_ms, Some(T0 + 2 * HOUR));
+    assert_eq!(key2_plays[0].not_before_at_ms, Some(T0));
+    assert_eq!(key2_plays[0].not_after_at_ms, Some(T0 + 2 * HOUR));
 
     // Re-reading identical values is a no-op.
     at.clock.set(T0 + 3 * HOUR);
@@ -1063,8 +1063,8 @@ fn retag_and_replace_behave_consistently_when_read_plays_starts_off() {
         .collect();
     assert_eq!(key1_plays.len(), 2);
     for play in key1_plays {
-        assert_eq!(play.not_before_ms, Some(T0));
-        assert_eq!(play.not_after_ms, Some(T0 + 2 * HOUR));
+        assert_eq!(play.not_before_at_ms, Some(T0));
+        assert_eq!(play.not_after_at_ms, Some(T0 + 2 * HOUR));
     }
 }
 

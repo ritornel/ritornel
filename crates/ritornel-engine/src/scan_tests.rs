@@ -415,7 +415,7 @@ fn a_first_scan_records_every_file_and_resolves_the_ones_it_can_read() {
     );
     assert_eq!(
         (
-            stats.pictures,
+            stats.images,
             stats.releases_with_cover,
             stats.library_revision
         ),

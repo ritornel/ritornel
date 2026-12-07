@@ -22,13 +22,16 @@ use serde_json::{Map, Value, json};
 use crate::methods::{Method, MethodKind, MethodVisitor, OnSatellite, visit_methods};
 use crate::typescript::{CAPABILITIES, ROUTES, committed_is};
 use crate::{
-    ART_SIZES, CONTRACT_VERSION, EVENT_METHOD, Event, FILTER_VERSION, LinkGranted, LinkRequest,
+    CONTRACT_VERSION, EVENT_METHOD, Event, FILTER_VERSION, IMAGE_SIZES, LinkGranted, LinkRequest,
     MAX_CLIENT_TEXT, MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NONCE_PARAM, Permission,
     PublicDescriptor, Receipt, RpcError, SocketTicket, TICKET_PARAM, TokenRole, Topic, route,
 };
 
 #[path = "tests/source_audit.rs"]
 mod source_audit;
+
+#[path = "tests/wire_rules.rs"]
+mod wire_rules;
 
 /// The file, from the repository root.
 const FILE: &str = "contract/contract.json";
@@ -273,7 +276,7 @@ pub(super) fn document(backwards: bool) -> Value {
         "capabilityInfo": capability_info,
         "eventMethod": EVENT_METHOD,
         "maxClientText": MAX_CLIENT_TEXT,
-        "artSizes": ART_SIZES,
+        "imageSizes": IMAGE_SIZES,
         "filterVersion": FILTER_VERSION,
         "permissions": names(Permission::ALL),
         "tokenRoles": token_roles,
@@ -380,8 +383,8 @@ fn the_rows_follow_the_method_table_and_the_topics() {
         })
     );
     assert_eq!(methods["albums.list"]["onSatellite"], "forward");
-    assert_eq!(methods["link.snapshot"]["onSatellite"], "local");
-    assert_eq!(methods["link.snapshot"]["linkOnly"], true);
+    assert_eq!(methods["link.tracks"]["onSatellite"], "local");
+    assert_eq!(methods["link.tracks"]["linkOnly"], true);
     let topics: Vec<_> = document["topics"].as_object().unwrap().keys().collect();
     let mut all: Vec<_> = Topic::ALL.iter().map(|topic| topic.as_str()).collect();
     all.sort_unstable();

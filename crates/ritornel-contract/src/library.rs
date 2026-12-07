@@ -171,7 +171,7 @@ pub struct ImageFolders {
     /// or started on its own, as Unix milliseconds. Left out before any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub last_import_at: Option<i64>,
+    pub last_import_at_ms: Option<i64>,
     /// What that import answered, while the library keeps its receipt. One
     /// started on its own has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,15 +376,15 @@ pub struct Job {
     #[cfg_attr(test, ts(optional))]
     pub error: Option<String>,
     /// When it was created, as Unix milliseconds.
-    pub created_at: i64,
+    pub created_at_ms: i64,
     /// When it first started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub started_at: Option<i64>,
+    pub started_at_ms: Option<i64>,
     /// When it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub finished_at: Option<i64>,
+    pub finished_at_ms: Option<i64>,
     /// What a scan has found so far, and at its end what came out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -561,8 +561,8 @@ pub struct LibraryStats {
     /// Of them, those whose year came from an original-date tag and not
     /// from the earliest date among their releases.
     pub groups_with_first_year_from_tag: u64,
-    /// Distinct pictures recorded.
-    pub pictures: u64,
+    /// Distinct images recorded.
+    pub images: u64,
     /// Releases that have a cover.
     pub releases_with_cover: u64,
 }
@@ -590,9 +590,9 @@ mod tests {
             skipped: 1,
             label: None,
             error: None,
-            created_at: 5,
-            started_at: Some(6),
-            finished_at: None,
+            created_at_ms: 5,
+            started_at_ms: Some(6),
+            finished_at_ms: None,
             scan: None,
             sync: None,
         };
@@ -605,8 +605,8 @@ mod tests {
             "bytes": 9,
             "failed": 0,
             "skipped": 1,
-            "createdAt": 5,
-            "startedAt": 6,
+            "createdAtMs": 5,
+            "startedAtMs": 6,
         });
         assert_eq!(serde_json::to_value(&job).unwrap(), wire);
         assert_eq!(serde_json::from_value::<Job>(wire).unwrap(), job);

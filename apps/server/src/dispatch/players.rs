@@ -131,7 +131,7 @@ fn row(
         name,
         is_local: local,
         reachable,
-        since_ms,
+        since_at_ms: since_ms,
         status: state.map(|s| s.status),
         output: state.and_then(|s| s.output.clone()),
         title: state.and_then(|s| s.title.clone()),
@@ -144,14 +144,14 @@ pub(super) fn unreachable(name: &str, since: i64, problem: &str) -> RpcError {
     RpcError::new(ErrorCode::Unavailable, format!("{name} {problem}"))
         .with_detail("reason", "player_unreachable")
         .with_detail("name", name.to_owned())
-        .with_detail("sinceMs", since)
+        .with_detail("sinceAtMs", since)
 }
 
 fn server_unreachable(name: &str, since: i64, problem: &str) -> RpcError {
     RpcError::new(ErrorCode::Unavailable, format!("{name} {problem}"))
         .with_detail("reason", "server_unreachable")
         .with_detail("name", name.to_owned())
-        .with_detail("sinceMs", since)
+        .with_detail("sinceAtMs", since)
 }
 
 fn online_player(
@@ -985,7 +985,7 @@ mod tests {
 
         // Broken output whose sample rate is 0 must still surface its problem.
         let problem = OutputProblem {
-            since: 1_700_000_000_000,
+            began_at_ms: 1_700_000_000_000,
             detail: "device unplugged".to_owned(),
             reason: None,
             source: None,
@@ -1191,7 +1191,7 @@ mod tests {
         assert_eq!(error.data.details["name"], "Desk");
         assert!(
             (earliest..=core.clock.now_ms())
-                .contains(&error.data.details["sinceMs"].as_i64().unwrap())
+                .contains(&error.data.details["sinceAtMs"].as_i64().unwrap())
         );
         desk.answered(late);
         assert!(!desk.is_closed());

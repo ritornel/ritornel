@@ -287,7 +287,7 @@ fn while_a_listen_cannot_be_saved_playback_goes_on_and_the_status_says_so_and_si
     let problem = &status["record"]["problems"][0];
     assert_eq!(problem["kind"], "listen_unsaved", "{status}");
     assert_eq!(problem["dismissable"], false);
-    assert!(problem["since"].as_i64() > Some(0));
+    assert!(problem["beganAtMs"].as_i64() > Some(0));
     // The music goes on.
     let before = json(&data_dir, &["now"])["positionMs"].as_u64().unwrap();
     let now = until(&data_dir, &["now"], |now| {

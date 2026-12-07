@@ -14,7 +14,7 @@ fn the_stream_holds_every_counted_play_in_layers_by_the_year_each_artist_was_fou
         date: 20261115,
     };
     let empty = store.history().history_stream(listener, today).unwrap();
-    assert_eq!((empty.from, empty.months), (None, 0));
+    assert_eq!((empty.from_month, empty.months), (None, 0));
 
     let plan = PlaysPlan {
         plays: 3_000,
@@ -47,7 +47,10 @@ fn the_stream_holds_every_counted_play_in_layers_by_the_year_each_artist_was_fou
         assert_eq!(layered, stream.total[month], "month {month}");
     }
     // It ends this month and begins with the first play, six years back.
-    assert_eq!(stream.from.as_deref().map(|from| &from[..4]), Some("2020"));
+    assert_eq!(
+        stream.from_month.as_deref().map(|from| &from[..4]),
+        Some("2020")
+    );
     assert!(
         stream
             .layers
@@ -55,8 +58,8 @@ fn the_stream_holds_every_counted_play_in_layers_by_the_year_each_artist_was_fou
             .all(|pair| pair[0].year < pair[1].year)
     );
     // A layer has no plays before its year, and names who made it up.
-    let start: i32 = stream.from.as_deref().unwrap()[..4].parse().unwrap();
-    let start_month: usize = stream.from.as_deref().unwrap()[5..].parse().unwrap();
+    let start: i32 = stream.from_month.as_deref().unwrap()[..4].parse().unwrap();
+    let start_month: usize = stream.from_month.as_deref().unwrap()[5..].parse().unwrap();
     for layer in &stream.layers {
         let before = (layer.year - start) as usize * 12;
         let before = before.saturating_sub(start_month - 1);

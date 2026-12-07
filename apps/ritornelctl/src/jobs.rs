@@ -152,7 +152,7 @@ pub(crate) fn render(detail: &JobDetail) -> String {
     if let Some(error) = &job.error {
         lines.push(("Error", error.clone()));
     }
-    if let (Some(started), Some(finished)) = (job.started_at, job.finished_at) {
+    if let (Some(started), Some(finished)) = (job.started_at_ms, job.finished_at_ms) {
         let tenths = (finished - started).max(0) / 100;
         lines.push(("Took", format!("{}.{} s", tenths / 10, tenths % 10)));
     }
@@ -382,9 +382,9 @@ pub(crate) mod tests {
             skipped: 12_500,
             label: None,
             error: None,
-            created_at: 1_000,
-            started_at: Some(2_000),
-            finished_at: Some(14_340),
+            created_at_ms: 1_000,
+            started_at_ms: Some(2_000),
+            finished_at_ms: Some(14_340),
             scan: Some(ScanSummary {
                 files: 14_000,
                 unchanged: 12_500,

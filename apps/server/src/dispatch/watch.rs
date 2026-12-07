@@ -313,7 +313,7 @@ impl Core {
                     kind: shown.kind,
                     state: shown.state,
                     detail: shown.detail,
-                    pending_since: shown.pending_since,
+                    pending_since_at_ms: shown.pending_since,
                     last_auto,
                 }
             })

@@ -561,7 +561,7 @@ pub fn dry_run(input: &DryRunInput<'_>) -> ImportReport {
     }
 
     ImportReport {
-        made_at: input.made_at,
+        made_at_ms: input.made_at,
         grouper_version: crate::history::GROUPER_VERSION,
         play_rule_version: crate::history::PlayRule::CURRENT.version,
         streams: run.len() as u64,
@@ -706,7 +706,7 @@ fn samples(input: &DryRunInput<'_>, matched: &Matched) -> Vec<JoinSample> {
                 scrobble_artist: scrobble.artist.clone(),
                 scrobble_title: scrobble.title.clone(),
                 from_start_ms: scrobble.at_ms - event.start_ms,
-                ms_played: record.ms_played,
+                played_ms: record.ms_played,
             });
         }
     }

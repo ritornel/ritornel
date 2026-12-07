@@ -71,7 +71,7 @@ pub struct SongFound {
     /// The song's row.
     #[serde(flatten)]
     pub song: SongRow,
-    /// Its record's cover, for `GET /v1/art/{artId}/{size}`. `null` when it
+    /// Its record's cover, for `GET /v1/images/{imageId}/{size}`. `null` when it
     /// has none, or the song is on no record.
     pub image_id: Option<ImageId>,
 }

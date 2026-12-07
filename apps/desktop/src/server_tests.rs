@@ -371,7 +371,7 @@ fn desktop_settings_wall_and_art_queries_run_against_real_server(cx: &mut gpui::
         })
     });
 
-    // ArtHttp uses the real session's media token against `/v1/art/{id}/{size}`.
+    // ArtHttp uses the real session's media token against `/v1/images/{id}/{size}`.
     let net = must_some(
         link.read_with(cx, |link, _| link.net()),
         "connected link holds Net",

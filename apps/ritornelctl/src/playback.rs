@@ -120,7 +120,7 @@ fn render(state: &PlaybackState) -> String {
 fn render_output(output: &OutputInfo) -> String {
     let name = server::safe_text(&output.name);
     if let Some(problem) = &output.problem {
-        let since = crate::lastfm::utc(problem.since);
+        let since = crate::lastfm::utc(problem.began_at_ms);
         let detail = server::safe_text(problem.detail.trim());
         let what = match problem.reason {
             Some(OutputProblemReason::TakenOver) => {
@@ -744,7 +744,7 @@ mod tests {
                 "mode": "shared",
                 "sampleRateHz": 0,
                 "channels": 0,
-                "problem": { "since": 1_794_776_400_000_i64, "detail": "no device is there" },
+                "problem": { "beganAtMs": 1_794_776_400_000_i64, "detail": "no device is there" },
             },
             "queueRevision": 1,
             "queueLength": 2,
@@ -800,7 +800,7 @@ mod tests {
     fn an_external_output_s_problem_says_which_it_is_and_what_to_do() {
         let shown = |status, reason, source: Option<&str>| {
             let mut state = external(serde_json::json!({ "problem": {
-                "since": 1_794_776_400_000_i64, "detail": "nothing was fetched\u{1b}[2J",
+                "beganAtMs": 1_794_776_400_000_i64, "detail": "nothing was fetched\u{1b}[2J",
                 "reason": reason, "source": source,
             }}));
             state.status = status;
@@ -860,7 +860,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "playerId": PlayerId::from(id), "name": name, "kind": kind,
             "serverId": ServerId::from(id), "isLocal": is_local,
-            "reachable": reachable, "sinceMs": 0,
+            "reachable": reachable, "sinceAtMs": 0,
         }))
         .unwrap()
     }

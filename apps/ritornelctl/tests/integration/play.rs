@@ -112,7 +112,7 @@ fn ritornelctl_play_plays_a_folder_start_to_finish_and_every_listen_reaches_hist
     let plays = recent["plays"].as_array().unwrap();
     assert_eq!(plays.len(), 2);
     for play in plays {
-        assert_eq!(play["msPlayed"], u64::from(TRACK_SECONDS) * 1000);
+        assert_eq!(play["playedMs"], u64::from(TRACK_SECONDS) * 1000);
         assert_eq!(play["counts"], true);
         assert_eq!(play["outcome"], "listened");
         assert_eq!(play["clockBasis"], "hub_age");
@@ -123,7 +123,7 @@ fn ritornelctl_play_plays_a_folder_start_to_finish_and_every_listen_reaches_hist
     // ended.
     assert_eq!(plays[1]["listens"][0]["startReason"], "user_pick");
     assert_eq!(plays[0]["listens"][0]["startReason"], "auto_advance");
-    assert!(plays[0]["at"].as_i64() > plays[1]["at"].as_i64());
+    assert!(plays[0]["playedAtMs"].as_i64() > plays[1]["playedAtMs"].as_i64());
     // "On this day" has both, under today.
     let today = json(&data_dir, &["history", "on-this-day"]);
     assert_eq!(today["plays"].as_array().unwrap().len(), 2);
@@ -203,7 +203,7 @@ fn a_server_killed_mid_track_comes_back_paused_and_its_listen_reaches_history_on
         "server_wall"
     };
     assert_eq!(play["clockBasis"], expected_basis);
-    let saved = listen["msPlayed"].as_u64().unwrap();
+    let saved = listen["playedMs"].as_u64().unwrap();
     assert!(
         saved + CHECKPOINT_MS >= DIES_AT_MS && saved <= DIES_AT_MS,
         "at most five seconds lost: {saved} saved of {DIES_AT_MS}"
@@ -237,7 +237,7 @@ fn a_server_killed_mid_track_comes_back_paused_and_its_listen_reaches_history_on
     );
     assert_eq!(play["listens"][1]["endReason"], "stopped");
     // The resumed play is dated where the first listen began.
-    assert_eq!(play["listens"][0]["startedAt"], listen["startedAt"]);
+    assert_eq!(play["listens"][0]["startedAtMs"], listen["startedAtMs"]);
     assert_ne!(
         json(&data_dir, &["status"])["library"]["revision"],
         revision
@@ -281,17 +281,17 @@ fn a_server_killed_just_after_a_join_keeps_both_listens_and_the_boundary_between
         panic!("a listen each: {recent}");
     };
     assert_eq!(
-        (first["endReason"].as_str(), first["msPlayed"].as_u64()),
+        (first["endReason"].as_str(), first["playedMs"].as_u64()),
         (Some("finished"), Some(3_000))
     );
     assert_eq!(second["endReason"], "crash");
     assert_eq!(second["startReason"], "auto_advance");
-    let saved = second["msPlayed"].as_u64().unwrap();
+    let saved = second["playedMs"].as_u64().unwrap();
     assert!(
         saved + CHECKPOINT_MS >= 4_000,
         "at most five seconds lost: {saved}"
     );
-    let gap = second["startedAt"].as_i64().unwrap() - first["endedAt"].as_i64().unwrap();
+    let gap = second["startedAtMs"].as_i64().unwrap() - first["endedAtMs"].as_i64().unwrap();
     assert!(
         gap.abs() <= 1,
         "the second began {gap} ms after the first ended"

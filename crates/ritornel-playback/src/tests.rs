@@ -4409,7 +4409,7 @@ fn a_delayed_handoff_release_closes_at_take_and_replaying_load_keeps_the_same_li
     let retired = id(0xb3);
     let probe = LinkHandoffParams::Load {
         movement,
-        attempt: retired.into(),
+        handoff_id: retired.into(),
         snapshot: None,
     };
     assert_eq!(
@@ -4420,7 +4420,7 @@ fn a_delayed_handoff_release_closes_at_take_and_replaying_load_keeps_the_same_li
     );
     let late = LinkHandoffParams::Load {
         movement,
-        attempt: retired.into(),
+        handoff_id: retired.into(),
         snapshot: Some(snapshot.clone()),
     };
     assert_eq!(
@@ -4432,7 +4432,7 @@ fn a_delayed_handoff_release_closes_at_take_and_replaying_load_keeps_the_same_li
     assert_eq!(dst.player.open_listen(), Some(replaced));
     let load = LinkHandoffParams::Load {
         movement,
-        attempt: id(0xb4).into(),
+        handoff_id: id(0xb4).into(),
         snapshot: Some(snapshot),
     };
     dst.player
@@ -5274,7 +5274,7 @@ fn transient_tick_error_keeps_loaded_handoff_retryable() {
         .handoff(
             LinkHandoffParams::Load {
                 movement,
-                attempt: id(0xd2).into(),
+                handoff_id: id(0xd2).into(),
                 snapshot: Some(snapshot),
             },
             &dst.server,
@@ -5392,7 +5392,7 @@ fn playing_handoff_starts_playing_when_lookahead_prepare_fails_once() {
         .handoff(
             LinkHandoffParams::Load {
                 movement,
-                attempt: id(0xd4).into(),
+                handoff_id: id(0xd4).into(),
                 snapshot: Some(snapshot),
             },
             &dst.server,
@@ -5556,7 +5556,7 @@ fn pausing_loaded_handoff_before_first_tick_still_reads_track_display() {
         .handoff(
             LinkHandoffParams::Load {
                 movement,
-                attempt: id(0xd8).into(),
+                handoff_id: id(0xd8).into(),
                 snapshot: Some(snapshot),
             },
             &dst.server,

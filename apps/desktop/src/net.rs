@@ -3,7 +3,7 @@
 //! runtime for the app's life; GPUI's foreground awaits Tokio's join handles
 //! directly, since they wake on any executor.
 //!
-//! Covers come over HTTP (`GET /v1/art/{artId}/{size}?token=`), on a few
+//! Covers come over HTTP (`GET /v1/images/{imageId}/{size}?token=`), on a few
 //! kept-alive connections. `ritornel_client::get` reads at most 64 KB of a
 //! body, which a large cover passes, so this has its own small GET.
 
@@ -68,7 +68,7 @@ pub(crate) fn rt() -> &'static Handle {
 pub(crate) struct Net {
     pub client: Arc<Client>,
     pub art: Arc<ArtHttp>,
-    pub art_sizes: Vec<u32>,
+    pub image_sizes: Vec<u32>,
     /// The server's name, as the title bar shows it.
     pub name: String,
     pub role: ServerRole,
@@ -161,7 +161,7 @@ impl Net {
             Self {
                 client: Arc::new(client),
                 art,
-                art_sizes: descriptor.server.art_sizes,
+                image_sizes: descriptor.server.image_sizes,
                 name: status
                     .as_ref()
                     .map_or(descriptor.server.name, |status| status.name.clone()),
@@ -188,7 +188,7 @@ impl Net {
         Self {
             client: Arc::clone(&self.client),
             art: Arc::clone(&self.art),
-            art_sizes: self.art_sizes.clone(),
+            image_sizes: self.image_sizes.clone(),
             name: status.name.clone(),
             role: status.role,
             versions: Some(status.versions.clone()),
@@ -221,7 +221,7 @@ impl Net {
                 idle: Mutex::new(Vec::new()),
                 in_flight: Semaphore::new(MAX_ART_IN_FLIGHT),
             }),
-            art_sizes: vec![300],
+            image_sizes: vec![300],
             name: "Test Server".to_owned(),
             role,
             versions: None,
@@ -248,7 +248,7 @@ impl Net {
                 idle: Mutex::new(Vec::new()),
                 in_flight: Semaphore::new(MAX_ART_IN_FLIGHT),
             }),
-            art_sizes: vec![300],
+            image_sizes: vec![300],
             name: "Study Mac".to_owned(),
             role: ritornel_contract::ServerRole::Satellite,
             versions: None,
@@ -261,7 +261,7 @@ impl Net {
                 routes: Vec::new(),
                 linked_at_ms: 0,
                 answers: Some(answers),
-                since_ms: Some(0),
+                since_at_ms: Some(0),
                 route: None,
                 problem: None,
             }),
@@ -291,7 +291,7 @@ impl Net {
     #[cfg(test)]
     pub(crate) fn with_art(mut self, endpoint: SocketAddr, sizes: Vec<u32>) -> Self {
         self.art = Arc::new(ArtHttp::at(endpoint));
-        self.art_sizes = sizes;
+        self.image_sizes = sizes;
         self
     }
 
@@ -301,7 +301,7 @@ impl Net {
 
     /// The bucket a cover drawn `px` pixels wide is asked for at.
     pub(crate) fn bucket(&self, px: u32) -> u32 {
-        bucket_in(&self.art_sizes, px)
+        bucket_in(&self.image_sizes, px)
     }
 }
 
@@ -433,7 +433,7 @@ impl ArtHttp {
         sender.ready().await.map_err(|_| NoArt::Failed)?;
         let path = format!(
             "{}/{}/{size}?{MEDIA_TOKEN_PARAM}={}",
-            route::ART,
+            route::IMAGES,
             ritornel_contract::ImageId::from(art),
             self.token
         );

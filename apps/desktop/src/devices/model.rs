@@ -800,7 +800,7 @@ pub(crate) fn badge(devices: &[Device]) -> Option<Status> {
 
 /// Keeps that a device's last run wrote something since it was connected.
 fn note_written(written: &mut HashMap<Id, i64>, device: &Device) {
-    if let (Some(since), Some(last)) = (device.connection.since_ms, device.last_sync)
+    if let (Some(since), Some(last)) = (device.connection.since_at_ms, device.last_sync)
         && device.connection.attached
         && last.actions_done > 0
         && since <= last.at_ms
@@ -2180,8 +2180,9 @@ impl Devices {
     /// connected, as long as it is.
     pub(crate) fn wrote(&self, device: &Device) -> bool {
         device.connection.attached
-            && device.connection.since_ms.is_some()
-            && self.written.get(&Id::from(device.device_id)).copied() == device.connection.since_ms
+            && device.connection.since_at_ms.is_some()
+            && self.written.get(&Id::from(device.device_id)).copied()
+                == device.connection.since_at_ms
     }
 
     pub(crate) fn eject(&mut self, cx: &mut Context<Self>) {

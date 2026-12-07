@@ -462,7 +462,7 @@ pub struct ListParams {
     /// predicates so multi-page reads evaluate one instant across pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub as_of_ms: Option<i64>,
+    pub as_of_at_ms: Option<i64>,
 }
 
 impl ListParams {
@@ -555,7 +555,7 @@ pub struct ArtistsLocateParams {
     /// predicates so a `.locate` after paginated reads uses the same instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub as_of_ms: Option<i64>,
+    pub as_of_at_ms: Option<i64>,
     /// What to locate.
     pub target: ArtistLocateTarget,
 }
@@ -609,7 +609,7 @@ pub struct AlbumsLocateParams {
     /// predicates so a `.locate` after paginated reads uses the same instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub as_of_ms: Option<i64>,
+    pub as_of_at_ms: Option<i64>,
     /// What to locate.
     pub target: AlbumLocateTarget,
 }
@@ -662,7 +662,7 @@ pub struct TracksLocateParams {
     /// predicates so a `.locate` after paginated reads uses the same instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub as_of_ms: Option<i64>,
+    pub as_of_at_ms: Option<i64>,
     /// What to locate.
     pub target: TrackLocateTarget,
 }
@@ -869,7 +869,7 @@ pub struct AlbumTile {
     pub duration_ms: u64,
     /// How many versions its group has. 1 for a record with one.
     pub version_count: u64,
-    /// Its cover, for `GET /v1/art/{artId}/{size}`. `null` when it has none.
+    /// Its cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none.
     pub image_id: Option<ImageId>,
     /// The best copy across its tracks. `null` when none of its tracks has
     /// a copy the library has read.
@@ -931,9 +931,9 @@ pub struct SongRow {
     pub play_count: u64,
     /// When its recording was last played, or `null` when no dated play
     /// exists.
-    pub last_played_at: Option<i64>,
+    pub last_played_at_ms: Option<i64>,
     /// When it came into the library.
-    pub added_at: Option<i64>,
+    pub added_at_ms: Option<i64>,
     /// The copies of it that exist, and where.
     pub copies: Vec<TrackCopy>,
     /// The listener's stars for its recording, 0 to 100, ten to the half
@@ -1045,7 +1045,7 @@ mod tests {
             text: None,
             filter: None,
             sort: Some(SortKey::Artist),
-            as_of_ms: None,
+            as_of_at_ms: None,
             target: AlbumLocateTarget::Album {
                 album: AlbumRef::ReleaseGroup { id: id(2).into() },
             },

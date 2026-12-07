@@ -279,7 +279,7 @@ fn below_floor_hub_hello_rejected_by_current_client() {
         );
         assert!(client.descriptor().is_none());
         assert!(!client.can::<LibraryStats>());
-        assert!(!client.can_feature(Capability::EventsLibrary));
+        assert!(!client.can_feature(Capability::Link));
         drop(client);
         permissive_hub.stop().await;
 
@@ -475,11 +475,11 @@ async fn assert_satellite_pairs_with_synthetic_hub(
     assert_eq!(desc.hub_contract_version, Some(expected_hub_range.version));
     assert_eq!(desc.hub_min_contract_version, Some(expected_hub_range.min));
 
-    // Supported forwarded calls/features stay enabled; capabilities omitted
-    // by the hub degrade cleanly to false.
+    // Supported forwarded calls and the satellite's own features stay
+    // enabled; capabilities omitted by the hub degrade cleanly to false.
     assert!(sat_client.can::<LibraryStats>());
     assert!(sat_client.can::<LinkManage>());
-    assert!(sat_client.can_feature(Capability::EventsLibrary));
+    assert!(sat_client.can_feature(Capability::Players));
     assert!(!sat_client.can::<LastfmReportCall>());
     assert!(!sat_client.can_feature(Capability::Lastfm));
     assert!(!sat_client.can::<DevicesList>());
@@ -498,8 +498,8 @@ async fn assert_satellite_pairs_with_synthetic_hub(
     let _ = sat_client.call::<LibraryStats>(&NoParams {}).await;
     wait_for_hub_cleared(&mut sat_client).await;
     assert!(!sat_client.can::<LibraryStats>());
-    assert!(!sat_client.can_feature(Capability::EventsLibrary));
     assert!(sat_client.can::<LinkManage>());
+    assert!(sat_client.can_feature(Capability::Players));
 
     drop(sat_client);
     sat.stop().await.unwrap();
@@ -543,7 +543,7 @@ fn client_tolerates_unknown_events_and_degrades_capabilities_live() {
             .await
             .unwrap();
         assert_eq!(desc.server.contract_version, CONTRACT_VERSION + 1);
-        assert!(client.can_feature(Capability::EventsLibrary));
+        assert!(client.can_feature(Capability::Players));
         assert!(!client.can_feature(Capability::Devices));
 
         client.subscribe(&[Topic::Servers]).await.unwrap();
@@ -559,7 +559,6 @@ fn client_tolerates_unknown_events_and_degrades_capabilities_live() {
             }),
         );
         hub.set_capabilities(vec![
-            capability::EVENTS_SERVERS.to_owned(),
             capability::DEVICES.to_owned(),
             capability::LINK.to_owned(),
         ])
@@ -572,7 +571,7 @@ fn client_tolerates_unknown_events_and_degrades_capabilities_live() {
             .expect("no decode error");
         assert!(matches!(event, Event::Servers(_)), "{event:?}");
         assert!(client.can_feature(Capability::Devices));
-        assert!(!client.can_feature(Capability::EventsLibrary));
+        assert!(!client.can_feature(Capability::Players));
 
         drop(client);
         hub.stop().await;

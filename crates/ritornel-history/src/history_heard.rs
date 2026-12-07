@@ -1014,8 +1014,8 @@ fn page<T>(mut rows: Vec<Listed<T>>, params: &HeardListParams) -> (Vec<Listed<T>
 fn heard((plays, first, last): Tally) -> Heard {
     Heard {
         plays,
-        first_played: first.map(crate::history_pages::date),
-        last_played: last.map(crate::history_pages::date),
+        first_played_date: first.map(crate::history_pages::date),
+        last_played_date: last.map(crate::history_pages::date),
     }
 }
 

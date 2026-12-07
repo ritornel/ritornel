@@ -467,7 +467,7 @@ pub struct InspectedMetadataClaim {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedAssignment {
     /// Internal assignment row ID.
-    pub id: i64,
+    pub row_id: i64,
     /// Bound recording's public ID.
     pub recording_id: RecordingId,
     /// Bound track appearance's public ID, when present.
@@ -475,9 +475,9 @@ pub struct InspectedAssignment {
     #[cfg_attr(test, ts(optional))]
     pub track_id: Option<TrackId>,
     /// `identity_decision.id` that created this assignment.
-    pub decision_id: i64,
+    pub decision_row_id: i64,
     /// When this assignment took effect.
-    pub effective_from_ms: i64,
+    pub effective_from_at_ms: i64,
     /// When a later assignment superseded this row, if superseded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -492,7 +492,7 @@ pub struct InspectedAssignment {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedIdentityDecision {
     /// Internal decision row ID.
-    pub id: i64,
+    pub row_id: i64,
     /// Decision action (`bind`, `unbind`, `merge`, `unmerge`).
     pub action: String,
     /// Resolution method (`same_audio`, `identifier`, `tags_duration`, `new`, `user`, ...).
@@ -531,7 +531,7 @@ pub struct InspectedIdentityDecision {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedIdentityExclusion {
     /// Internal exclusion row ID.
-    pub id: i64,
+    pub row_id: i64,
     /// Excluded recording's public ID.
     pub recording_id: RecordingId,
     /// Who recorded the exclusion (`person`, `agent`, `server`).
@@ -588,11 +588,11 @@ pub struct InspectedSourceItem {
     /// File modification timestamp in milliseconds, for files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub mtime_ms: Option<i64>,
+    pub modified_at_ms: Option<i64>,
     /// When the file was first noticed missing, if missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub missing_since_ms: Option<i64>,
+    pub missing_since_at_ms: Option<i64>,
     /// When this source item was retired, if retired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -658,7 +658,7 @@ pub struct OpsPlayParams {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedObservation {
     /// Internal observation row ID.
-    pub id: i64,
+    pub row_id: i64,
     /// Reporting endpoint display name.
     pub endpoint_name: String,
     /// Reporting endpoint kind (`player`, `service`, `import`, ...).
@@ -674,9 +674,9 @@ pub struct InspectedObservation {
     /// Source key (UUID string when 16 bytes, otherwise lowercase hex).
     pub source_key: String,
     /// Reporter wall clock timestamp in milliseconds.
-    pub captured_at_utc_ms: i64,
+    pub captured_at_ms: i64,
     /// Hub ingest timestamp in milliseconds.
-    pub received_at_utc_ms: i64,
+    pub received_at_ms: i64,
     /// Measured sender-minus-hub clock skew in milliseconds, when stamped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -684,7 +684,7 @@ pub struct InspectedObservation {
     /// Rendered/reported milliseconds played, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub ms_played: Option<u64>,
+    pub played_ms: Option<u64>,
     /// End reason (`finished`, `next`, `crash`, ...), for listens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -711,15 +711,15 @@ pub struct InspectedObservation {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedDelivery {
     /// Internal delivery row ID.
-    pub id: i64,
+    pub row_id: i64,
     /// Primary observation row ID.
-    pub observation_id: i64,
+    pub observation_row_id: i64,
     /// Destination endpoint display name.
     pub endpoint_name: String,
     /// Delivery state (`pending`, `sending`, `accepted`, `ignored`, `refused`, `unknown`, `withdrawn`).
     pub state: String,
     /// Unix timestamp in seconds sent to the service.
-    pub sent_timestamp_s: i64,
+    pub sent_at_s: i64,
     /// Sent artist string.
     pub artist: String,
     /// Sent title string.
@@ -760,7 +760,7 @@ pub struct InspectedDelivery {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedPlayCorrection {
     /// Correction's `history_observation.id`.
-    pub observation_id: i64,
+    pub observation_row_id: i64,
     /// Correction verb (`exclude`, `set_listener`, `split`, `join`, `set_clock_offset`, `set_recording`, `revoke`).
     pub verb: String,
     /// Optional note attached to the correction.
@@ -770,7 +770,7 @@ pub struct InspectedPlayCorrection {
     /// Specific target observation ID, when targeted directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub target_observation_id: Option<i64>,
+    pub target_observation_row_id: Option<i64>,
     /// Target recording public ID for `set_recording`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -817,7 +817,7 @@ pub struct PlayProvenance {
     /// Derived start instant in Unix milliseconds, if dated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub event_at_utc_ms: Option<i64>,
+    pub event_at_ms: Option<i64>,
     /// Time anchor (`start`, `end`, `none`).
     pub time_anchor: String,
     /// Clock basis (`hub_age`, `server_wall`, `device_wall`, `device_offset`, `source_utc`, `none`).
@@ -835,7 +835,7 @@ pub struct PlayProvenance {
     /// Played duration in milliseconds, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub ms_played: Option<u64>,
+    pub played_ms: Option<u64>,
     /// Track duration in milliseconds, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -880,7 +880,7 @@ pub struct OpsConflictsParams {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedIngestConflict {
     /// Internal conflict row ID.
-    pub id: i64,
+    pub row_id: i64,
     /// Endpoint display name.
     pub endpoint_name: String,
     /// Endpoint kind.
@@ -888,11 +888,11 @@ pub struct InspectedIngestConflict {
     /// Conflicting source key (UUID string when 16 bytes, otherwise hex).
     pub source_key: String,
     /// Existing observation row ID that already claimed `(endpoint, source_key)`.
-    pub existing_observation_id: i64,
+    pub existing_observation_row_id: i64,
     /// Received conflicting payload.
     pub payload: Value,
     /// Unix timestamp in milliseconds when the conflict arrived.
-    pub received_at_utc_ms: i64,
+    pub received_at_ms: i64,
     /// Library revision that recorded this conflict.
     pub rev: u64,
 }
@@ -903,7 +903,7 @@ pub struct InspectedIngestConflict {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedOutboxItem {
     /// Internal outbox row ID.
-    pub id: i64,
+    pub row_id: i64,
     /// Outbox item kind (for example `history.ingest`).
     pub kind: String,
     /// Deduplication key (UUID string when 16 bytes, otherwise hex).

@@ -149,7 +149,7 @@ fn stats(connection: &Connection) -> Result<LibraryStats, Error> {
              JOIN release_group g ON g.id = rel.release_group_id
              WHERE f.has_original_date_year = 1 AND g.display_first_year IS NOT NULL",
         )?,
-        pictures: one("SELECT count(*) FROM image")?,
+        images: one("SELECT count(*) FROM image")?,
         releases_with_cover: live(
             "SELECT count(*) FROM rels JOIN release rel ON rel.id = rels.id
               WHERE rel.display_image_id IS NOT NULL",

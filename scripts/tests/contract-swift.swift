@@ -62,11 +62,11 @@ struct ContractChecks {
         }
 
         let peer = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
-                                capabilities: ["playback", "events.library"], permissions: Set(PERMISSIONS))
+                                capabilities: ["playback"], permissions: Set(PERMISSIONS))
         let headless = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
                                     capabilities: ["players"], permissions: Set(PERMISSIONS))
         let hubWithLookup = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
-                                         capabilities: ["events.library", "curation.lookup"], permissions: Set(PERMISSIONS))
+                                         capabilities: ["curation.lookup"], permissions: Set(PERMISSIONS))
         let hubWithLastfm = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
                                          capabilities: ["lastfm"], permissions: Set(PERMISSIONS))
         var older = peer
@@ -98,13 +98,11 @@ struct ContractChecks {
         precondition(!can(method: .lastfmSignInStart, on: .hub(peer)))
         precondition(can(method: .lastfmSignInStart, on: .hub(hubWithLastfm)))
         precondition(canFeature(.playback, on: .satellite(peer, hub: older)))
-        precondition(canFeature(.eventsLibrary, on: .satellite(peer, hub: hubWithLookup)))
-        precondition(!canFeature(.eventsLibrary, on: .satellite(peer, hub: nil)))
         precondition(!can(method: .artistsList, on: .satellite(peer, hub: nil)))
         precondition(can(method: .artistsList, on: .satellite(peer, hub: peer)))
         precondition(can(method: .albumsLocate, on: .hub(peer)))
-        precondition(!can(method: .linkTotalsSince, on: .hub(peer)))
-        precondition(can(method: .linkTotalsSince, on: .hub(peer), link: true))
+        precondition(!can(method: .linkTracks, on: .hub(peer)))
+        precondition(can(method: .linkTracks, on: .hub(peer), link: true))
         precondition(canFeature(.curationLookup, on: .satellite(peer, hub: hubWithLookup)))
         precondition(!canFeature(.curationLookup, on: .satellite(peer, hub: peer)))
         precondition(!canFeature(.curationLookup, on: .satellite(peer, hub: nil)))

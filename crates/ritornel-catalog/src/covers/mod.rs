@@ -16,7 +16,7 @@
 //!
 //! A cover's colour ([`Covers::color`]) is worked out from the same decoded
 //! picture, when a cover is first made, and kept beside the covers as
-//! `{artId}.color`: the dominant hue of the picture. A page asks for it with
+//! `{imageId}.color`: the dominant hue of the picture. A page asks for it with
 //! the artist or the album it draws, before any cover of it may have been
 //! made, and then it is worked out there and kept the same way.
 
@@ -25,7 +25,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ritornel_contract::{ART_SIZES, DominantColor, Id};
+use ritornel_contract::{DominantColor, IMAGE_SIZES, Id};
 use rusqlite::Connection;
 
 use crate::{Catalog, Error, ServerStore};
@@ -36,7 +36,7 @@ pub enum CoverError {
     /// No picture has that ID, or none of the files it came with still has
     /// it.
     NotFound,
-    /// The size is not one of [`ART_SIZES`].
+    /// The size is not one of [`IMAGE_SIZES`].
     BadSize,
     /// Reading the library failed.
     Engine(Error),
@@ -185,7 +185,7 @@ impl Covers {
 
     /// The colour of `art` if it is quick to have: from the cache, or else
     /// worked out from the smallest cover of it the cache has, which is
-    /// never larger than the largest of [`ART_SIZES`], and kept. `None` when
+    /// never larger than the largest of [`IMAGE_SIZES`], and kept. `None` when
     /// it would take its source, read and decoded whole, which
     /// [`Covers::color_from`] does off the caller's way.
     pub fn quick_color(&self, art: Id) -> Option<Option<DominantColor>> {
@@ -193,7 +193,9 @@ impl Covers {
             return Some(known);
         }
         // A colour is taken from a few pixels, so any size will do.
-        let made = ART_SIZES.iter().find_map(|size| self.cached(art, *size))?;
+        let made = IMAGE_SIZES
+            .iter()
+            .find_map(|size| self.cached(art, *size))?;
         let decoded = decode(&made).ok()?;
         let color = color_of(&decoded);
         self.store_color(art, color);
@@ -266,7 +268,7 @@ impl Covers {
         art: Id,
         size: u32,
     ) -> Result<Rendered, CoverError> {
-        if !ART_SIZES.contains(&size) {
+        if !IMAGE_SIZES.contains(&size) {
             return Err(CoverError::BadSize);
         }
         let mut timings = Timings::default();

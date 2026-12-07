@@ -269,7 +269,7 @@ impl Staging {
             pieces: meta.pieces,
             received: u32::try_from(meta.received.len()).unwrap_or(u32::MAX),
             streams: meta.received.values().sum(),
-            expires_at: meta.begun_at + KEEP_MS,
+            expires_at_ms: meta.begun_at + KEEP_MS,
             report: read_json(&self.run_dir(run).join("report.json"))
                 .ok()
                 .flatten(),
@@ -805,7 +805,7 @@ mod tests {
         let first = vec![stream("Low Tide"), stream("Night Ferry")];
         let shown = staging.stage(run(), 0, 2, READER, &first, NOW).unwrap();
         assert_eq!(
-            (shown.received, shown.streams, shown.expires_at),
+            (shown.received, shown.streams, shown.expires_at_ms),
             (2, 3, NOW + KEEP_MS)
         );
         let (whole, _) = staging.streams(run(), NOW).unwrap().unwrap();
@@ -916,7 +916,7 @@ mod tests {
             )
             .unwrap();
         let report = ImportReport {
-            made_at: NOW,
+            made_at_ms: NOW,
             grouper_version: 1,
             play_rule_version: 1,
             streams: 1,

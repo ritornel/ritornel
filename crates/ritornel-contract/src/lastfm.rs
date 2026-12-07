@@ -34,14 +34,14 @@ pub struct LastfmStatus {
     /// off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub scrobbling_since: Option<i64>,
+    pub scrobbling_since_at_ms: Option<i64>,
     /// Since when nothing is scrobbled until an import from Last.fm has
     /// run, because the library was restored from a backup and Last.fm may
     /// already have plays it holds waiting. The hub imports by itself; the
     /// plays waiting go once it has. Left out when nothing waits for that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub waiting_for_import_since: Option<i64>,
+    pub waiting_for_import_since_at_ms: Option<i64>,
     /// Scrobbles recorded, by state: `pending`, `sending`, `accepted`,
     /// `ignored`, `refused` or `unknown`.
     #[serde(default)]
@@ -77,12 +77,12 @@ pub struct ImportSchedule {
     /// and while none will start on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub next: Option<i64>,
+    pub next_at_ms: Option<i64>,
     /// From this time on, a client opening starts one. Left out as `next`
     /// is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub on_open_after: Option<i64>,
+    pub on_open_after_at_ms: Option<i64>,
     /// Why none starts on its own, when none will: this server is not the
     /// hub, has no API key, is not signed in, was refused its session, or
     /// the listener has no zones.
@@ -97,7 +97,7 @@ pub struct ImportSchedule {
 #[serde(rename_all = "camelCase")]
 pub struct LastImport {
     /// When it ended.
-    pub ended: i64,
+    pub ended_at_ms: i64,
     /// `succeeded`, `failed` or `cancelled`.
     pub state: JobState,
     /// Why it failed.
@@ -252,7 +252,7 @@ pub struct ScrobblingSet {
     /// Plays from this time on are scrobbled. Left out when it is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub scrobbling_since: Option<i64>,
+    pub scrobbling_since_at_ms: Option<i64>,
 }
 
 /// The params of `lastfm.report`.
@@ -347,11 +347,11 @@ pub struct LastfmReport {
     /// The first and the last play imported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub first: Option<i64>,
+    pub first_play_at_ms: Option<i64>,
     /// See `first`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub last: Option<i64>,
+    pub last_play_at_ms: Option<i64>,
 }
 
 /// One stretch of time the listener spent in one zone.
@@ -365,12 +365,12 @@ pub struct TimeZonePeriod {
     /// before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub from: Option<String>,
+    pub from_date: Option<String>,
     /// The day after the last, as `YYYY-MM-DD` in that zone. Left out for
     /// every day after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub until: Option<String>,
+    pub until_date: Option<String>,
 }
 
 /// The result of `history.timeZones`. Where periods overlap, the one that
@@ -433,7 +433,7 @@ pub struct TrackLove {
     /// Who said it: a service and account, as `lastfm:name`, or `you`.
     pub by: String,
     /// When.
-    pub at: i64,
+    pub loved_at_ms: i64,
 }
 
 /// The result of `tracks.get`: one track, its plays and its loves.
@@ -462,7 +462,7 @@ pub struct TrackDetail {
     /// The last of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub last_played: Option<i64>,
+    pub last_played_at_ms: Option<i64>,
     /// The loves in force.
     pub loves: Vec<TrackLove>,
 }

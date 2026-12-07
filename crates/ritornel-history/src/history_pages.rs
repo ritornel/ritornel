@@ -352,8 +352,8 @@ fn history_of(
     };
     Ok(HistoryOf {
         plays: facts.plays,
-        first_played: facts.first.and_then(|(_, day)| day).map(date),
-        last_played: facts.last.and_then(|(_, day)| day).map(date),
+        first_played_date: facts.first.and_then(|(_, day)| day).map(date),
+        last_played_date: facts.last.and_then(|(_, day)| day).map(date),
         last_year: facts.last_year,
         years: facts
             .years
@@ -401,8 +401,8 @@ fn span(connection: &Connection, listener: i64, today: Today) -> Result<Option<Y
             Ok((row.get(0)?, row.get(1)?))
         })?;
     Ok(first.map(|first| YearSpan {
-        from: year_of(first).min(today.year),
-        to: last.map_or(today.year, year_of).max(today.year),
+        from_year: year_of(first).min(today.year),
+        to_year: last.map_or(today.year, year_of).max(today.year),
     }))
 }
 

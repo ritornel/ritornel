@@ -212,13 +212,13 @@ impl LibraryStore {
                     let source_key: Vec<u8> = row.get(3)?;
                     let payload_json: String = row.get(5)?;
                     Ok(InspectedIngestConflict {
-                        id: row.get(0)?,
+                        row_id: row.get(0)?,
                         endpoint_name: row.get(1)?,
                         endpoint_kind: row.get(2)?,
                         source_key: format_key(&source_key),
-                        existing_observation_id: row.get(4)?,
+                        existing_observation_row_id: row.get(4)?,
                         payload: parse_json_or_string(&payload_json),
-                        received_at_utc_ms: row.get(6)?,
+                        received_at_ms: row.get(6)?,
                         rev: unsigned(row.get(7)?),
                     })
                 },
@@ -422,14 +422,14 @@ impl LibraryStore {
                                 source_item_id: opt_id(row, 5)?,
                                 title: row.get(6)?,
                                 artist: row.get(7)?,
-                                event_at_utc_ms: row.get(8)?,
+                                event_at_ms: row.get(8)?,
                                 time_anchor: row.get(9)?,
                                 clock_basis: row.get(10)?,
                                 zone_name: row.get(11)?,
                                 zone_basis: row.get(12)?,
                                 calendar_basis: row.get(13)?,
                                 evidence_class: row.get(14)?,
-                                ms_played: row.get::<_, Option<i64>>(15)?.map(unsigned),
+                                played_ms: row.get::<_, Option<i64>>(15)?.map(unsigned),
                                 track_duration_ms: row.get::<_, Option<i64>>(16)?.map(unsigned),
                                 outcome: row.get(17)?,
                                 counts: row.get::<_, i64>(18)? != 0,
@@ -476,17 +476,17 @@ impl LibraryStore {
                         other => other,
                     };
                     Ok(InspectedObservation {
-                        id: row.get(0)?,
+                        row_id: row.get(0)?,
                         endpoint_name: row.get(1)?,
                         endpoint_kind: row.get(2)?,
                         kind: kind.to_owned(),
                         role: row.get(4)?,
                         joined_by: row.get(5)?,
                         source_key: format_key(&source_key),
-                        captured_at_utc_ms: row.get(7)?,
-                        received_at_utc_ms: row.get(8)?,
+                        captured_at_ms: row.get(7)?,
+                        received_at_ms: row.get(8)?,
                         clock_skew_ms: row.get(9)?,
-                        ms_played: said.ms_played.map(unsigned),
+                        played_ms: said.ms_played.map(unsigned),
                         end_reason: said.end_reason,
                         artist: said.artist,
                         title: said.title,
@@ -550,10 +550,10 @@ impl LibraryStore {
                 [play_row_id, MAX_PROVENANCE_CHILDREN],
                 |row| {
                     Ok(InspectedPlayCorrection {
-                        observation_id: row.get(0)?,
+                        observation_row_id: row.get(0)?,
                         verb: row.get(1)?,
                         note: row.get(2)?,
-                        target_observation_id: row.get(3)?,
+                        target_observation_row_id: row.get(3)?,
                         recording_id: opt_id(row, 4)?,
                         actor_session_id: opt_id(row, 6)?,
                         created_at_ms: row.get(5)?,
@@ -567,11 +567,11 @@ impl LibraryStore {
 
 fn map_delivery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InspectedDelivery> {
     Ok(InspectedDelivery {
-        id: row.get(0)?,
-        observation_id: row.get(1)?,
+        row_id: row.get(0)?,
+        observation_row_id: row.get(1)?,
         endpoint_name: row.get(2)?,
         state: row.get(3)?,
-        sent_timestamp_s: row.get(4)?,
+        sent_at_s: row.get(4)?,
         artist: row.get(5)?,
         title: row.get(6)?,
         album: row.get(7)?,
@@ -631,8 +631,8 @@ fn load_inspected_source_item(
                         rel_path,
                         abs_path,
                         size_bytes: row.get::<_, Option<i64>>(9)?.map(unsigned),
-                        mtime_ms: row.get(10)?,
-                        missing_since_ms: row.get(11)?,
+                        modified_at_ms: row.get(10)?,
+                        missing_since_at_ms: row.get(11)?,
                         retired_at_ms: row.get(12)?,
                         first_seen_at_ms: row.get(13)?,
                         audio_asset: None,
@@ -748,7 +748,7 @@ fn load_inspected_source_item(
             .optional()?
         {
             item.exclusions.push(InspectedIdentityExclusion {
-                id: row.get(0)?,
+                row_id: row.get(0)?,
                 recording_id: Id::from_bytes(rec_pid).into(),
                 actor_kind: row.get(1)?,
                 actor_session_id: opt_id(row, 4)?,
@@ -1169,7 +1169,7 @@ mod tests {
         let kinds: Vec<_> = inspected
             .observations
             .iter()
-            .map(|o| (o.kind.as_str(), o.title.as_deref(), o.ms_played))
+            .map(|o| (o.kind.as_str(), o.title.as_deref(), o.played_ms))
             .collect();
         assert_eq!(
             kinds,

@@ -107,7 +107,7 @@ pub(crate) fn bars(years: &[YearPlays], span: YearSpan) -> Vec<Bar> {
         .iter()
         .find(|year| year.plays == most)
         .map(|year| year.year);
-    (span.from..=span.to)
+    (span.from_year..=span.to_year)
         .map(|year| {
             let played = years
                 .iter()
@@ -128,11 +128,11 @@ pub(crate) fn bars(years: &[YearPlays], span: YearSpan) -> Vec<Bar> {
 
 /// What the axis under the picture says: its first year, the one between and its last.
 pub(crate) fn axis(span: YearSpan) -> [String; 3] {
-    let middle = (f64::from(span.from) + f64::from(span.to)) / 2.;
+    let middle = (f64::from(span.from_year) + f64::from(span.to_year)) / 2.;
     [
-        span.from.to_string(),
+        span.from_year.to_string(),
         (middle.round() as i32).to_string(),
-        span.to.to_string(),
+        span.to_year.to_string(),
     ]
 }
 
@@ -382,8 +382,8 @@ mod tests {
         let shown = bars(
             &years,
             YearSpan {
-                from: 2009,
-                to: 2016,
+                from_year: 2009,
+                to_year: 2016,
             },
         );
         let heights: Vec<i32> = shown.iter().map(|bar| bar.height.round() as i32).collect();
@@ -406,8 +406,8 @@ mod tests {
                 },
             ],
             YearSpan {
-                from: 2020,
-                to: 2021,
+                from_year: 2020,
+                to_year: 2021,
             },
         );
         assert_eq!(quiet.get(1).map(|bar| bar.height), Some(3.));
@@ -417,8 +417,8 @@ mod tests {
     fn says_the_first_year_the_one_between_and_the_last() {
         assert_eq!(
             axis(YearSpan {
-                from: 2007,
-                to: 2026
+                from_year: 2007,
+                to_year: 2026
             }),
             ["2007", "2017", "2026"]
         );
@@ -506,8 +506,8 @@ mod tests {
         use ritornel_contract::{AlbumRef, AlbumTile, Id, RecordPlayed};
         let of = |years: Vec<YearPlays>, span: Option<YearSpan>, records: usize| HistoryOf {
             plays: 12,
-            first_played: None,
-            last_played: None,
+            first_played_date: None,
+            last_played_date: None,
             last_year: 0,
             years,
             span,
@@ -534,8 +534,8 @@ mod tests {
             library_revision: 1,
         };
         let span = Some(YearSpan {
-            from: 2008,
-            to: 2026,
+            from_year: 2008,
+            to_year: 2026,
         });
         let dated = vec![YearPlays {
             year: 2020,

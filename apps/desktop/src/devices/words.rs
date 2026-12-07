@@ -185,7 +185,7 @@ fn standing(device: &Device, clock: &Clock) -> Option<State> {
     if here {
         return None;
     }
-    Some(match device.connect_by_ms {
+    Some(match device.connect_by_at_ms {
         Some(by) if by > clock.now => State::new(
             mark(Status::Need),
             &format!("Connect by {}", day(by, clock)),
@@ -302,7 +302,7 @@ pub(crate) fn away(device: &Device, state: &State, clock: &Clock) -> Option<Stri
     if let Some(ejected) = connection.ejected_at_ms {
         return Some(format!("Ejected {}", when(ejected, clock)));
     }
-    let since = connection.since_ms.map(|since| when(since, clock));
+    let since = connection.since_at_ms.map(|since| when(since, clock));
     match (state.words == "Not connected", since) {
         (true, since) => since.map(|since| format!("since {since}")),
         (false, Some(since)) => Some(format!("Not connected since {since}")),
@@ -1091,7 +1091,7 @@ pub(crate) fn play_when(play: &DevicePlay, clock: &Clock) -> String {
     if let Some(at) = play.at_ms {
         return when_capital(at, clock);
     }
-    match (play.not_before_ms, play.not_after_ms) {
+    match (play.not_before_at_ms, play.not_after_at_ms) {
         (Some(from), Some(to)) => day_range(from, to, clock),
         (None, Some(to)) => format!("Up to {}", day(to, clock)),
         (Some(from), None) => format!("Since {}", day(from, clock)),

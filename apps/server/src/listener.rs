@@ -8,7 +8,7 @@
 //! GET, HEAD  /v1/health          whether the server is up
 //! POST       /v1/ticket          trades the credential for a ticket that opens one socket
 //! GET        /v1/ws              the socket that carries calls and events
-//! GET, HEAD  /v1/art/{imageId}/{size}
+//! GET, HEAD  /v1/images/{imageId}/{size}
 //!                                a cover, with the credential or a media token
 //! POST       /v1/link            a satellite joining, with an invite's secret (TLS only)
 //! GET, HEAD  /v1/audio/{trackId}/{sourceItemId}/{revision}
@@ -106,8 +106,8 @@ const DESKTOP_ORIGIN: &str = "tauri://localhost";
 const MIN_NONCE_BYTES: usize = 16;
 const MAX_NONCE_BYTES: usize = 64;
 
-/// Path suffix registered under [`route::ART`] and matched by [`auth::enforce`].
-const ART_ROUTE_SUFFIX: &str = "/{art}/{size}";
+/// Path suffix registered under [`route::IMAGES`] and matched by [`auth::enforce`].
+const IMAGES_ROUTE_SUFFIX: &str = "/{image}/{size}";
 
 /// Binds the listener. Nobody having chosen a port, a taken default port
 /// means a port the system picks.
@@ -458,7 +458,10 @@ fn router(core: Arc<Core>, tickets: Arc<Tickets>) -> Router {
             &format!("{}/{{key}}", route::CACHE_DERIVATIVE),
             get(cache::cached),
         )
-        .route(&format!("{}{ART_ROUTE_SUFFIX}", route::ART), get(art))
+        .route(
+            &format!("{}{IMAGES_ROUTE_SUFFIX}", route::IMAGES),
+            get(image),
+        )
         .route(
             &format!("{}/{{appearance}}/{{item}}/{{revision}}", route::AUDIO),
             get(audio),
@@ -827,25 +830,25 @@ pub(crate) async fn stream_file(
     }
 }
 
-/// A cover: `GET /v1/art/{imageId}/{size}`. From the cache if it is there,
+/// A cover: `GET /v1/images/{imageId}/{size}`. From the cache if it is there,
 /// or else made on a cover thread, newest request first. A client that
 /// goes before its cover is made has it dropped from the queue.
 ///
 /// The answer never changes for one URL, so it may be kept for a year.
 /// A cover that cannot be found, at a size that is not a bucket or for an
-/// art ID that is not one, is 404.
-async fn art(
+/// image ID that is not one, is 404.
+async fn image(
     State(core): State<Arc<Core>>,
     auth: Authenticated,
-    Path((art, size)): Path<(String, String)>,
+    Path((image, size)): Path<(String, String)>,
 ) -> Response {
     if !auth.has(Permission::LibraryRead) {
         return (StatusCode::FORBIDDEN, "artwork requires library:read\n").into_response();
     }
-    let (Ok(art), Ok(size)) = (art.parse::<ImageId>(), size.parse::<u32>()) else {
+    let (Ok(image), Ok(size)) = (image.parse::<ImageId>(), size.parse::<u32>()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    cover(core, art.into(), size).await
+    cover(core, image.into(), size).await
 }
 
 async fn cover(core: Arc<Core>, art: Id, size: u32) -> Response {

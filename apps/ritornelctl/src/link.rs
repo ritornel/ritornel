@@ -274,7 +274,7 @@ mod tests {
             .to_vec(),
             linked_at_ms: 0,
             answers,
-            since_ms: None,
+            since_at_ms: None,
             route: route.map(str::to_owned),
             problem: (answers == Some(false)).then(|| "no answer in 4 seconds".to_owned()),
         }

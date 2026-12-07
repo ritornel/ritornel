@@ -7,7 +7,7 @@
 //! accepts owner credentials and `/v1/ws?ticket=` strictly over loopback or
 //! TLS (and link credentials and `POST /v1/link` strictly over TLS). Plain
 //! HTTP off loopback admits only public `GET`/`HEAD /v1/descriptor`,
-//! session-scoped media tokens on `GET`/`HEAD /v1/art/…`, and capability-scoped
+//! session-scoped media tokens on `GET`/`HEAD /v1/images/…`, and capability-scoped
 //! renderer streams on `GET`/`HEAD /v1/stream/…`.
 
 use std::borrow::Cow;
@@ -24,7 +24,7 @@ use ritornel_contract::{MEDIA_TOKEN_PARAM, Permission, PermissionSet, TICKET_PAR
 use ritornel_engine::SessionToken;
 use tracing::{debug, error};
 
-use super::{ART_ROUTE_SUFFIX, STREAM_ROUTE, until};
+use super::{IMAGES_ROUTE_SUFFIX, STREAM_ROUTE, until};
 use crate::dispatch::Core;
 use crate::link::Peer;
 use crate::session::{Caller, SessionGrant};
@@ -134,7 +134,7 @@ enum RouteAccess {
     StreamCapability,
     /// `POST /v1/link`: handler enforces TLS and withdraws exposed invites.
     LinkJoin,
-    /// `GET | HEAD /v1/art/{art}/{size}`: accepts bearer over loopback/TLS or
+    /// `GET | HEAD /v1/images/{art}/{size}`: accepts bearer over loopback/TLS or
     /// session-scoped `?token=` media token over any admitted transport.
     Media,
     /// `GET /v1/ws`: accepts bearer or `?ticket=` strictly over loopback/TLS.
@@ -156,7 +156,9 @@ fn route_access(request: &Request) -> RouteAccess {
         Some(path) if read_only && path == route::DESCRIPTOR => RouteAccess::Public,
         Some(path) if read_only && path == STREAM_ROUTE => RouteAccess::StreamCapability,
         Some(path) if *method == Method::POST && path == route::LINK => RouteAccess::LinkJoin,
-        Some(path) if read_only && path.strip_prefix(route::ART) == Some(ART_ROUTE_SUFFIX) => {
+        Some(path)
+            if read_only && path.strip_prefix(route::IMAGES) == Some(IMAGES_ROUTE_SUFFIX) =>
+        {
             RouteAccess::Media
         }
         Some(path) if *method == Method::GET && path == route::WS => RouteAccess::WebSocket,
@@ -168,7 +170,7 @@ fn route_access(request: &Request) -> RouteAccess {
 /// fallback handler.
 ///
 /// The places a credential may ride are tried in order: the `Authorization`
-/// header, then `/v1/ws?ticket=`, then `/v1/art/...?token=`. A ticket tried
+/// header, then `/v1/ws?ticket=`, then `/v1/images/...?token=`. A ticket tried
 /// on `/v1/ws` (or leaked over plain HTTP off loopback in any credential slot)
 /// is spent immediately; a link token seen over plain HTTP on any route is
 /// revoked before anything is answered.

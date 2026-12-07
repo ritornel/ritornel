@@ -233,14 +233,14 @@ pub(crate) fn undo(
 }
 
 fn run_line(run: &AppliedRun) -> String {
-    let state = match run.undone_at {
+    let state = match run.undone_at_ms {
         Some(undone) if !run.in_force => format!("undone {}", day(undone)),
         _ => "in force".to_owned(),
     };
     format!(
         "{}  applied {}  {state}  {} streams, {} new  {}\n",
         run.import_run_id,
-        day(run.applied_at),
+        day(run.applied_at_ms),
         run.streams,
         run.new_streams,
         run.reader
@@ -398,7 +398,7 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
                 tier_name(sample.tier),
                 if sample.second { ", second" } else { "" },
                 sample.from_start_ms / 1000,
-                minutes(sample.ms_played),
+                minutes(sample.played_ms),
                 sample.stream_artist,
                 sample.stream_title,
                 sample.scrobble_artist,

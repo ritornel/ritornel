@@ -71,12 +71,7 @@ pub use ops::{
     LIBRARY_TABLES, LibraryTableManifest, LibraryTableRole, OpsTableError, SERVER_TABLES,
     TableManifest, library_table, server_table,
 };
-#[cfg(feature = "test-helpers")]
-pub use replica::totals_since_sql;
-pub use replica::{
-    REPLICA_SCHEMA, ReplicaAlbumTotal, ReplicaRecordingState, read_totals_since,
-    sync_replica_totals,
-};
+pub use replica::REPLICA_SCHEMA;
 /// What a server, a session and every stored entity is named by. The type
 /// is the contract's.
 pub use ritornel_contract::Id;

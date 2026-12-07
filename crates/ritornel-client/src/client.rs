@@ -502,8 +502,8 @@ impl Client {
     {
         let page_size = base.limit.unwrap_or(500);
         let mut pinned = base.clone();
-        if pinned.as_of_ms.is_none() && pinned.reads_relative_time() {
-            pinned.as_of_ms = Some(
+        if pinned.as_of_at_ms.is_none() && pinned.reads_relative_time() {
+            pinned.as_of_at_ms = Some(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
@@ -2332,8 +2332,8 @@ mod tests {
                             year: None,
                             duration_ms: None,
                             play_count: 0,
-                            last_played_at: None,
-                            added_at: None,
+                            last_played_at_ms: None,
+                            added_at_ms: None,
                             copies: Vec::new(),
                             rating: Some(90),
                             loved: false,
@@ -2419,8 +2419,8 @@ mod tests {
                             year: None,
                             duration_ms: None,
                             play_count: plays,
-                            last_played_at: None,
-                            added_at: None,
+                            last_played_at_ms: None,
+                            added_at_ms: None,
                             copies: Vec::new(),
                             rating: None,
                             loved: false,
@@ -2489,7 +2489,7 @@ mod tests {
                         panic!("expected request");
                     };
                     let params: ListParams = serde_json::from_value(req.params.unwrap()).unwrap();
-                    seen_as_of.push(params.as_of_ms);
+                    seen_as_of.push(params.as_of_at_ms);
                     let id = Id::from_bytes([calls as u8; 16]);
                     let song = SongRow {
                         track_id: TrackId::from(id),
@@ -2503,8 +2503,8 @@ mod tests {
                         year: None,
                         duration_ms: None,
                         play_count: 1,
-                        last_played_at: None,
-                        added_at: None,
+                        last_played_at_ms: None,
+                        added_at_ms: None,
                         copies: Vec::new(),
                         rating: None,
                         loved: false,

@@ -157,7 +157,7 @@ pub enum OutputProblemReason {
 #[serde(rename_all = "camelCase")]
 pub struct OutputProblem {
     /// When it first failed, as Unix milliseconds.
-    pub since: i64,
+    pub began_at_ms: i64,
     /// What it said the last time. Display text only.
     pub detail: String,
     /// Why, where it is one of these.
@@ -971,12 +971,12 @@ mod tests {
             assert_eq!(serde_json::to_value(mode).unwrap(), json!(word));
         }
         let mut problem = OutputProblem {
-            since: 1,
+            began_at_ms: 1,
             detail: "no device is there".to_owned(),
             reason: None,
             source: None,
         };
-        let plain = json!({ "since": 1, "detail": "no device is there" });
+        let plain = json!({ "beganAtMs": 1, "detail": "no device is there" });
         assert_eq!(serde_json::to_value(&problem).unwrap(), plain);
         assert_eq!(
             serde_json::from_value::<OutputProblem>(plain).unwrap(),
@@ -990,7 +990,7 @@ mod tests {
         ] {
             problem.reason = Some(reason);
             let wire = json!({
-                "since": 1,
+                "beganAtMs": 1,
                 "detail": "no device is there",
                 "reason": word,
                 "source": "Evening Radio",

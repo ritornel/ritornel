@@ -3,7 +3,7 @@
 //!
 //! A media token is 32 random bytes, written as 64 hex digits, made for one
 //! session the first time it asks and the same for as long as that session
-//! lasts. It opens `GET` and `HEAD /v1/art/…` and no other route, it is never
+//! lasts. It opens `GET` and `HEAD /v1/images/…` and no other route, it is never
 //! the session token or a ticket, and like those it is in no file, no database
 //! and no log line. It ends with its session.
 //!

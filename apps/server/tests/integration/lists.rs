@@ -336,7 +336,7 @@ async fn a_row_is_found_by_its_id_and_by_the_start_of_its_name(via: Via) {
             text: None,
             filter: None,
             sort: Some(SortKey::Title),
-            as_of_ms: None,
+            as_of_at_ms: None,
             target: AlbumLocateTarget::Album { album: tile.album },
         })
         .await
@@ -350,7 +350,7 @@ async fn a_row_is_found_by_its_id_and_by_the_start_of_its_name(via: Via) {
             text: None,
             filter: None,
             sort: Some(SortKey::Title),
-            as_of_ms: None,
+            as_of_at_ms: None,
             target: AlbumLocateTarget::Album {
                 album: ritornel_client::contract::AlbumRef::ReleaseGroup {
                     id: Id::from_bytes([9; 16]).into(),
@@ -373,7 +373,7 @@ async fn a_row_is_found_by_its_id_and_by_the_start_of_its_name(via: Via) {
             text: None,
             filter: None,
             sort: Some(SortKey::Title),
-            as_of_ms: None,
+            as_of_at_ms: None,
             target: AlbumLocateTarget::Prefix {
                 text: typed.clone(),
             },
@@ -399,7 +399,7 @@ async fn a_row_is_found_by_its_id_and_by_the_start_of_its_name(via: Via) {
                 text: None,
                 filter: None,
                 sort: None,
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: ArtistLocateTarget::Artist {
                     artist_id: artist.artist_id,
                 },
@@ -420,7 +420,7 @@ async fn a_row_is_found_by_its_id_and_by_the_start_of_its_name(via: Via) {
                 text: None,
                 filter: None,
                 sort: None,
-                as_of_ms: None,
+                as_of_at_ms: None,
                 target: TrackLocateTarget::Track {
                     track_id: track.track_id,
                 },
@@ -754,8 +754,8 @@ async fn arts(client: &Client) -> Vec<String> {
 
 fn art(art: &str, size: u32, token: Option<&str>) -> String {
     match token {
-        Some(token) => format!("{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={token}", route::ART),
-        None => format!("{}/{art}/{size}", route::ART),
+        Some(token) => format!("{}/{art}/{size}?{MEDIA_TOKEN_PARAM}={token}", route::IMAGES),
+        None => format!("{}/{art}/{size}", route::IMAGES),
     }
 }
 
@@ -1028,7 +1028,7 @@ async fn neither_the_media_token_nor_a_cover_url_is_in_the_log_at_its_most_verbo
         ] {
             assert!(!written.contains(secret), "{what} was written");
         }
-        for part in [format!("{MEDIA_TOKEN_PARAM}="), "/v1/art".to_owned()] {
+        for part in [format!("{MEDIA_TOKEN_PARAM}="), "/v1/images".to_owned()] {
             assert!(!written.contains(&part), "{part}");
         }
     })

@@ -94,7 +94,7 @@ fn lean_back_counts_a_record_as_its_page_does() {
     // When it was first heard, and how often since, are its page's.
     let (_, more) = of(&history.facts, FactKind::FirstHeard).unwrap();
     let first: Vec<u32> = page
-        .first_played
+        .first_played_date
         .as_deref()
         .unwrap()
         .split('-')

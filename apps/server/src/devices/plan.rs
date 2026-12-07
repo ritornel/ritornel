@@ -428,7 +428,7 @@ fn compute(
         attention.push(DeviceAttentionReason {
             reason: DeviceAttentionCode::LogTooLong,
             level: DeviceAttentionLevel::NeedsYou,
-            since_ms: None,
+            since_at_ms: None,
         });
     }
     let fingerprint = preview_fingerprint(&plan, &target, basis.state, unread);
@@ -584,7 +584,7 @@ fn plan_attention(
     let ask = |reason: DeviceAttentionCode| DeviceAttentionReason {
         reason,
         level: DeviceAttentionLevel::NeedsYou,
-        since_ms: None,
+        since_at_ms: None,
     };
     let mut reasons: Vec<_> = breakers(plan, &inputs.settings.room)
         .into_iter()

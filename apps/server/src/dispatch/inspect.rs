@@ -331,7 +331,7 @@ impl Core {
                 ring_fill_frames: rt.ring_fill_frames,
             });
             let problem = failing.map(|f| OutputProblem {
-                since: f.since_ms,
+                began_at_ms: f.since_ms,
                 detail: f.detail,
                 reason: f.reason,
                 source: f.source,
@@ -411,7 +411,7 @@ impl Core {
             &self.dir.logs(),
             usize::try_from(limit).unwrap_or(DEFAULT_LOG_LIMIT as usize),
             params.min_level,
-            params.since_ms,
+            params.since_at_ms,
         );
         Ok(OpsLogs {
             server_id: self.server_id.into(),

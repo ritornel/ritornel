@@ -49,7 +49,7 @@ pub(super) fn remind(days: Option<u32>) -> String {
 /// By when a player is to be connected for its plays to be sent, and what
 /// happens after. Where it is connected there is nothing to say.
 pub(super) fn connect_by(detail: &DeviceDetail, clock: &Clock) -> Option<(Status, String, String)> {
-    let by = detail.device.connect_by_ms?;
+    let by = detail.device.connect_by_at_ms?;
     if !detail.capabilities.scrobble
         || detail.device.connection.attached
         || !detail.settings.scrobble_plays
@@ -210,7 +210,7 @@ impl DevicesPage {
             let imported = detail
                 .plays
                 .as_ref()
-                .is_some_and(|plays| plays.last_read_ms.is_some());
+                .is_some_and(|plays| plays.last_read_at_ms.is_some());
             return view.child(
                 rows::line(if !import {
                     "Importing plays is off."

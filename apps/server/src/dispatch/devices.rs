@@ -724,7 +724,7 @@ impl Shown<'_> {
             connection: DeviceConnection {
                 attached,
                 host_server_id: host.map(Into::into),
-                since_ms: now.since_ms,
+                since_at_ms: now.since_ms,
                 ejected_at_ms: if attached {
                     None
                 } else {
@@ -748,7 +748,7 @@ impl Shown<'_> {
             to_copy_bytes: plan.map(|(_, summary)| summary.plan.figures.to_copy_bytes),
             counts: plan.map(|(_, summary)| summary.plan.counts),
             last_sync: last,
-            connect_by_ms,
+            connect_by_at_ms: connect_by_ms,
             device_revision: now.revision,
         })
     }
@@ -768,7 +768,7 @@ impl Shown<'_> {
             DeviceAttentionReason {
                 reason,
                 level,
-                since_ms,
+                since_at_ms: since_ms,
             }
         };
         if target.setup == DeviceSetup::Ignored {
@@ -947,8 +947,8 @@ impl Shown<'_> {
                             )
                             .map_err(in_library)?;
                         Some(DeviceClock {
-                            device_ms,
-                            host_ms,
+                            device_at_ms: device_ms,
+                            host_at_ms: host_ms,
                             skew_ms,
                         })
                     }
@@ -1504,7 +1504,7 @@ impl Core {
                 .map(|object| DeviceUnmanagedFile {
                     path: object.path.clone(),
                     bytes: object.bytes,
-                    modified_ms: object.modified_ms,
+                    modified_at_ms: object.modified_ms,
                 })
                 .collect();
             page(files, params.offset, params.limit)

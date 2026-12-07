@@ -506,7 +506,7 @@ pub(super) fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Option<
     let credit_keys: Vec<i64> = found.values().filter_map(|song| song.credit).collect();
     let credits = credits(connection, &credit_keys)?;
 
-    // Plays, shared with `link.totalsSince` ("Queries" in docs/internals/history.md).
+    // Plays: the first listener's ("Queries" in docs/internals/history.md).
     let recordings: Vec<i64> = found.values().map(|song| song.recording).collect();
     let mut plays: HashMap<i64, (u64, Option<i64>)> = HashMap::new();
     let mut said: HashMap<i64, ritornel_store::ratings::Said> = HashMap::new();
@@ -565,8 +565,8 @@ pub(super) fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Option<
                 year: song.year,
                 duration_ms: song.duration_ms,
                 play_count,
-                last_played_at,
-                added_at: song.added_at,
+                last_played_at_ms: last_played_at,
+                added_at_ms: song.added_at,
                 copies: copies.remove(key).unwrap_or_default(),
                 rating: said.rating.and_then(|value| u32::try_from(value).ok()),
                 loved: said.loved,

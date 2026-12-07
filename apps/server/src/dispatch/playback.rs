@@ -373,7 +373,7 @@ impl Core {
                 sample_rate_hz,
                 channels,
                 problem: state.output_failing.as_ref().map(|failing| OutputProblem {
-                    since: failing.since_ms,
+                    began_at_ms: failing.since_ms,
                     detail: failing.detail.clone(),
                     reason: failing.reason,
                     source: failing.source.clone(),
@@ -814,7 +814,7 @@ impl Core {
     }
 
     /// Ensures a satellite has a listener recorded before taking the player
-    /// lock, so player commands never issue a `link.snapshot` RPC while holding
+    /// lock, so player commands never issue a `link.tracks` RPC while holding
     /// `self.player`.
     pub(super) fn ensure_satellite_listener(&self, handles: &StoreHandles) -> Result<(), RpcError> {
         if handles.library.is_some() {
@@ -1021,7 +1021,7 @@ impl Core {
                         text: text.map(str::to_owned),
                         filter: filter.cloned(),
                         sort,
-                        as_of_ms,
+                        as_of_at_ms: as_of_ms,
                         offset: offset as u64,
                         limit: Some(limit as u64),
                         include_sections: None,
@@ -1060,7 +1060,7 @@ impl Core {
                     text: text.map(str::to_owned),
                     filter: filter.cloned(),
                     sort,
-                    as_of_ms,
+                    as_of_at_ms: as_of_ms,
                     target: TrackLocateTarget::Track { track_id },
                 },
             )?;

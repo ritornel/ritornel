@@ -258,7 +258,7 @@ pub(crate) fn scan_progress(job: &Job) -> String {
 /// How a scan that has ended came out, as one line.
 pub(crate) fn scan_ended(job: &Job, clock: &Clock) -> String {
     let at = job
-        .finished_at
+        .finished_at_ms
         .map_or(String::new(), |at| format!(" {}", when(at, clock)));
     match job.state {
         JobState::Failed => format!(
@@ -294,7 +294,7 @@ pub(crate) fn last_auto(folder: &WatchedFolder, clock: &Clock) -> Option<String>
     let run = folder.last_auto.as_ref()?;
     let music = folder.kind == WatchedKind::Music;
     let did = if music { "Rescanned" } else { "Imported" };
-    let at = when(run.finished_at.unwrap_or(run.started_at), clock);
+    let at = when(run.finished_at_ms.unwrap_or(run.started_at_ms), clock);
     Some(match run.state {
         JobState::Failed => format!("{did} on its own {at}, and failed"),
         JobState::Queued | JobState::Running => {
@@ -331,7 +331,7 @@ pub(crate) fn next_import(schedule: &ImportSchedule, clock: &Clock) -> String {
     if let Some(off) = &schedule.off {
         return format!("Only by hand: {off}");
     }
-    match schedule.next {
+    match schedule.next_at_ms {
         Some(next) => when_capital(next, clock),
         None => "Not planned".to_owned(),
     }
@@ -342,7 +342,7 @@ pub(crate) fn last_import(schedule: &ImportSchedule, clock: &Clock) -> String {
     let Some(last) = &schedule.last else {
         return "Never".to_owned();
     };
-    let at = when_capital(last.ended, clock);
+    let at = when_capital(last.ended_at_ms, clock);
     match last.state {
         JobState::Failed => format!(
             "{at}, failed{}",
@@ -374,9 +374,9 @@ pub(crate) fn day_before(date: &str) -> String {
 /// The days a zone holds: "Always", "From 1 Jun 2009", "Up to 31 May
 /// 2009", "1 Jun 2009 to 31 May 2010".
 pub(crate) fn zone_span(period: &TimeZonePeriod, style: Style) -> String {
-    let from = period.from.as_deref().map(|from| day(from, style));
+    let from = period.from_date.as_deref().map(|from| day(from, style));
     let to = period
-        .until
+        .until_date
         .as_deref()
         .map(|until| day(&day_before(until), style));
     match (from, to) {
@@ -506,9 +506,9 @@ mod tests {
             skipped: 0,
             label: None,
             error: None,
-            created_at: 0,
-            started_at: None,
-            finished_at: None,
+            created_at_ms: 0,
+            started_at_ms: None,
+            finished_at_ms: None,
             scan: None,
             sync: None,
         }
@@ -559,7 +559,7 @@ mod tests {
         };
         assert_eq!(scan_found(&one), "1 file, none changed");
         let ended = Job {
-            finished_at: Some(utc(2026, 11, 17, 14, 2)),
+            finished_at_ms: Some(utc(2026, 11, 17, 14, 2)),
             scan: Some(ScanSummary {
                 files: 20,
                 missing: 2,
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(last_import(&ImportSchedule::default(), &clock), "Never");
         let failed = ImportSchedule {
             last: Some(LastImport {
-                ended: utc(2026, 11, 17, 9, 0),
+                ended_at_ms: utc(2026, 11, 17, 9, 0),
                 state: JobState::Failed,
                 failure: Some("Last.fm did not answer".to_owned()),
             }),
@@ -634,7 +634,7 @@ mod tests {
         };
         assert_eq!(next_import(&off, &clock), "Only by hand: no zones");
         let next = ImportSchedule {
-            next: Some(utc(2026, 11, 17, 21, 0)),
+            next_at_ms: Some(utc(2026, 11, 17, 21, 0)),
             ..ImportSchedule::default()
         };
         assert_eq!(next_import(&next, &clock), "Today at 21:00");
@@ -648,7 +648,7 @@ mod tests {
             kind: WatchedKind::Music,
             state: WatchState::Watching,
             detail: None,
-            pending_since: None,
+            pending_since_at_ms: None,
             last_auto: None,
         };
         assert_eq!(watch_state(&folder), "Watching");
@@ -666,14 +666,14 @@ mod tests {
         assert_eq!(last_auto(&folder, &clock), None);
         let run = AutoRun {
             trigger: AutoTrigger::Change,
-            started_at: utc(2026, 11, 17, 13, 40),
-            finished_at: None,
+            started_at_ms: utc(2026, 11, 17, 13, 40),
+            finished_at_ms: None,
             state: JobState::Succeeded,
             job_id: None,
         };
         let rescanned = WatchedFolder {
             last_auto: Some(AutoRun {
-                finished_at: Some(utc(2026, 11, 17, 13, 41)),
+                finished_at_ms: Some(utc(2026, 11, 17, 13, 41)),
                 ..run.clone()
             }),
             ..folder.clone()
@@ -709,8 +709,8 @@ mod tests {
         let style = Style::BRITISH;
         let period = |zone: &str, from: Option<&str>, until: Option<&str>| TimeZonePeriod {
             zone: zone.to_owned(),
-            from: from.map(str::to_owned),
-            until: until.map(str::to_owned),
+            from_date: from.map(str::to_owned),
+            until_date: until.map(str::to_owned),
         };
         assert_eq!(day_before("2009-06-01"), "2009-05-31");
         assert_eq!(

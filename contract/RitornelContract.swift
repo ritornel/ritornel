@@ -203,8 +203,8 @@ public func canFeature(_ feature: Capability, on endpoint: ContractEndpoint) -> 
     }
 }
 
-public let CONTRACT_VERSION = 17
-public let MIN_CONTRACT_VERSION = 17
+public let CONTRACT_VERSION = 18
+public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
 public let MEDIA_TOKEN_PARAM = "token"
@@ -287,9 +287,8 @@ public enum MethodName: String, CaseIterable, Sendable {
     case linkObservation = "link.observation"
     case linkPing = "link.ping"
     case linkRenew = "link.renew"
-    case linkSnapshot = "link.snapshot"
     case linkStatus = "link.status"
-    case linkTotalsSince = "link.totalsSince"
+    case linkTracks = "link.tracks"
     case mediaToken = "media.token"
     case opsConflicts = "ops.conflicts"
     case opsDb = "ops.db"
@@ -353,21 +352,18 @@ public enum LinkAccess: String, CaseIterable, Sendable {
 public enum Capability: String, CaseIterable, Sendable {
     case curationLookup = "curation.lookup"
     case devices = "devices"
-    case eventsLibrary = "events.library"
-    case eventsServers = "events.servers"
     case lastfm = "lastfm"
     case link = "link"
-    case mediaArt = "media.art"
     case playback = "playback"
     case players = "players"
 }
 
 public let ROUTES: [String: String] = [
-    "art": "/v1/art",
     "audio": "/v1/audio",
     "cacheDerivative": "/v1/cache/derivative",
     "descriptor": "/v1/descriptor",
     "health": "/v1/health",
+    "images": "/v1/images",
     "link": "/v1/link",
     "ticket": "/v1/ticket",
     "ws": "/v1/ws",
@@ -376,145 +372,138 @@ public let ROUTES: [String: String] = [
 public let CAPABILITIES: [String: String] = [
     "curationLookup": "curation.lookup",
     "devices": "devices",
-    "eventsLibrary": "events.library",
-    "eventsServers": "events.servers",
     "lastfm": "lastfm",
     "link": "link",
-    "mediaArt": "media.art",
     "playback": "playback",
     "players": "players",
 ]
 
 public let CAPABILITY_INFO: [Capability: CapabilityInfo] = [
-    .curationLookup: .init(since: 17, forwarded: true),
-    .devices: .init(since: 17, forwarded: true),
-    .eventsLibrary: .init(since: 17, forwarded: true),
-    .eventsServers: .init(since: 17, forwarded: false),
-    .lastfm: .init(since: 17, forwarded: true),
-    .link: .init(since: 17, forwarded: false),
-    .mediaArt: .init(since: 17, forwarded: false),
-    .playback: .init(since: 17, forwarded: false),
-    .players: .init(since: 17, forwarded: false),
+    .curationLookup: .init(since: 18, forwarded: true),
+    .devices: .init(since: 18, forwarded: true),
+    .lastfm: .init(since: 18, forwarded: true),
+    .link: .init(since: 18, forwarded: false),
+    .playback: .init(since: 18, forwarded: false),
+    .players: .init(since: 18, forwarded: false),
 ]
 
 public let METHODS: [MethodName: MethodInfo] = [
-    .albumsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .albumsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .albumsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .artistsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .artistsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .artistsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .curationAnswer: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .curationAnswers: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .curationApply: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .curationDiscs: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 17),
-    .curationGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .curationList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .curationLookup: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .curationLookup, onSatellite: .forward, since: 17),
-    .curationPreview: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .devicesActions: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesAddFolder: .init(kind: .command, needs: ["library:write", "folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .refused, since: 17),
-    .devicesEject: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesForget: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesFormats: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesMusic: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesPlays: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesResolve: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesSet: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .devicesUnmanaged: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 17),
-    .eventsSubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .eventsUnsubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .healthDismiss: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historyAlbum: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historyAlbums: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historyArtist: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historyArtists: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historyExport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 17),
-    .historyOnThisDay: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historyRebuild: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historyRecent: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historyRecording: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historySetTimeZones: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .historyTimeZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .imagesFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 17),
-    .imagesImport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 17),
-    .importsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .importsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .importsRun: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .importsStage: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .jobsCancel: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .jobsGet: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .jobsList: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .lastfmReport: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .forward, since: 17),
-    .lastfmSetScrobbling: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 17),
-    .lastfmSignInFinish: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 17),
-    .lastfmSignInStart: .init(kind: .session, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 17),
-    .lastfmSignOut: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 17),
-    .lastfmStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .lastfmSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .forward, since: 17),
-    .libraryCreate: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 17),
-    .libraryEditMetadata: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .libraryScan: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .librarySearch: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .librarySetRating: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .librarySetSettings: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .librarySettings: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .libraryStats: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .linkConfirm: .init(kind: .session, needs: [], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .linkCopies: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .linkEvent: .init(kind: .session, needs: ["library:read", "status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .linkHandoff: .init(kind: .session, needs: ["playback:control"], linkOnly: true, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .linkInvite: .init(kind: .session, needs: ["access:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: true, requiresCapability: nil, onSatellite: .local, since: 17),
-    .linkManage: .init(kind: .command, needs: ["access:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .linkObservation: .init(kind: .command, needs: ["library:read", "status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .linkPing: .init(kind: .session, needs: ["status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .linkRenew: .init(kind: .session, needs: [], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .linkSnapshot: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .linkStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .linkTotalsSince: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .mediaToken: .init(kind: .session, needs: ["library:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .opsConflicts: .init(kind: .query, needs: ["status:read", "library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .opsDb: .init(kind: .query, needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .opsEntity: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .opsIdentityReview: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 17),
-    .opsLogs: .init(kind: .query, needs: ["status:read", "server:manage", "folders:manage"], linkOnly: false, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .opsPlay: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .opsRevisions: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .opsRuntime: .init(kind: .query, needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .opsTable: .init(kind: .query, needs: ["server:manage", "library:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .playbackGet: .init(kind: .query, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .playbackJump: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .playbackMove: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .players, onSatellite: .forward, since: 17),
-    .playbackPause: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .playbackPlay: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .playbackResume: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .playbackSeek: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .playbackSet: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .playbackSetMediaTarget: .init(kind: .session, needs: ["playback:control"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .playbackSkip: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .playbackStop: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .playerLoadTracks: .init(kind: .command, needs: ["playback:control"], linkOnly: true, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .playersList: .init(kind: .query, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .queueEdit: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .queueWindow: .init(kind: .query, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 17),
-    .serverBackup: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .serverHello: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .serverSetSettings: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .serverSettings: .init(kind: .query, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .serverStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .serversList: .init(kind: .query, needs: [], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 17),
-    .sourcesAdd: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 17),
-    .sourcesItems: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 17),
-    .sourcesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .sourcesSetWatching: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 17),
-    .tracksGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .tracksList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .tracksLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 17),
-    .transcodeRun: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 17),
+    .albumsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .albumsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .albumsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .artistsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .artistsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .artistsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .curationAnswer: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .curationAnswers: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .curationApply: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .curationDiscs: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .curationGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .curationList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .curationLookup: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .curationLookup, onSatellite: .forward, since: 18),
+    .curationPreview: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .devicesActions: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesAddFolder: .init(kind: .command, needs: ["library:write", "folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .refused, since: 18),
+    .devicesEject: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesForget: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesFormats: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesMusic: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesPlays: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesResolve: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesSet: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .devicesUnmanaged: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .devices, onSatellite: .forward, since: 18),
+    .eventsSubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .eventsUnsubscribe: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .healthDismiss: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyAlbum: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyAlbums: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyArtist: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyArtists: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyExport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .historyOnThisDay: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyRebuild: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyRecent: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyRecording: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historySetTimeZones: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyStream: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .historyTimeZones: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .imagesFolders: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .imagesImport: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .importsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .importsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .importsRun: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .importsStage: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .jobsCancel: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .jobsGet: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .jobsList: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .lastfmReport: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .forward, since: 18),
+    .lastfmSetScrobbling: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 18),
+    .lastfmSignInFinish: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 18),
+    .lastfmSignInStart: .init(kind: .session, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 18),
+    .lastfmSignOut: .init(kind: .command, needs: ["services:connect"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .refused, since: 18),
+    .lastfmStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .lastfmSync: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .lastfm, onSatellite: .forward, since: 18),
+    .libraryCreate: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .libraryEditMetadata: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .libraryScan: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .librarySearch: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .librarySetRating: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .librarySetSettings: .init(kind: .command, needs: ["library:write"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .librarySettings: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .libraryStats: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .linkConfirm: .init(kind: .session, needs: [], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .linkCopies: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .linkEvent: .init(kind: .session, needs: ["library:read", "status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .linkHandoff: .init(kind: .session, needs: ["playback:control"], linkOnly: true, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .linkInvite: .init(kind: .session, needs: ["access:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: true, requiresCapability: nil, onSatellite: .local, since: 18),
+    .linkManage: .init(kind: .command, needs: ["access:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .linkObservation: .init(kind: .command, needs: ["library:read", "status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .linkPing: .init(kind: .session, needs: ["status:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .linkRenew: .init(kind: .session, needs: [], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .linkStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .linkTracks: .init(kind: .query, needs: ["library:read"], linkOnly: true, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .mediaToken: .init(kind: .session, needs: ["library:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .opsConflicts: .init(kind: .query, needs: ["status:read", "library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .opsDb: .init(kind: .query, needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .opsEntity: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .opsIdentityReview: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .opsLogs: .init(kind: .query, needs: ["status:read", "server:manage", "folders:manage"], linkOnly: false, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .opsPlay: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .opsRevisions: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .opsRuntime: .init(kind: .query, needs: ["status:read", "server:manage"], linkOnly: false, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .opsTable: .init(kind: .query, needs: ["server:manage", "library:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .playbackGet: .init(kind: .query, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .playbackJump: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .playbackMove: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: .players, onSatellite: .forward, since: 18),
+    .playbackPause: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .playbackPlay: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .playbackResume: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .playbackSeek: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .playbackSet: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .playbackSetMediaTarget: .init(kind: .session, needs: ["playback:control"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .playbackSkip: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .playbackStop: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .playerLoadTracks: .init(kind: .command, needs: ["playback:control"], linkOnly: true, linkAccess: .hubToSatellite, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .playersList: .init(kind: .query, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .queueEdit: .init(kind: .command, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .queueWindow: .init(kind: .query, needs: ["playback:control"], linkOnly: false, linkAccess: .bidirectional, playerRouted: true, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 18),
+    .serverBackup: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .serverHello: .init(kind: .session, needs: [], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .serverSetSettings: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .serverSettings: .init(kind: .query, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .serverStatus: .init(kind: .query, needs: ["status:read"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .serversList: .init(kind: .query, needs: [], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .local, since: 18),
+    .sourcesAdd: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .sourcesItems: .init(kind: .query, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .sourcesList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .sourcesSetWatching: .init(kind: .command, needs: ["folders:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
+    .tracksGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .tracksList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .tracksLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
+    .transcodeRun: .init(kind: .command, needs: ["server:manage"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .refused, since: 18),
 ]
 
 public let TOPICS: [String: TopicInfo] = [
@@ -674,13 +663,13 @@ public enum AlbumRef: Codable, Hashable, Sendable {
 }
 
 public struct AlbumsLocateParams: Codable, Hashable, Sendable {
-    public var asOfMs: Int64?
+    public var asOfAtMs: Int64?
     public var filter: Filter?
     public var sort: SortKey?
     public var target: AlbumLocateTarget
     public var text: String?
-    public init(asOfMs: Int64? = nil, filter: Filter? = nil, sort: SortKey? = nil, target: AlbumLocateTarget, text: String? = nil) {
-        self.asOfMs = asOfMs
+    public init(asOfAtMs: Int64? = nil, filter: Filter? = nil, sort: SortKey? = nil, target: AlbumLocateTarget, text: String? = nil) {
+        self.asOfAtMs = asOfAtMs
         self.filter = filter
         self.sort = sort
         self.target = target
@@ -752,13 +741,13 @@ public enum ArtistLocateTarget: Codable, Hashable, Sendable {
 }
 
 public struct ArtistsLocateParams: Codable, Hashable, Sendable {
-    public var asOfMs: Int64?
+    public var asOfAtMs: Int64?
     public var filter: Filter?
     public var sort: SortKey?
     public var target: ArtistLocateTarget
     public var text: String?
-    public init(asOfMs: Int64? = nil, filter: Filter? = nil, sort: SortKey? = nil, target: ArtistLocateTarget, text: String? = nil) {
-        self.asOfMs = asOfMs
+    public init(asOfAtMs: Int64? = nil, filter: Filter? = nil, sort: SortKey? = nil, target: ArtistLocateTarget, text: String? = nil) {
+        self.asOfAtMs = asOfAtMs
         self.filter = filter
         self.sort = sort
         self.target = target
@@ -1762,11 +1751,11 @@ public enum LinkHandoffParams: Codable, Hashable, Sendable {
     }
     case take(Take)
     public struct Load: Codable, Hashable, Sendable {
-        public var attempt: RitornelID<IDKinds.handoff>
+        public var handoffId: RitornelID<IDKinds.handoff>
         public var movement: PlaybackMoveParams
         public var snapshot: ToServer.HandoffSnapshot?
-        public init(attempt: RitornelID<IDKinds.handoff>, movement: PlaybackMoveParams, snapshot: ToServer.HandoffSnapshot? = nil) {
-            self.attempt = attempt
+        public init(handoffId: RitornelID<IDKinds.handoff>, movement: PlaybackMoveParams, snapshot: ToServer.HandoffSnapshot? = nil) {
+            self.handoffId = handoffId
             self.movement = movement
             self.snapshot = snapshot
         }
@@ -1779,7 +1768,7 @@ public enum LinkHandoffParams: Codable, Hashable, Sendable {
         }
     }
     case release(Release)
-    private enum Keys: String, CodingKey { case tag = "step" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
@@ -1977,10 +1966,10 @@ public enum LinkPlayerEvent: Codable, Hashable, Sendable {
 }
 
 public struct LinkRenewParams: Codable, Hashable, Sendable {
-    public var attempt: RitornelID<IDKinds.command>
+    public var commandId: RitornelID<IDKinds.command>
     public var proof: String
-    public init(attempt: RitornelID<IDKinds.command>, proof: String) {
-        self.attempt = attempt
+    public init(commandId: RitornelID<IDKinds.command>, proof: String) {
+        self.commandId = commandId
         self.proof = proof
     }
 }
@@ -2004,23 +1993,12 @@ public struct LinkRequest: Codable, Hashable, Sendable {
     }
 }
 
-public struct LinkSnapshotParams: Codable, Hashable, Sendable {
+public struct LinkTracksParams: Codable, Hashable, Sendable {
     public var releaseId: RitornelID<IDKinds.release>?
     public var trackIds: [RitornelID<IDKinds.track>]?
     public init(releaseId: RitornelID<IDKinds.release>? = nil, trackIds: [RitornelID<IDKinds.track>]? = nil) {
         self.releaseId = releaseId
         self.trackIds = trackIds
-    }
-}
-
-public struct LinkTotalsSinceParams: Codable, Hashable, Sendable {
-    public var cursor: String?
-    public var limit: Int64?
-    public var sinceRevision: Int64?
-    public init(cursor: String? = nil, limit: Int64? = nil, sinceRevision: Int64? = nil) {
-        self.cursor = cursor
-        self.limit = limit
-        self.sinceRevision = sinceRevision
     }
 }
 
@@ -2048,15 +2026,15 @@ public enum ListKind: RawRepresentable, Codable, Hashable, Sendable {
 }
 
 public struct ListParams: Codable, Hashable, Sendable {
-    public var asOfMs: Int64?
+    public var asOfAtMs: Int64?
     public var filter: Filter?
     public var includeSections: Bool?
     public var limit: Int64?
     public var offset: Int64?
     public var sort: SortKey?
     public var text: String?
-    public init(asOfMs: Int64? = nil, filter: Filter? = nil, includeSections: Bool? = nil, limit: Int64? = nil, offset: Int64? = nil, sort: SortKey? = nil, text: String? = nil) {
-        self.asOfMs = asOfMs
+    public init(asOfAtMs: Int64? = nil, filter: Filter? = nil, includeSections: Bool? = nil, limit: Int64? = nil, offset: Int64? = nil, sort: SortKey? = nil, text: String? = nil) {
+        self.asOfAtMs = asOfAtMs
         self.filter = filter
         self.includeSections = includeSections
         self.limit = limit
@@ -2446,12 +2424,12 @@ public struct OpsLogsParams: Codable, Hashable, Sendable {
     public var limit: Int64?
     public var minLevel: LogLevel?
     public var serverId: RitornelID<IDKinds.server>?
-    public var sinceMs: Int64?
-    public init(limit: Int64? = nil, minLevel: LogLevel? = nil, serverId: RitornelID<IDKinds.server>? = nil, sinceMs: Int64? = nil) {
+    public var sinceAtMs: Int64?
+    public init(limit: Int64? = nil, minLevel: LogLevel? = nil, serverId: RitornelID<IDKinds.server>? = nil, sinceAtMs: Int64? = nil) {
         self.limit = limit
         self.minLevel = minLevel
         self.serverId = serverId
-        self.sinceMs = sinceMs
+        self.sinceAtMs = sinceAtMs
     }
 }
 
@@ -2553,14 +2531,14 @@ public enum OutputMode: RawRepresentable, Codable, Hashable, Sendable {
 }
 
 public struct OutputProblem: Codable, Hashable, Sendable {
+    public var beganAtMs: Int64
     public var detail: String
     public var reason: OutputProblemReason?
-    public var since: Int64
     public var source: String?
-    public init(detail: String, reason: OutputProblemReason? = nil, since: Int64, source: String? = nil) {
+    public init(beganAtMs: Int64, detail: String, reason: OutputProblemReason? = nil, source: String? = nil) {
+        self.beganAtMs = beganAtMs
         self.detail = detail
         self.reason = reason
-        self.since = since
         self.source = source
     }
 }
@@ -2719,11 +2697,11 @@ public enum PlayContext: Codable, Hashable, Sendable {
 }
 
 public struct PlayCursor: Codable, Hashable, Sendable {
-    public var at: Int64?
     public var playId: RitornelID<IDKinds.play>
-    public init(at: Int64? = nil, playId: RitornelID<IDKinds.play>) {
-        self.at = at
+    public var playedAtMs: Int64?
+    public init(playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil) {
         self.playId = playId
+        self.playedAtMs = playedAtMs
     }
 }
 
@@ -3904,12 +3882,12 @@ public struct SyncRuleSpec: Codable, Hashable, Sendable {
 }
 
 public struct TimeZonePeriod: Codable, Hashable, Sendable {
-    public var from: String?
-    public var until: String?
+    public var fromDate: String?
+    public var untilDate: String?
     public var zone: String
-    public init(from: String? = nil, until: String? = nil, zone: String) {
-        self.from = from
-        self.until = until
+    public init(fromDate: String? = nil, untilDate: String? = nil, zone: String) {
+        self.fromDate = fromDate
+        self.untilDate = untilDate
         self.zone = zone
     }
 }
@@ -4038,13 +4016,13 @@ public enum TrackLocateTarget: Codable, Hashable, Sendable {
 }
 
 public struct TracksLocateParams: Codable, Hashable, Sendable {
-    public var asOfMs: Int64?
+    public var asOfAtMs: Int64?
     public var filter: Filter?
     public var sort: SortKey?
     public var target: TrackLocateTarget
     public var text: String?
-    public init(asOfMs: Int64? = nil, filter: Filter? = nil, sort: SortKey? = nil, target: TrackLocateTarget, text: String? = nil) {
-        self.asOfMs = asOfMs
+    public init(asOfAtMs: Int64? = nil, filter: Filter? = nil, sort: SortKey? = nil, target: TrackLocateTarget, text: String? = nil) {
+        self.asOfAtMs = asOfAtMs
         self.filter = filter
         self.sort = sort
         self.target = target
@@ -4424,25 +4402,6 @@ public struct AlbumTile: Codable, Hashable, Sendable {
     }
 }
 
-public struct AlbumTotals: Codable, Hashable, Sendable {
-    public var lastPlayedAtMs: Int64?
-    public var lastPlayedDateYmd: Int64?
-    public var listenerId: RitornelID<IDKinds.listener>
-    public var playCount: Int64
-    public var ref: AlbumRef
-    public var rev: Int64
-    public var updatedAtRevision: Int64
-    public init(lastPlayedAtMs: Int64? = nil, lastPlayedDateYmd: Int64? = nil, listenerId: RitornelID<IDKinds.listener>, playCount: Int64, ref: AlbumRef, rev: Int64, updatedAtRevision: Int64) {
-        self.lastPlayedAtMs = lastPlayedAtMs
-        self.lastPlayedDateYmd = lastPlayedDateYmd
-        self.listenerId = listenerId
-        self.playCount = playCount
-        self.ref = ref
-        self.rev = rev
-        self.updatedAtRevision = updatedAtRevision
-    }
-}
-
 public struct AlbumVersion: Codable, Hashable, Sendable {
     public var quality: Quality?
     public var releaseId: RitornelID<IDKinds.release>
@@ -4646,21 +4605,21 @@ public struct AnsweredReply: Codable, Hashable, Sendable {
 }
 
 public struct AppliedRun: Codable, Hashable, Sendable {
-    public var appliedAt: Int64
+    public var appliedAtMs: Int64
     public var importRunId: RitornelID<IDKinds.importrun>
     public var inForce: Bool
     public var newStreams: Int64
     public var reader: String
     public var streams: Int64
-    public var undoneAt: Int64?
-    public init(appliedAt: Int64, importRunId: RitornelID<IDKinds.importrun>, inForce: Bool, newStreams: Int64, reader: String, streams: Int64, undoneAt: Int64? = nil) {
-        self.appliedAt = appliedAt
+    public var undoneAtMs: Int64?
+    public init(appliedAtMs: Int64, importRunId: RitornelID<IDKinds.importrun>, inForce: Bool, newStreams: Int64, reader: String, streams: Int64, undoneAtMs: Int64? = nil) {
+        self.appliedAtMs = appliedAtMs
         self.importRunId = importRunId
         self.inForce = inForce
         self.newStreams = newStreams
         self.reader = reader
         self.streams = streams
-        self.undoneAt = undoneAt
+        self.undoneAtMs = undoneAtMs
     }
 }
 
@@ -4778,15 +4737,15 @@ public struct AudioRuntime: Codable, Hashable, Sendable {
 }
 
 public struct AutoRun: Codable, Hashable, Sendable {
-    public var finishedAt: Int64?
+    public var finishedAtMs: Int64?
     public var jobId: RitornelID<IDKinds.job>?
-    public var startedAt: Int64
+    public var startedAtMs: Int64
     public var state: JobState
     public var trigger: AutoTrigger
-    public init(finishedAt: Int64? = nil, jobId: RitornelID<IDKinds.job>? = nil, startedAt: Int64, state: JobState, trigger: AutoTrigger) {
-        self.finishedAt = finishedAt
+    public init(finishedAtMs: Int64? = nil, jobId: RitornelID<IDKinds.job>? = nil, startedAtMs: Int64, state: JobState, trigger: AutoTrigger) {
+        self.finishedAtMs = finishedAtMs
         self.jobId = jobId
-        self.startedAt = startedAt
+        self.startedAtMs = startedAtMs
         self.state = state
         self.trigger = trigger
     }
@@ -4839,21 +4798,21 @@ public struct BackedUp: Codable, Hashable, Sendable {
 }
 
 public struct BackupFailure: Codable, Hashable, Sendable {
-    public var at: Int64
+    public var failedAtMs: Int64
     public var message: String?
-    public init(at: Int64, message: String? = nil) {
-        self.at = at
+    public init(failedAtMs: Int64, message: String? = nil) {
+        self.failedAtMs = failedAtMs
         self.message = message
     }
 }
 
 public struct BackupMade: Codable, Hashable, Sendable {
-    public var at: Int64
+    public var madeAtMs: Int64
     public var path: String?
     public var present: Bool
     public var reason: BackupReason
-    public init(at: Int64, path: String? = nil, present: Bool, reason: BackupReason) {
-        self.at = at
+    public init(madeAtMs: Int64, path: String? = nil, present: Bool, reason: BackupReason) {
+        self.madeAtMs = madeAtMs
         self.path = path
         self.present = present
         self.reason = reason
@@ -5047,13 +5006,13 @@ public struct DeliveryCount: Codable, Hashable, Sendable {
 }
 
 public struct Descriptor: Codable, Hashable, Sendable {
-    public var artSizes: [Int64]
     public var capabilities: [String]
     public var contractVersion: Int64
     public var hubCapabilities: [String]?
     public var hubContractVersion: Int64?
     public var hubMinContractVersion: Int64?
     public var hubPermissions: [Permission]?
+    public var imageSizes: [Int64]
     public var limits: Limits
     public var lists: [ListSupport]
     public var minContractVersion: Int64
@@ -5065,14 +5024,14 @@ public struct Descriptor: Codable, Hashable, Sendable {
     public var role: ServerRole
     public var serverId: RitornelID<IDKinds.server>
     public var tokenRole: TokenRole?
-    public init(artSizes: [Int64], capabilities: [String], contractVersion: Int64, hubCapabilities: [String]? = nil, hubContractVersion: Int64? = nil, hubMinContractVersion: Int64? = nil, hubPermissions: [Permission]? = nil, limits: Limits, lists: [ListSupport], minContractVersion: Int64, name: String, permissions: [Permission], proof: String? = nil, publicKey: String? = nil, revision: Int64, role: ServerRole, serverId: RitornelID<IDKinds.server>, tokenRole: TokenRole? = nil) {
-        self.artSizes = artSizes
+    public init(capabilities: [String], contractVersion: Int64, hubCapabilities: [String]? = nil, hubContractVersion: Int64? = nil, hubMinContractVersion: Int64? = nil, hubPermissions: [Permission]? = nil, imageSizes: [Int64], limits: Limits, lists: [ListSupport], minContractVersion: Int64, name: String, permissions: [Permission], proof: String? = nil, publicKey: String? = nil, revision: Int64, role: ServerRole, serverId: RitornelID<IDKinds.server>, tokenRole: TokenRole? = nil) {
         self.capabilities = capabilities
         self.contractVersion = contractVersion
         self.hubCapabilities = hubCapabilities
         self.hubContractVersion = hubContractVersion
         self.hubMinContractVersion = hubMinContractVersion
         self.hubPermissions = hubPermissions
+        self.imageSizes = imageSizes
         self.limits = limits
         self.lists = lists
         self.minContractVersion = minContractVersion
@@ -5090,7 +5049,7 @@ public struct Descriptor: Codable, Hashable, Sendable {
 public struct Device: Codable, Hashable, Sendable {
     public var activity: DeviceActivity
     public var attention: DeviceAttention
-    public var connectByMs: Int64?
+    public var connectByAtMs: Int64?
     public var connection: DeviceConnection
     public var counts: DeviceCounts?
     public var deviceId: RitornelID<IDKinds.device>
@@ -5102,10 +5061,10 @@ public struct Device: Codable, Hashable, Sendable {
     public var name: String
     public var setup: DeviceSetup
     public var toCopyBytes: Int64?
-    public init(activity: DeviceActivity, attention: DeviceAttention, connectByMs: Int64? = nil, connection: DeviceConnection, counts: DeviceCounts? = nil, deviceId: RitornelID<IDKinds.device>, deviceRevision: Int64, family: DeviceFamily, icon: DeviceIcon, kind: DeviceKind, lastSync: DeviceLastSync? = nil, name: String, setup: DeviceSetup, toCopyBytes: Int64? = nil) {
+    public init(activity: DeviceActivity, attention: DeviceAttention, connectByAtMs: Int64? = nil, connection: DeviceConnection, counts: DeviceCounts? = nil, deviceId: RitornelID<IDKinds.device>, deviceRevision: Int64, family: DeviceFamily, icon: DeviceIcon, kind: DeviceKind, lastSync: DeviceLastSync? = nil, name: String, setup: DeviceSetup, toCopyBytes: Int64? = nil) {
         self.activity = activity
         self.attention = attention
-        self.connectByMs = connectByMs
+        self.connectByAtMs = connectByAtMs
         self.connection = connection
         self.counts = counts
         self.deviceId = deviceId
@@ -5263,11 +5222,11 @@ public enum DeviceAttentionLevel: RawRepresentable, Codable, Hashable, Sendable 
 public struct DeviceAttentionReason: Codable, Hashable, Sendable {
     public var level: DeviceAttentionLevel
     public var reason: DeviceAttentionCode
-    public var sinceMs: Int64?
-    public init(level: DeviceAttentionLevel, reason: DeviceAttentionCode, sinceMs: Int64? = nil) {
+    public var sinceAtMs: Int64?
+    public init(level: DeviceAttentionLevel, reason: DeviceAttentionCode, sinceAtMs: Int64? = nil) {
         self.level = level
         self.reason = reason
-        self.sinceMs = sinceMs
+        self.sinceAtMs = sinceAtMs
     }
 }
 
@@ -5354,12 +5313,12 @@ public enum DeviceChange: RawRepresentable, Codable, Hashable, Sendable {
 }
 
 public struct DeviceClock: Codable, Hashable, Sendable {
-    public var deviceMs: Int64
-    public var hostMs: Int64
+    public var deviceAtMs: Int64
+    public var hostAtMs: Int64
     public var skewMs: Int64?
-    public init(deviceMs: Int64, hostMs: Int64, skewMs: Int64? = nil) {
-        self.deviceMs = deviceMs
-        self.hostMs = hostMs
+    public init(deviceAtMs: Int64, hostAtMs: Int64, skewMs: Int64? = nil) {
+        self.deviceAtMs = deviceAtMs
+        self.hostAtMs = hostAtMs
         self.skewMs = skewMs
     }
 }
@@ -5394,15 +5353,15 @@ public struct DeviceConnection: Codable, Hashable, Sendable {
     public var hostServerId: RitornelID<IDKinds.server>?
     public var mode: DeviceMode?
     public var problem: DeviceProblem?
-    public var sinceMs: Int64?
+    public var sinceAtMs: Int64?
     public var speed: DeviceSpeed?
-    public init(attached: Bool, ejectedAtMs: Int64? = nil, hostServerId: RitornelID<IDKinds.server>? = nil, mode: DeviceMode? = nil, problem: DeviceProblem? = nil, sinceMs: Int64? = nil, speed: DeviceSpeed? = nil) {
+    public init(attached: Bool, ejectedAtMs: Int64? = nil, hostServerId: RitornelID<IDKinds.server>? = nil, mode: DeviceMode? = nil, problem: DeviceProblem? = nil, sinceAtMs: Int64? = nil, speed: DeviceSpeed? = nil) {
         self.attached = attached
         self.ejectedAtMs = ejectedAtMs
         self.hostServerId = hostServerId
         self.mode = mode
         self.problem = problem
-        self.sinceMs = sinceMs
+        self.sinceAtMs = sinceAtMs
         self.speed = speed
     }
 }
@@ -5449,7 +5408,7 @@ public enum DeviceDelivery: Codable, Hashable, Sendable {
     }
     case notSent(NotSent)
     case unrecognized([String: JSONValue])
-    private enum Keys: String, CodingKey { case tag = "state" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
@@ -5509,7 +5468,7 @@ public struct DeviceDetail: Codable, Hashable, Sendable {
     public var activity: DeviceActivity
     public var attention: DeviceAttention
     public var capabilities: DeviceCapabilities
-    public var connectByMs: Int64?
+    public var connectByAtMs: Int64?
     public var connection: DeviceConnection
     public var counts: DeviceCounts?
     public var deviceId: RitornelID<IDKinds.device>
@@ -5531,11 +5490,11 @@ public struct DeviceDetail: Codable, Hashable, Sendable {
     public var setup: DeviceSetup
     public var start: DeviceStart
     public var toCopyBytes: Int64?
-    public init(activity: DeviceActivity, attention: DeviceAttention, capabilities: DeviceCapabilities, connectByMs: Int64? = nil, connection: DeviceConnection, counts: DeviceCounts? = nil, deviceId: RitornelID<IDKinds.device>, deviceRevision: Int64, facts: DeviceFacts, family: DeviceFamily, icon: DeviceIcon, kind: DeviceKind, lastSync: DeviceLastSync? = nil, name: String, plan: SyncPlan? = nil, plays: DevicePlayCounts? = nil, probe: DeviceProbe? = nil, room: DeviceRoom? = nil, rules: [SyncRule], rulesRevision: Int64, run: SyncRun? = nil, settings: DeviceSettings, setup: DeviceSetup, start: DeviceStart, toCopyBytes: Int64? = nil) {
+    public init(activity: DeviceActivity, attention: DeviceAttention, capabilities: DeviceCapabilities, connectByAtMs: Int64? = nil, connection: DeviceConnection, counts: DeviceCounts? = nil, deviceId: RitornelID<IDKinds.device>, deviceRevision: Int64, facts: DeviceFacts, family: DeviceFamily, icon: DeviceIcon, kind: DeviceKind, lastSync: DeviceLastSync? = nil, name: String, plan: SyncPlan? = nil, plays: DevicePlayCounts? = nil, probe: DeviceProbe? = nil, room: DeviceRoom? = nil, rules: [SyncRule], rulesRevision: Int64, run: SyncRun? = nil, settings: DeviceSettings, setup: DeviceSetup, start: DeviceStart, toCopyBytes: Int64? = nil) {
         self.activity = activity
         self.attention = attention
         self.capabilities = capabilities
-        self.connectByMs = connectByMs
+        self.connectByAtMs = connectByAtMs
         self.connection = connection
         self.counts = counts
         self.deviceId = deviceId
@@ -6029,7 +5988,7 @@ public enum DeviceMusicRow: Codable, Hashable, Sendable {
     }
     case track(Track)
     case unrecognized([String: JSONValue])
-    private enum Keys: String, CodingKey { case tag = "row" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
@@ -6186,18 +6145,18 @@ public struct DevicePlay: Codable, Hashable, Sendable {
     public var atMs: Int64?
     public var delivery: DeviceDelivery
     public var imageId: RitornelID<IDKinds.image>?
-    public var notAfterMs: Int64?
-    public var notBeforeMs: Int64?
+    public var notAfterAtMs: Int64?
+    public var notBeforeAtMs: Int64?
     public var path: String?
     public var title: String?
     public var trackId: RitornelID<IDKinds.track>?
-    public init(artist: String? = nil, atMs: Int64? = nil, delivery: DeviceDelivery, imageId: RitornelID<IDKinds.image>? = nil, notAfterMs: Int64? = nil, notBeforeMs: Int64? = nil, path: String? = nil, title: String? = nil, trackId: RitornelID<IDKinds.track>? = nil) {
+    public init(artist: String? = nil, atMs: Int64? = nil, delivery: DeviceDelivery, imageId: RitornelID<IDKinds.image>? = nil, notAfterAtMs: Int64? = nil, notBeforeAtMs: Int64? = nil, path: String? = nil, title: String? = nil, trackId: RitornelID<IDKinds.track>? = nil) {
         self.artist = artist
         self.atMs = atMs
         self.delivery = delivery
         self.imageId = imageId
-        self.notAfterMs = notAfterMs
-        self.notBeforeMs = notBeforeMs
+        self.notAfterAtMs = notAfterAtMs
+        self.notBeforeAtMs = notBeforeAtMs
         self.path = path
         self.title = title
         self.trackId = trackId
@@ -6207,11 +6166,11 @@ public struct DevicePlay: Codable, Hashable, Sendable {
 public struct DevicePlayCounts: Codable, Hashable, Sendable {
     public var count: Int64
     public var deliveries: [DeviceDeliveryCount]
-    public var lastReadMs: Int64?
-    public init(count: Int64, deliveries: [DeviceDeliveryCount], lastReadMs: Int64? = nil) {
+    public var lastReadAtMs: Int64?
+    public init(count: Int64, deliveries: [DeviceDeliveryCount], lastReadAtMs: Int64? = nil) {
         self.count = count
         self.deliveries = deliveries
-        self.lastReadMs = lastReadMs
+        self.lastReadAtMs = lastReadAtMs
     }
 }
 
@@ -6456,7 +6415,7 @@ public enum DeviceRow: Codable, Hashable, Sendable {
     }
     case track(Track)
     case unrecognized([String: JSONValue])
-    private enum Keys: String, CodingKey { case tag = "row" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
@@ -6720,11 +6679,11 @@ public struct DeviceUnmanaged: Codable, Hashable, Sendable {
 
 public struct DeviceUnmanagedFile: Codable, Hashable, Sendable {
     public var bytes: Int64
-    public var modifiedMs: Int64?
+    public var modifiedAtMs: Int64?
     public var path: String
-    public init(bytes: Int64, modifiedMs: Int64? = nil, path: String) {
+    public init(bytes: Int64, modifiedAtMs: Int64? = nil, path: String) {
         self.bytes = bytes
-        self.modifiedMs = modifiedMs
+        self.modifiedAtMs = modifiedAtMs
         self.path = path
     }
 }
@@ -7275,17 +7234,17 @@ public struct Health: Codable, Hashable, Sendable {
 }
 
 public struct HealthProblem: Codable, Hashable, Sendable {
+    public var beganAtMs: Int64
     public var count: Int64
     public var detail: String?
     public var dismissable: Bool
     public var kind: HealthProblemKind
-    public var since: Int64
-    public init(count: Int64, detail: String? = nil, dismissable: Bool, kind: HealthProblemKind, since: Int64) {
+    public init(beganAtMs: Int64, count: Int64, detail: String? = nil, dismissable: Bool, kind: HealthProblemKind) {
+        self.beganAtMs = beganAtMs
         self.count = count
         self.detail = detail
         self.dismissable = dismissable
         self.kind = kind
-        self.since = since
     }
 }
 
@@ -7343,18 +7302,18 @@ public enum HealthStatus: String, Codable, Hashable, Sendable {
 public struct HeardAlbum: Codable, Hashable, Sendable {
     public var artistKey: String
     public var artistName: String
-    public var firstPlayed: String?
+    public var firstPlayedDate: String?
     public var key: String
-    public var lastPlayed: String?
+    public var lastPlayedDate: String?
     public var name: String
     public var plays: Int64
     public var releaseGroupId: RitornelID<IDKinds.releasegroup>?
-    public init(artistKey: String, artistName: String, firstPlayed: String? = nil, key: String, lastPlayed: String? = nil, name: String, plays: Int64, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil) {
+    public init(artistKey: String, artistName: String, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64, releaseGroupId: RitornelID<IDKinds.releasegroup>? = nil) {
         self.artistKey = artistKey
         self.artistName = artistName
-        self.firstPlayed = firstPlayed
+        self.firstPlayedDate = firstPlayedDate
         self.key = key
-        self.lastPlayed = lastPlayed
+        self.lastPlayedDate = lastPlayedDate
         self.name = name
         self.plays = plays
         self.releaseGroupId = releaseGroupId
@@ -7374,16 +7333,16 @@ public struct HeardAlbums: Codable, Hashable, Sendable {
 
 public struct HeardArtist: Codable, Hashable, Sendable {
     public var artistId: RitornelID<IDKinds.artist>?
-    public var firstPlayed: String?
+    public var firstPlayedDate: String?
     public var key: String
-    public var lastPlayed: String?
+    public var lastPlayedDate: String?
     public var name: String
     public var plays: Int64
-    public init(artistId: RitornelID<IDKinds.artist>? = nil, firstPlayed: String? = nil, key: String, lastPlayed: String? = nil, name: String, plays: Int64) {
+    public init(artistId: RitornelID<IDKinds.artist>? = nil, firstPlayedDate: String? = nil, key: String, lastPlayedDate: String? = nil, name: String, plays: Int64) {
         self.artistId = artistId
-        self.firstPlayed = firstPlayed
+        self.firstPlayedDate = firstPlayedDate
         self.key = key
-        self.lastPlayed = lastPlayed
+        self.lastPlayedDate = lastPlayedDate
         self.name = name
         self.plays = plays
     }
@@ -7428,8 +7387,8 @@ public struct HistoryExported: Codable, Hashable, Sendable {
 }
 
 public struct HistoryOf: Codable, Hashable, Sendable {
-    public var firstPlayed: String?
-    public var lastPlayed: String?
+    public var firstPlayedDate: String?
+    public var lastPlayedDate: String?
     public var lastYear: Int64
     public var libraryRevision: Int64
     public var plays: Int64
@@ -7437,9 +7396,9 @@ public struct HistoryOf: Codable, Hashable, Sendable {
     public var sentence: [Phrase]
     public var span: YearSpan?
     public var years: [YearPlays]
-    public init(firstPlayed: String? = nil, lastPlayed: String? = nil, lastYear: Int64, libraryRevision: Int64, plays: Int64, records: [RecordPlayed], sentence: [Phrase], span: YearSpan? = nil, years: [YearPlays]) {
-        self.firstPlayed = firstPlayed
-        self.lastPlayed = lastPlayed
+    public init(firstPlayedDate: String? = nil, lastPlayedDate: String? = nil, lastYear: Int64, libraryRevision: Int64, plays: Int64, records: [RecordPlayed], sentence: [Phrase], span: YearSpan? = nil, years: [YearPlays]) {
+        self.firstPlayedDate = firstPlayedDate
+        self.lastPlayedDate = lastPlayedDate
         self.lastYear = lastYear
         self.libraryRevision = libraryRevision
         self.plays = plays
@@ -7476,15 +7435,15 @@ public struct HistoryRebuilt: Codable, Hashable, Sendable {
 public struct HistoryStream: Codable, Hashable, Sendable {
     public var artists: [String]
     public var daysLeftOut: Int64
-    public var from: String?
+    public var fromMonth: String?
     public var layers: [StreamLayer]
     public var libraryRevision: Int64
     public var months: Int64
     public var total: [Int64]
-    public init(artists: [String], daysLeftOut: Int64, from: String? = nil, layers: [StreamLayer], libraryRevision: Int64, months: Int64, total: [Int64]) {
+    public init(artists: [String], daysLeftOut: Int64, fromMonth: String? = nil, layers: [StreamLayer], libraryRevision: Int64, months: Int64, total: [Int64]) {
         self.artists = artists
         self.daysLeftOut = daysLeftOut
-        self.from = from
+        self.fromMonth = fromMonth
         self.layers = layers
         self.libraryRevision = libraryRevision
         self.months = months
@@ -7519,8 +7478,8 @@ public struct HubStatus: Codable, Hashable, Sendable {
     public var route: String?
     public var routes: [String]
     public var serverId: RitornelID<IDKinds.server>
-    public var sinceMs: Int64?
-    public init(answers: Bool? = nil, epoch: Int64, libraryId: RitornelID<IDKinds.library>, linkedAtMs: Int64, name: String, problem: String? = nil, route: String? = nil, routes: [String], serverId: RitornelID<IDKinds.server>, sinceMs: Int64? = nil) {
+    public var sinceAtMs: Int64?
+    public init(answers: Bool? = nil, epoch: Int64, libraryId: RitornelID<IDKinds.library>, linkedAtMs: Int64, name: String, problem: String? = nil, route: String? = nil, routes: [String], serverId: RitornelID<IDKinds.server>, sinceAtMs: Int64? = nil) {
         self.answers = answers
         self.epoch = epoch
         self.libraryId = libraryId
@@ -7530,7 +7489,7 @@ public struct HubStatus: Codable, Hashable, Sendable {
         self.route = route
         self.routes = routes
         self.serverId = serverId
-        self.sinceMs = sinceMs
+        self.sinceAtMs = sinceAtMs
     }
 }
 
@@ -7548,11 +7507,11 @@ public struct ImageFolder: Codable, Hashable, Sendable {
 public struct ImageFolders: Codable, Hashable, Sendable {
     public var folders: [ImageFolder]
     public var lastImport: ImagesImported?
-    public var lastImportAt: Int64?
-    public init(folders: [ImageFolder], lastImport: ImagesImported? = nil, lastImportAt: Int64? = nil) {
+    public var lastImportAtMs: Int64?
+    public init(folders: [ImageFolder], lastImport: ImagesImported? = nil, lastImportAtMs: Int64? = nil) {
         self.folders = folders
         self.lastImport = lastImport
-        self.lastImportAt = lastImportAt
+        self.lastImportAtMs = lastImportAtMs
     }
 }
 
@@ -7605,7 +7564,7 @@ public enum ImportProblem: RawRepresentable, Codable, Hashable, Sendable {
 public struct ImportReport: Codable, Hashable, Sendable {
     public var events: Int64
     public var grouperVersion: Int64
-    public var madeAt: Int64
+    public var madeAtMs: Int64
     public var offline: Int64
     public var offlineMilliseconds: Int64
     public var offlineSeconds: Int64
@@ -7621,10 +7580,10 @@ public struct ImportReport: Codable, Hashable, Sendable {
     public var streams: Int64
     public var tiers: [TierJoins]
     public var years: [ImportYear]
-    public init(events: Int64, grouperVersion: Int64, madeAt: Int64, offline: Int64, offlineMilliseconds: Int64, offlineSeconds: Int64, offlineTimestamped: Int64, paused: Int64, playRuleVersion: Int64, problems: [ImportProblem], respelled: Int64, samples: [JoinSample], scrobbles: Int64, scrobblesEchoes: Int64, scrobblesExcluded: Int64, streams: Int64, tiers: [TierJoins], years: [ImportYear]) {
+    public init(events: Int64, grouperVersion: Int64, madeAtMs: Int64, offline: Int64, offlineMilliseconds: Int64, offlineSeconds: Int64, offlineTimestamped: Int64, paused: Int64, playRuleVersion: Int64, problems: [ImportProblem], respelled: Int64, samples: [JoinSample], scrobbles: Int64, scrobblesEchoes: Int64, scrobblesExcluded: Int64, streams: Int64, tiers: [TierJoins], years: [ImportYear]) {
         self.events = events
         self.grouperVersion = grouperVersion
-        self.madeAt = madeAt
+        self.madeAtMs = madeAtMs
         self.offline = offline
         self.offlineMilliseconds = offlineMilliseconds
         self.offlineSeconds = offlineSeconds
@@ -7645,15 +7604,15 @@ public struct ImportReport: Codable, Hashable, Sendable {
 
 public struct ImportRun: Codable, Hashable, Sendable {
     public var applied: AppliedRun?
-    public var expiresAt: Int64
+    public var expiresAtMs: Int64
     public var importRunId: RitornelID<IDKinds.importrun>
     public var pieces: Int64
     public var received: Int64
     public var report: ImportReport?
     public var streams: Int64
-    public init(applied: AppliedRun? = nil, expiresAt: Int64, importRunId: RitornelID<IDKinds.importrun>, pieces: Int64, received: Int64, report: ImportReport? = nil, streams: Int64) {
+    public init(applied: AppliedRun? = nil, expiresAtMs: Int64, importRunId: RitornelID<IDKinds.importrun>, pieces: Int64, received: Int64, report: ImportReport? = nil, streams: Int64) {
         self.applied = applied
-        self.expiresAt = expiresAt
+        self.expiresAtMs = expiresAtMs
         self.importRunId = importRunId
         self.pieces = pieces
         self.received = received
@@ -7671,15 +7630,15 @@ public struct ImportRuns: Codable, Hashable, Sendable {
 
 public struct ImportSchedule: Codable, Hashable, Sendable {
     public var last: LastImport?
-    public var next: Int64?
+    public var nextAtMs: Int64?
     public var off: String?
-    public var onOpenAfter: Int64?
+    public var onOpenAfterAtMs: Int64?
     public var running: Bool
-    public init(last: LastImport? = nil, next: Int64? = nil, off: String? = nil, onOpenAfter: Int64? = nil, running: Bool) {
+    public init(last: LastImport? = nil, nextAtMs: Int64? = nil, off: String? = nil, onOpenAfterAtMs: Int64? = nil, running: Bool) {
         self.last = last
-        self.next = next
+        self.nextAtMs = nextAtMs
         self.off = off
-        self.onOpenAfter = onOpenAfter
+        self.onOpenAfterAtMs = onOpenAfterAtMs
         self.running = running
     }
 }
@@ -7770,18 +7729,18 @@ public struct IndexSchema: Codable, Hashable, Sendable {
 
 public struct InspectedAssignment: Codable, Hashable, Sendable {
     public var current: Bool
-    public var decisionId: Int64
-    public var effectiveFromMs: Int64
-    public var id: Int64
+    public var decisionRowId: Int64
+    public var effectiveFromAtMs: Int64
     public var recordingId: RitornelID<IDKinds.recording>
+    public var rowId: Int64
     public var supersededAtMs: Int64?
     public var trackId: RitornelID<IDKinds.track>?
-    public init(current: Bool, decisionId: Int64, effectiveFromMs: Int64, id: Int64, recordingId: RitornelID<IDKinds.recording>, supersededAtMs: Int64? = nil, trackId: RitornelID<IDKinds.track>? = nil) {
+    public init(current: Bool, decisionRowId: Int64, effectiveFromAtMs: Int64, recordingId: RitornelID<IDKinds.recording>, rowId: Int64, supersededAtMs: Int64? = nil, trackId: RitornelID<IDKinds.track>? = nil) {
         self.current = current
-        self.decisionId = decisionId
-        self.effectiveFromMs = effectiveFromMs
-        self.id = id
+        self.decisionRowId = decisionRowId
+        self.effectiveFromAtMs = effectiveFromAtMs
         self.recordingId = recordingId
+        self.rowId = rowId
         self.supersededAtMs = supersededAtMs
         self.trackId = trackId
     }
@@ -7822,15 +7781,15 @@ public struct InspectedDelivery: Codable, Hashable, Sendable {
     public var attempts: Int64
     public var detail: String?
     public var endpointName: String
-    public var id: Int64
     public var ignoredCode: Int64?
     public var nextAttemptAtMs: Int64?
-    public var observationId: Int64
-    public var sentTimestampS: Int64
+    public var observationRowId: Int64
+    public var rowId: Int64
+    public var sentAtS: Int64
     public var state: String
     public var title: String
     public var updatedAtMs: Int64
-    public init(acceptedArtist: String? = nil, acceptedTitle: String? = nil, album: String? = nil, artist: String, attempts: Int64, detail: String? = nil, endpointName: String, id: Int64, ignoredCode: Int64? = nil, nextAttemptAtMs: Int64? = nil, observationId: Int64, sentTimestampS: Int64, state: String, title: String, updatedAtMs: Int64) {
+    public init(acceptedArtist: String? = nil, acceptedTitle: String? = nil, album: String? = nil, artist: String, attempts: Int64, detail: String? = nil, endpointName: String, ignoredCode: Int64? = nil, nextAttemptAtMs: Int64? = nil, observationRowId: Int64, rowId: Int64, sentAtS: Int64, state: String, title: String, updatedAtMs: Int64) {
         self.acceptedArtist = acceptedArtist
         self.acceptedTitle = acceptedTitle
         self.album = album
@@ -7838,11 +7797,11 @@ public struct InspectedDelivery: Codable, Hashable, Sendable {
         self.attempts = attempts
         self.detail = detail
         self.endpointName = endpointName
-        self.id = id
         self.ignoredCode = ignoredCode
         self.nextAttemptAtMs = nextAttemptAtMs
-        self.observationId = observationId
-        self.sentTimestampS = sentTimestampS
+        self.observationRowId = observationRowId
+        self.rowId = rowId
+        self.sentAtS = sentAtS
         self.state = state
         self.title = title
         self.updatedAtMs = updatedAtMs
@@ -7868,24 +7827,24 @@ public struct InspectedIdentityDecision: Codable, Hashable, Sendable {
     public var actorSessionId: RitornelID<IDKinds.session>?
     public var decidedAtMs: Int64
     public var evidence: JSONValue
-    public var id: Int64
     public var method: String
     public var needsReview: Bool
     public var rationale: String?
     public var resolverVersion: Int64
+    public var rowId: Int64
     public var runnerUpGap: Double?
     public var score: Double?
-    public init(action: String, actorKind: String, actorSessionId: RitornelID<IDKinds.session>? = nil, decidedAtMs: Int64, evidence: JSONValue, id: Int64, method: String, needsReview: Bool, rationale: String? = nil, resolverVersion: Int64, runnerUpGap: Double? = nil, score: Double? = nil) {
+    public init(action: String, actorKind: String, actorSessionId: RitornelID<IDKinds.session>? = nil, decidedAtMs: Int64, evidence: JSONValue, method: String, needsReview: Bool, rationale: String? = nil, resolverVersion: Int64, rowId: Int64, runnerUpGap: Double? = nil, score: Double? = nil) {
         self.action = action
         self.actorKind = actorKind
         self.actorSessionId = actorSessionId
         self.decidedAtMs = decidedAtMs
         self.evidence = evidence
-        self.id = id
         self.method = method
         self.needsReview = needsReview
         self.rationale = rationale
         self.resolverVersion = resolverVersion
+        self.rowId = rowId
         self.runnerUpGap = runnerUpGap
         self.score = score
     }
@@ -7895,36 +7854,36 @@ public struct InspectedIdentityExclusion: Codable, Hashable, Sendable {
     public var actorKind: String
     public var actorSessionId: RitornelID<IDKinds.session>?
     public var createdAtMs: Int64
-    public var id: Int64
     public var reason: String?
     public var recordingId: RitornelID<IDKinds.recording>
-    public init(actorKind: String, actorSessionId: RitornelID<IDKinds.session>? = nil, createdAtMs: Int64, id: Int64, reason: String? = nil, recordingId: RitornelID<IDKinds.recording>) {
+    public var rowId: Int64
+    public init(actorKind: String, actorSessionId: RitornelID<IDKinds.session>? = nil, createdAtMs: Int64, reason: String? = nil, recordingId: RitornelID<IDKinds.recording>, rowId: Int64) {
         self.actorKind = actorKind
         self.actorSessionId = actorSessionId
         self.createdAtMs = createdAtMs
-        self.id = id
         self.reason = reason
         self.recordingId = recordingId
+        self.rowId = rowId
     }
 }
 
 public struct InspectedIngestConflict: Codable, Hashable, Sendable {
     public var endpointKind: String
     public var endpointName: String
-    public var existingObservationId: Int64
-    public var id: Int64
+    public var existingObservationRowId: Int64
     public var payload: JSONValue
-    public var receivedAtUtcMs: Int64
+    public var receivedAtMs: Int64
     public var rev: Int64
+    public var rowId: Int64
     public var sourceKey: String
-    public init(endpointKind: String, endpointName: String, existingObservationId: Int64, id: Int64, payload: JSONValue, receivedAtUtcMs: Int64, rev: Int64, sourceKey: String) {
+    public init(endpointKind: String, endpointName: String, existingObservationRowId: Int64, payload: JSONValue, receivedAtMs: Int64, rev: Int64, rowId: Int64, sourceKey: String) {
         self.endpointKind = endpointKind
         self.endpointName = endpointName
-        self.existingObservationId = existingObservationId
-        self.id = id
+        self.existingObservationRowId = existingObservationRowId
         self.payload = payload
-        self.receivedAtUtcMs = receivedAtUtcMs
+        self.receivedAtMs = receivedAtMs
         self.rev = rev
+        self.rowId = rowId
         self.sourceKey = sourceKey
     }
 }
@@ -7945,35 +7904,35 @@ public struct InspectedMetadataClaim: Codable, Hashable, Sendable {
 public struct InspectedObservation: Codable, Hashable, Sendable {
     public var album: String?
     public var artist: String?
-    public var capturedAtUtcMs: Int64
+    public var capturedAtMs: Int64
     public var clockSkewMs: Int64?
     public var endReason: String?
     public var endpointKind: String
     public var endpointName: String
-    public var id: Int64
     public var joinedBy: String?
     public var kind: String
-    public var msPlayed: Int64?
     public var payload: JSONValue
-    public var receivedAtUtcMs: Int64
+    public var playedMs: Int64?
+    public var receivedAtMs: Int64
     public var role: String
+    public var rowId: Int64
     public var sourceKey: String
     public var title: String?
-    public init(album: String? = nil, artist: String? = nil, capturedAtUtcMs: Int64, clockSkewMs: Int64? = nil, endReason: String? = nil, endpointKind: String, endpointName: String, id: Int64, joinedBy: String? = nil, kind: String, msPlayed: Int64? = nil, payload: JSONValue, receivedAtUtcMs: Int64, role: String, sourceKey: String, title: String? = nil) {
+    public init(album: String? = nil, artist: String? = nil, capturedAtMs: Int64, clockSkewMs: Int64? = nil, endReason: String? = nil, endpointKind: String, endpointName: String, joinedBy: String? = nil, kind: String, payload: JSONValue, playedMs: Int64? = nil, receivedAtMs: Int64, role: String, rowId: Int64, sourceKey: String, title: String? = nil) {
         self.album = album
         self.artist = artist
-        self.capturedAtUtcMs = capturedAtUtcMs
+        self.capturedAtMs = capturedAtMs
         self.clockSkewMs = clockSkewMs
         self.endReason = endReason
         self.endpointKind = endpointKind
         self.endpointName = endpointName
-        self.id = id
         self.joinedBy = joinedBy
         self.kind = kind
-        self.msPlayed = msPlayed
         self.payload = payload
-        self.receivedAtUtcMs = receivedAtUtcMs
+        self.playedMs = playedMs
+        self.receivedAtMs = receivedAtMs
         self.role = role
+        self.rowId = rowId
         self.sourceKey = sourceKey
         self.title = title
     }
@@ -7983,18 +7942,18 @@ public struct InspectedOutboxItem: Codable, Hashable, Sendable {
     public var attempts: Int64
     public var createdAtMs: Int64
     public var dedupeKey: String
-    public var id: Int64
     public var kind: String
     public var lastError: String?
     public var nextAttemptAtMs: Int64
-    public init(attempts: Int64, createdAtMs: Int64, dedupeKey: String, id: Int64, kind: String, lastError: String? = nil, nextAttemptAtMs: Int64) {
+    public var rowId: Int64
+    public init(attempts: Int64, createdAtMs: Int64, dedupeKey: String, kind: String, lastError: String? = nil, nextAttemptAtMs: Int64, rowId: Int64) {
         self.attempts = attempts
         self.createdAtMs = createdAtMs
         self.dedupeKey = dedupeKey
-        self.id = id
         self.kind = kind
         self.lastError = lastError
         self.nextAttemptAtMs = nextAttemptAtMs
+        self.rowId = rowId
     }
 }
 
@@ -8002,17 +7961,17 @@ public struct InspectedPlayCorrection: Codable, Hashable, Sendable {
     public var actorSessionId: RitornelID<IDKinds.session>?
     public var createdAtMs: Int64
     public var note: String?
-    public var observationId: Int64
+    public var observationRowId: Int64
     public var recordingId: RitornelID<IDKinds.recording>?
-    public var targetObservationId: Int64?
+    public var targetObservationRowId: Int64?
     public var verb: String
-    public init(actorSessionId: RitornelID<IDKinds.session>? = nil, createdAtMs: Int64, note: String? = nil, observationId: Int64, recordingId: RitornelID<IDKinds.recording>? = nil, targetObservationId: Int64? = nil, verb: String) {
+    public init(actorSessionId: RitornelID<IDKinds.session>? = nil, createdAtMs: Int64, note: String? = nil, observationRowId: Int64, recordingId: RitornelID<IDKinds.recording>? = nil, targetObservationRowId: Int64? = nil, verb: String) {
         self.actorSessionId = actorSessionId
         self.createdAtMs = createdAtMs
         self.note = note
-        self.observationId = observationId
+        self.observationRowId = observationRowId
         self.recordingId = recordingId
-        self.targetObservationId = targetObservationId
+        self.targetObservationRowId = targetObservationRowId
         self.verb = verb
     }
 }
@@ -8027,8 +7986,8 @@ public struct InspectedSourceItem: Codable, Hashable, Sendable {
     public var identifierClaims: [InspectedIdentifierClaim]
     public var itemKind: String
     public var metadataClaims: [InspectedMetadataClaim]
-    public var missingSinceMs: Int64?
-    public var mtimeMs: Int64?
+    public var missingSinceAtMs: Int64?
+    public var modifiedAtMs: Int64?
     public var relPath: String
     public var retiredAtMs: Int64?
     public var revisions: [InspectedSourceRevision]
@@ -8039,7 +7998,7 @@ public struct InspectedSourceItem: Codable, Hashable, Sendable {
     public var sourceItemId: RitornelID<IDKinds.sourceitem>
     public var sourceKind: String
     public var sourceName: String
-    public init(absPath: String? = nil, assignments: [InspectedAssignment], audioAsset: InspectedAudioAsset? = nil, decisions: [InspectedIdentityDecision], exclusions: [InspectedIdentityExclusion], firstSeenAtMs: Int64, identifierClaims: [InspectedIdentifierClaim], itemKind: String, metadataClaims: [InspectedMetadataClaim], missingSinceMs: Int64? = nil, mtimeMs: Int64? = nil, relPath: String, retiredAtMs: Int64? = nil, revisions: [InspectedSourceRevision], rootName: String? = nil, serverId: RitornelID<IDKinds.server>? = nil, serverName: String? = nil, sizeBytes: Int64? = nil, sourceItemId: RitornelID<IDKinds.sourceitem>, sourceKind: String, sourceName: String) {
+    public init(absPath: String? = nil, assignments: [InspectedAssignment], audioAsset: InspectedAudioAsset? = nil, decisions: [InspectedIdentityDecision], exclusions: [InspectedIdentityExclusion], firstSeenAtMs: Int64, identifierClaims: [InspectedIdentifierClaim], itemKind: String, metadataClaims: [InspectedMetadataClaim], missingSinceAtMs: Int64? = nil, modifiedAtMs: Int64? = nil, relPath: String, retiredAtMs: Int64? = nil, revisions: [InspectedSourceRevision], rootName: String? = nil, serverId: RitornelID<IDKinds.server>? = nil, serverName: String? = nil, sizeBytes: Int64? = nil, sourceItemId: RitornelID<IDKinds.sourceitem>, sourceKind: String, sourceName: String) {
         self.absPath = absPath
         self.assignments = assignments
         self.audioAsset = audioAsset
@@ -8049,8 +8008,8 @@ public struct InspectedSourceItem: Codable, Hashable, Sendable {
         self.identifierClaims = identifierClaims
         self.itemKind = itemKind
         self.metadataClaims = metadataClaims
-        self.missingSinceMs = missingSinceMs
-        self.mtimeMs = mtimeMs
+        self.missingSinceAtMs = missingSinceAtMs
+        self.modifiedAtMs = modifiedAtMs
         self.relPath = relPath
         self.retiredAtMs = retiredAtMs
         self.revisions = revisions
@@ -8079,34 +8038,34 @@ public struct InspectedSourceRevision: Codable, Hashable, Sendable {
 
 public struct Job: Codable, Hashable, Sendable {
     public var bytes: Int64
-    public var createdAt: Int64
+    public var createdAtMs: Int64
     public var done: Int64
     public var error: String?
     public var failed: Int64
-    public var finishedAt: Int64?
+    public var finishedAtMs: Int64?
     public var jobId: RitornelID<IDKinds.job>
     public var kind: String
     public var label: String?
     public var scan: ScanSummary?
     public var skipped: Int64
-    public var startedAt: Int64?
+    public var startedAtMs: Int64?
     public var state: JobState
     public var sync: SyncSummary?
     public var target: JobTarget?
     public var total: Int64?
-    public init(bytes: Int64, createdAt: Int64, done: Int64, error: String? = nil, failed: Int64, finishedAt: Int64? = nil, jobId: RitornelID<IDKinds.job>, kind: String, label: String? = nil, scan: ScanSummary? = nil, skipped: Int64, startedAt: Int64? = nil, state: JobState, sync: SyncSummary? = nil, target: JobTarget? = nil, total: Int64? = nil) {
+    public init(bytes: Int64, createdAtMs: Int64, done: Int64, error: String? = nil, failed: Int64, finishedAtMs: Int64? = nil, jobId: RitornelID<IDKinds.job>, kind: String, label: String? = nil, scan: ScanSummary? = nil, skipped: Int64, startedAtMs: Int64? = nil, state: JobState, sync: SyncSummary? = nil, target: JobTarget? = nil, total: Int64? = nil) {
         self.bytes = bytes
-        self.createdAt = createdAt
+        self.createdAtMs = createdAtMs
         self.done = done
         self.error = error
         self.failed = failed
-        self.finishedAt = finishedAt
+        self.finishedAtMs = finishedAtMs
         self.jobId = jobId
         self.kind = kind
         self.label = label
         self.scan = scan
         self.skipped = skipped
-        self.startedAt = startedAt
+        self.startedAtMs = startedAtMs
         self.state = state
         self.sync = sync
         self.target = target
@@ -8280,16 +8239,16 @@ public struct JobsList: Codable, Hashable, Sendable {
 
 public struct JoinSample: Codable, Hashable, Sendable {
     public var fromStartMs: Int64
-    public var msPlayed: Int64
+    public var playedMs: Int64
     public var scrobbleArtist: String
     public var scrobbleTitle: String
     public var second: Bool
     public var streamArtist: String
     public var streamTitle: String
     public var tier: StreamTier
-    public init(fromStartMs: Int64, msPlayed: Int64, scrobbleArtist: String, scrobbleTitle: String, second: Bool, streamArtist: String, streamTitle: String, tier: StreamTier) {
+    public init(fromStartMs: Int64, playedMs: Int64, scrobbleArtist: String, scrobbleTitle: String, second: Bool, streamArtist: String, streamTitle: String, tier: StreamTier) {
         self.fromStartMs = fromStartMs
-        self.msPlayed = msPlayed
+        self.playedMs = playedMs
         self.scrobbleArtist = scrobbleArtist
         self.scrobbleTitle = scrobbleTitle
         self.second = second
@@ -8300,11 +8259,11 @@ public struct JoinSample: Codable, Hashable, Sendable {
 }
 
 public struct LastImport: Codable, Hashable, Sendable {
-    public var ended: Int64
+    public var endedAtMs: Int64
     public var failure: String?
     public var state: JobState
-    public init(ended: Int64, failure: String? = nil, state: JobState) {
-        self.ended = ended
+    public init(endedAtMs: Int64, failure: String? = nil, state: JobState) {
+        self.endedAtMs = endedAtMs
         self.failure = failure
         self.state = state
     }
@@ -8318,17 +8277,17 @@ public struct LastfmReport: Codable, Hashable, Sendable {
     public var doubtfulPlays: Int64
     public var doubtfulTracks: Int64
     public var echoes: Int64
-    public var first: Int64?
+    public var firstPlayAtMs: Int64?
     public var imported: Int64
     public var joinedToStreams: Int64
-    public var last: Int64?
+    public var lastPlayAtMs: Int64?
     public var loved: Int64
     public var lovedMatched: Int64
     public var matchedPlays: Int64
     public var matchedTracks: Int64
     public var plays: Int64
     public var tracks: Int64
-    public init(absentPlays: Int64, absentTracks: Int64, account: String, doubtful: [DoubtfulTrack], doubtfulPlays: Int64, doubtfulTracks: Int64, echoes: Int64, first: Int64? = nil, imported: Int64, joinedToStreams: Int64, last: Int64? = nil, loved: Int64, lovedMatched: Int64, matchedPlays: Int64, matchedTracks: Int64, plays: Int64, tracks: Int64) {
+    public init(absentPlays: Int64, absentTracks: Int64, account: String, doubtful: [DoubtfulTrack], doubtfulPlays: Int64, doubtfulTracks: Int64, echoes: Int64, firstPlayAtMs: Int64? = nil, imported: Int64, joinedToStreams: Int64, lastPlayAtMs: Int64? = nil, loved: Int64, lovedMatched: Int64, matchedPlays: Int64, matchedTracks: Int64, plays: Int64, tracks: Int64) {
         self.absentPlays = absentPlays
         self.absentTracks = absentTracks
         self.account = account
@@ -8336,10 +8295,10 @@ public struct LastfmReport: Codable, Hashable, Sendable {
         self.doubtfulPlays = doubtfulPlays
         self.doubtfulTracks = doubtfulTracks
         self.echoes = echoes
-        self.first = first
+        self.firstPlayAtMs = firstPlayAtMs
         self.imported = imported
         self.joinedToStreams = joinedToStreams
-        self.last = last
+        self.lastPlayAtMs = lastPlayAtMs
         self.loved = loved
         self.lovedMatched = lovedMatched
         self.matchedPlays = matchedPlays
@@ -8356,20 +8315,20 @@ public struct LastfmStatus: Codable, Hashable, Sendable {
     public var deliveries: [DeliveryCount]
     public var `import`: ImportSchedule
     public var imported: Int64
-    public var scrobblingSince: Int64?
+    public var scrobblingSinceAtMs: Int64?
     public var signInAgain: Bool
-    public var waitingForImportSince: Int64?
+    public var waitingForImportSinceAtMs: Int64?
     public var zonesSet: Bool
-    public init(account: String? = nil, available: Bool, configured: Bool, deliveries: [DeliveryCount], `import`: ImportSchedule, imported: Int64, scrobblingSince: Int64? = nil, signInAgain: Bool, waitingForImportSince: Int64? = nil, zonesSet: Bool) {
+    public init(account: String? = nil, available: Bool, configured: Bool, deliveries: [DeliveryCount], `import`: ImportSchedule, imported: Int64, scrobblingSinceAtMs: Int64? = nil, signInAgain: Bool, waitingForImportSinceAtMs: Int64? = nil, zonesSet: Bool) {
         self.account = account
         self.available = available
         self.configured = configured
         self.deliveries = deliveries
         self.`import` = `import`
         self.imported = imported
-        self.scrobblingSince = scrobblingSince
+        self.scrobblingSinceAtMs = scrobblingSinceAtMs
         self.signInAgain = signInAgain
-        self.waitingForImportSince = waitingForImportSince
+        self.waitingForImportSinceAtMs = waitingForImportSinceAtMs
         self.zonesSet = zonesSet
     }
 }
@@ -8540,18 +8499,18 @@ public struct LibraryStats: Codable, Hashable, Sendable {
     public var groupsWithFirstYear: Int64
     public var groupsWithFirstYearFromTag: Int64
     public var groupsWithKind: Int64
+    public var images: Int64
     public var kinds: [Count]
     public var libraryRevision: Int64
     public var looseTracks: Int64
     public var needsReview: Int64
-    public var pictures: Int64
     public var recordings: Int64
     public var releaseGroups: Int64
     public var releases: Int64
     public var releasesWithCover: Int64
     public var unreadableReasons: [Count]
     public var unresolved: Int64
-    public init(appearances: Int64, artists: Int64, codecs: [Count], decisions: [Count], fileBytes: Int64, files: Int64, filesMissing: Int64, filesRetired: Int64, filesUnreadable: Int64, filesWithMusicbrainzId: Int64, groupsWithFirstYear: Int64, groupsWithFirstYearFromTag: Int64, groupsWithKind: Int64, kinds: [Count], libraryRevision: Int64, looseTracks: Int64, needsReview: Int64, pictures: Int64, recordings: Int64, releaseGroups: Int64, releases: Int64, releasesWithCover: Int64, unreadableReasons: [Count], unresolved: Int64) {
+    public init(appearances: Int64, artists: Int64, codecs: [Count], decisions: [Count], fileBytes: Int64, files: Int64, filesMissing: Int64, filesRetired: Int64, filesUnreadable: Int64, filesWithMusicbrainzId: Int64, groupsWithFirstYear: Int64, groupsWithFirstYearFromTag: Int64, groupsWithKind: Int64, images: Int64, kinds: [Count], libraryRevision: Int64, looseTracks: Int64, needsReview: Int64, recordings: Int64, releaseGroups: Int64, releases: Int64, releasesWithCover: Int64, unreadableReasons: [Count], unresolved: Int64) {
         self.appearances = appearances
         self.artists = artists
         self.codecs = codecs
@@ -8565,11 +8524,11 @@ public struct LibraryStats: Codable, Hashable, Sendable {
         self.groupsWithFirstYear = groupsWithFirstYear
         self.groupsWithFirstYearFromTag = groupsWithFirstYearFromTag
         self.groupsWithKind = groupsWithKind
+        self.images = images
         self.kinds = kinds
         self.libraryRevision = libraryRevision
         self.looseTracks = looseTracks
         self.needsReview = needsReview
-        self.pictures = pictures
         self.recordings = recordings
         self.releaseGroups = releaseGroups
         self.releases = releases
@@ -8693,17 +8652,6 @@ public struct LinkRuntime: Codable, Hashable, Sendable {
     }
 }
 
-public struct LinkSnapshot: Codable, Hashable, Sendable {
-    public var listenerId: RitornelID<IDKinds.listener>?
-    public var release: [FromServer.TrackSummary]?
-    public var tracks: [FromServer.TrackSummary?]
-    public init(listenerId: RitornelID<IDKinds.listener>? = nil, release: [FromServer.TrackSummary]? = nil, tracks: [FromServer.TrackSummary?]) {
-        self.listenerId = listenerId
-        self.release = release
-        self.tracks = tracks
-    }
-}
-
 public struct LinkStatus: Codable, Hashable, Sendable {
     public var awake: Awake
     public var hub: HubStatus?
@@ -8719,16 +8667,14 @@ public struct LinkStatus: Codable, Hashable, Sendable {
     }
 }
 
-public struct LinkTotalsSince: Codable, Hashable, Sendable {
-    public var albums: [AlbumTotals]
-    public var libraryRevision: Int64
-    public var nextCursor: String?
-    public var recordings: [RecordingTotals]
-    public init(albums: [AlbumTotals], libraryRevision: Int64, nextCursor: String? = nil, recordings: [RecordingTotals]) {
-        self.albums = albums
-        self.libraryRevision = libraryRevision
-        self.nextCursor = nextCursor
-        self.recordings = recordings
+public struct LinkTracks: Codable, Hashable, Sendable {
+    public var listenerId: RitornelID<IDKinds.listener>?
+    public var release: [FromServer.TrackSummary]?
+    public var tracks: [FromServer.TrackSummary?]
+    public init(listenerId: RitornelID<IDKinds.listener>? = nil, release: [FromServer.TrackSummary]? = nil, tracks: [FromServer.TrackSummary?]) {
+        self.listenerId = listenerId
+        self.release = release
+        self.tracks = tracks
     }
 }
 
@@ -8801,21 +8747,21 @@ public struct Located: Codable, Hashable, Sendable {
 }
 
 public struct LogEntry: Codable, Hashable, Sendable {
-    public var bootId: String?
+    public var bootId: RitornelID<IDKinds.boot>?
     public var fields: [String: JSONValue]
     public var level: LogLevel
+    public var loggedAtMs: Int64
     public var message: String
     public var target: String?
     public var ts: String
-    public var tsMs: Int64
-    public init(bootId: String? = nil, fields: [String: JSONValue], level: LogLevel, message: String, target: String? = nil, ts: String, tsMs: Int64) {
+    public init(bootId: RitornelID<IDKinds.boot>? = nil, fields: [String: JSONValue], level: LogLevel, loggedAtMs: Int64, message: String, target: String? = nil, ts: String) {
         self.bootId = bootId
         self.fields = fields
         self.level = level
+        self.loggedAtMs = loggedAtMs
         self.message = message
         self.target = target
         self.ts = ts
-        self.tsMs = tsMs
     }
 }
 
@@ -9045,7 +8991,6 @@ public struct Phrase: Codable, Hashable, Sendable {
 }
 
 public struct Play: Codable, Hashable, Sendable {
-    public var at: Int64?
     public var clockBasis: String
     public var counts: Bool
     public var durationMs: Int64?
@@ -9053,14 +8998,14 @@ public struct Play: Codable, Hashable, Sendable {
     public var listens: [PlayedListen]
     public var localDate: String?
     public var localHour: Int64?
-    public var msPlayed: Int64?
     public var outcome: PlayOutcome
     public var playId: RitornelID<IDKinds.play>
+    public var playedAtMs: Int64?
+    public var playedMs: Int64?
     public var track: PlayedTrack
     public var utcOffsetMinutes: Int64?
     public var zone: String?
-    public init(at: Int64? = nil, clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, listens: [PlayedListen], localDate: String? = nil, localHour: Int64? = nil, msPlayed: Int64? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zone: String? = nil) {
-        self.at = at
+    public init(clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, listens: [PlayedListen], localDate: String? = nil, localHour: Int64? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil, playedMs: Int64? = nil, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zone: String? = nil) {
         self.clockBasis = clockBasis
         self.counts = counts
         self.durationMs = durationMs
@@ -9068,9 +9013,10 @@ public struct Play: Codable, Hashable, Sendable {
         self.listens = listens
         self.localDate = localDate
         self.localHour = localHour
-        self.msPlayed = msPlayed
         self.outcome = outcome
         self.playId = playId
+        self.playedAtMs = playedAtMs
+        self.playedMs = playedMs
         self.track = track
         self.utcOffsetMinutes = utcOffsetMinutes
         self.zone = zone
@@ -9111,17 +9057,17 @@ public struct PlayProvenance: Codable, Hashable, Sendable {
     public var countBasis: String
     public var counts: Bool
     public var deliveries: [InspectedDelivery]
-    public var eventAtUtcMs: Int64?
+    public var eventAtMs: Int64?
     public var evidenceClass: String
     public var excluded: Bool
     public var grouperVersion: Int64
     public var listenerId: RitornelID<IDKinds.listener>
     public var listenerName: String
-    public var msPlayed: Int64?
     public var observations: [InspectedObservation]
     public var outcome: String
     public var playId: RitornelID<IDKinds.play>
     public var playRuleVersion: Int64
+    public var playedMs: Int64?
     public var recordingId: RitornelID<IDKinds.recording>?
     public var sourceItemId: RitornelID<IDKinds.sourceitem>?
     public var timeAnchor: String
@@ -9130,7 +9076,7 @@ public struct PlayProvenance: Codable, Hashable, Sendable {
     public var trackId: RitornelID<IDKinds.track>?
     public var zoneBasis: String
     public var zoneName: String?
-    public init(artist: String? = nil, calendarBasis: String, clockBasis: String, corrections: [InspectedPlayCorrection], countBasis: String, counts: Bool, deliveries: [InspectedDelivery], eventAtUtcMs: Int64? = nil, evidenceClass: String, excluded: Bool, grouperVersion: Int64, listenerId: RitornelID<IDKinds.listener>, listenerName: String, msPlayed: Int64? = nil, observations: [InspectedObservation], outcome: String, playId: RitornelID<IDKinds.play>, playRuleVersion: Int64, recordingId: RitornelID<IDKinds.recording>? = nil, sourceItemId: RitornelID<IDKinds.sourceitem>? = nil, timeAnchor: String, title: String? = nil, trackDurationMs: Int64? = nil, trackId: RitornelID<IDKinds.track>? = nil, zoneBasis: String, zoneName: String? = nil) {
+    public init(artist: String? = nil, calendarBasis: String, clockBasis: String, corrections: [InspectedPlayCorrection], countBasis: String, counts: Bool, deliveries: [InspectedDelivery], eventAtMs: Int64? = nil, evidenceClass: String, excluded: Bool, grouperVersion: Int64, listenerId: RitornelID<IDKinds.listener>, listenerName: String, observations: [InspectedObservation], outcome: String, playId: RitornelID<IDKinds.play>, playRuleVersion: Int64, playedMs: Int64? = nil, recordingId: RitornelID<IDKinds.recording>? = nil, sourceItemId: RitornelID<IDKinds.sourceitem>? = nil, timeAnchor: String, title: String? = nil, trackDurationMs: Int64? = nil, trackId: RitornelID<IDKinds.track>? = nil, zoneBasis: String, zoneName: String? = nil) {
         self.artist = artist
         self.calendarBasis = calendarBasis
         self.clockBasis = clockBasis
@@ -9138,17 +9084,17 @@ public struct PlayProvenance: Codable, Hashable, Sendable {
         self.countBasis = countBasis
         self.counts = counts
         self.deliveries = deliveries
-        self.eventAtUtcMs = eventAtUtcMs
+        self.eventAtMs = eventAtMs
         self.evidenceClass = evidenceClass
         self.excluded = excluded
         self.grouperVersion = grouperVersion
         self.listenerId = listenerId
         self.listenerName = listenerName
-        self.msPlayed = msPlayed
         self.observations = observations
         self.outcome = outcome
         self.playId = playId
         self.playRuleVersion = playRuleVersion
+        self.playedMs = playedMs
         self.recordingId = recordingId
         self.sourceItemId = sourceItemId
         self.timeAnchor = timeAnchor
@@ -9183,23 +9129,23 @@ public struct PlayedListen: Codable, Hashable, Sendable {
     public var continues: RitornelID<IDKinds.observation>?
     public var endPositionMs: Int64
     public var endReason: String
-    public var endedAt: Int64
-    public var msPlayed: Int64
+    public var endedAtMs: Int64
     public var observationId: RitornelID<IDKinds.observation>
+    public var playedMs: Int64
     public var startPositionMs: Int64
     public var startReason: String
-    public var startedAt: Int64
+    public var startedAtMs: Int64
     public var zone: String?
-    public init(continues: RitornelID<IDKinds.observation>? = nil, endPositionMs: Int64, endReason: String, endedAt: Int64, msPlayed: Int64, observationId: RitornelID<IDKinds.observation>, startPositionMs: Int64, startReason: String, startedAt: Int64, zone: String? = nil) {
+    public init(continues: RitornelID<IDKinds.observation>? = nil, endPositionMs: Int64, endReason: String, endedAtMs: Int64, observationId: RitornelID<IDKinds.observation>, playedMs: Int64, startPositionMs: Int64, startReason: String, startedAtMs: Int64, zone: String? = nil) {
         self.continues = continues
         self.endPositionMs = endPositionMs
         self.endReason = endReason
-        self.endedAt = endedAt
-        self.msPlayed = msPlayed
+        self.endedAtMs = endedAtMs
         self.observationId = observationId
+        self.playedMs = playedMs
         self.startPositionMs = startPositionMs
         self.startReason = startReason
-        self.startedAt = startedAt
+        self.startedAtMs = startedAtMs
         self.zone = zone
     }
 }
@@ -9229,10 +9175,10 @@ public struct PlayerInfo: Codable, Hashable, Sendable {
     public var playerId: RitornelID<IDKinds.player>
     public var reachable: Bool
     public var serverId: RitornelID<IDKinds.server>
-    public var sinceMs: Int64
+    public var sinceAtMs: Int64
     public var status: PlaybackStatus?
     public var title: String?
-    public init(externalSource: String? = nil, fixedVolume: Bool? = nil, isLocal: Bool, kind: PlayerKind, name: String, output: OutputInfo? = nil, playerId: RitornelID<IDKinds.player>, reachable: Bool, serverId: RitornelID<IDKinds.server>, sinceMs: Int64, status: PlaybackStatus? = nil, title: String? = nil) {
+    public init(externalSource: String? = nil, fixedVolume: Bool? = nil, isLocal: Bool, kind: PlayerKind, name: String, output: OutputInfo? = nil, playerId: RitornelID<IDKinds.player>, reachable: Bool, serverId: RitornelID<IDKinds.server>, sinceAtMs: Int64, status: PlaybackStatus? = nil, title: String? = nil) {
         self.externalSource = externalSource
         self.fixedVolume = fixedVolume
         self.isLocal = isLocal
@@ -9242,7 +9188,7 @@ public struct PlayerInfo: Codable, Hashable, Sendable {
         self.playerId = playerId
         self.reachable = reachable
         self.serverId = serverId
-        self.sinceMs = sinceMs
+        self.sinceAtMs = sinceAtMs
         self.status = status
         self.title = title
     }
@@ -9448,9 +9394,9 @@ public struct ProposalGot: Codable, Hashable, Sendable {
 }
 
 public struct PublicDescriptor: Codable, Hashable, Sendable {
-    public var artSizes: [Int64]
     public var capabilities: [String]
     public var contractVersion: Int64
+    public var imageSizes: [Int64]
     public var limits: Limits
     public var lists: [ListSupport]
     public var minContractVersion: Int64
@@ -9460,10 +9406,10 @@ public struct PublicDescriptor: Codable, Hashable, Sendable {
     public var revision: Int64
     public var role: ServerRole
     public var serverId: RitornelID<IDKinds.server>
-    public init(artSizes: [Int64], capabilities: [String], contractVersion: Int64, limits: Limits, lists: [ListSupport], minContractVersion: Int64, name: String, proof: String? = nil, publicKey: String? = nil, revision: Int64, role: ServerRole, serverId: RitornelID<IDKinds.server>) {
-        self.artSizes = artSizes
+    public init(capabilities: [String], contractVersion: Int64, imageSizes: [Int64], limits: Limits, lists: [ListSupport], minContractVersion: Int64, name: String, proof: String? = nil, publicKey: String? = nil, revision: Int64, role: ServerRole, serverId: RitornelID<IDKinds.server>) {
         self.capabilities = capabilities
         self.contractVersion = contractVersion
+        self.imageSizes = imageSizes
         self.limits = limits
         self.lists = lists
         self.minContractVersion = minContractVersion
@@ -9676,29 +9622,6 @@ public struct RecordingHistory: Codable, Hashable, Sendable {
     public init(facts: [Fact], libraryRevision: Int64) {
         self.facts = facts
         self.libraryRevision = libraryRevision
-    }
-}
-
-public struct RecordingTotals: Codable, Hashable, Sendable {
-    public var lastPlayedAtMs: Int64?
-    public var lastPlayedDateYmd: Int64?
-    public var listenerId: RitornelID<IDKinds.listener>
-    public var lovedSources: Int64
-    public var playCount: Int64
-    public var rating: Int64?
-    public var recordingId: RitornelID<IDKinds.recording>
-    public var rev: Int64
-    public var updatedAtRevision: Int64
-    public init(lastPlayedAtMs: Int64? = nil, lastPlayedDateYmd: Int64? = nil, listenerId: RitornelID<IDKinds.listener>, lovedSources: Int64, playCount: Int64, rating: Int64? = nil, recordingId: RitornelID<IDKinds.recording>, rev: Int64, updatedAtRevision: Int64) {
-        self.lastPlayedAtMs = lastPlayedAtMs
-        self.lastPlayedDateYmd = lastPlayedDateYmd
-        self.listenerId = listenerId
-        self.lovedSources = lovedSources
-        self.playCount = playCount
-        self.rating = rating
-        self.recordingId = recordingId
-        self.rev = rev
-        self.updatedAtRevision = updatedAtRevision
     }
 }
 
@@ -9917,14 +9840,14 @@ public struct ScrobblingSet: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
     public var libraryRevision: Int64?
     public var projected: Bool?
-    public var scrobblingSince: Int64?
+    public var scrobblingSinceAtMs: Int64?
     public var status: ReceiptStatus
-    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, libraryRevision: Int64? = nil, projected: Bool? = nil, scrobblingSince: Int64? = nil, status: ReceiptStatus) {
+    public init(catalogRevision: Int64? = nil, commandId: RitornelID<IDKinds.command>, libraryRevision: Int64? = nil, projected: Bool? = nil, scrobblingSinceAtMs: Int64? = nil, status: ReceiptStatus) {
         self.catalogRevision = catalogRevision
         self.commandId = commandId
         self.libraryRevision = libraryRevision
         self.projected = projected
-        self.scrobblingSince = scrobblingSince
+        self.scrobblingSinceAtMs = scrobblingSinceAtMs
         self.status = status
     }
 }
@@ -10312,14 +10235,14 @@ public struct SocketTicket: Codable, Hashable, Sendable {
 }
 
 public struct SongFound: Codable, Hashable, Sendable {
-    public var addedAt: Int64?
+    public var addedAtMs: Int64?
     public var albumTitle: String?
     public var artistCredit: Credit?
     public var copies: [TrackCopy]
     public var disc: Int64?
     public var durationMs: Int64?
     public var imageId: RitornelID<IDKinds.image>?
-    public var lastPlayedAt: Int64?
+    public var lastPlayedAtMs: Int64?
     public var loved: Bool
     public var playCount: Int64
     public var rating: Int64?
@@ -10329,15 +10252,15 @@ public struct SongFound: Codable, Hashable, Sendable {
     public var track: Int64?
     public var trackId: RitornelID<IDKinds.track>
     public var year: Int64?
-    public init(addedAt: Int64?, albumTitle: String?, artistCredit: Credit?, copies: [TrackCopy], disc: Int64?, durationMs: Int64?, imageId: RitornelID<IDKinds.image>?, lastPlayedAt: Int64?, loved: Bool, playCount: Int64, rating: Int64?, recordingId: RitornelID<IDKinds.recording>, releaseId: RitornelID<IDKinds.release>?, title: String?, track: Int64?, trackId: RitornelID<IDKinds.track>, year: Int64?) {
-        self.addedAt = addedAt
+    public init(addedAtMs: Int64?, albumTitle: String?, artistCredit: Credit?, copies: [TrackCopy], disc: Int64?, durationMs: Int64?, imageId: RitornelID<IDKinds.image>?, lastPlayedAtMs: Int64?, loved: Bool, playCount: Int64, rating: Int64?, recordingId: RitornelID<IDKinds.recording>, releaseId: RitornelID<IDKinds.release>?, title: String?, track: Int64?, trackId: RitornelID<IDKinds.track>, year: Int64?) {
+        self.addedAtMs = addedAtMs
         self.albumTitle = albumTitle
         self.artistCredit = artistCredit
         self.copies = copies
         self.disc = disc
         self.durationMs = durationMs
         self.imageId = imageId
-        self.lastPlayedAt = lastPlayedAt
+        self.lastPlayedAtMs = lastPlayedAtMs
         self.loved = loved
         self.playCount = playCount
         self.rating = rating
@@ -10348,17 +10271,17 @@ public struct SongFound: Codable, Hashable, Sendable {
         self.trackId = trackId
         self.year = year
     }
-    private enum CodingKeys: String, CodingKey { case addedAt, albumTitle, artistCredit, copies, disc, durationMs, imageId, lastPlayedAt, loved, playCount, rating, recordingId, releaseId, title, track, trackId, year }
+    private enum CodingKeys: String, CodingKey { case addedAtMs, albumTitle, artistCredit, copies, disc, durationMs, imageId, lastPlayedAtMs, loved, playCount, rating, recordingId, releaseId, title, track, trackId, year }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.addedAt = try c.decode(Int64?.self, forKey: .addedAt)
+        self.addedAtMs = try c.decode(Int64?.self, forKey: .addedAtMs)
         self.albumTitle = try c.decode(String?.self, forKey: .albumTitle)
         self.artistCredit = try c.decode(Credit?.self, forKey: .artistCredit)
         self.copies = try c.decode([TrackCopy].self, forKey: .copies)
         self.disc = try c.decode(Int64?.self, forKey: .disc)
         self.durationMs = try c.decode(Int64?.self, forKey: .durationMs)
         self.imageId = try c.decode(RitornelID<IDKinds.image>?.self, forKey: .imageId)
-        self.lastPlayedAt = try c.decode(Int64?.self, forKey: .lastPlayedAt)
+        self.lastPlayedAtMs = try c.decode(Int64?.self, forKey: .lastPlayedAtMs)
         self.loved = try c.decode(Bool.self, forKey: .loved)
         self.playCount = try c.decode(Int64.self, forKey: .playCount)
         self.rating = try c.decode(Int64?.self, forKey: .rating)
@@ -10371,14 +10294,14 @@ public struct SongFound: Codable, Hashable, Sendable {
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(self.addedAt, forKey: .addedAt)
+        try c.encode(self.addedAtMs, forKey: .addedAtMs)
         try c.encode(self.albumTitle, forKey: .albumTitle)
         try c.encode(self.artistCredit, forKey: .artistCredit)
         try c.encode(self.copies, forKey: .copies)
         try c.encode(self.disc, forKey: .disc)
         try c.encode(self.durationMs, forKey: .durationMs)
         try c.encode(self.imageId, forKey: .imageId)
-        try c.encode(self.lastPlayedAt, forKey: .lastPlayedAt)
+        try c.encode(self.lastPlayedAtMs, forKey: .lastPlayedAtMs)
         try c.encode(self.loved, forKey: .loved)
         try c.encode(self.playCount, forKey: .playCount)
         try c.encode(self.rating, forKey: .rating)
@@ -10392,13 +10315,13 @@ public struct SongFound: Codable, Hashable, Sendable {
 }
 
 public struct SongRow: Codable, Hashable, Sendable {
-    public var addedAt: Int64?
+    public var addedAtMs: Int64?
     public var albumTitle: String?
     public var artistCredit: Credit?
     public var copies: [TrackCopy]
     public var disc: Int64?
     public var durationMs: Int64?
-    public var lastPlayedAt: Int64?
+    public var lastPlayedAtMs: Int64?
     public var loved: Bool
     public var playCount: Int64
     public var rating: Int64?
@@ -10408,14 +10331,14 @@ public struct SongRow: Codable, Hashable, Sendable {
     public var track: Int64?
     public var trackId: RitornelID<IDKinds.track>
     public var year: Int64?
-    public init(addedAt: Int64?, albumTitle: String?, artistCredit: Credit?, copies: [TrackCopy], disc: Int64?, durationMs: Int64?, lastPlayedAt: Int64?, loved: Bool, playCount: Int64, rating: Int64?, recordingId: RitornelID<IDKinds.recording>, releaseId: RitornelID<IDKinds.release>?, title: String?, track: Int64?, trackId: RitornelID<IDKinds.track>, year: Int64?) {
-        self.addedAt = addedAt
+    public init(addedAtMs: Int64?, albumTitle: String?, artistCredit: Credit?, copies: [TrackCopy], disc: Int64?, durationMs: Int64?, lastPlayedAtMs: Int64?, loved: Bool, playCount: Int64, rating: Int64?, recordingId: RitornelID<IDKinds.recording>, releaseId: RitornelID<IDKinds.release>?, title: String?, track: Int64?, trackId: RitornelID<IDKinds.track>, year: Int64?) {
+        self.addedAtMs = addedAtMs
         self.albumTitle = albumTitle
         self.artistCredit = artistCredit
         self.copies = copies
         self.disc = disc
         self.durationMs = durationMs
-        self.lastPlayedAt = lastPlayedAt
+        self.lastPlayedAtMs = lastPlayedAtMs
         self.loved = loved
         self.playCount = playCount
         self.rating = rating
@@ -10426,16 +10349,16 @@ public struct SongRow: Codable, Hashable, Sendable {
         self.trackId = trackId
         self.year = year
     }
-    private enum CodingKeys: String, CodingKey { case addedAt, albumTitle, artistCredit, copies, disc, durationMs, lastPlayedAt, loved, playCount, rating, recordingId, releaseId, title, track, trackId, year }
+    private enum CodingKeys: String, CodingKey { case addedAtMs, albumTitle, artistCredit, copies, disc, durationMs, lastPlayedAtMs, loved, playCount, rating, recordingId, releaseId, title, track, trackId, year }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.addedAt = try c.decode(Int64?.self, forKey: .addedAt)
+        self.addedAtMs = try c.decode(Int64?.self, forKey: .addedAtMs)
         self.albumTitle = try c.decode(String?.self, forKey: .albumTitle)
         self.artistCredit = try c.decode(Credit?.self, forKey: .artistCredit)
         self.copies = try c.decode([TrackCopy].self, forKey: .copies)
         self.disc = try c.decode(Int64?.self, forKey: .disc)
         self.durationMs = try c.decode(Int64?.self, forKey: .durationMs)
-        self.lastPlayedAt = try c.decode(Int64?.self, forKey: .lastPlayedAt)
+        self.lastPlayedAtMs = try c.decode(Int64?.self, forKey: .lastPlayedAtMs)
         self.loved = try c.decode(Bool.self, forKey: .loved)
         self.playCount = try c.decode(Int64.self, forKey: .playCount)
         self.rating = try c.decode(Int64?.self, forKey: .rating)
@@ -10448,13 +10371,13 @@ public struct SongRow: Codable, Hashable, Sendable {
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(self.addedAt, forKey: .addedAt)
+        try c.encode(self.addedAtMs, forKey: .addedAtMs)
         try c.encode(self.albumTitle, forKey: .albumTitle)
         try c.encode(self.artistCredit, forKey: .artistCredit)
         try c.encode(self.copies, forKey: .copies)
         try c.encode(self.disc, forKey: .disc)
         try c.encode(self.durationMs, forKey: .durationMs)
-        try c.encode(self.lastPlayedAt, forKey: .lastPlayedAt)
+        try c.encode(self.lastPlayedAtMs, forKey: .lastPlayedAtMs)
         try c.encode(self.loved, forKey: .loved)
         try c.encode(self.playCount, forKey: .playCount)
         try c.encode(self.rating, forKey: .rating)
@@ -11207,16 +11130,16 @@ public struct TrackCopy: Codable, Hashable, Sendable {
 public struct TrackDetail: Codable, Hashable, Sendable {
     public var album: String?
     public var artist: String?
-    public var lastPlayed: Int64?
+    public var lastPlayedAtMs: Int64?
     public var loves: [TrackLove]
     public var plays: Int64
     public var recordingId: RitornelID<IDKinds.recording>
     public var title: String?
     public var trackId: RitornelID<IDKinds.track>
-    public init(album: String? = nil, artist: String? = nil, lastPlayed: Int64? = nil, loves: [TrackLove], plays: Int64, recordingId: RitornelID<IDKinds.recording>, title: String? = nil, trackId: RitornelID<IDKinds.track>) {
+    public init(album: String? = nil, artist: String? = nil, lastPlayedAtMs: Int64? = nil, loves: [TrackLove], plays: Int64, recordingId: RitornelID<IDKinds.recording>, title: String? = nil, trackId: RitornelID<IDKinds.track>) {
         self.album = album
         self.artist = artist
-        self.lastPlayed = lastPlayed
+        self.lastPlayedAtMs = lastPlayedAtMs
         self.loves = loves
         self.plays = plays
         self.recordingId = recordingId
@@ -11226,11 +11149,11 @@ public struct TrackDetail: Codable, Hashable, Sendable {
 }
 
 public struct TrackLove: Codable, Hashable, Sendable {
-    public var at: Int64
     public var by: String
-    public init(at: Int64, by: String) {
-        self.at = at
+    public var lovedAtMs: Int64
+    public init(by: String, lovedAtMs: Int64) {
         self.by = by
+        self.lovedAtMs = lovedAtMs
     }
 }
 
@@ -11406,14 +11329,14 @@ public struct WatchedFolder: Codable, Hashable, Sendable {
     public var kind: WatchedKind
     public var lastAuto: AutoRun?
     public var name: String
-    public var pendingSince: Int64?
+    public var pendingSinceAtMs: Int64?
     public var state: WatchState
-    public init(detail: String? = nil, kind: WatchedKind, lastAuto: AutoRun? = nil, name: String, pendingSince: Int64? = nil, state: WatchState) {
+    public init(detail: String? = nil, kind: WatchedKind, lastAuto: AutoRun? = nil, name: String, pendingSinceAtMs: Int64? = nil, state: WatchState) {
         self.detail = detail
         self.kind = kind
         self.lastAuto = lastAuto
         self.name = name
-        self.pendingSince = pendingSince
+        self.pendingSinceAtMs = pendingSinceAtMs
         self.state = state
     }
 }
@@ -11465,11 +11388,11 @@ public struct YearPlays: Codable, Hashable, Sendable {
 }
 
 public struct YearSpan: Codable, Hashable, Sendable {
-    public var from: Int64
-    public var to: Int64
-    public init(from: Int64, to: Int64) {
-        self.from = from
-        self.to = to
+    public var fromYear: Int64
+    public var toYear: Int64
+    public init(fromYear: Int64, toYear: Int64) {
+        self.fromYear = fromYear
+        self.toYear = toYear
     }
 }
 

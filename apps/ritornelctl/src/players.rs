@@ -80,7 +80,7 @@ fn doing(player: &PlayerInfo) -> String {
     } else {
         parts.push(format!(
             "Away since {}",
-            crate::lastfm::utc(player.since_ms)
+            crate::lastfm::utc(player.since_at_ms)
         ));
     }
     if player.fixed_volume {
@@ -139,7 +139,7 @@ mod tests {
             server_id: (Id::from_bytes([2; 16])).into(),
             is_local: false,
             reachable: true,
-            since_ms: 1_794_776_400_000,
+            since_at_ms: 1_794_776_400_000,
             status: Some(PlaybackStatus::Stopped),
             title: None,
             output: None,
@@ -218,7 +218,7 @@ mod tests {
                     sample_rate_hz: 0,
                     channels: 2,
                     problem: Some(OutputProblem {
-                        since: 0,
+                        began_at_ms: 0,
                         detail: "it stopped".to_owned(),
                         reason,
                         source: source.map(str::to_owned),

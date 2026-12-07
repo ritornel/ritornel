@@ -122,7 +122,7 @@ fn render_stats(stats: &LibraryStats) -> String {
                 stats.groups_with_first_year,
             ),
         ),
-        ("Pictures", stats.pictures.to_string()),
+        ("Pictures", stats.images.to_string()),
         (
             "With a cover",
             share(stats.releases_with_cover, stats.releases),
@@ -183,7 +183,7 @@ mod tests {
             kinds: vec![count("album", 100), count("ep", 15)],
             groups_with_first_year: 1_100,
             groups_with_first_year_from_tag: 110,
-            pictures: 1_300,
+            images: 1_300,
             releases_with_cover: 1_100,
         };
         assert_eq!(

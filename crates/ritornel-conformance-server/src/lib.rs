@@ -41,10 +41,10 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use ritornel_client::{Client, Credential};
 use ritornel_contract::{
-    ART_SIZES, CONTRACT_VERSION, ClientKind, ContractRange, EVENT_METHOD, ErrorCode, Event, Frame,
-    HelloParams, Id, InviteLink, LibraryStats, Limits, LinkGranted, LinkPingParams, LinkPinged,
-    LinkRequest, ListSupport, MIN_CONTRACT_VERSION, NONCE_PARAM, PublicDescriptor, RpcError,
-    SecretString, ServerInfo, ServerRole, ServersEvent, Subscriptions, TokenRole, Topic,
+    CONTRACT_VERSION, ClientKind, ContractRange, EVENT_METHOD, ErrorCode, Event, Frame,
+    HelloParams, IMAGE_SIZES, Id, InviteLink, LibraryStats, Limits, LinkGranted, LinkPingParams,
+    LinkPinged, LinkRequest, ListSupport, MIN_CONTRACT_VERSION, NONCE_PARAM, PublicDescriptor,
+    RpcError, SecretString, ServerInfo, ServerRole, ServersEvent, Subscriptions, TokenRole, Topic,
     TopicsParams, capability, descriptor_proof, hex, legacy_contract_version, link_request_proof,
     route,
 };
@@ -143,12 +143,7 @@ impl PeerConfig {
             name: name.to_owned(),
             contract_range,
             legacy_omits_min_version: false,
-            capabilities: vec![
-                capability::EVENTS_SERVERS.to_owned(),
-                capability::EVENTS_LIBRARY.to_owned(),
-                capability::MEDIA_ART.to_owned(),
-                capability::LINK.to_owned(),
-            ],
+            capabilities: vec![capability::LINK.to_owned(), capability::PLAYERS.to_owned()],
             extra_wire_fields: false,
             enforce_hello_floor: true,
         }
@@ -436,7 +431,7 @@ impl PeerCore {
                 max_page_rows: 500,
             },
             lists: ListSupport::all(),
-            art_sizes: ART_SIZES.to_vec(),
+            image_sizes: IMAGE_SIZES.to_vec(),
             public_key: Some(hex::encode(&self.signer.public_key())),
             proof: nonce.map(|bytes| {
                 hex::encode(&self.signer.sign(&descriptor_proof(
@@ -535,7 +530,7 @@ impl PeerCore {
             kinds: Vec::new(),
             groups_with_first_year: 1,
             groups_with_first_year_from_tag: 1,
-            pictures: 0,
+            images: 0,
             releases_with_cover: 0,
         };
         let mut value = serde_json::to_value(stats).unwrap_or(Value::Null);

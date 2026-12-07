@@ -572,7 +572,7 @@ async fn open_named(window: AnyWindowHandle, cx: &mut AsyncApp, target: Target, 
                 offset: 0,
                 limit: Some(50),
                 include_sections: None,
-                as_of_ms: None,
+                as_of_at_ms: None,
             };
             match target {
                 Target::Artist => client

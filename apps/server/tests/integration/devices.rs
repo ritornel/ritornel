@@ -2086,7 +2086,7 @@ async fn a_sync_that_an_earlier_server_left_is_failed_and_stands_in_for_none() {
             .await
             .unwrap()
             .job;
-        assert_eq!((found.state, found.started_at), (JobState::Failed, None));
+        assert_eq!((found.state, found.started_at_ms), (JobState::Failed, None));
         let started = rig.sync(device, |_| {}).await.unwrap();
         assert_ne!(started.job.job_id, left.into());
         assert_eq!(
@@ -2772,11 +2772,11 @@ async fn a_setting_that_changes_as_a_device_is_synced_is_planned_for_once_it_is_
         let found = rig.ready(device).await;
         assert_eq!(found.plan.unwrap().counts.remove.tracks, 3);
         // What it was already is no change, and it does not come again.
-        let since = found.device.connection.since_ms;
+        let since = found.device.connection.since_at_ms;
         let device_revision = found.device.device_revision;
         rig.set(device, |set| set.ignored = Some(false)).await;
         let same = rig.get(device).await;
-        assert!(same.device.connection.attached && same.device.connection.since_ms == since);
+        assert!(same.device.connection.attached && same.device.connection.since_at_ms == since);
         assert_eq!(same.device.activity, DeviceActivity::Idle);
         assert!(same.device.device_revision >= device_revision);
         // What is wanted again is read as if it had just come.
@@ -5282,7 +5282,7 @@ mod scrobbled {
             rig.synced(device, |ask| ask.begin_again = true).await;
             let probe = rig.get(device).await.probe.unwrap();
             assert!(probe.clock.is_some());
-            assert!(rig.get(device).await.device.connect_by_ms.is_none());
+            assert!(rig.get(device).await.device.connect_by_at_ms.is_none());
             let replug = async || {
                 rig.machine.unplug();
                 rig.until(device, "away", |found| !found.device.connection.attached)
@@ -5304,7 +5304,7 @@ mod scrobbled {
                 })
                 .await;
             assert_eq!(delivered.plays.unwrap().count, 1);
-            assert!(delivered.device.connect_by_ms.is_some());
+            assert!(delivered.device.connect_by_at_ms.is_some());
             replug().await;
             assert_eq!(fake.scrobbled().len(), 1);
             // Turned off, what is played after stays here.
@@ -7740,8 +7740,8 @@ async fn zune_mtp_end_to_end_sync_retag_counters_loves_replace_carry_and_forget_
         assert_eq!(plays.total, 2);
         for play in &plays.plays {
             assert_eq!(play.at_ms, None);
-            assert!(play.not_before_ms.is_some());
-            assert!(play.not_after_ms.is_some());
+            assert!(play.not_before_at_ms.is_some());
+            assert!(play.not_after_at_ms.is_some());
             assert_eq!(
                 play.delivery,
                 DeviceDelivery::NotSent {

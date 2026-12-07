@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::{BootId, CommandId, JobId, LibraryId, PlayerId, ServerId};
 use crate::{
     Capability, ListSupport, LogLevel, Method, OnSatellite, Permission, PermissionSet,
     ServersEvent, TokenRole,
 };
-use crate::{CommandId, JobId, LibraryId, PlayerId, ServerId};
 
 /// A server's own record of its role. The library's hub pointer decides
 /// which server is the hub ("Server identity and hub role" in
@@ -168,7 +168,7 @@ pub struct PlayerInfo {
     /// Whether the player can be reached.
     pub reachable: bool,
     /// When this reachability was established, in Unix milliseconds.
-    pub since_ms: i64,
+    pub since_at_ms: i64,
     /// Current status, while reachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -239,10 +239,10 @@ pub struct PublicDescriptor {
     #[serde(default)]
     pub lists: Vec<ListSupport>,
     /// The sizes a cover is served at, in pixels on its longer side: what
-    /// `{size}` in `GET /v1/art/{artId}/{size}` may be. Empty from a server
+    /// `{size}` in `GET /v1/images/{imageId}/{size}` may be. Empty from a server
     /// that serves no covers.
     #[serde(default)]
-    pub art_sizes: Vec<u32>,
+    pub image_sizes: Vec<u32>,
     /// The server's Ed25519 public key, as 64 hex digits: what a client or
     /// a peer pins. Left out by a server that has none to give.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -544,7 +544,7 @@ pub struct HealthReport {
 pub struct HealthProblem {
     pub kind: HealthProblemKind,
     /// When it began, as Unix milliseconds.
-    pub since: i64,
+    pub began_at_ms: i64,
     /// How many listens, scrobbles or imports.
     pub count: u64,
     /// What the newest said went wrong, as the server or the service put
@@ -659,7 +659,7 @@ pub struct BackupStatus {
 #[serde(rename_all = "camelCase")]
 pub struct BackupMade {
     /// When it was taken, as Unix milliseconds.
-    pub at: i64,
+    pub made_at_ms: i64,
     /// Its folder, on the server's own disk. Left out when the session lacks
     /// `folders:manage`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -707,7 +707,7 @@ impl BackupReason {
 #[serde(rename_all = "camelCase")]
 pub struct BackupFailure {
     /// When it failed, as Unix milliseconds.
-    pub at: i64,
+    pub failed_at_ms: i64,
     /// What went wrong, as a person reads it. Left out when the session lacks
     /// `folders:manage`, since OS errors may carry filesystem paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -800,7 +800,7 @@ pub struct WatchedFolder {
     /// milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub pending_since: Option<i64>,
+    pub pending_since_at_ms: Option<i64>,
     /// The last rescan or import the server started on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -861,11 +861,11 @@ pub struct AutoRun {
     /// What started it.
     pub trigger: AutoTrigger,
     /// When it started, or was queued, as Unix milliseconds.
-    pub started_at: i64,
+    pub started_at_ms: i64,
     /// When it ended, once it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub finished_at: Option<i64>,
+    pub finished_at_ms: Option<i64>,
     /// Where it is. An import that found nothing to change succeeded.
     pub state: crate::JobState,
     /// The rescan's job. An import is no job, and has none.
@@ -1014,7 +1014,7 @@ pub struct OpsLogsParams {
     /// millisecond instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub since_ms: Option<i64>,
+    pub since_at_ms: Option<i64>,
 }
 
 /// One structured JSONL log entry returned by `ops.logs`.
@@ -1025,13 +1025,14 @@ pub struct LogEntry {
     /// Entry timestamp as UTC ISO-8601 (`2026-11-15T22:33:02.123Z`).
     pub ts: String,
     /// Entry timestamp as Unix milliseconds.
-    pub ts_ms: i64,
+    pub logged_at_ms: i64,
     /// Severity level.
     pub level: LogLevel,
-    /// Server run boot ID, when present on the line.
+    /// The boot ID of the server run that wrote the line, when present and
+    /// readable as one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub boot_id: Option<String>,
+    pub boot_id: Option<BootId>,
     /// Rust logging target, when present on the line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -1084,7 +1085,7 @@ mod tests {
             server_id: (Id::from_bytes([0x11; 16])).into(),
             is_local: false,
             reachable: true,
-            since_ms: 1,
+            since_at_ms: 1,
             status: None,
             title: None,
             output: None,
@@ -1098,7 +1099,7 @@ mod tests {
             "serverId": "server_11111111111111111111111111111111",
             "isLocal": false,
             "reachable": true,
-            "sinceMs": 1,
+            "sinceAtMs": 1,
         });
         assert_eq!(serde_json::to_value(&player).unwrap(), wire);
         assert_eq!(
@@ -1125,13 +1126,13 @@ mod tests {
             revision: 1,
             contract_version: 14,
             min_contract_version: 14,
-            capabilities: vec![capability::EVENTS_SERVERS.to_owned()],
+            capabilities: vec![capability::LINK.to_owned()],
             limits: Limits {
                 max_message_bytes: 1_048_576,
                 max_page_rows: 500,
             },
             lists: Vec::new(),
-            art_sizes: vec![64, 128],
+            image_sizes: vec![64, 128],
             public_key: None,
             proof: None,
         }
@@ -1193,13 +1194,13 @@ mod tests {
             "revision": 1,
             "contractVersion": 14,
             "minContractVersion": 14,
-            "capabilities": ["events.servers"],
+            "capabilities": ["link"],
             "limits": {
                 "maxMessageBytes": 1_048_576,
                 "maxPageRows": 500,
             },
             "lists": [],
-            "artSizes": [64, 128],
+            "imageSizes": [64, 128],
             "permissions": [
                 "library:read",
                 "library:write",
@@ -1222,7 +1223,7 @@ mod tests {
             serde_json::from_value::<PublicDescriptor>(wire).unwrap(),
             public()
         );
-        assert!(public().has(capability::EVENTS_SERVERS));
+        assert!(public().has(capability::LINK));
         assert!(!public().has("albums.collapse"));
     }
 
@@ -1234,14 +1235,14 @@ mod tests {
             "role": "unassigned",
             "contractVersion": 14,
             "minContractVersion": 14,
-            "capabilities": ["events.servers", "from.the.future"],
+            "capabilities": ["link", "from.the.future"],
             "limits": {
                 "maxMessageBytes": 1_048_576,
                 "maxPageRows": 500,
                 "maxIds": 1000,
             },
             "lists": [],
-            "artSizes": [64, 128],
+            "imageSizes": [64, 128],
             "libraryRevision": 4711,
         });
         let read = serde_json::from_value::<PublicDescriptor>(newer).unwrap();
@@ -1271,7 +1272,7 @@ mod tests {
     fn descriptor_can_and_can_feature_gate_hub_and_satellite_calls() {
         use crate::methods::{
             AlbumsList, CurationLookup, LastfmReportCall, LastfmSignInStart, LastfmStatusCall,
-            LibraryStats, LinkHandoff, LinkInvite, LinkSnapshotCall, PlaybackGet, ServerStatus,
+            LibraryStats, LinkHandoff, LinkInvite, LinkTracksCall, PlaybackGet, ServerStatus,
             SourcesAdd,
         };
 
@@ -1305,8 +1306,8 @@ mod tests {
         assert!(!sat.can::<LastfmReportCall>()); // hub lacks LASTFM capability.
         assert!(!sat.can::<SourcesAdd>()); // Refused on satellite.
         assert!(!sat.can::<LinkInvite>()); // requires_hub.
-        assert!(!sat.can::<LinkSnapshotCall>()); // link_only.
-        assert!(!sat.can_for_session::<LinkSnapshotCall>(true)); // satellite-to-hub only.
+        assert!(!sat.can::<LinkTracksCall>()); // link_only.
+        assert!(!sat.can_for_session::<LinkTracksCall>(true)); // satellite-to-hub only.
         assert!(!sat.can::<LinkHandoff>()); // link_only + HubToSatellite.
         assert!(sat.can_for_session::<LinkHandoff>(true));
         let mut headless_sat = sat.clone();
@@ -1341,7 +1342,7 @@ mod tests {
         assert!(!hub.can::<PlaybackGet>()); // headless hub has no local playback.
         assert!(hub.can_for_session::<PlaybackGet>(true)); // Play On link routing uses `players`.
         assert!(!hub.can_for_session::<ServerStatus>(true)); // not in hub link allowlist.
-        assert!(hub.can_for_session::<LinkSnapshotCall>(true));
+        assert!(hub.can_for_session::<LinkTracksCall>(true));
         assert!(!hub.can_for_session::<LinkHandoff>(true));
         assert!(hub.can::<LastfmStatusCall>());
         assert!(!hub.can::<LastfmSignInStart>());
@@ -1360,13 +1361,13 @@ mod tests {
         };
         assert!(!unassigned.can::<LinkInvite>());
         assert!(!unassigned.can::<PlaybackGet>());
-        assert!(!unassigned.can_for_session::<LinkSnapshotCall>(true));
+        assert!(!unassigned.can_for_session::<LinkTracksCall>(true));
 
         // Unknown/disconnected hub blocks forwarded calls and forwarded features.
         sat.hub_contract_version = None;
         assert!(!sat.can::<LibraryStats>());
         assert!(!sat.can::<AlbumsList>());
-        assert!(!sat.can_feature(Capability::EventsLibrary));
+        assert!(!sat.can_feature(Capability::Devices));
         assert!(!sat.can_feature(Capability::CurationLookup));
 
         // Monotonic revision check: older `servers` events cannot clobber newer state.

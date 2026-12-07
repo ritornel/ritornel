@@ -126,7 +126,7 @@ async fn startup_fails_a_portable_sync_job_left_by_a_previous_build() {
             .await
             .unwrap()
             .job;
-        assert_eq!((job.state, job.started_at), (JobState::Failed, None));
+        assert_eq!((job.state, job.started_at_ms), (JobState::Failed, None));
         assert_eq!(
             job.error.as_deref(),
             Some("this server was built without portable sync")

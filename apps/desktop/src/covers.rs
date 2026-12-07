@@ -298,7 +298,7 @@ pub(crate) fn start(
     let counts = Arc::new(std::sync::Mutex::new(LoaderCounts::default()));
     let loader = Loader {
         art: Arc::clone(&net.art),
-        sizes: net.art_sizes.clone(),
+        sizes: net.image_sizes.clone(),
         wanted,
         arrive,
         decode: decode_semaphore(),
@@ -1267,7 +1267,7 @@ impl ImageCache {
             return;
         };
         let http = Arc::clone(&net.art);
-        let sizes = net.art_sizes.clone();
+        let sizes = net.image_sizes.clone();
         let read = net
             .rt()
             .spawn(async move { fetch_square(&http, &sizes, art, px).await });

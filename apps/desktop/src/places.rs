@@ -128,7 +128,7 @@ pub(crate) enum Trouble {
 impl Trouble {
     /// What a problem with a place's output comes to.
     fn of(problem: &OutputProblem) -> Self {
-        let since_ms = problem.since;
+        let since_ms = problem.began_at_ms;
         match problem.reason {
             Some(OutputProblemReason::TakenOver) => Self::TakenOver {
                 since_ms,
@@ -255,7 +255,7 @@ pub(crate) fn since(ms: i64, clock: &Clock) -> String {
 pub(crate) fn trouble(row: &PlayerInfo, state: Option<&PlaybackState>) -> Option<Trouble> {
     if !row.reachable {
         return Some(Trouble::Away {
-            since_ms: row.since_ms,
+            since_ms: row.since_at_ms,
             kind: row.kind,
         });
     }
@@ -333,7 +333,7 @@ pub(crate) fn order(places: &[PlayerInfo]) -> Vec<Id> {
 /// What a row says under its name: what is true now.
 pub(crate) fn line(row: &PlayerInfo, clock: &Clock) -> String {
     if !row.reachable {
-        return format!("Away since {}", since(row.since_ms, clock));
+        return format!("Away since {}", since(row.since_at_ms, clock));
     }
     let trouble = trouble(row, None);
     // What took it over says more while it still plays there.
@@ -605,7 +605,7 @@ impl Places {
     /// Whether a satellite's hub is away: it lists only this computer then.
     fn hub_away(&self) -> Option<i64> {
         let hub = self.net.as_ref()?.hub.as_ref()?;
-        (hub.answers == Some(false)).then(|| hub.since_ms.unwrap_or_else(crate::away::now_ms))
+        (hub.answers == Some(false)).then(|| hub.since_at_ms.unwrap_or_else(crate::away::now_ms))
     }
 
     /// The row the picker marks as chosen.
@@ -696,7 +696,7 @@ impl Places {
         {
             if row.reachable {
                 row.reachable = false;
-                row.since_ms = since_ms;
+                row.since_at_ms = since_ms;
                 row.status = None;
                 row.title = None;
             }
@@ -755,7 +755,7 @@ impl Places {
         let away = self
             .chosen(cx)
             .filter(|row| !row.reachable)
-            .map(|row| (row.player_id, row.since_ms, row.name.clone(), row.kind));
+            .map(|row| (row.player_id, row.since_at_ms, row.name.clone(), row.kind));
         let out = away.is_some();
         self.player.update(cx, |player, cx| {
             if player.out_of_reach != out {
@@ -1041,7 +1041,7 @@ pub(crate) mod tests {
             server_id: id.into(),
             is_local: local,
             reachable,
-            since_ms: 1_794_776_400_000,
+            since_at_ms: 1_794_776_400_000,
             status: reachable.then_some(PlaybackStatus::Stopped),
             title: None,
             output: None,
@@ -1159,7 +1159,7 @@ pub(crate) mod tests {
             "Away since 9:00 PM"
         );
         let mut yesterday = place(DESK, "Desk", false, false);
-        yesterday.since_ms -= 86_400_000;
+        yesterday.since_at_ms -= 86_400_000;
         assert_eq!(line(&yesterday, &clock), "Away since yesterday at 9:00 PM");
     }
 
@@ -1274,7 +1274,7 @@ pub(crate) mod tests {
         assert!(!away.adjustable());
         let mut broken = state(0.4);
         broken.output.problem = Some(OutputProblem {
-            since: 1_794_776_400_000,
+            began_at_ms: 1_794_776_400_000,
             detail: "no device is there".to_owned(),
             reason: None,
             source: None,
@@ -1328,7 +1328,7 @@ pub(crate) mod tests {
         source: Option<&str>,
     ) -> OutputProblem {
         OutputProblem {
-            since: 1_794_776_400_000,
+            began_at_ms: 1_794_776_400_000,
             detail: detail.to_owned(),
             reason,
             source: source.map(str::to_owned),
@@ -2354,7 +2354,7 @@ pub(crate) mod tests {
         rig.player.update(cx, |player, _| {
             if let Some(state) = &mut player.state {
                 state.output.problem = Some(OutputProblem {
-                    since: 1_794_776_400_000,
+                    began_at_ms: 1_794_776_400_000,
                     detail: "no device is there".to_owned(),
                     reason: None,
                     source: None,

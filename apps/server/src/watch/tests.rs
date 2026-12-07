@@ -339,7 +339,10 @@ fn a_clock_set_back_while_changes_settle_does_not_hold_the_rescan_up() {
     rig.changed(&[rig.music().join("Tin Weather/03.flac")]);
     rig.look();
     assert_eq!(rig.jobs().len(), 1);
-    assert_eq!(rig.status()["folders"][0]["pendingSince"], T0 + 10 * SECOND);
+    assert_eq!(
+        rig.status()["folders"][0]["pendingSinceAtMs"],
+        T0 + 10 * SECOND
+    );
     // The wall clock goes back an hour, and the folder stays quiet for as
     // long as a rescan waits, by the clock that does not go back.
     rig.set_back(HOUR);
@@ -369,7 +372,10 @@ fn a_new_file_is_picked_up_once_the_folder_is_quiet() {
     rig.at(T0 + 13 * SECOND);
     rig.look();
     assert_eq!(rig.jobs().len(), 1);
-    assert_eq!(rig.status()["folders"][0]["pendingSince"], T0 + 10 * SECOND);
+    assert_eq!(
+        rig.status()["folders"][0]["pendingSinceAtMs"],
+        T0 + 10 * SECOND
+    );
 
     rig.at(T0 + 14 * SECOND);
     rig.look();
@@ -392,7 +398,7 @@ fn a_new_file_is_picked_up_once_the_folder_is_quiet() {
         (&music["name"], &music["kind"], &music["state"]),
         (&json!("music"), &json!("music"), &json!("watching"))
     );
-    assert_eq!(music.get("pendingSince"), None);
+    assert_eq!(music.get("pendingSinceAtMs"), None);
     assert_eq!(music["lastAuto"]["trigger"], "change");
     assert_eq!(music["lastAuto"]["state"], "succeeded");
 }
@@ -932,13 +938,16 @@ fn a_picture_import_runs_apart_and_changes_meanwhile_wait_for_it() {
     rig.at(T0 + 30 * SECOND);
     rig.look_only();
     assert_eq!(rig.jobs().len(), 2, "the music root is rescanned");
-    assert_eq!(rig.status()["folders"][1]["pendingSince"], T0 + 21 * SECOND);
+    assert_eq!(
+        rig.status()["folders"][1]["pendingSinceAtMs"],
+        T0 + 21 * SECOND
+    );
     assert_eq!(rig.import(), 1, "one import, asked once");
     // Once it ends, what waited is imported in turn.
     rig.at(T0 + 31 * SECOND);
     rig.look_only();
     assert_eq!(rig.import(), 1);
-    assert_eq!(rig.status()["folders"][1].get("pendingSince"), None);
+    assert_eq!(rig.status()["folders"][1].get("pendingSinceAtMs"), None);
 }
 
 #[test]

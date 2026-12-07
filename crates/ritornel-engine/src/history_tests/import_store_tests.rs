@@ -1691,7 +1691,7 @@ fn an_apply_reports_what_it_did_as_the_dry_run_would_and_a_second_reports_nothin
     let mut report = report.expect("an apply that writes reports what it did");
     // Worked out as the dry run is, from the library as the write saw it,
     // which nothing changed in between.
-    (before.made_at, report.made_at) = (0, 0);
+    (before.made_at_ms, report.made_at_ms) = (0, 0);
     assert_eq!(report, before);
     let (_, again) = rig
         .library

@@ -815,7 +815,7 @@ mod tests {
                         "role": "hub",
                         "isThisServer": false,
                         "reachable": true,
-                        "sinceMs": null,
+                        "sinceAtMs": null,
                         "contractVersion": 14,
                         "minContractVersion": 14,
                         "capabilities": [],

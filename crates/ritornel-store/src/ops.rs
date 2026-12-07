@@ -639,7 +639,7 @@ impl ServerStore {
             )?
             .into_iter()
             .map(|row| InspectedOutboxItem {
-                id: row.id,
+                row_id: row.id,
                 kind: "history.ingest".to_owned(),
                 dedupe_key: format_key(&row.listen_uuid),
                 attempts: unsigned_u32(row.attempts),

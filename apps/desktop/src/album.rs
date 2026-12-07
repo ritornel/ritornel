@@ -476,7 +476,7 @@ impl Album {
             return;
         };
         let http = Arc::clone(&self.net.art);
-        let sizes = self.net.art_sizes.clone();
+        let sizes = self.net.image_sizes.clone();
         let read = self
             .net
             .rt()

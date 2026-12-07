@@ -17,7 +17,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ritornel_contract::{LogEntry, LogLevel};
+use ritornel_contract::{BootId, LogEntry, LogLevel};
 use ritornel_engine::{Clock, Id};
 use tracing::field::{Field, Visit};
 use tracing::span;
@@ -712,8 +712,10 @@ fn parse_log_line(raw: &[u8], min_level: Option<LogLevel>, since_ms: Option<i64>
     if min_level.is_some_and(|min| parsed_level.severity() < min.severity()) {
         return ParsedLine::Skip;
     }
+    // A line keeps the bare hyphenated form it was always written in; the
+    // wire gives it its `boot_` prefix.
     let boot_id = match obj.remove("boot_id") {
-        Some(serde_json::Value::String(id)) => Some(id),
+        Some(serde_json::Value::String(id)) => id.parse::<Id>().ok().map(BootId::from),
         _ => None,
     };
     let target = match obj.remove("target") {
@@ -732,7 +734,7 @@ fn parse_log_line(raw: &[u8], min_level: Option<LogLevel>, since_ms: Option<i64>
     }
     ParsedLine::Entry(LogEntry {
         ts,
-        ts_ms,
+        logged_at_ms: ts_ms,
         level: parsed_level,
         boot_id,
         target,

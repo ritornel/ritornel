@@ -47,7 +47,7 @@ pub(crate) fn logs(
                 server_id: server_id.map(Into::into),
                 limit,
                 min_level,
-                since_ms,
+                since_at_ms: since_ms,
             })
             .await?;
         Ok(Ok(logs))
@@ -128,9 +128,9 @@ mod tests {
             name: "desk".to_owned(),
             entries: vec![LogEntry {
                 ts: "2026-11-15T22:33:02.123Z".to_owned(),
-                ts_ms: 1_794_781_982_123,
+                logged_at_ms: 1_794_781_982_123,
                 level: LogLevel::Warn,
-                boot_id: Some("b0b0".to_owned()),
+                boot_id: Some(Id::from_bytes([0xb0; 16]).into()),
                 target: Some("ritornel_server::serve".to_owned()),
                 message: "ready".to_owned(),
                 fields,
@@ -154,7 +154,7 @@ mod tests {
             name: "desk".to_owned(),
             entries: vec![LogEntry {
                 ts: "2026-11-15T22:33:02.123Z\r".to_owned(),
-                ts_ms: 1_794_781_982_123,
+                logged_at_ms: 1_794_781_982_123,
                 level: LogLevel::Error,
                 boot_id: None,
                 target: Some("mod\x1b[2J".to_owned()),

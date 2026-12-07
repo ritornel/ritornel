@@ -27,8 +27,8 @@ use crate::server;
 
 /// When a play was, on the wall clock where it was heard.
 fn when(play: &Play) -> String {
-    let (Some(date), Some(at)) = (&play.local_date, play.at) else {
-        return match play.at {
+    let (Some(date), Some(at)) = (&play.local_date, play.played_at_ms) else {
+        return match play.played_at_ms {
             Some(_) => "(no local date) ".to_owned(),
             None => "(undated)       ".to_owned(),
         };
@@ -60,7 +60,7 @@ fn render_play(play: &Play) -> String {
     } else {
         "-"
     };
-    let heard = match play.ms_played {
+    let heard = match play.played_ms {
         Some(ms) => format!("{:>5} of {:<5}", clock(ms), length),
         // Neither a scrobble nor a player's log says how long was heard.
         None => {
@@ -86,7 +86,7 @@ fn render_play(play: &Play) -> String {
                 listen.start_reason,
                 clock(listen.start_position_ms),
                 clock(listen.end_position_ms),
-                clock(listen.ms_played),
+                clock(listen.played_ms),
                 listen.end_reason
             ));
         }
@@ -149,8 +149,8 @@ fn render_zones(zones: &TimeZonePeriods) -> String {
         .map(|period| {
             format!(
                 "{:<12} {:<12} {}\n",
-                period.from.as_deref().unwrap_or("always"),
-                period.until.as_deref().unwrap_or("on"),
+                period.from_date.as_deref().unwrap_or("always"),
+                period.until_date.as_deref().unwrap_or("on"),
                 period.zone
             )
         })
@@ -175,10 +175,10 @@ fn render_of(of: &HistoryOf) -> String {
         .collect();
     text.push_str("\n\n");
     let mut lines = vec![("Plays", of.plays.to_string())];
-    if let Some(first) = &of.first_played {
+    if let Some(first) = &of.first_played_date {
         lines.push(("First played", first.clone()));
     }
-    if let Some(last) = &of.last_played {
+    if let Some(last) = &of.last_played_date {
         lines.push(("Last played", last.clone()));
     }
     lines.push(("In the last year", of.last_year.to_string()));
@@ -192,7 +192,7 @@ fn render_of(of: &HistoryOf) -> String {
             .unwrap_or(1)
             .max(1);
         text.push('\n');
-        for year in span.from..=span.to {
+        for year in span.from_year..=span.to_year {
             let plays = of
                 .years
                 .iter()
@@ -346,7 +346,10 @@ fn years(heard: &Heard) -> String {
             .and_then(|date| date.get(..4))
             .map(str::to_owned)
     };
-    match (year(&heard.first_played), year(&heard.last_played)) {
+    match (
+        year(&heard.first_played_date),
+        year(&heard.last_played_date),
+    ) {
         (Some(first), Some(last)) if first == last => first,
         (Some(first), Some(last)) => format!("{first}\u{2013}{last}"),
         (one, other) => one.or(other).unwrap_or_default(),
@@ -546,8 +549,8 @@ pub(crate) fn history(
         Some(HistoryCommand::Zone(ZoneCommand::Add(add))) => {
             let period = TimeZonePeriod {
                 zone: add.zone.clone(),
-                from: add.from.clone(),
-                until: add.until.clone(),
+                from_date: add.from.clone(),
+                until_date: add.until.clone(),
             };
             set_zones(&add.server, env, out, |mut periods| {
                 periods.push(period);
@@ -598,9 +601,9 @@ mod tests {
             ("none", undated, None, None, "on a player   "),
         ] {
             let play: Play = serde_json::from_value(json!({
-                "playId": PlayId::from(Id::from_bytes([1; 16])), "at": at, "localDate": date,
-                "clockBasis": basis,
-                "track": {"title": "Test track"}, "msPlayed": ms_played,
+                "playId": PlayId::from(Id::from_bytes([1; 16])),
+                "playedAtMs": at, "localDate": date, "clockBasis": basis,
+                "track": {"title": "Test track"}, "playedMs": ms_played,
                 "durationMs": duration, "outcome": "listened", "counts": true,
                 "excluded": false, "listens": [],
             }))
