@@ -68,13 +68,13 @@ impl Wake {
         self.woken.notify_all();
     }
 
-    /// Waits until woken, or for `at_most`.
-    pub(crate) fn wait(&self, at_most: Duration) {
+    /// Waits for up to `at_most`. Returns true if a wake was received.
+    pub(crate) fn wait(&self, at_most: Duration) -> bool {
         let (mut pending, _) = self
             .woken
             .wait_timeout_while(lock(&self.pending), at_most, |pending| !*pending)
             .unwrap_or_else(PoisonError::into_inner);
-        *pending = false;
+        std::mem::take(&mut *pending)
     }
 
     /// Waits until woken.
@@ -431,6 +431,14 @@ pub(crate) fn deliver_startup_outbox(
 /// only a fallback.
 const PULL_IDLE: Duration = Duration::from_secs(30);
 
+/// Delay after a trim, given the last retry that timed out without a wake.
+pub(crate) fn trim_retry(previous: Option<Duration>, unchanged: bool) -> Duration {
+    match previous {
+        Some(delay) if unchanged => (delay * 2).min(PULL_IDLE),
+        _ => Duration::from_secs(1),
+    }
+}
+
 /// The running threads. Dropping them tells them to stop.
 #[derive(Debug)]
 pub(crate) struct Workers {
@@ -571,11 +579,15 @@ fn deliver_now(
 /// to it as soon as it can be opened. It ends with what is still being pulled
 /// let go of.
 fn pull(core: &Arc<Core>, stop: &Arc<AtomicBool>) {
+    let mut deferred = Vec::new();
+    let mut previous_retry = None;
     while !stop.load(Ordering::SeqCst) {
-        core.tend_masters();
+        let retry = core.tend_masters(&mut deferred, previous_retry.take());
         core.show_current();
         let Some((fetch, hub)) = core.wanted_master() else {
-            core.pulls().wait(PULL_IDLE);
+            if !core.pulls().wait(retry.unwrap_or(PULL_IDLE)) {
+                previous_retry = retry;
+            }
             continue;
         };
         let wanted: crate::hub_catalog::Wanted = {
@@ -648,6 +660,21 @@ mod tests {
 
     use super::deliver_startup_outbox;
     use crate::testing::{Scratch, SetClock};
+
+    #[test]
+    fn unchanged_cache_evictions_back_off_until_the_worker_wakes_or_files_change() {
+        use super::trim_retry;
+        use std::time::Duration;
+
+        let mut previous = None;
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            let delay = trim_retry(previous, true);
+            assert_eq!(delay, Duration::from_secs(seconds));
+            previous = Some(delay);
+        }
+        assert_eq!(trim_retry(previous, false), Duration::from_secs(1));
+        assert_eq!(trim_retry(None, true), Duration::from_secs(1));
+    }
 
     #[test]
     fn deliver_startup_outbox_drains_due_local_outbox_rows_synchronously() {

@@ -402,6 +402,57 @@ async fn a_damaged_master_of_the_same_length_is_pulled_again() {
     .await;
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_retries_eviction_after_a_reader_releases_its_handle() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    bounded(async {
+        let scratch = Scratch::new();
+        let (_hub, _hub_client, _desk, mut client) =
+            linked_player_with(&scratch, 100, Some(1)).await;
+        let ids = song_ids(&client.call::<TracksList>(&songs()).await.unwrap().items);
+        let cache = scratch.data_dir("desk").join("cache/audio");
+        std::fs::create_dir_all(&cache).unwrap();
+        let locked = cache.join("older.flac");
+        let other = cache.join("other.flac");
+        std::fs::write(&locked, b"older master").unwrap();
+        std::fs::write(&other, b"another master").unwrap();
+        // Eviction visits the locked file before the one we watch disappear.
+        std::fs::File::options()
+            .write(true)
+            .open(&locked)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        // FILE_SHARE_READ allows another reader but denies deletion.
+        let reader = std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&locked)
+            .unwrap();
+        play_to_the_end(
+            &mut client,
+            PlaySource::Tracks {
+                track_ids: vec![ids[0]],
+            },
+        )
+        .await;
+        while other.try_exists().unwrap() {
+            // sleep: wait until the completed download has triggered a trim.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(locked.try_exists().unwrap());
+        drop(reader);
+        while locked.try_exists().unwrap() {
+            // sleep: wait for eviction after the reader lets go.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(kept(&scratch).len(), 1);
+    })
+    .await;
+}
+
 /// A master pulled long ago that plays again outlasts a pull that trims the
 /// cache, and a restart, so it plays on while the hub is away.
 #[tokio::test(flavor = "multi_thread")]
