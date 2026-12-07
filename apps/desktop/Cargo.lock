@@ -4773,11 +4773,11 @@ dependencies = [
 
 [[package]]
 name = "ritornel-build"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ritornel-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
@@ -4795,7 +4795,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-contract"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4803,7 +4803,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-desktop-gpui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ashpd",
  "block2 0.6.2",
@@ -4843,7 +4843,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]
