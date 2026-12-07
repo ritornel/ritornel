@@ -724,11 +724,16 @@ impl Core {
             // Acquire the player lock before draining `take_whole` so an open
             // starting concurrently never discards a pending cache trim.
             let player = self.own.lock_unless_opening().ok()??;
+            // Read `pulling_kept` before `take_whole`: `begin` records into
+            // `whole` before removing from `pulling`, so a master that just
+            // promoted cannot slip between the two and be evicted early.
+            let pulling = self.masters.pulling_kept();
             let mut keep = self.masters.take_whole();
             let arrived = !keep.is_empty();
             if !arrived && deferred.is_empty() {
                 return None;
             }
+            keep.extend(pulling);
             if let Some(player) = player.as_ref() {
                 keep.extend(self.playing_masters(player));
             }
