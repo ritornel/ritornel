@@ -2486,10 +2486,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "clap",
- "ritornel-contract",
- "ritornel-domain",
  "ritornel-history",
- "ritornel-migrate",
  "ritornel-store",
  "rusqlite",
  "serde",
@@ -2527,7 +2524,6 @@ dependencies = [
  "ritornel-device-rockbox",
  "ritornel-domain",
  "ritornel-history",
- "ritornel-migrate",
  "ritornel-playback",
  "ritornel-source",
  "ritornel-store",
@@ -2571,19 +2567,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "ritornel-migrate"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "ritornel-contract",
- "ritornel-domain",
- "ritornel-store",
- "rusqlite",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -2648,7 +2631,6 @@ dependencies = [
  "ritornel-contract",
  "ritornel-engine",
  "ritornel-lastfm",
- "ritornel-migrate",
  "ritornel-musicbrainz",
  "ritornel-playback",
  "ritornel-source",

@@ -124,25 +124,12 @@ fn a_rating_sent_again_is_answered_from_its_receipt_and_one_out_of_range_is_refu
     assert!(matches!(unknown, Err(Error::NotFound(_))));
 }
 
-/// A library brought from schema 9, with ratings in it, to this one.
+/// A rating and an edit each say which kind of subject made them, and in
+/// which session.
 #[test]
-fn a_library_from_before_servers_were_attributed_keeps_its_ratings_and_takes_a_servers() {
-    let scratch = crate::testing::Scratch::new();
-    let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_nine);
-    let clock = Arc::new(FixedClock::at(1_794_780_000_000));
-    let library = LibraryStore::open(
-        &path,
-        Id::from_bytes([0x01; 16]),
-        clock,
-        Arc::new(CountingEntropy::default()),
-    )
-    .unwrap();
-    assert_eq!(library.schema_version(), crate::LIBRARY_SCHEMA_VERSION);
-    let (rec1, rec2) = (8 + 2, 2 * 8 + 2);
-    let said = library.said_of(vec![rec1, rec2]).unwrap();
-    assert_eq!((said[&rec1].rating, said[&rec1].loved), (Some(80), true));
-    assert_eq!(said[&rec2].rating, None);
-
+fn writes_record_actor_of_each_subject_kind() {
+    let (library, recordings) = library();
+    let (key, recording) = recordings[0];
     for (kind, value) in [
         (SubjectKind::Person, 20),
         (SubjectKind::Agent, 40),
@@ -158,20 +145,20 @@ fn a_library_from_before_servers_were_attributed_keeps_its_ratings_and_takes_a_s
             .history()
             .set_rating(
                 request("library.setRating"),
-                Id::from_bytes([0x42; 16]),
+                recording,
                 Some(value),
                 |_, _| String::new(),
             )
             .unwrap();
         assert_eq!(
-            library.said_of(vec![rec2]).unwrap()[&rec2].rating,
+            library.said_of(vec![key]).unwrap()[&key].rating,
             Some(i64::from(value))
         );
         library
             .set_metadata_edit(
                 request("edit.set"),
                 ritornel_domain::library::Kind::Recording,
-                Id::from_bytes([0x42; 16]),
+                recording,
                 "title",
                 &format!("Salt Lantern {value}"),
             )

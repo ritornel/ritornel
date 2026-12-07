@@ -3,6 +3,7 @@ use ritornel_contract::ProposalId;
 use ritornel_domain::library::Kind;
 
 use crate::scan_tests::Rig;
+use crate::testing::scan_on_disk;
 use crate::{Error, Id, JobState, ScanSettings, WriteRequest};
 
 fn req(method: &'static str) -> WriteRequest {
@@ -1106,326 +1107,6 @@ fn mark_missing_emits_catalog_invalidation() {
 }
 
 #[test]
-fn legacy_invent_payload_upgrades_through_0016_and_starts_cleanly() {
-    use std::sync::Arc;
-
-    let dir = tempfile::tempdir().unwrap();
-    let v01 = dir.path().join("v01-library.db");
-    let server_id = Id::new_v7(1_000, [0x41; 10]);
-    let library_id = Id::new_v7(1_000, [0x42; 10]);
-
-    // Build a real schema-v15 database populated by the old pre-0016 `invent`
-    // payload shape (tags as JSON object + cover item `{"invented":true}`) and
-    // zero legacy claim rows.
-    {
-        let mut conn = rusqlite::Connection::open(&v01).unwrap();
-        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        crate::testing::in_place(&mut conn, 15);
-        conn.execute(
-            "INSERT INTO library_revision (rev, method, committed_at_ms)
-             VALUES (1, 'library.create', 1000)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO server (id, public_id, name, created_at_ms, rev)
-             VALUES (1, ?1, 'hub', 1000, 1)",
-            [server_id.as_bytes()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO library_meta (id, library_id, hub_server_id, hub_epoch, rev, created_at_ms)
-             VALUES (1, ?1, 1, 1, 1, 1000)",
-            [library_id.as_bytes()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO source_instance (id, public_id, kind, name, created_at_ms, rev)
-             VALUES (1, ?1, 'local_folder', 'invented', 1000, 1)",
-            [[0x51; 16]],
-        )
-        .unwrap();
-        for (id, kind, uuid) in [
-            (10, "artist", [0x10; 16]),
-            (20, "release_group", [0x20; 16]),
-            (30, "release", [0x30; 16]),
-            (40, "recording", [0x40; 16]),
-            (50, "track", [0x50; 16]),
-        ] {
-            conn.execute(
-                "INSERT INTO entity (id, kind, public_uuid, rev) VALUES (?1, ?2, ?3, 1)",
-                (id, kind, uuid),
-            )
-            .unwrap();
-        }
-        conn.execute(
-            "INSERT INTO artist (id, public_id, display_name, display_sort_name, match_name, rev)
-             VALUES (10, ?1, 'Legacy Band', 'Legacy Band', 'legacy band', 1)",
-            [[0x10; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO artist_credit (id, display_text, rev) VALUES (1, 'Legacy Band', 1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO artist_credit_name
-               (artist_credit_id, position, artist_id, credited_name, rev)
-             VALUES (1, 0, 10, 'Legacy Band', 1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO release_group
-               (id, public_id, display_primary_type, display_secondary_types_json, rev)
-             VALUES (20, ?1, 'album', '[]', 1)",
-            [[0x20; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO release
-               (id, public_id, release_group_id, display_title, display_artist_credit_id, rev)
-             VALUES (30, ?1, 20, 'Legacy Album', 1, 1)",
-            [[0x30; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE release_group SET display_release_id = 30 WHERE id = 20",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO recording (id, public_id, display_title, display_artist_credit_id, rev)
-             VALUES (40, ?1, 'Legacy Song', 1, 1)",
-            [[0x40; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO track_appearance
-               (id, public_id, recording_id, release_id, display_title,
-                display_artist_credit_id, display_disc_number, display_track_number,
-                display_duration_ms, display_added_at_ms, rev)
-             VALUES (50, ?1, 40, 30, 'Legacy Song', 1, 1, 1, 180000, 1000, 1)",
-            [[0x50; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO audio_asset
-               (id, public_id, hash_scheme, audio_hash, codec, sample_rate_hz,
-                channel_layout, bit_depth, bitrate_kbps, lossless, duration_ms, rev)
-             VALUES (1, ?1, 1, ?2, 'flac', 44100, 'stereo', 16, 900, 1, 180000, 1)",
-            ([0x61; 16], [0x62; 32]),
-        )
-        .unwrap();
-        let legacy_track_payload = concat!(
-            r#"{"invented":true,"path":"Legacy Band/Legacy Album/01 Legacy Song.flac","#,
-            r#""tags":{"title":"Legacy Song","artist":"Legacy Band","album":"Legacy Album"}}"#
-        );
-        conn.execute(
-            "INSERT INTO source_item
-               (id, public_id, source_instance_id, item_kind, provider_key,
-                current_recording_id, size_bytes, mtime_ms, first_seen_at_ms, rev)
-             VALUES (100, ?1, 1, 'file', 'Legacy Band/Legacy Album/01 Legacy Song.flac',
-                     40, 1024, 1000, 1000, 1)",
-            [[0x70; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO source_item_revision
-               (id, source_item_id, revision_no, payload_hash, payload_json,
-                audio_asset_id, observed_at_ms, rev)
-             VALUES (100, 100, 1, ?1, ?2, 1, 1000, 1)",
-            ([0x71; 32], legacy_track_payload),
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE source_item SET current_revision_id = 100 WHERE id = 100",
-            [],
-        )
-        .unwrap();
-        // Also seed a pre-0016 invented churn cover file with `{"invented":true}`.
-        conn.execute(
-            "INSERT INTO source_item
-               (id, public_id, source_instance_id, item_kind, provider_key,
-                first_seen_at_ms, rev)
-             VALUES (101, ?1, 1, 'file', 'Legacy Band/Legacy Album/cover.jpg', 1000, 1)",
-            [[0x72; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO source_item_revision
-               (id, source_item_id, revision_no, payload_hash, payload_json, observed_at_ms, rev)
-             VALUES (101, 101, 1, ?1, '{\"invented\":true}', 1000, 1)",
-            [[0x73; 32]],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE source_item SET current_revision_id = 101 WHERE id = 101",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO identity_decision
-               (id, action, source_item_id, method, resolver_version, normalizer_version,
-                score, evidence_json, actor_kind, decided_at_ms, rev)
-             VALUES (1, 'bind', 100, 'new', 1, 1, 0, '{\"invented\":true}', 'resolver', 1000, 1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO artist_key
-               (key_kind, key_value, artist_id, normalizer_version, decision_id, rev)
-             VALUES ('name', 'legacy band', 10, 1, 1, 1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO assignment
-               (id, source_item_id, recording_id, appearance_id, decision_id,
-                effective_from_ms, rev)
-             VALUES (1, 100, 40, 50, 1, 1000, 1)",
-            [],
-        )
-        .unwrap();
-        for entity_id in [20, 30, 40, 50] {
-            conn.execute(
-                "INSERT INTO entity_origin_memory (entity_id, source_item_id, rev)
-                 VALUES (?1, 100, 1)",
-                [entity_id],
-            )
-            .unwrap();
-        }
-        conn.execute(
-            "INSERT INTO listener (id, public_id, name, rev)
-             VALUES (1, ?1, 'Listener', 1)",
-            [[0x81; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO play_event
-               (id, public_id, listener_id, recording_id, appearance_id, source_item_id,
-                event_at_utc_ms, time_anchor, clock_basis, zone_basis, calendar_basis,
-                evidence_class, outcome, counts, count_basis,
-                play_rule_version, grouper_version, excluded, rev)
-             VALUES
-               (1, ?1, 1, 40, 50, 100, 1794776400000, 'start', 'source_utc',
-                'none', 'none', 'observed', 'listened', 1, 'source_verdict', 1, 6, 0, 1)",
-            [[0x82; 16]],
-        )
-        .unwrap();
-    }
-
-    // The import brings it through 16; startup unbounded catch-up must
-    // hydrate legacy payloads without failing and keep the catalog intact.
-    let db_path = crate::testing::import(&v01);
-    let store = crate::LibraryStore::open(
-        &db_path,
-        server_id,
-        Arc::new(crate::SystemClock),
-        Arc::new(crate::OsEntropy),
-    )
-    .unwrap();
-    let wait = store.catch_up_catalog_unbounded().unwrap();
-    assert!(wait.projected, "legacy invent DB must catch up cleanly");
-
-    let (
-        title,
-        album,
-        artist,
-        duration_ms,
-        facts_count,
-        tile_key,
-        shelf_count,
-        norm_ver,
-        rec_plays,
-        alb_plays,
-        trk_plays,
-        rel_plays,
-    ) = store
-        .read(|c| {
-            let title: String = c.query_row(
-                "SELECT display_title FROM recording WHERE id = 40",
-                [],
-                |r| r.get(0),
-            )?;
-            let album: String =
-                c.query_row("SELECT display_title FROM release WHERE id = 30", [], |r| {
-                    r.get(0)
-                })?;
-            let artist: String =
-                c.query_row("SELECT display_name FROM artist WHERE id = 10", [], |r| {
-                    r.get(0)
-                })?;
-            let duration_ms: Option<i64> = c.query_row(
-                "SELECT display_duration_ms FROM track WHERE id = 50",
-                [],
-                |r| r.get(0),
-            )?;
-            let facts: i64 =
-                c.query_row("SELECT count(*) FROM source_item_facts", [], |r| r.get(0))?;
-            let tile_key: Option<i64> =
-                c.query_row("SELECT tile_key FROM release WHERE id = 30", [], |r| {
-                    r.get(0)
-                })?;
-            let shelf: i64 = c.query_row(
-                "SELECT count(*) FROM artist_tile_shelf WHERE tile_key = 20",
-                [],
-                |r| r.get(0),
-            )?;
-            let norm_ver: i64 = c.query_row(
-                "SELECT normalizer_version FROM library_meta WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )?;
-            let rec_plays: i64 = c.query_row(
-                "SELECT plays FROM listener_recording_state
-                 WHERE listener_id = 1 AND recording_id = 40",
-                [],
-                |r| r.get(0),
-            )?;
-            let alb_plays: i64 = c.query_row(
-                "SELECT plays FROM album_play_totals WHERE listener_id = 1 AND tile_key = 20",
-                [],
-                |r| r.get(0),
-            )?;
-            let trk_plays: Option<i64> =
-                c.query_row("SELECT plays FROM track WHERE id = 50", [], |r| r.get(0))?;
-            let rel_plays: i64 =
-                c.query_row("SELECT plays FROM release WHERE id = 30", [], |r| r.get(0))?;
-            Ok((
-                title,
-                album,
-                artist,
-                duration_ms,
-                facts,
-                tile_key,
-                shelf,
-                norm_ver,
-                rec_plays,
-                alb_plays,
-                trk_plays,
-                rel_plays,
-            ))
-        })
-        .unwrap();
-    assert_eq!(title, "Legacy Song");
-    assert_eq!(album, "Legacy Album");
-    assert_eq!(artist, "Legacy Band");
-    assert_eq!(duration_ms, Some(180_000));
-    assert_eq!(facts_count, 2);
-    assert_eq!(tile_key, Some(20));
-    assert_eq!(shelf_count, 1);
-    assert_eq!(norm_ver, ritornel_store::NORMALIZER_VERSION);
-    assert_eq!(
-        (rec_plays, alb_plays, trk_plays, rel_plays),
-        (1, 1, Some(1), 1)
-    );
-    store.close().unwrap();
-}
-
-#[test]
 fn scan_restart_after_startup_catch_up_still_matches_imported_plays() {
     let mut rig = Rig::new();
     let account = rig
@@ -2156,222 +1837,68 @@ fn cold_restart_after_retirement_clears_departed_rows() {
     reopened.close().unwrap();
 }
 
+/// A library with no files whose derived tables predate this program's is
+/// derived again from scratch when it catches up, ratings included.
 #[test]
-fn migrated_v01_normalizer_3_library_catches_up_without_artist_key_conflict() {
-    let scratch = crate::testing::Scratch::new();
-    let v01 = scratch.path().join("v01-library.db");
-    {
-        let mut conn = rusqlite::Connection::open(&v01).unwrap();
-        crate::testing::library_at_schema_twelve(&mut conn);
-        crate::testing::in_place(&mut conn, 16);
-        // Set v0.1 identity.versions normalizer=3 and stamp artist 17 ('harbour lights +')
-        // with normalizer_version=3 in artist_key, matching a normalizer-3 v0.1 library.
-        conn.execute_batch(
-            "UPDATE library_setting
-             SET value_json = '{\"extractor\":1,\"resolver\":2,\"normalizer\":3}'
-             WHERE key = 'identity.versions';
-             UPDATE artist
-             SET display_name = 'Harbour Lights +',
-                 display_sort_name = 'Harbour Lights +',
-                 match_name = 'harbour lights +'
-             WHERE id = 17;
-             UPDATE artist_credit SET display_text = 'Harbour Lights +' WHERE id = 17;
-             UPDATE artist_credit_name SET credited_name = 'Harbour Lights +' WHERE artist_id = 17;
-             UPDATE artist_key
-             SET key_value = 'harbour lights +', normalizer_version = 3
-             WHERE artist_id = 17 AND key_kind = 'name';
-             UPDATE source_item_facts
-             SET claims_json = replace(claims_json, 'Glass Harbor', 'Harbour Lights +');",
-        )
-        .unwrap();
-    }
-    let db_path = crate::testing::import(&v01);
-
-    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
-    let entropy = std::sync::Arc::new(crate::OsEntropy);
-    let server_id = Id::from_bytes([0x01; 16]);
-    let store =
-        crate::LibraryStore::open(&db_path, server_id, clock.clone(), entropy.clone()).unwrap();
-    let before: (i64, i64, i64, i64, i64, i64) = store
-        .read(|c| {
-            Ok((
-                c.query_row(
-                    "SELECT derived_schema_version FROM library_meta WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )?,
-                c.query_row(
-                    "SELECT normalizer_version FROM library_meta WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )?,
-                c.query_row("SELECT coalesce(sum(plays), 0) FROM release", [], |r| {
-                    r.get(0)
-                })?,
-                c.query_row("SELECT count(*) FROM album_play_totals", [], |r| r.get(0))?,
-                c.query_row("SELECT count(*) FROM artist_tile_shelf", [], |r| r.get(0))?,
-                c.query_row("SELECT count(*) FROM listener_recording_state", [], |r| {
-                    r.get(0)
-                })?,
-            ))
-        })
-        .unwrap();
-    assert_eq!(before, (0, ritornel_store::NORMALIZER_VERSION, 0, 0, 0, 0));
-
-    // Simulate server startup order: `history_rule()` runs rebuild_history before catalog catch-up.
-    store
-        .history()
-        .rebuild_history(req("history.rebuild"), false, |_| String::new())
-        .unwrap();
-    let caught = store.catch_up_catalog_unbounded().unwrap();
-    assert!(caught.projected);
-    let after: (i64, i64, i64, i64, i64, i64) = store
-        .read(|c| {
-            Ok((
-                c.query_row(
-                    "SELECT derived_schema_version FROM library_meta WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )?,
-                c.query_row(
-                    "SELECT artist_id FROM artist_key
-                     WHERE key_kind = 'name' AND key_value = 'harbour lights +'",
-                    [],
-                    |r| r.get(0),
-                )?,
-                c.query_row("SELECT coalesce(sum(plays), 0) FROM release", [], |r| {
-                    r.get(0)
-                })?,
-                c.query_row("SELECT count(*) FROM album_play_totals", [], |r| r.get(0))?,
-                c.query_row("SELECT count(*) FROM artist_tile_shelf", [], |r| r.get(0))?,
-                c.query_row("SELECT count(*) FROM listener_recording_state", [], |r| {
-                    r.get(0)
-                })?,
-            ))
-        })
-        .unwrap();
-    assert_eq!(after.0, ritornel_store::DERIVED_SCHEMA_VERSION);
-    assert_eq!(after.1, 17);
-    assert!(
-        after.2 > 0 && after.3 > 0 && after.4 > 0 && after.5 > 0,
-        "{after:?}"
-    );
+fn derived_schema_zero_catches_up_rating_without_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("library.db");
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(2_000));
+    let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+    let hub = crate::ServerIdentity {
+        server_id: crate::testing::HUB,
+        public_key: [0; 32],
+        name: "hub".to_owned(),
+        role: crate::Role::Unassigned,
+        library_id: None,
+        created_at_ms: 1_000,
+    };
+    let (store, _) = crate::LibraryStore::create(
+        &db_path,
+        &hub,
+        req("library.create"),
+        |_| String::new(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .unwrap();
     store.close().unwrap();
-
-    // Even if library_meta.normalizer_version still lags at 1 while artist_key rows carry 3,
-    // startup catch-up must keep those keys current without hitting a UNIQUE constraint error.
-    let stale_meta = rusqlite::Connection::open(&db_path).unwrap();
-    stale_meta
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
         .execute_batch(
-            "UPDATE library_meta SET normalizer_version = 1, projected_catalog_revision = 0;",
+            "INSERT INTO listener (id, public_uuid, name, rev)
+             SELECT 41, x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'Invented Listener', max(rev)
+             FROM library_revision;
+             INSERT INTO entity (id, kind, public_uuid, rev)
+             SELECT 9, 'recording', x'41414141414141414141414141414141', max(rev)
+             FROM library_revision;
+             INSERT INTO recording (id, public_uuid, display_title, rev)
+             SELECT 9, x'41414141414141414141414141414141', 'Rated Only', max(rev)
+             FROM library_revision;
+             INSERT INTO listener_rating
+               (listener_id, recording_id, kind, value, actor_kind, rated_at_ms, rev)
+             SELECT 41, 9, 'rating', 80, 'person', 1000, max(rev) FROM library_revision;
+             UPDATE library_meta SET derived_schema_version = 0 WHERE id = 1;",
         )
         .unwrap();
-    drop(stale_meta);
 
-    let reopened = crate::LibraryStore::open(&db_path, server_id, clock, entropy).unwrap();
-    let caught2 = reopened.catch_up_catalog_unbounded().unwrap();
-    assert!(caught2.projected);
-    let final_ver: i64 = reopened
+    let store = crate::LibraryStore::open(&db_path, crate::testing::HUB, clock, entropy).unwrap();
+    let before: (i64, i64, i64, i64) = store
         .read(|c| {
             Ok(c.query_row(
-                "SELECT normalizer_version FROM library_meta WHERE id = 1",
+                "SELECT derived_schema_version, catalog_revision, projected_catalog_revision,
+                    (SELECT count(*) FROM source_item)
+                 FROM library_meta WHERE id = 1",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?)
         })
         .unwrap();
-    assert_eq!(final_ver, ritornel_store::NORMALIZER_VERSION);
-    reopened.close().unwrap();
-}
-
-#[test]
-fn migrated_zero_file_rating_library_catches_up_from_derived_schema_zero() {
-    let scratch = crate::testing::Scratch::new();
-    let v01 = scratch.path().join("v01-zero-file.db");
-    let current_versions = format!(
-        "{{\"extractor\":{},\"resolver\":{},\"catalog\":{},\"normalizer\":{}}}",
-        ritornel_domain::EXTRACTOR_VERSION,
-        ritornel_domain::RESOLVER_VERSION,
-        ritornel_domain::CATALOG_VERSION,
-        ritornel_domain::NORMALIZER_VERSION,
-    );
-    {
-        let mut conn = rusqlite::Connection::open(&v01).unwrap();
-        crate::testing::in_place(&mut conn, 16);
-        conn.execute(
-            "INSERT INTO library_revision (rev, method, committed_at_ms)
-             VALUES (1, 'library.create', 1000)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO server (id, public_id, name, created_at_ms, rev)
-             VALUES (1, ?1, 'hub', 1000, 1)",
-            [Id::from_bytes([0x01; 16]).as_bytes()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO library_meta
-               (id, library_id, hub_server_id, hub_epoch, rev, created_at_ms,
-                catalog_revision, projected_catalog_revision)
-             VALUES (1, ?1, 1, 1, 1, 1000, 1, 1)",
-            [Id::from_bytes([0x02; 16]).as_bytes()],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO library_setting (key, value_json, rev)
-             VALUES ('identity.versions', ?1, 1)",
-            [&current_versions],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO listener (id, public_id, name, rev)
-             VALUES (1, ?1, 'Invented Listener', 1)",
-            [[0xa1u8; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO entity (id, kind, public_uuid, rev)
-             VALUES (9, 'recording', ?1, 1)",
-            [[0x41u8; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO recording (id, public_id, display_title, rev)
-             VALUES (9, ?1, 'Rated Only', 1)",
-            [[0x41u8; 16]],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO listener_rating
-               (id, listener_id, recording_id, kind, value, cleared, actor_kind, rated_at_ms, rev)
-             VALUES (1, 1, 9, 'rating', 80, 0, 'person', 1000, 1)",
-            [],
-        )
-        .unwrap();
-    }
-    let db_path = crate::testing::import(&v01);
-    let v02_versions = format!(
-        "{{\"extractor\":{},\"resolver\":{},\"catalog\":{}}}",
-        ritornel_domain::EXTRACTOR_VERSION,
-        ritornel_domain::RESOLVER_VERSION,
-        ritornel_domain::CATALOG_VERSION,
-    );
-    {
-        let imported = rusqlite::Connection::open(&db_path).unwrap();
-        imported
-            .execute(
-                "UPDATE library_setting SET value_json = ?1 WHERE key = 'identity.versions'",
-                [&v02_versions],
-            )
-            .unwrap();
-    }
-
-    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
-    let entropy = std::sync::Arc::new(crate::OsEntropy);
-    let server_id = Id::from_bytes([0x01; 16]);
-    let store = crate::LibraryStore::open(&db_path, server_id, clock, entropy).unwrap();
-    let before: (i64, i64, i64, i64) = store
+    assert_eq!(before.0, 0);
+    assert_eq!(before.1, before.2, "the catalog is already projected");
+    assert_eq!(before.3, 0, "the library has no files");
+    assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+    let after: (i64, Vec<(i64, i64, Option<i64>)>) = store
         .read(|c| {
             Ok((
                 c.query_row(
@@ -2379,45 +1906,22 @@ fn migrated_zero_file_rating_library_catches_up_from_derived_schema_zero() {
                     [],
                     |r| r.get(0),
                 )?,
-                c.query_row(
-                    "SELECT normalizer_version FROM library_meta WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )?,
-                c.query_row(
-                    "SELECT catalog_revision - projected_catalog_revision
-                     FROM library_meta WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )?,
-                c.query_row("SELECT count(*) FROM listener_recording_state", [], |r| {
-                    r.get(0)
-                })?,
+                c.prepare(
+                    "SELECT listener_id, recording_id, rating FROM listener_recording_state
+                     ORDER BY listener_id, recording_id",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?,
             ))
         })
         .unwrap();
-    assert_eq!(before, (0, ritornel_store::NORMALIZER_VERSION, 0, 0));
-
-    let caught = store.catch_up_catalog_unbounded().unwrap();
-    assert!(caught.projected);
-    let after: (i64, Option<i64>) = store
-        .read(|c| {
-            Ok((
-                c.query_row(
-                    "SELECT derived_schema_version FROM library_meta WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )?,
-                c.query_row(
-                    "SELECT rating FROM listener_recording_state
-                     WHERE listener_id = 1 AND recording_id = 9",
-                    [],
-                    |r| r.get(0),
-                )?,
-            ))
-        })
-        .unwrap();
-    assert_eq!(after, (ritornel_store::DERIVED_SCHEMA_VERSION, Some(80)));
+    assert_eq!(
+        after,
+        (
+            ritornel_store::DERIVED_SCHEMA_VERSION,
+            vec![(41, 9, Some(80))]
+        )
+    );
     store.close().unwrap();
 }
 
@@ -2447,41 +1951,6 @@ fn wipe_all_derived_tables(db_path: &std::path::Path) {
          PRAGMA foreign_keys = ON;",
     )
     .unwrap();
-}
-
-fn scan_on_disk(
-    server: &crate::ServerStore,
-    store: &crate::LibraryStore,
-    source: &crate::Source,
-    cmd_byte: u8,
-    claim_byte: u8,
-) {
-    server
-        .start_job(
-            crate::Command {
-                id: Id::from_bytes([cmd_byte; 16]),
-                fingerprint: crate::Fingerprint::of("test.scan", &[cmd_byte]),
-            },
-            "library.scan",
-            crate::NewJob {
-                kind: "scan",
-                dedupe_key: source.name.clone(),
-                target_kind: "source",
-                target: source.public_id,
-                params_json: "{}".to_owned(),
-                session: None,
-            },
-        )
-        .unwrap();
-    let job = server
-        .claim_job(Id::from_bytes([claim_byte; 16]))
-        .unwrap()
-        .unwrap();
-    let job_id = job.id;
-    crate::run_scan(job, server, store, ScanSettings::default()).unwrap();
-    server
-        .finish_job(job_id, JobState::Succeeded, None)
-        .unwrap();
 }
 
 #[test]

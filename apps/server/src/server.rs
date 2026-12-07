@@ -832,65 +832,75 @@ mod tests {
         start_with(scratch, Bounds::default()).await
     }
 
-    /// A library imported from v0.1 that is owed a resolution is projected
-    /// up to its catalog revision before the server serves it.
+    /// A library whose catalog is not yet projected, as when its derived
+    /// rows are gone, is projected up to its catalog revision before the
+    /// server serves it.
     #[test]
-    fn catalog_catch_up_projects_imported_library() {
-        use ritornel_migrate::library_db::{import, in_place};
+    fn catalog_catch_up_projects_unprojected_library() {
         let scratch = Scratch::new();
-        let v01 = scratch.path().join("v01-library.db");
-        let mut db = rusqlite::Connection::open(&v01).unwrap();
-        for (at, rows) in [
-            (
-                2,
-                include_str!("../../../crates/ritornel-migrate/tests/fixtures/library/0002.sql"),
-            ),
-            (
-                9,
-                include_str!("../../../crates/ritornel-migrate/tests/fixtures/library/0009.sql"),
-            ),
-            (
-                10,
-                include_str!("../../../crates/ritornel-migrate/tests/fixtures/library/0010.sql"),
-            ),
-            (
-                11,
-                include_str!("../../../crates/ritornel-migrate/tests/fixtures/library/0011.sql"),
-            ),
-            (
-                12,
-                include_str!("../../../crates/ritornel-migrate/tests/fixtures/library/0012.sql"),
-            ),
-        ] {
-            in_place(&mut db, at).unwrap();
-            db.execute_batch(rows).unwrap();
-        }
-        in_place(&mut db, 13).unwrap();
-        drop(db);
         let path = scratch.path().join("library.db");
-        import(&v01, &path).unwrap();
-        let revisions = || -> (i64, i64) {
+        let (clock, entropy) = (Arc::new(SystemClock), Arc::new(OsEntropy));
+        let servers = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+        let (identity, _) = servers.ensure_identity("desk").unwrap();
+        let request = ritornel_engine::WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        };
+        let (library, _) = ritornel_engine::LibraryStore::create(
+            &path,
+            &identity,
+            request,
+            |_| String::new(),
+            clock.clone(),
+            entropy.clone(),
+        )
+        .unwrap();
+        servers.claim_library(library.library_id()).unwrap();
+        let plan = ritornel_engine::invent::Plan {
+            albums: 1,
+            seed: 1,
+            root: scratch.path().join("music"),
+            now_ms: 1_794_780_000_000,
+            cover_sides: (100, 140),
+        };
+        ritornel_engine::invent::seed(&library, &servers, &plan, |_, _| {}).unwrap();
+        library.close().unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DELETE FROM search_text;
+                 DELETE FROM artist_tile_shelf;
+                 DELETE FROM track;
+                 DELETE FROM release;
+                 DELETE FROM release_group;
+                 UPDATE library_meta SET projected_catalog_revision = 0;",
+            )
+            .unwrap();
+        let state = || -> (i64, i64, i64) {
             rusqlite::Connection::open(&path)
                 .unwrap()
                 .query_row(
-                    "SELECT catalog_revision, projected_catalog_revision FROM library_meta",
+                    "SELECT catalog_revision, projected_catalog_revision,
+                        (SELECT count(*) FROM track) FROM library_meta",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .unwrap()
         };
-        let (catalog, projected) = revisions();
-        assert!(catalog > 0 && projected == 0, "{catalog}, {projected}");
-        let library = ritornel_engine::LibraryStore::open(
-            &path,
-            Id::from_bytes([0x01; 16]),
-            Arc::new(SystemClock),
-            Arc::new(OsEntropy),
-        )
-        .unwrap();
+        let (catalog, projected, tracks) = state();
+        assert!(
+            catalog > 0 && projected == 0 && tracks == 0,
+            "{catalog}, {projected}, {tracks}"
+        );
+        let library =
+            ritornel_engine::LibraryStore::open(&path, identity.server_id, clock, entropy).unwrap();
         catalog_catch_up(&library).unwrap();
-        drop(library);
-        assert_eq!(revisions(), (catalog, catalog));
+        library.close().unwrap();
+        let (caught_up, projected, tracks) = state();
+        assert_eq!((caught_up, projected), (catalog, catalog));
+        assert!(tracks > 0);
     }
 
     #[test]

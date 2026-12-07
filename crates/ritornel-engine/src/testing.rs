@@ -88,80 +88,97 @@ pub(crate) fn cd_wav(sectors: u32, seed: u32) -> Vec<u8> {
     bytes
 }
 
-/// Makes `connection`, an empty database, the saved library at schema 9,
-/// with rows in every table that records who said them.
-pub(crate) fn library_at_schema_nine(connection: &mut rusqlite::Connection) {
-    in_place(connection, 2);
-    connection
-        .execute_batch(include_str!(
-            "../../ritornel-migrate/tests/fixtures/library/0002.sql"
-        ))
+/// Runs a scan of `source` in `store` as the server's job runner would,
+/// under command `cmd_byte`, claimed by `claim_byte`.
+pub(crate) fn scan_on_disk(
+    server: &crate::ServerStore,
+    store: &crate::LibraryStore,
+    source: &crate::Source,
+    cmd_byte: u8,
+    claim_byte: u8,
+) {
+    server
+        .start_job(
+            crate::Command {
+                id: crate::Id::from_bytes([cmd_byte; 16]),
+                fingerprint: crate::Fingerprint::of("test.scan", &[cmd_byte]),
+            },
+            "library.scan",
+            crate::NewJob {
+                kind: "scan",
+                dedupe_key: source.name.clone(),
+                target_kind: "source",
+                target: source.public_id,
+                params_json: "{}".to_owned(),
+                session: None,
+            },
+        )
         .unwrap();
-    in_place(connection, 9);
-    connection
-        .execute_batch(include_str!(
-            "../../ritornel-migrate/tests/fixtures/library/0009.sql"
-        ))
+    let job = server
+        .claim_job(crate::Id::from_bytes([claim_byte; 16]))
+        .unwrap()
         .unwrap();
-}
-
-/// Makes `connection`, an empty database, the saved library at schema 10,
-/// with a listen heard at each of two servers' players.
-pub(crate) fn library_at_schema_ten(connection: &mut rusqlite::Connection) {
-    library_at_schema_nine(connection);
-    in_place(connection, 10);
-    connection
-        .execute_batch(include_str!(
-            "../../ritornel-migrate/tests/fixtures/library/0010.sql"
-        ))
-        .unwrap();
-}
-
-/// Makes `connection`, an empty database, the saved library at schema 11,
-/// with files scanned before their ReplayGain was kept.
-pub(crate) fn library_at_schema_eleven(connection: &mut rusqlite::Connection) {
-    library_at_schema_ten(connection);
-    in_place(connection, 11);
-    connection
-        .execute_batch(include_str!(
-            "../../ritornel-migrate/tests/fixtures/library/0011.sql"
-        ))
+    let job_id = job.id;
+    crate::run_scan(job, server, store, crate::ScanSettings::default()).unwrap();
+    server
+        .finish_job(job_id, crate::JobState::Succeeded, None)
         .unwrap();
 }
 
-/// Makes `connection`, an empty database, the saved library at schema 12,
-/// with a portable sync player, unmanaged row, run, action, and device log.
-pub(crate) fn library_at_schema_twelve(connection: &mut rusqlite::Connection) {
-    library_at_schema_eleven(connection);
-    in_place(connection, 12);
-    connection
-        .execute_batch(include_str!(
-            "../../ritornel-migrate/tests/fixtures/library/0012.sql"
-        ))
+/// The closed `library.db` in `dir` of the hub `HUB`, its one source
+/// holding two invented files, scanned: source items and revisions 1 and 2.
+pub(crate) fn scanned_library(dir: &std::path::Path) -> std::path::PathBuf {
+    let clock = std::sync::Arc::new(FixedClock::at(1_000));
+    let entropy = std::sync::Arc::new(CountingEntropy::default());
+    let server = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let music = dir.join("music");
+    std::fs::create_dir_all(&music).unwrap();
+    server.add_root("main", music.to_str().unwrap()).unwrap();
+    for (file, fixture) in [("01.flac", "a.flac"), ("02.flac", "b.flac")] {
+        std::fs::copy(
+            crate::media_fixtures::fixtures().join(fixture),
+            music.join(file),
+        )
         .unwrap();
+    }
+    let path = dir.join("library.db");
+    let request = |method| crate::WriteRequest {
+        method,
+        command: None,
+        client: None,
+    };
+    let hub = crate::ServerIdentity {
+        server_id: HUB,
+        public_key: [0; 32],
+        name: "hub".to_owned(),
+        role: crate::Role::Unassigned,
+        library_id: None,
+        created_at_ms: 1_000,
+    };
+    let (store, _) = crate::LibraryStore::create(
+        &path,
+        &hub,
+        request("library.create"),
+        |_| String::new(),
+        clock,
+        entropy,
+    )
+    .unwrap();
+    store
+        .add_source(request("sources.add"), "main", |s, _| {
+            s.public_id.to_string()
+        })
+        .unwrap();
+    let source = store
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "main")
+        .unwrap();
+    scan_on_disk(&server, &store, &source, 0x10, 0x11);
+    store.close().unwrap();
+    path
 }
 
-/// Brings `connection` through the first `upto` of the migrations a library
-/// had before `v0.2`.
-pub(crate) fn in_place(connection: &mut rusqlite::Connection, upto: usize) {
-    ritornel_migrate::library_db::in_place(connection, upto).unwrap();
-}
-
-/// The `library.db` in `dir` that the cutover imports from the `v0.1`
-/// library `build` makes in an empty database beside it.
-pub(crate) fn imported(
-    dir: &std::path::Path,
-    build: impl FnOnce(&mut rusqlite::Connection),
-) -> std::path::PathBuf {
-    let v01 = dir.join("v01-library.db");
-    build(&mut rusqlite::Connection::open(&v01).unwrap());
-    import(&v01)
-}
-
-/// The `library.db` beside the `v0.1` library at `v01` that the cutover
-/// imports from it.
-pub(crate) fn import(v01: &std::path::Path) -> std::path::PathBuf {
-    let library = v01.with_file_name("library.db");
-    ritornel_migrate::library_db::import(v01, &library).unwrap();
-    library
-}
+/// The hub of [`scanned_library`].
+pub(crate) const HUB: crate::Id = crate::Id::from_bytes([0x51; 16]);

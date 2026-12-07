@@ -854,28 +854,43 @@ mod tests {
 
     #[test]
     fn exclusions_identify_actor_session() {
-        let scratch = crate::testing::Scratch::new();
-        let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_nine);
-        let clock = Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
-        let connection = rusqlite::Connection::open(&path).unwrap();
-        connection
-            .execute_batch(
+        let at = crate::invent::testing::library(1);
+        let library = &at.store;
+        let (server, _) = at.servers.ensure_identity("desk").unwrap();
+        let server = server.server_id;
+        let (recording, item, recording_pid, item_pid): (i64, i64, [u8; 16], [u8; 16]) = library
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT r.id, si.id, r.public_uuid, si.public_uuid FROM placement p
+                     JOIN recording r ON r.id = p.recording_id
+                     JOIN source_item si ON si.id = p.source_item_id
+                     ORDER BY si.id LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .unwrap();
+        crate::invent::testing::tamper(
+            library,
+            &format!(
                 "INSERT INTO curation_decision
                    (public_uuid, kind, decision_origin, actor_kind, actor_session_uuid,
                     record, withdraws_id, decided_at_ms, rev)
-                 VALUES (X'66666666666666666666666666666666', 'exclude', 'actor', 'server',
+                 VALUES (X'65656565656565656565656565656565', 'exclude', 'actor', 'agent', NULL,
+                         json_object('sourceItemId', {item}, 'recordingId', {recording},
+                                     'reason', NULL),
+                         NULL, 1, (SELECT rev FROM library_meta)),
+                        (X'66666666666666666666666666666666', 'exclude', 'actor', 'server',
                          X'7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c',
-                         json_object('sourceItemId', 1, 'recordingId', 2 * 8 + 2, 'reason', NULL),
-                         NULL, 1, 7);",
-            )
-            .unwrap();
-        drop(connection);
-        let server = Id::from_bytes([0x01; 16]);
-        let library = LibraryStore::open(&path, server, clock, Arc::new(OsEntropy)).unwrap();
+                         json_object('sourceItemId', {item}, 'recordingId', {recording},
+                                     'reason', NULL),
+                         NULL, 2, (SELECT rev FROM library_meta));"
+            ),
+        );
         let inspected = library
             .inspect_entity(
                 OpsEntityKind::Recording,
-                Id::from_bytes([0x41; 16]),
+                Id::from_bytes(recording_pid),
                 server,
                 None,
             )
@@ -885,7 +900,7 @@ mod tests {
         let item = inspected
             .source_items
             .iter()
-            .find(|item| item.source_item_id == (Id::from_bytes([0x91; 16])).into())
+            .find(|found| found.source_item_id == Id::from_bytes(item_pid).into())
             .unwrap();
         let exclusions: Vec<_> = item
             .exclusions
@@ -1103,74 +1118,53 @@ mod tests {
 
     #[test]
     fn ops_play_maps_observation_kinds_to_wire_names() {
-        let scratch = crate::testing::Scratch::new();
-        let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_nine);
-        let clock = Arc::new(crate::testing::FixedClock::at(1_794_780_000_000));
-        let server = Id::from_bytes([0x01; 16]);
+        let at = crate::invent::testing::library(1);
+        let library = &at.store;
         let play_uuid = Id::from_bytes([0xaa; 16]);
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute(
+        crate::invent::testing::tamper(
+            library,
             "INSERT INTO history_endpoint (public_uuid, kind, server_id, name, rev)
-             VALUES (X'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'import', NULL, 'lastfm-import', 7)",
-            [],
-        )
-        .unwrap();
-        let import_ep: i64 = conn.last_insert_rowid();
-        let listener_id: i64 = conn
-            .query_row("SELECT min(id) FROM listener", [], |r| r.get(0))
-            .unwrap();
-        let source_item_id: i64 = conn
-            .query_row("SELECT min(id) FROM source_item", [], |r| r.get(0))
-            .unwrap();
-        let player_ep: i64 = conn
-            .query_row(
-                "SELECT min(id) FROM history_endpoint WHERE kind = 'player'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        conn.execute(
-            "INSERT INTO history_observation
+             VALUES (X'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'import', NULL, 'lastfm-import',
+                     (SELECT rev FROM library_meta));
+             INSERT INTO history_observation
                (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                 captured_at_ms, received_at_ms, zone_basis, played_at_ms, ingested_at_revision,
                 record_version, record, rev)
-             VALUES
-               (X'c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1', ?1, X'01', 'capture', ?3, ?4,
-                1000, 1001, 'none', 1000, 7, 1,
-                '{\"msPlayed\": 180000, \"title\": \"Captured Song\"}', 7),
-               (X'c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2', ?2, X'02', 'scrobble_import', ?3, ?4,
-                1000, 1002, 'none', 1000, 7, 1,
-                '{\"artist\": \"Imported Artist\", \"title\": \"Imported Song\"}', 7)",
-            (player_ep, import_ep, source_item_id, listener_id),
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO play_event
+             SELECT X'c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1',
+                    (SELECT min(id) FROM history_endpoint WHERE kind = 'player'), X'01',
+                    'capture', (SELECT min(id) FROM source_item), (SELECT min(id) FROM listener),
+                    1000, 1001, 'none', 1000, rev, 1,
+                    '{\"msPlayed\": 180000, \"title\": \"Captured Song\"}', rev
+             FROM library_meta
+             UNION ALL
+             SELECT X'c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2',
+                    (SELECT id FROM history_endpoint WHERE kind = 'import'), X'02',
+                    'scrobble_import', (SELECT min(id) FROM source_item),
+                    (SELECT min(id) FROM listener), 1000, 1002, 'none', 1000, rev, 1,
+                    '{\"artist\": \"Imported Artist\", \"title\": \"Imported Song\"}', rev
+             FROM library_meta;
+             INSERT INTO play_event
                (public_uuid, listener_id, source_item_id, event_at_ms, time_anchor, clock_basis,
                 zone_basis, calendar_basis, evidence_class, ms_played, outcome, counts,
                 count_basis, play_rule_version, grouper_version, is_ours, rev)
-             VALUES (?1, ?2, ?3, 1000, 'start', 'hub_age', 'none', 'none', 'observed',
-                     180000, 'listened', 1, 'play_rule', 1, 1, 1, 7)",
-            (play_uuid.as_bytes().as_slice(), listener_id, source_item_id),
-        )
-        .unwrap();
-        let play_id: i64 = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO play_event_observation
+             SELECT X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', (SELECT min(id) FROM listener),
+                    (SELECT min(id) FROM source_item), 1000, 'start', 'hub_age', 'none', 'none',
+                    'observed', 180000, 'listened', 1, 'play_rule', 1, 1, 1, rev
+             FROM library_meta;
+             INSERT INTO play_event_observation
                (play_event_id, observation_id, role, rev, joined_by)
-             SELECT ?1, id, CASE kind WHEN 'capture' THEN 'primary' ELSE 'corroborating' END,
-                    7, CASE kind WHEN 'capture' THEN NULL ELSE 'echo' END
+             SELECT (SELECT id FROM play_event WHERE public_uuid =
+                       X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+                    id, CASE kind WHEN 'capture' THEN 'primary' ELSE 'corroborating' END,
+                    (SELECT rev FROM library_meta),
+                    CASE kind WHEN 'capture' THEN NULL ELSE 'echo' END
              FROM history_observation
              WHERE public_uuid IN (
                  X'c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1',
                  X'c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2'
-             )",
-            [play_id],
-        )
-        .unwrap();
-        drop(conn);
+             );",
+        );
 
-        let library = LibraryStore::open(&path, server, clock, Arc::new(OsEntropy)).unwrap();
         let inspected = library.inspect_play(play_uuid).unwrap().unwrap();
         let kinds: Vec<_> = inspected
             .observations

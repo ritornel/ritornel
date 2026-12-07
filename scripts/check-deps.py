@@ -88,10 +88,6 @@ only("ritornel-contract")
 only("ritornel-domain", "ritornel-contract")
 forbid("ritornel-domain", "rusqlite")
 
-# The v0.1 importer stands on the store alone and nothing ships with it.
-only("ritornel-migrate", "ritornel-store", "ritornel-domain", "ritornel-contract")
-forbid("ritornel-server", "ritornel-migrate")
-
 # A plugin builds on the traits and on nothing of the core's, and the core
 # builds on no plugin.
 only("ritornel-source")
@@ -141,6 +137,15 @@ forbid("ritornelctl", "ritornel-conformance-server")
 forbid("ritornel-client", "ritornel-conformance-server")
 forbid("ritornel-desktop-gpui", "ritornel-conformance-server", manifest="apps/desktop/Cargo.toml")
 forbid("ritornel-ui", "ritornel-conformance-server", manifest="apps/desktop/Cargo.toml")
+
+# The offline restore verifier stands on the store alone and nothing ships with it.
+only("ritornel-diff", "ritornel-store", "ritornel-domain", "ritornel-contract")
+forbid("ritornel-server", "ritornel-diff")
+forbid("ritornel-engine", "ritornel-diff")
+forbid("ritornelctl", "ritornel-diff")
+forbid("ritornel-client", "ritornel-diff")
+forbid("ritornel-desktop-gpui", "ritornel-diff", manifest="apps/desktop/Cargo.toml")
+forbid("ritornel-ui", "ritornel-diff", manifest="apps/desktop/Cargo.toml")
 
 
 def server_built_with(*features: str) -> list[str]:

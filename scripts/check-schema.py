@@ -19,14 +19,8 @@ import guardrails_lib as gl
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Legacy v0.1 SQL JSON queries retired during the v0.2 storage rewrite, and the
-# two frozen in-place migrations, which `ritornel-migrate` runs only on a copy of
-# a v0.1 library, that read JSON in SQL.
-LEGACY_SQL_JSON_PATHS = (
-    "crates/ritornel-engine/",
-    "crates/ritornel-migrate/migrations/library/0005_artist_keys.sql",
-    "crates/ritornel-migrate/migrations/library/0015_member_anchored_identity_and_curation_decision.sql",
-)
+# Legacy v0.1 SQL JSON queries retired during the v0.2 storage rewrite.
+LEGACY_SQL_JSON_PATHS = ("crates/ritornel-engine/",)
 
 
 def legacy(rel: str) -> bool:

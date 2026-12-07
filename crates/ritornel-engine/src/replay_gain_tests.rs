@@ -1,6 +1,5 @@
 #[cfg(feature = "transcode")]
 use std::path::Path;
-use std::sync::Arc;
 
 #[cfg(feature = "transcode")]
 use lofty::config::WriteOptions;
@@ -9,10 +8,11 @@ use lofty::prelude::{ItemKey, TagExt, TaggedFileExt};
 #[cfg(feature = "transcode")]
 use lofty::tag::{Tag as Written, TagType};
 
-use crate::testing::{CountingEntropy, FixedClock, Scratch};
+#[cfg(feature = "transcode")]
+use crate::testing::Scratch;
 #[cfg(feature = "transcode")]
 use crate::transcode::Pcm;
-use crate::{Id, LibraryStore};
+use crate::{Id, WriteRequest};
 #[cfg(feature = "transcode")]
 use ritornel_audio::gain::of_tags;
 use ritornel_audio::gain::{GainTag, GainTags};
@@ -103,46 +103,74 @@ fn what_a_scan_kept_says_what_the_decoder_reads_in_every_format() {
     }
 }
 
+/// Files scanned before their ReplayGain was kept are read once, from the
+/// tags each scan stored, and a file without gain is not one unread.
 #[test]
-fn a_library_at_schema_eleven_is_read_once_and_a_file_without_gain_is_not_one_unread() {
-    let scratch = Scratch::new();
-    let path = crate::testing::imported(scratch.path(), crate::testing::library_at_schema_eleven);
-    let store = LibraryStore::open(
-        &path,
-        Id::from_bytes([0x01; 16]),
-        Arc::new(FixedClock::at(1_794_790_000_000)),
-        Arc::new(CountingEntropy::default()),
-    )
-    .unwrap();
-    let (tagged, plain) = (Id::from_bytes([0x9b; 16]), Id::from_bytes([0x9c; 16]));
-    // The two files of the first dump, and this one's two that are live.
-    assert_eq!(store.replay_gain_unread().unwrap(), 4);
-    assert_eq!(store.replay_gain(tagged, 2).unwrap(), None);
+fn stored_tags_are_read_once_and_file_without_gain_is_not_unread() {
+    let mut rig = crate::scan_tests::Rig::new();
+    rig.put("tagged.flac", "a.flac");
+    rig.put("plain.flac", "b.flac");
+    rig.scan();
+    rig.put("tagged.flac", "rg.flac");
+    rig.scan();
+    let request = WriteRequest {
+        method: "test.forgetGain",
+        command: None,
+        client: None,
+    };
+    rig.library
+        .write(request, |write| {
+            write.connection().execute(
+                "UPDATE source_item_facts SET gain_read = 0, track_gain_db = NULL,
+                 track_peak = NULL, album_gain_db = NULL, album_peak = NULL",
+                [],
+            )?;
+            write.mark_non_catalog();
+            write.changes_nothing_shown();
+            Ok(String::new())
+        })
+        .unwrap();
+    let item = |file: &'static str| {
+        rig.library
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT public_uuid FROM source_item WHERE provider_key = ?1",
+                    [file],
+                    |row| Ok(Id::from_bytes(row.get(0)?)),
+                )?)
+            })
+            .unwrap()
+    };
+    let (tagged, plain) = (item("tagged.flac"), item("plain.flac"));
+    assert_eq!(rig.library.replay_gain_unread().unwrap(), 2);
+    assert_eq!(rig.library.replay_gain(tagged, 2).unwrap(), None);
 
-    // No file is there to open: it is read from what the scans stored.
-    assert_eq!(store.read_replay_gain().unwrap(), 4);
-    assert_eq!(store.replay_gain_unread().unwrap(), 0);
+    // No file is opened: it is read from what the scans stored.
+    std::fs::remove_file(rig.root().join("tagged.flac")).unwrap();
+    assert_eq!(rig.library.read_replay_gain().unwrap(), 2);
+    assert_eq!(rig.library.replay_gain_unread().unwrap(), 0);
+    let peak = Some(0.125);
     assert_eq!(
-        store.replay_gain(tagged, 2).unwrap(),
+        rig.library.replay_gain(tagged, 2).unwrap(),
         Some(GainTags {
             track: GainTag {
-                gain_db: Some(-7.5),
-                peak: Some(0.5),
+                gain_db: Some(-6.02),
+                peak,
             },
             album: GainTag {
-                gain_db: Some(-6.25),
-                peak: Some(1.0),
+                gain_db: Some(20.0),
+                peak,
             },
         })
     );
     // A revision that is not the file's current one is left.
-    assert_eq!(store.replay_gain(tagged, 1).unwrap(), None);
+    assert_eq!(rig.library.replay_gain(tagged, 1).unwrap(), None);
     assert_eq!(
-        store.replay_gain(plain, 1).unwrap(),
+        rig.library.replay_gain(plain, 1).unwrap(),
         Some(GainTags::default())
     );
 
-    let revision = store.meta().unwrap().revision;
-    assert_eq!(store.read_replay_gain().unwrap(), 0);
-    assert_eq!(store.meta().unwrap().revision, revision);
+    let revision = rig.library.meta().unwrap().revision;
+    assert_eq!(rig.library.read_replay_gain().unwrap(), 0);
+    assert_eq!(rig.library.meta().unwrap().revision, revision);
 }

@@ -963,14 +963,20 @@ mod tests {
             Some(identity.server_id)
         );
 
-        // A v0.1 library, which this program imports rather than migrates,
-        // and which reading leaves as it was.
-        let mut db = rusqlite::Connection::open(&library).unwrap();
-        crate::testing::in_place(&mut db, 2);
-        db.execute_batch(include_str!(
-            "../../ritornel-migrate/tests/fixtures/library/0002.sql"
-        ))
+        // A v0.1 library, which this program does not migrate, and which
+        // reading leaves as it was: its ledger runs past this program's, and
+        // it names itself in the column of that time.
+        let db = rusqlite::Connection::open(&library).unwrap();
+        db.execute_batch(
+            "CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+               checksum BLOB NOT NULL, applied_at_ms INTEGER NOT NULL);
+             INSERT INTO schema_migration VALUES (1, '0001_library', zeroblob(32), 0),
+               (2, '0002_listener_ratings', zeroblob(32), 0);
+             CREATE TABLE library_meta (id INTEGER PRIMARY KEY, library_id BLOB NOT NULL);",
+        )
         .unwrap();
+        db.execute("INSERT INTO library_meta VALUES (1, ?1)", [[0x02_u8; 16]])
+            .unwrap();
         drop(db);
         let before = std::fs::read(&library).unwrap();
         assert_eq!(
