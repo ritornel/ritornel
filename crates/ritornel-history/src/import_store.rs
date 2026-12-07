@@ -1661,7 +1661,7 @@ fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bo
         let stream: SpotifyStream = record_of(row, 2)?;
         let album = stream.album.clone().unwrap_or_default();
         let rank = (
-            Reverse(stream.ended_at),
+            Reverse(stream.ended_at_ms),
             stream.title,
             stream.artist,
             album,
@@ -2237,8 +2237,8 @@ mod tests {
         let history = History::new(&store);
         let run = crate::Id::from_bytes([7_u8; 16]);
         let streams = vec![SpotifyStream {
-            ended_at: 1_794_771_250_000,
-            ms_played: 250_000,
+            ended_at_ms: 1_794_771_250_000,
+            played_ms: 250_000,
             track_uri: "spotify:track:123".to_owned(),
             title: "Paper Kites".to_owned(),
             artist: "Moss Arcade".to_owned(),

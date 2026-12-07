@@ -18,9 +18,9 @@ use crate::{HardwareKind, Job, Platform, PlayedVia, Receipt};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpotifyStream {
     /// When the stream ended, in Unix milliseconds, to the second.
-    pub ended_at: i64,
-    /// How long it played.
-    pub ms_played: i64,
+    pub ended_at_ms: i64,
+    /// How long it played, in milliseconds.
+    pub played_ms: i64,
     /// The track, as `spotify:track:` and its ID.
     pub track_uri: String,
     /// The track's title.
@@ -103,10 +103,10 @@ impl SpotifyStream {
         if self.artist.is_empty() {
             return Err("master_metadata_album_artist_name");
         }
-        if !(0..LATEST_STREAM_END).contains(&self.ended_at) {
+        if !(0..LATEST_STREAM_END).contains(&self.ended_at_ms) {
             return Err("ts");
         }
-        if !(0..=LONGEST_STREAM_MS).contains(&self.ms_played) {
+        if !(0..=LONGEST_STREAM_MS).contains(&self.played_ms) {
             return Err("ms_played");
         }
         Ok(())
@@ -426,8 +426,8 @@ mod tests {
 
     fn stream() -> serde_json::Value {
         json!({
-            "endedAt": 1_552_684_449_000_i64,
-            "msPlayed": 221_000,
+            "endedAtMs": 1_552_684_449_000_i64,
+            "playedMs": 221_000,
             "trackUri": "spotify:track:0000000000000000000001",
             "title": "Low Tide",
             "artist": "Calla Brandt",

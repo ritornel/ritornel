@@ -771,8 +771,8 @@ mod tests {
 
     fn stream(title: &str) -> SpotifyStream {
         SpotifyStream {
-            ended_at: 1_552_684_449_000,
-            ms_played: 221_000,
+            ended_at_ms: 1_552_684_449_000,
+            played_ms: 221_000,
             track_uri: "spotify:track:0000000000000000000001".to_owned(),
             title: title.to_owned(),
             artist: "Calla Brandt".to_owned(),
@@ -866,9 +866,9 @@ mod tests {
         let scratch = Scratch::new();
         let staging = Staging::start(scratch.path().join("imports")).unwrap();
         let mut long = stream("Low Tide");
-        long.ms_played = i64::MAX;
+        long.played_ms = i64::MAX;
         let mut late = stream("Low Tide");
-        late.ended_at = i64::MAX;
+        late.ended_at_ms = i64::MAX;
         for wrong in [long, late] {
             assert!(matches!(
                 staging.stage(run(), 0, 1, READER, &[wrong], NOW),

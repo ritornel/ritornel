@@ -125,7 +125,7 @@ fn player(n: u8, name: &str) -> DeviceDetail {
             },
         },
         "settings": {
-            "format": { "kind": "lossless", "hiRes": "cd" },
+            "format": { "type": "lossless", "hiRes": "cd" },
             "coverPx": 500, "id3v1": false, "reserveBytes": null, "limitBytes": null,
             "whenFull": "ask", "onConnect": "ask", "readPlays": true, "scrobblePlays": true,
             "remindAfterDays": null,
@@ -494,7 +494,7 @@ impl Fake {
                     }
                     None => &there.run_rows,
                 };
-                let group = params["groupBy"] != "track" && params["parentId"].is_null();
+                let group = params["groupBy"] != "track" && params["parentKey"].is_null();
                 let left_out = params["excludeDone"] == json!(true);
                 let rows: Vec<&DeviceTrackRow> = rows
                     .iter()
@@ -506,7 +506,7 @@ impl Fake {
                     let bytes: u64 = rows.iter().map(|row| row.bytes).sum();
                     page(
                         vec![json!({
-                            "type": "group", "groupId": "album:one", "title": "Invented Album",
+                            "type": "group", "groupKey": "album:one", "title": "Invented Album",
                             "artist": "Invented Artist", "tracks": rows.len(), "albumTracks": 12,
                             "bytes": bytes, "bytesDone": 0, "state": "waiting",
                         })],
@@ -522,11 +522,11 @@ impl Fake {
             }
             "devices.music" => {
                 let device = device.ok_or_else(none)?;
-                let group = params["groupBy"] != "track" && params["parentId"].is_null();
+                let group = params["groupBy"] != "track" && params["parentKey"].is_null();
                 let rows = if group && !there.music.is_empty() {
                     let bytes: u64 = there.music.iter().map(|row| row.bytes).sum();
                     let mut row = json!({
-                        "type": "group", "groupId": "album:one", "title": "Invented Album",
+                        "type": "group", "groupKey": "album:one", "title": "Invented Album",
                         "artist": "Invented Artist", "tracks": there.music.len(),
                         "albumTracks": 12, "bytes": bytes,
                     });
@@ -547,7 +547,7 @@ impl Fake {
                 };
                 let mut page = page(rows, "rows");
                 let mut rev = device.device.device_revision;
-                if there.drift_music_once && !params["parentId"].is_null() {
+                if there.drift_music_once && !params["parentKey"].is_null() {
                     there.drift_music_once = false;
                     rev += 1;
                 }
@@ -3384,13 +3384,13 @@ fn the_music_on_it_is_read_once_it_is_looked_at_and_grouped_opened_and_paged(
         (asked["groupBy"].clone(), asked["limit"].clone()),
         (json!("album"), json!(100))
     );
-    assert!(asked["parentId"].is_null());
+    assert!(asked["parentKey"].is_null());
     assert!(open.drawn("music-group") && !open.drawn("nested-row"));
 
     // A group opens to its tracks, and one that is gone is not asked for.
     open.act(|devices, cx| devices.toggle_music_group("album:one", cx));
     assert_eq!(
-        open.fake.last("devices.music")["parentId"],
+        open.fake.last("devices.music")["parentKey"],
         json!("album:one")
     );
     assert!(open.drawn("nested-row"));

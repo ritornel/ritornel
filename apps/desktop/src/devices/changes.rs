@@ -323,12 +323,12 @@ impl DevicesPage {
         for row in &rows.rows {
             match row {
                 DeviceRow::Group(group) => {
-                    let expanded = open.rows.expanded.contains(&group.group_id);
+                    let expanded = open.rows.expanded.contains(&group.group_key);
                     list = list.child(self.group_row(open, detail, group, expanded, run, cx));
                     if !expanded {
                         continue;
                     }
-                    if let Some(tracks) = rows.groups.get(&group.group_id) {
+                    if let Some(tracks) = rows.groups.get(&group.group_key) {
                         // Where they all do the same, the group has said it.
                         let mixed = group.kind.is_none();
                         for track in &tracks.rows {
@@ -361,7 +361,7 @@ impl DevicesPage {
         cx: &Context<Self>,
     ) -> AnyElement {
         let by = open.grouped();
-        let title = group_title(open, detail, by, &group.group_id, group.title.as_deref());
+        let title = group_title(open, detail, by, &group.group_key, group.title.as_deref());
         let sub = group_sub(
             by,
             group.artist.as_deref(),
@@ -369,7 +369,7 @@ impl DevicesPage {
             group.album_tracks,
         );
         let (pill, tone) = rows::kind_pill(group.kind, group.reason);
-        let id = group.group_id.clone();
+        let id = group.group_key.clone();
         let label = title.clone();
         let row = Row::new(title)
             .lead(self.thumbs.of_group(by, group.image_id.map(Into::into)))

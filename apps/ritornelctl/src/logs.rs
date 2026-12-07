@@ -55,6 +55,12 @@ pub(crate) fn logs(
     server::print(&args.server, out, &result, render_logs)
 }
 
+/// When a line was logged, as UTC ISO 8601 to the millisecond.
+fn logged_at(at_ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(at_ms)
+        .map_or_else(|_| at_ms.to_string(), |at| format!("{at:.3}"))
+}
+
 fn render_logs(logs: &OpsLogs) -> String {
     if logs.entries.is_empty() {
         return if logs.truncated {
@@ -70,7 +76,7 @@ fn render_logs(logs: &OpsLogs) -> String {
         let _ = write!(
             out,
             "{} {:<5} {}: {}",
-            server::safe_text(&entry.ts),
+            logged_at(entry.logged_at_ms),
             level,
             server::safe_text(target),
             server::safe_text(&entry.message),
@@ -127,7 +133,6 @@ mod tests {
             server_id: (Id::from_bytes([1; 16])).into(),
             name: "desk".to_owned(),
             entries: vec![LogEntry {
-                ts: "2026-11-15T22:33:02.123Z".to_owned(),
                 logged_at_ms: 1_794_781_982_123,
                 level: LogLevel::Warn,
                 boot_id: Some(Id::from_bytes([0xb0; 16]).into()),
@@ -153,7 +158,6 @@ mod tests {
             server_id: (Id::from_bytes([1; 16])).into(),
             name: "desk".to_owned(),
             entries: vec![LogEntry {
-                ts: "2026-11-15T22:33:02.123Z\r".to_owned(),
                 logged_at_ms: 1_794_781_982_123,
                 level: LogLevel::Error,
                 boot_id: None,

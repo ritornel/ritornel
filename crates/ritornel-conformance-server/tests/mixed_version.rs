@@ -710,8 +710,8 @@ fn strict_deny_unknown_fields_enforced_against_real_hub() {
         // 3. imports.stage: valid control succeeds Ok; adding an unknown field on
         // either the request or a nested SpotifyStream fails Invalid naming it.
         let stream_valid = json!({
-            "endedAt": 1_764_000_000_000i64,
-            "msPlayed": 180_000i64,
+            "endedAtMs": 1_764_000_000_000i64,
+            "playedMs": 180_000i64,
             "trackUri": "spotify:track:test123",
             "title": "Track",
             "artist": "Artist",

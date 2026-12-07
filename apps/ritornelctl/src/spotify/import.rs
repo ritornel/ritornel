@@ -416,8 +416,8 @@ mod tests {
 
     fn stream(title: String) -> SpotifyStream {
         SpotifyStream {
-            ended_at: 1_552_684_449_000,
-            ms_played: 221_000,
+            ended_at_ms: 1_552_684_449_000,
+            played_ms: 221_000,
             track_uri: "spotify:track:0000000000000000000001".to_owned(),
             title,
             artist: "Calla Brandt".to_owned(),

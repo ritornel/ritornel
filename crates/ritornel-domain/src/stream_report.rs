@@ -127,7 +127,7 @@ fn key_at(r: &SpotifyStream, place: u32) -> Vec<u8> {
         .track_uri
         .strip_prefix("spotify:track:")
         .unwrap_or(&r.track_uri);
-    format!("sp1:{}:{}:{id}:{place}", r.ended_at, r.ms_played).into_bytes()
+    format!("sp1:{}:{}:{id}:{place}", r.ended_at_ms, r.played_ms).into_bytes()
 }
 
 /// How near a stored record a row of an archive must be to take its place.
@@ -168,9 +168,13 @@ pub fn keyed(records: Vec<SpotifyStream>, stored: &HashMap<Vec<u8>, SpotifyStrea
     let mut held: HashMap<Group<'_>, Vec<(u32, &SpotifyStream)>> = HashMap::new();
     for (key, record) in stored {
         if let Some(place) = place_of(key) {
-            held.entry((record.ended_at, record.ms_played, record.track_uri.as_str()))
-                .or_default()
-                .push((place, record));
+            held.entry((
+                record.ended_at_ms,
+                record.played_ms,
+                record.track_uri.as_str(),
+            ))
+            .or_default()
+            .push((place, record));
         }
     }
     for places in held.values_mut() {
@@ -179,7 +183,7 @@ pub fn keyed(records: Vec<SpotifyStream>, stored: &HashMap<Vec<u8>, SpotifyStrea
     let mut groups: BTreeMap<Group<'_>, Vec<usize>> = BTreeMap::new();
     for (at, r) in records.iter().enumerate() {
         groups
-            .entry((r.ended_at, r.ms_played, r.track_uri.as_str()))
+            .entry((r.ended_at_ms, r.played_ms, r.track_uri.as_str()))
             .or_default()
             .push(at);
     }
@@ -302,7 +306,7 @@ fn added(
             continue;
         };
         let (counts, _) = judge_alone(
-            record.ms_played,
+            record.played_ms,
             lengths.get(&record.track_uri).copied(),
             record.reason_end.as_deref(),
         );
@@ -440,7 +444,7 @@ pub fn dry_run(input: &DryRunInput<'_>) -> ImportReport {
                     continue;
                 };
                 let (counts, outcome) = judge_alone(
-                    record.ms_played,
+                    record.played_ms,
                     lengths.get(&record.track_uri).copied(),
                     record.reason_end.as_deref(),
                 );
@@ -606,7 +610,7 @@ fn offline_facts(streams: &[Stream], matched: &Matched) -> (u64, u64, u64, u64) 
             continue;
         };
         stamped += 1;
-        let near = |at: i128| (at - i128::from(r.ended_at)).abs() <= i128::from(OFFLINE_NEAR_MS);
+        let near = |at: i128| (at - i128::from(r.ended_at_ms)).abs() <= i128::from(OFFLINE_NEAR_MS);
         if near(i128::from(at) * 1000) {
             seconds += 1;
         } else if near(i128::from(at)) {
@@ -706,7 +710,7 @@ fn samples(input: &DryRunInput<'_>, matched: &Matched) -> Vec<JoinSample> {
                 scrobble_artist: scrobble.artist.clone(),
                 scrobble_title: scrobble.title.clone(),
                 from_start_ms: scrobble.at_ms - event.start_ms,
-                played_ms: record.ms_played,
+                played_ms: record.played_ms,
             });
         }
     }
@@ -723,8 +727,8 @@ mod tests {
 
     fn record(end_s: i64, played_s: i64, title: &str, reason_end: &str) -> SpotifyStream {
         SpotifyStream {
-            ended_at: EVENING + end_s * 1000,
-            ms_played: played_s * 1000,
+            ended_at_ms: EVENING + end_s * 1000,
+            played_ms: played_s * 1000,
             track_uri: format!("spotify:track:{}", title.replace(' ', "")),
             title: title.to_owned(),
             artist: "Calla Brandt".to_owned(),

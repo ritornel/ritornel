@@ -88,7 +88,7 @@ pub enum LinkHandoffParams {
 /// The durable outcome of a step, or a load whose receipt is still absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "step", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum HandoffResult {
     /// The source is paused and still owns the queue.
     Taken { snapshot: HandoffSnapshot },
@@ -142,7 +142,7 @@ mod tests {
     fn taken_response_tolerates_additive_play_context_fields() {
         let id = |b: u8| Id::from_bytes([b; 16]);
         let wire = json!({
-            "step": "taken",
+            "type": "taken",
             "snapshot": {
                 "entries": [{
                     "entryId": QueueEntryId::from(id(1)),

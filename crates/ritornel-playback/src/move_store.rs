@@ -554,14 +554,14 @@ mod tests {
             (
                 2,
                 format!(
-                    r#"{{"step":"taken","snapshot":{{"entryId":"{}","queueRevision":3}}}}"#,
+                    r#"{{"type":"taken","snapshot":{{"entryId":"{}","queueRevision":3}}}}"#,
                     id(22)
                 ),
             ),
             (
                 3,
                 format!(
-                    r#"{{"step":"taken","snapshot":{{"entryId":"{entry}","queueRevision":4}}}}"#
+                    r#"{{"type":"taken","snapshot":{{"entryId":"{entry}","queueRevision":4}}}}"#
                 ),
             ),
         ];

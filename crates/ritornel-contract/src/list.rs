@@ -153,7 +153,7 @@ pub struct Filter {
 /// A condition on a row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "is", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Predicate {
     /// Records whose artist credit names this artist, or songs whose
     /// credit does: an artist's records and songs.
@@ -252,19 +252,19 @@ pub(crate) fn check_tagged<E: serde::de::Error>(
 fn check_strict_predicate<E: serde::de::Error>(val: &serde_json::Value) -> Result<(), E> {
     check_tagged(
         val,
-        "is",
+        "type",
         &[
-            ("by_artist", &["is", "artistId"]),
-            ("with_artist", &["is", "artistId"]),
-            ("no_record", &["is"]),
-            ("rated_at_least", &["is", "rating"]),
-            ("added_within", &["is", "days"]),
-            ("played_within", &["is", "days"]),
-            ("of_kind", &["is", "kind"]),
-            ("artists", &["is", "artistIds"]),
-            ("tracks", &["is", "trackIds"]),
-            ("albums", &["is", "albums"]),
-            ("all", &["is", "of"]),
+            ("by_artist", &["type", "artistId"]),
+            ("with_artist", &["type", "artistId"]),
+            ("no_record", &["type"]),
+            ("rated_at_least", &["type", "rating"]),
+            ("added_within", &["type", "days"]),
+            ("played_within", &["type", "days"]),
+            ("of_kind", &["type", "kind"]),
+            ("artists", &["type", "artistIds"]),
+            ("tracks", &["type", "trackIds"]),
+            ("albums", &["type", "albums"]),
+            ("all", &["type", "of"]),
         ],
     )?;
     if let Some(xs) = val.get("albums").and_then(serde_json::Value::as_array) {
@@ -987,7 +987,7 @@ mod tests {
             "text": "night",
             "filter": {
                 "version": 1,
-                "where": { "is": "by_artist", "artistId": ArtistId::from(id(0xa1)) },
+                "where": { "type": "by_artist", "artistId": ArtistId::from(id(0xa1)) },
             },
             "sort": "year",
             "offset": 0,
@@ -1093,30 +1093,30 @@ mod tests {
         for (predicate, wire) in [
             (
                 Predicate::RatedAtLeast { rating: 80 },
-                json!({ "is": "rated_at_least", "rating": 80 }),
+                json!({ "type": "rated_at_least", "rating": 80 }),
             ),
             (
                 Predicate::PlayedWithin { days: 30 },
-                json!({ "is": "played_within", "days": 30 }),
+                json!({ "type": "played_within", "days": 30 }),
             ),
             (
                 Predicate::OfKind {
                     kind: RecordType::Ep,
                 },
-                json!({ "is": "of_kind", "kind": "ep" }),
+                json!({ "type": "of_kind", "kind": "ep" }),
             ),
             (
                 Predicate::Artists {
                     artist_ids: vec![id(1).into()],
                 },
-                json!({ "is": "artists", "artistIds": [ArtistId::from(id(1))] }),
+                json!({ "type": "artists", "artistIds": [ArtistId::from(id(1))] }),
             ),
             (
                 Predicate::Albums {
                     albums: vec![AlbumRef::ReleaseGroup { id: id(2).into() }],
                 },
                 json!({
-                    "is": "albums",
+                    "type": "albums",
                     "albums": [{ "type": "release_group", "id": ReleaseGroupId::from(id(2)) }],
                 }),
             ),
@@ -1124,7 +1124,7 @@ mod tests {
                 Predicate::Tracks {
                     track_ids: vec![id(3).into()],
                 },
-                json!({ "is": "tracks", "trackIds": [TrackId::from(id(3))] }),
+                json!({ "type": "tracks", "trackIds": [TrackId::from(id(3))] }),
             ),
         ] {
             assert_eq!(serde_json::to_value(&predicate).unwrap(), wire);
@@ -1138,8 +1138,11 @@ mod tests {
     #[test]
     fn predicates_nest_and_a_discography_section_names_its_shelf() {
         let wire = json!({
-            "is": "all",
-            "of": [{ "is": "by_artist", "artistId": ArtistId::from(id(1)) }, { "is": "no_record" }],
+            "type": "all",
+            "of": [
+                { "type": "by_artist", "artistId": ArtistId::from(id(1)) },
+                { "type": "no_record" },
+            ],
         });
         let predicate: Predicate = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(
@@ -1215,7 +1218,7 @@ mod tests {
         assert!(
             serde_json::from_value::<Filter>(json!({
                 "version": 1,
-                "where": { "is": "no_record", "futureKey": true },
+                "where": { "type": "no_record", "futureKey": true },
                 "futureFilterKey": true,
             }))
             .is_ok()
@@ -1231,7 +1234,7 @@ mod tests {
         let filter_err = serde_json::from_value::<ListParams>(json!({
             "filter": {
                 "version": 1,
-                "where": { "is": "no_record" },
+                "where": { "type": "no_record" },
                 "bogus": true,
             }
         }))
@@ -1241,7 +1244,7 @@ mod tests {
         let pred_err = serde_json::from_value::<ListParams>(json!({
             "filter": {
                 "version": 1,
-                "where": { "is": "rated_at_least", "rating": 80, "bogus": true },
+                "where": { "type": "rated_at_least", "rating": 80, "bogus": true },
             }
         }))
         .unwrap_err();
@@ -1251,8 +1254,8 @@ mod tests {
             "filter": {
                 "version": 1,
                 "where": {
-                    "is": "all",
-                    "of": [{ "is": "no_record", "bogus": true }],
+                    "type": "all",
+                    "of": [{ "type": "no_record", "bogus": true }],
                 },
             },
             "target": { "type": "prefix", "text": "a" },
@@ -1299,7 +1302,7 @@ mod tests {
             "filter": {
                 "version": 1,
                 "where": {
-                    "is": "albums",
+                    "type": "albums",
                     "albums": [future_album_ref],
                 }
             }
@@ -1311,7 +1314,7 @@ mod tests {
         );
 
         let array_filter_err = serde_json::from_value::<ListParams>(json!({
-            "filter": [1, { "is": "no_record" }]
+            "filter": [1, { "type": "no_record" }]
         }))
         .unwrap_err();
         assert!(

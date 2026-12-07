@@ -142,7 +142,7 @@ impl From<Profile> for ritornel_contract::transcode::Profile {
                 mode: match mode {
                     Mp3::V0 => wire::Mp3::V0,
                     Mp3::V2 => wire::Mp3::V2,
-                    Mp3::Cbr(kbps) => wire::Mp3::Cbr(kbps),
+                    Mp3::Cbr(kbps) => wire::Mp3::Cbr { bitrate_kbps: kbps },
                 },
             },
             Target::Opus {

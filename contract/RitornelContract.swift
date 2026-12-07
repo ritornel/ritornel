@@ -766,7 +766,7 @@ public enum Awake: Codable, Hashable, Sendable {
     case always
     case never
     case unrecognized([String: JSONValue])
-    private enum Keys: String, CodingKey { case tag = "mode" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
@@ -1020,7 +1020,7 @@ public enum DeviceFormat: Codable, Hashable, Sendable {
     }
     case encode(Encode)
     case unrecognized([String: JSONValue])
-    private enum Keys: String, CodingKey { case tag = "kind" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
@@ -1130,7 +1130,7 @@ public enum DeviceLossyTarget: Codable, Hashable, Sendable {
     }
     case opus(Opus)
     case unrecognized([String: JSONValue])
-    private enum Keys: String, CodingKey { case tag = "codec" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
@@ -1159,13 +1159,13 @@ public struct DeviceMusicParams: Codable, Hashable, Sendable {
     public var groupBy: DeviceGroupBy?
     public var limit: Int64
     public var offset: Int64
-    public var parentId: String?
-    public init(deviceId: RitornelID<IDKinds.device>, groupBy: DeviceGroupBy? = nil, limit: Int64, offset: Int64, parentId: String? = nil) {
+    public var parentKey: String?
+    public init(deviceId: RitornelID<IDKinds.device>, groupBy: DeviceGroupBy? = nil, limit: Int64, offset: Int64, parentKey: String? = nil) {
         self.deviceId = deviceId
         self.groupBy = groupBy
         self.limit = limit
         self.offset = offset
-        self.parentId = parentId
+        self.parentKey = parentKey
     }
 }
 
@@ -2208,36 +2208,37 @@ public enum MetadataTarget: Codable, Hashable, Sendable {
 public enum Mp3: Codable, Hashable, Sendable {
     case v0
     case v2
-    case cbr(Int64)
-    case unrecognized(String)
-    case unrecognizedObject([String: JSONValue])
+    public struct Cbr: Codable, Hashable, Sendable {
+        public var bitrateKbps: Int64
+        public init(bitrateKbps: Int64) {
+            self.bitrateKbps = bitrateKbps
+        }
+    }
+    case cbr(Cbr)
+    case unrecognized([String: JSONValue])
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
-        let c = try decoder.singleValueContainer()
-        if let tag = try? c.decode(String.self) {
-            switch tag {
-            case "v0": self = .v0
-            case "v2": self = .v2
-            default: self = .unrecognized(tag)
-            }
-            return
-        }
-        let map = try decoder.container(keyedBy: WireKey.self)
-        guard map.allKeys.count == 1, let key = map.allKeys.first else {
-            throw DecodingError.dataCorruptedError(in: c, debugDescription: "Expected one tagged payload")
-        }
-        switch key.stringValue {
-        case "cbr": self = .cbr(try map.decode(Int64.self, forKey: key))
-        default: self = .unrecognizedObject(try c.decode([String: JSONValue].self))
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .tag) {
+        case "v0": self = .v0
+        case "v2": self = .v2
+        case "cbr": self = .cbr(try Cbr(from: decoder))
+        default: self = .unrecognized(try [String: JSONValue](from: decoder))
         }
     }
     public func encode(to encoder: Encoder) throws {
-        var c = encoder.singleValueContainer()
         switch self {
-        case .v0: try c.encode("v0")
-        case .v2: try c.encode("v2")
-        case let .cbr(v): try c.encode(["cbr": v])
-        case let .unrecognized(tag): try c.encode(tag)
-        case let .unrecognizedObject(map): try c.encode(map)
+        case .v0:
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("v0", forKey: .tag)
+        case .v2:
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("v2", forKey: .tag)
+        case let .cbr(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("cbr", forKey: .tag)
+        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -3008,7 +3009,7 @@ public enum Predicate: Codable, Hashable, Sendable {
     }
     case all(All)
     case unrecognized([String: JSONValue])
-    private enum Keys: String, CodingKey { case tag = "is" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
@@ -3611,13 +3612,13 @@ public struct SourcesItemsParams: Codable, Hashable, Sendable {
 public struct SpotifyStream: Codable, Hashable, Sendable {
     public var album: String?
     public var artist: String
-    public var endedAt: Int64
+    public var endedAtMs: Int64
     public var hardwareKind: HardwareKind?
     public var incognito: Bool?
-    public var msPlayed: Int64
     public var offline: Bool?
     public var offlineTimestamp: Int64?
     public var platform: Platform?
+    public var playedMs: Int64
     public var reasonEnd: String?
     public var reasonStart: String?
     public var shuffle: Bool?
@@ -3625,16 +3626,16 @@ public struct SpotifyStream: Codable, Hashable, Sendable {
     public var title: String
     public var trackUri: String
     public var via: PlayedVia?
-    public init(album: String? = nil, artist: String, endedAt: Int64, hardwareKind: HardwareKind? = nil, incognito: Bool? = nil, msPlayed: Int64, offline: Bool? = nil, offlineTimestamp: Int64? = nil, platform: Platform? = nil, reasonEnd: String? = nil, reasonStart: String? = nil, shuffle: Bool? = nil, skipped: Bool? = nil, title: String, trackUri: String, via: PlayedVia? = nil) {
+    public init(album: String? = nil, artist: String, endedAtMs: Int64, hardwareKind: HardwareKind? = nil, incognito: Bool? = nil, offline: Bool? = nil, offlineTimestamp: Int64? = nil, platform: Platform? = nil, playedMs: Int64, reasonEnd: String? = nil, reasonStart: String? = nil, shuffle: Bool? = nil, skipped: Bool? = nil, title: String, trackUri: String, via: PlayedVia? = nil) {
         self.album = album
         self.artist = artist
-        self.endedAt = endedAt
+        self.endedAtMs = endedAtMs
         self.hardwareKind = hardwareKind
         self.incognito = incognito
-        self.msPlayed = msPlayed
         self.offline = offline
         self.offlineTimestamp = offlineTimestamp
         self.platform = platform
+        self.playedMs = playedMs
         self.reasonEnd = reasonEnd
         self.reasonStart = reasonStart
         self.shuffle = shuffle
@@ -3722,25 +3723,25 @@ public struct SyncActionsParams: Codable, Hashable, Sendable {
     public var kind: SyncActionKind?
     public var limit: Int64
     public var offset: Int64
-    public var parentId: String?
+    public var parentKey: String?
     public var planRevision: Int64?
     public var state: SyncActionState?
     public var syncRuleId: RitornelID<IDKinds.syncrule>?
     public var syncRunId: RitornelID<IDKinds.syncrun>?
-    public init(deviceId: RitornelID<IDKinds.device>, excludeDone: Bool = false, groupBy: DeviceGroupBy? = nil, kind: SyncActionKind? = nil, limit: Int64, offset: Int64, parentId: String? = nil, planRevision: Int64? = nil, state: SyncActionState? = nil, syncRuleId: RitornelID<IDKinds.syncrule>? = nil, syncRunId: RitornelID<IDKinds.syncrun>? = nil) {
+    public init(deviceId: RitornelID<IDKinds.device>, excludeDone: Bool = false, groupBy: DeviceGroupBy? = nil, kind: SyncActionKind? = nil, limit: Int64, offset: Int64, parentKey: String? = nil, planRevision: Int64? = nil, state: SyncActionState? = nil, syncRuleId: RitornelID<IDKinds.syncrule>? = nil, syncRunId: RitornelID<IDKinds.syncrun>? = nil) {
         self.deviceId = deviceId
         self.excludeDone = excludeDone
         self.groupBy = groupBy
         self.kind = kind
         self.limit = limit
         self.offset = offset
-        self.parentId = parentId
+        self.parentKey = parentKey
         self.planRevision = planRevision
         self.state = state
         self.syncRuleId = syncRuleId
         self.syncRunId = syncRunId
     }
-    private enum CodingKeys: String, CodingKey { case deviceId, excludeDone, groupBy, kind, limit, offset, parentId, planRevision, state, syncRuleId, syncRunId }
+    private enum CodingKeys: String, CodingKey { case deviceId, excludeDone, groupBy, kind, limit, offset, parentKey, planRevision, state, syncRuleId, syncRunId }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.deviceId = try c.decode(RitornelID<IDKinds.device>.self, forKey: .deviceId)
@@ -3749,7 +3750,7 @@ public struct SyncActionsParams: Codable, Hashable, Sendable {
         self.kind = try c.decodeIfPresent(SyncActionKind.self, forKey: .kind)
         self.limit = try c.decode(Int64.self, forKey: .limit)
         self.offset = try c.decode(Int64.self, forKey: .offset)
-        self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+        self.parentKey = try c.decodeIfPresent(String.self, forKey: .parentKey)
         self.planRevision = try c.decodeIfPresent(Int64.self, forKey: .planRevision)
         self.state = try c.decodeIfPresent(SyncActionState.self, forKey: .state)
         self.syncRuleId = try c.decodeIfPresent(RitornelID<IDKinds.syncrule>.self, forKey: .syncRuleId)
@@ -3763,7 +3764,7 @@ public struct SyncActionsParams: Codable, Hashable, Sendable {
         try c.encodeIfPresent(self.kind, forKey: .kind)
         try c.encode(self.limit, forKey: .limit)
         try c.encode(self.offset, forKey: .offset)
-        try c.encodeIfPresent(self.parentId, forKey: .parentId)
+        try c.encodeIfPresent(self.parentKey, forKey: .parentKey)
         try c.encodeIfPresent(self.planRevision, forKey: .planRevision)
         try c.encodeIfPresent(self.state, forKey: .state)
         try c.encodeIfPresent(self.syncRuleId, forKey: .syncRuleId)
@@ -5516,39 +5517,39 @@ public struct DeviceGroupRow: Codable, Hashable, Sendable {
     public var artist: String?
     public var bytes: Int64
     public var bytesDone: Int64
-    public var groupId: String
+    public var groupKey: String
     public var imageId: RitornelID<IDKinds.image>?
     public var kind: SyncActionKind?
-    public var parentId: String?
+    public var parentKey: String?
     public var reason: SyncActionReason?
     public var state: SyncActionState
     public var title: String?
     public var tracks: Int64
-    public init(albumTracks: Int64? = nil, artist: String?, bytes: Int64, bytesDone: Int64, groupId: String, imageId: RitornelID<IDKinds.image>? = nil, kind: SyncActionKind? = nil, parentId: String? = nil, reason: SyncActionReason? = nil, state: SyncActionState, title: String?, tracks: Int64) {
+    public init(albumTracks: Int64? = nil, artist: String?, bytes: Int64, bytesDone: Int64, groupKey: String, imageId: RitornelID<IDKinds.image>? = nil, kind: SyncActionKind? = nil, parentKey: String? = nil, reason: SyncActionReason? = nil, state: SyncActionState, title: String?, tracks: Int64) {
         self.albumTracks = albumTracks
         self.artist = artist
         self.bytes = bytes
         self.bytesDone = bytesDone
-        self.groupId = groupId
+        self.groupKey = groupKey
         self.imageId = imageId
         self.kind = kind
-        self.parentId = parentId
+        self.parentKey = parentKey
         self.reason = reason
         self.state = state
         self.title = title
         self.tracks = tracks
     }
-    private enum CodingKeys: String, CodingKey { case albumTracks, artist, bytes, bytesDone, groupId, imageId, kind, parentId, reason, state, title, tracks }
+    private enum CodingKeys: String, CodingKey { case albumTracks, artist, bytes, bytesDone, groupKey, imageId, kind, parentKey, reason, state, title, tracks }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.albumTracks = try c.decodeIfPresent(Int64.self, forKey: .albumTracks)
         self.artist = try c.decode(String?.self, forKey: .artist)
         self.bytes = try c.decode(Int64.self, forKey: .bytes)
         self.bytesDone = try c.decode(Int64.self, forKey: .bytesDone)
-        self.groupId = try c.decode(String.self, forKey: .groupId)
+        self.groupKey = try c.decode(String.self, forKey: .groupKey)
         self.imageId = try c.decodeIfPresent(RitornelID<IDKinds.image>.self, forKey: .imageId)
         self.kind = try c.decodeIfPresent(SyncActionKind.self, forKey: .kind)
-        self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+        self.parentKey = try c.decodeIfPresent(String.self, forKey: .parentKey)
         self.reason = try c.decodeIfPresent(SyncActionReason.self, forKey: .reason)
         self.state = try c.decode(SyncActionState.self, forKey: .state)
         self.title = try c.decode(String?.self, forKey: .title)
@@ -5560,10 +5561,10 @@ public struct DeviceGroupRow: Codable, Hashable, Sendable {
         try c.encode(self.artist, forKey: .artist)
         try c.encode(self.bytes, forKey: .bytes)
         try c.encode(self.bytesDone, forKey: .bytesDone)
-        try c.encode(self.groupId, forKey: .groupId)
+        try c.encode(self.groupKey, forKey: .groupKey)
         try c.encodeIfPresent(self.imageId, forKey: .imageId)
         try c.encodeIfPresent(self.kind, forKey: .kind)
-        try c.encodeIfPresent(self.parentId, forKey: .parentId)
+        try c.encodeIfPresent(self.parentKey, forKey: .parentKey)
         try c.encodeIfPresent(self.reason, forKey: .reason)
         try c.encode(self.state, forKey: .state)
         try c.encode(self.title, forKey: .title)
@@ -5723,32 +5724,32 @@ public struct DeviceMusicGroupRow: Codable, Hashable, Sendable {
     public var albumTracks: Int64?
     public var artist: String?
     public var bytes: Int64
-    public var groupId: String
+    public var groupKey: String
     public var imageId: RitornelID<IDKinds.image>?
-    public var parentId: String?
+    public var parentKey: String?
     public var pending: DevicePendingChange?
     public var title: String?
     public var tracks: Int64
-    public init(albumTracks: Int64? = nil, artist: String?, bytes: Int64, groupId: String, imageId: RitornelID<IDKinds.image>? = nil, parentId: String? = nil, pending: DevicePendingChange? = nil, title: String?, tracks: Int64) {
+    public init(albumTracks: Int64? = nil, artist: String?, bytes: Int64, groupKey: String, imageId: RitornelID<IDKinds.image>? = nil, parentKey: String? = nil, pending: DevicePendingChange? = nil, title: String?, tracks: Int64) {
         self.albumTracks = albumTracks
         self.artist = artist
         self.bytes = bytes
-        self.groupId = groupId
+        self.groupKey = groupKey
         self.imageId = imageId
-        self.parentId = parentId
+        self.parentKey = parentKey
         self.pending = pending
         self.title = title
         self.tracks = tracks
     }
-    private enum CodingKeys: String, CodingKey { case albumTracks, artist, bytes, groupId, imageId, parentId, pending, title, tracks }
+    private enum CodingKeys: String, CodingKey { case albumTracks, artist, bytes, groupKey, imageId, parentKey, pending, title, tracks }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.albumTracks = try c.decodeIfPresent(Int64.self, forKey: .albumTracks)
         self.artist = try c.decode(String?.self, forKey: .artist)
         self.bytes = try c.decode(Int64.self, forKey: .bytes)
-        self.groupId = try c.decode(String.self, forKey: .groupId)
+        self.groupKey = try c.decode(String.self, forKey: .groupKey)
         self.imageId = try c.decodeIfPresent(RitornelID<IDKinds.image>.self, forKey: .imageId)
-        self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+        self.parentKey = try c.decodeIfPresent(String.self, forKey: .parentKey)
         self.pending = try c.decodeIfPresent(DevicePendingChange.self, forKey: .pending)
         self.title = try c.decode(String?.self, forKey: .title)
         self.tracks = try c.decode(Int64.self, forKey: .tracks)
@@ -5758,9 +5759,9 @@ public struct DeviceMusicGroupRow: Codable, Hashable, Sendable {
         try c.encodeIfPresent(self.albumTracks, forKey: .albumTracks)
         try c.encode(self.artist, forKey: .artist)
         try c.encode(self.bytes, forKey: .bytes)
-        try c.encode(self.groupId, forKey: .groupId)
+        try c.encode(self.groupKey, forKey: .groupKey)
         try c.encodeIfPresent(self.imageId, forKey: .imageId)
-        try c.encodeIfPresent(self.parentId, forKey: .parentId)
+        try c.encodeIfPresent(self.parentKey, forKey: .parentKey)
         try c.encodeIfPresent(self.pending, forKey: .pending)
         try c.encode(self.title, forKey: .title)
         try c.encode(self.tracks, forKey: .tracks)
@@ -5772,32 +5773,32 @@ public enum DeviceMusicRow: Codable, Hashable, Sendable {
         public var albumTracks: Int64?
         public var artist: String?
         public var bytes: Int64
-        public var groupId: String
+        public var groupKey: String
         public var imageId: RitornelID<IDKinds.image>?
-        public var parentId: String?
+        public var parentKey: String?
         public var pending: DevicePendingChange?
         public var title: String?
         public var tracks: Int64
-        public init(albumTracks: Int64? = nil, artist: String?, bytes: Int64, groupId: String, imageId: RitornelID<IDKinds.image>? = nil, parentId: String? = nil, pending: DevicePendingChange? = nil, title: String?, tracks: Int64) {
+        public init(albumTracks: Int64? = nil, artist: String?, bytes: Int64, groupKey: String, imageId: RitornelID<IDKinds.image>? = nil, parentKey: String? = nil, pending: DevicePendingChange? = nil, title: String?, tracks: Int64) {
             self.albumTracks = albumTracks
             self.artist = artist
             self.bytes = bytes
-            self.groupId = groupId
+            self.groupKey = groupKey
             self.imageId = imageId
-            self.parentId = parentId
+            self.parentKey = parentKey
             self.pending = pending
             self.title = title
             self.tracks = tracks
         }
-        private enum CodingKeys: String, CodingKey { case albumTracks, artist, bytes, groupId, imageId, parentId, pending, title, tracks }
+        private enum CodingKeys: String, CodingKey { case albumTracks, artist, bytes, groupKey, imageId, parentKey, pending, title, tracks }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.albumTracks = try c.decodeIfPresent(Int64.self, forKey: .albumTracks)
             self.artist = try c.decode(String?.self, forKey: .artist)
             self.bytes = try c.decode(Int64.self, forKey: .bytes)
-            self.groupId = try c.decode(String.self, forKey: .groupId)
+            self.groupKey = try c.decode(String.self, forKey: .groupKey)
             self.imageId = try c.decodeIfPresent(RitornelID<IDKinds.image>.self, forKey: .imageId)
-            self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+            self.parentKey = try c.decodeIfPresent(String.self, forKey: .parentKey)
             self.pending = try c.decodeIfPresent(DevicePendingChange.self, forKey: .pending)
             self.title = try c.decode(String?.self, forKey: .title)
             self.tracks = try c.decode(Int64.self, forKey: .tracks)
@@ -5807,9 +5808,9 @@ public enum DeviceMusicRow: Codable, Hashable, Sendable {
             try c.encodeIfPresent(self.albumTracks, forKey: .albumTracks)
             try c.encode(self.artist, forKey: .artist)
             try c.encode(self.bytes, forKey: .bytes)
-            try c.encode(self.groupId, forKey: .groupId)
+            try c.encode(self.groupKey, forKey: .groupKey)
             try c.encodeIfPresent(self.imageId, forKey: .imageId)
-            try c.encodeIfPresent(self.parentId, forKey: .parentId)
+            try c.encodeIfPresent(self.parentKey, forKey: .parentKey)
             try c.encodeIfPresent(self.pending, forKey: .pending)
             try c.encode(self.title, forKey: .title)
             try c.encode(self.tracks, forKey: .tracks)
@@ -5822,26 +5823,26 @@ public enum DeviceMusicRow: Codable, Hashable, Sendable {
         public var bytes: Int64
         public var discNumber: Int64?
         public var imageId: RitornelID<IDKinds.image>?
-        public var parentId: String?
+        public var parentKey: String?
         public var pending: DevicePendingChange?
         public var title: String?
         public var trackId: RitornelID<IDKinds.track>
         public var trackNumber: Int64?
         public var writtenAtMs: Int64
-        public init(album: String? = nil, artist: String?, bytes: Int64, discNumber: Int64? = nil, imageId: RitornelID<IDKinds.image>? = nil, parentId: String? = nil, pending: DevicePendingChange? = nil, title: String?, trackId: RitornelID<IDKinds.track>, trackNumber: Int64? = nil, writtenAtMs: Int64) {
+        public init(album: String? = nil, artist: String?, bytes: Int64, discNumber: Int64? = nil, imageId: RitornelID<IDKinds.image>? = nil, parentKey: String? = nil, pending: DevicePendingChange? = nil, title: String?, trackId: RitornelID<IDKinds.track>, trackNumber: Int64? = nil, writtenAtMs: Int64) {
             self.album = album
             self.artist = artist
             self.bytes = bytes
             self.discNumber = discNumber
             self.imageId = imageId
-            self.parentId = parentId
+            self.parentKey = parentKey
             self.pending = pending
             self.title = title
             self.trackId = trackId
             self.trackNumber = trackNumber
             self.writtenAtMs = writtenAtMs
         }
-        private enum CodingKeys: String, CodingKey { case album, artist, bytes, discNumber, imageId, parentId, pending, title, trackId, trackNumber, writtenAtMs }
+        private enum CodingKeys: String, CodingKey { case album, artist, bytes, discNumber, imageId, parentKey, pending, title, trackId, trackNumber, writtenAtMs }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.album = try c.decodeIfPresent(String.self, forKey: .album)
@@ -5849,7 +5850,7 @@ public enum DeviceMusicRow: Codable, Hashable, Sendable {
             self.bytes = try c.decode(Int64.self, forKey: .bytes)
             self.discNumber = try c.decodeIfPresent(Int64.self, forKey: .discNumber)
             self.imageId = try c.decodeIfPresent(RitornelID<IDKinds.image>.self, forKey: .imageId)
-            self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+            self.parentKey = try c.decodeIfPresent(String.self, forKey: .parentKey)
             self.pending = try c.decodeIfPresent(DevicePendingChange.self, forKey: .pending)
             self.title = try c.decode(String?.self, forKey: .title)
             self.trackId = try c.decode(RitornelID<IDKinds.track>.self, forKey: .trackId)
@@ -5863,7 +5864,7 @@ public enum DeviceMusicRow: Codable, Hashable, Sendable {
             try c.encode(self.bytes, forKey: .bytes)
             try c.encodeIfPresent(self.discNumber, forKey: .discNumber)
             try c.encodeIfPresent(self.imageId, forKey: .imageId)
-            try c.encodeIfPresent(self.parentId, forKey: .parentId)
+            try c.encodeIfPresent(self.parentKey, forKey: .parentKey)
             try c.encodeIfPresent(self.pending, forKey: .pending)
             try c.encode(self.title, forKey: .title)
             try c.encode(self.trackId, forKey: .trackId)
@@ -5903,26 +5904,26 @@ public struct DeviceMusicTrackRow: Codable, Hashable, Sendable {
     public var bytes: Int64
     public var discNumber: Int64?
     public var imageId: RitornelID<IDKinds.image>?
-    public var parentId: String?
+    public var parentKey: String?
     public var pending: DevicePendingChange?
     public var title: String?
     public var trackId: RitornelID<IDKinds.track>
     public var trackNumber: Int64?
     public var writtenAtMs: Int64
-    public init(album: String? = nil, artist: String?, bytes: Int64, discNumber: Int64? = nil, imageId: RitornelID<IDKinds.image>? = nil, parentId: String? = nil, pending: DevicePendingChange? = nil, title: String?, trackId: RitornelID<IDKinds.track>, trackNumber: Int64? = nil, writtenAtMs: Int64) {
+    public init(album: String? = nil, artist: String?, bytes: Int64, discNumber: Int64? = nil, imageId: RitornelID<IDKinds.image>? = nil, parentKey: String? = nil, pending: DevicePendingChange? = nil, title: String?, trackId: RitornelID<IDKinds.track>, trackNumber: Int64? = nil, writtenAtMs: Int64) {
         self.album = album
         self.artist = artist
         self.bytes = bytes
         self.discNumber = discNumber
         self.imageId = imageId
-        self.parentId = parentId
+        self.parentKey = parentKey
         self.pending = pending
         self.title = title
         self.trackId = trackId
         self.trackNumber = trackNumber
         self.writtenAtMs = writtenAtMs
     }
-    private enum CodingKeys: String, CodingKey { case album, artist, bytes, discNumber, imageId, parentId, pending, title, trackId, trackNumber, writtenAtMs }
+    private enum CodingKeys: String, CodingKey { case album, artist, bytes, discNumber, imageId, parentKey, pending, title, trackId, trackNumber, writtenAtMs }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.album = try c.decodeIfPresent(String.self, forKey: .album)
@@ -5930,7 +5931,7 @@ public struct DeviceMusicTrackRow: Codable, Hashable, Sendable {
         self.bytes = try c.decode(Int64.self, forKey: .bytes)
         self.discNumber = try c.decodeIfPresent(Int64.self, forKey: .discNumber)
         self.imageId = try c.decodeIfPresent(RitornelID<IDKinds.image>.self, forKey: .imageId)
-        self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+        self.parentKey = try c.decodeIfPresent(String.self, forKey: .parentKey)
         self.pending = try c.decodeIfPresent(DevicePendingChange.self, forKey: .pending)
         self.title = try c.decode(String?.self, forKey: .title)
         self.trackId = try c.decode(RitornelID<IDKinds.track>.self, forKey: .trackId)
@@ -5944,7 +5945,7 @@ public struct DeviceMusicTrackRow: Codable, Hashable, Sendable {
         try c.encode(self.bytes, forKey: .bytes)
         try c.encodeIfPresent(self.discNumber, forKey: .discNumber)
         try c.encodeIfPresent(self.imageId, forKey: .imageId)
-        try c.encodeIfPresent(self.parentId, forKey: .parentId)
+        try c.encodeIfPresent(self.parentKey, forKey: .parentKey)
         try c.encodeIfPresent(self.pending, forKey: .pending)
         try c.encode(self.title, forKey: .title)
         try c.encode(self.trackId, forKey: .trackId)
@@ -6168,39 +6169,39 @@ public enum DeviceRow: Codable, Hashable, Sendable {
         public var artist: String?
         public var bytes: Int64
         public var bytesDone: Int64
-        public var groupId: String
+        public var groupKey: String
         public var imageId: RitornelID<IDKinds.image>?
         public var kind: SyncActionKind?
-        public var parentId: String?
+        public var parentKey: String?
         public var reason: SyncActionReason?
         public var state: SyncActionState
         public var title: String?
         public var tracks: Int64
-        public init(albumTracks: Int64? = nil, artist: String?, bytes: Int64, bytesDone: Int64, groupId: String, imageId: RitornelID<IDKinds.image>? = nil, kind: SyncActionKind? = nil, parentId: String? = nil, reason: SyncActionReason? = nil, state: SyncActionState, title: String?, tracks: Int64) {
+        public init(albumTracks: Int64? = nil, artist: String?, bytes: Int64, bytesDone: Int64, groupKey: String, imageId: RitornelID<IDKinds.image>? = nil, kind: SyncActionKind? = nil, parentKey: String? = nil, reason: SyncActionReason? = nil, state: SyncActionState, title: String?, tracks: Int64) {
             self.albumTracks = albumTracks
             self.artist = artist
             self.bytes = bytes
             self.bytesDone = bytesDone
-            self.groupId = groupId
+            self.groupKey = groupKey
             self.imageId = imageId
             self.kind = kind
-            self.parentId = parentId
+            self.parentKey = parentKey
             self.reason = reason
             self.state = state
             self.title = title
             self.tracks = tracks
         }
-        private enum CodingKeys: String, CodingKey { case albumTracks, artist, bytes, bytesDone, groupId, imageId, kind, parentId, reason, state, title, tracks }
+        private enum CodingKeys: String, CodingKey { case albumTracks, artist, bytes, bytesDone, groupKey, imageId, kind, parentKey, reason, state, title, tracks }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.albumTracks = try c.decodeIfPresent(Int64.self, forKey: .albumTracks)
             self.artist = try c.decode(String?.self, forKey: .artist)
             self.bytes = try c.decode(Int64.self, forKey: .bytes)
             self.bytesDone = try c.decode(Int64.self, forKey: .bytesDone)
-            self.groupId = try c.decode(String.self, forKey: .groupId)
+            self.groupKey = try c.decode(String.self, forKey: .groupKey)
             self.imageId = try c.decodeIfPresent(RitornelID<IDKinds.image>.self, forKey: .imageId)
             self.kind = try c.decodeIfPresent(SyncActionKind.self, forKey: .kind)
-            self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+            self.parentKey = try c.decodeIfPresent(String.self, forKey: .parentKey)
             self.reason = try c.decodeIfPresent(SyncActionReason.self, forKey: .reason)
             self.state = try c.decode(SyncActionState.self, forKey: .state)
             self.title = try c.decode(String?.self, forKey: .title)
@@ -6212,10 +6213,10 @@ public enum DeviceRow: Codable, Hashable, Sendable {
             try c.encode(self.artist, forKey: .artist)
             try c.encode(self.bytes, forKey: .bytes)
             try c.encode(self.bytesDone, forKey: .bytesDone)
-            try c.encode(self.groupId, forKey: .groupId)
+            try c.encode(self.groupKey, forKey: .groupKey)
             try c.encodeIfPresent(self.imageId, forKey: .imageId)
             try c.encodeIfPresent(self.kind, forKey: .kind)
-            try c.encodeIfPresent(self.parentId, forKey: .parentId)
+            try c.encodeIfPresent(self.parentKey, forKey: .parentKey)
             try c.encodeIfPresent(self.reason, forKey: .reason)
             try c.encode(self.state, forKey: .state)
             try c.encode(self.title, forKey: .title)
@@ -6233,14 +6234,14 @@ public enum DeviceRow: Codable, Hashable, Sendable {
         public var how: DeviceHow?
         public var imageId: RitornelID<IDKinds.image>?
         public var kind: SyncActionKind
-        public var parentId: String?
+        public var parentKey: String?
         public var reason: SyncActionReason
         public var state: SyncActionState
         public var syncActionId: RitornelID<IDKinds.syncaction>
         public var syncRuleId: RitornelID<IDKinds.syncrule>?
         public var title: String?
         public var to: Format?
-        public init(artist: String?, bytes: Int64, bytesDone: Int64, conflict: DeviceConflict? = nil, error: SyncActionError? = nil, from: Format? = nil, how: DeviceHow? = nil, imageId: RitornelID<IDKinds.image>? = nil, kind: SyncActionKind, parentId: String? = nil, reason: SyncActionReason, state: SyncActionState, syncActionId: RitornelID<IDKinds.syncaction>, syncRuleId: RitornelID<IDKinds.syncrule>? = nil, title: String?, to: Format? = nil) {
+        public init(artist: String?, bytes: Int64, bytesDone: Int64, conflict: DeviceConflict? = nil, error: SyncActionError? = nil, from: Format? = nil, how: DeviceHow? = nil, imageId: RitornelID<IDKinds.image>? = nil, kind: SyncActionKind, parentKey: String? = nil, reason: SyncActionReason, state: SyncActionState, syncActionId: RitornelID<IDKinds.syncaction>, syncRuleId: RitornelID<IDKinds.syncrule>? = nil, title: String?, to: Format? = nil) {
             self.artist = artist
             self.bytes = bytes
             self.bytesDone = bytesDone
@@ -6250,7 +6251,7 @@ public enum DeviceRow: Codable, Hashable, Sendable {
             self.how = how
             self.imageId = imageId
             self.kind = kind
-            self.parentId = parentId
+            self.parentKey = parentKey
             self.reason = reason
             self.state = state
             self.syncActionId = syncActionId
@@ -6258,7 +6259,7 @@ public enum DeviceRow: Codable, Hashable, Sendable {
             self.title = title
             self.to = to
         }
-        private enum CodingKeys: String, CodingKey { case artist, bytes, bytesDone, conflict, error, from, how, imageId, kind, parentId, reason, state, syncActionId, syncRuleId, title, to }
+        private enum CodingKeys: String, CodingKey { case artist, bytes, bytesDone, conflict, error, from, how, imageId, kind, parentKey, reason, state, syncActionId, syncRuleId, title, to }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.artist = try c.decode(String?.self, forKey: .artist)
@@ -6270,7 +6271,7 @@ public enum DeviceRow: Codable, Hashable, Sendable {
             self.how = try c.decodeIfPresent(DeviceHow.self, forKey: .how)
             self.imageId = try c.decodeIfPresent(RitornelID<IDKinds.image>.self, forKey: .imageId)
             self.kind = try c.decode(SyncActionKind.self, forKey: .kind)
-            self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+            self.parentKey = try c.decodeIfPresent(String.self, forKey: .parentKey)
             self.reason = try c.decode(SyncActionReason.self, forKey: .reason)
             self.state = try c.decode(SyncActionState.self, forKey: .state)
             self.syncActionId = try c.decode(RitornelID<IDKinds.syncaction>.self, forKey: .syncActionId)
@@ -6289,7 +6290,7 @@ public enum DeviceRow: Codable, Hashable, Sendable {
             try c.encodeIfPresent(self.how, forKey: .how)
             try c.encodeIfPresent(self.imageId, forKey: .imageId)
             try c.encode(self.kind, forKey: .kind)
-            try c.encodeIfPresent(self.parentId, forKey: .parentId)
+            try c.encodeIfPresent(self.parentKey, forKey: .parentKey)
             try c.encode(self.reason, forKey: .reason)
             try c.encode(self.state, forKey: .state)
             try c.encode(self.syncActionId, forKey: .syncActionId)
@@ -6485,14 +6486,14 @@ public struct DeviceTrackRow: Codable, Hashable, Sendable {
     public var how: DeviceHow?
     public var imageId: RitornelID<IDKinds.image>?
     public var kind: SyncActionKind
-    public var parentId: String?
+    public var parentKey: String?
     public var reason: SyncActionReason
     public var state: SyncActionState
     public var syncActionId: RitornelID<IDKinds.syncaction>
     public var syncRuleId: RitornelID<IDKinds.syncrule>?
     public var title: String?
     public var to: Format?
-    public init(artist: String?, bytes: Int64, bytesDone: Int64, conflict: DeviceConflict? = nil, error: SyncActionError? = nil, from: Format? = nil, how: DeviceHow? = nil, imageId: RitornelID<IDKinds.image>? = nil, kind: SyncActionKind, parentId: String? = nil, reason: SyncActionReason, state: SyncActionState, syncActionId: RitornelID<IDKinds.syncaction>, syncRuleId: RitornelID<IDKinds.syncrule>? = nil, title: String?, to: Format? = nil) {
+    public init(artist: String?, bytes: Int64, bytesDone: Int64, conflict: DeviceConflict? = nil, error: SyncActionError? = nil, from: Format? = nil, how: DeviceHow? = nil, imageId: RitornelID<IDKinds.image>? = nil, kind: SyncActionKind, parentKey: String? = nil, reason: SyncActionReason, state: SyncActionState, syncActionId: RitornelID<IDKinds.syncaction>, syncRuleId: RitornelID<IDKinds.syncrule>? = nil, title: String?, to: Format? = nil) {
         self.artist = artist
         self.bytes = bytes
         self.bytesDone = bytesDone
@@ -6502,7 +6503,7 @@ public struct DeviceTrackRow: Codable, Hashable, Sendable {
         self.how = how
         self.imageId = imageId
         self.kind = kind
-        self.parentId = parentId
+        self.parentKey = parentKey
         self.reason = reason
         self.state = state
         self.syncActionId = syncActionId
@@ -6510,7 +6511,7 @@ public struct DeviceTrackRow: Codable, Hashable, Sendable {
         self.title = title
         self.to = to
     }
-    private enum CodingKeys: String, CodingKey { case artist, bytes, bytesDone, conflict, error, from, how, imageId, kind, parentId, reason, state, syncActionId, syncRuleId, title, to }
+    private enum CodingKeys: String, CodingKey { case artist, bytes, bytesDone, conflict, error, from, how, imageId, kind, parentKey, reason, state, syncActionId, syncRuleId, title, to }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.artist = try c.decode(String?.self, forKey: .artist)
@@ -6522,7 +6523,7 @@ public struct DeviceTrackRow: Codable, Hashable, Sendable {
         self.how = try c.decodeIfPresent(DeviceHow.self, forKey: .how)
         self.imageId = try c.decodeIfPresent(RitornelID<IDKinds.image>.self, forKey: .imageId)
         self.kind = try c.decode(SyncActionKind.self, forKey: .kind)
-        self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+        self.parentKey = try c.decodeIfPresent(String.self, forKey: .parentKey)
         self.reason = try c.decode(SyncActionReason.self, forKey: .reason)
         self.state = try c.decode(SyncActionState.self, forKey: .state)
         self.syncActionId = try c.decode(RitornelID<IDKinds.syncaction>.self, forKey: .syncActionId)
@@ -6541,7 +6542,7 @@ public struct DeviceTrackRow: Codable, Hashable, Sendable {
         try c.encodeIfPresent(self.how, forKey: .how)
         try c.encodeIfPresent(self.imageId, forKey: .imageId)
         try c.encode(self.kind, forKey: .kind)
-        try c.encodeIfPresent(self.parentId, forKey: .parentId)
+        try c.encodeIfPresent(self.parentKey, forKey: .parentKey)
         try c.encode(self.reason, forKey: .reason)
         try c.encode(self.state, forKey: .state)
         try c.encode(self.syncActionId, forKey: .syncActionId)
@@ -7081,13 +7082,13 @@ public enum HandoffResult: Codable, Hashable, Sendable {
     case loaded
     case notLoaded
     case released
-    private enum Keys: String, CodingKey { case tag = "step" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "taken": self = .taken(try Taken(from: decoder))
         case "loaded": self = .loaded
-        case "notLoaded": self = .notLoaded
+        case "not_loaded": self = .notLoaded
         case "released": self = .released
         default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
@@ -7103,7 +7104,7 @@ public enum HandoffResult: Codable, Hashable, Sendable {
             try c.encode("loaded", forKey: .tag)
         case .notLoaded:
             var c = encoder.container(keyedBy: Keys.self)
-            try c.encode("notLoaded", forKey: .tag)
+            try c.encode("not_loaded", forKey: .tag)
         case .released:
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("released", forKey: .tag)
@@ -8714,15 +8715,13 @@ public struct LogEntry: Codable, Hashable, Sendable {
     public var loggedAtMs: Int64
     public var message: String
     public var target: String?
-    public var ts: String
-    public init(bootId: RitornelID<IDKinds.boot>? = nil, fields: [String: JSONValue], level: LogLevel, loggedAtMs: Int64, message: String, target: String? = nil, ts: String) {
+    public init(bootId: RitornelID<IDKinds.boot>? = nil, fields: [String: JSONValue], level: LogLevel, loggedAtMs: Int64, message: String, target: String? = nil) {
         self.bootId = bootId
         self.fields = fields
         self.level = level
         self.loggedAtMs = loggedAtMs
         self.message = message
         self.target = target
-        self.ts = ts
     }
 }
 
@@ -10990,7 +10989,7 @@ public enum Target: Codable, Hashable, Sendable {
     case opus(Opus)
     case flac
     case unrecognized([String: JSONValue])
-    private enum Keys: String, CodingKey { case tag = "codec" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
@@ -11190,7 +11189,7 @@ public enum TranscodeItem: Codable, Hashable, Sendable {
     }
     case failed(Failed)
     case unrecognized([String: JSONValue])
-    private enum Keys: String, CodingKey { case tag = "outcome" }
+    private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {

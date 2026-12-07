@@ -334,7 +334,7 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
 
 fn stream() -> SpotifyStream {
     serde_json::from_value(serde_json::json!({
-        "endedAt": 1_552_684_449_000_i64, "msPlayed": 221_000,
+        "endedAtMs": 1_552_684_449_000_i64, "playedMs": 221_000,
         "trackUri": "spotify:track:0000000000000000000001", "title": "Low Tide",
         "artist": "Calla Brandt",
     }))

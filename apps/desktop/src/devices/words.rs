@@ -791,8 +791,8 @@ fn target_name(target: &DeviceLossyTarget) -> String {
         DeviceLossyTarget::Mp3 { mode: Mp3::V0 } => "MP3 V0".to_owned(),
         DeviceLossyTarget::Mp3 { mode: Mp3::V2 } => "MP3 V2".to_owned(),
         DeviceLossyTarget::Mp3 {
-            mode: Mp3::Cbr(kbps),
-        } => format!("MP3 {kbps} kbps"),
+            mode: Mp3::Cbr { bitrate_kbps },
+        } => format!("MP3 {bitrate_kbps} kbps"),
         DeviceLossyTarget::Opus { bitrate_kbps, .. } => format!("Opus {bitrate_kbps} kbps"),
     }
 }

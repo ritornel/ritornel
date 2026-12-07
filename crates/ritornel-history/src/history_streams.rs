@@ -151,12 +151,12 @@ fn near(connection: &Connection, observation: i64) -> Result<Option<Near>, Error
 /// whether tier C may join something else.
 fn could_join(stream: &SpotifyStream, at_ms: i64, names: &(String, String)) -> bool {
     let own = (name_key(&stream.artist), name_key(&stream.title));
-    let start = stream.ended_at.saturating_sub(stream.ms_played);
+    let start = stream.ended_at_ms.saturating_sub(stream.played_ms);
     let apart = (i128::from(at_ms) - i128::from(start)).abs();
     if own == *names {
         // Tier A, a partner that keeps tier C away, or tier B.
         return apart <= i128::from(PARTNER_WITHIN_MS)
-            || (at_ms >= start && at_ms <= stream.ended_at.saturating_add(WITHIN_MS));
+            || (at_ms >= start && at_ms <= stream.ended_at_ms.saturating_add(WITHIN_MS));
     }
     // Tier C.
     apart <= i128::from(WITHIN_MS) && (own.0 == names.0 || own.1 == names.1)
@@ -190,10 +190,10 @@ pub(crate) fn neighbours(connection: &Connection, observation: i64) -> Result<Ve
     let around = match &this {
         Near::Stream(record) => {
             let from = record
-                .ended_at
-                .saturating_sub(record.ms_played)
+                .ended_at_ms
+                .saturating_sub(record.played_ms)
                 .saturating_sub(PARTNER_WITHIN_MS);
-            let to = record.ended_at.saturating_add(PARTNER_WITHIN_MS);
+            let to = record.ended_at_ms.saturating_add(PARTNER_WITHIN_MS);
             connection
                 .prepare_cached(STREAMS_NEAR)?
                 .query_map((from, to, observation), |row| row.get(0))?
@@ -213,7 +213,8 @@ pub(crate) fn neighbours(connection: &Connection, observation: i64) -> Result<Ve
             }
             // A stream's repeats are one event with it.
             (Near::Stream(a), Near::Stream(b)) => {
-                (a.ended_at, a.ms_played, &a.track_uri) == (b.ended_at, b.ms_played, &b.track_uri)
+                (a.ended_at_ms, a.played_ms, &a.track_uri)
+                    == (b.ended_at_ms, b.played_ms, &b.track_uri)
             }
             (Near::Scrobble { .. }, Near::Scrobble { .. }) => false,
         };
@@ -242,7 +243,7 @@ fn stream_candidates(connection: &Connection, at_ms: i64) -> Result<Vec<i64>, Er
     })?;
     for row in rows {
         let (stream, started, record) = row?;
-        if started >= from || record.ended_at >= ended_by {
+        if started >= from || record.ended_at_ms >= ended_by {
             found.push(stream);
         }
     }

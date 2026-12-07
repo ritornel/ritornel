@@ -248,7 +248,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(setting).unwrap(),
-            serde_json::json!({ "value": { "mode": "never" }, "setBy": "call" })
+            serde_json::json!({ "value": { "type": "never" }, "setBy": "call" })
         );
         let level = Setting {
             value: LogLevel::Warn,

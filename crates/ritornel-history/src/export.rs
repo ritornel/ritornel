@@ -506,7 +506,7 @@ fn stream(connection: &Connection, observation: i64, text: &str) -> Result<Value
     let (platform, device_kind, via) = played_on.unwrap_or_default();
     // A stream's playedAt is its end less the time it played.
     Ok(json!({
-        "playedAt": utc(Some(record.ended_at.saturating_sub(record.ms_played))),
+        "playedAt": utc(Some(record.ended_at_ms.saturating_sub(record.played_ms))),
         "artist": record.artist,
         "album": record.album,
         "title": record.title,
@@ -514,8 +514,8 @@ fn stream(connection: &Connection, observation: i64, text: &str) -> Result<Value
         "albumMbid": null,
         "trackMbid": null,
         "stream": {
-            "endedAt": utc(Some(record.ended_at)),
-            "msPlayed": record.ms_played,
+            "endedAt": utc(Some(record.ended_at_ms)),
+            "msPlayed": record.played_ms,
             "reasonStart": record.reason_start,
             "reasonEnd": record.reason_end,
             "shuffle": record.shuffle,

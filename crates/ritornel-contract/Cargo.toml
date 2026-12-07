@@ -30,6 +30,8 @@ ts-rs = { version = "12.0.1", features = ["serde-json-impl", "no-serde-warnings"
 # with it change the map in every JSON value of every crate built for a
 # test, which no program is built with.
 schemars = "=1.2.3"
+# Digests the schemas of the types kept at rest, so a change to one is seen.
+sha2 = "0.11.1"
 
 [lints]
 workspace = true

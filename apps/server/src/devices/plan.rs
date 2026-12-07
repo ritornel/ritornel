@@ -716,8 +716,12 @@ fn offered(plays: &[&str]) -> Vec<DeviceFormat> {
     }
     if plays.contains(&"mp3") {
         targets.extend(
-            [wire::Mp3::Cbr(320), wire::Mp3::V0, wire::Mp3::V2]
-                .map(|mode| DeviceLossyTarget::Mp3 { mode }),
+            [
+                wire::Mp3::Cbr { bitrate_kbps: 320 },
+                wire::Mp3::V0,
+                wire::Mp3::V2,
+            ]
+            .map(|mode| DeviceLossyTarget::Mp3 { mode }),
         );
     }
     formats.extend(

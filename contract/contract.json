@@ -1233,13 +1233,13 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "mode": {
+                "type": {
                   "const": "while_active",
                   "type": "string"
                 }
               },
               "required": [
-                "mode",
+                "type",
                 "minutes"
               ],
               "type": "object"
@@ -1247,26 +1247,26 @@
             {
               "description": "For as long as the server runs.",
               "properties": {
-                "mode": {
+                "type": {
                   "const": "always",
                   "type": "string"
                 }
               },
               "required": [
-                "mode"
+                "type"
               ],
               "type": "object"
             },
             {
               "description": "Never: the machine sleeps as its own settings say.",
               "properties": {
-                "mode": {
+                "type": {
                   "const": "never",
                   "type": "string"
                 }
               },
               "required": [
-                "mode"
+                "type"
               ],
               "type": "object"
             }
@@ -3238,13 +3238,13 @@
                   "$ref": "#/$defs/fromServer/$defs/DeviceHiRes",
                   "description": "What is done with a lossless master above 16 bits or 44.1 kHz."
                 },
-                "kind": {
+                "type": {
                   "const": "lossless",
                   "type": "string"
                 }
               },
               "required": [
-                "kind",
+                "type",
                 "hiRes"
               ],
               "type": "object"
@@ -3252,17 +3252,17 @@
             {
               "description": "Encoded to a lossy format at these settings.",
               "properties": {
-                "kind": {
-                  "const": "encode",
-                  "type": "string"
-                },
                 "target": {
                   "$ref": "#/$defs/fromServer/$defs/DeviceLossyTarget",
                   "description": "The encoder's settings."
+                },
+                "type": {
+                  "const": "encode",
+                  "type": "string"
                 }
               },
               "required": [
-                "kind",
+                "type",
                 "target"
               ],
               "type": "object"
@@ -3368,7 +3368,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "groupId": {
+            "groupKey": {
               "description": "The group: the same for as long as its plan or run is.",
               "type": "string"
             },
@@ -3392,7 +3392,7 @@
               ],
               "description": "What its actions do, where they all do the same."
             },
-            "parentId": {
+            "parentKey": {
               "description": "The group it is in.",
               "type": [
                 "string",
@@ -3429,7 +3429,7 @@
             }
           },
           "required": [
-            "groupId",
+            "groupKey",
             "title",
             "artist",
             "tracks",
@@ -3621,17 +3621,17 @@
             {
               "description": "MP3, via LAME.",
               "properties": {
-                "codec": {
-                  "const": "mp3",
-                  "type": "string"
-                },
                 "mode": {
                   "$ref": "#/$defs/fromServer/$defs/Mp3",
                   "description": "Quality preset or constant bitrate."
+                },
+                "type": {
+                  "const": "mp3",
+                  "type": "string"
                 }
               },
               "required": [
-                "codec",
+                "type",
                 "mode"
               ],
               "type": "object"
@@ -3646,10 +3646,6 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "codec": {
-                  "const": "opus",
-                  "type": "string"
-                },
                 "complexity": {
                   "description": "Encoder effort from 0 to 10.",
                   "format": "uint8",
@@ -3657,13 +3653,17 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "type": {
+                  "const": "opus",
+                  "type": "string"
+                },
                 "vbr": {
                   "$ref": "#/$defs/fromServer/$defs/Vbr",
                   "description": "Bitrate control mode."
                 }
               },
               "required": [
-                "codec",
+                "type",
                 "bitrateKbps",
                 "complexity",
                 "vbr"
@@ -3754,7 +3754,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "groupId": {
+            "groupKey": {
               "description": "The group: the same for as long as what it names is.",
               "type": "string"
             },
@@ -3767,7 +3767,7 @@
               ],
               "x-ritornel-id-prefix": "image"
             },
-            "parentId": {
+            "parentKey": {
               "description": "The group it is in.",
               "type": [
                 "string",
@@ -3800,7 +3800,7 @@
             }
           },
           "required": [
-            "groupId",
+            "groupKey",
             "title",
             "artist",
             "tracks",
@@ -3882,7 +3882,7 @@
               ],
               "x-ritornel-id-prefix": "image"
             },
-            "parentId": {
+            "parentKey": {
               "description": "The group it is in.",
               "type": [
                 "string",
@@ -4804,7 +4804,7 @@
               "$ref": "#/$defs/fromServer/$defs/SyncActionKind",
               "description": "What it does."
             },
-            "parentId": {
+            "parentKey": {
               "description": "The group it is in.",
               "type": [
                 "string",
@@ -5937,13 +5937,13 @@
                 "snapshot": {
                   "$ref": "#/$defs/fromServer/$defs/HandoffSnapshot"
                 },
-                "step": {
+                "type": {
                   "const": "taken",
                   "type": "string"
                 }
               },
               "required": [
-                "step",
+                "type",
                 "snapshot"
               ],
               "type": "object"
@@ -5951,39 +5951,39 @@
             {
               "description": "The destination committed its queue and receipt.",
               "properties": {
-                "step": {
+                "type": {
                   "const": "loaded",
                   "type": "string"
                 }
               },
               "required": [
-                "step"
+                "type"
               ],
               "type": "object"
             },
             {
               "description": "The destination retired this load attempt without accepting it.",
               "properties": {
-                "step": {
-                  "const": "notLoaded",
+                "type": {
+                  "const": "not_loaded",
                   "type": "string"
                 }
               },
               "required": [
-                "step"
+                "type"
               ],
               "type": "object"
             },
             {
               "description": "The source handled the release.",
               "properties": {
-                "step": {
+                "type": {
                   "const": "released",
                   "type": "string"
                 }
               },
               "required": [
-                "step"
+                "type"
               ],
               "type": "object"
             }
@@ -10211,7 +10211,7 @@
               "description": "Severity level."
             },
             "loggedAtMs": {
-              "description": "Entry timestamp as Unix milliseconds.",
+              "description": "When the line was logged, in Unix milliseconds.",
               "format": "int64",
               "type": "integer"
             },
@@ -10225,14 +10225,9 @@
                 "string",
                 "null"
               ]
-            },
-            "ts": {
-              "description": "Entry timestamp as UTC ISO-8601 (`2026-11-15T22:33:02.123Z`).",
-              "type": "string"
             }
           },
           "required": [
-            "ts",
             "loggedAtMs",
             "level",
             "message",
@@ -10431,27 +10426,52 @@
           "type": "object"
         },
         "Mp3": {
-          "description": "LAME quality preset or constant bitrate in kbps.",
+          "description": "LAME quality preset or constant bitrate.",
           "oneOf": [
             {
-              "enum": [
-                "v0",
-                "v2"
+              "description": "LAME's `-V0` preset.",
+              "properties": {
+                "type": {
+                  "const": "v0",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
               ],
-              "type": "string"
+              "type": "object"
             },
             {
-              "additionalProperties": false,
+              "description": "LAME's `-V2` preset.",
               "properties": {
-                "cbr": {
+                "type": {
+                  "const": "v2",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A constant bitrate.",
+              "properties": {
+                "bitrateKbps": {
+                  "description": "The bitrate in kbps.",
                   "format": "uint16",
                   "maximum": 65535,
                   "minimum": 0,
                   "type": "integer"
+                },
+                "type": {
+                  "const": "cbr",
+                  "type": "string"
                 }
               },
               "required": [
-                "cbr"
+                "type",
+                "bitrateKbps"
               ],
               "type": "object"
             }
@@ -11919,13 +11939,13 @@
                   "type": "string",
                   "x-ritornel-id-prefix": "artist"
                 },
-                "is": {
+                "type": {
                   "const": "by_artist",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "artistId"
               ],
               "type": "object"
@@ -11939,13 +11959,13 @@
                   "type": "string",
                   "x-ritornel-id-prefix": "artist"
                 },
-                "is": {
+                "type": {
                   "const": "with_artist",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "artistId"
               ],
               "type": "object"
@@ -11953,33 +11973,33 @@
             {
               "description": "Songs on no record: files that name no album. Songs only.",
               "properties": {
-                "is": {
+                "type": {
                   "const": "no_record",
                   "type": "string"
                 }
               },
               "required": [
-                "is"
+                "type"
               ],
               "type": "object"
             },
             {
               "description": "Songs rated at least so, and records with such a song.",
               "properties": {
-                "is": {
-                  "const": "rated_at_least",
-                  "type": "string"
-                },
                 "rating": {
                   "description": "The rating, from 1 to 100.",
                   "format": "uint8",
                   "maximum": 255,
                   "minimum": 0,
                   "type": "integer"
+                },
+                "type": {
+                  "const": "rated_at_least",
+                  "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "rating"
               ],
               "type": "object"
@@ -11993,13 +12013,13 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "is": {
+                "type": {
                   "const": "added_within",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "days"
               ],
               "type": "object"
@@ -12013,13 +12033,13 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "is": {
+                "type": {
                   "const": "played_within",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "days"
               ],
               "type": "object"
@@ -12027,17 +12047,17 @@
             {
               "description": "Records of this kind, or the songs on them. A record whose kind is not known is of none.",
               "properties": {
-                "is": {
-                  "const": "of_kind",
-                  "type": "string"
-                },
                 "kind": {
                   "$ref": "#/$defs/fromServer/$defs/RecordType",
                   "description": "The kind."
+                },
+                "type": {
+                  "const": "of_kind",
+                  "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "kind"
               ],
               "type": "object"
@@ -12054,13 +12074,13 @@
                   },
                   "type": "array"
                 },
-                "is": {
+                "type": {
                   "const": "artists",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "artistIds"
               ],
               "type": "object"
@@ -12075,13 +12095,13 @@
                   },
                   "type": "array"
                 },
-                "is": {
+                "type": {
                   "const": "albums",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "albums"
               ],
               "type": "object"
@@ -12089,10 +12109,6 @@
             {
               "description": "These songs. Songs only.",
               "properties": {
-                "is": {
-                  "const": "tracks",
-                  "type": "string"
-                },
                 "trackIds": {
                   "description": "The track appearances, at most 1000.",
                   "items": {
@@ -12101,10 +12117,14 @@
                     "x-ritornel-id-prefix": "track"
                   },
                   "type": "array"
+                },
+                "type": {
+                  "const": "tracks",
+                  "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "trackIds"
               ],
               "type": "object"
@@ -12112,20 +12132,20 @@
             {
               "description": "Every one of these holds. At most one of them may name an artist.",
               "properties": {
-                "is": {
-                  "const": "all",
-                  "type": "string"
-                },
                 "of": {
                   "description": "The conditions.",
                   "items": {
                     "$ref": "#/$defs/fromServer/$defs/Predicate"
                   },
                   "type": "array"
+                },
+                "type": {
+                  "const": "all",
+                  "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "of"
               ],
               "type": "object"
@@ -16179,17 +16199,17 @@
           "oneOf": [
             {
               "properties": {
-                "codec": {
-                  "const": "mp3",
-                  "type": "string"
-                },
                 "mode": {
                   "$ref": "#/$defs/fromServer/$defs/Mp3",
                   "description": "Quality preset or constant bitrate."
+                },
+                "type": {
+                  "const": "mp3",
+                  "type": "string"
                 }
               },
               "required": [
-                "codec",
+                "type",
                 "mode"
               ],
               "type": "object"
@@ -16203,10 +16223,6 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "codec": {
-                  "const": "opus",
-                  "type": "string"
-                },
                 "complexity": {
                   "description": "Encoder effort from 0 to 10.",
                   "format": "uint8",
@@ -16214,13 +16230,17 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "type": {
+                  "const": "opus",
+                  "type": "string"
+                },
                 "vbr": {
                   "$ref": "#/$defs/fromServer/$defs/Vbr",
                   "description": "Bitrate control mode."
                 }
               },
               "required": [
-                "codec",
+                "type",
                 "bitrateKbps",
                 "complexity",
                 "vbr"
@@ -16230,13 +16250,13 @@
             {
               "description": "A FLAC master as it is, or encoded where it is above a ceiling. Another lossless master is encoded.",
               "properties": {
-                "codec": {
+                "type": {
                   "const": "flac",
                   "type": "string"
                 }
               },
               "required": [
-                "codec"
+                "type"
               ],
               "type": "object"
             }
@@ -16727,10 +16747,6 @@
                   "description": "BLAKE3 cache key, encoded as 64 hexadecimal digits.",
                   "type": "string"
                 },
-                "outcome": {
-                  "const": "encoded",
-                  "type": "string"
-                },
                 "sampledHash": {
                   "description": "BLAKE3 of the first and last MiB, counting overlapping bytes once.",
                   "type": "string"
@@ -16740,10 +16756,14 @@
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "type": {
+                  "const": "encoded",
+                  "type": "string"
                 }
               },
               "required": [
-                "outcome",
+                "type",
                 "key",
                 "sizeBytes",
                 "fileHash",
@@ -16754,30 +16774,30 @@
             {
               "description": "The master is sent as it is, so there is nothing to encode.",
               "properties": {
-                "outcome": {
+                "type": {
                   "const": "passed_through",
                   "type": "string"
                 }
               },
               "required": [
-                "outcome"
+                "type"
               ],
               "type": "object"
             },
             {
               "description": "No copy of it can be sent in this profile.",
               "properties": {
-                "outcome": {
-                  "const": "blocked",
-                  "type": "string"
-                },
                 "reason": {
                   "$ref": "#/$defs/fromServer/$defs/TranscodeBlocked",
                   "description": "Why."
+                },
+                "type": {
+                  "const": "blocked",
+                  "type": "string"
                 }
               },
               "required": [
-                "outcome",
+                "type",
                 "reason"
               ],
               "type": "object"
@@ -16785,17 +16805,17 @@
             {
               "description": "Encoding it failed.",
               "properties": {
-                "outcome": {
-                  "const": "failed",
-                  "type": "string"
-                },
                 "reason": {
                   "description": "What the server said.",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "failed",
                   "type": "string"
                 }
               },
               "required": [
-                "outcome",
+                "type",
                 "reason"
               ],
               "type": "object"
@@ -17476,13 +17496,13 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "mode": {
+                "type": {
                   "const": "while_active",
                   "type": "string"
                 }
               },
               "required": [
-                "mode",
+                "type",
                 "minutes"
               ],
               "type": "object"
@@ -17490,26 +17510,26 @@
             {
               "description": "For as long as the server runs.",
               "properties": {
-                "mode": {
+                "type": {
                   "const": "always",
                   "type": "string"
                 }
               },
               "required": [
-                "mode"
+                "type"
               ],
               "type": "object"
             },
             {
               "description": "Never: the machine sleeps as its own settings say.",
               "properties": {
-                "mode": {
+                "type": {
                   "const": "never",
                   "type": "string"
                 }
               },
               "required": [
-                "mode"
+                "type"
               ],
               "type": "object"
             }
@@ -17878,13 +17898,13 @@
                   "$ref": "#/$defs/toServer/$defs/DeviceHiRes",
                   "description": "What is done with a lossless master above 16 bits or 44.1 kHz."
                 },
-                "kind": {
+                "type": {
                   "const": "lossless",
                   "type": "string"
                 }
               },
               "required": [
-                "kind",
+                "type",
                 "hiRes"
               ],
               "type": "object"
@@ -17892,17 +17912,17 @@
             {
               "description": "Encoded to a lossy format at these settings.",
               "properties": {
-                "kind": {
-                  "const": "encode",
-                  "type": "string"
-                },
                 "target": {
                   "$ref": "#/$defs/toServer/$defs/DeviceLossyTarget",
                   "description": "The encoder's settings."
+                },
+                "type": {
+                  "const": "encode",
+                  "type": "string"
                 }
               },
               "required": [
-                "kind",
+                "type",
                 "target"
               ],
               "type": "object"
@@ -17970,17 +17990,17 @@
             {
               "description": "MP3, via LAME.",
               "properties": {
-                "codec": {
-                  "const": "mp3",
-                  "type": "string"
-                },
                 "mode": {
                   "$ref": "#/$defs/toServer/$defs/Mp3",
                   "description": "Quality preset or constant bitrate."
+                },
+                "type": {
+                  "const": "mp3",
+                  "type": "string"
                 }
               },
               "required": [
-                "codec",
+                "type",
                 "mode"
               ],
               "type": "object"
@@ -17995,10 +18015,6 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "codec": {
-                  "const": "opus",
-                  "type": "string"
-                },
                 "complexity": {
                   "description": "Encoder effort from 0 to 10.",
                   "format": "uint8",
@@ -18006,13 +18022,17 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "type": {
+                  "const": "opus",
+                  "type": "string"
+                },
                 "vbr": {
                   "$ref": "#/$defs/toServer/$defs/Vbr",
                   "description": "Bitrate control mode."
                 }
               },
               "required": [
-                "codec",
+                "type",
                 "bitrateKbps",
                 "complexity",
                 "vbr"
@@ -18054,7 +18074,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "parentId": {
+            "parentKey": {
               "description": "The group whose track rows are read. Left out, the outermost rows are. Expanding a group always returns its tracks.",
               "type": [
                 "string",
@@ -19842,27 +19862,52 @@
           ]
         },
         "Mp3": {
-          "description": "LAME quality preset or constant bitrate in kbps.",
+          "description": "LAME quality preset or constant bitrate.",
           "oneOf": [
             {
-              "enum": [
-                "v0",
-                "v2"
+              "description": "LAME's `-V0` preset.",
+              "properties": {
+                "type": {
+                  "const": "v0",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
               ],
-              "type": "string"
+              "type": "object"
             },
             {
-              "additionalProperties": false,
+              "description": "LAME's `-V2` preset.",
               "properties": {
-                "cbr": {
+                "type": {
+                  "const": "v2",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A constant bitrate.",
+              "properties": {
+                "bitrateKbps": {
+                  "description": "The bitrate in kbps.",
                   "format": "uint16",
                   "maximum": 65535,
                   "minimum": 0,
                   "type": "integer"
+                },
+                "type": {
+                  "const": "cbr",
+                  "type": "string"
                 }
               },
               "required": [
-                "cbr"
+                "type",
+                "bitrateKbps"
               ],
               "type": "object"
             }
@@ -21226,13 +21271,13 @@
                   "type": "string",
                   "x-ritornel-id-prefix": "artist"
                 },
-                "is": {
+                "type": {
                   "const": "by_artist",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "artistId"
               ],
               "type": "object"
@@ -21247,13 +21292,13 @@
                   "type": "string",
                   "x-ritornel-id-prefix": "artist"
                 },
-                "is": {
+                "type": {
                   "const": "with_artist",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "artistId"
               ],
               "type": "object"
@@ -21262,13 +21307,13 @@
               "additionalProperties": false,
               "description": "Songs on no record: files that name no album. Songs only.",
               "properties": {
-                "is": {
+                "type": {
                   "const": "no_record",
                   "type": "string"
                 }
               },
               "required": [
-                "is"
+                "type"
               ],
               "type": "object"
             },
@@ -21276,20 +21321,20 @@
               "additionalProperties": false,
               "description": "Songs rated at least so, and records with such a song.",
               "properties": {
-                "is": {
-                  "const": "rated_at_least",
-                  "type": "string"
-                },
                 "rating": {
                   "description": "The rating, from 1 to 100.",
                   "format": "uint8",
                   "maximum": 255,
                   "minimum": 0,
                   "type": "integer"
+                },
+                "type": {
+                  "const": "rated_at_least",
+                  "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "rating"
               ],
               "type": "object"
@@ -21304,13 +21349,13 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "is": {
+                "type": {
                   "const": "added_within",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "days"
               ],
               "type": "object"
@@ -21325,13 +21370,13 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "is": {
+                "type": {
                   "const": "played_within",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "days"
               ],
               "type": "object"
@@ -21340,17 +21385,17 @@
               "additionalProperties": false,
               "description": "Records of this kind, or the songs on them. A record whose kind is not known is of none.",
               "properties": {
-                "is": {
-                  "const": "of_kind",
-                  "type": "string"
-                },
                 "kind": {
                   "$ref": "#/$defs/toServer/$defs/RecordType",
                   "description": "The kind."
+                },
+                "type": {
+                  "const": "of_kind",
+                  "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "kind"
               ],
               "type": "object"
@@ -21368,13 +21413,13 @@
                   },
                   "type": "array"
                 },
-                "is": {
+                "type": {
                   "const": "artists",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "artistIds"
               ],
               "type": "object"
@@ -21390,13 +21435,13 @@
                   },
                   "type": "array"
                 },
-                "is": {
+                "type": {
                   "const": "albums",
                   "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "albums"
               ],
               "type": "object"
@@ -21405,10 +21450,6 @@
               "additionalProperties": false,
               "description": "These songs. Songs only.",
               "properties": {
-                "is": {
-                  "const": "tracks",
-                  "type": "string"
-                },
                 "trackIds": {
                   "description": "The track appearances, at most 1000.",
                   "items": {
@@ -21417,10 +21458,14 @@
                     "x-ritornel-id-prefix": "track"
                   },
                   "type": "array"
+                },
+                "type": {
+                  "const": "tracks",
+                  "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "trackIds"
               ],
               "type": "object"
@@ -21429,20 +21474,20 @@
               "additionalProperties": false,
               "description": "Every one of these holds. At most one of them may name an artist.",
               "properties": {
-                "is": {
-                  "const": "all",
-                  "type": "string"
-                },
                 "of": {
                   "description": "The conditions.",
                   "items": {
                     "$ref": "#/$defs/toServer/$defs/Predicate"
                   },
                   "type": "array"
+                },
+                "type": {
+                  "const": "all",
+                  "type": "string"
                 }
               },
               "required": [
-                "is",
+                "type",
                 "of"
               ],
               "type": "object"
@@ -22618,7 +22663,7 @@
               "description": "The artist, as Spotify named it.",
               "type": "string"
             },
-            "endedAt": {
+            "endedAtMs": {
               "description": "When the stream ended, in Unix milliseconds, to the second.",
               "format": "int64",
               "type": "integer"
@@ -22640,11 +22685,6 @@
                 "boolean",
                 "null"
               ]
-            },
-            "msPlayed": {
-              "description": "How long it played.",
-              "format": "int64",
-              "type": "integer"
             },
             "offline": {
               "description": "Whether it played offline.",
@@ -22671,6 +22711,11 @@
                 }
               ],
               "description": "The operating system of the device that played it, when the row says."
+            },
+            "playedMs": {
+              "description": "How long it played, in milliseconds.",
+              "format": "int64",
+              "type": "integer"
             },
             "reasonEnd": {
               "description": "Why it ended, as Spotify says it, such as `trackdone`.",
@@ -22721,8 +22766,8 @@
             }
           },
           "required": [
-            "endedAt",
-            "msPlayed",
+            "endedAtMs",
+            "playedMs",
             "trackUri",
             "title",
             "artist"
@@ -22858,7 +22903,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "parentId": {
+            "parentKey": {
               "description": "The group whose rows are read. Left out, the outermost are.",
               "type": [
                 "string",

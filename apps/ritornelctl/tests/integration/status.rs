@@ -463,7 +463,7 @@ fn settings_say_what_gave_each_and_the_wake_setting_is_changed_from_a_terminal()
     );
     assert_eq!(
         shown["awake"],
-        json!({ "value": { "mode": "while_active", "minutes": 30 }, "setBy": "default" })
+        json!({ "value": { "type": "while_active", "minutes": 30 }, "setBy": "default" })
     );
 
     let mut command = ritornelctl(&["settings", "awake", "never", "--data-dir"]);
@@ -493,7 +493,7 @@ fn settings_say_what_gave_each_and_the_wake_setting_is_changed_from_a_terminal()
     let shown = read();
     assert_eq!(
         shown["awake"],
-        json!({ "value": { "mode": "never" }, "setBy": "call" })
+        json!({ "value": { "type": "never" }, "setBy": "call" })
     );
     assert_eq!(
         shown["name"],

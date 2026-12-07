@@ -1,0 +1,146 @@
+//! The contract types whose JSON is kept at rest, in a database or in a
+//! file in the data directory, held to the shape they are kept in.
+//!
+//! A server reads back what it wrote before, so changing one of these
+//! types changes what is already on disk. The test below digests their
+//! schemas, both as a server reads them and as it writes them, with every
+//! type they are made of, and fails when the digest moves. Before writing
+//! the new digest, decide how storage follows: a migration, a new version
+//! of what is kept, or why nothing kept is affected.
+//!
+//! This is no exception to a wire rule. It holds a type to its shape
+//! whatever the wire rules say of it.
+
+use schemars::Schema;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{
+    FROM_SERVER, STRICT_WITHIN_PARAMS, Sides, TO_SERVER, deny_unknown_on_to_server, in_name_order,
+};
+use crate::local::{PreparingJson, ServerJson};
+use crate::transcode::Mp3;
+use crate::{
+    Answered, Awake, CommandId, DeviceFormat, DeviceLossyTarget, HandoffResult, ImagesImported,
+    LibraryCreated, LibrarySettingsSet, ListKind, LookupDone, Predicate, Query, RatingSet, Receipt,
+    SourceAdded, SpotifyStream, TranscodeOutcome,
+};
+
+/// The digest [`digest`] makes of [`STORED_AT_REST`].
+const EXPECTED_DIGEST: &str = "82ab702fd8c6bf53e735e05222e3e1d402e97f6988c3c61fcdf70e751f8c8d72";
+
+/// Adds a type's schema in both directions, and answers with each.
+type Define = fn(&mut Sides) -> (Schema, Schema);
+
+macro_rules! kept {
+    ($($kind:ty => $where:literal,)*) => {
+        &[$((stringify!($kind), $where, |sides: &mut Sides| (
+            sides.to_server.subschema_for::<$kind>(),
+            sides.from_server.subschema_for::<$kind>(),
+        )),)*]
+    };
+}
+
+/// Each type kept at rest, by name, and where it is kept.
+const STORED_AT_REST: &[(&str, &str, Define)] = kept![
+    Answered => "a stored command result",
+    Awake => "`server_setting` `link.awake` in server.db",
+    CommandId => "the key a stored command result is replayed by",
+    DeviceFormat => "`device.format_json` in library.db",
+    DeviceLossyTarget => "`device.format_json` in library.db",
+    HandoffResult => "`server_setting` `handoff.take.*` in server.db, and a move's receipt",
+    ImagesImported => "a stored command result",
+    LibraryCreated => "a stored command result",
+    LibrarySettingsSet => "a stored command result",
+    ListKind => "`sync_rule.query_json` in library.db, as a saved query's list",
+    LookupDone => "a stored command result",
+    Mp3 => "`device.format_json` in library.db",
+    Predicate => "`sync_rule.query_json` in library.db, as a saved query's filter",
+    PreparingJson => "`preparing.json` in the data directory",
+    Query => "`sync_rule.query_json` in library.db, as a saved query's query",
+    RatingSet => "a stored command result",
+    Receipt => "a stored command result",
+    ServerJson => "`server.json` in the data directory",
+    SourceAdded => "a stored command result",
+    SpotifyStream => "a staged import run's files in the data directory",
+    TranscodeOutcome => "`job.checkpoint_json` of an encode job in server.db",
+];
+
+/// Drops each description, which says nothing of the shape, but never a
+/// property that happens to be named `description`.
+fn without_descriptions(node: &mut Value) {
+    match node {
+        Value::Object(members) => {
+            members.remove("description");
+            for (key, value) in members.iter_mut() {
+                match (key.as_str(), value) {
+                    ("properties", Value::Object(properties)) => {
+                        properties.values_mut().for_each(without_descriptions);
+                    }
+                    (_, value) => without_descriptions(value),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(without_descriptions),
+        _ => {}
+    }
+}
+
+/// The schemas of `kept`, and of every type they are made of, in both
+/// directions, as SHA-256 in hex.
+fn digest(kept: &[(&str, &str, Define)]) -> String {
+    let mut sides = Sides::new();
+    let roots: Map<String, Value> = kept
+        .iter()
+        .map(|(name, _, define)| {
+            let (to_server, from_server) = define(&mut sides);
+            let both = json!({ TO_SERVER: to_server, FROM_SERVER: from_server });
+            ((*name).to_owned(), both)
+        })
+        .collect();
+    let mut to_server = sides.to_server.take_definitions(true);
+    deny_unknown_on_to_server(&mut to_server, STRICT_WITHIN_PARAMS);
+    let from_server = sides.from_server.take_definitions(true);
+    let mut shapes = json!({ "roots": roots, TO_SERVER: to_server, FROM_SERVER: from_server });
+    without_descriptions(&mut shapes);
+    let text = serde_json::to_string(&in_name_order(shapes)).unwrap();
+    crate::hex::encode(&Sha256::digest(text.as_bytes()))
+}
+
+#[test]
+fn stored_at_rest_shapes_are_unchanged() {
+    let digest = digest(STORED_AT_REST);
+    assert_eq!(
+        digest, EXPECTED_DIGEST,
+        "the JSON shape of a type kept at rest changed. What is on disk was written in the old \
+         shape, so decide how storage follows (a migration, a new version of what is kept, or \
+         why nothing kept is affected) before writing this digest in EXPECTED_DIGEST: {digest}"
+    );
+}
+
+#[test]
+fn stored_at_rest_names_each_type_once_in_order() {
+    let names: Vec<_> = STORED_AT_REST.iter().map(|(name, ..)| *name).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(names, sorted);
+}
+
+#[test]
+fn stored_at_rest_digest_follows_shape_and_not_words() {
+    let mut described = json!({
+        "description": "Words.",
+        "properties": {
+            "description": { "type": "string", "description": "More words." },
+        },
+    });
+    without_descriptions(&mut described);
+    assert_eq!(
+        described,
+        json!({ "properties": { "description": { "type": "string" } } })
+    );
+    let one: &[(&str, &str, Define)] = kept![Awake => "",];
+    let other: &[(&str, &str, Define)] = kept![DeviceFormat => "",];
+    assert_ne!(digest(one), digest(other));
+}

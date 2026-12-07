@@ -831,7 +831,7 @@ mod tests {
         let bare = Id::from_bytes([0x0b; 16]);
         let mut ended = job(super::ENCODE_JOB, ritornel_engine::JobState::Succeeded);
         ended.checkpoint_json = Some(format!(
-            r#"[{{"appearanceId":"{bare}","outcome":"passed_through"}}]"#
+            r#"[{{"appearanceId":"{bare}","type":"passed_through"}}]"#
         ));
         let items = transcodes(&ended, true).unwrap();
         assert_eq!(items.len(), 1);

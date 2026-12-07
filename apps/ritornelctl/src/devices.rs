@@ -291,7 +291,9 @@ fn format_named(name: &str) -> Option<DeviceFormat> {
         ("mp3", "v0") => DeviceLossyTarget::Mp3 { mode: Mp3::V0 },
         ("mp3", "v2") => DeviceLossyTarget::Mp3 { mode: Mp3::V2 },
         ("mp3", kbps) => DeviceLossyTarget::Mp3 {
-            mode: Mp3::Cbr(kbps.parse().ok()?),
+            mode: Mp3::Cbr {
+                bitrate_kbps: kbps.parse().ok()?,
+            },
         },
         ("opus", kbps) => DeviceLossyTarget::Opus {
             bitrate_kbps: kbps.parse().ok()?,
@@ -316,8 +318,8 @@ fn format_name(format: &DeviceFormat) -> String {
             DeviceLossyTarget::Mp3 { mode: Mp3::V0 } => "mp3-v0".to_owned(),
             DeviceLossyTarget::Mp3 { mode: Mp3::V2 } => "mp3-v2".to_owned(),
             DeviceLossyTarget::Mp3 {
-                mode: Mp3::Cbr(kbps),
-            } => format!("mp3-{kbps}"),
+                mode: Mp3::Cbr { bitrate_kbps },
+            } => format!("mp3-{bitrate_kbps}"),
             DeviceLossyTarget::Opus { bitrate_kbps, .. } => format!("opus-{bitrate_kbps}"),
         },
     }
@@ -527,7 +529,7 @@ fn actions(args: &ActionsArgs, env: local::Env<'_>, out: &mut dyn Write) -> Resu
                 exclude_done: false,
                 sync_rule_id: None,
                 group_by,
-                parent_id: args.parent.clone(),
+                parent_key: args.parent.clone(),
                 offset: args.offset.unwrap_or(0),
                 limit: args.limit.unwrap_or(PAGE),
             })
@@ -687,7 +689,7 @@ async fn conflicts(
                 exclude_done: false,
                 sync_rule_id: None,
                 group_by: None,
-                parent_id: None,
+                parent_key: None,
                 offset: all.len() as u64,
                 limit: 500,
             })
@@ -886,7 +888,7 @@ fn sync(args: &SyncArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(),
                             exclude_done: false,
                             sync_rule_id: None,
                             group_by: None,
-                            parent_id: None,
+                            parent_key: None,
                             offset: 0,
                             limit: 1,
                         })
@@ -1215,7 +1217,7 @@ fn render_actions(actions: &SyncActions) -> String {
                 };
                 format!(
                     "{}  {named}{} tracks, {}, {}\n",
-                    group.group_id,
+                    group.group_key,
                     group.tracks,
                     size(group.bytes),
                     said(&group.state)
@@ -1412,7 +1414,7 @@ mod tests {
     fn a_group_with_no_name_is_shown_by_what_is_in_it_and_artist_is_not_doubled() {
         let group = |named: serde_json::Value| {
             let mut row = serde_json::json!({
-                "type": "group", "groupId": "rule:1", "title": null, "artist": null,
+                "type": "group", "groupKey": "rule:1", "title": null, "artist": null,
                 "tracks": 3, "bytes": 0, "bytesDone": 0, "state": "waiting",
             });
             for (field, value) in named.as_object().unwrap() {
@@ -1432,7 +1434,7 @@ mod tests {
         );
         assert!(
             group(serde_json::json!({
-                "groupId": "artist:abc",
+                "groupKey": "artist:abc",
                 "title": "Moss Arcade",
                 "artist": "Moss Arcade"
             }))

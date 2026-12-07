@@ -1103,7 +1103,7 @@ mod tests {
         let query_err = serde_json::from_value::<PlaySource>(json!({
             "type": "query",
             "collection": "tracks",
-            "filters": { "version": 1, "where": { "is": "no_record" } },
+            "filters": { "version": 1, "where": { "type": "no_record" } },
         }))
         .unwrap_err();
         assert!(query_err.to_string().contains("filters"), "{query_err}");

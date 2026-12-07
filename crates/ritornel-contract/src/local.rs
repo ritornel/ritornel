@@ -115,6 +115,7 @@ pub fn default_data_dir(env: Env<'_>) -> Option<PathBuf> {
 /// file only while [`SERVER_LOCK`] is held and names the same pid, and
 /// sends a credential to nothing else.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ServerJson {
     /// The server's process.
@@ -125,6 +126,7 @@ pub struct ServerJson {
     /// policy matches the host as written.
     pub endpoint: SocketAddr,
     /// The server's ID.
+    #[cfg_attr(test, schemars(with = "String"))]
     pub server_id: Id,
     /// The [contract version](crate::CONTRACT_VERSION) the server speaks.
     pub contract_version: u32,
@@ -147,6 +149,7 @@ impl ServerJson {
 
 /// What `preparing.json` holds: the server's process, and what it is doing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PreparingJson {
     /// The server's process.
@@ -157,6 +160,7 @@ pub struct PreparingJson {
 
 /// What a server is doing before it listens, in the order it does them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Preparing {
     /// Copying the databases, before a migration.

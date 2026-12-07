@@ -33,6 +33,23 @@ mod source_audit;
 #[path = "tests/wire_rules.rs"]
 mod wire_rules;
 
+#[path = "tests/stored_at_rest.rs"]
+mod stored_at_rest;
+
+/// Types that a call's params read strictly, though serde reads them
+/// tolerantly elsewhere, as from a stored row.
+const STRICT_WITHIN_PARAMS: &[&str] = &[
+    "AlbumRef",
+    "Filter",
+    "HandoffEntry",
+    "HandoffSnapshot",
+    "PlayContext",
+    "Predicate",
+    "Query",
+    "Sort",
+    "SyncRuleSpec",
+];
+
 /// The file, from the repository root.
 const FILE: &str = "contract/contract.json";
 
@@ -249,20 +266,7 @@ pub(super) fn document(backwards: bool) -> Value {
         .collect();
 
     let mut input = sides.to_server.take_definitions(true);
-    deny_unknown_on_to_server(
-        &mut input,
-        &[
-            "AlbumRef",
-            "Filter",
-            "HandoffEntry",
-            "HandoffSnapshot",
-            "PlayContext",
-            "Predicate",
-            "Query",
-            "Sort",
-            "SyncRuleSpec",
-        ],
-    );
+    deny_unknown_on_to_server(&mut input, STRICT_WITHIN_PARAMS);
     in_name_order(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": DESCRIPTION,
@@ -432,7 +436,7 @@ fn each_direction_is_the_type_as_serde_has_it_that_way() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|variant| &variant["properties"]["outcome"]["const"])
+        .map(|variant| &variant["properties"]["type"]["const"])
         .collect();
     assert_eq!(outcomes, ["encoded", "passed_through", "blocked", "failed"]);
 }

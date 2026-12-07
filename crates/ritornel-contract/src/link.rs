@@ -152,7 +152,7 @@ pub struct LinkStatus {
 /// with it. The display may sleep in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "mode", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Awake {
     /// While a linked server plays, or has made a call within the last
     /// `minutes`: at most [`Awake::MAX_MINUTES`], and none for while one

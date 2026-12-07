@@ -4180,10 +4180,10 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
             loop {
                 let r = requests.recv().await.unwrap();
                 if r.params.as_ref().unwrap()["type"] == "take" {
-                    respond(&peer, r, Ok(json!({"step":"taken","snapshot":snapshot}))).await;
+                    respond(&peer, r, Ok(json!({"type":"taken","snapshot":snapshot}))).await;
                     break;
                 }
-                respond(&peer, r, Ok(json!({"step":"notLoaded"}))).await;
+                respond(&peer, r, Ok(json!({"type": "not_loaded"}))).await;
             }
         });
         let receipt = receipt.unwrap();
@@ -4192,7 +4192,7 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
             if r.params.as_ref().unwrap()["type"] == "release" {
                 break;
             }
-            respond(&peer, r, Ok(json!({"step":"notLoaded"}))).await;
+            respond(&peer, r, Ok(json!({"type": "not_loaded"}))).await;
         }
         drop(peer);
         drop(db);
@@ -4205,10 +4205,10 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
             let r = requests.recv().await.unwrap();
             if r.params.as_ref().unwrap()["type"] == "release" {
                 assert_eq!(r.params.as_ref().unwrap()["movement"], inbound);
-                respond(&again, r, Ok(json!({"step":"released"}))).await;
+                respond(&again, r, Ok(json!({"type":"released"}))).await;
                 break;
             }
-            respond(&again, r, Ok(json!({"step":"notLoaded"}))).await;
+            respond(&again, r, Ok(json!({"type": "not_loaded"}))).await;
         }
         assert_eq!(h.call_raw("playback.move", inbound).await.unwrap(), receipt);
     })
@@ -4266,7 +4266,7 @@ async fn recover_lost_load(destination_kept_queue: bool) {
         assert_eq!(params["handoffId"], attempt);
         assert!(params["snapshot"].is_null());
         let outcome = if destination_kept_queue {
-            Ok(json!({"step": "loaded"}))
+            Ok(json!({"type": "loaded"}))
         } else {
             Err(
                 ritornel_contract::RpcError::new(ErrorCode::Unsupported, "the player was removed")
@@ -5483,7 +5483,7 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
             assert!(probe.params.as_ref().unwrap()["snapshot"].is_null());
             peer.respond(Response {
                 id: Some(probe.id),
-                outcome: Ok(json!({"step": "loaded"})),
+                outcome: Ok(json!({"type": "loaded"})),
             })
             .await
             .unwrap();
@@ -5509,7 +5509,7 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
             assert!(probe.params.as_ref().unwrap()["snapshot"].is_null());
             peer.respond(Response {
                 id: Some(probe.id),
-                outcome: Ok(json!({"step": "notLoaded"})),
+                outcome: Ok(json!({"type": "not_loaded"})),
             })
             .await
             .unwrap();
@@ -5708,10 +5708,10 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
             loop {
                 let r = requests.recv().await.unwrap();
                 if r.params.as_ref().unwrap()["type"] == "take" {
-                    respond(&peer, r, Ok(json!({"step": "taken", "snapshot": snapshot}))).await;
+                    respond(&peer, r, Ok(json!({"type": "taken", "snapshot": snapshot}))).await;
                     break;
                 }
-                respond(&peer, r, Ok(json!({"step": "notLoaded"}))).await;
+                respond(&peer, r, Ok(json!({"type": "not_loaded"}))).await;
             }
         });
         assert_eq!(moved.unwrap()["status"], "done");
@@ -5720,7 +5720,7 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
             if r.params.as_ref().unwrap()["type"] == "release" {
                 break;
             }
-            respond(&peer, r, Ok(json!({"step": "notLoaded"}))).await;
+            respond(&peer, r, Ok(json!({"type": "not_loaded"}))).await;
         }
         drop(peer);
         drop(controller);
@@ -5813,10 +5813,10 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
                     release.params.as_ref().unwrap()["movement"]["commandId"],
                     json!(CommandId::from(move_key))
                 );
-                respond(&peer, release, Ok(json!({"step": "released"}))).await;
+                respond(&peer, release, Ok(json!({"type": "released"}))).await;
                 break;
             }
-            respond(&peer, release, Ok(json!({"step": "notLoaded"}))).await;
+            respond(&peer, release, Ok(json!({"type": "not_loaded"}))).await;
         }
         loop {
             let left: i64 = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db"))
@@ -6597,7 +6597,7 @@ async fn routed_query_retry_across_reconnect_and_cache_eviction_replays_receipt(
         let track_set = |ids: &[TrackId]| {
             json!({
                 "version": 1,
-                "where": { "is": "tracks", "trackIds": ids },
+                "where": { "type": "tracks", "trackIds": ids },
             })
         };
 

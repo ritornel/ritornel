@@ -549,7 +549,7 @@ pub enum DeviceHiRes {
 /// Lossy output codec and its encoder options for a synced device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "codec", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeviceLossyTarget {
     /// MP3, via LAME.
     Mp3 {
@@ -590,7 +590,7 @@ impl DeviceLossyTarget {
 /// are and never encoded again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeviceFormat {
     /// Lossless audio (FLAC; other lossless masters are encoded to FLAC).
     Lossless {
@@ -1412,7 +1412,7 @@ pub struct DeviceTrackRow {
     /// The group it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub parent_id: Option<String>,
+    pub parent_key: Option<String>,
     /// What it does.
     pub kind: SyncActionKind,
     /// Why.
@@ -1463,11 +1463,11 @@ pub struct DeviceTrackRow {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceGroupRow {
     /// The group: the same for as long as its plan or run is.
-    pub group_id: String,
+    pub group_key: String,
     /// The group it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub parent_id: Option<String>,
+    pub parent_key: Option<String>,
     /// What its actions do, where they all do the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -1572,7 +1572,7 @@ pub struct SyncActionsParams {
     /// The group whose rows are read. Left out, the outermost are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub parent_id: Option<String>,
+    pub parent_key: Option<String>,
     /// The index of the first row.
     pub offset: u64,
     /// How many rows, at most 500.
@@ -1634,7 +1634,7 @@ pub struct DeviceMusicTrackRow {
     /// The group it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub parent_id: Option<String>,
+    pub parent_key: Option<String>,
     /// The title.
     pub title: Option<String>,
     /// The artist.
@@ -1671,11 +1671,11 @@ pub struct DeviceMusicTrackRow {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceMusicGroupRow {
     /// The group: the same for as long as what it names is.
-    pub group_id: String,
+    pub group_key: String,
     /// The group it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub parent_id: Option<String>,
+    pub parent_key: Option<String>,
     /// The title.
     pub title: Option<String>,
     /// The artist.
@@ -1728,7 +1728,7 @@ pub struct DeviceMusicParams {
     /// Expanding a group always returns its tracks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub parent_id: Option<String>,
+    pub parent_key: Option<String>,
     /// The index of the first row.
     pub offset: u64,
     /// How many rows, at most 500.
@@ -2192,8 +2192,8 @@ mod tests {
     #[test]
     fn a_format_is_encoder_settings_and_never_a_profiles_name() {
         let encoded: DeviceFormat = serde_json::from_value(json!({
-            "kind": "encode",
-            "target": { "codec": "mp3", "mode": "v0" },
+            "type": "encode",
+            "target": { "type": "mp3", "mode": { "type": "v0" } },
         }))
         .unwrap();
         assert_eq!(
@@ -2203,7 +2203,7 @@ mod tests {
             }
         );
         let lossless: DeviceFormat = serde_json::from_value(json!({
-            "kind": "lossless",
+            "type": "lossless",
             "hiRes": "cd",
         }))
         .unwrap();
@@ -2378,8 +2378,8 @@ mod tests {
             offset: 0,
             rows: vec![
                 DeviceMusicRow::Group(DeviceMusicGroupRow {
-                    group_id: format!("album:{key}"),
-                    parent_id: None,
+                    group_key: format!("album:{key}"),
+                    parent_key: None,
                     title: Some("Sample Album".to_owned()),
                     artist: Some("Sample Artist".to_owned()),
                     image_id: None,
@@ -2394,7 +2394,7 @@ mod tests {
                 }),
                 DeviceMusicRow::Track(Box::new(DeviceMusicTrackRow {
                     track_id: id.into(),
-                    parent_id: Some(format!("album:{key}")),
+                    parent_key: Some(format!("album:{key}")),
                     title: Some("Sample Track".to_owned()),
                     artist: Some("Sample Artist".to_owned()),
                     album: Some("Sample Album".to_owned()),

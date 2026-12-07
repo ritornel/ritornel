@@ -733,7 +733,6 @@ fn parse_log_line(raw: &[u8], min_level: Option<LogLevel>, since_ms: Option<i64>
         fields.insert(k, v);
     }
     ParsedLine::Entry(LogEntry {
-        ts,
         logged_at_ms: ts_ms,
         level: parsed_level,
         boot_id,

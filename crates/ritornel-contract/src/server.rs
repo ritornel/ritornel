@@ -1029,9 +1029,7 @@ pub struct OpsLogsParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
-    /// Entry timestamp as UTC ISO-8601 (`2026-11-15T22:33:02.123Z`).
-    pub ts: String,
-    /// Entry timestamp as Unix milliseconds.
+    /// When the line was logged, in Unix milliseconds.
     pub logged_at_ms: i64,
     /// Severity level.
     pub level: LogLevel,

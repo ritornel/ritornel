@@ -1363,11 +1363,11 @@ export type AutoTrigger = "change" | "lost" | "returned" | "start" | "timer";
  * preference of the server's own, set with `server.setSettings` and kept
  * with it. The display may sleep in every mode.
  */
-export type Awake = { "mode": "while_active",
+export type Awake = { "type": "while_active",
   /**
    * How long after a linked server's last call.
    */
-  minutes: number, } | { "mode": "always" } | { "mode": "never" };
+  minutes: number, } | { "type": "always" } | { "type": "never" };
 
 /**
  * The result of `server.backup`: the receipt, and the backup.
@@ -2549,11 +2549,11 @@ export type DeviceFigures = {
  * What is done with a lossless master. Lossy masters are always sent as they
  * are and never encoded again.
  */
-export type DeviceFormat = { "kind": "lossless",
+export type DeviceFormat = { "type": "lossless",
   /**
    * What is done with a lossless master above 16 bits or 44.1 kHz.
    */
-  hiRes: DeviceHiRes, } | { "kind": "encode",
+  hiRes: DeviceHiRes, } | { "type": "encode",
   /**
    * The encoder's settings.
    */
@@ -2612,11 +2612,11 @@ export type DeviceGroupRow = {
   /**
    * The group: the same for as long as its plan or run is.
    */
-  groupId: string,
+  groupKey: string,
   /**
    * The group it is in.
    */
-  parentId?: string,
+  parentKey?: string,
   /**
    * What its actions do, where they all do the same.
    */
@@ -2749,11 +2749,11 @@ export type DeviceLogging = "on" | "off" | "unknown";
 /**
  * Lossy output codec and its encoder options for a synced device.
  */
-export type DeviceLossyTarget = { "codec": "mp3",
+export type DeviceLossyTarget = { "type": "mp3",
   /**
    * Quality preset or constant bitrate.
    */
-  mode: Mp3, } | { "codec": "opus",
+  mode: Mp3, } | { "type": "opus",
   /**
    * Target bitrate in kbps.
    */
@@ -2804,11 +2804,11 @@ export type DeviceMusicGroupRow = {
   /**
    * The group: the same for as long as what it names is.
    */
-  groupId: string,
+  groupKey: string,
   /**
    * The group it is in.
    */
-  parentId?: string,
+  parentKey?: string,
   /**
    * The title.
    */
@@ -2859,7 +2859,7 @@ export type DeviceMusicParams = {
    * The group whose track rows are read. Left out, the outermost rows are.
    * Expanding a group always returns its tracks.
    */
-  parentId?: string,
+  parentKey?: string,
   /**
    * The index of the first row.
    */
@@ -2890,7 +2890,7 @@ export type DeviceMusicTrackRow = {
   /**
    * The group it is in.
    */
-  parentId?: string,
+  parentKey?: string,
   /**
    * The title.
    */
@@ -3406,7 +3406,7 @@ export type DeviceTrackRow = {
   /**
    * The group it is in.
    */
-  parentId?: string,
+  parentKey?: string,
   /**
    * What it does.
    */
@@ -4084,7 +4084,7 @@ export type HandoffEntry = {
 /**
  * The durable outcome of a step, or a load whose receipt is still absent.
  */
-export type HandoffResult = { "step": "taken", snapshot: HandoffSnapshot, } | { "step": "loaded" } | { "step": "notLoaded" } | { "step": "released" };
+export type HandoffResult = { "type": "taken", snapshot: HandoffSnapshot, } | { "type": "loaded" } | { "type": "not_loaded" } | { "type": "released" };
 
 /**
  * The source at the instant it paused. The listen key follows the music.
@@ -7226,11 +7226,7 @@ export type Located = {
  */
 export type LogEntry = {
   /**
-   * Entry timestamp as UTC ISO-8601 (`2026-11-15T22:33:02.123Z`).
-   */
-  ts: string,
-  /**
-   * Entry timestamp as Unix milliseconds.
+   * When the line was logged, in Unix milliseconds.
    */
   loggedAtMs: number,
   /**
@@ -7420,9 +7416,14 @@ export type MigrationSummary = {
 };
 
 /**
- * LAME quality preset or constant bitrate in kbps.
+ * LAME quality preset or constant bitrate.
  */
-export type Mp3 = "v0" | "v2" | { "cbr": number };
+export type Mp3 = { "type": "v0" } | { "type": "v2" } | { "type": "cbr",
+  /**
+   * The bitrate in kbps.
+   */
+  bitrateKbps: number,
+};
 
 /**
  * The candidate an item was nearest to.
@@ -8579,43 +8580,43 @@ export type PlayersList = {
 /**
  * A condition on a row.
  */
-export type Predicate = { "is": "by_artist",
+export type Predicate = { "type": "by_artist",
   /**
    * The artist.
    */
-  artistId: `artist_${string}`, } | { "is": "with_artist",
+  artistId: `artist_${string}`, } | { "type": "with_artist",
   /**
    * The artist.
    */
-  artistId: `artist_${string}`, } | { "is": "no_record" } | { "is": "rated_at_least",
+  artistId: `artist_${string}`, } | { "type": "no_record" } | { "type": "rated_at_least",
   /**
    * The rating, from 1 to 100.
    */
-  rating: number, } | { "is": "added_within",
+  rating: number, } | { "type": "added_within",
   /**
    * How many days, at least 1.
    */
-  days: number, } | { "is": "played_within",
+  days: number, } | { "type": "played_within",
   /**
    * How many days, at least 1.
    */
-  days: number, } | { "is": "of_kind",
+  days: number, } | { "type": "of_kind",
   /**
    * The kind.
    */
-  kind: RecordType, } | { "is": "artists",
+  kind: RecordType, } | { "type": "artists",
   /**
    * The artists, at most 1000.
    */
-  artistIds: Array<`artist_${string}`>, } | { "is": "albums",
+  artistIds: Array<`artist_${string}`>, } | { "type": "albums",
   /**
    * The records, at most 1000: release groups or releases.
    */
-  albums: Array<AlbumRef>, } | { "is": "tracks",
+  albums: Array<AlbumRef>, } | { "type": "tracks",
   /**
    * The track appearances, at most 1000.
    */
-  trackIds: Array<`track_${string}`>, } | { "is": "all",
+  trackIds: Array<`track_${string}`>, } | { "type": "all",
   /**
    * The conditions.
    */
@@ -10743,11 +10744,11 @@ export type SpotifyStream = {
   /**
    * When the stream ended, in Unix milliseconds, to the second.
    */
-  endedAt: number,
+  endedAtMs: number,
   /**
-   * How long it played.
+   * How long it played, in milliseconds.
    */
-  msPlayed: number,
+  playedMs: number,
   /**
    * The track, as `spotify:track:` and its ID.
    */
@@ -10996,7 +10997,7 @@ export type SyncActionsParams = {
   /**
    * The group whose rows are read. Left out, the outermost are.
    */
-  parentId?: string,
+  parentKey?: string,
   /**
    * The index of the first row.
    */
@@ -11375,11 +11376,11 @@ export type TableSchema = {
 /**
  * Output codec and its encoder options.
  */
-export type Target = { "codec": "mp3",
+export type Target = { "type": "mp3",
   /**
    * Quality preset or constant bitrate.
    */
-  mode: Mp3, } | { "codec": "opus",
+  mode: Mp3, } | { "type": "opus",
   /**
    * Target bitrate in kbps.
    */
@@ -11391,7 +11392,7 @@ export type Target = { "codec": "mp3",
   /**
    * Bitrate control mode.
    */
-  vbr: Vbr, } | { "codec": "flac",
+  vbr: Vbr, } | { "type": "flac",
 };
 
 /**
@@ -11714,7 +11715,7 @@ export type TranscodeItem = {
   /**
    * Appearance requested by the caller.
    */
-  trackId: `track_${string}`, } & ({ "outcome": "encoded",
+  trackId: `track_${string}`, } & ({ "type": "encoded",
   /**
    * BLAKE3 cache key, encoded as 64 hexadecimal digits.
    */
@@ -11730,11 +11731,11 @@ export type TranscodeItem = {
   /**
    * BLAKE3 of the first and last MiB, counting overlapping bytes once.
    */
-  sampledHash: string, } | { "outcome": "passed_through" } | { "outcome": "blocked",
+  sampledHash: string, } | { "type": "passed_through" } | { "type": "blocked",
   /**
    * Why.
    */
-  reason: TranscodeBlocked, } | { "outcome": "failed",
+  reason: TranscodeBlocked, } | { "type": "failed",
   /**
    * What the server said.
    */

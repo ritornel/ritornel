@@ -1619,7 +1619,7 @@ impl Devices {
                 move |parent_id, offset, limit| {
                     let client = Arc::clone(&client);
                     let params = SyncActionsParams {
-                        parent_id,
+                        parent_key: parent_id,
                         offset,
                         limit,
                         ..base.clone()
@@ -1660,7 +1660,7 @@ impl Devices {
         match answer {
             Ok(Ok(rows)) => {
                 open.rows.finish(rows, |row| match row {
-                    DeviceRow::Group(group) => Some(group.group_id.as_str()),
+                    DeviceRow::Group(group) => Some(group.group_key.as_str()),
                     DeviceRow::Track(_) => None,
                 });
                 // The plan moved, or the run settled, while they were read.
@@ -1732,7 +1732,7 @@ impl Devices {
                     let params = DeviceMusicParams {
                         device_id: id.into(),
                         group_by: Some(by),
-                        parent_id,
+                        parent_key: parent_id,
                         offset,
                         limit,
                     };
@@ -1759,7 +1759,7 @@ impl Devices {
                 match flat(answer) {
                     Ok(Some(music)) => {
                         open.music.finish(music, |row| match row {
-                            DeviceMusicRow::Group(group) => Some(group.group_id.as_str()),
+                            DeviceMusicRow::Group(group) => Some(group.group_key.as_str()),
                             DeviceMusicRow::Track(_) => None,
                         });
                     }
@@ -2834,7 +2834,7 @@ fn action_params(
         exclude_done,
         sync_rule_id: None,
         group_by: Some(group_by),
-        parent_id: None,
+        parent_key: None,
         offset: 0,
         limit: 0,
     }

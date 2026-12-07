@@ -87,7 +87,7 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
     assert_eq!(stats["budgetBytes"]["value"], 8 << 20);
     assert_eq!(stats["workers"]["setBy"], "environment");
     assert_eq!(
-        stats["profiles"]["value"]["passthrough-flac"]["target"]["codec"],
+        stats["profiles"]["value"]["passthrough-flac"]["target"]["type"],
         "flac"
     );
     assert_eq!(stats, json(&dir, &["settings"])["transcode"]);
@@ -117,7 +117,7 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
     assert_eq!(items.len(), 2);
     for (item, id) in items.iter().zip([mp3, flac]) {
         assert_eq!(item["trackId"], id);
-        assert_eq!(item["outcome"], "passed_through");
+        assert_eq!(item["type"], "passed_through");
     }
     // One that cannot be sent says nothing of the others, and the command
     // fails.
@@ -138,9 +138,9 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
     let blocked: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(blocked["job"]["state"], "succeeded");
     assert_eq!(blocked["job"]["failed"], 1);
-    assert_eq!(blocked["transcodes"][0]["outcome"], "blocked");
+    assert_eq!(blocked["transcodes"][0]["type"], "blocked");
     assert_eq!(blocked["transcodes"][0]["reason"], "no_format");
-    assert_eq!(blocked["transcodes"][1]["outcome"], "passed_through");
+    assert_eq!(blocked["transcodes"][1]["type"], "passed_through");
     assert_eq!(json(&dir, &["transcode", "stats"])["derivatives"], 0);
     let mut made = 0;
     for encoder in encoders.as_array().unwrap() {
@@ -154,12 +154,12 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
         made += 1;
         let result = json(&dir, &["transcode", "run", "--profile", profile, flac, mp3]);
         let encoded = &result["transcodes"][0];
-        assert_eq!(encoded["outcome"], "encoded");
+        assert_eq!(encoded["type"], "encoded");
         assert!(encoded["sizeBytes"].as_u64().unwrap() > 0);
         assert_eq!(encoded["key"].as_str().unwrap().len(), 64);
         assert_eq!(encoded["fileHash"], encoded["sampledHash"]);
         // Lossy audio is never encoded again.
-        assert_eq!(result["transcodes"][1]["outcome"], "passed_through");
+        assert_eq!(result["transcodes"][1]["type"], "passed_through");
     }
     assert_eq!(json(&dir, &["transcode", "stats"])["derivatives"], made);
     let (code, _, stderr) = ritornelctl(&dir, &["transcode", "run", "--profile", "missing", flac]);
