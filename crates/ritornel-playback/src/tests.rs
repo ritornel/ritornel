@@ -1015,11 +1015,10 @@ fn previous_whose_receipt_failed_restarts_once_when_sent_again() {
         method: "playback.skip",
         answer: Box::new(|summary| format!("{}", summary.queue_revision)),
     };
-    // The receipt cannot be written: the restart is not made either.
+    // The track restarts, but its receipt cannot be written.
     rig.break_writes("BEFORE INSERT ON command_receipt");
     assert!(skip(&mut rig, request).is_err());
     rig.heal();
-    assert_eq!(rig.player.state().position_ms, 10_000);
     // Sent again, it restarts the track rather than going back an entry.
     let done = skip(&mut rig, again()).unwrap();
     assert!(!done.replayed);
@@ -1029,6 +1028,58 @@ fn previous_whose_receipt_failed_restarts_once_when_sent_again() {
     // And a third time, it is answered from its receipt.
     assert!(skip(&mut rig, again()).unwrap().replayed);
     assert_eq!(rig.player.state().current.unwrap().index, 1);
+}
+
+#[test]
+fn previous_cancelled_before_restarting_keeps_its_place() {
+    let mut rig = Rig::new();
+    rig.play(1);
+    rig.pass(10_000);
+    rig.fake.cancel_next();
+    rig.skip(Direction::Previous);
+    // The seek never happened: the receipt saves where the track is.
+    assert_eq!(rig.player.state().position_ms, 10_000);
+    assert_eq!(rig.session_position(), 10_000);
+}
+
+#[test]
+fn previous_whose_restart_fails_answers_with_the_queue_after_it() {
+    let mut rig = Rig::new();
+    rig.set(Some(true), Some(super::Repeat::All));
+    rig.play(0);
+    for _ in 1..rig.tracks.len() {
+        rig.skip(Direction::Next);
+    }
+    rig.pass(10_000);
+    let revision = rig.player.state().queue_revision;
+    // The last entry cannot be moved in: the player moves on, round to a
+    // new order.
+    rig.fake.rewrite_loaded();
+    let request = rig.request("playback.skip");
+    let command = request.command;
+    let entry = rig.entry();
+    let skip = |rig: &mut Rig, request| {
+        rig.player
+            .skip(
+                request,
+                entry,
+                Direction::Previous,
+                &rig.server,
+                Some(&rig.library),
+            )
+            .unwrap()
+    };
+    let done = skip(&mut rig, request);
+    assert_eq!(rig.player.state().queue_revision, revision + 1);
+    assert_eq!(done.answer, (revision + 1).to_string());
+    let again = Request {
+        command,
+        method: "playback.skip",
+        answer: Box::new(|_| "not this".to_owned()),
+    };
+    let replayed = skip(&mut rig, again);
+    assert!(replayed.replayed);
+    assert_eq!(replayed.answer, done.answer);
 }
 
 #[test]

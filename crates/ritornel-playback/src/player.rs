@@ -581,6 +581,10 @@ pub struct Player {
     queue_revision: i64,
     revision: u64,
     seeks: u64,
+    /// A Previous that restarted the track and has no receipt yet. Sent
+    /// again, it restarts the track again rather than finding it near its
+    /// start and going back an entry.
+    restarted: Option<Id>,
     failures_in_a_row: u32,
     last_progress_mono: i64,
     last_progress_sent: Option<(Id, i64, bool)>,
@@ -717,6 +721,7 @@ impl Player {
             queue_revision: session.queue_revision,
             revision: u64::try_from(session.state_revision).unwrap_or(0),
             seeks: 0,
+            restarted: None,
             failures_in_a_row: 0,
             last_progress_mono: mono,
             last_progress_sent: None,
@@ -1667,23 +1672,8 @@ impl Player {
         request: Request,
         events: Vec<PlayerEvent>,
     ) -> Result<Done, Error> {
-        let place = (self.entry_row(), self.position(), self.resume_listen);
-        Ok(Done {
-            answer: self.record(server, request, place)?,
-            replayed: false,
-            events,
-        })
-    }
-
-    /// Records a transport command's receipt with `place` as the player's,
-    /// and returns its answer.
-    fn record(
-        &self,
-        server: &ServerStore,
-        request: Request,
-        place: (Option<i64>, i64, Option<Id>),
-    ) -> Result<String, Error> {
         let answer = (request.answer)(self.summary());
+        let place = (self.entry_row(), self.position(), self.resume_listen);
         record_command(
             server,
             self.setup.player_id,
@@ -1692,7 +1682,11 @@ impl Player {
             answer.clone(),
             Some(place),
         )?;
-        Ok(answer)
+        Ok(Done {
+            answer,
+            replayed: false,
+            events,
+        })
     }
 
     /// Takes the library's first listener as the one listening, if there
@@ -2123,8 +2117,7 @@ impl Player {
     /// Skips from the entry named. A skip that names another entry than
     /// the current one changes nothing, so a retried skip cannot skip
     /// twice. Previous restarts the track when it is more than three
-    /// seconds in, and records that it did before it does, so a retry
-    /// cannot restart it and then go back an entry.
+    /// seconds in, and so does a Previous sent again after it restarted.
     pub fn skip(
         &mut self,
         request: Request,
@@ -2162,31 +2155,26 @@ impl Player {
                         }
                     }
                 }
-                (Direction::Previous, Some(before)) if self.position() <= RESTART_AFTER_MS => {
+                (Direction::Previous, Some(before))
+                    if self.position() <= RESTART_AFTER_MS
+                        && self.restarted != Some(request.command.id) =>
+                {
                     self.fetched.clear();
                     self.leave(server, EndReason::Previous, &mut events);
                     self.go_to(before, StartReason::UserPick, server, library, &mut events)?;
                 }
-                // A restart leaves the player on the entry, so its receipt is
-                // written first: sent again after a receipt that failed, it
-                // would find the track near its start and go back an entry.
                 (Direction::Previous, _) => {
-                    let place = (self.entry_row(), 0, self.resume_listen);
-                    let answer = self.record(server, request, place)?;
+                    self.restarted = Some(request.command.id);
                     self.fetched.clear();
                     let cut = EndReason::Previous;
                     self.seek_to(0, cut, server, Some(library), &mut events)?;
-                    self.changed(&mut events);
-                    return Ok(Done {
-                        answer,
-                        replayed: false,
-                        events,
-                    });
                 }
             }
             self.changed(&mut events);
         }
-        self.receipt(server, request, events)
+        let done = self.receipt(server, request, events)?;
+        self.restarted = None;
+        Ok(done)
     }
 
     /// Takes in what the output did and saves the listens when a save is
