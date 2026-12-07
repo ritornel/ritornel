@@ -2164,7 +2164,7 @@ impl Core {
             MethodId::LinkConfirm => {
                 self.run_stored::<methods::LinkConfirm>(external, params, |stores, _| {
                     self.link_confirm(stores, session)?;
-                    Ok(ritornel_contract::NoParams {})
+                    Ok(ritornel_contract::Acknowledged {})
                 })
             }
             MethodId::ServerSettingsCall => {
@@ -2690,20 +2690,13 @@ fn revision(revision: i64) -> u64 {
 /// requests that differ only in white space or in the order of their fields
 /// are then the same request.
 fn fingerprint<M: Method>(params: &M::Params) -> Result<Fingerprint, RpcError> {
-    fingerprint_as(M::NAME, params)
-}
-
-/// [`fingerprint`] of params as `method` once wrote them: a call whose
-/// params a contract renamed keeps the fingerprint its earlier commands
-/// were recorded under.
-fn fingerprint_as(method: &str, params: &impl serde::Serialize) -> Result<Fingerprint, RpcError> {
     let written = serde_json::to_vec(params).map_err(|error| {
         RpcError::new(
             ErrorCode::Internal,
-            format!("the params of {method} could not be written: {error}"),
+            format!("the params of {} could not be written: {error}", M::NAME),
         )
     })?;
-    Ok(Fingerprint::of(method, &written))
+    Ok(Fingerprint::of(M::NAME, &written))
 }
 
 /// What a client is told when a command failed in the server.

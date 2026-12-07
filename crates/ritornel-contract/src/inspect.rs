@@ -228,7 +228,7 @@ pub struct DbInspection {
 /// The params of `ops.table`: paged read of one allowlisted table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpsTableParams {
     /// Which database holds the table.
     pub db: OpsDb,
@@ -304,7 +304,8 @@ pub enum OpsEntityKind {
 #[serde(
     tag = "type",
     rename_all = "snake_case",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum OpsEntityParams {
     /// A canonical or redirected recording.
@@ -375,6 +376,55 @@ impl OpsEntityParams {
             Self::Release { release_id } => release_id.into(),
             Self::SourceItem { source_item_id } => source_item_id.into(),
             Self::AudioAsset { audio_asset_id } => audio_asset_id.into(),
+        }
+    }
+}
+
+/// An entity named in the result of `ops.entity`: [`OpsEntityParams`] as a
+/// result, to which a later contract may add fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum InspectedEntity {
+    /// A canonical or redirected recording.
+    Recording {
+        /// The recording.
+        recording_id: RecordingId,
+    },
+    /// A track on a release.
+    Track {
+        /// The track.
+        track_id: TrackId,
+    },
+    /// A release.
+    Release {
+        /// The release.
+        release_id: ReleaseId,
+    },
+    /// A scanned file or external source item.
+    SourceItem {
+        /// The source item.
+        source_item_id: SourceItemId,
+    },
+    /// A hashed audio stream.
+    AudioAsset {
+        /// The audio asset.
+        audio_asset_id: AudioAssetId,
+    },
+}
+
+impl From<OpsEntityParams> for InspectedEntity {
+    fn from(entity: OpsEntityParams) -> Self {
+        match entity {
+            OpsEntityParams::Recording { recording_id } => Self::Recording { recording_id },
+            OpsEntityParams::Track { track_id } => Self::Track { track_id },
+            OpsEntityParams::Release { release_id } => Self::Release { release_id },
+            OpsEntityParams::SourceItem { source_item_id } => Self::SourceItem { source_item_id },
+            OpsEntityParams::AudioAsset { audio_asset_id } => Self::AudioAsset { audio_asset_id },
         }
     }
 }
@@ -623,11 +673,11 @@ pub struct InspectedSourceItem {
 #[serde(rename_all = "camelCase")]
 pub struct EntityProvenance {
     /// The requested entity.
-    pub entity: OpsEntityParams,
+    pub entity: InspectedEntity,
     /// The canonical entity when the requested entity was merged/redirected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub canonical: Option<OpsEntityParams>,
+    pub canonical: Option<InspectedEntity>,
     /// Display title of the entity, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
@@ -646,7 +696,7 @@ pub struct EntityProvenance {
 /// The params of `ops.play`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpsPlayParams {
     /// Public ID of the `play_event` to inspect.
     pub play_id: PlayId,
@@ -863,7 +913,7 @@ pub struct PlayProvenance {
 /// The params of `ops.conflicts`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpsConflictsParams {
     /// Offset into each list (defaults to 0).
     #[serde(default)]
@@ -942,7 +992,7 @@ pub struct ConflictsReport {
 /// The params of `ops.revisions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpsRevisionsParams {
     /// Offset from the newest revision (defaults to 0).
     #[serde(default)]
@@ -994,7 +1044,7 @@ pub struct LibraryRevisionsPage {
 /// The params of `ops.runtime`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpsRuntimeParams {
     /// Target satellite server ID when asking a hub to inspect a linked
     /// satellite. Omitting it (or naming this server) inspects this server.

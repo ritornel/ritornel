@@ -132,7 +132,7 @@ pub struct SignInStarted {
 /// The params of `lastfm.signInFinish`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignInFinishParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -158,7 +158,7 @@ pub struct SignInFinished {
 /// The params of a command that takes nothing but its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeyParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -179,7 +179,7 @@ pub struct SignedOut {
 /// The params of `lastfm.sync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LastfmSyncParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -233,7 +233,7 @@ pub struct SyncSummary {
 /// The params of `lastfm.setScrobbling`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScrobblingParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -258,7 +258,7 @@ pub struct ScrobblingSet {
 /// The params of `lastfm.report`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LastfmReportParams {
     /// How many doubtful tracks to list, at most 1000. The default is 50.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,7 +389,7 @@ pub struct TimeZonePeriods {
 /// The params of `history.setTimeZones`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetTimeZonesParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -419,7 +419,7 @@ pub struct TimeZonesSet {
 /// The params of `tracks.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrackGetParams {
     /// The track.
     pub track_id: TrackId,

@@ -81,7 +81,7 @@ impl ClientKind {
 /// The params of `server.hello`: who is calling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HelloParams {
     /// The program's name, such as `ritornelctl`. At most
     /// [`MAX_CLIENT_TEXT`] characters, and not empty.
@@ -454,7 +454,14 @@ impl Descriptor {
 /// be left out of the frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
 pub struct NoParams {}
+
+/// The result of a call that answers with nothing but that it was done: an
+/// empty object, to which a later contract may add fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+pub struct Acknowledged {}
 
 /// The result of `server.status`. See "Configuration and logging" in
 /// docs/internals/server.md.
@@ -610,7 +617,7 @@ impl HealthProblemKind {
 /// The params of `health.dismiss`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DismissParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -718,7 +725,7 @@ pub struct BackupFailure {
 /// The params of `server.backup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -760,7 +767,7 @@ pub struct WatchStatus {
 /// The params of `sources.setWatching`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WatchingParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -993,7 +1000,7 @@ pub const MAX_LOG_LIMIT: u32 = 500;
 /// The params of `ops.logs`: bounded tail of structured server logs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpsLogsParams {
     /// Target satellite server ID when asking a hub for a linked satellite's
     /// logs. Omitting it (or naming this server) reads this server's logs.
@@ -1472,7 +1479,8 @@ mod tests {
     fn no_params_is_an_empty_object() {
         assert_eq!(serde_json::to_value(NoParams {}).unwrap(), json!({}));
         serde_json::from_value::<NoParams>(json!({})).unwrap();
-        serde_json::from_value::<NoParams>(json!({ "later": true })).unwrap();
+        assert!(serde_json::from_value::<NoParams>(json!({ "later": true })).is_err());
         assert!(serde_json::from_value::<NoParams>(json!(null)).is_err());
+        serde_json::from_value::<Acknowledged>(json!({ "later": true })).unwrap();
     }
 }

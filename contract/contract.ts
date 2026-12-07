@@ -87,7 +87,7 @@ export const PERMISSIONS = ["library:read", "library:write", "playback:control",
 export const TOKEN_ROLES = {
   "owner": ["library:read", "library:write", "playback:control", "status:read", "folders:manage", "server:manage", "services:connect", "access:manage"],
   "personal": ["library:read", "library:write", "playback:control", "status:read"],
-  "player": ["library:read", "status:read"],
+  "satellite": ["library:read", "status:read"],
   "guest": ["library:read", "playback:control"],
   "monitor": ["status:read"],
 } as const;
@@ -249,7 +249,7 @@ export type MethodMap = {
   "media.token": { params: NoParams; result: MediaToken };
   "playback.get": { params: PlaybackGetParams; result: PlaybackState };
   "playback.move": { params: PlaybackMoveParams; result: Receipt };
-  "playback.setMediaTarget": { params: MediaTarget; result: MediaTarget };
+  "playback.setMediaTarget": { params: SetMediaTargetParams; result: MediaTarget };
   "playback.play": { params: PlaybackPlayParams; result: PlaybackChanged };
   "playback.pause": { params: PlaybackCommandParams; result: PlaybackChanged };
   "playback.resume": { params: PlaybackCommandParams; result: PlaybackChanged };
@@ -301,11 +301,11 @@ export type MethodMap = {
   "link.tracks": { params: LinkTracksParams; result: LinkTracks };
   "link.copies": { params: LinkCopiesParams; result: LinkCopies };
   "link.observation": { params: LinkObservationParams; result: LinkObserved };
-  "link.event": { params: LinkPlayerEvent; result: NoParams };
+  "link.event": { params: LinkPlayerEvent; result: Acknowledged };
   "link.handoff": { params: LinkHandoffParams; result: HandoffResult };
   "link.ping": { params: LinkPingParams; result: LinkPinged };
   "link.renew": { params: LinkRenewParams; result: LinkRenewed };
-  "link.confirm": { params: NoParams; result: NoParams };
+  "link.confirm": { params: NoParams; result: Acknowledged };
   "server.settings": { params: NoParams; result: ServerSettings };
   "server.setSettings": { params: SetServerSettingsParams; result: ServerSettingsSet };
   "curation.discs": { params: DiscsParams; result: DiscList };
@@ -517,6 +517,12 @@ export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): 
   else delete next.hubCapabilities;
   return next;
 }
+
+/**
+ * The result of a call that answers with nothing but that it was done: an
+ * empty object, to which a later contract may add fields.
+ */
+export type Acknowledged = Record<symbol, never>;
 
 /**
  * Live audio output specification and ring fill when an output is open.
@@ -3845,11 +3851,11 @@ export type EntityProvenance = {
   /**
    * The requested entity.
    */
-  entity: OpsEntityParams,
+  entity: InspectedEntity,
   /**
    * The canonical entity when the requested entity was merged/redirected.
    */
-  canonical?: OpsEntityParams,
+  canonical?: InspectedEntity,
   /**
    * Display title of the entity, when applicable.
    */
@@ -5387,6 +5393,33 @@ export type InspectedDelivery = {
    * Last update timestamp in milliseconds.
    */
   updatedAtMs: number,
+};
+
+/**
+ * An entity named in the result of `ops.entity`: [`OpsEntityParams`] as a
+ * result, to which a later contract may add fields.
+ */
+export type InspectedEntity = { "type": "recording",
+  /**
+   * The recording.
+   */
+  recordingId: `recording_${string}`, } | { "type": "track",
+  /**
+   * The track.
+   */
+  trackId: `track_${string}`, } | { "type": "release",
+  /**
+   * The release.
+   */
+  releaseId: `release_${string}`, } | { "type": "source_item",
+  /**
+   * The source item.
+   */
+  sourceItemId: `sourceitem_${string}`, } | { "type": "audio_asset",
+  /**
+   * The audio asset.
+   */
+  audioAssetId: `audioasset_${string}`,
 };
 
 /**
@@ -7310,14 +7343,13 @@ export type MasterPullSample = {
 };
 
 /**
- * The params and the result of `playback.setMediaTarget`: the player the
- * machine's media keys control.
+ * The result of `playback.setMediaTarget`: the player the machine's media
+ * keys control.
  */
 export type MediaTarget = {
   /**
-   * A player from `players.list`. Left out for the server's own. In a
-   * result it is what the call came to: left out by a server that holds
-   * no media session, whatever was asked.
+   * What the call came to: left out for the server's own, and by a
+   * server that holds no media session, whatever was asked.
    */
   playerId?: `player_${string}`,
 };
@@ -10231,6 +10263,17 @@ export type SetLibrarySettingsParams = {
 };
 
 /**
+ * The params of `playback.setMediaTarget`: the player the machine's media
+ * keys are to control.
+ */
+export type SetMediaTargetParams = {
+  /**
+   * A player from `players.list`. Left out for the server's own.
+   */
+  playerId?: `player_${string}`,
+};
+
+/**
  * The params of `server.setSettings`: the settings to change, each left
  * out to keep it as it is. At least one is given.
  */
@@ -11444,7 +11487,7 @@ export type TimeZonesSet = {
  *
  * Separate from [`crate::ServerRole`] (whether a server is a hub or satellite).
  */
-export type TokenRole = "owner" | "personal" | "player" | "guest" | "monitor";
+export type TokenRole = "owner" | "personal" | "satellite" | "guest" | "monitor";
 
 /**
  * What a client can subscribe to.

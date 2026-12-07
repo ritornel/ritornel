@@ -119,7 +119,7 @@ pub struct TranscodeStatus {
 /// Encode a batch into the hub's cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TranscodeParams {
     /// Client-generated command ID, reused on retry.
     pub command_id: CommandId,
@@ -132,7 +132,7 @@ pub struct TranscodeParams {
 /// Evict all currently unpinned entries on the hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TranscodePruneParams {
     /// Client-generated command ID, reused on retry.
     pub command_id: CommandId,

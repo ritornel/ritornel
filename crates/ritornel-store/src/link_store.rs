@@ -467,7 +467,7 @@ impl ServerStore {
             )?;
             let mut sessions = Vec::with_capacity(rows.len());
             for row in rows {
-                let role = row.role.as_deref().and_then(TokenRole::parse);
+                let role = row.role.as_deref().and_then(stored_role);
                 let permissions = permissions_from_json(&row.permissions_json)?;
                 sessions.push(LinkSession {
                     session: Id::from_bytes(row.public_uuid),
@@ -483,6 +483,16 @@ impl ServerStore {
             }
             Ok(sessions)
         })
+    }
+}
+
+/// A session's stored role. A server before contract 18 named the
+/// satellite role `player`, and a migrated `server.db` keeps its rows as
+/// they were, so `player` is read as [`TokenRole::Satellite`].
+fn stored_role(name: &str) -> Option<TokenRole> {
+    match name {
+        "player" => Some(TokenRole::Satellite),
+        name => TokenRole::parse(name),
     }
 }
 
@@ -839,9 +849,9 @@ mod tests {
 
     /// Issues `peer` a session, as joining does.
     fn joined(store: &ServerStore, peer: Id) -> Id {
-        let player = PermissionSet::for_role(TokenRole::Player);
+        let satellite = PermissionSet::for_role(TokenRole::Satellite);
         store
-            .issue_link_session(peer, [7; 32], "desk", Some(TokenRole::Player), player)
+            .issue_link_session(peer, [7; 32], "desk", Some(TokenRole::Satellite), satellite)
             .unwrap()
             .0
     }
@@ -857,6 +867,32 @@ mod tests {
     fn active(store: &ServerStore) -> Vec<Id> {
         let sessions = store.link_sessions().unwrap();
         sessions.iter().map(|held| held.session).collect()
+    }
+
+    /// A link session a server before contract 18 stored under `player`
+    /// reads as the satellite role, and a new one is stored as `satellite`.
+    #[test]
+    fn player_session_from_before_contract_18_reads_as_satellite() {
+        let store = store();
+        let old = joined(&store, Id::from_bytes([0x55; 16]));
+        let role = |session: Id| -> Option<String> {
+            store
+                .read(move |connection| {
+                    let sql = "SELECT role FROM session WHERE public_uuid = ?1";
+                    Ok(connection.query_row(sql, [session.as_bytes()], sql_row::scalar)?)
+                })
+                .unwrap()
+        };
+        assert_eq!(role(old), Some("satellite".to_owned()));
+        store
+            .transact(move |transaction, _, _| {
+                let sql = "UPDATE session SET role = 'player' WHERE public_uuid = ?1";
+                Ok(transaction.execute(sql, [old.as_bytes()])?)
+            })
+            .unwrap();
+        assert_eq!(role(old), Some("player".to_owned()));
+        let sessions = store.link_sessions().unwrap();
+        assert_eq!(sessions[0].role, Some(TokenRole::Satellite));
     }
 
     #[test]

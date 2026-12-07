@@ -106,8 +106,8 @@ pub enum TokenRole {
     Owner,
     /// Library read/write, playback control and status: a personal desktop or phone.
     Personal,
-    /// Library read and status: a headless player satellite.
-    Player,
+    /// Library read and status: a headless satellite.
+    Satellite,
     /// Library read and playback control: a guest or limited adapter.
     Guest,
     /// Status read only: a monitoring dashboard.
@@ -119,7 +119,7 @@ impl TokenRole {
     pub const ALL: &'static [Self] = &[
         Self::Owner,
         Self::Personal,
-        Self::Player,
+        Self::Satellite,
         Self::Guest,
         Self::Monitor,
     ];
@@ -129,7 +129,7 @@ impl TokenRole {
         match self {
             Self::Owner => "owner",
             Self::Personal => "personal",
-            Self::Player => "player",
+            Self::Satellite => "satellite",
             Self::Guest => "guest",
             Self::Monitor => "monitor",
         }
@@ -140,7 +140,7 @@ impl TokenRole {
         match name {
             "owner" => Some(Self::Owner),
             "personal" => Some(Self::Personal),
-            "player" => Some(Self::Player),
+            "satellite" => Some(Self::Satellite),
             "guest" => Some(Self::Guest),
             "monitor" => Some(Self::Monitor),
             _ => None,
@@ -157,7 +157,7 @@ impl TokenRole {
                 Permission::PlaybackControl,
                 Permission::StatusRead,
             ],
-            Self::Player => &[Permission::LibraryRead, Permission::StatusRead],
+            Self::Satellite => &[Permission::LibraryRead, Permission::StatusRead],
             Self::Guest => &[Permission::LibraryRead, Permission::PlaybackControl],
             Self::Monitor => &[Permission::StatusRead],
         }

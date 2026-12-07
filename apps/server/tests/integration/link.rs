@@ -4507,7 +4507,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
         let err = hub_client
             .call::<LinkInvite>(&LinkInviteParams {
                 routes: vec![hub.endpoint().to_string()],
-                role: Some(TokenRole::Player),
+                role: Some(TokenRole::Satellite),
                 permissions: Some(vec![Permission::LibraryRead, Permission::StatusRead]),
             })
             .await
@@ -4541,7 +4541,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
             .await
             .unwrap();
         assert_eq!(status.satellites.len(), 1);
-        assert_eq!(status.satellites[0].token_role, Some(TokenRole::Player));
+        assert_eq!(status.satellites[0].token_role, Some(TokenRole::Satellite));
         assert_eq!(
             status.satellites[0].permissions,
             vec![Permission::LibraryRead, Permission::StatusRead]

@@ -51,7 +51,7 @@ pub struct SourcesList {
 /// The params of `sources.add`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourcesAddParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -78,7 +78,7 @@ pub struct SourceAdded {
 /// The params of `library.scan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScanStartParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -103,7 +103,7 @@ pub struct ScanStarted {
 /// The params of `images.import`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportImagesParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -444,7 +444,7 @@ pub struct JobsList {
 /// The params of `jobs.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobGetParams {
     /// The job.
     pub job_id: JobId,
@@ -478,7 +478,7 @@ pub struct JobDetail {
 /// The params of `jobs.cancel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobCancelParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,

@@ -156,7 +156,7 @@ pub struct ImportsStaged {
 /// The params of `imports.run`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportsRunParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -182,7 +182,7 @@ pub enum ImportAction {
 /// The params of `imports.get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportsGetParams {
     /// The run.
     pub import_run_id: ImportRunId,

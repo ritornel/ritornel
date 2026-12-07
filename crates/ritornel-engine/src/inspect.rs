@@ -379,8 +379,8 @@ impl LibraryStore {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Some(EntityProvenance {
-                entity: OpsEntityParams::of(kind, id),
-                canonical: canonical_id.map(|cid| OpsEntityParams::of(kind, cid)),
+                entity: OpsEntityParams::of(kind, id).into(),
+                canonical: canonical_id.map(|cid| OpsEntityParams::of(kind, cid).into()),
                 title,
                 artist,
                 source_items,

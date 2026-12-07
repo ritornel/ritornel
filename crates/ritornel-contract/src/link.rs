@@ -23,7 +23,7 @@ use crate::{
 /// The params of `link.invite`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkInviteParams {
     /// Where the satellite may reach the hub, as `host:port`, in the order
     /// to try: an address on a private network or a tailnet, or a name the
@@ -266,7 +266,7 @@ pub struct SatelliteStatus {
 /// The params of `link.tracks`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkTracksParams {
     /// Track appearances, each answered in its place.
     #[serde(default)]
@@ -301,7 +301,7 @@ pub struct LinkTracks {
 /// The params of `link.copies`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkCopiesParams {
     /// The track appearance.
     pub track_id: TrackId,
@@ -341,7 +341,7 @@ pub struct HubCopy {
 /// as its outbox sends it, with the stamps of this send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkObservationParams {
     /// The listen's ID, which is also its source key at the hub: sent
     /// again, it is taken in once.
@@ -388,7 +388,8 @@ pub struct LinkObserved {
 #[serde(
     tag = "topic",
     rename_all = "snake_case",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum LinkPlayerEvent {
     /// A complete player state.
@@ -409,7 +410,7 @@ pub enum LinkPlayerEvent {
 /// What a satellite tells its hub every few seconds with `link.ping`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkPingParams {
     /// Whether the satellite's player is playing.
     pub playing: bool,
@@ -436,7 +437,7 @@ pub struct LinkPinged {
 /// The params of `link.renew`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkRenewParams {
     /// This attempt's command ID, made by the satellite: the command the
     /// hub answers once. Its token is not kept, so the same attempt again is

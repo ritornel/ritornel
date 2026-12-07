@@ -350,7 +350,7 @@ impl Core {
         }
         let grant = match (&params.role, &params.permissions) {
             (None, None) => {
-                crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Player)
+                crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Satellite)
             }
             (Some(role), None) => crate::session::SessionGrant::for_role(*role),
             (None, Some(perms)) => {

@@ -21,7 +21,7 @@ pub const MAX_SEARCH_RESULTS: u32 = 20;
 /// The params of `library.search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchParams {
     /// What was typed. Case and accents are ignored, as catalog list queries
     /// ignore them, and so is the punctuation between words.

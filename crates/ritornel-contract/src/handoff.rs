@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// A move of one current queue entry between two places from `players.list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlaybackMoveParams {
     /// Retry this move using the same key.
     pub command_id: CommandId,

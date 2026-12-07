@@ -522,7 +522,7 @@ public let TOKEN_ROLES: [String: [String]] = [
     "monitor": ["status:read"],
     "owner": ["library:read", "library:write", "playback:control", "status:read", "folders:manage", "server:manage", "services:connect", "access:manage"],
     "personal": ["library:read", "library:write", "playback:control", "status:read"],
-    "player": ["library:read", "status:read"],
+    "satellite": ["library:read", "status:read"],
 ]
 
 public enum IDKinds {
@@ -843,15 +843,6 @@ public enum ClientKind: RawRepresentable, Codable, Hashable, Sendable {
     }
 }
 
-public struct ConfirmParams: Codable, Hashable, Sendable {
-    public var answers: [Confirmation]
-    public var commandId: RitornelID<IDKinds.command>
-    public init(answers: [Confirmation], commandId: RitornelID<IDKinds.command>) {
-        self.answers = answers
-        self.commandId = commandId
-    }
-}
-
 public struct Confirmation: Codable, Hashable, Sendable {
     public var fingerprint: String
     public var proposalId: RitornelID<IDKinds.proposal>
@@ -978,42 +969,6 @@ public enum CurationApplyParams: Codable, Hashable, Sendable {
             try c.encode("undo", forKey: .tag)
         case let .unrecognized(object): try object.encode(to: encoder)
         }
-    }
-}
-
-public struct DeclineParams: Codable, Hashable, Sendable {
-    public var commandId: RitornelID<IDKinds.command>
-    public var fingerprint: String
-    public var proposalId: RitornelID<IDKinds.proposal>
-    public var release: String?
-    public var releaseGroup: String?
-    public var stopAsking: Bool
-    public init(commandId: RitornelID<IDKinds.command>, fingerprint: String, proposalId: RitornelID<IDKinds.proposal>, release: String? = nil, releaseGroup: String? = nil, stopAsking: Bool = false) {
-        self.commandId = commandId
-        self.fingerprint = fingerprint
-        self.proposalId = proposalId
-        self.release = release
-        self.releaseGroup = releaseGroup
-        self.stopAsking = stopAsking
-    }
-    private enum CodingKeys: String, CodingKey { case commandId, fingerprint, proposalId, release, releaseGroup, stopAsking }
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.commandId = try c.decode(RitornelID<IDKinds.command>.self, forKey: .commandId)
-        self.fingerprint = try c.decode(String.self, forKey: .fingerprint)
-        self.proposalId = try c.decode(RitornelID<IDKinds.proposal>.self, forKey: .proposalId)
-        self.release = try c.decodeIfPresent(String.self, forKey: .release)
-        self.releaseGroup = try c.decodeIfPresent(String.self, forKey: .releaseGroup)
-        self.stopAsking = c.contains(.stopAsking) ? try c.decode(Bool.self, forKey: .stopAsking) : false
-    }
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(self.commandId, forKey: .commandId)
-        try c.encode(self.fingerprint, forKey: .fingerprint)
-        try c.encode(self.proposalId, forKey: .proposalId)
-        try c.encodeIfPresent(self.release, forKey: .release)
-        try c.encodeIfPresent(self.releaseGroup, forKey: .releaseGroup)
-        try c.encode(self.stopAsking, forKey: .stopAsking)
     }
 }
 
@@ -1685,15 +1640,6 @@ public struct JobGetParams: Codable, Hashable, Sendable {
     }
 }
 
-public struct KeepApartParams: Codable, Hashable, Sendable {
-    public var commandId: RitornelID<IDKinds.command>
-    public var releaseIds: [RitornelID<IDKinds.release>]
-    public init(commandId: RitornelID<IDKinds.command>, releaseIds: [RitornelID<IDKinds.release>]) {
-        self.commandId = commandId
-        self.releaseIds = releaseIds
-    }
-}
-
 public struct KeyParams: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
     public init(commandId: RitornelID<IDKinds.command>) {
@@ -2148,13 +2094,6 @@ public struct LookupParams: Codable, Hashable, Sendable {
         try c.encodeIfPresent(self.folder, forKey: .folder)
         try c.encodeIfPresent(self.releaseId, forKey: .releaseId)
         try c.encodeIfPresent(self.root, forKey: .root)
-    }
-}
-
-public struct MediaTarget: Codable, Hashable, Sendable {
-    public var playerId: RitornelID<IDKinds.player>?
-    public init(playerId: RitornelID<IDKinds.player>? = nil) {
-        self.playerId = playerId
     }
 }
 
@@ -3207,17 +3146,6 @@ public enum QueryCollection: RawRepresentable, Codable, Hashable, Sendable {
     }
 }
 
-public struct QueueClearParams: Codable, Hashable, Sendable {
-    public var commandId: RitornelID<IDKinds.command>
-    public var expectedRevision: Int64?
-    public var playerId: RitornelID<IDKinds.player>?
-    public init(commandId: RitornelID<IDKinds.command>, expectedRevision: Int64? = nil, playerId: RitornelID<IDKinds.player>? = nil) {
-        self.commandId = commandId
-        self.expectedRevision = expectedRevision
-        self.playerId = playerId
-    }
-}
-
 public enum QueueEditParams: Codable, Hashable, Sendable {
     public struct Add: Codable, Hashable, Sendable {
         public var commandId: RitornelID<IDKinds.command>
@@ -3321,21 +3249,6 @@ public struct QueueEvent: Codable, Hashable, Sendable {
     }
 }
 
-public struct QueueMoveParams: Codable, Hashable, Sendable {
-    public var commandId: RitornelID<IDKinds.command>
-    public var entryIds: [RitornelID<IDKinds.queueentry>]
-    public var expectedRevision: Int64?
-    public var place: QueuePlace
-    public var playerId: RitornelID<IDKinds.player>?
-    public init(commandId: RitornelID<IDKinds.command>, entryIds: [RitornelID<IDKinds.queueentry>], expectedRevision: Int64? = nil, place: QueuePlace, playerId: RitornelID<IDKinds.player>? = nil) {
-        self.commandId = commandId
-        self.entryIds = entryIds
-        self.expectedRevision = expectedRevision
-        self.place = place
-        self.playerId = playerId
-    }
-}
-
 public enum QueueOrder: RawRepresentable, Codable, Hashable, Sendable {
     case queue
     case play
@@ -3394,19 +3307,6 @@ public enum QueuePlace: Codable, Hashable, Sendable {
             try c.encode("after", forKey: .tag)
         case let .unrecognized(object): try object.encode(to: encoder)
         }
-    }
-}
-
-public struct QueueRemoveParams: Codable, Hashable, Sendable {
-    public var commandId: RitornelID<IDKinds.command>
-    public var entryIds: [RitornelID<IDKinds.queueentry>]
-    public var expectedRevision: Int64?
-    public var playerId: RitornelID<IDKinds.player>?
-    public init(commandId: RitornelID<IDKinds.command>, entryIds: [RitornelID<IDKinds.queueentry>], expectedRevision: Int64? = nil, playerId: RitornelID<IDKinds.player>? = nil) {
-        self.commandId = commandId
-        self.entryIds = entryIds
-        self.expectedRevision = expectedRevision
-        self.playerId = playerId
     }
 }
 
@@ -3586,6 +3486,13 @@ public struct SetLibrarySettingsParams: Codable, Hashable, Sendable {
     public init(commandId: RitornelID<IDKinds.command>, lookups: Bool? = nil) {
         self.commandId = commandId
         self.lookups = lookups
+    }
+}
+
+public struct SetMediaTargetParams: Codable, Hashable, Sendable {
+    public var playerId: RitornelID<IDKinds.player>?
+    public init(playerId: RitornelID<IDKinds.player>? = nil) {
+        self.playerId = playerId
     }
 }
 
@@ -3895,7 +3802,7 @@ public struct TimeZonePeriod: Codable, Hashable, Sendable {
 public enum TokenRole: RawRepresentable, Codable, Hashable, Sendable {
     case owner
     case personal
-    case player
+    case satellite
     case guest
     case monitor
     case unrecognized(String)
@@ -3903,7 +3810,7 @@ public enum TokenRole: RawRepresentable, Codable, Hashable, Sendable {
         switch rawValue {
         case "owner": self = .owner
         case "personal": self = .personal
-        case "player": self = .player
+        case "satellite": self = .satellite
         case "guest": self = .guest
         case "monitor": self = .monitor
         default: self = .unrecognized(rawValue)
@@ -3913,7 +3820,7 @@ public enum TokenRole: RawRepresentable, Codable, Hashable, Sendable {
         switch self {
         case .owner: return "owner"
         case .personal: return "personal"
-        case .player: return "player"
+        case .satellite: return "satellite"
         case .guest: return "guest"
         case .monitor: return "monitor"
         case let .unrecognized(s): return s
@@ -4030,24 +3937,6 @@ public struct TracksLocateParams: Codable, Hashable, Sendable {
     }
 }
 
-public struct TranscodeParams: Codable, Hashable, Sendable {
-    public var commandId: RitornelID<IDKinds.command>
-    public var profile: String
-    public var trackIds: [RitornelID<IDKinds.track>]
-    public init(commandId: RitornelID<IDKinds.command>, profile: String, trackIds: [RitornelID<IDKinds.track>]) {
-        self.commandId = commandId
-        self.profile = profile
-        self.trackIds = trackIds
-    }
-}
-
-public struct TranscodePruneParams: Codable, Hashable, Sendable {
-    public var commandId: RitornelID<IDKinds.command>
-    public init(commandId: RitornelID<IDKinds.command>) {
-        self.commandId = commandId
-    }
-}
-
 public enum TranscodeRunParams: Codable, Hashable, Sendable {
     public struct Encode: Codable, Hashable, Sendable {
         public var commandId: RitornelID<IDKinds.command>
@@ -4089,15 +3978,6 @@ public enum TranscodeRunParams: Codable, Hashable, Sendable {
             try c.encode("prune", forKey: .tag)
         case let .unrecognized(object): try object.encode(to: encoder)
         }
-    }
-}
-
-public struct UndoParams: Codable, Hashable, Sendable {
-    public var commandId: RitornelID<IDKinds.command>
-    public var decisionIds: [RitornelID<IDKinds.decision>]
-    public init(commandId: RitornelID<IDKinds.command>, decisionIds: [RitornelID<IDKinds.decision>]) {
-        self.commandId = commandId
-        self.decisionIds = decisionIds
     }
 }
 
@@ -4232,6 +4112,11 @@ public enum ToServer {
         }
     }
 
+}
+
+public struct Acknowledged: Codable, Hashable, Sendable {
+    public init() {
+    }
 }
 
 public struct ActiveOutputRuntime: Codable, Hashable, Sendable {
@@ -6858,12 +6743,12 @@ public struct EncoderCapability: Codable, Hashable, Sendable {
 
 public struct EntityProvenance: Codable, Hashable, Sendable {
     public var artist: String?
-    public var canonical: OpsEntityParams?
-    public var entity: OpsEntityParams
+    public var canonical: InspectedEntity?
+    public var entity: InspectedEntity
     public var entityDecisions: [InspectedIdentityDecision]
     public var sourceItems: [InspectedSourceItem]
     public var title: String?
-    public init(artist: String? = nil, canonical: OpsEntityParams? = nil, entity: OpsEntityParams, entityDecisions: [InspectedIdentityDecision], sourceItems: [InspectedSourceItem], title: String? = nil) {
+    public init(artist: String? = nil, canonical: InspectedEntity? = nil, entity: InspectedEntity, entityDecisions: [InspectedIdentityDecision], sourceItems: [InspectedSourceItem], title: String? = nil) {
         self.artist = artist
         self.canonical = canonical
         self.entity = entity
@@ -7805,6 +7690,82 @@ public struct InspectedDelivery: Codable, Hashable, Sendable {
         self.state = state
         self.title = title
         self.updatedAtMs = updatedAtMs
+    }
+}
+
+public enum InspectedEntity: Codable, Hashable, Sendable {
+    public struct Recording: Codable, Hashable, Sendable {
+        public var recordingId: RitornelID<IDKinds.recording>
+        public init(recordingId: RitornelID<IDKinds.recording>) {
+            self.recordingId = recordingId
+        }
+    }
+    case recording(Recording)
+    public struct Track: Codable, Hashable, Sendable {
+        public var trackId: RitornelID<IDKinds.track>
+        public init(trackId: RitornelID<IDKinds.track>) {
+            self.trackId = trackId
+        }
+    }
+    case track(Track)
+    public struct Release: Codable, Hashable, Sendable {
+        public var releaseId: RitornelID<IDKinds.release>
+        public init(releaseId: RitornelID<IDKinds.release>) {
+            self.releaseId = releaseId
+        }
+    }
+    case release(Release)
+    public struct SourceItem: Codable, Hashable, Sendable {
+        public var sourceItemId: RitornelID<IDKinds.sourceitem>
+        public init(sourceItemId: RitornelID<IDKinds.sourceitem>) {
+            self.sourceItemId = sourceItemId
+        }
+    }
+    case sourceItem(SourceItem)
+    public struct AudioAsset: Codable, Hashable, Sendable {
+        public var audioAssetId: RitornelID<IDKinds.audioasset>
+        public init(audioAssetId: RitornelID<IDKinds.audioasset>) {
+            self.audioAssetId = audioAssetId
+        }
+    }
+    case audioAsset(AudioAsset)
+    case unrecognized([String: JSONValue])
+    private enum Keys: String, CodingKey { case tag = "type" }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .tag) {
+        case "recording": self = .recording(try Recording(from: decoder))
+        case "track": self = .track(try Track(from: decoder))
+        case "release": self = .release(try Release(from: decoder))
+        case "source_item": self = .sourceItem(try SourceItem(from: decoder))
+        case "audio_asset": self = .audioAsset(try AudioAsset(from: decoder))
+        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .recording(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("recording", forKey: .tag)
+        case let .track(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("track", forKey: .tag)
+        case let .release(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("release", forKey: .tag)
+        case let .sourceItem(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("source_item", forKey: .tag)
+        case let .audioAsset(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("audio_asset", forKey: .tag)
+        case let .unrecognized(object): try object.encode(to: encoder)
+        }
     }
 }
 
@@ -8814,6 +8775,13 @@ public struct MasterPullSample: Codable, Hashable, Sendable {
     public init(bytes: Int64, durationMs: Int64) {
         self.bytes = bytes
         self.durationMs = durationMs
+    }
+}
+
+public struct MediaTarget: Codable, Hashable, Sendable {
+    public var playerId: RitornelID<IDKinds.player>?
+    public init(playerId: RitornelID<IDKinds.player>? = nil) {
+        self.playerId = playerId
     }
 }
 

@@ -7,21 +7,17 @@
 
 use ritornel_contract::methods::{HistoryRebuild, HistorySetTimeZones, Method};
 use ritornel_contract::{
-    CommandId, ErrorCode, HeardAlbums, HeardArtists, HeardListParams, HistoryAlbumParams,
-    HistoryArtistParams, HistoryOf, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams,
-    HistoryStream, OnThisDay, OnThisDayParams, Play, PlayCursor, PlayOutcome, PlayedListen,
-    PlayedTrack, Receipt, RecentPlays, RecordingHistory, RecordingHistoryParams, RpcError,
-    SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail, TrackGetParams,
-    TrackLove,
+    ErrorCode, HeardAlbums, HeardArtists, HeardListParams, HistoryAlbumParams, HistoryArtistParams,
+    HistoryOf, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryStream, OnThisDay,
+    OnThisDayParams, Play, PlayCursor, PlayOutcome, PlayedListen, PlayedTrack, Receipt,
+    RecentPlays, RecordingHistory, RecordingHistoryParams, RpcError, SetTimeZonesParams,
+    TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail, TrackGetParams, TrackLove,
 };
-use ritornel_engine::{
-    Command, Fingerprint, Id, LibraryStore, PlayRow, Today, WriteRequest, ZonePeriodRow,
-};
+use ritornel_engine::{Command, Id, LibraryStore, PlayRow, Today, WriteRequest, ZonePeriodRow};
 use ritornel_playback::{SystemTimekeeper, Timekeeper, undelivered_listens};
-use serde::Serialize;
 
 use super::playback::{refused, signed};
-use super::{Core, Stores, fingerprint, fingerprint_as};
+use super::{Core, Stores, fingerprint};
 use crate::session::Session;
 
 /// The most plays one call returns.
@@ -115,39 +111,6 @@ fn month_day(day: &str) -> Option<i64> {
     let (month, day): (i64, i64) = (month.parse().ok()?, day.parse().ok()?);
     let days = DAYS_IN.get(usize::try_from(month.checked_sub(1)?).ok()?)?;
     (1..=*days).contains(&day).then_some(month * 100 + day)
-}
-
-/// The fingerprint of `history.setTimeZones` as contract 17 wrote its
-/// params, with each period's days as `from` and `until`. A command recorded
-/// then and sent again is answered as it was, not refused as a mismatch.
-fn set_zones_fingerprint(params: &SetTimeZonesParams) -> Result<Fingerprint, RpcError> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Params<'a> {
-        command_id: CommandId,
-        periods: Vec<Period<'a>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        expected_revision: Option<u64>,
-    }
-    #[derive(Serialize)]
-    struct Period<'a> {
-        zone: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        from: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        until: Option<&'a str>,
-    }
-    let periods = params.periods.iter().map(|period| Period {
-        zone: &period.zone,
-        from: period.from_date.as_deref(),
-        until: period.until_date.as_deref(),
-    });
-    let written = Params {
-        command_id: params.command_id,
-        periods: periods.collect(),
-        expected_revision: params.expected_revision,
-    };
-    fingerprint_as(HistorySetTimeZones::NAME, &written)
 }
 
 impl Core {
@@ -416,7 +379,7 @@ impl Core {
             method: HistorySetTimeZones::NAME,
             command: Some(Command {
                 id: key.into(),
-                fingerprint: set_zones_fingerprint(params)?,
+                fingerprint: fingerprint::<HistorySetTimeZones>(params)?,
             }),
             client: session.client(),
         };
@@ -546,95 +509,6 @@ mod tests {
         assert_eq!(
             full_date("2026-02-31").and_then(|day| ritornel_engine::start_of_day_ms(day, "UTC")),
             None
-        );
-    }
-
-    /// A bounded `history.setTimeZones` a contract 17 server recorded, with
-    /// its days as `from` and `until`, is answered again when sent as
-    /// contract 18 writes it. Other periods under its ID are still refused.
-    #[test]
-    fn zones_command_recorded_by_contract_17_replays() {
-        use ritornel_contract::{CONTRACT_VERSION, Frame, Request, RequestId};
-        use serde_json::{Value, json};
-
-        use crate::session::SessionGrant;
-
-        let call = |core: &Core, session, method: &str, params: Value| {
-            let request = Frame::Request(Request {
-                id: RequestId::Number(1),
-                method: method.to_owned(),
-                params: Some(params),
-            });
-            let Some(Frame::Response(response)) = core.dispatch(session, request) else {
-                panic!("a request gets a response");
-            };
-            response.outcome.map_err(|error| error.data.code)
-        };
-        let (core, _scratch) = crate::testing::core();
-        let session = core.open_session(SessionGrant::OWNER).unwrap();
-        let hello = json!({
-            "name": "test",
-            "kind": "cli",
-            "version": "1",
-            "contractVersion": CONTRACT_VERSION,
-            "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
-        });
-        call(&core, &session, "server.hello", hello).unwrap();
-        let create = CommandId::from(Id::from_bytes([1; 16]));
-        call(
-            &core,
-            &session,
-            "library.create",
-            json!({ "commandId": create }),
-        )
-        .unwrap();
-
-        let command = CommandId::from(Id::from_bytes([2; 16]));
-        // The bytes contract 17 wrote, its fields in their declared order.
-        let v17 = format!(
-            r#"{{"commandId":{},"periods":[{}]}}"#,
-            serde_json::to_string(&command).unwrap(),
-            r#"{"zone":"Europe/London","from":"2020-01-01","until":"2021-01-01"}"#,
-        );
-        let request = WriteRequest {
-            method: HistorySetTimeZones::NAME,
-            command: Some(Command {
-                id: command.into(),
-                fingerprint: Fingerprint::of(HistorySetTimeZones::NAME, v17.as_bytes()),
-            }),
-            client: None,
-        };
-        let day = |day| ritornel_engine::start_of_day_ms(day, "Europe/London");
-        let period = ZonePeriodRow {
-            zone: "Europe/London".to_owned(),
-            from_ms: day(20_200_101),
-            to_ms: day(20_210_101),
-        };
-        core.with_library(|_, library| {
-            let listener = Core::listener(library).unwrap();
-            let record = |changed: i64| changed.to_string();
-            library
-                .history()
-                .set_zone_periods(request, listener, None, vec![period], record)
-                .unwrap();
-        })
-        .unwrap();
-
-        let v18 = |until: &str| {
-            json!({
-                "commandId": command,
-                "periods": [{
-                    "zone": "Europe/London",
-                    "fromDate": "2020-01-01",
-                    "untilDate": until,
-                }],
-            })
-        };
-        let replayed = call(&core, &session, "history.setTimeZones", v18("2021-01-01")).unwrap();
-        assert_eq!(replayed["status"], "done", "{replayed}");
-        assert_eq!(
-            call(&core, &session, "history.setTimeZones", v18("2022-01-01")),
-            Err(ErrorCode::IdempotencyMismatch)
         );
     }
 }

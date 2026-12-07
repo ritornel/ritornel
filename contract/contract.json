@@ -2,6 +2,10 @@
   "$defs": {
     "fromServer": {
       "$defs": {
+        "Acknowledged": {
+          "description": "The result of a call that answers with nothing but that it was done: an empty object, to which a later contract may add fields.",
+          "type": "object"
+        },
         "ActiveOutputRuntime": {
           "description": "Live audio output specification and ring fill when an output is open.",
           "properties": {
@@ -5390,7 +5394,7 @@
             "canonical": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/fromServer/$defs/OpsEntityParams"
+                  "$ref": "#/$defs/fromServer/$defs/InspectedEntity"
                 },
                 {
                   "type": "null"
@@ -5399,7 +5403,7 @@
               "description": "The canonical entity when the requested entity was merged/redirected."
             },
             "entity": {
-              "$ref": "#/$defs/fromServer/$defs/OpsEntityParams",
+              "$ref": "#/$defs/fromServer/$defs/InspectedEntity",
               "description": "The requested entity."
             },
             "entityDecisions": {
@@ -7687,6 +7691,111 @@
             "updatedAtMs"
           ],
           "type": "object"
+        },
+        "InspectedEntity": {
+          "description": "An entity named in the result of `ops.entity`: [`OpsEntityParams`] as a result, to which a later contract may add fields.",
+          "oneOf": [
+            {
+              "description": "A canonical or redirected recording.",
+              "properties": {
+                "recordingId": {
+                  "description": "The recording.",
+                  "pattern": "^recording_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "recording"
+                },
+                "type": {
+                  "const": "recording",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "recordingId"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A track on a release.",
+              "properties": {
+                "trackId": {
+                  "description": "The track.",
+                  "pattern": "^track_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "track"
+                },
+                "type": {
+                  "const": "track",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "trackId"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A release.",
+              "properties": {
+                "releaseId": {
+                  "description": "The release.",
+                  "pattern": "^release_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "release"
+                },
+                "type": {
+                  "const": "release",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "releaseId"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A scanned file or external source item.",
+              "properties": {
+                "sourceItemId": {
+                  "description": "The source item.",
+                  "pattern": "^sourceitem_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "sourceitem"
+                },
+                "type": {
+                  "const": "source_item",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "sourceItemId"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A hashed audio stream.",
+              "properties": {
+                "audioAssetId": {
+                  "description": "The audio asset.",
+                  "pattern": "^audioasset_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "audioasset"
+                },
+                "type": {
+                  "const": "audio_asset",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "audioAssetId"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "InspectedIdentifierClaim": {
           "description": "One extracted identifier claim from `identifier_claim`.",
@@ -10262,10 +10371,10 @@
           "type": "object"
         },
         "MediaTarget": {
-          "description": "The params and the result of `playback.setMediaTarget`: the player the machine's media keys control.",
+          "description": "The result of `playback.setMediaTarget`: the player the machine's media keys control.",
           "properties": {
             "playerId": {
-              "description": "A player from `players.list`. Left out for the server's own. In a result it is what the call came to: left out by a server that holds no media session, whatever was asked.",
+              "description": "What the call came to: left out for the server's own, and by a server that holds no media session, whatever was asked.",
               "pattern": "^player_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -10407,10 +10516,6 @@
           },
           "type": "object"
         },
-        "NoParams": {
-          "description": "The params of a method that takes none: an empty object, which may also be left out of the frame.",
-          "type": "object"
-        },
         "ObservationTaken": {
           "description": "What became of a listen a satellite sent.",
           "oneOf": [
@@ -10464,111 +10569,6 @@
               "const": "server",
               "description": "The machine-local server database (`server.db`).",
               "type": "string"
-            }
-          ]
-        },
-        "OpsEntityParams": {
-          "description": "The params of `ops.entity`: the entity to resolve provenance for.",
-          "oneOf": [
-            {
-              "description": "A canonical or redirected recording.",
-              "properties": {
-                "recordingId": {
-                  "description": "The recording.",
-                  "pattern": "^recording_[0-9a-f]{32}$",
-                  "type": "string",
-                  "x-ritornel-id-prefix": "recording"
-                },
-                "type": {
-                  "const": "recording",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "recordingId"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "A track on a release.",
-              "properties": {
-                "trackId": {
-                  "description": "The track.",
-                  "pattern": "^track_[0-9a-f]{32}$",
-                  "type": "string",
-                  "x-ritornel-id-prefix": "track"
-                },
-                "type": {
-                  "const": "track",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "trackId"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "A release.",
-              "properties": {
-                "releaseId": {
-                  "description": "The release.",
-                  "pattern": "^release_[0-9a-f]{32}$",
-                  "type": "string",
-                  "x-ritornel-id-prefix": "release"
-                },
-                "type": {
-                  "const": "release",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "releaseId"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "A scanned file or external source item.",
-              "properties": {
-                "sourceItemId": {
-                  "description": "The source item.",
-                  "pattern": "^sourceitem_[0-9a-f]{32}$",
-                  "type": "string",
-                  "x-ritornel-id-prefix": "sourceitem"
-                },
-                "type": {
-                  "const": "source_item",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "sourceItemId"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "A hashed audio stream.",
-              "properties": {
-                "audioAssetId": {
-                  "description": "The audio asset.",
-                  "pattern": "^audioasset_[0-9a-f]{32}$",
-                  "type": "string",
-                  "x-ritornel-id-prefix": "audioasset"
-                },
-                "type": {
-                  "const": "audio_asset",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "audioAssetId"
-              ],
-              "type": "object"
             }
           ]
         },
@@ -16385,8 +16385,8 @@
               "type": "string"
             },
             {
-              "const": "player",
-              "description": "Library read and status: a headless player satellite.",
+              "const": "satellite",
+              "description": "Library read and status: a headless satellite.",
               "type": "string"
             },
             {
@@ -17120,6 +17120,7 @@
     "toServer": {
       "$defs": {
         "AddDeviceFolderParams": {
+          "additionalProperties": false,
           "description": "The params of `devices.addFolder`. The folder is on the server called.",
           "properties": {
             "commandId": {
@@ -17311,6 +17312,7 @@
           "type": "object"
         },
         "AnswerParams": {
+          "additionalProperties": false,
           "description": "The params of `curation.answer`.",
           "properties": {
             "decisionId": {
@@ -17326,6 +17328,7 @@
           "type": "object"
         },
         "AnswersParams": {
+          "additionalProperties": false,
           "description": "The params of `curation.answers`: one page of the ledger.",
           "properties": {
             "before": {
@@ -17350,6 +17353,7 @@
           "type": "object"
         },
         "ArtistGetParams": {
+          "additionalProperties": false,
           "description": "The params of `artists.get`.",
           "properties": {
             "artistId": {
@@ -17512,6 +17516,7 @@
           ]
         },
         "BackupParams": {
+          "additionalProperties": false,
           "description": "The params of `server.backup`.",
           "properties": {
             "commandId": {
@@ -17527,6 +17532,7 @@
           "type": "object"
         },
         "Choice": {
+          "additionalProperties": false,
           "description": "One proposal with the candidate to preview it with.",
           "properties": {
             "proposalId": {
@@ -17590,30 +17596,8 @@
             }
           ]
         },
-        "ConfirmParams": {
-          "description": "The params of a `curation.apply` that confirms.",
-          "properties": {
-            "answers": {
-              "description": "Each yes, all kept in one write or none.",
-              "items": {
-                "$ref": "#/$defs/toServer/$defs/Confirmation"
-              },
-              "type": "array"
-            },
-            "commandId": {
-              "description": "The command's ID, made by the client.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            }
-          },
-          "required": [
-            "commandId",
-            "answers"
-          ],
-          "type": "object"
-        },
         "Confirmation": {
+          "additionalProperties": false,
           "description": "A yes to one proposal's candidate, naming the proposal as it was shown.",
           "properties": {
             "fingerprint": {
@@ -17697,108 +17681,149 @@
           "description": "The params of `curation.apply`: the answer it records.",
           "oneOf": [
             {
-              "$ref": "#/$defs/toServer/$defs/ConfirmParams",
+              "additionalProperties": false,
               "description": "Says yes to proposals.",
               "properties": {
+                "answers": {
+                  "description": "Each yes, all kept in one write or none.",
+                  "items": {
+                    "$ref": "#/$defs/toServer/$defs/Confirmation"
+                  },
+                  "type": "array"
+                },
+                "commandId": {
+                  "description": "The command's ID, made by the client.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
                 "type": {
                   "const": "confirm",
                   "type": "string"
                 }
               },
               "required": [
-                "type"
+                "type",
+                "commandId",
+                "answers"
               ],
               "type": "object"
             },
             {
-              "$ref": "#/$defs/toServer/$defs/DeclineParams",
+              "additionalProperties": false,
               "description": "Says no to one.",
               "properties": {
+                "commandId": {
+                  "description": "The command's ID, made by the client.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
+                "fingerprint": {
+                  "description": "Its fingerprint as it was shown. A proposal that has changed since is refused, and nothing is written.",
+                  "type": "string"
+                },
+                "proposalId": {
+                  "description": "The proposal.",
+                  "pattern": "^proposal_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "proposal"
+                },
+                "release": {
+                  "description": "For an edition: the release not to offer them again.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "releaseGroup": {
+                  "description": "The candidate not to offer these files again, by its release group ID; with `stop_asking`, none.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "stopAsking": {
+                  "default": false,
+                  "description": "Ask no more about these files, by any proposal of this one's kind (and, for an album, its editions), in place of naming a candidate.",
+                  "type": "boolean"
+                },
                 "type": {
                   "const": "decline",
                   "type": "string"
                 }
               },
               "required": [
-                "type"
+                "type",
+                "commandId",
+                "proposalId",
+                "fingerprint"
               ],
               "type": "object"
             },
             {
-              "$ref": "#/$defs/toServer/$defs/KeepApartParams",
+              "additionalProperties": false,
               "description": "Says releases are separate albums.",
               "properties": {
+                "commandId": {
+                  "description": "The command's ID, made by the client.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
+                "releaseIds": {
+                  "description": "Two releases, by their IDs: the files on each now are never put on one release, or in one release group, with the other's.",
+                  "items": {
+                    "pattern": "^release_[0-9a-f]{32}$",
+                    "type": "string",
+                    "x-ritornel-id-prefix": "release"
+                  },
+                  "type": "array"
+                },
                 "type": {
                   "const": "keep_apart",
                   "type": "string"
                 }
               },
               "required": [
-                "type"
+                "type",
+                "commandId",
+                "releaseIds"
               ],
               "type": "object"
             },
             {
-              "$ref": "#/$defs/toServer/$defs/UndoParams",
+              "additionalProperties": false,
               "description": "Takes earlier answers back.",
               "properties": {
+                "commandId": {
+                  "description": "The command's ID, made by the client.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
+                "decisionIds": {
+                  "description": "The answers to undo, all in one write or none.",
+                  "items": {
+                    "pattern": "^decision_[0-9a-f]{32}$",
+                    "type": "string",
+                    "x-ritornel-id-prefix": "decision"
+                  },
+                  "type": "array"
+                },
                 "type": {
                   "const": "undo",
                   "type": "string"
                 }
               },
               "required": [
-                "type"
+                "type",
+                "commandId",
+                "decisionIds"
               ],
               "type": "object"
             }
           ]
-        },
-        "DeclineParams": {
-          "description": "The params of a `curation.apply` that declines: no to a proposal, as it was shown.",
-          "properties": {
-            "commandId": {
-              "description": "The command's ID, made by the client.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            },
-            "fingerprint": {
-              "description": "Its fingerprint as it was shown. A proposal that has changed since is refused, and nothing is written.",
-              "type": "string"
-            },
-            "proposalId": {
-              "description": "The proposal.",
-              "pattern": "^proposal_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "proposal"
-            },
-            "release": {
-              "description": "For an edition: the release not to offer them again.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "releaseGroup": {
-              "description": "The candidate not to offer these files again, by its release group ID; with `stop_asking`, none.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "stopAsking": {
-              "default": false,
-              "description": "Ask no more about these files, by any proposal of this one's kind (and, for an album, its editions), in place of naming a candidate.",
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "commandId",
-            "proposalId",
-            "fingerprint"
-          ],
-          "type": "object"
         },
         "DeviceChoice": {
           "description": "What is done about a conflict.",
@@ -17821,6 +17846,7 @@
           ]
         },
         "DeviceCommandParams": {
+          "additionalProperties": false,
           "description": "The params of `devices.eject` and `devices.forget`.",
           "properties": {
             "commandId": {
@@ -17996,6 +18022,7 @@
           ]
         },
         "DeviceMusicParams": {
+          "additionalProperties": false,
           "description": "The params of `devices.music`.",
           "properties": {
             "deviceId": {
@@ -18078,6 +18105,7 @@
           ]
         },
         "DevicePageParams": {
+          "additionalProperties": false,
           "description": "The params of `devices.unmanaged` and `devices.plays`.",
           "properties": {
             "deviceId": {
@@ -18107,6 +18135,7 @@
           "type": "object"
         },
         "DeviceParams": {
+          "additionalProperties": false,
           "description": "The params of a call about one device.",
           "properties": {
             "deviceId": {
@@ -18147,6 +18176,7 @@
           ]
         },
         "DeviceResolution": {
+          "additionalProperties": false,
           "description": "A choice on one conflict.",
           "properties": {
             "choice": {
@@ -18192,6 +18222,7 @@
           ]
         },
         "DeviceSyncParams": {
+          "additionalProperties": false,
           "description": "The params of `devices.sync`.",
           "properties": {
             "acceptCut": {
@@ -18266,6 +18297,7 @@
           ]
         },
         "DiscsParams": {
+          "additionalProperties": false,
           "description": "The params of `curation.discs`.",
           "properties": {
             "folder": {
@@ -18279,6 +18311,7 @@
           "type": "object"
         },
         "DismissParams": {
+          "additionalProperties": false,
           "description": "The params of `health.dismiss`.",
           "properties": {
             "commandId": {
@@ -18510,6 +18543,7 @@
           ]
         },
         "HeardListParams": {
+          "additionalProperties": false,
           "description": "The params of `history.artists` and `history.albums`.",
           "properties": {
             "limit": {
@@ -18565,6 +18599,7 @@
           ]
         },
         "HelloParams": {
+          "additionalProperties": false,
           "description": "The params of `server.hello`: who is calling.",
           "properties": {
             "contractVersion": {
@@ -18645,6 +18680,7 @@
           "type": "object"
         },
         "HistoryArtistParams": {
+          "additionalProperties": false,
           "description": "The params of `history.artist`: the library's artist, by its ID, or an artist heard, by their name's key as `history.artists` gives it. A key that names exactly one of the library's artists a name can be (one with a record, one a bound song's credit names, or one credited on a record heard from) answers with that artist, so a key kept from before their record was bought still arrives.",
           "properties": {
             "artistId": {
@@ -18667,6 +18703,7 @@
           "type": "object"
         },
         "HistoryExportParams": {
+          "additionalProperties": false,
           "description": "The params of `history.export`.",
           "properties": {
             "commandId": {
@@ -18687,6 +18724,7 @@
           "type": "object"
         },
         "HistoryRebuildParams": {
+          "additionalProperties": false,
           "description": "The params of `history.rebuild`.",
           "properties": {
             "commandId": {
@@ -18707,6 +18745,7 @@
           "type": "object"
         },
         "HistoryRecentParams": {
+          "additionalProperties": false,
           "description": "The params of `history.recent`.",
           "properties": {
             "before": {
@@ -18753,6 +18792,7 @@
           ]
         },
         "ImportImagesParams": {
+          "additionalProperties": false,
           "description": "The params of `images.import`.",
           "properties": {
             "commandId": {
@@ -18778,6 +18818,7 @@
           "type": "object"
         },
         "ImportsGetParams": {
+          "additionalProperties": false,
           "description": "The params of `imports.get`.",
           "properties": {
             "importRunId": {
@@ -18793,6 +18834,7 @@
           "type": "object"
         },
         "ImportsRunParams": {
+          "additionalProperties": false,
           "description": "The params of `imports.run`.",
           "properties": {
             "action": {
@@ -18870,6 +18912,7 @@
           "type": "object"
         },
         "JobCancelParams": {
+          "additionalProperties": false,
           "description": "The params of `jobs.cancel`.",
           "properties": {
             "commandId": {
@@ -18892,6 +18935,7 @@
           "type": "object"
         },
         "JobGetParams": {
+          "additionalProperties": false,
           "description": "The params of `jobs.get`.",
           "properties": {
             "jobId": {
@@ -18906,32 +18950,8 @@
           ],
           "type": "object"
         },
-        "KeepApartParams": {
-          "description": "The params of a `curation.apply` that keeps apart: two albums never to be one.",
-          "properties": {
-            "commandId": {
-              "description": "The command's ID, made by the client.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            },
-            "releaseIds": {
-              "description": "Two releases, by their IDs: the files on each now are never put on one release, or in one release group, with the other's.",
-              "items": {
-                "pattern": "^release_[0-9a-f]{32}$",
-                "type": "string",
-                "x-ritornel-id-prefix": "release"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "commandId",
-            "releaseIds"
-          ],
-          "type": "object"
-        },
         "KeyParams": {
+          "additionalProperties": false,
           "description": "The params of a command that takes nothing but its key.",
           "properties": {
             "commandId": {
@@ -18947,6 +18967,7 @@
           "type": "object"
         },
         "LastfmReportParams": {
+          "additionalProperties": false,
           "description": "The params of `lastfm.report`.",
           "properties": {
             "limit": {
@@ -18962,6 +18983,7 @@
           "type": "object"
         },
         "LastfmSyncParams": {
+          "additionalProperties": false,
           "description": "The params of `lastfm.sync`.",
           "properties": {
             "commandId": {
@@ -18982,6 +19004,7 @@
           "type": "object"
         },
         "LibraryCreateParams": {
+          "additionalProperties": false,
           "description": "The params of `library.create`.",
           "properties": {
             "commandId": {
@@ -18997,6 +19020,7 @@
           "type": "object"
         },
         "LinkCopiesParams": {
+          "additionalProperties": false,
           "description": "The params of `link.copies`.",
           "properties": {
             "trackId": {
@@ -19085,6 +19109,7 @@
           ]
         },
         "LinkInviteParams": {
+          "additionalProperties": false,
           "description": "The params of `link.invite`.",
           "properties": {
             "permissions": {
@@ -19203,6 +19228,7 @@
           ]
         },
         "LinkObservationParams": {
+          "additionalProperties": false,
           "description": "The params of `link.observation`: one listen a satellite's player recorded, as its outbox sends it, with the stamps of this send.",
           "properties": {
             "commandId": {
@@ -19241,6 +19267,7 @@
           "type": "object"
         },
         "LinkPingParams": {
+          "additionalProperties": false,
           "description": "What a satellite tells its hub every few seconds with `link.ping`.",
           "properties": {
             "audioProblem": {
@@ -19317,6 +19344,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "The player started hearing a track, including a new play of the same entry.",
               "properties": {
                 "durationMs": {
@@ -19346,6 +19374,7 @@
           ]
         },
         "LinkRenewParams": {
+          "additionalProperties": false,
           "description": "The params of `link.renew`.",
           "properties": {
             "commandId": {
@@ -19416,6 +19445,7 @@
           "type": "object"
         },
         "LinkTracksParams": {
+          "additionalProperties": false,
           "description": "The params of `link.tracks`.",
           "properties": {
             "releaseId": {
@@ -19628,6 +19658,7 @@
           ]
         },
         "LookupParams": {
+          "additionalProperties": false,
           "description": "The params of `curation.lookup`. It names one album: a release, or a folder.",
           "properties": {
             "again": {
@@ -19668,21 +19699,6 @@
           "required": [
             "commandId"
           ],
-          "type": "object"
-        },
-        "MediaTarget": {
-          "description": "The params and the result of `playback.setMediaTarget`: the player the machine's media keys control.",
-          "properties": {
-            "playerId": {
-              "description": "A player from `players.list`. Left out for the server's own. In a result it is what the call came to: left out by a server that holds no media session, whatever was asked.",
-              "pattern": "^player_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "player"
-            }
-          },
           "type": "object"
         },
         "MetadataField": {
@@ -19853,10 +19869,12 @@
           ]
         },
         "NoParams": {
+          "additionalProperties": false,
           "description": "The params of a method that takes none: an empty object, which may also be left out of the frame.",
           "type": "object"
         },
         "OnThisDayParams": {
+          "additionalProperties": false,
           "description": "The params of `history.onThisDay`.",
           "properties": {
             "day": {
@@ -19870,6 +19888,7 @@
           "type": "object"
         },
         "OpsConflictsParams": {
+          "additionalProperties": false,
           "description": "The params of `ops.conflicts`.",
           "properties": {
             "limit": {
@@ -19910,6 +19929,7 @@
           "description": "The params of `ops.entity`: the entity to resolve provenance for.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "A canonical or redirected recording.",
               "properties": {
                 "recordingId": {
@@ -19930,6 +19950,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "A track on a release.",
               "properties": {
                 "trackId": {
@@ -19950,6 +19971,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "A release.",
               "properties": {
                 "releaseId": {
@@ -19970,6 +19992,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "A scanned file or external source item.",
               "properties": {
                 "sourceItemId": {
@@ -19990,6 +20013,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "A hashed audio stream.",
               "properties": {
                 "audioAssetId": {
@@ -20012,6 +20036,7 @@
           ]
         },
         "OpsLogsParams": {
+          "additionalProperties": false,
           "description": "The params of `ops.logs`: bounded tail of structured server logs.",
           "properties": {
             "limit": {
@@ -20070,6 +20095,7 @@
           ]
         },
         "OpsPlayParams": {
+          "additionalProperties": false,
           "description": "The params of `ops.play`.",
           "properties": {
             "playId": {
@@ -20085,6 +20111,7 @@
           "type": "object"
         },
         "OpsRevisionsParams": {
+          "additionalProperties": false,
           "description": "The params of `ops.revisions`.",
           "properties": {
             "limit": {
@@ -20107,6 +20134,7 @@
           "type": "object"
         },
         "OpsRuntimeParams": {
+          "additionalProperties": false,
           "description": "The params of `ops.runtime`.",
           "properties": {
             "serverId": {
@@ -20122,6 +20150,7 @@
           "type": "object"
         },
         "OpsTableParams": {
+          "additionalProperties": false,
           "description": "The params of `ops.table`: paged read of one allowlisted table.",
           "properties": {
             "column": {
@@ -20609,6 +20638,7 @@
           ]
         },
         "PlaybackCommandParams": {
+          "additionalProperties": false,
           "description": "The params of `playback.pause`, `playback.resume` and `playback.stop`.",
           "properties": {
             "commandId": {
@@ -20655,6 +20685,7 @@
           "type": "object"
         },
         "PlaybackGetParams": {
+          "additionalProperties": false,
           "description": "The params of `playback.get`.",
           "properties": {
             "playerId": {
@@ -20670,6 +20701,7 @@
           "type": "object"
         },
         "PlaybackJumpParams": {
+          "additionalProperties": false,
           "description": "The params of `playback.jump`.",
           "properties": {
             "commandId": {
@@ -20701,6 +20733,7 @@
           "type": "object"
         },
         "PlaybackMoveParams": {
+          "additionalProperties": false,
           "description": "A move of one current queue entry between two places from `players.list`.",
           "properties": {
             "commandId": {
@@ -20794,6 +20827,7 @@
           "type": "object"
         },
         "PlaybackSeekParams": {
+          "additionalProperties": false,
           "description": "The params of `playback.seek`.",
           "properties": {
             "commandId": {
@@ -20832,6 +20866,7 @@
           "type": "object"
         },
         "PlaybackSetParams": {
+          "additionalProperties": false,
           "description": "The params of `playback.set`: the player's settings, as absolute values. One left out stays as it is.",
           "properties": {
             "commandId": {
@@ -20889,6 +20924,7 @@
           "type": "object"
         },
         "PlaybackSkipParams": {
+          "additionalProperties": false,
           "description": "The params of `playback.skip`.",
           "properties": {
             "commandId": {
@@ -21450,6 +21486,7 @@
           "type": "object"
         },
         "PreviewParams": {
+          "additionalProperties": false,
           "description": "The params of `curation.preview`.",
           "properties": {
             "choices": {
@@ -21510,6 +21547,7 @@
           "type": "object"
         },
         "ProposalGetParams": {
+          "additionalProperties": false,
           "description": "The params of `curation.get`.",
           "properties": {
             "proposalId": {
@@ -21568,39 +21606,6 @@
               "type": "string"
             }
           ]
-        },
-        "QueueClearParams": {
-          "description": "The params of a `queue.edit` that clears.",
-          "properties": {
-            "commandId": {
-              "description": "The command's ID, made by the client.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            },
-            "expectedRevision": {
-              "description": "As for an add.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "playerId": {
-              "description": "Target from `players.list`. Omit to use this server's own player.",
-              "pattern": "^player_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "player"
-            }
-          },
-          "required": [
-            "commandId"
-          ],
-          "type": "object"
         },
         "QueueEditParams": {
           "description": "The params of `queue.edit`: the change to make.",
@@ -21673,44 +21678,144 @@
               "type": "object"
             },
             {
-              "$ref": "#/$defs/toServer/$defs/QueueRemoveParams",
+              "additionalProperties": false,
               "description": "Removes entries.",
               "properties": {
+                "commandId": {
+                  "description": "The command's ID, made by the client.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
+                "entryIds": {
+                  "description": "The entries. One the queue no longer has is passed over. Taking out the current entry moves the player to the next.",
+                  "items": {
+                    "pattern": "^queueentry_[0-9a-f]{32}$",
+                    "type": "string",
+                    "x-ritornel-id-prefix": "queueentry"
+                  },
+                  "type": "array"
+                },
+                "expectedRevision": {
+                  "description": "As for an add.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "playerId": {
+                  "description": "Target from `players.list`. Omit to use this server's own player.",
+                  "pattern": "^player_[0-9a-f]{32}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-ritornel-id-prefix": "player"
+                },
                 "type": {
                   "const": "remove",
                   "type": "string"
                 }
               },
               "required": [
-                "type"
+                "type",
+                "commandId",
+                "entryIds"
               ],
               "type": "object"
             },
             {
-              "$ref": "#/$defs/toServer/$defs/QueueMoveParams",
+              "additionalProperties": false,
               "description": "Moves entries.",
               "properties": {
+                "commandId": {
+                  "description": "The command's ID, made by the client.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
+                "entryIds": {
+                  "description": "The entries, in the order they are to have.",
+                  "items": {
+                    "pattern": "^queueentry_[0-9a-f]{32}$",
+                    "type": "string",
+                    "x-ritornel-id-prefix": "queueentry"
+                  },
+                  "type": "array"
+                },
+                "expectedRevision": {
+                  "description": "As for an add.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "place": {
+                  "$ref": "#/$defs/toServer/$defs/QueuePlace",
+                  "description": "Where they go: straight after the current entry, straight after another, or last, in both orders."
+                },
+                "playerId": {
+                  "description": "Target from `players.list`. Omit to use this server's own player.",
+                  "pattern": "^player_[0-9a-f]{32}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-ritornel-id-prefix": "player"
+                },
                 "type": {
                   "const": "move",
                   "type": "string"
                 }
               },
               "required": [
-                "type"
+                "type",
+                "commandId",
+                "entryIds",
+                "place"
               ],
               "type": "object"
             },
             {
-              "$ref": "#/$defs/toServer/$defs/QueueClearParams",
+              "additionalProperties": false,
               "description": "Removes every entry.",
               "properties": {
+                "commandId": {
+                  "description": "The command's ID, made by the client.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
+                "expectedRevision": {
+                  "description": "As for an add.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "playerId": {
+                  "description": "Target from `players.list`. Omit to use this server's own player.",
+                  "pattern": "^player_[0-9a-f]{32}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-ritornel-id-prefix": "player"
+                },
                 "type": {
                   "const": "clear",
                   "type": "string"
                 }
               },
               "required": [
-                "type"
+                "type",
+                "commandId"
               ],
               "type": "object"
             }
@@ -21737,54 +21842,6 @@
           },
           "required": [
             "queueRevision"
-          ],
-          "type": "object"
-        },
-        "QueueMoveParams": {
-          "description": "The params of a `queue.edit` that moves.",
-          "properties": {
-            "commandId": {
-              "description": "The command's ID, made by the client.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            },
-            "entryIds": {
-              "description": "The entries, in the order they are to have.",
-              "items": {
-                "pattern": "^queueentry_[0-9a-f]{32}$",
-                "type": "string",
-                "x-ritornel-id-prefix": "queueentry"
-              },
-              "type": "array"
-            },
-            "expectedRevision": {
-              "description": "As for an add.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "place": {
-              "$ref": "#/$defs/toServer/$defs/QueuePlace",
-              "description": "Where they go: straight after the current entry, straight after another, or last, in both orders."
-            },
-            "playerId": {
-              "description": "Target from `players.list`. Omit to use this server's own player.",
-              "pattern": "^player_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "player"
-            }
-          },
-          "required": [
-            "commandId",
-            "entryIds",
-            "place"
           ],
           "type": "object"
         },
@@ -21862,50 +21919,8 @@
             }
           ]
         },
-        "QueueRemoveParams": {
-          "description": "The params of a `queue.edit` that removes.",
-          "properties": {
-            "commandId": {
-              "description": "The command's ID, made by the client.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            },
-            "entryIds": {
-              "description": "The entries. One the queue no longer has is passed over. Taking out the current entry moves the player to the next.",
-              "items": {
-                "pattern": "^queueentry_[0-9a-f]{32}$",
-                "type": "string",
-                "x-ritornel-id-prefix": "queueentry"
-              },
-              "type": "array"
-            },
-            "expectedRevision": {
-              "description": "As for an add.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "playerId": {
-              "description": "Target from `players.list`. Omit to use this server's own player.",
-              "pattern": "^player_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "player"
-            }
-          },
-          "required": [
-            "commandId",
-            "entryIds"
-          ],
-          "type": "object"
-        },
         "QueueWindowParams": {
+          "additionalProperties": false,
           "description": "The params of `queue.window`.",
           "properties": {
             "limit": {
@@ -21948,6 +21963,7 @@
           "type": "object"
         },
         "RatingSetParams": {
+          "additionalProperties": false,
           "description": "The params of `library.setRating`.",
           "properties": {
             "commandId": {
@@ -22009,6 +22025,7 @@
           ]
         },
         "RecordingHistoryParams": {
+          "additionalProperties": false,
           "description": "The params of `history.recording`.",
           "properties": {
             "trackId": {
@@ -22044,6 +22061,7 @@
           ]
         },
         "ResolveDeviceParams": {
+          "additionalProperties": false,
           "description": "The params of `devices.resolve`. Either `choices` names conflicts or `all` covers every one of the plan, each at the signature it holds.",
           "properties": {
             "all": {
@@ -22092,6 +22110,7 @@
           "type": "object"
         },
         "ScanStartParams": {
+          "additionalProperties": false,
           "description": "The params of `library.scan`.",
           "properties": {
             "commandId": {
@@ -22114,6 +22133,7 @@
           "type": "object"
         },
         "ScrobblingParams": {
+          "additionalProperties": false,
           "description": "The params of `lastfm.setScrobbling`.",
           "properties": {
             "commandId": {
@@ -22134,6 +22154,7 @@
           "type": "object"
         },
         "SearchParams": {
+          "additionalProperties": false,
           "description": "The params of `library.search`.",
           "properties": {
             "limit": {
@@ -22347,6 +22368,7 @@
           "type": "object"
         },
         "SetLibrarySettingsParams": {
+          "additionalProperties": false,
           "description": "The params of `library.setSettings`: the settings to change, each left out to keep it as it is. At least one is given.",
           "properties": {
             "commandId": {
@@ -22368,7 +22390,24 @@
           ],
           "type": "object"
         },
+        "SetMediaTargetParams": {
+          "additionalProperties": false,
+          "description": "The params of `playback.setMediaTarget`: the player the machine's media keys are to control.",
+          "properties": {
+            "playerId": {
+              "description": "A player from `players.list`. Left out for the server's own.",
+              "pattern": "^player_[0-9a-f]{32}$",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-id-prefix": "player"
+            }
+          },
+          "type": "object"
+        },
         "SetServerSettingsParams": {
+          "additionalProperties": false,
           "description": "The params of `server.setSettings`: the settings to change, each left out to keep it as it is. At least one is given.",
           "properties": {
             "awake": {
@@ -22395,6 +22434,7 @@
           "type": "object"
         },
         "SetTimeZonesParams": {
+          "additionalProperties": false,
           "description": "The params of `history.setTimeZones`.",
           "properties": {
             "commandId": {
@@ -22427,6 +22467,7 @@
           "type": "object"
         },
         "SignInFinishParams": {
+          "additionalProperties": false,
           "description": "The params of `lastfm.signInFinish`.",
           "properties": {
             "commandId": {
@@ -22523,6 +22564,7 @@
           ]
         },
         "SourcesAddParams": {
+          "additionalProperties": false,
           "description": "The params of `sources.add`.",
           "properties": {
             "commandId": {
@@ -22548,6 +22590,7 @@
           "type": "object"
         },
         "SourcesItemsParams": {
+          "additionalProperties": false,
           "description": "The params of `sources.items`.",
           "properties": {
             "path": {
@@ -22767,6 +22810,7 @@
           ]
         },
         "SyncActionsParams": {
+          "additionalProperties": false,
           "description": "The params of `devices.actions`. Exactly one of `planRevision` and `runId` is given.",
           "properties": {
             "deviceId": {
@@ -22953,8 +22997,8 @@
               "type": "string"
             },
             {
-              "const": "player",
-              "description": "Library read and status: a headless player satellite.",
+              "const": "satellite",
+              "description": "Library read and status: a headless satellite.",
               "type": "string"
             },
             {
@@ -23015,6 +23059,7 @@
           ]
         },
         "TopicsParams": {
+          "additionalProperties": false,
           "description": "The params of `events.subscribe` and `events.unsubscribe`.",
           "properties": {
             "playerId": {
@@ -23040,6 +23085,7 @@
           "type": "object"
         },
         "TrackGetParams": {
+          "additionalProperties": false,
           "description": "The params of `tracks.get`.",
           "properties": {
             "trackId": {
@@ -23254,108 +23300,67 @@
           ],
           "type": "object"
         },
-        "TranscodeParams": {
-          "description": "Encode a batch into the hub's cache.",
-          "properties": {
-            "commandId": {
-              "description": "Client-generated command ID, reused on retry.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            },
-            "profile": {
-              "description": "Name of the configured profile.",
-              "type": "string"
-            },
-            "trackIds": {
-              "description": "One to 128 track appearance IDs, in result order.",
-              "items": {
-                "pattern": "^track_[0-9a-f]{32}$",
-                "type": "string",
-                "x-ritornel-id-prefix": "track"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "commandId",
-            "trackIds",
-            "profile"
-          ],
-          "type": "object"
-        },
-        "TranscodePruneParams": {
-          "description": "Evict all currently unpinned entries on the hub.",
-          "properties": {
-            "commandId": {
-              "description": "Client-generated command ID, reused on retry.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            }
-          },
-          "required": [
-            "commandId"
-          ],
-          "type": "object"
-        },
         "TranscodeRunParams": {
           "description": "The params of `transcode.run`: what the job does.",
           "oneOf": [
             {
-              "$ref": "#/$defs/toServer/$defs/TranscodeParams",
+              "additionalProperties": false,
               "description": "Encode a batch into the hub's cache.",
               "properties": {
+                "commandId": {
+                  "description": "Client-generated command ID, reused on retry.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
+                "profile": {
+                  "description": "Name of the configured profile.",
+                  "type": "string"
+                },
+                "trackIds": {
+                  "description": "One to 128 track appearance IDs, in result order.",
+                  "items": {
+                    "pattern": "^track_[0-9a-f]{32}$",
+                    "type": "string",
+                    "x-ritornel-id-prefix": "track"
+                  },
+                  "type": "array"
+                },
                 "type": {
                   "const": "encode",
                   "type": "string"
                 }
               },
               "required": [
-                "type"
+                "type",
+                "commandId",
+                "trackIds",
+                "profile"
               ],
               "type": "object"
             },
             {
-              "$ref": "#/$defs/toServer/$defs/TranscodePruneParams",
+              "additionalProperties": false,
               "description": "Evict every unpinned entry.",
               "properties": {
+                "commandId": {
+                  "description": "Client-generated command ID, reused on retry.",
+                  "pattern": "^command_[0-9a-f]{32}$",
+                  "type": "string",
+                  "x-ritornel-id-prefix": "command"
+                },
                 "type": {
                   "const": "prune",
                   "type": "string"
                 }
               },
               "required": [
-                "type"
+                "type",
+                "commandId"
               ],
               "type": "object"
             }
           ]
-        },
-        "UndoParams": {
-          "description": "The params of a `curation.apply` that undoes.",
-          "properties": {
-            "commandId": {
-              "description": "The command's ID, made by the client.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            },
-            "decisionIds": {
-              "description": "The answers to undo, all in one write or none.",
-              "items": {
-                "pattern": "^decision_[0-9a-f]{32}$",
-                "type": "string",
-                "x-ritornel-id-prefix": "decision"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "commandId",
-            "decisionIds"
-          ],
-          "type": "object"
         },
         "Vbr": {
           "description": "Opus rate control mode.",
@@ -23367,6 +23372,7 @@
           "type": "string"
         },
         "WatchingParams": {
+          "additionalProperties": false,
           "description": "The params of `sources.setWatching`.",
           "properties": {
             "commandId": {
@@ -24712,7 +24718,7 @@
       "requiresCapability": null,
       "requiresHub": false,
       "result": {
-        "$ref": "#/$defs/fromServer/$defs/NoParams"
+        "$ref": "#/$defs/fromServer/$defs/Acknowledged"
       },
       "since": 18
     },
@@ -24751,7 +24757,7 @@
       "requiresCapability": null,
       "requiresHub": false,
       "result": {
-        "$ref": "#/$defs/fromServer/$defs/NoParams"
+        "$ref": "#/$defs/fromServer/$defs/Acknowledged"
       },
       "since": 18
     },
@@ -25263,7 +25269,7 @@
       ],
       "onSatellite": "local",
       "params": {
-        "$ref": "#/$defs/toServer/$defs/MediaTarget"
+        "$ref": "#/$defs/toServer/$defs/SetMediaTargetParams"
       },
       "playerRouted": false,
       "requiresCapability": null,
@@ -25695,7 +25701,7 @@
       "playback:control",
       "status:read"
     ],
-    "player": [
+    "satellite": [
       "library:read",
       "status:read"
     ]

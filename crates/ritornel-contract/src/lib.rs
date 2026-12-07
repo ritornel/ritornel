@@ -129,14 +129,14 @@ pub use imports::{
 pub use inspect::{
     ActiveOutputRuntime, AudioRuntime, ColumnSchema, ConflictsReport, DbInspection, DbSummary,
     EntityProvenance, IndexSchema, InspectedAssignment, InspectedAudioAsset, InspectedDelivery,
-    InspectedIdentifierClaim, InspectedIdentityDecision, InspectedIdentityExclusion,
-    InspectedIngestConflict, InspectedMetadataClaim, InspectedObservation, InspectedOutboxItem,
-    InspectedPlayCorrection, InspectedSourceItem, InspectedSourceRevision, LibraryRevisionEntry,
-    LibraryRevisionsPage, LinkRuntime, MAX_INSPECT_ROWS, MasterPullSample, MigrationSummary,
-    OpsConflictsParams, OpsDb, OpsEntityKind, OpsEntityParams, OpsOrder, OpsPlayParams,
-    OpsRevisionsParams, OpsRuntimeParams, OpsTableParams, OutboxDepths, PlayProvenance,
-    QueueDepths, RuntimeCounter, RuntimeSnapshot, StorageStatus, TableLayer, TableObjectKind,
-    TablePage, TableSchema,
+    InspectedEntity, InspectedIdentifierClaim, InspectedIdentityDecision,
+    InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
+    InspectedObservation, InspectedOutboxItem, InspectedPlayCorrection, InspectedSourceItem,
+    InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage, LinkRuntime,
+    MAX_INSPECT_ROWS, MasterPullSample, MigrationSummary, OpsConflictsParams, OpsDb, OpsEntityKind,
+    OpsEntityParams, OpsOrder, OpsPlayParams, OpsRevisionsParams, OpsRuntimeParams, OpsTableParams,
+    OutboxDepths, PlayProvenance, QueueDepths, RuntimeCounter, RuntimeSnapshot, StorageStatus,
+    TableLayer, TableObjectKind, TablePage, TableSchema,
 };
 pub use lastfm::{
     DeliveryCount, DoubtfulTrack, ImportSchedule, KeyParams, LastImport, LastfmReport,
@@ -181,19 +181,20 @@ pub use playback::{
     PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus, PlayerLoadTracksParams,
     ProgressEvent, QueryCollection, QueueAddParams, QueueClearParams, QueueEditParams, QueueEntry,
     QueueEvent, QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindow,
-    QueueWindowParams, Repeat, SkipDirection, SourceItems, SourcesItemsParams, TrackSummary,
+    QueueWindowParams, Repeat, SetMediaTargetParams, SkipDirection, SourceItems,
+    SourcesItemsParams, TrackSummary,
 };
 pub use rating::{MAX_RATING, RatingSet, RatingSetParams};
 pub use search::{MAX_SEARCH_RESULTS, SearchParams, SearchResults, SongFound};
 pub use secret::{SecretString, SecretUrl};
 pub use server::{
-    AutoRun, AutoTrigger, BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason,
-    BackupStatus, ClientKind, DEFAULT_LOG_LIMIT, Descriptor, DismissParams, Dismissed, FreeDisk,
-    HealthProblem, HealthProblemKind, HealthReport, HelloParams, LibraryStatus, Limits, LogEntry,
-    MAX_CLIENT_TEXT, MAX_LOG_LIMIT, NONCE_PARAM, NoParams, OpsLogs, OpsLogsParams, PlayerInfo,
-    PlayerKind, PlayerSummary, PlayersList, PresenceHello, PublicDescriptor, ServerInfo,
-    ServerRole, ServerStatus, ServersList, Versions, WatchState, WatchStatus, WatchedFolder,
-    WatchedKind, WatchingParams, WatchingSet, descriptor_proof,
+    Acknowledged, AutoRun, AutoTrigger, BackedUp, BackupFailure, BackupMade, BackupParams,
+    BackupReason, BackupStatus, ClientKind, DEFAULT_LOG_LIMIT, Descriptor, DismissParams,
+    Dismissed, FreeDisk, HealthProblem, HealthProblemKind, HealthReport, HelloParams,
+    LibraryStatus, Limits, LogEntry, MAX_CLIENT_TEXT, MAX_LOG_LIMIT, NONCE_PARAM, NoParams,
+    OpsLogs, OpsLogsParams, PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello,
+    PublicDescriptor, ServerInfo, ServerRole, ServerStatus, ServersList, Versions, WatchState,
+    WatchStatus, WatchedFolder, WatchedKind, WatchingParams, WatchingSet, descriptor_proof,
 };
 pub use settings::{
     LibrarySettings, LibrarySettingsSet, ListenNetwork, ListenOn, LogLevel, ServerSettings,

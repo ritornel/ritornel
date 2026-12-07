@@ -38,7 +38,7 @@ pub struct DominantColor {
 /// The params of `artists.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArtistGetParams {
     /// The artist.
     pub artist_id: ArtistId,

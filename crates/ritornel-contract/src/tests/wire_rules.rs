@@ -5,7 +5,9 @@
 //!   size in bytes ends in `Bytes`;
 //! - an entity ID names its kind with a one-word prefix, and a bare row
 //!   number never takes an entity ID's name;
-//! - a tagged enum's tag is `type`.
+//! - a tagged enum's tag is `type`;
+//! - every call's params refuse a field they do not know, as each variant
+//!   of params that are an enum does.
 //!
 //! That no plain field is named `type` is read from the source, in
 //! `source_audit.rs`. An exception is a named entry in one of the lists
@@ -100,6 +102,16 @@ const TAG_EXCEPTIONS: &[(&str, &str)] = &[
     ("Target.codec", "stored in transcode plans"),
     ("TranscodeItem.outcome", "stored in transcode results"),
 ];
+
+/// Variants of a call's params that take fields they do not know, as
+/// `Type.variant`, and why.
+const LOOSE_PARAMS: &[(&str, &str)] = &[
+    ("LinkPlayerEvent.playback", RELAYED_EVENT),
+    ("LinkPlayerEvent.progress", RELAYED_EVENT),
+    ("LinkPlayerEvent.queue", RELAYED_EVENT),
+];
+
+const RELAYED_EVENT: &str = "an event a satellite relays, which stays tolerant as events do";
 
 /// A property of an object somewhere in a definition.
 struct Field<'a> {
@@ -409,6 +421,43 @@ fn tags(document: &Value) -> Found {
     found
 }
 
+/// Whether `schema` refuses a property it does not name.
+fn closed(schema: &Value) -> bool {
+    schema["additionalProperties"] == Value::Bool(false)
+}
+
+fn strict_params(document: &Value) -> Found {
+    let mut found = Found::default();
+    let methods = document["methods"].as_object().into_iter().flatten();
+    for (method, row) in methods {
+        let reference = row["params"]["$ref"].as_str().unwrap_or_default();
+        let name = reference.rsplit('/').next().unwrap_or_default();
+        let params = &document["$defs"][TO_SERVER]["$defs"][name];
+        let Some(variants) = params["oneOf"].as_array() else {
+            if !closed(params) {
+                let problem = "params take fields they do not know";
+                found
+                    .problems
+                    .insert(format!("{method} ({name}): {problem}"));
+            }
+            continue;
+        };
+        for variant in variants.iter().filter(|variant| !closed(variant)) {
+            let constants = variant["properties"].as_object().into_iter().flatten();
+            let tag = constants
+                .filter_map(|(_, schema)| schema["const"].as_str())
+                .next()
+                .unwrap_or_default();
+            found.check(
+                format!("{name}.{tag}"),
+                LOOSE_PARAMS,
+                "a variant of params takes fields it does not know",
+            );
+        }
+    }
+    found
+}
+
 #[test]
 fn every_instant_duration_date_and_size_says_its_unit() {
     units(&document(false)).holds("a time or size without its unit", UNIT_EXCEPTIONS);
@@ -422,6 +471,52 @@ fn every_entity_id_names_its_kind_and_no_row_number_takes_its_name() {
 #[test]
 fn every_tagged_enum_is_tagged_by_type() {
     tags(&document(false)).holds("an enum not tagged by `type`", TAG_EXCEPTIONS);
+}
+
+#[test]
+fn every_calls_params_refuse_unknown_fields() {
+    let document = document(false);
+    let methods = document["methods"].as_object().unwrap();
+    assert_eq!(methods.len(), crate::methods::METHODS.len());
+    strict_params(&document).holds("params that take unknown fields", LOOSE_PARAMS);
+}
+
+#[test]
+fn strict_params_rule_reads_plain_and_tagged_params() {
+    let closed = json!({ "type": "object", "additionalProperties": false });
+    let open = json!({ "type": "object" });
+    let variant = |tag: &str, closed: bool| {
+        let mut variant = json!({ "properties": { "type": { "const": tag } } });
+        if closed {
+            variant["additionalProperties"] = json!(false);
+        }
+        variant
+    };
+    let params =
+        |name: &str| json!({ "params": { "$ref": format!("#/$defs/{TO_SERVER}/$defs/{name}") } });
+    let document = json!({
+        "methods": {
+            "a.closed": params("Closed"),
+            "a.open": params("Open"),
+            "a.tagged": params("Tagged"),
+            "a.relayed": params("LinkPlayerEvent"),
+        },
+        "$defs": { TO_SERVER: { "$defs": {
+            "Closed": closed,
+            "Open": open,
+            "Tagged": { "oneOf": [variant("shut", true), variant("ajar", false)] },
+            "LinkPlayerEvent": { "oneOf": [variant("playback", false)] },
+        } } },
+    });
+    let found = strict_params(&document);
+    assert_eq!(
+        found.problems,
+        BTreeSet::from([
+            "Tagged.ajar: a variant of params takes fields it does not know".to_owned(),
+            "a.open (Open): params take fields they do not know".to_owned(),
+        ])
+    );
+    assert_eq!(found.used, BTreeSet::from(["LinkPlayerEvent.playback"]));
 }
 
 /// A document of one definition to the server, `Wire`, with these

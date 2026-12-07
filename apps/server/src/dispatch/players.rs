@@ -7,6 +7,7 @@ use ritornel_contract::LinkPlayerEvent;
 use ritornel_contract::{
     ClientKind, ErrorCode, Event, HelloParams, Id, MediaTarget, PlaybackState, PlaybackStatus,
     PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello, RpcError,
+    SetMediaTargetParams,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
@@ -208,7 +209,7 @@ impl Core {
     pub(super) fn set_media_target(
         &self,
         session: &Session,
-        params: MediaTarget,
+        params: SetMediaTargetParams,
     ) -> Result<MediaTarget, RpcError> {
         if !self.is_local_client(session) {
             return Err(RpcError::new(
@@ -423,7 +424,7 @@ impl Core {
         &self,
         session: &Session,
         report: LinkPlayerEvent,
-    ) -> Result<ritornel_contract::NoParams, RpcError> {
+    ) -> Result<ritornel_contract::Acknowledged, RpcError> {
         let peer = session.peer().ok_or_else(|| {
             RpcError::new(ErrorCode::Forbidden, "link.event needs a satellite link")
         })?;
@@ -439,7 +440,7 @@ impl Core {
         }
         // Order publication against replacement so a stale socket cannot publish after its successor.
         self.publish_player_event(Some(peer), report);
-        Ok(ritornel_contract::NoParams {})
+        Ok(ritornel_contract::Acknowledged {})
     }
 
     pub(crate) fn player_updates(&self) -> watch::Receiver<Option<(u64, PlayerSummary)>> {
@@ -1008,7 +1009,7 @@ mod tests {
         let peer = Id::from_bytes([8; 16]);
         let link = peer_session(&core, peer);
         announce(&core, &link, "Kitchen");
-        let target = |player| MediaTarget { player_id: player };
+        let target = |player| SetMediaTargetParams { player_id: player };
         // Another's session, though it may control playback, and the
         // session a hub's calls come on, which is no client's.
         let other = Client {
@@ -1037,7 +1038,7 @@ mod tests {
             assert_eq!(
                 core.set_media_target(&local, target(player.map(Into::into)))
                     .unwrap(),
-                target(None)
+                MediaTarget { player_id: None }
             );
         }
         let unknown = Some(Id::from_bytes([0x77; 16]));

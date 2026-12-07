@@ -352,7 +352,7 @@ pub struct DeviceList {
 /// The params of a call about one device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceParams {
     /// The device.
     pub device_id: DeviceId,
@@ -1529,7 +1529,7 @@ pub enum DeviceGroupBy {
 /// `runId` is given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SyncActionsParams {
     /// The device.
     pub device_id: DeviceId,
@@ -1714,7 +1714,7 @@ pub enum DeviceMusicRow {
 /// The params of `devices.music`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceMusicParams {
     /// The device.
     pub device_id: DeviceId,
@@ -1757,7 +1757,7 @@ pub struct DeviceMusic {
 /// The params of `devices.unmanaged` and `devices.plays`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevicePageParams {
     /// The device.
     pub device_id: DeviceId,
@@ -1944,7 +1944,7 @@ pub struct SetDeviceParams {
 /// The params of `devices.addFolder`. The folder is on the server called.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AddDeviceFolderParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -1974,7 +1974,7 @@ pub struct DeviceUpdated {
 /// A choice on one conflict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceResolution {
     /// The conflict.
     pub sync_action_id: SyncActionId,
@@ -1988,7 +1988,7 @@ pub struct DeviceResolution {
 /// `all` covers every one of the plan, each at the signature it holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResolveDeviceParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -2010,7 +2010,7 @@ pub struct ResolveDeviceParams {
 /// The params of `devices.sync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceSyncParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -2056,7 +2056,7 @@ pub struct DeviceStarted {
 /// The params of `devices.eject` and `devices.forget`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceCommandParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,

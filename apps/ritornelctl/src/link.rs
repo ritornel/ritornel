@@ -16,8 +16,8 @@ use crate::cli::{Error, InviteRole, JoinArgs, LinkCommand};
 use crate::server;
 
 fn invite_params(args: &crate::cli::InviteArgs) -> LinkInviteParams {
-    let role = match args.role.unwrap_or(InviteRole::Player) {
-        InviteRole::Player => TokenRole::Player,
+    let role = match args.role.unwrap_or(InviteRole::Satellite) {
+        InviteRole::Satellite => TokenRole::Satellite,
         InviteRole::Personal => TokenRole::Personal,
     };
     LinkInviteParams {
@@ -455,9 +455,9 @@ mod tests {
     }
 
     #[test]
-    fn default_invite_explicitly_requests_player_role() {
+    fn default_invite_explicitly_requests_satellite_role() {
         let params = invite_params(&crate::cli::InviteArgs::default());
-        assert_eq!(params.role, Some(TokenRole::Player));
+        assert_eq!(params.role, Some(TokenRole::Satellite));
         let personal = invite_params(&crate::cli::InviteArgs {
             role: Some(InviteRole::Personal),
             ..Default::default()
