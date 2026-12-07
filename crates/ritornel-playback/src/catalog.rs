@@ -12,7 +12,7 @@ use ritornel_domain::selection::{self, Candidate};
 use ritornel_domain::{AudioAssetKey, SourceItemKey};
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -237,6 +237,15 @@ impl Copy {
             }
             Location::File(path) | Location::Arriving(path, _) => Some(path.clone()),
             Location::Elsewhere => None,
+        }
+    }
+
+    /// The file of this server's own it is kept at, if it is one: on a
+    /// satellite, a master pulled from the hub, whole or on its way.
+    pub(crate) fn own_file(&self) -> Option<&Path> {
+        match &self.location {
+            Location::File(path) | Location::Arriving(path, _) => Some(path),
+            Location::Root { .. } | Location::Elsewhere => None,
         }
     }
 

@@ -4093,6 +4093,24 @@ fn a_next_master_fetched_too_late_to_join_is_kept_for_its_turn() {
 }
 
 #[test]
+fn next_master_fetched_but_not_joined_stays_among_files() {
+    // Not joined, it is opened only when its turn comes: a satellite's cache
+    // must not let it go meanwhile.
+    let mut rig = Rig::new();
+    rig.elsewhere(&[1]);
+    rig.play(0);
+    rig.pass(1_000);
+    let next = rig.player.wanted().unwrap();
+    rig.hand_back_arriving(next, 240_000);
+    assert_eq!(rig.entry(), rig.entry_at(0));
+    assert!(
+        rig.player.files().contains(&file(1)),
+        "{:?}",
+        rig.player.files()
+    );
+}
+
+#[test]
 fn a_fetch_handed_back_late_answers_only_the_attempt_that_asked_for_it() {
     let mut rig = Rig::new();
     rig.elsewhere(&[0]);

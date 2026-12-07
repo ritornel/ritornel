@@ -607,8 +607,8 @@ impl Core {
     }
 
     /// The kept masters the player is on, which the cache never lets go of:
-    /// those it has loaded and prepared, and the current entry's, which it
-    /// opens again after a restart.
+    /// those it has loaded, prepared or been handed to open, and the current
+    /// entry's, which it opens again after a restart.
     fn playing_masters(&self, player: &Player) -> Vec<std::path::PathBuf> {
         let mut masters = player.files();
         masters.extend(
