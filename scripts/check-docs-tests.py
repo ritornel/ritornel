@@ -3,8 +3,8 @@
 # script, a `mise` task, and live Rust tests passes; a missing separator row, a
 # data row without its leading `|`, a blank line splitting the table, a row with
 # the wrong number of cells, a missing script, task or test, a test commented
-# out with `//` or `/* ... */`, and a test ignored with `#[ignore]` or
-# `#[cfg_attr(..., ignore)]` each fail.
+# out with `//` or `/* ... */`, and a test ignored with `#[ignore]`,
+# `#[cfg_attr(..., ignore)]` or either with a space after `#[` each fail.
 
 import pathlib
 import subprocess
@@ -47,6 +47,14 @@ mod tests {
     #[cfg_attr(all(test), ignore)]
     #[test]
     fn cfg_attr_ignored_test() {}
+
+    #[test]
+    #[ ignore]
+    fn spaced_ignored_test() {}
+
+    #[ cfg_attr(all(test), ignore)]
+    #[test]
+    fn spaced_cfg_attr_ignored_test() {}
 
     const NOT_A_TEST: &str = "#[test] fn string_test() {}";
 }
@@ -137,6 +145,13 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-docs-") as tmp:
         "blank line splitting the table",
         "blank line inside",
     )
+    expect(
+        root,
+        HEADER + GOOD_ROWS + "\nMissing check | `scripts/missing.py` | Split off. |\n",
+        False,
+        "row without a leading pipe after a blank line",
+        "blank line inside",
+    )
     expect(root, HEADER + "| Too few | `scripts/check-thing.py` |\n", False, "row with too few cells", "cells")
     expect(root, "", False, "section without a table", "has no table")
     expect(root, HEADER, False, "table without data rows", "no data rows")
@@ -151,6 +166,10 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-docs-") as tmp:
     expect(root, HEADER + test_row("string_test"), False, "test inside a string literal", "missing Rust test")
     expect(root, HEADER + test_row("ignored_test"), False, "#[ignore] test", "is ignored")
     expect(root, HEADER + test_row("cfg_attr_ignored_test"), False, "#[cfg_attr(all(test), ignore)] test", "is ignored")
+    expect(root, HEADER + test_row("spaced_ignored_test"), False, "#[ ignore] test", "is ignored")
+    expect(
+        root, HEADER + test_row("spaced_cfg_attr_ignored_test"), False, "#[ cfg_attr(..., ignore)] test", "is ignored"
+    )
 
 if failed:
     sys.exit(1)

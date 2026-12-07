@@ -761,8 +761,8 @@ def split_top_level_commas(text: str) -> list[str]:
     return parts
 
 
-DIRECT_IGNORE_RE = re.compile(r"^\s*#\[ignore(?:\s*=|\s*\(|\s*\])")
-CFG_ATTR_RE = re.compile(r"^\s*#\[cfg_attr\s*\((.*)\)\s*\]\s*$")
+DIRECT_IGNORE_RE = re.compile(r"^\s*#\[\s*ignore(?:\s*=|\s*\(|\s*\])")
+CFG_ATTR_RE = re.compile(r"^\s*#\[\s*cfg_attr\s*\((.*)\)\s*\]\s*$")
 
 
 def is_ignore_attr(line: str) -> bool:

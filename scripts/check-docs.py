@@ -149,7 +149,7 @@ def check_architecture_invariants() -> None:
         if not stripped:
             table_done = table_done or bool(rows)
         elif table_done:
-            if stripped.startswith("|"):
+            if "|" in stripped:
                 errors.append(f"ARCHITECTURE.md:{lineno}: blank line inside 'Invariants and checks' table")
         elif stripped.startswith("|"):
             rows.append((lineno, table_cells(stripped)))
