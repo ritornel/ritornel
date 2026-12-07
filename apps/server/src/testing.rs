@@ -36,7 +36,7 @@ pub(crate) fn core_with_clock(
 ) -> (Arc<Core>, Scratch) {
     let scratch = Scratch::new();
     let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
-    let store = ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+    let store = ServerStore::open_in_memory(Arc::clone(&clock), Arc::new(OsEntropy)).unwrap();
     let (identity, issued) = store.ensure_identity("desk").unwrap();
     let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
     services.bounds = Bounds {

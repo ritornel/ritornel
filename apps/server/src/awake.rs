@@ -216,8 +216,13 @@ mod tests {
         let (core, _scratch) = crate::testing::core_with_clock(Default::default(), clock.clone());
         // Subscribe after startup so the next clock read belongs to check_awake.
         let mut reads = clock.0.subscribe();
-        let task = tokio::spawn(check(Arc::clone(&core)));
-        tokio::time::timeout(CHECK_EVERY * 2, reads.changed())
+        let mut check = Box::pin(check(Arc::clone(&core)));
+        // Arm the periodic timer before advancing it, then wait for the worker in real time.
+        assert!(futures_util::poll!(&mut check).is_pending());
+        tokio::time::advance(CHECK_EVERY + Duration::from_millis(1)).await;
+        tokio::time::resume();
+        let task = tokio::spawn(check);
+        tokio::time::timeout(Duration::from_secs(60), reads.changed())
             .await
             .expect("periodic wake check never read the clock")
             .unwrap();
