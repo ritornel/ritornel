@@ -18,7 +18,7 @@ use ritornel_store::history_record::{
     pack_raw,
 };
 use rusqlite::types::Value;
-use rusqlite::{OptionalExtension, Row, Transaction};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use serde_json::{Map, json};
 
 use crate::{Error, refused};
@@ -126,6 +126,24 @@ fn device_reads(transaction: &Transaction<'_>) -> Result<i64, Error> {
         [counter_offset],
     )?;
     Ok(counter_offset)
+}
+
+/// Refuses a `v0.1` library whose `stream_device` names a run that did not
+/// record that stream observation, before any staging writes occur.
+pub(crate) fn check_stream_devices(v01: &Connection) -> Result<(), Error> {
+    let unlinked: bool = v01.query_row(
+        "SELECT EXISTS (SELECT 1 FROM stream_device d WHERE NOT EXISTS (
+           SELECT 1 FROM import_run_stream s
+           WHERE s.run_id = d.run_id AND s.observation_id = d.observation_id))",
+        [],
+        |row| row.get(0),
+    )?;
+    if unlinked {
+        return Err(refused(
+            "a stream's device names a run that did not read it",
+        ));
+    }
+    Ok(())
 }
 
 /// Fills [`TABLES`] from the attached `v01`.

@@ -521,12 +521,6 @@ impl V01Server {
         Ok(ejections)
     }
 
-    /// Artist public IDs referenced as playback context in `queue_entry` or
-    /// `listen_staging`.
-    pub fn referenced_artist_uuids(&self) -> Result<Vec<[u8; 16]>, Error> {
-        referenced_artist_uuids_in(&self.connection, "main")
-    }
-
     /// Writes `v0.2`'s `server.db` at `destination` with [`write_new`], and
     /// says where every row went.
     ///
@@ -626,20 +620,6 @@ pub fn import_satellite(source: &V01Server, destination: &Path) -> Result<Ledger
         )));
     }
     source.import(destination)
-}
-
-/// Artist public IDs referenced in `{schema}.queue_entry` or `{schema}.listen_staging`.
-pub fn referenced_artist_uuids_in(conn: &Connection, schema: &str) -> Result<Vec<[u8; 16]>, Error> {
-    let sql = format!(
-        "SELECT context_ref FROM {schema}.queue_entry
-         WHERE context_kind = 'artist' AND context_ref IS NOT NULL
-         UNION SELECT context_ref FROM {schema}.listen_staging
-         WHERE context_kind = 'artist' AND context_ref IS NOT NULL"
-    );
-    Ok(conn
-        .prepare(&sql)?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?)
 }
 
 fn unnamed(key: &str) -> Error {
