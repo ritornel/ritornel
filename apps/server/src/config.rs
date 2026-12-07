@@ -40,6 +40,14 @@ pub(crate) const CACHE_SIZE_VAR: &str = "RITORNEL_CACHE_SIZE";
 /// The environment variable that sets the player's volume curve.
 pub(crate) const VOLUME_CURVE_VAR: &str = "RITORNEL_VOLUME_CURVE";
 
+/// The environment variable that leaves the machine's portable players and
+/// cards out of a run.
+pub(crate) const NO_VOLUMES_VAR: &str = "RITORNEL_NO_VOLUMES";
+
+/// The environment variable that keeps a run's player out of the system's
+/// media session.
+pub(crate) const NO_MEDIA_SESSION_VAR: &str = "RITORNEL_NO_MEDIA_SESSION";
+
 /// The port a server listens on when nobody has said and it is free.
 pub(crate) const DEFAULT_PORT: u16 = 4747;
 
@@ -243,6 +251,13 @@ pub(crate) struct Settings {
     pub(crate) cache_bytes: Option<u64>,
     /// How the player's `0..=1` volume maps to linear output amplitude.
     pub(crate) volume_curve: VolumeCurve,
+    /// Whether the run leaves this machine's mounted volumes and USB
+    /// players alone: none is watched, listed or synced to.
+    pub(crate) no_volumes: bool,
+    /// Whether the run's player stays out of the system's media session:
+    /// Now Playing and the media keys on macOS, MPRIS on Linux, and the
+    /// media transport controls on Windows.
+    pub(crate) no_media_session: bool,
     /// Where each was given.
     pub(crate) origins: Origins,
 }
@@ -278,6 +293,8 @@ pub(crate) struct Flags {
     pub(crate) name: Option<String>,
     pub(crate) cache_size: Option<String>,
     pub(crate) volume_curve: Option<String>,
+    pub(crate) no_volumes: bool,
+    pub(crate) no_media_session: bool,
 }
 
 /// `config.toml`. A key it does not know is refused, so a misspelt setting
@@ -398,6 +415,9 @@ pub enum ConfigError {
     CacheSize(Origin),
     /// The volume curve is not `cubic` or `log`.
     VolumeCurve(Origin),
+    /// A switch's environment variable, named here, is not `1`, `true`,
+    /// `0` or `false`.
+    Switch(&'static str),
 }
 
 impl fmt::Display for ConfigError {
@@ -444,6 +464,7 @@ impl fmt::Display for ConfigError {
                 "{} must be cubic or log",
                 origin.place("--volume-curve", VOLUME_CURVE_VAR, "volume_curve")
             ),
+            Self::Switch(variable) => write!(f, "{variable} must be 1, true, 0 or false"),
         }
     }
 }
@@ -460,7 +481,8 @@ impl std::error::Error for ConfigError {
             | Self::BackupInside(_)
             | Self::Name(_)
             | Self::CacheSize(_)
-            | Self::VolumeCurve(_) => None,
+            | Self::VolumeCurve(_)
+            | Self::Switch(_) => None,
         }
     }
 }
@@ -588,6 +610,12 @@ fn resolve(
         Some((text, origin)) => volume_curve(text.as_deref(), origin)?,
         None => VolumeCurve::default(),
     };
+    let no_volumes = switch(flags.no_volumes, env(NO_VOLUMES_VAR), NO_VOLUMES_VAR)?;
+    let no_media_session = switch(
+        flags.no_media_session,
+        env(NO_MEDIA_SESSION_VAR),
+        NO_MEDIA_SESSION_VAR,
+    )?;
     Ok(Settings {
         external_players: file
             .external_players
@@ -601,8 +629,25 @@ fn resolve(
         name,
         cache_bytes,
         volume_curve,
+        no_volumes,
+        no_media_session,
         origins,
     })
+}
+
+/// A switch for one run: on when its flag is given, or when its variable is
+/// `1` or `true`. It has no place in `config.toml`, which describes the
+/// server and not a run of it. A variable that is empty, `0` or `false`
+/// leaves it off, and any other value is refused rather than guessed at.
+fn switch(flag: bool, variable: Option<OsString>, name: &'static str) -> Result<bool, ConfigError> {
+    let Some(variable) = variable.filter(|_| !flag) else {
+        return Ok(flag);
+    };
+    match variable.to_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("" | "0" | "false") => Ok(false),
+        Some("1" | "true") => Ok(true),
+        _ => Err(ConfigError::Switch(name)),
+    }
 }
 
 #[cfg(feature = "transcode")]
@@ -1279,6 +1324,8 @@ mod tests {
                 transcode: Default::default(),
                 cache_bytes: None,
                 volume_curve: VolumeCurve::Cubic,
+                no_volumes: false,
+                no_media_session: false,
                 origins: Origins::default(),
             }
         );
@@ -1511,6 +1558,62 @@ mod tests {
             resolved_volume_curve(None, None, Some("volume_curve = 3\n"))
                 .unwrap_err()
                 .starts_with("config.toml:")
+        );
+    }
+
+    #[test]
+    fn isolation_switches_follow_their_flag_then_their_variable() {
+        let resolved = |flags: &Flags, variables: &[(&str, &str)]| {
+            resolve(Path::new("/srv/ritornel"), flags, &env(variables), None)
+                .map(|settings| (settings.no_volumes, settings.no_media_session))
+                .map_err(|error| error.to_string())
+        };
+        let none = Flags::default();
+        assert_eq!(resolved(&none, &[]), Ok((false, false)));
+        for (value, on) in [
+            ("1", true),
+            ("TRUE", true),
+            ("0", false),
+            ("false", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                resolved(
+                    &none,
+                    &[(NO_VOLUMES_VAR, value), (NO_MEDIA_SESSION_VAR, value)]
+                ),
+                Ok((on, on)),
+                "{value:?}"
+            );
+        }
+        let flags = Flags {
+            no_volumes: true,
+            no_media_session: true,
+            ..Flags::default()
+        };
+        assert_eq!(resolved(&flags, &[]), Ok((true, true)));
+        // A flag wins, so a variable it overrides is not read.
+        assert_eq!(
+            resolved(&flags, &[(NO_VOLUMES_VAR, "yes")]),
+            Ok((true, true))
+        );
+        assert_eq!(
+            resolved(&none, &[(NO_VOLUMES_VAR, "yes")]),
+            Err("RITORNEL_NO_VOLUMES must be 1, true, 0 or false".to_owned())
+        );
+        assert_eq!(
+            resolved(&none, &[(NO_MEDIA_SESSION_VAR, "on")]),
+            Err("RITORNEL_NO_MEDIA_SESSION must be 1, true, 0 or false".to_owned())
+        );
+        // Neither is a key of config.toml.
+        assert!(
+            resolve(
+                Path::new("/srv/ritornel"),
+                &none,
+                &env(&[]),
+                Some("no_volumes = true\n")
+            )
+            .is_err()
         );
     }
 

@@ -533,10 +533,8 @@ impl Core {
         }
         match ticked {
             Ok(()) => {}
-            Err(ritornel_engine::Error::FailPoint) => {
-                warn!("stopping at a fail point, as a crash would");
-                std::process::abort();
-            }
+            #[cfg(feature = "test-hooks")]
+            Err(ritornel_engine::Error::FailPoint) => crate::fail_point(),
             Err(failed) => error!(error = %failed, "the player's tick failed"),
         }
         true

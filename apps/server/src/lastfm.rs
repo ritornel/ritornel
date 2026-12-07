@@ -1228,8 +1228,7 @@ mod enabled {
             if self.lastfm.fail_after_batch() == Some(self.batches) {
                 // The crash test asked for the server to die here, after
                 // the library committed the batch and its cursor.
-                warn!("stopping at a fail point, as a crash would");
-                std::process::abort();
+                crate::fail_point();
             }
             Ok(stored)
         }

@@ -40,6 +40,7 @@ mod error;
 pub(crate) mod external;
 mod hub_catalog;
 mod imports;
+#[cfg(feature = "invent")]
 mod invent;
 mod jobs;
 mod lastfm;
@@ -92,6 +93,20 @@ pub use ritornel_contract::local::Env;
 pub use ritornel_playback::Output;
 pub use server::Server;
 pub use watch::WatchRun;
+
+/// Ends the process where a crash test asked, as a crash there would: at
+/// once, with nothing saved or cleaned up. The fail points are set through
+/// `RITORNEL_TEST_*` variables, which only a build with the `test-hooks`
+/// feature reads (see `serve::TestHooks`). A shipped build has none, and
+/// in it this does nothing and no abort is compiled in.
+#[cfg(feature = "test-hooks")]
+fn fail_point() -> ! {
+    tracing::warn!("stopping at a fail point, as a crash would");
+    std::process::abort()
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn fail_point() {}
 
 /// What the integration tests use to stand in for a satellite and for the
 /// network between it and its hub. Nothing else calls these.

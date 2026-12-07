@@ -47,6 +47,7 @@ mod history_tests;
 #[cfg(test)]
 mod identity_tests;
 mod inspect;
+#[cfg(any(test, feature = "invent"))]
 pub mod invent;
 #[cfg(test)]
 mod list_tests;
@@ -88,7 +89,9 @@ pub(crate) use ritornel_catalog::{
 
 #[cfg(feature = "portable-sync")]
 pub(crate) use ritornel_store::jobs;
-pub(crate) use ritornel_store::{library_store, migrate, service_session, sqlite};
+#[cfg(any(test, feature = "invent", feature = "portable-sync"))]
+pub(crate) use ritornel_store::library_store;
+pub(crate) use ritornel_store::{migrate, service_session, sqlite};
 
 /// The schema version of a freshly migrated `library.db`.
 pub const LIBRARY_SCHEMA_VERSION: i64 = ritornel_store::LIBRARY_SCHEMA_VERSION;

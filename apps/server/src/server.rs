@@ -575,12 +575,14 @@ impl Server {
     /// Developer-only: writes to the invented library `per_second` times a
     /// second until the server stops, as a scan running would. See
     /// `ritornel_engine::invent::Churn`.
+    #[cfg(feature = "invent")]
     pub fn invent_churn(&self, per_second: u32) -> Result<(), Error> {
         self.core.invent_churn(per_second)
     }
 
     /// Developer-only, and for tests: one write to the invented library, of
     /// this kind, now.
+    #[cfg(feature = "invent")]
     pub fn invent_step(
         &self,
         kind: ritornel_engine::invent::ChurnKind,

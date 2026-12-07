@@ -354,6 +354,10 @@ jobs:
           cargo clippy --locked --package ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats --all-targets -- -D warnings
           cargo clippy --locked --package ritornel-server --no-default-features --all-targets -- -D warnings
           cargo clippy --locked --package ritornel-server --no-default-features --features audio-output --all-targets -- -D warnings
+          # Without test targets, which turn on `test-hooks` and `invent`:
+          # the server and engine as they ship.
+          cargo clippy --locked --package ritornel-server --package ritornel-engine -- -D warnings
+          cargo clippy --locked --package ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats -- -D warnings
       - name: Workspace rustdoc
         run: mise run rustdoc
       # On fast-linux PRs, verify the headless hub builds without pkg-config
@@ -368,6 +372,15 @@ jobs:
           cargo nextest run --locked --package ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats --lib
           cargo nextest run --locked --package ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats --test integration --no-tests=fail -E 'test(/^process::/) | test(/^launch::/) | test(/^playback::/)'
           cargo test --locked --package ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats --doc
+      # The tests run a server built with `test-hooks` and `invent`. This
+      # builds the hub as it ships, with neither, and starts it.
+      - name: Headless hub as it ships
+        env:
+          PKG_CONFIG_LIBDIR: /nonexistent
+          PKG_CONFIG_PATH: ''
+        run: |
+          cargo build --locked --package ritornel-server --bin ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats
+          python3 scripts/check-shipped-server.py target/debug/ritornel-server
 
   # Distinct job IDs for each shard so `CI passed` explicitly requires every
   # shard to succeed rather than relying on an aggregate matrix job result.

@@ -124,10 +124,12 @@ build_run() {
 }
 
 # serve: starts a silent server on the invented library, stopped when this
-# script ends, and waits until it can be found.
+# script ends, and waits until it can be found. The server is built with
+# `invent`, which no shipped build has, for the invented library and
+# `--invent-churn`.
 serve() {
     data=${data:-$app/.invented/data}
-    (cd "$root" && cargo build --locked --release --quiet -p ritornel-server)
+    (cd "$root" && cargo build --locked --release --quiet -p ritornel-server --features invent)
     server=$root/target/release/ritornel-server
     if [[ $data == "$app/.invented/data" && ! -f $data/.invented ]]; then
         mkdir -p "$data" "$app/.invented/root"
@@ -137,7 +139,7 @@ serve() {
     # The server stops when its standard input closes: when this script ends.
     exec 3< <(while kill -0 $$ 2>/dev/null; do sleep 1; done)
     log=$(mktemp)
-    RITORNEL_TEST_NO_MEDIA_SESSION=1 "$server" serve --owned --data-dir "$data" \
+    "$server" serve --owned --data-dir "$data" --no-media-session \
         --listen 127.0.0.1:0 --output null --log-level warn ${RITORNEL_GPUI_SERVE_ARGS:-} <&3 >>"$log" 2> >(tee -a "$log" >&2) &
     served=$!
     trap 'kill $served 2>/dev/null; rm -f "$log"' EXIT

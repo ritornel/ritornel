@@ -45,6 +45,14 @@ media-session = ["dep:souvlaki", "dep:objc2-core-foundation", "dep:zbus", "ritor
 # External UPnP/DLNA renderers: LAN discovery, SOAP AVTransport/RenderingControl,
 # and LAN HTTP audio streaming. Compiled out of headless hubs and iOS builds.
 upnp = ["dep:mdns-sd", "dep:roxmltree", "dep:sha1", "dep:getrandom"]
+# Developer tooling: the `invent` command, which fills a library with an
+# invented one, and `serve --invent-churn`. Off in every shipped build.
+invent = ["ritornel-engine/invent"]
+# What the tests reach into a run with: the `RITORNEL_TEST_*` variables and
+# the fail points that abort the server as a crash would. Off in every
+# shipped build, whose binary holds neither. The tests turn it on through
+# the dev-dependency on this package below.
+test-hooks = []
 
 [build-dependencies]
 ritornel-build.workspace = true
@@ -150,6 +158,9 @@ rustix = { version = "1.1.6", features = ["event"] }
 zbus = { version = "=6.3.0", default-features = false, features = ["tokio", "service"], optional = true }
 
 [dev-dependencies]
+# The server the tests build, and the binary they run, take the invented
+# library and the test hooks, which no shipped build has.
+ritornel-server = { path = ".", default-features = false, features = ["invent", "test-hooks"] }
 ritornel-store.workspace = true
 # Tests of waits run on paused time, which moves only while every task waits.
 tokio = { version = "1.54.1", features = ["test-util"] }

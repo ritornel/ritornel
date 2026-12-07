@@ -87,8 +87,8 @@ fn server_program() -> Result<Program, String> {
     .map(OsString::from)
     .to_vec();
     program.env = vec![
-        ("RITORNEL_TEST_NO_MEDIA_SESSION".into(), "1".into()),
-        ("RITORNEL_TEST_NO_VOLUMES".into(), "1".into()),
+        ("RITORNEL_NO_MEDIA_SESSION".into(), "1".into()),
+        ("RITORNEL_NO_VOLUMES".into(), "1".into()),
     ];
     Ok(program)
 }
