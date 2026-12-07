@@ -4633,6 +4633,11 @@ mod tests {
         unknown["archivePath"] = json!("MARKED_PATH");
         let refused = run::<ImportsStage>(Some(unknown), |_| unreachable!()).unwrap_err();
         assert!(!refused.message.contains("MARKED"), "{}", refused.message);
+        assert!(
+            !refused.message.contains("archivePath"),
+            "{}",
+            refused.message
+        );
     }
 
     #[tokio::test]

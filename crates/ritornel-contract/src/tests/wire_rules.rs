@@ -336,26 +336,26 @@ fn sounds_like_an_instant(name: &str) -> bool {
 /// Whether `name` has `word` as one of its camelCase words.
 fn has_word(name: &str, word: &str) -> bool {
     let mut start = 0;
-    let mut words = Vec::new();
     for (at, c) in name.char_indices().skip(1) {
         if c.is_uppercase() {
-            words.push(&name[start..at]);
+            if name[start..at].eq_ignore_ascii_case(word) {
+                return true;
+            }
             start = at;
         }
     }
-    words.push(&name[start..]);
-    words.iter().any(|each| each.eq_ignore_ascii_case(word))
+    name[start..].eq_ignore_ascii_case(word)
 }
 
 fn unit_problem(name: &str, kinds: &BTreeSet<&str>) -> Option<&'static str> {
     let number = kinds.contains("integer") || kinds.contains("number");
+    let other = |kind: &&str| !matches!(*kind, "integer" | "number" | "null");
     if has_word(name, "mono") {
-        let unit = ["monoMs", "monoNs"].iter().any(|unit| ends_in(name, unit));
-        return (!(unit && number))
+        let unit = name.ends_with("MonoMs") || name.ends_with("MonoNs");
+        return (!(unit && number) || kinds.iter().any(other))
             .then_some("a monotonic reading is a number ending in `MonoMs` or `MonoNs`");
     }
     if ends_in(name, "bytes") {
-        let other = |kind: &&str| !matches!(*kind, "integer" | "number" | "null");
         return kinds
             .iter()
             .any(other)
@@ -499,10 +499,11 @@ fn tags(document: &Value) -> Found {
             }
             let tag = tag(&variants);
             // An enum of events, which may carry reports of a link's own
-            // beside them, is tagged as each event is sent.
+            // beside them, is tagged as each event is sent. Only the enum
+            // itself is: an enum inside an event's payload is held to `type`.
             let sent = |each: &&Map<String, Value>| topic(each).is_some_and(|t| topics.contains(t));
-            let events =
-                tag == "topic" && EVENT_ENUMS.contains(&owner) && variants.iter().any(sent);
+            let envelope = EVENT_ENUMS.contains(&owner) && std::ptr::eq(schema, definition);
+            let events = tag == "topic" && envelope && variants.iter().any(sent);
             if tag != "type" && !events {
                 found.check(
                     format!("{owner}.{tag}"),
@@ -538,10 +539,15 @@ fn strict_params(document: &Value) -> Found {
         };
         for variant in variants.iter().filter(|variant| !closed(variant)) {
             let properties = variant["properties"].as_object();
-            // An event a satellite relays stays tolerant, as every event does.
-            let relayed = properties
-                .and_then(topic)
-                .is_some_and(|topic| RELAYED_TOPICS.contains(&topic));
+            // An event a satellite relays stays tolerant, as every event
+            // does, when it must say which event it is.
+            let tagged = variant["required"]
+                .as_array()
+                .is_some_and(|required| required.contains(&json!("topic")));
+            let relayed = tagged
+                && properties
+                    .and_then(topic)
+                    .is_some_and(|topic| RELAYED_TOPICS.contains(&topic));
             if method == RELAY_METHOD && relayed {
                 continue;
             }
@@ -594,6 +600,10 @@ fn strict_params_rule_reads_plain_and_tagged_params() {
         }
         variant
     };
+    let required = |mut variant: Value| {
+        variant["required"] = json!(["topic"]);
+        variant
+    };
     let params =
         |name: &str| json!({ "params": { "$ref": format!("#/$defs/{TO_SERVER}/$defs/{name}") } });
     let document = json!({
@@ -609,8 +619,8 @@ fn strict_params_rule_reads_plain_and_tagged_params() {
             "Open": open,
             "Tagged": { "oneOf": [variant("type", "shut", true), variant("type", "ajar", false)] },
             "Relayed": { "oneOf": [
-                variant("topic", "playback", false),
-                variant("topic", "rumour", false),
+                required(variant("topic", "playback", false)),
+                required(variant("topic", "rumour", false)),
             ] },
             // A call that is no relay, though a variant is named as a topic.
             "OrdinaryEdit": { "oneOf": [variant("topic", "queue", false)] },
@@ -627,6 +637,24 @@ fn strict_params_rule_reads_plain_and_tagged_params() {
         ])
     );
     assert!(found.used.is_empty(), "{:?}", found.used);
+}
+
+#[test]
+fn strict_params_rule_holds_relayed_variant_without_required_topic() {
+    let document = json!({
+        "methods": { "link.event": {
+            "params": { "$ref": format!("#/$defs/{TO_SERVER}/$defs/Relayed") },
+        } },
+        "$defs": { TO_SERVER: { "$defs": {
+            "Relayed": { "oneOf": [{ "properties": { "topic": { "const": "playback" } } }] },
+        } } },
+    });
+    assert_eq!(
+        strict_params(&document).problems,
+        BTreeSet::from([
+            "Relayed.playback: a variant of params takes fields it does not know".to_owned()
+        ])
+    );
 }
 
 #[test]
@@ -728,9 +756,12 @@ fn unit_rule_rejects_missing_unit_and_non_numeric_bytes() {
     }
     assert_eq!(unit_problem("sentMonoMs", &number), None);
     let boolean = BTreeSet::from(["boolean"]);
+    let mixed = BTreeSet::from(["integer", "string"]);
     for (name, kinds) in [
         ("sentMonoUs", &integer),
         ("sentMonoMs", &string),
+        ("sentMonoMs", &mixed),
+        ("sentMonoMS", &integer),
         ("beganMonoNs", &boolean),
     ] {
         assert!(unit_problem(name, kinds).is_some(), "{name}");
@@ -836,6 +867,30 @@ fn tag_rule_takes_type_and_an_events_topic_alone() {
         ]
         .map(|path| format!("{path}: {problem}"))
         .into()
+    );
+}
+
+#[test]
+fn tag_rule_holds_enum_inside_event_to_type() {
+    let document = json!({
+        "topics": { "playback": {}, "queue": {} },
+        "$defs": { FROM_SERVER: { "$defs": {
+            "Event": { "oneOf": [
+                { "properties": {
+                    "topic": { "const": "playback" },
+                    "change": { "oneOf": [
+                        { "properties": { "topic": { "const": "queue" } } },
+                        { "properties": { "topic": { "const": "playback" } } },
+                    ] },
+                } },
+            ] },
+        } } },
+    });
+    assert_eq!(
+        tags(&document).problems,
+        BTreeSet::from([
+            "Event.topic: a tagged enum's tag is `type`, and an event's is its `topic`".to_owned()
+        ])
     );
 }
 

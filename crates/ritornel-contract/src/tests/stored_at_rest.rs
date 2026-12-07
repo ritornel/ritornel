@@ -21,15 +21,16 @@ use super::{
 use crate::local::{PreparingJson, ServerJson};
 use crate::transcode::Mp3;
 use crate::{
-    Answered, AnsweredCandidate, AutoTrigger, Awake, CommandId, DeviceChoice, DeviceFormat,
-    DeviceHow, DeviceLogClock, DeviceLogging, DeviceLossyTarget, Format, HandoffResult,
-    HistoryRebuilt, ImagesImported, ImportReport, LibraryCreated, LibrarySettingsSet, ListKind,
-    LookupDone, Permission, PlaybackChanged, Predicate, Query, RatingSet, Receipt, ScanSummary,
-    SourceAdded, SpotifyStream, SyncSummary, TokenRole, TranscodeOutcome,
+    Answered, AnsweredCandidate, AutoTrigger, Awake, BackupReason, CommandId, DeviceChoice,
+    DeviceFormat, DeviceHow, DeviceLogClock, DeviceLogging, DeviceLossyTarget, Format,
+    HandoffResult, HistoryRebuilt, ImagesImported, ImportReport, LibraryCreated,
+    LibrarySettingsSet, ListKind, LookupDone, Permission, PlaybackChanged, Predicate, Query,
+    RatingSet, Receipt, ScanSummary, SourceAdded, SpotifyStream, SyncSummary, TokenRole,
+    TranscodeOutcome,
 };
 
 /// The digest [`digest`] makes of [`STORED_AT_REST`].
-const EXPECTED_DIGEST: &str = "1db4880a1fe09da2ac8558f441a678e741ecbeed0cfc80df9d880faca0607c76";
+const EXPECTED_DIGEST: &str = "2c4ac74c0e2e4cb0950e9e45fe960bdec5b19e095c0b2a5a1cea447dd96a63dc";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
@@ -49,6 +50,7 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     AnsweredCandidate => "`curation_decision.record` in library.db, read back as it is",
     AutoTrigger => "`job.params_json` of an automatic scan in server.db",
     Awake => "`server_setting` `link.awake` in server.db",
+    BackupReason => "`server_setting` `backup.last` in server.db, and a backup's `backup.json`",
     CommandId => "the key a stored command result is replayed by",
     DeviceChoice => "`sync_action.detail_json` in library.db, as a row's conflict choice",
     DeviceFormat => "`device.format_json` in library.db",
@@ -76,7 +78,8 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     ScanSummary => "`job.checkpoint_json` of a scan, and `library_revision` step counts",
     ServerJson => "`server.json` in the data directory",
     SourceAdded => "a stored command result",
-    SpotifyStream => "a staged import run's files in the data directory",
+    SpotifyStream => "a staged import run's files in the data directory, and \
+        `history_observation.record` in library.db once applied",
     SyncSummary => "`job.checkpoint_json` of a Last.fm sync in server.db",
     TokenRole => "`session.role` in server.db",
     TranscodeOutcome => "`job.checkpoint_json` of an encode job in server.db",
@@ -132,6 +135,24 @@ fn stored_at_rest_shapes_are_unchanged() {
          shape, so decide how storage follows (a migration, a new version of what is kept, or \
          why nothing kept is affected) before writing this digest in EXPECTED_DIGEST: {digest}"
     );
+}
+
+/// `server.db` and `backup.json` keep a backup's reason as
+/// [`BackupReason::as_str`] spells it, which its schema does not show.
+#[test]
+fn backup_reason_is_kept_as_it_is_spelled() {
+    for (reason, kept) in [
+        (BackupReason::OnDemand, "on_demand"),
+        (BackupReason::BeforeMigration, "before_migration"),
+    ] {
+        // A new reason fails to build here until it is spelled above.
+        match reason {
+            BackupReason::OnDemand | BackupReason::BeforeMigration => {}
+        }
+        assert_eq!(reason.as_str(), kept);
+        assert_eq!(serde_json::to_value(reason).unwrap(), json!(kept));
+        assert_eq!(BackupReason::from_wire(kept), Some(reason));
+    }
 }
 
 #[test]
