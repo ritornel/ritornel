@@ -89,7 +89,7 @@ const RESTART_AFTER_MS: i64 = 3_000;
 
 /// Restarts waiting on their receipts that the player remembers, the oldest
 /// forgotten first.
-const RESTARTS_REMEMBERED: usize = 64;
+pub(crate) const RESTARTS_REMEMBERED: usize = 64;
 
 /// Entries that fail one after another before the player stops.
 const FAILURES_BEFORE_STOP: u32 = 3;
@@ -585,9 +585,9 @@ pub struct Player {
     queue_revision: i64,
     revision: u64,
     seeks: u64,
-    /// The Previous commands that restarted the track and have no receipt
-    /// yet. One sent again restarts the track again rather than finding it
-    /// near its start and going back an entry.
+    /// The Previous commands that restarted the track but failed before
+    /// their receipts were written. One sent again restarts the track again
+    /// rather than finding it near its start and going back an entry.
     restarted: VecDeque<Command>,
     failures_in_a_row: u32,
     last_progress_mono: i64,
@@ -2136,6 +2136,8 @@ impl Player {
         let mut events = Vec::new();
         self.sync(server, &mut events);
         let on_it = self.entry().is_some_and(|current| current.entry_id == from);
+        let command = request.command;
+        let mut restarting = false;
         if let (true, Some(index)) = (on_it, self.current) {
             let library = library.ok_or(no_library())?;
             let before = match self.repeat {
@@ -2161,30 +2163,40 @@ impl Player {
                 }
                 (Direction::Previous, Some(before))
                     if self.position() <= RESTART_AFTER_MS
-                        && !self.restarted.contains(&request.command) =>
+                        && !self.restarted.contains(&command) =>
                 {
                     self.fetched.clear();
                     self.leave(server, EndReason::Previous, &mut events);
                     self.go_to(before, StartReason::UserPick, server, library, &mut events)?;
                 }
                 (Direction::Previous, _) => {
-                    if !self.restarted.contains(&request.command) {
-                        if self.restarted.len() == RESTARTS_REMEMBERED {
-                            self.restarted.pop_front();
-                        }
-                        self.restarted.push_back(request.command);
-                    }
+                    restarting = true;
                     self.fetched.clear();
                     let cut = EndReason::Previous;
-                    self.seek_to(0, cut, server, Some(library), &mut events)?;
+                    let restarted = self.seek_to(0, cut, server, Some(library), &mut events);
+                    restarted.inspect_err(|_| self.remember_restart(command))?;
                 }
             }
             self.changed(&mut events);
         }
-        let command = request.command;
-        let done = self.receipt(server, request, events)?;
-        self.restarted.retain(|restarted| *restarted != command);
-        Ok(done)
+        let done = self.receipt(server, request, events);
+        match &done {
+            Err(_) if restarting => self.remember_restart(command),
+            Err(_) => {}
+            Ok(_) => self.restarted.retain(|restarted| *restarted != command),
+        }
+        done
+    }
+
+    /// Remembers a Previous that restarted the track but was not recorded,
+    /// forgetting the oldest such past [`RESTARTS_REMEMBERED`].
+    fn remember_restart(&mut self, command: Command) {
+        if !self.restarted.contains(&command) {
+            if self.restarted.len() == RESTARTS_REMEMBERED {
+                self.restarted.pop_front();
+            }
+            self.restarted.push_back(command);
+        }
     }
 
     /// Takes in what the output did and saves the listens when a save is

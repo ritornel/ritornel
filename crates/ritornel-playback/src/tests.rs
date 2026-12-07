@@ -1060,6 +1060,30 @@ fn previous_whose_receipt_failed_outlasts_another_that_failed() {
     rig.heal();
     previous(&mut rig, first, entry).unwrap();
     assert_eq!(rig.player.state().current.unwrap().index, 1);
+    previous(&mut rig, second, entry).unwrap();
+    assert_eq!(rig.player.state().current.unwrap().index, 1);
+}
+
+#[test]
+fn previous_whose_receipt_failed_outlasts_restarts_that_were_recorded() {
+    let mut rig = Rig::new();
+    let (first, entry) = restart_unrecorded(&mut rig);
+    // As many more restarts as are remembered fail to record; then one
+    // records.
+    let remembered = super::player::RESTARTS_REMEMBERED;
+    for unrecorded in (1..=remembered).map(|n| n < remembered) {
+        rig.seek(10_000);
+        let command = rig.request("playback.skip").command;
+        if unrecorded {
+            rig.break_writes("BEFORE INSERT ON command_receipt");
+        }
+        assert_eq!(previous(&mut rig, command, entry).is_err(), unrecorded);
+        if unrecorded {
+            rig.heal();
+        }
+    }
+    previous(&mut rig, first, entry).unwrap();
+    assert_eq!(rig.player.state().current.unwrap().index, 1);
 }
 
 #[test]
