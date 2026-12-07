@@ -176,9 +176,11 @@ impl KeptAwake {
 pub(crate) async fn check(core: std::sync::Arc<crate::dispatch::Core>) {
     let mut stop = core.shutdown_signal();
     while crate::dispatch::wait_or_stop(&mut stop, CHECK_EVERY).await {
-        core.check_awake();
         let _ = core
-            .run_in_flight(crate::dispatch::Core::finish_revocations)
+            .run_in_flight(|core| {
+                core.check_awake();
+                core.finish_revocations();
+            })
             .await;
     }
 }
@@ -192,6 +194,36 @@ mod tests {
 
     fn server(n: u8) -> Id {
         Id::from_bytes([n; 16])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_awake_check_runs_off_the_async_worker() {
+        use std::sync::Arc;
+        use std::thread::{ThreadId, current};
+
+        #[derive(Debug)]
+        struct ObservedClock(tokio::sync::watch::Sender<ThreadId>);
+
+        impl ritornel_engine::Clock for ObservedClock {
+            fn now_ms(&self) -> i64 {
+                self.0.send_replace(current().id());
+                0
+            }
+        }
+
+        let worker = current().id();
+        let clock = Arc::new(ObservedClock(tokio::sync::watch::Sender::new(worker)));
+        let (core, _scratch) = crate::testing::core_with_clock(Default::default(), clock.clone());
+        // Subscribe after startup so the next clock read belongs to check_awake.
+        let mut reads = clock.0.subscribe();
+        let task = tokio::spawn(check(Arc::clone(&core)));
+        tokio::time::timeout(CHECK_EVERY * 2, reads.changed())
+            .await
+            .expect("periodic wake check never read the clock")
+            .unwrap();
+        core.begin_shutdown();
+        task.await.unwrap();
+        assert_ne!(*reads.borrow(), worker);
     }
 
     #[test]

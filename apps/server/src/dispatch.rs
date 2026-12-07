@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use ritornel_contract::methods::{
     self, CurationLookup, DevicesEject, DevicesForget, DevicesFormats, HistoryExport, ImportsStage,
-    LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime, ServerBackup,
+    LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime, PlaybackMove, ServerBackup,
 };
 use ritornel_contract::{
     CONTRACT_VERSION, ContractRange, Descriptor, ErrorCode, Event, Frame, FreeDisk, HelloParams,
@@ -163,6 +163,7 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
             | DevicesForget::NAME
             | DevicesFormats::NAME
             | CurationLookup::NAME
+            | PlaybackMove::NAME
             | ServerBackup::NAME
             | HistoryExport::NAME
             | OpsRuntime::NAME
@@ -1792,9 +1793,7 @@ impl Core {
                 })
             }
             MethodId::PlayersListCall => {
-                self.run_stored::<methods::PlayersListCall>(external, params, |_, _| {
-                    self.players_list()
-                })
+                run::<methods::PlayersListCall>(params, |_| self.players_list())
             }
             MethodId::ServersList => {
                 self.run_stored::<methods::ServersList>(external, params, |_, _| {
@@ -2853,6 +2852,29 @@ mod tests {
         let session = core.open_session(grant).unwrap();
         call(core, &session, "server.hello", Some(hello())).unwrap();
         session
+    }
+
+    #[test]
+    fn playback_move_is_a_slow_call() {
+        assert!(is_slow_call(PlaybackMove::NAME));
+    }
+
+    #[test]
+    fn players_list_answers_while_the_stores_are_write_locked() {
+        let (core, _scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let (send, answer) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let _busy = core.stall();
+            scope.spawn(|| {
+                let result = call(&core, &session, methods::PlayersListCall::NAME, None);
+                let _ = send.send(result);
+            });
+            let result = answer
+                .recv_timeout(Duration::from_secs(60))
+                .expect("players.list waited for the stores");
+            assert_eq!(result.unwrap(), json!({ "players": [] }));
+        });
     }
 
     #[test]
