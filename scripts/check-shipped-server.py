@@ -63,9 +63,12 @@ def descriptor(data_dir: Path, server_id: str) -> str | None:
     wrote to `server.json`, and says what is wrong with the answer, if
     anything."""
     try:
-        endpoint = json.loads((data_dir / "server.json").read_text())["endpoint"]
-    except (OSError, ValueError, KeyError) as error:
-        return f"server.json does not name an endpoint: {error}"
+        written = json.loads((data_dir / "server.json").read_text())
+    except (OSError, ValueError) as error:
+        return f"server.json cannot be read: {error}"
+    endpoint = written.get("endpoint") if isinstance(written, dict) else None
+    if not isinstance(endpoint, str):
+        return f"server.json names no endpoint: {written!r}"
     # Loopback, so no proxy a caller set may stand in between.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -77,9 +80,12 @@ def descriptor(data_dir: Path, server_id: str) -> str | None:
     if status != 200:
         return f"GET /v1/descriptor answered {status}"
     try:
-        said = json.loads(body).get("serverId")
+        answered = json.loads(body)
     except ValueError as error:
         return f"GET /v1/descriptor answered no JSON: {error}"
+    if not isinstance(answered, dict):
+        return f"GET /v1/descriptor answered no object: {answered!r}"
+    said = answered.get("serverId")
     if not isinstance(said, str) or bare(said) != bare(server_id):
         return f"GET /v1/descriptor named server {said!r}, not {server_id!r}"
     return None
@@ -161,39 +167,40 @@ def check_serves(server: Path, scratch: Path) -> None:
         text=True,
         env=quiet_env(),
     )
-    lines: queue.Queue[str] = queue.Queue()
-    assert child.stdout is not None
-    threading.Thread(target=lambda: lines.put(child.stdout.readline()), daemon=True).start()
+    # Whatever goes wrong, the server is not left running, nor holding its
+    # data directory open while it is removed.
     try:
-        line = lines.get(timeout=READY_WAIT_SECONDS)
-    except queue.Empty:
-        stop(child)
-        fail(f"the server was not ready within {READY_WAIT_SECONDS} s")
-    fields = dict(field.split("=", 1) for field in line.split()[1:] if "=" in field)
-    if not line.startswith("ready ") or "server_id" not in fields:
-        stop(child)
-        fail(f"the server's first line was not its ready line: {line.strip()!r}")
-    # Its owner still holds standard input, so a server that answers now is
-    # one that serves, and not one that said it was ready and left.
-    wrong = descriptor(data_dir, fields["server_id"])
-    if wrong is not None:
-        stop(child)
-        fail(wrong)
-    if child.poll() is not None:
-        fail(f"the server stopped with exit {child.returncode} before its owner let go")
-    assert child.stdin is not None
-    child.stdin.close()
-    try:
-        code = child.wait(timeout=STOP_WAIT_SECONDS)
-    except subprocess.TimeoutExpired:
-        stop(child)
-        fail(f"the server did not stop within {STOP_WAIT_SECONDS} s of its owner letting go")
-    if code != 0:
-        fail(f"the server stopped with exit {code}")
-
+        lines: queue.Queue[str] = queue.Queue()
+        assert child.stdout is not None
+        threading.Thread(target=lambda: lines.put(child.stdout.readline()), daemon=True).start()
+        try:
+            line = lines.get(timeout=READY_WAIT_SECONDS)
+        except queue.Empty:
+            fail(f"the server was not ready within {READY_WAIT_SECONDS} s")
+        fields = dict(field.split("=", 1) for field in line.split()[1:] if "=" in field)
+        if not line.startswith("ready ") or "server_id" not in fields:
+            fail(f"the server's first line was not its ready line: {line.strip()!r}")
+        # Its owner still holds standard input, so a server that answers now
+        # is one that serves, and not one that said it was ready and left.
+        wrong = descriptor(data_dir, fields["server_id"])
+        if wrong is not None:
+            fail(wrong)
+        if child.poll() is not None:
+            fail(f"the server stopped with exit {child.returncode} before its owner let go")
+        assert child.stdin is not None
+        child.stdin.close()
+        try:
+            code = child.wait(timeout=STOP_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            fail(f"the server did not stop within {STOP_WAIT_SECONDS} s of its owner letting go")
+        if code != 0:
+            fail(f"the server stopped with exit {code}")
+    finally:
+        if child.poll() is None:
+            stop(child)
 
 def main() -> None:
-    default = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug" / "ritornel-server"
+    default = Path(os.environ.get("CARGO_TARGET_DIR") or "target") / "debug" / "ritornel-server"
     if sys.platform == "win32":
         default = default.with_suffix(".exe")
     server = Path(sys.argv[1]) if len(sys.argv) > 1 else default

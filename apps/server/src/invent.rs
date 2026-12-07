@@ -89,16 +89,20 @@ fn failed(doing: &'static str, path: &std::path::Path, why: impl std::fmt::Displ
 }
 
 /// Refuses a data directory that already holds a server or a library: a
-/// `server.db` or `library.db`, or the write-ahead log of either. Nothing is
-/// opened to find out, so nothing there is migrated or written.
+/// `server.db` or `library.db`, or the write-ahead log of either. Anything
+/// by those names counts, a link to nowhere included: only a name that is
+/// not there at all is new. Nothing is opened to find out, so nothing there
+/// is migrated or written.
 fn refuse_unless_new(dir: &DataDir) -> Result<(), Error> {
     for database in [dir.server_db(), dir.library_db()] {
         let mut log = database.clone().into_os_string();
         log.push("-wal");
         for file in [database, PathBuf::from(log)] {
-            let held = file
-                .try_exists()
-                .map_err(|error| failed("check", &file, error))?;
+            let held = match std::fs::symlink_metadata(&file) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(failed("check", &file, error)),
+            };
             if held {
                 return Err(failed(
                     "invent into",
@@ -237,17 +241,22 @@ mod tests {
         0
     }
 
-    /// Every entry of `dir` but its lock file: its name, what a file holds,
-    /// and its mode.
+    /// Every entry of `dir` but its lock file: its name, what a file holds
+    /// or where a link points, and its mode.
     fn entries(dir: &std::path::Path) -> Vec<(String, Option<Vec<u8>>, u32)> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.file_name() != Some(ritornel_contract::local::SERVER_LOCK.as_ref()))
             .map(|path| {
-                let metadata = std::fs::metadata(&path).unwrap();
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                let held = metadata.is_file().then(|| std::fs::read(&path).unwrap());
+                let held = if metadata.is_symlink() {
+                    let target = std::fs::read_link(&path).unwrap();
+                    Some(target.to_string_lossy().into_owned().into_bytes())
+                } else {
+                    metadata.is_file().then(|| std::fs::read(&path).unwrap())
+                };
                 (name, held, mode(&metadata))
             })
             .collect();
@@ -275,6 +284,32 @@ mod tests {
                 "{held}: {error}"
             );
             // No `logs/`, no new database, nothing removed, nothing closed.
+            assert_eq!(entries(scratch.path()), before, "{held}");
+            assert!(out.is_empty(), "{held}");
+        }
+    }
+
+    /// A link to nowhere by a database's name is refused too: a check that
+    /// followed it would take the name as free and go on to tidy the
+    /// directory.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_data_dir_with_a_dangling_link_by_a_database_name() {
+        for held in ["server.db", "library.db", "server.db-wal", "library.db-wal"] {
+            let scratch = Scratch::new();
+            std::os::unix::fs::symlink("nowhere", scratch.path().join(held)).unwrap();
+            for name in ["server.json", "preparing.json"] {
+                std::fs::write(scratch.path().join(name), b"not touched").unwrap();
+            }
+            let before = entries(scratch.path());
+            let mut out = Vec::new();
+            let error = run(&args(scratch.path()), &env(&[]), &mut out).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("invent fills only a new data directory"),
+                "{held}: {error}"
+            );
             assert_eq!(entries(scratch.path()), before, "{held}");
             assert!(out.is_empty(), "{held}");
         }
