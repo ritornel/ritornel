@@ -380,7 +380,7 @@ jobs:
           PKG_CONFIG_PATH: ''
         run: |
           cargo build --locked --package ritornel-server --bin ritornel-server --no-default-features --features musicbrainz,portable-sync,extra-image-formats
-          python scripts/check-shipped-server.py target/debug/ritornel-server
+          python3 scripts/check-shipped-server.py target/debug/ritornel-server
 
   # Distinct job IDs for each shard so `CI passed` explicitly requires every
   # shard to succeed rather than relying on an aggregate matrix job result.

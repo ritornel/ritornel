@@ -226,8 +226,20 @@ impl HeldDir {
     /// Makes sure the directory exists and takes its lock. It fails with
     /// [`Error::InUse`] if another server has it.
     pub fn take(root: PathBuf) -> Result<Self, Error> {
+        Self::take_if(root, |_| Ok(()))
+    }
+
+    /// As [`HeldDir::take`], but runs `check` once the lock is held and
+    /// before anything else in the directory is removed, created or closed
+    /// to others. A directory `check` refuses is left as it was, but for
+    /// the lock file.
+    pub(crate) fn take_if(
+        root: PathBuf,
+        check: impl FnOnce(&DataDir) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         create_private_dir(&root)?;
         let held = Self::take_existing(root)?;
+        check(held.dir())?;
         let dir = held.dir();
         // Whatever `server.json` and `preparing.json` say now, a server
         // that is gone wrote them.

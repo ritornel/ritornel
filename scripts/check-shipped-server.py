@@ -4,8 +4,9 @@
 
     python scripts/check-shipped-server.py [<ritornel-server>]
 
-The default is target/debug/ritornel-server, which `mise run shipped-server`
-builds with the default features first. CI runs it on the headless hub's
+The default is ritornel-server in the debug folder of `CARGO_TARGET_DIR`, or
+of target, which `mise run shipped-server` builds with the default features
+first. CI runs it on the headless hub's
 build and on the arm64 player's release build.
 
 It checks that the binary:
@@ -16,18 +17,22 @@ It checks that the binary:
   writes nothing to the data directory it was given;
 - lists `--no-volumes` and `--no-media-session` in its help, and not
   `invent`;
-- starts with both switches on a new data directory, says it is ready, and
-  stops cleanly when its standard input closes, as `--owned` asks.
+- starts with both switches on a new data directory, says it is ready,
+  answers `GET /v1/descriptor` at the address `server.json` names while its
+  standard input is still open, and stops cleanly once it closes, as
+  `--owned` asks.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import subprocess
 import sys
 import tempfile
 import threading
+import urllib.request
 from pathlib import Path
 
 READY_WAIT_SECONDS = 120
@@ -38,6 +43,46 @@ EXIT_USAGE = 2
 def fail(message: str) -> None:
     print(f"check-shipped-server: {message}", file=sys.stderr)
     sys.exit(1)
+
+
+def stop(child: subprocess.Popen[str]) -> None:
+    """Kills a server that failed a check and waits for it, so that its data
+    directory can be removed (on Windows, not while it is still open)."""
+    child.kill()
+    child.wait()
+
+
+def bare(server_id: str) -> str:
+    """A server ID's hex digits: the ready line writes it as a UUID, and the
+    descriptor with a `server_` prefix."""
+    return server_id.removeprefix("server_").replace("-", "").lower()
+
+
+def descriptor(data_dir: Path, server_id: str) -> str | None:
+    """Asks the running server for its public descriptor, at the address it
+    wrote to `server.json`, and says what is wrong with the answer, if
+    anything."""
+    try:
+        endpoint = json.loads((data_dir / "server.json").read_text())["endpoint"]
+    except (OSError, ValueError, KeyError) as error:
+        return f"server.json does not name an endpoint: {error}"
+    # Loopback, so no proxy a caller set may stand in between.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        url = f"http://{endpoint}/v1/descriptor"
+        with opener.open(url, timeout=STOP_WAIT_SECONDS) as answer:
+            status, body = answer.status, answer.read()
+    except OSError as error:
+        return f"GET /v1/descriptor failed: {error}"
+    if status != 200:
+        return f"GET /v1/descriptor answered {status}"
+    try:
+        said = json.loads(body).get("serverId")
+    except ValueError as error:
+        return f"GET /v1/descriptor answered no JSON: {error}"
+    if not isinstance(said, str) or bare(said) != bare(server_id):
+        return f"GET /v1/descriptor named server {said!r}, not {server_id!r}"
+    return None
 
 
 def quiet_env() -> dict[str, str]:
@@ -67,7 +112,8 @@ def check_refused(server: Path, scratch: Path) -> None:
     for name, args in (
         (
             "invent",
-            ["invent", "--data-dir", str(data_dir), "--root", str(scratch / "root"), "--albums", "1"],
+            ["invent", "--data-dir", str(data_dir), "--root", str(scratch / "root")]
+            + ["--albums", "1"],
         ),
         ("serve --invent-churn", ["serve", "--data-dir", str(data_dir), "--invent-churn", "1"]),
     ):
@@ -121,24 +167,33 @@ def check_serves(server: Path, scratch: Path) -> None:
     try:
         line = lines.get(timeout=READY_WAIT_SECONDS)
     except queue.Empty:
-        child.kill()
+        stop(child)
         fail(f"the server was not ready within {READY_WAIT_SECONDS} s")
-    if not line.startswith("ready "):
-        child.kill()
+    fields = dict(field.split("=", 1) for field in line.split()[1:] if "=" in field)
+    if not line.startswith("ready ") or "server_id" not in fields:
+        stop(child)
         fail(f"the server's first line was not its ready line: {line.strip()!r}")
+    # Its owner still holds standard input, so a server that answers now is
+    # one that serves, and not one that said it was ready and left.
+    wrong = descriptor(data_dir, fields["server_id"])
+    if wrong is not None:
+        stop(child)
+        fail(wrong)
+    if child.poll() is not None:
+        fail(f"the server stopped with exit {child.returncode} before its owner let go")
     assert child.stdin is not None
     child.stdin.close()
     try:
         code = child.wait(timeout=STOP_WAIT_SECONDS)
     except subprocess.TimeoutExpired:
-        child.kill()
+        stop(child)
         fail(f"the server did not stop within {STOP_WAIT_SECONDS} s of its owner letting go")
     if code != 0:
         fail(f"the server stopped with exit {code}")
 
 
 def main() -> None:
-    default = Path("target/debug/ritornel-server")
+    default = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug" / "ritornel-server"
     if sys.platform == "win32":
         default = default.with_suffix(".exe")
     server = Path(sys.argv[1]) if len(sys.argv) > 1 else default

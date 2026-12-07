@@ -81,15 +81,19 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         boot_id: Some(boot_id),
         scan: hooks.scan(),
         playback: playback(args.output.as_deref(), &settings, &hooks),
-        lastfm: lastfm(env, &hooks),
-        musicbrainz_url: hooks.musicbrainz_url.clone(),
+        lastfm: crate::LastfmRun {
+            #[cfg(feature = "lastfm")]
+            credentials: lastfm_credentials(env),
+            base_url: hooks.lastfm_url,
+            chunk: hooks.lastfm_chunk,
+            page_size: hooks.lastfm_page,
+            fail_after_batch: hooks.fail_after_import_batch,
+        },
+        musicbrainz_url: hooks.musicbrainz_url,
         watch: crate::WatchRun::on(),
         backup_dir: settings.backup_dir.clone(),
         keep_awake: true,
-        computer_name: hooks
-            .computer_name
-            .clone()
-            .or_else(crate::platform::computer_name),
+        computer_name: hooks.computer_name.or_else(crate::platform::computer_name),
         name: settings.name.clone(),
         transcode: settings.transcode.clone(),
         cache_bytes: settings.cache_bytes,
@@ -314,23 +318,15 @@ fn playback(output: Option<&str>, settings: &Settings, hooks: &TestHooks) -> Pla
     }
 }
 
-/// How this run reaches Last.fm. The API key and secret are read from the
-/// environment, as `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET`
-/// or else as `scrobl`'s own tool reads them, and failing that from a file in
-/// the data directory.
-fn lastfm(env: Env<'_>, hooks: &TestHooks) -> crate::LastfmRun {
-    #[cfg(not(feature = "lastfm"))]
-    let _ = env;
-    crate::LastfmRun {
-        #[cfg(feature = "lastfm")]
-        credentials: ritornel_lastfm::ApiCredentials::from_env(|name| {
-            env(name).and_then(|value| value.into_string().ok())
-        }),
-        base_url: hooks.lastfm_url.clone(),
-        chunk: hooks.lastfm_chunk,
-        page_size: hooks.lastfm_page,
-        fail_after_batch: hooks.fail_after_import_batch,
-    }
+/// The Last.fm API key and secret, read from the environment as
+/// `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET` or else as
+/// `scrobl`'s own tool reads them. With neither, they are read from a file
+/// in the data directory.
+#[cfg(feature = "lastfm")]
+fn lastfm_credentials(env: Env<'_>) -> Option<ritornel_lastfm::ApiCredentials> {
+    ritornel_lastfm::ApiCredentials::from_env(|name| {
+        env(name).and_then(|value| value.into_string().ok())
+    })
 }
 
 /// Sends a stop when standard input reaches its end: the program that
