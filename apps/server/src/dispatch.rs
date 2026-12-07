@@ -3128,6 +3128,13 @@ mod tests {
                 .count();
             assert_eq!(records, 0, "{}", folder.display());
         }
+        // One that is not there is refused for where it is, too.
+        let params = json!({
+            "commandId": CommandId::from(Id::from_bytes([4; 16])),
+            "folder": data.join("not-yet").to_str().unwrap(),
+        });
+        let (_, details) = call(&core, &session, "history.export", Some(params)).unwrap_err();
+        assert_eq!(details["reason"], "export_folder_inside");
         // Beside it, the record is written.
         let beside = scratch.path().join("beside");
         std::fs::create_dir_all(&beside).unwrap();

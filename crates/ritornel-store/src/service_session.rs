@@ -285,7 +285,7 @@ impl ServerStore {
     /// signing in, and the call it was (`once`): its receipt, the account's
     /// name as JSON, is written with the session. The same command again,
     /// after a restart too, writes nothing, and the same ID with other params
-    /// is refused as [`Error::CommandMismatch`]; [`Self::stored_receipt`]
+    /// is refused as [`Error::CommandMismatch`]; [`Self::stored_result`]
     /// reads the receipt.
     pub fn save_service_session_once(
         &self,

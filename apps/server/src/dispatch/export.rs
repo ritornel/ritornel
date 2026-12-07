@@ -29,6 +29,18 @@ impl Core {
                     .with_detail("field", "folder"),
             );
         }
+        // Never inside the data directory, where no backup is written
+        // either: the record would be lost with the databases it was read
+        // from. That is asked first, of a folder that is not there too, as a
+        // backup asks it.
+        if is_inside(folder, self.dir.root()) {
+            return Err(RpcError::new(
+                ErrorCode::Invalid,
+                format!("{} is inside the data directory", folder.display()),
+            )
+            .with_detail("field", "folder")
+            .with_detail("reason", "export_folder_inside"));
+        }
         // It is never made: a folder on a disk that is not connected
         // would be made on another.
         if !folder.is_dir() {
@@ -37,17 +49,6 @@ impl Core {
                 format!("{} is not a folder that is there", folder.display()),
             )
             .with_detail("reason", "export_folder_missing"));
-        }
-        // Never inside the data directory, where no backup is written
-        // either: the record would be lost with the databases it was read
-        // from.
-        if is_inside(folder, self.dir.root()) {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                format!("{} is inside the data directory", folder.display()),
-            )
-            .with_detail("field", "folder")
-            .with_detail("reason", "export_folder_inside"));
         }
         let at_ms = self.clock.now_ms();
         Self::library(stores, |library| {

@@ -324,12 +324,14 @@ impl Backups {
     ) -> Result<Taken, BackupError> {
         let place = self.place.as_deref().ok_or(BackupError::NoPlace)?;
         let _taking = self.taking.try_lock().map_err(|_| BackupError::Busy)?;
-        let taken = {
+        // What the backup holds, as its manifest says, and not what the
+        // caller read before it began: a library may have been made since.
+        let (taken, held) = {
             let _both = self.both.write().unwrap_or_else(PoisonError::into_inner);
             to_place(dir, place, at_ms, reason, about)?
         };
         if reason == BackupReason::OnDemand
-            && let Err(error) = prune(place, dir.root(), about, DEFAULT_KEEP, Some(&taken.path))
+            && let Err(error) = prune(place, dir.root(), held, DEFAULT_KEEP, Some(&taken.path))
         {
             warn!(%error, "could not prune older backups");
         }
@@ -347,7 +349,7 @@ fn to_place(
     at_ms: i64,
     reason: BackupReason,
     about: About,
-) -> Result<Taken, BackupError> {
+) -> Result<(Taken, About), BackupError> {
     outside(dir, place)?;
     if !place.is_dir() {
         return Err(BackupError::Missing(place.to_owned()));
@@ -802,7 +804,7 @@ fn snapshot_before(
     let mut failed = None;
     if let Some(place) = place {
         match to_place(dir, place, at_ms, reason, about) {
-            Ok(taken) => {
+            Ok((taken, _)) => {
                 info!(path = %taken.path.display(), "backed up before migrating");
                 return Ok((taken, None));
             }
@@ -845,11 +847,12 @@ fn snapshot_before(
     if !is_inside(&rollback, dir.root()) {
         return Err(leads_out());
     }
-    let kept = write(dir, &rollback, at_ms, reason, about).map_err(|error| crate::Error::Io {
-        doing: "copy the databases before migrating them into",
-        path: rollback.clone(),
-        source: std::io::Error::other(error.to_string()),
-    })?;
+    let (kept, _) =
+        write(dir, &rollback, at_ms, reason, about).map_err(|error| crate::Error::Io {
+            doing: "copy the databases before migrating them into",
+            path: rollback.clone(),
+            source: std::io::Error::other(error.to_string()),
+        })?;
     info!(path = %kept.path.display(), "kept a copy in the data directory before migrating");
     Ok((kept, failed))
 }
@@ -897,9 +900,15 @@ pub(crate) struct BeforeMigrations {
 /// link is followed as far as the path exists, and `.` and `..` are taken
 /// out of the rest. A folder named for backups is asked this when it is
 /// named and again before each backup, when what it resolves to may have
-/// changed.
+/// changed. A folder reached by another name that resolves to itself, as
+/// macOS's data volume (`/System/Volumes/Data`) holds every folder again, is
+/// known by what it is: `root` itself, or any of the folders `path` is in.
 pub(crate) fn is_inside(path: &Path, root: &Path) -> bool {
-    resolved(path).starts_with(resolved(root))
+    let path = resolved(path);
+    path.starts_with(resolved(root))
+        || path
+            .ancestors()
+            .any(|folder| crate::platform::same_entry(folder, root).unwrap_or(false))
 }
 
 pub(crate) fn resolved(path: &Path) -> PathBuf {
@@ -942,7 +951,7 @@ fn write(
     at_ms: i64,
     reason: BackupReason,
     about: About,
-) -> Result<Taken, BackupError> {
+) -> Result<(Taken, About), BackupError> {
     // The place is never made: a folder on a disk that is not connected
     // would be made on the disk that holds the data.
     if !place.is_dir() {
@@ -954,16 +963,16 @@ fn write(
     };
     let (name, partial) =
         reserve_named(place, &format!("ritornel-backup-{}{suffix}", stamp(at_ms)))?;
-    if let Err(error) = fill(dir, &partial, at_ms, reason, about) {
+    let about = fill(dir, &partial, at_ms, reason, about).inspect_err(|_| {
         // What was written of it is no backup.
         let _ = std::fs::remove_dir_all(&partial);
-        return Err(error);
-    }
-    Ok(Taken {
+    })?;
+    let taken = Taken {
         path: publish(&partial, place, &name)?,
         at_ms,
         reason,
-    })
+    };
+    Ok((taken, about))
 }
 
 /// A time as it is put in a folder's name: `2026-11-21-170102`, in UTC,
@@ -1040,7 +1049,7 @@ fn fill(
     at_ms: i64,
     reason: BackupReason,
     mut about: About,
-) -> Result<(), BackupError> {
+) -> Result<About, BackupError> {
     let mut files = Vec::new();
     let mut digests = BTreeMap::new();
     let (mut held, mut unbound, mut omitted_config) = (false, false, false);
@@ -1221,7 +1230,8 @@ fn fill(
         );
     }
     readme.push_str(OMIT_CREDENTIALS);
-    write_synced(&into.join("README.txt"), readme.as_bytes())
+    write_synced(&into.join("README.txt"), readme.as_bytes())?;
+    Ok(about)
 }
 
 fn skip_invalid<T>(res: std::io::Result<T>) -> std::io::Result<Option<T>> {
@@ -1891,6 +1901,91 @@ mod tests {
             std::fs::read_dir(dir.root().join("later")).unwrap().count(),
             0
         );
+    }
+
+    #[test]
+    fn prune_keeps_what_the_backup_it_follows_holds() {
+        use ritornel_engine::{LibraryStore, WriteRequest};
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let server =
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap();
+        let (identity, _) = server.ensure_identity("desk").unwrap();
+        let place = elsewhere(&scratch);
+        let backups = Backups::new(Some(place.clone()));
+        let before = About {
+            server_id: Some(identity.server_id),
+            ..About::default()
+        };
+        // More backups from before there was a library than are kept.
+        let first = backups
+            .take(&dir, AT, BackupReason::OnDemand, before)
+            .unwrap();
+        for n in 2..=32 {
+            let copy = place.join(format!("ritornel-backup-{}-{n}", stamp(AT)));
+            std::fs::create_dir(&copy).unwrap();
+            for file in std::fs::read_dir(&first.path).unwrap() {
+                let file = file.unwrap();
+                std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+            }
+        }
+        let count = || {
+            std::fs::read_dir(&place)
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().starts_with("ritornel-backup-")
+                })
+                .count()
+        };
+        assert_eq!(count(), 32);
+        // A library is made after the backup asked who the server is, and
+        // before it began: the backup holds it, and what it prunes is the
+        // library's, not what came before.
+        let request = WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        };
+        let (library, _) = LibraryStore::create(
+            &dir.library_db(),
+            &identity,
+            request,
+            |_| String::new(),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        server.claim_library(library.library_id()).unwrap();
+        backups
+            .take(&dir, AT + 1_000, BackupReason::OnDemand, before)
+            .unwrap();
+        assert_eq!(count(), 33);
+    }
+
+    #[test]
+    fn inside_holds_another_path_to_the_same_folder() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("data");
+        std::fs::create_dir_all(root.join("records")).unwrap();
+        assert!(is_inside(&root, &root));
+        assert!(is_inside(&root.join("records/later"), &root));
+        assert!(!is_inside(scratch.path(), &root));
+        assert!(!is_inside(&scratch.path().join("beside"), &root));
+        assert!(!is_inside(&root.join("../beside"), &root));
+        // On macOS the data volume holds every folder again, under a name
+        // that resolves to itself: it is the same folder all the same.
+        let data_volume = Path::new("/System/Volumes/Data");
+        let canonical = root.canonicalize().unwrap();
+        if data_volume.is_dir() {
+            let relative = canonical.strip_prefix("/").unwrap();
+            let again = data_volume.join(relative);
+            assert_ne!(again.canonicalize().unwrap(), canonical);
+            assert!(is_inside(&again, &root));
+            assert!(is_inside(&again.join("records/later"), &root));
+            assert!(!is_inside(again.parent().unwrap(), &root));
+        }
     }
 
     #[test]

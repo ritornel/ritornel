@@ -218,6 +218,12 @@ pub(crate) fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     ritornel_windows::file::rename_through(from, to)
 }
 
+/// Whether two paths, links followed, name the same file or folder: the same
+/// volume and file ID, however each is spelled.
+pub(crate) fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
+    Ok(ritornel_windows::file::id(a)? == ritornel_windows::file::id(b)?)
+}
+
 /// Returns whether an opened `file` and link-resolved `other` share the same volume and file ID.
 pub(crate) fn same_opened_file(file: &File, other: &Path) -> std::io::Result<bool> {
     let ida = ritornel_windows::file::id_of(file)?;

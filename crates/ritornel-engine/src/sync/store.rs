@@ -1155,9 +1155,10 @@ impl LibraryStore {
     /// complete, or failed in part where any of its actions failed.
     pub fn sync_marker(&self, target: Id, marker: Option<&str>) -> Result<MarkerState, Error> {
         let state = self.marker_now(target, marker)?;
-        let (MarkerState::Finished(run), Some(text)) = (state, marker.map(str::to_owned)) else {
+        let (MarkerState::Finished(run), Some(text)) = (state, marker) else {
             return Ok(state);
         };
+        let text = text.to_owned();
         // What was read may have ended since, by the run's own say: it is
         // made complete only as it was read, in the transaction that does
         // so. A run that ended so is left as it is.

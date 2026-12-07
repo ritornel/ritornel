@@ -72,6 +72,14 @@ pub(crate) fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// Whether two paths, links followed, name the same file or folder: the same
+/// device and inode, however each is spelled.
+pub(crate) fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
 /// Returns whether an opened `file` and link-resolved `other` share the same underlying inode.
 pub(crate) fn same_opened_file(file: &File, other: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;

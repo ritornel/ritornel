@@ -499,7 +499,7 @@ mod enabled {
             // answered as it was, and nothing is signed in again.
             let kept = self
                 .blocking_stores(move |_, stores| {
-                    stores.server().stored_receipt(command).map_err(refused)
+                    stores.server().stored_result(command).map_err(refused)
                 })
                 .await?;
             if let Some(kept) = kept {
@@ -530,6 +530,25 @@ mod enabled {
                     Ok(())
                 })
                 .await?;
+            // A sign-in another command finished is answered from memory,
+            // with nothing kept for this command: its receipt is kept here.
+            // Where this command kept the session, its receipt was kept with
+            // it, and this writes nothing.
+            if let Some(account) = &account {
+                let kept = serde_json::to_string(account).map_err(|error| {
+                    RpcError::new(
+                        ErrorCode::Internal,
+                        format!("cannot keep a receipt: {error}"),
+                    )
+                })?;
+                self.blocking_stores(move |_, stores| {
+                    stores
+                        .server()
+                        .keep_result(command, LastfmSignInFinish::NAME, kept)
+                        .map_err(refused)
+                })
+                .await?;
+            }
             // Signed in again to the same account, the plays waiting go.
             if account.is_some() {
                 self.wake_scrobbler();
@@ -1998,16 +2017,70 @@ mod tests {
         let restarted = core_on(&clock, &dir, store, fake.base_url());
         let cli = hello(&restarted, "cli");
         let again = call_async(&restarted, &cli, "lastfm.signInFinish", finished).await;
-        assert_eq!(again.unwrap(), done_as("someone"));
+        let done = json!({
+            "commandId": CommandId::from(ritornel_contract::Id::from_bytes([0x31; 16])),
+            "status": "done",
+            "account": "someone",
+        });
+        assert_eq!(again.unwrap(), done);
         assert_eq!(exchanged(), 1);
     }
 
-    fn done_as(account: &str) -> Value {
-        json!({
-            "commandId": CommandId::from(ritornel_contract::Id::from_bytes([0x31; 16])),
-            "status": "done",
-            "account": account,
-        })
+    #[tokio::test]
+    async fn sign_in_finished_again_by_another_command_keeps_its_receipt() {
+        use ritornel_lastfm::fake::FakeLastfm;
+        let fake = FakeLastfm::start("someone", Vec::new());
+        let clock = Arc::new(SetClock::at(T0));
+        let scratch = Scratch::new();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let store =
+            Arc::new(ServerStore::open_in_memory(clock.clone(), Arc::new(OsEntropy)).unwrap());
+        let core = core_on(&clock, &dir, Arc::clone(&store), fake.base_url());
+        let cli = hello(&core, "cli");
+        call(&core, &cli, "library.create", key(0xc0)).unwrap();
+        let started = call_async(&core, &cli, "lastfm.signInStart", json!({}))
+            .await
+            .unwrap();
+        let finish = |byte: u8, started: &Value| {
+            let mut finish = key(byte);
+            finish["serviceAuthId"] = started["serviceAuthId"].clone();
+            finish
+        };
+        // One command finishes the sign-in, and another finishes it again:
+        // the second is answered from what the first kept.
+        call_async(&core, &cli, "lastfm.signInFinish", finish(0x41, &started))
+            .await
+            .unwrap();
+        let again = call_async(&core, &cli, "lastfm.signInFinish", finish(0x42, &started))
+            .await
+            .unwrap();
+        assert_eq!(again["account"], "someone");
+        // Started again, the server answers the second as it did, and
+        // refuses its key for another sign-in.
+        let restarted = core_on(&clock, &dir, store, fake.base_url());
+        let cli = hello(&restarted, "cli");
+        let replayed = call_async(
+            &restarted,
+            &cli,
+            "lastfm.signInFinish",
+            finish(0x42, &started),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed["account"], "someone");
+        let other = call_async(&restarted, &cli, "lastfm.signInStart", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            call_async(
+                &restarted,
+                &cli,
+                "lastfm.signInFinish",
+                finish(0x42, &other)
+            )
+            .await,
+            Err(ErrorCode::IdempotencyMismatch)
+        );
     }
 
     #[tokio::test]

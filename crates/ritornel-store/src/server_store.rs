@@ -517,14 +517,6 @@ impl ServerStore {
         })
     }
 
-    /// The stored result of a server-local command, if it was carried out
-    /// before. The same ID with other params is refused as
-    /// [`Error::CommandMismatch`].
-    pub fn stored_receipt(&self, command: crate::Command) -> Result<Option<String>, Error> {
-        self.reader
-            .call(move |connection| crate::jobs::receipt(connection, &command))
-    }
-
     /// The last backup this server wrote, and the last that failed if
     /// none has been written since.
     pub fn backups(&self) -> Result<(Option<BackupTaken>, Option<BackupFailed>), Error> {

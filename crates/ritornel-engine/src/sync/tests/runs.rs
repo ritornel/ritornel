@@ -589,8 +589,9 @@ fn marker_read_before_run_ends_leaves_its_outcome() {
         // The run ends, in part, by its own say, while the marker is
         // looked at: what its actions alone say would make it complete.
         scope.spawn(move || {
+            let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
             library
-                .write(request(), move |write| {
+                .write(scoped, move |write| {
                     holding.send(()).unwrap();
                     going.recv().unwrap();
                     write.connection().execute(
