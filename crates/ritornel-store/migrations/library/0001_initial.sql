@@ -136,7 +136,7 @@ CREATE TABLE source_item (
   item_kind             TEXT NOT NULL,                              -- for example, 'file', 'scrobble_subject' or 'spotify_track'
   provider_key          TEXT NOT NULL,                              -- for a file, the path relative to the root; re-keyed when the file moves
   current_revision_id   INTEGER,                                    -- one of this item's own revisions, by the composite key below
-  current_recording_id  INTEGER REFERENCES recording(id),           -- derived cache of the current assignment, for reads
+  current_recording_id  INTEGER REFERENCES recording(id),           -- derived cache of the current placement, for reads
   size_bytes            INTEGER,                                    -- files: the whole file, tags included
   mtime_ms              INTEGER,                                    -- files: unchanged size and time let a rescan skip the file
   missing_since_ms      INTEGER,                                    -- files: set when a scan of a reachable root no longer finds the file, cleared if it returns
@@ -433,7 +433,7 @@ CREATE TABLE play_event (
   public_uuid         BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- 16 bytes computed from the earliest observation's endpoint and source key; not a UUIDv7. A rebuild returns the same ID, and the ID changes if that observation changes
   listener_id         INTEGER NOT NULL REFERENCES listener(id),
   recording_id        INTEGER REFERENCES recording(id),          -- canonical; NULL while the source item is unbound
-  track_id            INTEGER REFERENCES track(id),   -- from the assignment, when it names one
+  track_id            INTEGER REFERENCES track(id),   -- from the placement, when it names one
   source_item_id      INTEGER REFERENCES source_item(id),        -- so an unbound play can still be shown
   heard_album_id      INTEGER REFERENCES heard_album(id),
   album_spelling      TEXT,
@@ -589,7 +589,7 @@ CREATE TABLE import_run (
   endpoint_id           INTEGER NOT NULL REFERENCES history_endpoint(id),
   applied_by_server_id  INTEGER NOT NULL REFERENCES server(id),
   session_uuid          BLOB CHECK (length(session_uuid) = 16),                -- the session that asked, when one did
-  reader                TEXT NOT NULL,                                       -- the reader's name and version, such as 'ritornelctl 0.2.0'
+  reader                TEXT NOT NULL,                                       -- the program and version that read it
   records_hash          BLOB NOT NULL CHECK (length(records_hash) = 32),     -- SHA-256 of the kept records in their own order: the same archive has the same hash, whatever is stored
   streams               INTEGER NOT NULL CHECK (streams >= 0),               -- the streams the archive held
   new_streams           INTEGER NOT NULL CHECK (new_streams BETWEEN 0 AND streams),   -- of those, the ones it stored
@@ -810,7 +810,7 @@ BEGIN
   SELECT RAISE(ABORT, 'listener_rating is append-only: clearing a rating is a new row');
 END;
 
-CREATE INDEX listener_rating_listener_recording ON listener_rating (listener_id, recording_id);
+CREATE INDEX listener_rating_listener ON listener_rating (listener_id);
 
 CREATE INDEX listener_rating_reported ON listener_rating (endpoint_id, kind, source_item_id);
 
@@ -960,7 +960,7 @@ CREATE TABLE device_object (
   end_reason          TEXT CHECK (end_reason IN ('replaced', 'removed', 'missing', 'unmanaged', 'epoch_ended', 'forgotten')),
   rev                 INTEGER NOT NULL,
   last_observed_at_ms INTEGER,
-  replaces_object_id   INTEGER,
+  replaces_object_id  INTEGER,
   FOREIGN KEY (replaces_object_id, device_id) REFERENCES device_object (id, device_id),
   CHECK (replaces_object_id IS NULL OR replaces_object_id <> id),
   FOREIGN KEY (epoch_id, device_id) REFERENCES device_epoch (id, device_id),
