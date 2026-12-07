@@ -2851,7 +2851,8 @@ mod tests {
         tamper_file(
             &path,
             &format!(
-                "INSERT INTO schema_migration VALUES ({future}, '{future:04}_from_the_future', x'00', 0)"
+                "INSERT INTO schema_migration
+                 VALUES ({future}, '{future:04}_from_the_future', zeroblob(32), 0)"
             ),
         );
         tamper_file(&path, "PRAGMA journal_mode = DELETE");

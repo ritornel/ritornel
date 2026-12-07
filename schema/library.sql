@@ -4,12 +4,12 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  9dbd3c2d6ee7a20f394ea9b5fb87bb771edf9a3c23aeeb8cdea21347c9a76b7b
+--   0001_initial  559898e3c9fcc9426f7a409501ff39cffd1da26e039ac404b5773064248f462c
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
   name           TEXT NOT NULL,
-  checksum       BLOB NOT NULL,     -- hash of the migration file; the server refuses to start if a shipped one changed
+  checksum       BLOB NOT NULL CHECK (length(checksum) = 32),     -- hash of the migration file; the server refuses to start if a shipped one changed
   applied_at_ms  INTEGER NOT NULL
 ) STRICT;
 
@@ -139,7 +139,7 @@ CREATE TABLE source_item (
   id                    INTEGER PRIMARY KEY,
   public_uuid           BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   source_instance_id    INTEGER NOT NULL REFERENCES source(id),   -- for a file, the folder, which names the root
-  item_kind             TEXT NOT NULL,                              -- 'file' and 'scrobble_subject' in M1; later 'device_object'
+  item_kind             TEXT NOT NULL,                              -- for example, 'file', 'scrobble_subject' or 'spotify_track'
   provider_key          TEXT NOT NULL,                              -- for a file, the path relative to the root; re-keyed when the file moves
   current_revision_id   INTEGER,                                    -- one of this item's own revisions, by the composite key below
   current_recording_id  INTEGER REFERENCES recording(id),           -- derived cache of the current assignment, for reads
@@ -229,7 +229,7 @@ CREATE TABLE audio_asset (
 
 CREATE TABLE image (
   id                INTEGER PRIMARY KEY,
-  public_uuid       BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- the contract's artId; a changed image is a new row
+  public_uuid       BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- the contract's imageId; a changed image is a new row
   content_hash      BLOB NOT NULL UNIQUE,
   dominant_color    INTEGER CHECK (dominant_color BETWEEN 0 AND 92004
                          AND (dominant_color & 255) <= 100),   -- hue in degrees, saturation in the low byte
@@ -284,7 +284,7 @@ CREATE TABLE listener (
 CREATE TABLE history_endpoint (
   id                   INTEGER PRIMARY KEY,
   public_uuid          BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
-  kind                 TEXT NOT NULL CHECK (kind IN ('player', 'device_log', 'device_counter', 'service', 'import', 'manual')),   -- 'player', 'manual' and 'service' in M1
+  kind                 TEXT NOT NULL CHECK (kind IN ('player', 'device_log', 'device_counter', 'service', 'import', 'manual')),
   server_id            INTEGER REFERENCES server(id),   -- a player's server
   name                 TEXT NOT NULL,
   player_uuid          BLOB CHECK (player_uuid IS NULL OR length(player_uuid) = 16),
@@ -430,11 +430,14 @@ CREATE TABLE history_delivery (
   next_attempt_at_ms  INTEGER,            -- when a pending row is next due
   created_at_ms       INTEGER NOT NULL,
   updated_at_ms       INTEGER NOT NULL,
-  rev                 INTEGER NOT NULL, sent_by_server_id INTEGER REFERENCES server(id),
+  rev                 INTEGER NOT NULL,
+  sent_by_server_id   INTEGER REFERENCES server(id),
   UNIQUE (observation_id, endpoint_id),
   CHECK ((state = 'accepted') = (accepted_artist IS NOT NULL AND accepted_title IS NOT NULL)),
   CHECK ((state = 'ignored') = (ignored_code IS NOT NULL))
 ) STRICT;
+
+CREATE INDEX history_delivery_endpoint_state ON history_delivery (endpoint_id, state);
 
 CREATE INDEX history_delivery_echo ON history_delivery (endpoint_id, sent_timestamp_s);
 
@@ -507,8 +510,8 @@ CREATE TABLE play_event_observation (
   play_event_id   INTEGER NOT NULL REFERENCES play_event(id),
   observation_id  INTEGER NOT NULL REFERENCES history_observation(id),
   role            TEXT NOT NULL CHECK (role IN ('primary', 'corroborating')),   -- the primary supplies time, played time and outcome
-  rev             INTEGER NOT NULL, joined_by TEXT
-  CHECK (joined_by IN ('chain', 'echo', 'repeat', 'start', 'during', 'renamed', 'pin')),
+  rev             INTEGER NOT NULL,
+  joined_by       TEXT CHECK (joined_by IN ('chain', 'echo', 'repeat', 'start', 'during', 'renamed', 'pin')),
   UNIQUE (play_event_id, observation_id)
 ) STRICT;
 
@@ -603,7 +606,7 @@ CREATE TABLE import_run (
   endpoint_id           INTEGER NOT NULL REFERENCES history_endpoint(id),
   applied_by_server_id  INTEGER NOT NULL REFERENCES server(id),
   session_uuid          BLOB CHECK (length(session_uuid) = 16),                -- the session that asked, when one did
-  reader                TEXT NOT NULL,                                       -- the reader's name and version, such as 'ritornelctl 0.1.0'
+  reader                TEXT NOT NULL,                                       -- the reader's name and version, such as 'ritornelctl 0.2.0'
   records_hash          BLOB NOT NULL CHECK (length(records_hash) = 32),     -- SHA-256 of the kept records in their own order: the same archive has the same hash, whatever is stored
   streams               INTEGER NOT NULL CHECK (streams >= 0),               -- the streams the archive held
   new_streams           INTEGER NOT NULL CHECK (new_streams BETWEEN 0 AND streams),   -- of those, the ones it stored
@@ -824,6 +827,8 @@ BEGIN
   SELECT RAISE(ABORT, 'listener_rating is append-only: clearing a rating is a new row');
 END;
 
+CREATE INDEX listener_rating_listener_recording ON listener_rating (listener_id, recording_id);
+
 CREATE INDEX listener_rating_reported ON listener_rating (endpoint_id, kind, source_item_id);
 
 CREATE UNIQUE INDEX history_endpoint_player ON history_endpoint (player_uuid) WHERE kind = 'player';
@@ -880,7 +885,8 @@ CREATE TABLE device (
   last_read_at_ms    INTEGER,
   created_at_ms      INTEGER NOT NULL,
   forgotten_at_ms    INTEGER,
-  rev                INTEGER NOT NULL, ejected_at_ms INTEGER,
+  rev                INTEGER NOT NULL,
+  ejected_at_ms      INTEGER,
   CHECK (kind <> 'player' OR (removable = 1 AND folder_purpose IS NULL)),
   CHECK (removable = 0 OR limit_bytes IS NULL),
   CHECK ((removable = 1) = (on_connect IS NOT NULL)),
@@ -969,7 +975,8 @@ CREATE TABLE device_object (
   written_at_ms       INTEGER NOT NULL,                                    -- both times by the hub's clock
   ended_at_ms         INTEGER,
   end_reason          TEXT CHECK (end_reason IN ('replaced', 'removed', 'missing', 'unmanaged', 'epoch_ended', 'forgotten')),
-  rev                 INTEGER NOT NULL, last_observed_at_ms INTEGER,
+  rev                 INTEGER NOT NULL,
+  last_observed_at_ms INTEGER,
   replaces_object_id   INTEGER,
   FOREIGN KEY (replaces_object_id, device_id) REFERENCES device_object (id, device_id),
   CHECK (replaces_object_id IS NULL OR replaces_object_id <> id),
@@ -1063,7 +1070,9 @@ CREATE TABLE sync_action (
   detail_json           TEXT NOT NULL CHECK (json_valid(detail_json)),         -- what its row shows
   issued_at_ms          INTEGER,
   ended_at_ms           INTEGER,
-  rev                   INTEGER NOT NULL, carry_play_count INTEGER CHECK (carry_play_count >= 0), carry_rating INTEGER CHECK (carry_rating BETWEEN 0 AND 65535),
+  rev                   INTEGER NOT NULL,
+  carry_play_count      INTEGER CHECK (carry_play_count >= 0),
+  carry_rating          INTEGER CHECK (carry_rating BETWEEN 0 AND 65535),
   FOREIGN KEY (run_id, device_id) REFERENCES sync_run (id, device_id),
   FOREIGN KEY (object_id, device_id) REFERENCES device_object (id, device_id),
   FOREIGN KEY (source_item_id, source_revision_id) REFERENCES source_item_revision (source_item_id, id),
