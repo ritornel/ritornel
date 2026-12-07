@@ -1368,6 +1368,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), BackupError> {
 
 #[cfg(test)]
 mod tests {
+    use ritornel_store::{InvalidationSet, WriteScope};
     use std::sync::Arc;
 
     use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
@@ -1978,8 +1979,9 @@ mod tests {
         .unwrap();
         server.claim_library(library.library_id()).unwrap();
         let target_id = Id::from_bytes([0x99; 16]);
+        let scoped = req("test.target").scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
         library
-            .write(req("test.target"), move |write| {
+            .write(scoped, move |write| {
                 write.connection().execute(
                     "INSERT INTO device
                        (public_uuid, kind, family, removable, name, setup, format_json, id3v1,

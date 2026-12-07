@@ -15,6 +15,7 @@
 // What it measured is printed for whoever runs it.
 #![allow(clippy::print_stderr)]
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::time::Instant;
 
 use ritornel_source::{Batch, Identifiers, ImportRecord, Span, TrackText};
@@ -394,7 +395,8 @@ fn imported_size() {
                     method: "test.catalog_changed",
                     command: None,
                     client: None,
-                },
+                }
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
                 |write| {
                     ritornel_history::catalog_changed(write, None)?;
                     Ok(String::new())

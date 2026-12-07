@@ -4,6 +4,7 @@
 //! written straight into the library. See docs/internals/playback.md and
 //! docs/internals/history.md.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 mod external;
 
 use std::sync::Arc;
@@ -2463,7 +2464,11 @@ fn a_file_changed_while_its_output_was_closed_is_not_played_even_where_the_libra
                 method: "test.facts",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(
+                WriteScope::ItemsOnly,
+                InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+            ),
             move |write| {
                 write.connection().execute(
                     "UPDATE source_item SET size_bytes = ?1, mtime_ms = ?2 WHERE id = ?3",

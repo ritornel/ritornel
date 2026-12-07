@@ -1,6 +1,7 @@
 //! A library's sources, planned and carried out on a folder, with the records
 //! a run makes of it.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
@@ -162,8 +163,9 @@ impl Rig {
 
     fn sql(&self, sql: &str) {
         let sql = sql.to_owned();
+        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         self.library
-            .write(request(), move |write| {
+            .write(scoped, move |write| {
                 write.connection().execute_batch(&sql)?;
                 Ok(String::new())
             })

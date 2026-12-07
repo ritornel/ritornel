@@ -4,6 +4,7 @@
 //! docs/internals/identity.md. Which recording a file is comes after, in
 //! `resolver_task`.
 
+use ritornel_store::WriteScope;
 use std::collections::HashMap;
 
 use ritornel_domain::payload::{FolderImage, Payload, Picture};
@@ -370,7 +371,8 @@ impl Catalog {
         R: FnOnce(&Source, i64) -> String + Send + 'static,
     {
         let (name, hub) = (name.to_owned(), self.hub());
-        self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::MEMBERSHIP);
+        self.write(scoped, move |write| {
             let (connection, rev, now_ms) = (write.connection(), write.rev(), write.now_ms());
             let existing: Option<[u8; 16]> = connection
                 .query_row(
@@ -538,7 +540,8 @@ impl Catalog {
         cancel: Option<crate::JobCancel>,
     ) -> Result<Written, Error> {
         let find_names_again = self.find_names_again;
-        self.write_guarded(request, cancel, move |write| {
+        let scoped = request.scoped(WriteScope::ItemsOnly, InvalidationSet::NONE);
+        self.write_guarded(scoped, cancel, move |write| {
             let recorder = Recorder::new(write);
             let retire = |item: &i64| {
                 write.connection().execute(
@@ -598,12 +601,8 @@ impl Catalog {
             if !ops.is_empty() {
                 write.advance_catalog_revision();
             }
-            write.mark_items_only();
-            if !touched.is_empty() {
-                write.touch(touched);
-            } else {
-                write.changes_nothing_shown();
-            }
+
+            write.touch(touched);
             Ok(receipt)
         })
     }
@@ -618,7 +617,8 @@ impl Catalog {
         receipt: String,
         cancel: Option<crate::JobCancel>,
     ) -> Result<Written, Error> {
-        self.write_guarded(request, cancel, move |write| {
+        let scoped = request.scoped(WriteScope::ItemsOnly, InvalidationSet::NONE);
+        self.write_guarded(scoped, cancel, move |write| {
             let mut update = write.connection().prepare(
                 "UPDATE source_item SET missing_since_ms = ?2, rev = ?3
                  WHERE id = ?1 AND missing_since_ms IS NULL",
@@ -628,12 +628,10 @@ impl Catalog {
                 marked += update.execute((item, write.now_ms(), write.rev()))?;
             }
             drop(update);
-            write.mark_items_only();
+
             if marked > 0 {
                 write.advance_catalog_revision();
                 write.touch(InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA);
-            } else {
-                write.changes_nothing_shown();
             }
             Ok(receipt)
         })
@@ -673,7 +671,8 @@ impl Catalog {
         receipt: String,
         cancel: Option<crate::JobCancel>,
     ) -> Result<Written, Error> {
-        self.write_guarded(request, cancel, move |write| {
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        self.write_guarded(scoped, cancel, move |write| {
             let (connection, rev, now_ms) = (write.connection(), write.rev(), write.now_ms());
             for op in &ops {
                 match op {
@@ -739,8 +738,7 @@ impl Catalog {
                     }
                 }
             }
-            write.mark_non_catalog();
-            write.changes_nothing_shown();
+
             Ok(receipt)
         })
     }

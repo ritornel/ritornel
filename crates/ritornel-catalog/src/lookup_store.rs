@@ -5,6 +5,7 @@
 //!
 //! The server asks the catalogue over the network and hands the replies here to keep.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeMap, HashMap};
 
 use ritornel_contract::CatalogAlbum;
@@ -258,15 +259,15 @@ impl Catalog {
     where
         R: FnOnce(i64) -> String + Send + 'static,
     {
-        self.write(request, move |write| {
-            write.mark_non_catalog();
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        self.write(scoped, move |write| {
             crate::resolver_task::set_setting(
                 write.connection(),
                 LOOKUPS_SETTING,
                 if enabled { "true" } else { "false" },
                 write.rev(),
             )?;
-            write.changes_nothing_shown();
+
             Ok(receipt(write.rev()))
         })
     }
@@ -376,8 +377,8 @@ impl Catalog {
         F: FnOnce(i64, HashMap<String, Vec<CatalogAlbum>>) -> String + Send + 'static,
     {
         let asked = AskedOwned::of(asked);
-        self.write(request, move |write| {
-            write.mark_non_catalog();
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        self.write(scoped, move |write| {
             let asked = asked.borrow();
             let connection = write.connection();
             for reply in &replies {
@@ -411,7 +412,7 @@ impl Catalog {
                         write.rev(),
                     ))?;
             }
-            write.changes_nothing_shown();
+
             let found = albums(connection, asked, &keys)?;
             Ok(finish(write.rev(), found))
         })

@@ -4,6 +4,7 @@
 //! to `listener_rating` loves. See "Device counters" in
 //! docs/internals/history.md.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 
@@ -418,8 +419,8 @@ impl ToIngest {
             "UPDATE device SET last_read_at_ms = ?2, rev = ?3 WHERE id = ?1",
             (target.row, self.read_at_ms, write.rev()),
         )?;
-        if done.plays == 0 && done.loves == 0 {
-            write.changes_nothing_shown();
+        if done.loves > 0 {
+            write.touch(InvalidationSet::RATINGS);
         }
         Ok(done)
     }
@@ -872,7 +873,8 @@ impl crate::History<'_> {
                 method: COUNTER_INGEST_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 let done = to_ingest.store(write)?;
                 Ok(serde_json::to_string(&(

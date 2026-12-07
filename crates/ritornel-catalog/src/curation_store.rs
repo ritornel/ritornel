@@ -8,6 +8,7 @@
 //! `curation_decision`. Projections recompute directly from active decisions
 //! and member-anchored identity in a single resolution pass.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::dry_run::{
@@ -956,7 +957,8 @@ impl Catalog {
             })?;
         let shown = resolved_shown || settled;
 
-        let written = self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let written = self.write(scoped, move |write| {
             let connection = write.connection();
             if evidence_key(connection)?.1 != cache_key {
                 return Err(Error::PlanStale);
@@ -1036,9 +1038,8 @@ impl Catalog {
                 )?;
                 written.push((id, proposal_id));
             }
-            write.mark_curation_only();
+
             write.advance_catalog_revision();
-            write.changes_nothing_shown();
             let mut in_order: Vec<(usize, (Id, Id))> = positions.into_iter().zip(written).collect();
             in_order.sort_by_key(|(at, _)| *at);
             let written = in_order.into_iter().map(|(_, pair)| pair).collect();
@@ -1135,7 +1136,8 @@ impl Catalog {
         };
         let shown = resolved_shown || settled;
 
-        let written = self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let written = self.write(scoped, move |write| {
             let cur = watermarks(write.connection())?;
             Self::check_watermarks(cur.catalog_rev, cur.projected_catalog_rev, snap_wm)?;
             let undoing: HashSet<i64> = all.iter().copied().collect();
@@ -1165,9 +1167,8 @@ impl Catalog {
                 let (_, id) = insert_decision(write, "withdraw", &request, &withdraw, Some(row))?;
                 written.push((id, *answer));
             }
-            write.mark_curation_only();
+
             write.advance_catalog_revision();
-            write.changes_nothing_shown();
             Ok(finish(write.rev(), written, shown))
         })?;
         Ok(self.finish_curation_write(written))
@@ -1268,13 +1269,13 @@ impl Catalog {
             ..Default::default()
         };
         let proposal_id = params.proposal_id;
-        let written = self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let written = self.write(scoped, move |write| {
             if evidence_key(write.connection())?.1 != cache_key {
                 return Err(Error::PlanStale);
             }
             let (_, id) = insert_decision(write, decision_kind, &request, &record, None)?;
-            write.mark_curation_only();
-            write.changes_nothing_shown();
+
             Ok(finish(write.rev(), vec![(id, proposal_id.into())], false))
         })?;
         Ok(written)
@@ -1371,13 +1372,13 @@ impl Catalog {
             evidence: Some(evidence),
             ..Default::default()
         };
-        let written = self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let written = self.write(scoped, move |write| {
             let cur = watermarks(write.connection())?;
             Self::check_watermarks(cur.catalog_rev, cur.projected_catalog_rev, snap_wm)?;
             let (_, id) = insert_decision(write, "keep_apart", &request, &record, None)?;
-            write.mark_curation_only();
+
             write.advance_catalog_revision();
-            write.changes_nothing_shown();
             Ok(finish(write.rev(), id, shown))
         })?;
         Ok(self.finish_curation_write(written))
@@ -1538,7 +1539,8 @@ impl Catalog {
         }
         let field = field.to_owned();
         let value = value.to_owned();
-        let written = self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        let written = self.write(scoped, move |write| {
             let connection = write.connection();
             let entity_id = entity_id_by_public(connection, kind, entity)?;
             if let Some(prior_id) = find_active_metadata_edit(connection, kind, entity_id, &field)?
@@ -1552,9 +1554,8 @@ impl Catalog {
                 value,
             };
             insert_decision(write, "metadata_edit", &request, &record, None)?;
-            write.mark_curation_only();
+
             write.advance_catalog_revision();
-            write.changes_nothing_shown();
             Ok(serde_json::to_string(&write.rev())?)
         })?;
         Ok(self.finish_curation_write(written))
@@ -1575,7 +1576,8 @@ impl Catalog {
             return Err(Error::Invalid("an edit must name a field"));
         }
         let field = field.to_owned();
-        match self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
+        match self.write(scoped, move |write| {
             let connection = write.connection();
             let entity_id = entity_id_by_public(connection, kind, entity)?;
             let Some(active_id) = find_active_metadata_edit(connection, kind, entity_id, &field)?
@@ -1583,9 +1585,8 @@ impl Catalog {
                 return Err(Error::Invalid(NO_ACTIVE_EDIT));
             };
             withdraw_edit(write, &request, active_id)?;
-            write.mark_curation_only();
+
             write.advance_catalog_revision();
-            write.changes_nothing_shown();
             Ok(serde_json::to_string(&write.rev())?)
         }) {
             Ok(written) => Ok(Some(self.finish_curation_write(written))),

@@ -3,6 +3,7 @@
 //! not have, a song credited to two artists, two namesakes, and a record
 //! bought later.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use ritornel_contract::{HeardAlbum, HeardArtist, HeardListParams, HeardOrder};
@@ -136,8 +137,10 @@ impl Rig {
                 .map(|song| (*song).to_owned())
                 .collect::<Vec<_>>(),
         );
+        let scoped =
+            request("test.record").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         self.library
-            .write(request("test.record"), move |write| {
+            .write(scoped, move |write| {
                 let (c, rev) = (write.connection(), write.rev());
                 let new = || write.new_id().map(|id| id.as_bytes().to_vec());
                 let source: Option<i64> = rusqlite::OptionalExtension::optional(c.query_row(
@@ -340,8 +343,10 @@ impl Rig {
     /// a new artist of the library with no record of her own, as a change
     /// to the catalog does.
     fn credit_odile(&self) {
+        let scoped =
+            request("test.credit").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         self.library
-            .write(request("test.credit"), |write| {
+            .write(scoped, |write| {
                 let (c, rev) = (write.connection(), write.rev());
                 let artist_pid = write.new_id()?.as_bytes().to_vec();
                 c.execute(
@@ -378,8 +383,12 @@ impl Rig {
     /// Retires every file, as a scan that no longer finds them does, and
     /// says the write's revision.
     fn retire_files(&self) -> i64 {
+        let scoped = request("test.retire").scoped(
+            WriteScope::ItemsOnly,
+            InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+        );
         self.library
-            .write(request("test.retire"), |write| {
+            .write(scoped, |write| {
                 write.connection().execute(
                     "UPDATE source_item SET retired_at_ms = 1 WHERE item_kind = 'file'",
                     [],
@@ -871,8 +880,9 @@ fn a_song_merged_into_another_is_counted_on_the_page_of_the_artist_it_was_heard_
     // The song's recording is merged into another, credited to Calla
     // Brandt alone; the appearance it was heard from still credits Odile
     // Castellan too.
+    let scoped = request("test.merge").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     rig.library
-        .write(request("test.merge"), |write| {
+        .write(scoped, |write| {
             let (c, rev) = (write.connection(), write.rev());
             let merged_pid = write.new_id()?.as_bytes().to_vec();
             c.execute(
@@ -931,6 +941,7 @@ fn a_song_merged_into_another_is_counted_on_the_page_of_the_artist_it_was_heard_
 /// A change to the catalog moves only what it says it changed, and leaves
 /// what a rebuild would.
 mod scoped {
+    use ritornel_store::{InvalidationSet, WriteScope};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ritornel_domain::history::PlayRule;
@@ -1048,8 +1059,10 @@ mod scoped {
 
         fn sql(&self, sql: &str) {
             let sql = sql.to_owned();
+            let scoped =
+                request("test.sql").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
             self.library
-                .write(request("test.sql"), move |write| {
+                .write(scoped, move |write| {
                     write.connection().execute_batch(&sql)?;
                     Ok(String::new())
                 })
@@ -1060,8 +1073,10 @@ mod scoped {
         /// own credit.
         fn credit(&self, name: &str) -> i64 {
             let name = name.to_owned();
+            let scoped =
+                request("test.artist").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
             self.library
-                .write(request("test.artist"), move |write| {
+                .write(scoped, move |write| {
                     let (c, rev) = (write.connection(), write.rev());
                     let pid = write.new_id()?.as_bytes().to_vec();
                     c.execute(
@@ -1383,8 +1398,10 @@ mod scoped {
             scrobble(1, "Odile Castellan", "Harbour", "Night Ferry"),
         ]);
         // The same song, on Odile Castellan's record too.
+        let scoped =
+            request("test.appearance").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         rig.library
-            .write(request("test.appearance"), |write| {
+            .write(scoped, |write| {
                 let (c, rev) = (write.connection(), write.rev());
                 c.execute(
                     "INSERT INTO entity (kind, public_uuid, rev) VALUES ('track', ?1, ?2)",

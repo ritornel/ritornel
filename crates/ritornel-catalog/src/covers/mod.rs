@@ -20,6 +20,7 @@
 //! the artist or the album it draws, before any cover of it may have been
 //! made, and then it is worked out there and kept the same way.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -495,7 +496,8 @@ impl Catalog {
             command: None,
             client: None,
         };
-        match self.write(request, move |write| {
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        match self.write(scoped, move |write| {
             let changed = write.connection().execute(
                 "UPDATE image SET dominant_color = (?2 << 8) | ?3, rev = ?4
                  WHERE public_uuid = ?1 AND dominant_color IS NULL",
@@ -504,8 +506,7 @@ impl Catalog {
             if changed == 0 {
                 return Err(Error::Unchanged);
             }
-            write.mark_non_catalog();
-            write.changes_nothing_shown();
+
             Ok(String::new())
         }) {
             Ok(_) | Err(Error::Unchanged | Error::NotTheHub { .. }) => Ok(()),

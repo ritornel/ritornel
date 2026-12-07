@@ -2,6 +2,7 @@
 //! matched by ID and by name, served in place, and dropped when the folder
 //! no longer chooses them.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -458,7 +459,8 @@ fn collide(rig: &Rig) {
                 method: "test.write",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 write.connection().execute_batch(
                     "UPDATE artist SET display_name = 'Collision/A' WHERE display_name = 'Various Artists';
@@ -629,7 +631,8 @@ fn artist_portraits_by_name_returns_unique_portraits_and_drops_collisions() {
                 method: "test",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 write.connection().execute(
                     "INSERT INTO entity (id, kind, public_uuid, rev)
@@ -697,7 +700,8 @@ fn portrait_import_preserves_pending_catalog_projection_lag() {
                 method: "test.lag",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 write.advance_catalog_revision();
                 Ok(String::new())

@@ -8,6 +8,7 @@ use ritornel_contract::{
 };
 use ritornel_domain::normalize::fold;
 use ritornel_playback::Catalog as _;
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::WriteRequest;
 use crate::invent::testing::{Library, library};
@@ -289,7 +290,8 @@ fn accents_match_both_ways() {
                 method: "test.write",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 write.connection().execute(
                     "UPDATE search_text SET title = 'Sigur Rós Café' WHERE rowid = (SELECT min(rowid) FROM search_text)",
@@ -539,7 +541,8 @@ fn merged_entities_leave_stateless_lists() {
                 method: "test.write",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let connection = write.connection();
                 connection.execute_batch("PRAGMA defer_foreign_keys = ON")?;
@@ -601,7 +604,8 @@ fn merged_entities_leave_stateless_lists() {
                 method: "test.project_gone",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute_batch(
                     "UPDATE release SET listed = 0, tile_key = NULL
@@ -788,8 +792,9 @@ fn a_record_shown_as_various_artists_before_keeps_its_rows_as_unknown_artists() 
         command: None,
         client: None,
     };
+    let scoped = request.scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     rig.library
-        .write(request, |write| {
+        .write(scoped, |write| {
             let connection = write.connection();
             let various: i64 = connection.query_row(
                 "SELECT id FROM artist WHERE display_name = 'Various Artists'",
@@ -991,7 +996,8 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
                 method: "test.group",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let connection = write.connection();
                 connection.execute(
@@ -1044,7 +1050,8 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
                     method: "test.items",
                     command: None,
                     client: None,
-                },
+                }
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
                 move |write| {
                     write.connection().execute_batch(sql)?;
                     Ok(String::new())
@@ -1125,7 +1132,8 @@ fn indexed_search_files_a_song_by_its_display_title() {
                 method: "test.write",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 let db = write.connection();
                 let mut statement = db.prepare(
@@ -1671,7 +1679,8 @@ fn searching_by_joined_words_returns_a_merged_recording_once() {
                 method: "test.write",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 write.connection().execute_batch(
                     "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
@@ -1703,7 +1712,8 @@ fn played_within_fails_closed_while_history_rebuild_pending() {
                 method: "test.pending",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 write
                     .connection()
@@ -1778,7 +1788,8 @@ fn populated_list_queries_use_minimal_indexes_and_stay_within_statement_budget()
                         method: "test.analyze",
                         command: None,
                         client: None,
-                    },
+                    }
+                    .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
                     |write| {
                         write.connection().execute_batch("ANALYZE")?;
                         Ok(String::new())
@@ -1922,7 +1933,8 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
                 method: "test.short_search_seed",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 let conn = write.connection();
                 let rev = write.rev();
@@ -2370,7 +2382,8 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
                 method: "test.unplayedEdition",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 let rev = write.rev();
@@ -2499,7 +2512,8 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
                 method: "test.curationAndRetire",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 let rev = write.rev();
@@ -2678,8 +2692,9 @@ fn filtered_discography_guest_does_not_leak_sibling_edition() {
         command: None,
         client: None,
     };
+    let scoped = request().scoped(WriteScope::CurationOnly, InvalidationSet::NONE);
     rig.library
-        .write(request(), move |write| {
+        .write(scoped, move |write| {
             write.connection().execute(
                 "INSERT INTO curation_decision
                 (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
@@ -2812,7 +2827,11 @@ fn removing_last_guest_track_drops_release_from_unfiltered_discography() {
                 method: "test.retireGuest",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(
+                WriteScope::ItemsOnly,
+                InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+            ),
             move |write| {
                 let conn = write.connection();
                 conn.execute(
@@ -2962,7 +2981,8 @@ fn seed_track_items(
                 method,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 let rev = write.rev();
@@ -3312,7 +3332,11 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                 method: "test.retireShownEdition",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(
+                WriteScope::ItemsOnly,
+                InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+            ),
             move |write| {
                 write.connection().execute(
                     "UPDATE source_item SET retired_at_ms = 5000, rev = ?1
@@ -3382,7 +3406,11 @@ fn incremental_track_rename_updates_only_affected_list_columns() {
                 method: "test.retireAllArtistReleases",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(
+                WriteScope::ItemsOnly,
+                InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+            ),
             move |write| {
                 write.connection().execute(
                     "UPDATE source_item SET retired_at_ms = 6000, rev = ?1
@@ -3497,7 +3525,11 @@ fn retag_guest_track(
                 method: "test.retagGuestTrack",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(
+                WriteScope::ItemsOnly,
+                InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+            ),
             move |write| {
                 let conn = write.connection();
                 let rev = write.rev();
@@ -3710,7 +3742,8 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
                 method: "test.expandGroup",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 let dec_pid = crate::Id::new_v7(2000, [0x77; 10]);
                 write.connection().execute(
@@ -3839,7 +3872,8 @@ fn no_record_loose_tracks_sort_by_title_on_hub_and_replica() {
                 method: "test.seedLooseTracks",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 let conn = write.connection();
                 let rev = write.rev();
@@ -4193,7 +4227,8 @@ fn updated_at_revision_rises_on_merge() {
                 method: "test.merge",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 let conn = write.connection();
                 let r1: i64 = conn.query_row(
@@ -4297,7 +4332,8 @@ fn updated_at_revision_rises_on_expand_and_collapse() {
                 method: "test.expand",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 let conn = write.connection();
                 let group_key: i64 = conn.query_row(
@@ -4351,7 +4387,8 @@ fn updated_at_revision_rises_on_expand_and_collapse() {
                 method: "test.collapse",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 write.connection().execute(
                     "INSERT INTO curation_decision
@@ -4440,7 +4477,8 @@ fn updated_at_revision_rises_on_exclude_adjustment() {
                 method: "history.exclude",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             |write| {
                 let obs_id: i64 = write.connection().query_row(
                     "SELECT id FROM history_observation WHERE kind = 'stream_import' LIMIT 1",
@@ -4558,7 +4596,8 @@ fn sort_by_plays_counts_merged_recordings() {
                 method: "test.merge_recording",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 let conn = write.connection();
                 let r1: i64 = conn.query_row(
@@ -4620,7 +4659,8 @@ fn sort_by_plays_refuses_while_history_rebuild_pending() {
                 method: "test.rebuild_mark",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             |write| {
                 write.connection().execute(
                     "UPDATE library_meta SET history_rebuild_pending = 1 WHERE id = 1",
@@ -4724,7 +4764,8 @@ fn updated_at_revision_rises_on_resolver_move() {
                 method: "test.decide_group_move",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::CurationOnly, InvalidationSet::NONE),
             move |write| {
                 let conn = write.connection();
                 let rel_b_row: i64 = conn.query_row(
@@ -5317,7 +5358,8 @@ fn named_duplicate_resolves_to_the_listed_edition() {
                 method: "test.display",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute(
                     "UPDATE track SET listed = (public_uuid = ?2) WHERE public_uuid IN (?1, ?2)",

@@ -1,3 +1,4 @@
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use crate::testing::{CountingEntropy, FixedClock};
@@ -191,7 +192,8 @@ fn merge_recording(library: &LibraryStore, from: i64, into: i64) {
                 method: "test.mergeRecording",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute(
                     "INSERT OR REPLACE INTO entity_successor
@@ -212,7 +214,8 @@ fn unmerge_recording(library: &LibraryStore, row: i64) {
                 method: "test.unmergeRecording",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute(
                     "DELETE FROM entity_successor WHERE entity_id = ?1 AND kind = 'recording'",

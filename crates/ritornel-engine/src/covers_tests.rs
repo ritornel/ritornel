@@ -4,6 +4,7 @@
 //! read only while it is still the picture the scan recorded.
 
 use ritornel_contract::{Id, ListParams};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::WriteRequest;
 use crate::covers::{CoverError, Covers};
@@ -35,7 +36,8 @@ fn write(library: &Library, sql: &'static str) {
                 method: "test.write",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute_batch(sql)?;
                 Ok(String::new())

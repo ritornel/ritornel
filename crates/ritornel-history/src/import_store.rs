@@ -13,6 +13,7 @@
 //! match ([`ritornel_domain::scrobble`]) and otherwise stays unbound. A love
 //! is a `listener_rating` row naming such an item, with no album.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -1101,9 +1102,9 @@ impl crate::History<'_> {
                 method: "history.addAccount",
                 command: None,
                 client,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
-                write.mark_non_catalog();
                 let connection = write.connection();
                 if let Some(found) = find(connection, &service, &name)? {
                     return Ok(Id::from_bytes(found).to_string());
@@ -1283,10 +1284,10 @@ impl crate::History<'_> {
                 method: INGEST_METHOD,
                 command: None,
                 client,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             cancel,
             move |write| {
-                write.mark_non_catalog();
                 // Before the new records go in: what the library held is
                 // what is compared.
                 let found = if full {
@@ -1377,10 +1378,10 @@ impl crate::History<'_> {
                 method: LOVES_METHOD,
                 command: None,
                 client,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::RATINGS),
             cancel,
             move |write| {
-                write.mark_non_catalog();
                 let connection = write.connection();
                 let rows = rows_of(connection, account)?;
                 let (new, cleared) = love_changes(&loved_now(connection, account)?, &wanted);
@@ -1520,12 +1521,13 @@ impl crate::History<'_> {
                 method: MATCH_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(
+                WriteScope::NonCatalog,
+                InvalidationSet::STATS | InvalidationSet::RATINGS,
+            ),
             cancel,
-            move |write| {
-                write.mark_non_catalog();
-                Ok(serde_json::to_string(&match_in(write, scope)?)?)
-            },
+            move |write| Ok(serde_json::to_string(&match_in(write, scope)?)?),
         )?;
         Ok(serde_json::from_str(&written.result_json)?)
     }
@@ -1979,6 +1981,7 @@ pub fn match_subjects_in_write(
 
 #[cfg(test)]
 mod tests {
+    use ritornel_store::{InvalidationSet, WriteScope};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2018,8 +2021,10 @@ mod tests {
             Ok(())
         }));
 
+        let scoped =
+            req("test.seedCatalog").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         store
-            .write(req("test.seedCatalog"), |write| {
+            .write(scoped, |write| {
                 write.connection().execute_batch(
                     "INSERT INTO entity (id, kind, public_uuid, rev)
                      VALUES (100, 'artist', randomblob(16), 2),
@@ -2104,8 +2109,10 @@ mod tests {
         assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
 
         // Add replacement recording 107 + exclude old recording 104 for this scrobble subject.
+        let scoped =
+            req("test.moveTarget").scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         store
-            .write(req("test.moveTarget"), |write| {
+            .write(scoped, |write| {
                 let conn = write.connection();
                 conn.execute_batch(
                     "INSERT INTO entity (id, kind, public_uuid, rev)

@@ -131,7 +131,7 @@ fn changes(method: &str) -> Vec<LibraryChange> {
         CurationLookup::NAME,
         // What is synced to a device is no part of the library shown (except
         // `devices.set` when changing `logClock` re-derives plays; otherwise
-        // `change_sync_target` marks the write `nothing_shown`).
+        // the commit has no visible changes).
         #[cfg(feature = "portable-sync")]
         ritornel_engine::sync::SYNC_METHOD,
         methods::DevicesAddFolder::NAME,

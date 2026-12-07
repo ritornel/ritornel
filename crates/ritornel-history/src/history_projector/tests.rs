@@ -1,6 +1,7 @@
 //! A rebuild's command, its guard, its retries and what it mends, on
 //! invented scrobbles.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use ritornel_domain::history::PlayRule;
@@ -139,7 +140,8 @@ fn command(params: &[u8]) -> Command {
 /// Judges every play by `rule` again, as a write that changes what plays
 /// derive from does.
 fn judge_by(history: &History<'_>, rule: PlayRule) -> Result<(), Error> {
-    history.write(request("test.judge"), move |write| {
+    let scoped = request("test.judge").scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+    history.write(scoped, move |write| {
         derive_every_play_by(write, rule)?;
         Ok(String::new())
     })?;
@@ -235,8 +237,9 @@ fn rebuild_mends_links_gone_astray() {
                         || '/'
                         || (SELECT count(*) FROM play_event WHERE heard_album_id IS NOT NULL)";
     assert_eq!(one(&library, links), "Text(\"3/3\")");
+    let scoped = request("test.unlink").scoped(WriteScope::NonCatalog, InvalidationSet::STATS);
     library
-        .write(request("test.unlink"), |write| {
+        .write(scoped, |write| {
             write.connection().execute_batch(
                 "DELETE FROM play_event_artist WHERE id = (SELECT min(id) FROM play_event_artist);
                  UPDATE play_event SET heard_album_id = NULL, album_spelling = NULL
@@ -281,8 +284,9 @@ fn batch_leaves_plays_stored_since_its_snapshot() {
         .unwrap();
     // Two plays arrive after the snapshot, before its batch.
     scrobble(&library, PLAYS..PLAYS + 2);
+    let scoped = request("test.batch").scoped(WriteScope::NonCatalog, InvalidationSet::STATS);
     let written = History::new(&library)
-        .write(request("test.batch"), move |write| {
+        .write(scoped, move |write| {
             let changes = super::commit_batch(
                 write.connection(),
                 write.rev(),
@@ -314,8 +318,9 @@ fn rebuild_mends_names_heard_and_drops_those_unheard() {
     let library = rig();
     let names = "SELECT group_concat(name, '/') FROM (SELECT name FROM heard_artist ORDER BY id)";
     assert_eq!(one(&library, names), "Text(\"Calla Brandt\")");
+    let scoped = request("test.astray").scoped(WriteScope::NonCatalog, InvalidationSet::STATS);
     library
-        .write(request("test.astray"), |write| {
+        .write(scoped, |write| {
             write.connection().execute_batch(
                 "UPDATE heard_artist SET name = 'Someone Else';
                  UPDATE heard_album SET name = 'Elsewhere';
@@ -350,7 +355,10 @@ fn key_taken_during_rebuild_still_clears_its_mark() {
                         command: Some(command(params)),
                         ..request("history.rebuild")
                     };
-                    history.write(request, |_| Ok("taken".to_owned()))?;
+                    history.write(
+                        request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+                        |_| Ok("taken".to_owned()),
+                    )?;
                 }
                 Ok(())
             },

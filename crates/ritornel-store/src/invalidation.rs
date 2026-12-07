@@ -1,12 +1,8 @@
 //! Store-owned invalidation tracking for committed library writes.
 //!
-//! Writers can record which visible domains they touched via
-//! [`Write::touch`](crate::Write::touch). The resulting [`InvalidationSet`] is
-//! carried on [`Written`](crate::Written) and [`Committed`](crate::Committed)
-//! for callers and commit hooks; untagged writes default to
-//! [`InvalidationSet::ALL_VISIBLE`], and
-//! [`Write::changes_nothing_shown`](crate::Write::changes_nothing_shown)
-//! records [`InvalidationSet::NONE`].
+//! Every write declares its initial domains. [`Write::touch`](crate::Write::touch)
+//! adds domains discovered in the transaction. [`Written`](crate::Written)
+//! and [`Committed`](crate::Committed) carry the result.
 
 use std::ops::{BitOr, BitOrAssign};
 

@@ -6,6 +6,7 @@
 //! The fixtures are listens made up for the purpose, sent as the player
 //! would send them, against the invented album of the player's tests.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 mod external;
 
 use std::sync::Arc;
@@ -126,7 +127,8 @@ fn library() -> Library {
                 method: "test.unbind",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute_batch(&format!(
                     "DELETE FROM placement WHERE source_item_id = {loose_item};"
@@ -347,7 +349,13 @@ fn an_old_derived_zone_is_rebuilt_from_the_original_observation() {
     let mut listen = at.listen(1, 0, T0, 60_000);
     listen.zone = Some("Invented/Harbour".into());
     at.send(&listen, PlayRule::CURRENT);
-    at.library.write(WriteRequest { method: "test.previous_derivation", command: None, client: None }, |write| {
+    let scoped = WriteRequest {
+        method: "test.previous_derivation",
+        command: None,
+        client: None,
+    }
+    .scoped(WriteScope::NonCatalog, InvalidationSet::STATS);
+    at.library.write(scoped, |write| {
         write.connection().execute("UPDATE play_event SET grouper_version = 1, zone_name = 'Invented/Harbour', zone_basis = 'captured'", [])?;
         Ok(String::new())
     }).unwrap();
@@ -460,7 +468,8 @@ fn insert_legacy_listen(at: &Library, record: &ListenRecord) {
                 method: "test.legacy_listen",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
             move |write| {
                 let (endpoint, endpoint_uuid): (i64, [u8; 16]) = write.connection().query_row(
                     "SELECT id, public_uuid FROM history_endpoint
@@ -647,7 +656,8 @@ fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play_that_binds
                 method: "test.bind",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute(
                     "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
@@ -689,7 +699,8 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
                 method: "test.exclude",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
             move |write| {
                 let connection = write.connection();
                 connection.execute(
@@ -833,7 +844,8 @@ fn listen_sent_again_is_duplicate_whatever_order_its_record_keeps() {
                 method: "test.reorder",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
             |write| {
                 let connection = write.connection();
                 let record: String =
@@ -1616,7 +1628,8 @@ fn exclude_listen(at: &Library, key: Id) {
                 method: "test.exclude",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
             move |write| {
                 let connection = write.connection();
                 connection.execute(
@@ -2142,7 +2155,8 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
                 method: "test.zone_and_merge",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let connection = write.connection();
                 connection.execute(
@@ -2321,7 +2335,8 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
                 method: "test.orphan",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
             |write| {
                 write.connection().execute(
                     "DELETE FROM play_event_observation WHERE role = 'primary'",
@@ -2639,7 +2654,8 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
                 method: "test.rebind",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             |write| {
                 rebind(write)?;
                 Ok(String::new())
@@ -2657,7 +2673,8 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
                 method: "test.merge",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 conn.execute(
@@ -2709,7 +2726,8 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
                 method: "test.unmerge",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 let conn = write.connection();
                 conn.execute(
@@ -3035,7 +3053,8 @@ fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appe
                 method: "test.merge",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute(
                     "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
@@ -3084,7 +3103,8 @@ fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appe
                 method: "test.mergeApp",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
             move |write| {
                 write.connection().execute(
                     "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
@@ -3168,7 +3188,8 @@ fn pending_delivery_is_withdrawn_when_its_listen_is_corrected_or_unbound() {
                 method: "test.reset",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 write.connection().execute(
                     "UPDATE history_delivery
@@ -3311,7 +3332,8 @@ fn moving_an_echo_between_two_listens_keeps_both_plays_after_incremental_rederiv
                 method: "test.acceptedB",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 write.connection().execute(
                     "INSERT INTO history_delivery
@@ -3349,7 +3371,8 @@ fn moving_an_echo_between_two_listens_keeps_both_plays_after_incremental_rederiv
                 method: "test.acceptedA",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 write.connection().execute(
                     "INSERT INTO history_delivery
@@ -3692,7 +3715,8 @@ fn after_a_restore_the_import_finds_the_plays_the_service_took_and_only_those() 
                 method: "test.restore",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 ritornel_history::hold_sending(write.connection(), start)?;
                 Ok(String::new())
@@ -3765,7 +3789,8 @@ fn after_a_restore_a_play_whose_names_the_service_corrected_is_not_sent_again() 
                 method: "test.restore",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 ritornel_history::hold_sending(write.connection(), start)?;
                 Ok(String::new())
@@ -4203,7 +4228,8 @@ fn seed_metadata_claims(at: &Library) {
                 method: "test.claims",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::NONE),
             move |write| {
                 let c = write.connection();
                 for (source_item, title) in &tracks {
@@ -4445,7 +4471,8 @@ fn restore_reconciliation_covers_unplanned_listens_outbox_arrivals_interrupted_s
                 method: "test.backup",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 assert!(ritornel_history::hold_sending(
                     write.connection(),
@@ -4617,7 +4644,8 @@ fn restore_reconciliation_matches_unplanned_without_prior_plan_and_edited_never_
                 method: "test.backup",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
@@ -4815,7 +4843,8 @@ fn equal_second_distinct_listens_pair_echoes_one_to_one_without_duplicates() {
                 method: "test.backup",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
@@ -5094,7 +5123,8 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
                 method: "test.backup",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 assert!(ritornel_history::hold_sending(
                     write.connection(),
@@ -5229,7 +5259,8 @@ fn attempted_pending_delivery_is_still_sent_when_only_duration_changes() {
                 method: "test.duration",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
             |write| {
                 write.connection().execute(
                     "UPDATE play_event SET track_duration_ms = track_duration_ms + 1000",
@@ -5298,7 +5329,8 @@ fn restore_matching_maximizes_equal_second_pairs_when_one_pending_delivery_was_e
                 method: "test.backup",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
@@ -5368,7 +5400,8 @@ fn satellite_listen_arriving_after_release_hold_reconciles_without_duplicates() 
                 method: "test.backup",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 assert!(ritornel_history::hold_sending(
                     write.connection(),
@@ -5539,7 +5572,8 @@ fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
                 method: "test.exclude_dup",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 exclude(
                     write,
@@ -5563,7 +5597,8 @@ fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
                 method: "test.backup",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 ritornel_history::hold_sending(write.connection(), backup_at)?;
                 Ok(String::new())
@@ -5792,7 +5827,12 @@ fn zone_periods_an_older_build_took_are_answered_from_their_receipt() {
         client: None,
     };
     // An older build took two periods of the same span.
-    at.library.write(request(), |_| Ok("3".to_owned())).unwrap();
+    at.library
+        .write(
+            request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            |_| Ok("3".to_owned()),
+        )
+        .unwrap();
     let alike = |zone: &str| ZonePeriodRow {
         zone: zone.to_owned(),
         from_ms: Some(T0),
@@ -6262,7 +6302,8 @@ fn a_scrobble_never_answered_is_not_sent_again_past_the_window_or_while_held() {
                 method: "test.restore",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 ritornel_history::hold_sending(write.connection(), start + 2 * HOUR)?;
                 Ok(String::new())
@@ -6385,7 +6426,8 @@ fn hold(at: &Library, taken_at_ms: i64) {
                 method: "test.restore",
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 ritornel_history::hold_sending(write.connection(), taken_at_ms)?;
                 Ok(String::new())
@@ -6412,7 +6454,8 @@ fn restored_deliveries_wait_for_plays_to_rebuild() {
                     method: "test.pending",
                     command: None,
                     client: None,
-                },
+                }
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
                 move |write| {
                     write
                         .connection()
@@ -6472,7 +6515,8 @@ fn a_scrobble_to_be_sent_again_when_a_backup_was_taken_is_not_sent_by_the_librar
                         method: "test.mark",
                         command: None,
                         client: None,
-                    },
+                    }
+                    .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
                     |write| {
                         write.connection().execute(
                             "UPDATE history_delivery SET detail = ?1",

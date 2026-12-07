@@ -7,6 +7,7 @@
 
 use crate::Catalog;
 use crate::store::staged_listen;
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -1696,8 +1697,12 @@ impl Pipeline {
             .zip(&album)
             .map(|(item, track)| (*item, facts(&root.join(track.file))))
             .collect();
+        let scoped = request("test.facts").scoped(
+            WriteScope::ItemsOnly,
+            InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+        );
         library
-            .write(request("test.facts"), move |write| {
+            .write(scoped, move |write| {
                 for (item, facts) in &read {
                     write.connection().execute(
                         "UPDATE source_item SET size_bytes = ?1, mtime_ms = ?2 WHERE id = ?3",

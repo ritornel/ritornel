@@ -1,6 +1,7 @@
 //! The records of runs: what is written down before a device is asked for
 //! anything, and what after.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use ritornel_contract::{
@@ -893,8 +894,9 @@ fn sync_music_aggregates_duplicate_live_objects_by_canonical_appearance() {
     assert_eq!((target_before.tracks, target_before.albums), (2, 1));
 
     // Point the second track at the first via entity_successor.
+    let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
     at.library
-        .write(request(), |write| {
+        .write(scoped, |write| {
             let mut ids = write
                 .connection()
                 .prepare("SELECT id FROM track ORDER BY id LIMIT 2")?;
@@ -1549,6 +1551,7 @@ fn record_sync_unmanaged_with_duplicate_names_is_idempotent() {
 
 mod sync_preview {
     use super::*;
+    use ritornel_store::{InvalidationSet, WriteScope};
 
     fn seed_live_object(at: &Rig) -> i64 {
         at.frozen(1, 1, true);
@@ -1909,8 +1912,9 @@ mod sync_preview {
         // If `choose_sync` fails on a DB write after reserving `target`, the
         // target reservation is released so a subsequent replan immediately
         // restores a consumable preview.
+        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
         at.library
-            .write(request(), |write| {
+            .write(scoped, |write| {
                 write.connection().execute_batch(
                     "CREATE TEMP TRIGGER fail_skip_write
                      BEFORE INSERT ON device_skip_choice

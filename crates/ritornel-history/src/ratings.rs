@@ -4,6 +4,7 @@
 //! is said here names a recording, and what a service reports names a
 //! source item and reaches a recording through its current assignment.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::OptionalExtension;
 
 pub use ritornel_store::ratings::Said;
@@ -30,8 +31,8 @@ impl crate::History<'_> {
             return Err(Error::Invalid("a rating is 0 to 100"));
         }
         let (actor, session) = request.actor();
-        self.write(request, move |write| {
-            write.mark_non_catalog();
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::RATINGS);
+        self.write(scoped, move |write| {
             let connection = write.connection();
             let found: Option<(i64, i64, [u8; 16])> = connection
                 .query_row(

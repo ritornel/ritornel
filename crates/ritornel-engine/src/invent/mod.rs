@@ -17,6 +17,7 @@
 //! records added, titles and years changed, covers replaced. It stands in
 //! for a scan running while someone scrolls.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 mod art;
 mod plays;
 mod showcase;
@@ -1361,7 +1362,11 @@ pub fn seed(
                 .map(|(_, album, _)| album.versions.len())
                 .sum::<usize>();
             let (artists, rows) = (Arc::clone(&artists), Arc::clone(&rows));
-            let written = library.write(request("invent.seed"), move |write| {
+            let scoped = request("invent.seed").scoped(
+                WriteScope::Arbitrary,
+                InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+            );
+            let written = library.write(scoped, move |write| {
                 let mut held = rows.lock().unwrap_or_else(PoisonError::into_inner);
                 if held.is_none() {
                     *held = Some(Rows::start(write, seed, now_ms)?);
@@ -1538,7 +1543,11 @@ impl Churn {
                 .collect();
             let painted = paint(&self.root, &batch)?;
             let artists = Arc::clone(&self.artists);
-            library.write(request("invent.churn"), move |write| {
+            let scoped = request("invent.churn").scoped(
+                WriteScope::Arbitrary,
+                InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+            );
+            library.write(scoped, move |write| {
                 let mut held = rows.lock().unwrap_or_else(PoisonError::into_inner);
                 if held.is_none() {
                     *held = Some(Rows::start(write, seed, now_ms)?);
@@ -1574,7 +1583,9 @@ impl Churn {
                 }
             }
             let changed = changes.len();
-            library.write(request("invent.churn"), move |write| {
+            let scoped =
+                request("invent.churn").scoped(WriteScope::Arbitrary, InvalidationSet::METADATA);
+            library.write(scoped, move |write| {
                 let connection = write.connection();
                 for (release, appearances, title, year) in &changes {
                     connection.execute(
@@ -1615,7 +1626,9 @@ impl Churn {
             bytes: jpeg.len() as u64,
         };
         let path = format!("{dir}/1-01 Cover.flac");
-        library.write(request("invent.churn"), move |write| {
+        let scoped =
+            request("invent.churn").scoped(WriteScope::Arbitrary, InvalidationSet::METADATA);
+        library.write(scoped, move |write| {
             let mut held = rows.lock().unwrap_or_else(PoisonError::into_inner);
             if held.is_none() {
                 *held = Some(Rows::start(write, seed, now_ms)?);
@@ -1678,7 +1691,11 @@ impl Churn {
         let Some(into_appearance) = into_appearances.first().copied() else {
             return Ok(Churned::Merged);
         };
-        library.write(request("invent.churn"), move |write| {
+        let scoped = request("invent.churn").scoped(
+            WriteScope::Arbitrary,
+            InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+        );
+        library.write(scoped, move |write| {
             let connection = write.connection();
             let rev = write.rev();
             connection.execute(

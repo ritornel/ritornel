@@ -1,6 +1,7 @@
 //! Shared invented album fixture and library catalog writer for tests across crates.
 
 use ritornel_store::{Error, Id, LibraryStore, WriteRequest};
+use ritornel_store::{InvalidationSet, WriteScope};
 
 /// A track of the invented album: its title, its length and its file.
 #[derive(Debug)]
@@ -56,7 +57,8 @@ pub fn try_catalog(
         command: None,
         client: None,
     };
-    let written = library.write(request, move |write| {
+    let scoped = request.scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+    let written = library.write(scoped, move |write| {
         let (connection, rev) = (write.connection(), write.rev());
         let new = || write.new_id().map(|id| id.as_bytes().to_vec());
         connection.execute(

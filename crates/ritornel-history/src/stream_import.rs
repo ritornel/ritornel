@@ -3,6 +3,7 @@
 //! new and records the run; and undoing it. See "Spotify streams" in
 //! docs/internals/history.md.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ritornel_contract::{HardwareKind, ImportReport, Platform, PlayedVia, SpotifyStream};
@@ -628,8 +629,8 @@ impl crate::History<'_> {
         // again is answered with, and not in it.
         let (sent, report_of) = std::sync::mpsc::sync_channel(1);
         let session = request.client.map(|client| client.session);
-        let written = self.write_guarded(request, cancel, move |write| {
-            write.mark_non_catalog();
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let written = self.write_guarded(scoped, cancel, move |write| {
             if let Some(stored) = stored_run(write.connection(), run)? {
                 return Ok(serde_json::to_string(&stored)?);
             }
@@ -693,8 +694,8 @@ impl crate::History<'_> {
         if !stored.in_force {
             return Ok(stored);
         }
-        let written = self.write_guarded(request, cancel, move |write| {
-            write.mark_non_catalog();
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let written = self.write_guarded(scoped, cancel, move |write| {
             let connection = write.connection();
             let (row, state): (i64, String) = connection.query_row(
                 "SELECT id, state FROM import_run WHERE public_uuid = ?1",

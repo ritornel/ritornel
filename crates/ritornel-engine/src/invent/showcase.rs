@@ -11,6 +11,7 @@
 //! real is chance. It is written as [`seed`](super::seed) writes, through
 //! [`ritornel_store::LibraryStore::write`], and its covers are painted the same way.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::path::Path;
 
 use super::{
@@ -358,7 +359,11 @@ pub fn seed_showcase(
         invented.covers += 1;
         invented.cover_bytes += painted.bytes;
     }
-    let written = library.write(request("invent.showcase"), move |write| {
+    let scoped = request("invent.showcase").scoped(
+        WriteScope::Arbitrary,
+        InvalidationSet::MEMBERSHIP | InvalidationSet::METADATA,
+    );
+    let written = library.write(scoped, move |write| {
         // Keys and IDs of their own, apart from any drawn library's.
         let mut rows = Rows::start(write, 0x5ca1_ab1e, now_ms)?;
         let mut statements = Statements::new(write.connection())?;

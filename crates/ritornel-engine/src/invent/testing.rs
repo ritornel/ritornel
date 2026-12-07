@@ -1,5 +1,6 @@
 //! An invented library in memory, for the engine's tests.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::sync::Arc;
 
 use super::{Invented, Plan};
@@ -73,9 +74,12 @@ pub(crate) fn tamper(store: &LibraryStore, sql: &str) {
         client: None,
     };
     store
-        .write(request, move |write| {
-            write.connection().execute_batch(&sql)?;
-            Ok(String::new())
-        })
+        .write(
+            request.scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE),
+            move |write| {
+                write.connection().execute_batch(&sql)?;
+                Ok(String::new())
+            },
+        )
         .unwrap();
 }

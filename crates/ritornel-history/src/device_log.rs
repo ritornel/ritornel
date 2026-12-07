@@ -12,6 +12,7 @@
 //! observations so pre-existing lines (including an unterminated trailing
 //! line) can never leak in as plays of files written afterward.
 
+use ritornel_store::{InvalidationSet, WriteScope};
 use std::collections::{BTreeSet, HashSet};
 
 use ritornel_contract::{DeviceDelivery, DeviceDeliveryCount, DevicePlay, DevicePlayCounts};
@@ -1095,7 +1096,8 @@ impl crate::History<'_> {
                 method: INGEST_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 let mut before = None;
                 let mut all = Vec::new();
@@ -1147,7 +1149,8 @@ impl crate::History<'_> {
                 method: INGEST_METHOD,
                 command: None,
                 client: None,
-            },
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             move |write| {
                 to_ingest.store_baseline(write)?;
                 Ok(String::new())

@@ -152,7 +152,25 @@ pub struct WriteRequest {
     pub client: Option<Client>,
 }
 
+/// A request with the catalog inputs and visible domains its transaction can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopedWriteRequest {
+    origin: WriteRequest,
+    scope: WriteScope,
+    touched: InvalidationSet,
+}
+
 impl WriteRequest {
+    /// Declares the resolver inputs and initial visible changes for a library write.
+    /// A transaction can add domains with [`Write::touch`] as it discovers changes.
+    pub fn scoped(self, scope: WriteScope, touched: InvalidationSet) -> ScopedWriteRequest {
+        ScopedWriteRequest {
+            origin: self,
+            scope,
+            touched,
+        }
+    }
+
     /// Who a row this write makes is attributed to, as its `actor_kind` and
     /// `actor_session_uuid` hold it: the client's kind and session, or a
     /// person with no session when there is no client.
@@ -180,9 +198,7 @@ pub struct Written {
     /// Whether this is the stored result of a command that had already
     /// been carried out. Nothing was written this time.
     pub replayed: bool,
-    /// Library domains touched by this write (`InvalidationSet::NONE` on replay
-    /// or when nothing shown changed; defaults to `InvalidationSet::ALL_VISIBLE`
-    /// when a write does not declare specific domains).
+    /// Library domains touched by this write, empty on replay.
     pub touched: InvalidationSet,
 }
 
@@ -428,11 +444,16 @@ pub struct CatalogProjectionCommit<T> {
     pub delta: Option<CatalogDurableDelta>,
 }
 
+/// Catalog inputs the resident resolver must reread after a write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriteScope {
+pub enum WriteScope {
+    /// Any resolver input or projection may change.
     Arbitrary,
+    /// Only curation decisions may change.
     CurationOnly,
+    /// Only file items and their revisions may change.
     ItemsOnly,
+    /// No resolver input or projection changes.
     NonCatalog,
 }
 
@@ -470,20 +491,13 @@ pub struct Write<'a> {
     rev: i64,
     now_ms: i64,
     entropy: &'a dyn Entropy,
-    /// Set when the write says it changed nothing shown.
-    nothing_shown: Cell<bool>,
-    /// Domains explicitly marked via [`Write::touch`]; `None` means untagged
-    /// (fails safe to [`InvalidationSet::ALL_VISIBLE`] unless `nothing_shown`
-    /// is set).
-    touched: Cell<Option<InvalidationSet>>,
+    touched: Cell<InvalidationSet>,
     /// Set when durable catalog inputs changed (`library_meta.catalog_revision`).
     catalog_changed: Cell<bool>,
     /// Set when projected catalog tables changed (`library_meta.projected_catalog_revision`).
     projected_catalog_changed: Cell<bool>,
     /// Set when catalog or identity inputs to history derivation changed.
     history_input_changed: Cell<bool>,
-    /// Narrow mutation scope so `ResolverTask` can skip full-table sync scans.
-    scope: Cell<WriteScope>,
 }
 
 impl fmt::Debug for Write<'_> {
@@ -518,25 +532,14 @@ impl Write<'_> {
         self.now_ms
     }
 
-    /// Says that the write changed nothing shown: records
-    /// [`InvalidationSet::NONE`] so no visible change event is emitted.
-    pub fn changes_nothing_shown(&self) {
-        self.nothing_shown.set(true);
-    }
-
     /// Marks `domains` as touched by this write.
     pub fn touch(&self, domains: InvalidationSet) {
-        let current = self.touched.get().unwrap_or(InvalidationSet::NONE);
-        self.touched.set(Some(current | domains));
+        self.touched.set(self.touched.get() | domains);
     }
 
     /// The resolved domains touched by this write.
     pub fn touched(&self) -> InvalidationSet {
-        if self.nothing_shown.get() {
-            InvalidationSet::NONE
-        } else {
-            self.touched.get().unwrap_or(InvalidationSet::ALL_VISIBLE)
-        }
+        self.touched.get()
     }
 
     /// Marks that this write changed durable inputs to catalog projection
@@ -563,21 +566,6 @@ impl Write<'_> {
     /// inside this write's transaction.
     pub fn stored_receipt(&self, command: &Command) -> Result<Option<Written>, Error> {
         stored_receipt(self.connection, command)
-    }
-
-    /// Declares that this write only mutates `curation_decision`.
-    pub fn mark_curation_only(&self) {
-        self.scope.set(WriteScope::CurationOnly);
-    }
-
-    /// Declares that this write only mutates file `source_item` / revision tables.
-    pub fn mark_items_only(&self) {
-        self.scope.set(WriteScope::ItemsOnly);
-    }
-
-    /// Declares that this write mutates no catalog inputs or projections.
-    pub fn mark_non_catalog(&self) {
-        self.scope.set(WriteScope::NonCatalog);
     }
 }
 
@@ -772,7 +760,8 @@ impl LibraryStore {
                         now_ms,
                     ),
                 )?;
-                let (written, _, _, _, _) =
+                let request = request.scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE);
+                let (written, _, _) =
                     write_in(tx.conn, hub, &request, now_ms, &*entropy, None, |write| {
                         first_rows(write, hub_row)?;
                         Ok(receipt(&LibraryMeta {
@@ -905,7 +894,20 @@ impl LibraryStore {
     /// [`Error::CommandMismatch`]. Any other command is refused with
     /// [`Error::LibraryExists`]. Nothing is written in any of the three.
     pub fn created_by(&self, request: WriteRequest) -> Result<Written, Error> {
-        self.write(request, |_| Err(Error::LibraryExists))
+        self.write(
+            request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            |_| Err(Error::LibraryExists),
+        )
+    }
+
+    /// Reports whether arbitrary writes, file item writes, or curation writes
+    /// committed after `since`.
+    pub fn write_revs_since(&self, since: i64) -> (bool, bool, bool) {
+        (
+            self.write_revs.arbitrary.load(Ordering::Acquire) > since,
+            self.write_revs.items.load(Ordering::Acquire) > since,
+            self.write_revs.curation.load(Ordering::Acquire) > since,
+        )
     }
 
     /// Changes the library: the only way there is.
@@ -921,17 +923,7 @@ impl LibraryStore {
     /// same ID with the same fingerprint returns the stored result, and
     /// with another fingerprint is [`Error::CommandMismatch`]. `work` runs
     /// in neither case.
-    /// Reports whether arbitrary writes, file item writes, or curation writes
-    /// committed after `since`.
-    pub fn write_revs_since(&self, since: i64) -> (bool, bool, bool) {
-        (
-            self.write_revs.arbitrary.load(Ordering::Acquire) > since,
-            self.write_revs.items.load(Ordering::Acquire) > since,
-            self.write_revs.curation.load(Ordering::Acquire) > since,
-        )
-    }
-
-    pub fn write<F>(&self, request: WriteRequest, work: F) -> Result<Written, Error>
+    pub fn write<F>(&self, request: ScopedWriteRequest, work: F) -> Result<Written, Error>
     where
         F: FnOnce(&Write<'_>) -> Result<String, Error> + Send + 'static,
     {
@@ -942,7 +934,7 @@ impl LibraryStore {
     /// again inside `BEGIN IMMEDIATE` before any mutation or revision bump.
     pub fn write_guarded<F>(
         &self,
-        request: WriteRequest,
+        request: ScopedWriteRequest,
         cancel: Option<crate::JobCancel>,
         work: F,
     ) -> Result<Written, Error>
@@ -963,7 +955,7 @@ impl LibraryStore {
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
-            let (written, shown, scope, projected_catalog_revision, pending_portrait) = write_in(
+            let (written, projected_catalog_revision, pending_portrait) = write_in(
                 tx.conn,
                 hub,
                 &request,
@@ -976,7 +968,7 @@ impl LibraryStore {
             // snapshot observes `written.revision` is guaranteed to observe the
             // matching `write_revs` watermark after pinning its snapshot.
             if !written.replayed {
-                write_revs.record(scope, written.revision);
+                write_revs.record(request.scope, written.revision);
             }
             tx.commit()?;
             if !written.replayed && pending_portrait != 0 {
@@ -996,8 +988,8 @@ impl LibraryStore {
                         revision: written.revision,
                         catalog_revision: written.catalog_revision,
                         projected_catalog_revision,
-                        method: request.method,
-                        shown,
+                        method: request.origin.method,
+                        shown: !written.touched.is_empty(),
                         touched: written.touched,
                     },
                 );
@@ -1118,9 +1110,7 @@ impl LibraryStore {
                     rev,
                     now_ms,
                     entropy: &*entropy,
-                    nothing_shown: false,
-                    touched: Some(delta.touched),
-                    scope: WriteScope::NonCatalog,
+                    touched: delta.touched,
                     changed: !delta.history.is_empty(),
                 },
                 on_history_input_change.as_ref(),
@@ -1182,9 +1172,8 @@ impl LibraryStore {
         request: WriteRequest,
         if_no_receipt: Option<Command>,
     ) -> Result<(), Error> {
-        let written = self.write(request, move |write| {
-            write.mark_non_catalog();
-            write.changes_nothing_shown();
+        let scoped = request.scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        let written = self.write(scoped, move |write| {
             if let Some(command) = &if_no_receipt
                 && write.stored_receipt(command)?.is_some()
             {
@@ -1294,12 +1283,10 @@ impl LibraryStore {
                     rev,
                     now_ms: clock.now_ms(),
                     entropy: &*entropy,
-                    nothing_shown: Cell::new(false),
-                    touched: Cell::new(None),
+                    touched: Cell::new(InvalidationSet::NONE),
                     catalog_changed: Cell::new(false),
                     projected_catalog_changed: Cell::new(false),
                     history_input_changed: Cell::new(false),
-                    scope: Cell::new(WriteScope::NonCatalog),
                 };
                 work(&write)
             };
@@ -1837,9 +1824,7 @@ struct HistoryHookWrite<'a> {
     rev: i64,
     now_ms: i64,
     entropy: &'a dyn Entropy,
-    nothing_shown: bool,
-    touched: Option<InvalidationSet>,
-    scope: WriteScope,
+    touched: InvalidationSet,
     changed: bool,
 }
 
@@ -1865,72 +1850,53 @@ fn flush_history_input(
                 rev: meta.rev,
                 now_ms: meta.now_ms,
                 entropy: meta.entropy,
-                nothing_shown: Cell::new(meta.nothing_shown),
                 touched: Cell::new(meta.touched),
                 catalog_changed: Cell::new(false),
                 projected_catalog_changed: Cell::new(false),
                 history_input_changed: Cell::new(true),
-                scope: Cell::new(meta.scope),
             };
             hook(&write, inputs)?;
             meta.touched = write.touched.get();
-            meta.nothing_shown = write.nothing_shown.get();
         }
     }
-    Ok(if meta.nothing_shown {
-        InvalidationSet::NONE
-    } else {
-        meta.touched.unwrap_or(InvalidationSet::ALL_VISIBLE)
-    })
+    Ok(meta.touched)
 }
 
 fn write_in(
     connection: &mut Connection,
     hub: Id,
-    request: &WriteRequest,
+    request: &ScopedWriteRequest,
     now_ms: i64,
     entropy: &dyn Entropy,
     on_history_input_change: Option<&HistoryInputHook>,
     work: impl FnOnce(&Write<'_>) -> Result<String, Error>,
-) -> Result<(Written, bool, WriteScope, i64, u64), Error> {
-    if let Some(command) = &request.command
+) -> Result<(Written, i64, u64), Error> {
+    if let Some(command) = &request.origin.command
         && let Some(written) = stored_receipt(connection, command)?
     {
-        return Ok((written, false, WriteScope::NonCatalog, 0, 0));
+        return Ok((written, 0, 0));
     }
 
     let (rev, mut catalog_revision, mut projected_catalog_revision) =
         take_revision(connection, hub)?;
-    let (
-        result_json,
-        nothing_shown,
-        touched,
-        catalog_changed,
-        projected_catalog_changed,
-        changed,
-        scope,
-    ) = {
+    let (result_json, touched, catalog_changed, projected_catalog_changed, changed) = {
         let write = Write {
             connection,
             rev,
             now_ms,
             entropy,
-            nothing_shown: Cell::new(false),
-            touched: Cell::new(None),
+            touched: Cell::new(request.touched),
             catalog_changed: Cell::new(false),
             projected_catalog_changed: Cell::new(false),
             history_input_changed: Cell::new(false),
-            scope: Cell::new(WriteScope::Arbitrary),
         };
         let result_json = work(&write)?;
         (
             result_json,
-            write.nothing_shown.get(),
             write.touched.get(),
             write.catalog_changed.get(),
             write.projected_catalog_changed.get(),
             write.history_input_changed.get(),
-            write.scope.get(),
         )
     };
     let was_synced = projected_catalog_revision == catalog_revision;
@@ -1954,22 +1920,19 @@ fn write_in(
             rev,
             now_ms,
             entropy,
-            nothing_shown,
             touched,
-            scope,
             changed,
         },
         on_history_input_change,
         None,
     )?;
-    let shown = !touched.is_empty();
 
     record_revision(
         connection,
         rev,
         catalog_revision,
         now_ms,
-        request,
+        &request.origin,
         &result_json,
     )?;
     Ok((
@@ -1980,8 +1943,6 @@ fn write_in(
             replayed: false,
             touched,
         },
-        shown,
-        scope,
         projected_catalog_revision,
         if projected_catalog_changed && !was_synced {
             rev as u64
@@ -2109,6 +2070,10 @@ mod tests {
                 kind: SubjectKind::Person,
             }),
         }
+    }
+
+    fn setting_request(command: Option<Command>) -> ScopedWriteRequest {
+        request("test.write", command).scoped(WriteScope::NonCatalog, InvalidationSet::NONE)
     }
 
     fn creation() -> WriteRequest {
@@ -2363,10 +2328,7 @@ mod tests {
 
         clock.set(T0 + 1_000);
         let written = store
-            .write(
-                request("test.write", Some(command(0xc1, "a"))),
-                set("first"),
-            )
+            .write(setting_request(Some(command(0xc1, "a"))), set("first"))
             .unwrap();
         assert_eq!(
             written,
@@ -2375,7 +2337,7 @@ mod tests {
                 catalog_revision: 0,
                 result_json: "set first at 2".to_owned(),
                 replayed: false,
-                touched: InvalidationSet::ALL_VISIBLE,
+                touched: InvalidationSet::NONE,
             }
         );
         assert_eq!(settings(&store), ["first|2"]);
@@ -2416,7 +2378,12 @@ mod tests {
             command: None,
             client: None,
         };
-        let written = store.write(ingest, set("heard")).unwrap();
+        let written = store
+            .write(
+                ingest.scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE),
+                set("heard"),
+            )
+            .unwrap();
         assert_eq!((written.revision, written.replayed), (2, false));
         assert_eq!(settings(&store), ["heard|2"]);
         assert_eq!(
@@ -2436,16 +2403,14 @@ mod tests {
         let clock = Arc::new(FixedClock::at(T0));
         let store = in_memory(&clock);
         let first = store
-            .write(
-                request("test.write", Some(command(0xc1, "a"))),
-                set("first"),
-            )
+            .write(setting_request(Some(command(0xc1, "a"))), set("first"))
             .unwrap();
         let before = (bookkeeping(&store), settings(&store));
 
         clock.set(T0 + 60_000);
+        let scoped = setting_request(Some(command(0xc1, "a")));
         let again = store
-            .write(request("test.write", Some(command(0xc1, "a"))), |_| {
+            .write(scoped, |_| {
                 panic!("a command that was carried out is not carried out again")
             })
             .unwrap();
@@ -2464,17 +2429,11 @@ mod tests {
     fn a_command_id_used_again_with_other_params_is_refused_and_writes_nothing() {
         let store = in_memory(&Arc::new(FixedClock::at(T0)));
         store
-            .write(
-                request("test.write", Some(command(0xc1, "a"))),
-                set("first"),
-            )
+            .write(setting_request(Some(command(0xc1, "a"))), set("first"))
             .unwrap();
         let before = (bookkeeping(&store), settings(&store));
 
-        let refused = store.write(
-            request("test.write", Some(command(0xc1, "b"))),
-            set("second"),
-        );
+        let refused = store.write(setting_request(Some(command(0xc1, "b"))), set("second"));
         assert!(
             matches!(refused, Err(Error::CommandMismatch { command }) if command == id(0xc1)),
             "{refused:?}"
@@ -2487,7 +2446,7 @@ mod tests {
         let store = in_memory(&Arc::new(FixedClock::at(T0)));
         let first = command(0xc1, "a");
         store
-            .write(request("test.write", Some(first)), set("first"))
+            .write(setting_request(Some(first)), set("first"))
             .unwrap();
         store
             .writer
@@ -2501,7 +2460,7 @@ mod tests {
         assert_eq!(store.command_result(first.id).unwrap(), None);
         let before = bookkeeping(&store);
         assert!(matches!(
-            store.write(request("test.write", Some(first)), set("second")),
+            store.write(setting_request(Some(first)), set("second")),
             Err(Error::Invalid("command result has been pruned"))
         ));
         assert!(matches!(
@@ -2536,7 +2495,8 @@ mod tests {
 
         // It fails after its rows are in, as a crash before the commit
         // would leave it.
-        let failed = store.write(request("test.write", Some(command(0xc1, "a"))), |write| {
+        let scoped = setting_request(Some(command(0xc1, "a")));
+        let failed = store.write(scoped, |write| {
             set("half done")(write)?;
             write.connection().execute(
                 "INSERT INTO library_setting (key, value_json, rev) VALUES ('half done', '2', ?1)",
@@ -2551,7 +2511,7 @@ mod tests {
         // simply carrying it out, and it gets the revision the failure
         // did not use up.
         let written = store
-            .write(request("test.write", Some(command(0xc1, "a"))), set("done"))
+            .write(setting_request(Some(command(0xc1, "a"))), set("done"))
             .unwrap();
         assert_eq!((written.revision, written.replayed), (2, false));
         assert_eq!(settings(&store), ["done|2"]);
@@ -2566,7 +2526,16 @@ mod tests {
                 command: None,
                 client: None,
             };
-            assert_eq!(store.write(none, set(key)).unwrap().revision, expected);
+            assert_eq!(
+                store
+                    .write(
+                        none.scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+                        set(key)
+                    )
+                    .unwrap()
+                    .revision,
+                expected
+            );
         }
         let (revision, log, _) = bookkeeping(&store);
         assert_eq!(revision, 4);
@@ -2597,7 +2566,7 @@ mod tests {
         let before = (bookkeeping(&store), settings(&store));
 
         tamper(&store, "UPDATE library_meta SET hub_server_id = NULL");
-        let refused = store.write(request("test.write", None), set("after a release"));
+        let refused = store.write(setting_request(None), set("after a release"));
         assert!(
             matches!(refused, Err(Error::NotTheHub { hub: None, .. })),
             "{refused:?}"
@@ -2609,7 +2578,7 @@ mod tests {
              VALUES (x'22222222222222222222222222222222', 'attic', 0, 1);
              UPDATE library_meta SET hub_server_id = 2",
         );
-        let refused = store.write(request("test.write", None), set("after an adopt"));
+        let refused = store.write(setting_request(None), set("after an adopt"));
         let Err(Error::NotTheHub {
             library_id,
             hub,
@@ -2681,9 +2650,7 @@ mod tests {
         let (store, _) = create_on_disk(&path).unwrap();
         assert_eq!(store.migrations_applied(), crate::migrate::LIBRARY.len());
         let created = store.meta().unwrap();
-        store
-            .write(request("test.write", None), set("kept"))
-            .unwrap();
+        store.write(setting_request(None), set("kept")).unwrap();
         store.close().unwrap();
         assert!(!dir.path().join("library.db-wal").exists());
 
@@ -2699,9 +2666,7 @@ mod tests {
             }
         );
         // And it is still this server's to write.
-        let written = store
-            .write(request("test.write", None), set("more"))
-            .unwrap();
+        let written = store.write(setting_request(None), set("more")).unwrap();
         assert_eq!(written.revision, 3);
         assert_eq!(settings(&store), ["kept|2", "more|3"]);
     }
@@ -2928,10 +2893,11 @@ mod tests {
                 sink.lock().unwrap().push(committed);
             }));
 
-            let req = request("test.touch", Some(command(0xd1, "x")));
+            let req = request("test.touch", Some(command(0xd1, "x")))
+                .scoped(WriteScope::NonCatalog, InvalidationSet::METADATA);
             let written = store
                 .write(req, |write| {
-                    write.touch(InvalidationSet::METADATA | InvalidationSet::RATINGS);
+                    write.touch(InvalidationSet::RATINGS);
                     set("touched")(write)
                 })
                 .unwrap();
@@ -2957,19 +2923,20 @@ mod tests {
             assert_eq!(replay.touched, InvalidationSet::NONE);
             assert_eq!(observed.lock().unwrap().len(), 1);
 
-            // An untagged write defaults safely to ALL_VISIBLE.
-            let untagged = store
-                .write(request("test.untagged", None), set("default"))
+            // A caller can explicitly invalidate every visible domain.
+            let broad = store
+                .write(
+                    request("test.broad", None)
+                        .scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE),
+                    set("all"),
+                )
                 .unwrap();
-            assert_eq!(untagged.touched, InvalidationSet::ALL_VISIBLE);
+            assert_eq!(broad.touched, InvalidationSet::ALL_VISIBLE);
 
-            // A write marked nothing-shown reports NONE and shown = false.
-            let silent = store
-                .write(request("test.silent", None), |write| {
-                    write.changes_nothing_shown();
-                    set("quiet")(write)
-                })
-                .unwrap();
+            // An empty declaration reports shown = false.
+            let scoped =
+                request("test.silent", None).scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+            let silent = store.write(scoped, set("quiet")).unwrap();
             assert_eq!(silent.touched, InvalidationSet::NONE);
             assert_eq!(
                 observed.lock().unwrap().last(),
@@ -2989,8 +2956,10 @@ mod tests {
             let store = in_memory(&Arc::new(FixedClock::at(T0)));
             store.on_commit(Arc::new(|_| panic!("simulated commit hook panic")));
 
+            let scoped =
+                request("test.no_cmd", None).scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
             let written = store
-                .write(request("test.no_cmd", None), |write| {
+                .write(scoped, |write| {
                     write.touch(InvalidationSet::STATS);
                     set("durable")(write)
                 })
@@ -3008,13 +2977,23 @@ mod tests {
             store.on_commit(Arc::new(|_| panic!("simulated commit hook panic")));
 
             let req = request("test.with_cmd", Some(command(0xd4, "cmd")));
-            let written = store.write(req, set("durable-cmd")).unwrap();
+            let written = store
+                .write(
+                    req.scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE),
+                    set("durable-cmd"),
+                )
+                .unwrap();
             assert_eq!(written.revision, 2);
             assert!(!written.replayed);
             assert_eq!(settings(&store), ["durable-cmd|2"]);
 
             // Retrying the same command replays its receipt without re-running work.
-            let replay = store.write(req, |_| unreachable!()).unwrap();
+            let replay = store
+                .write(
+                    req.scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE),
+                    |_| unreachable!(),
+                )
+                .unwrap();
             assert!(replay.replayed);
             assert_eq!(replay.revision, 2);
             assert_eq!(replay.result_json, written.result_json);
@@ -3031,7 +3010,9 @@ mod tests {
             }));
             let before = (bookkeeping(&store), settings(&store));
 
-            let panicked = store.write(request("test.panic", Some(command(0xd2, "p"))), |write| {
+            let scoped = request("test.panic", Some(command(0xd2, "p")))
+                .scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+            let panicked = store.write(scoped, |write| {
                 write.touch(InvalidationSet::MEMBERSHIP);
                 set("aborted")(write)?;
                 panic!("simulated library write panic");
@@ -3043,7 +3024,8 @@ mod tests {
             // Subsequent writes proceed at the unused revision 2.
             let next = store
                 .write(
-                    request("test.after", Some(command(0xd3, "ok"))),
+                    request("test.after", Some(command(0xd3, "ok")))
+                        .scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE),
                     set("kept"),
                 )
                 .unwrap();
@@ -3083,8 +3065,10 @@ mod tests {
             assert_eq!(history_rev(), 0);
 
             // An unrelated write does not advance `history_input_revision` or invoke the hook.
+            let scoped =
+                request("test.plain", None).scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
             let plain = store
-                .write(request("test.plain", None), |write| {
+                .write(scoped, |write| {
                     write.touch(InvalidationSet::RATINGS);
                     set("plain")(write)
                 })
@@ -3107,8 +3091,10 @@ mod tests {
 
             // A write that marks history inputs advances `history_input_revision`, runs the
             // hook inside the transaction, and merges any domains the hook touches.
+            let scoped =
+                request("test.catalog", None).scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
             let changed = store
-                .write(request("test.catalog", None), |write| {
+                .write(scoped, |write| {
                     write.touch(InvalidationSet::METADATA);
                     write.history_input_changed.set(true);
                     set("catalog")(write)
@@ -3124,7 +3110,9 @@ mod tests {
 
             // If the hook fails, the whole write rolls back cleanly.
             store.on_history_input_change(Arc::new(|_, _| Err(Error::Invalid("hook failed"))));
-            let failed = store.write(request("test.fail", None), |write| {
+            let scoped = request("test.fail", None)
+                .scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE);
+            let failed = store.write(scoped, |write| {
                 write.history_input_changed.set(true);
                 set("rolled_back")(write)
             });
@@ -3178,8 +3166,10 @@ mod tests {
             // Warm the writer's prepared statement cache with a durable write
             // BEFORE installing the catalog authorizer so we prove cache flush
             // blocks cached durable statements too.
+            let scoped = request("test.warm_cache", None)
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
             store
-                .write(request("test.warm_cache", None), |write| {
+                .write(scoped, |write| {
                     write
                         .connection()
                         .prepare_cached(
@@ -3417,8 +3407,10 @@ mod tests {
         #[test]
         fn authorizer_cleans_up_after_error_and_panic() {
             let store = in_memory(&Arc::new(FixedClock::at(T0)));
+            let scoped = request("test.bump", None)
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
             store
-                .write(request("test.bump", None), |write| {
+                .write(scoped, |write| {
                     write.advance_catalog_revision();
                     set("a")(write)
                 })
@@ -3436,7 +3428,13 @@ mod tests {
             assert_eq!(catalog_watermarks(&store).1, 0);
 
             // Durable write works right after projection error.
-            let after_err = store.write(request("test.ok", None), set("b")).unwrap();
+            let after_err = store
+                .write(
+                    request("test.ok", None)
+                        .scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE),
+                    set("b"),
+                )
+                .unwrap();
             assert_eq!(after_err.revision, 3);
 
             // Panic path clears authorizer, rolls back, and keeps writer alive.
@@ -3453,7 +3451,13 @@ mod tests {
             assert_eq!(catalog_watermarks(&store).1, 0);
 
             // Durable write works right after projection panic.
-            let after_panic = store.write(request("test.ok2", None), set("c")).unwrap();
+            let after_panic = store
+                .write(
+                    request("test.ok2", None)
+                        .scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE),
+                    set("c"),
+                )
+                .unwrap();
             assert_eq!(after_panic.revision, 4);
             assert_eq!(settings(&store), ["a|2", "b|3", "c|4"]);
         }
@@ -3463,8 +3467,10 @@ mod tests {
             let store = in_memory(&Arc::new(FixedClock::at(T0)));
 
             // Catalog-affecting durable write bumps catalog_revision to 2.
+            let scoped = request("scan.step", None)
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
             let cat = store
-                .write(request("scan.step", None), |write| {
+                .write(scoped, |write| {
                     write.advance_catalog_revision();
                     set("scan")(write)
                 })
@@ -3475,7 +3481,11 @@ mod tests {
             // Non-catalog write (e.g. incoming listen) advances rev to 3, leaving
             // catalog_revision at 2.
             let listen = store
-                .write(request("history.ingest", None), set("listen"))
+                .write(
+                    request("history.ingest", None)
+                        .scoped(WriteScope::NonCatalog, InvalidationSet::ALL_VISIBLE),
+                    set("listen"),
+                )
                 .unwrap();
             assert_eq!(listen.revision, 3);
             assert_eq!(listen.catalog_revision, 2);
@@ -3494,8 +3504,10 @@ mod tests {
             assert_eq!(ok.projected_catalog_revision, 2);
 
             // A newer catalog write advances catalog_revision to 5.
+            let scoped = request("curation.confirm", None)
+                .scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
             let cat2 = store
-                .write(request("curation.confirm", None), |write| {
+                .write(scoped, |write| {
                     write.advance_catalog_revision();
                     set("confirm")(write)
                 })
