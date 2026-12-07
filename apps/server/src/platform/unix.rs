@@ -72,9 +72,9 @@ pub(crate) fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
-/// Whether two paths, links followed, name the same file or folder: the same
-/// device and inode, however each is spelled.
-pub(crate) fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
+/// Whether two paths, links followed, name the same folder: the same device
+/// and inode, however each is spelled.
+pub(crate) fn same_folder(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
     Ok(a.dev() == b.dev() && a.ino() == b.ino())

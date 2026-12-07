@@ -908,7 +908,7 @@ pub(crate) fn is_inside(path: &Path, root: &Path) -> bool {
     path.starts_with(resolved(root))
         || path
             .ancestors()
-            .any(|folder| crate::platform::same_entry(folder, root).unwrap_or(false))
+            .any(|folder| crate::platform::same_folder(folder, root).unwrap_or(false))
 }
 
 pub(crate) fn resolved(path: &Path) -> PathBuf {
@@ -3576,7 +3576,7 @@ mod tests {
             server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
             library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
         };
-        let pre = write(&dir, &place, AT, BackupReason::BeforeMigration, about).unwrap();
+        let (pre, _) = write(&dir, &place, AT, BackupReason::BeforeMigration, about).unwrap();
         assert!(pre.path.join("backup.json").is_file());
         std::fs::write(
             place.join(OWNER_FILE),

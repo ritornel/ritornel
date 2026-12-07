@@ -218,10 +218,12 @@ pub(crate) fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     ritornel_windows::file::rename_through(from, to)
 }
 
-/// Whether two paths, links followed, name the same file or folder: the same
-/// volume and file ID, however each is spelled.
-pub(crate) fn same_entry(a: &Path, b: &Path) -> std::io::Result<bool> {
-    Ok(ritornel_windows::file::id(a)? == ritornel_windows::file::id(b)?)
+/// Whether two paths, links followed, name the same folder: the same volume
+/// and 128-bit file ID, however each is spelled. A file system that gives no
+/// ID names no folder that is the same as another.
+pub(crate) fn same_folder(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let id = |path: &Path| ritornel_windows::file::identity(&open_root(path, false)?);
+    Ok(matches!((id(a)?, id(b)?), (Some(a), Some(b)) if a == b))
 }
 
 /// Returns whether an opened `file` and link-resolved `other` share the same volume and file ID.

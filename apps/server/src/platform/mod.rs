@@ -85,7 +85,7 @@ pub(crate) use system::{
     OpenedSubdir, check_secret, check_secret_files, close_to_others, create_new_private_dir,
     create_owner_only, create_private_dir, create_private_file, disk_space, install_service,
     is_non_dir_or_link_error, lock_shareable, no_hard_links, open_subdir_no_follow, plain_path,
-    read_regular_in_dir, rename_dir, rename_new_file, run_service, same_entry, same_opened_file,
+    read_regular_in_dir, rename_dir, rename_new_file, run_service, same_folder, same_opened_file,
     service_status, stay_awake, sync_dir, take_lock, uninstall_service, wait, watch_signals,
 };
 #[cfg(feature = "portable-sync")]

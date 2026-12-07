@@ -541,6 +541,9 @@ mod enabled {
                         format!("cannot keep a receipt: {error}"),
                     )
                 })?;
+                // Under the turn that keeps a session, so a call with this
+                // ID that is keeping one sees this receipt before it writes.
+                let _turn = lastfm.hold().await;
                 self.blocking_stores(move |_, stores| {
                     stores
                         .server()
@@ -2081,6 +2084,61 @@ mod tests {
             .await,
             Err(ErrorCode::IdempotencyMismatch)
         );
+    }
+
+    #[test]
+    fn sign_in_finish_refused_by_its_receipt_writes_no_account() {
+        use ritornel_engine::{Command, Fingerprint};
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, _scratch) = server(&clock);
+        let cli = hello(&core, "cli");
+        call(&core, &cli, "library.create", key(0xc0)).unwrap();
+        let rows = |core: &Core| {
+            core.with_library(|_, library| {
+                library
+                    .read(|connection| {
+                        Ok(connection.query_row(
+                            "SELECT (SELECT count(*) FROM service_account),
+                                    (SELECT count(*) FROM history_endpoint)",
+                            [],
+                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                        )?)
+                    })
+                    .unwrap()
+            })
+            .unwrap()
+        };
+        let before = rows(&core);
+        // Another call with this ID kept its receipt while this one waited
+        // on Last.fm.
+        let id = ritornel_contract::Id::from_bytes([0x43; 16]);
+        let other = Command {
+            id,
+            fingerprint: Fingerprint::of("lastfm.signInFinish", b"a"),
+        };
+        let this = Command {
+            id,
+            fingerprint: Fingerprint::of("lastfm.signInFinish", b"b"),
+        };
+        let account = ritornel_lastfm::Account {
+            name: "someone".to_owned(),
+            key: ritornel_lastfm::SessionKey::new("k"),
+            subscriber: false,
+        };
+        let kept = core.with_library(|server, library| {
+            server
+                .keep_result(other, "lastfm.signInFinish", "\"someone\"".to_owned())
+                .unwrap();
+            crate::lastfm::keep_session(server, library, &account, None, this)
+        });
+        assert!(
+            matches!(
+                kept,
+                Some(Err(ritornel_engine::Error::CommandMismatch { .. }))
+            ),
+            "{kept:?}"
+        );
+        assert_eq!(rows(&core), before);
     }
 
     #[tokio::test]

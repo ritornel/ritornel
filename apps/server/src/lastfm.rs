@@ -1883,6 +1883,10 @@ mod enabled {
         client: Option<ritornel_engine::Client>,
         command: ritornel_engine::Command,
     ) -> Result<Id, ritornel_engine::Error> {
+        // The same ID with another request is refused before the account
+        // is written: a receipt another call kept since this one began is
+        // kept under the same turn as this.
+        server.stored_result(command)?;
         let id = library
             .history()
             .ensure_service_account(SERVICE, &account.name, client)?;
