@@ -5416,3 +5416,348 @@ fn merged_release_cold_wipe_albumless_target_respects_chosen_group() {
     assert_eq!(emptied_g, vec![item_a]);
     reopened.close().unwrap();
 }
+
+#[test]
+fn cold_rebuild_preserves_albumless_retired_track_target_across_track_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(1_000));
+    let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+    let server_id = Id::from_bytes([0x63; 16]);
+    let server = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let root_dir = dir.path().join("music");
+    std::fs::create_dir_all(root_dir.join("X")).unwrap();
+    std::fs::create_dir_all(root_dir.join("Y")).unwrap();
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("a.flac"),
+        root_dir.join("X/01.flac"),
+    )
+    .unwrap();
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("a.retagged.flac"),
+        root_dir.join("Y/01.flac"),
+    )
+    .unwrap();
+    server.add_root("main", root_dir.to_str().unwrap()).unwrap();
+
+    let db_path = dir.path().join("library.db");
+    let hub = crate::ServerIdentity {
+        server_id,
+        public_key: [0; 32],
+        name: "hub".to_owned(),
+        role: crate::Role::Unassigned,
+        library_id: None,
+        created_at_ms: 1_000,
+    };
+    let (store, _) = crate::LibraryStore::create(
+        &db_path,
+        &hub,
+        req("library.create"),
+        |_| String::new(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .unwrap();
+    store
+        .add_source(req("sources.add"), "main", |s, _| s.public_id.to_string())
+        .unwrap();
+    let source = store
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "main")
+        .unwrap();
+    scan_on_disk(&server, &store, &source, 0x10, 0x11);
+
+    let (track_x, rel_r, item_y, track_y): (i64, i64, i64, i64) = store
+        .read(|c| {
+            let (tx, rr): (i64, i64) = c.query_row(
+                "SELECT p.track_id, p.release_id
+                 FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                 WHERE si.provider_key = 'X/01.flac'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (iy, ty, ry): (i64, i64, Option<i64>) = c.query_row(
+                "SELECT p.source_item_id, p.track_id, p.release_id
+                 FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                 WHERE si.provider_key = 'Y/01.flac'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(ry, None);
+            Ok((tx, rr, iy, ty))
+        })
+        .unwrap();
+
+    store
+        .write(req("curation.mergeTrack"), move |write| {
+            write.connection().execute(
+                "INSERT INTO curation_decision
+                   (public_uuid, kind, decision_origin, actor_kind, record, decided_at_ms, rev)
+                 VALUES (randomblob(16), 'entity_merge', 'actor', 'person',
+                         json_object('entityKind', 'track',
+                                     'fromEntityId', ?1, 'toEntityId', ?2),
+                         ?3, ?4)",
+                (track_x, track_y, write.now_ms(), write.rev()),
+            )?;
+            write.advance_catalog_revision();
+            Ok(String::new())
+        })
+        .unwrap();
+    assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+
+    std::fs::remove_file(root_dir.join("Y/01.flac")).unwrap();
+    store
+        .record(
+            req("scan.retireY"),
+            source.row,
+            vec![crate::scan_store::RecordOp::Displace(item_y)],
+            String::new(),
+        )
+        .unwrap();
+    assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+    store.close().unwrap();
+
+    wipe_all_derived_tables(&db_path);
+    let reopened = crate::LibraryStore::open(&db_path, server_id, clock, entropy).unwrap();
+    assert!(reopened.catch_up_catalog_unbounded().unwrap().projected);
+
+    let (rebuilt_y_rel, rebuilt_x_rel): (Option<i64>, Option<i64>) = reopened
+        .read(|c| {
+            Ok((
+                c.query_row(
+                    "SELECT release_id FROM track WHERE id = ?1",
+                    [track_y],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT release_id FROM track WHERE id = ?1",
+                    [track_x],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(rebuilt_y_rel, None);
+    assert_eq!(rebuilt_x_rel, Some(rel_r));
+    reopened.close().unwrap();
+}
+
+#[test]
+fn disagreed_retired_release_repair_updates_heard_album_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = std::sync::Arc::new(crate::testing::FixedClock::at(2_000_000));
+    let entropy = std::sync::Arc::new(crate::testing::CountingEntropy::default());
+    let server_id = Id::from_bytes([0x64; 16]);
+    let server = crate::ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
+    let root_dir = dir.path().join("music");
+    std::fs::create_dir_all(root_dir.join("X")).unwrap();
+    std::fs::create_dir_all(root_dir.join("Y")).unwrap();
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("a.flac"),
+        root_dir.join("X/01.flac"),
+    )
+    .unwrap();
+    std::fs::copy(
+        crate::media_fixtures::fixtures().join("b.no-artist.flac"),
+        root_dir.join("Y/01.flac"),
+    )
+    .unwrap();
+    server.add_root("main", root_dir.to_str().unwrap()).unwrap();
+
+    let db_path = dir.path().join("library.db");
+    let hub = crate::ServerIdentity {
+        server_id,
+        public_key: [0; 32],
+        name: "hub".to_owned(),
+        role: crate::Role::Unassigned,
+        library_id: None,
+        created_at_ms: 1_000,
+    };
+    let (store, _) = crate::LibraryStore::create(
+        &db_path,
+        &hub,
+        req("library.create"),
+        |_| String::new(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .unwrap();
+    store
+        .add_source(req("sources.add"), "main", |s, _| s.public_id.to_string())
+        .unwrap();
+    let source = store
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "main")
+        .unwrap();
+    scan_on_disk(&server, &store, &source, 0x10, 0x11);
+
+    let (item_x, rel_x, grp_x, grp_y, item_uuid, track_uuid, asset_uuid, listener_uuid): (
+        i64,
+        i64,
+        i64,
+        i64,
+        Id,
+        Id,
+        Id,
+        Id,
+    ) = store
+        .read(|c| {
+            let (ix, rx, gx, iu, tu, au): (i64, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>) = c
+                .query_row(
+                    "SELECT si.id, p.release_id, p.release_group_id,
+                            si.public_uuid, t.public_uuid, aa.public_uuid
+                     FROM placement p
+                     JOIN source_item si ON si.id = p.source_item_id
+                     JOIN source_item_revision sr ON sr.id = si.current_revision_id
+                     JOIN audio_asset aa ON aa.id = sr.audio_asset_id
+                     JOIN track t ON t.id = p.track_id
+                     WHERE si.provider_key = 'X/01.flac'",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )?;
+            let gy: i64 = c.query_row(
+                "SELECT p.release_group_id
+                 FROM placement p JOIN source_item si ON si.id = p.source_item_id
+                 WHERE si.provider_key = 'Y/01.flac'",
+                [],
+                |r| r.get(0),
+            )?;
+            let lu: Vec<u8> = c.query_row(
+                "SELECT public_uuid FROM listener ORDER BY id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((
+                ix,
+                rx,
+                gx,
+                gy,
+                Id::from_bytes(iu.try_into().unwrap()),
+                Id::from_bytes(tu.try_into().unwrap()),
+                Id::from_bytes(au.try_into().unwrap()),
+                Id::from_bytes(lu.try_into().unwrap()),
+            ))
+        })
+        .unwrap();
+    assert_ne!(grp_x, grp_y);
+
+    let listen = ritornel_store::history_record::ListenRecord {
+        v: ritornel_store::history_record::LISTEN_RECORD_VERSION,
+        listen_id: Id::from_bytes([0xaa; 16]),
+        played_on_server: server_id,
+        actor_session: None,
+        listener: listener_uuid,
+        source_item: item_uuid,
+        source_revision: 1,
+        appearance: track_uuid,
+        asset: asset_uuid,
+        copy_kind: "master".to_owned(),
+        started_at_ms: 1_500_000,
+        zone: None,
+        ended_at_ms: 1_500_500,
+        started_mono_ms: 100_000,
+        ended_mono_ms: Some(100_500),
+        handoff_mono_ms: None,
+        boot: Id::from_bytes([0xb1; 16]),
+        start_reason: "user_pick".to_owned(),
+        continues: None,
+        start_position_ms: 0,
+        end_position_ms: 500,
+        max_position_ms: 500,
+        track_duration_ms: 500,
+        ms_played: 500,
+        heard_ranges: vec![[0, 500]],
+        heard_ranges_approximate: false,
+        seek_count: 0,
+        pause_count: 0,
+        end_reason: "finished".to_owned(),
+        context_kind: "album".to_owned(),
+        context_ref: None,
+        shuffle: false,
+        player: None,
+        device_kind: None,
+        via: None,
+        output_name: None,
+        platform: None,
+    };
+    store
+        .history()
+        .ingest(crate::Observations::Listen {
+            record: &listen,
+            stamps: crate::SendStamps {
+                sent_at_ms: 1_501_000,
+                sent_mono_ms: 101_000,
+                sent_boot: Id::from_bytes([0xb1; 16]),
+            },
+        })
+        .unwrap();
+
+    let heard_before: i64 = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT h.release_group_id
+                 FROM play_event pe JOIN heard_album h ON h.id = pe.heard_album_id",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(heard_before, grp_x);
+
+    // Retire X/01.flac so rel_x is all-retired, then introduce a release_group disagreement.
+    std::fs::remove_file(root_dir.join("X/01.flac")).unwrap();
+    store
+        .record(
+            req("scan.retireX"),
+            source.row,
+            vec![crate::scan_store::RecordOp::Displace(item_x)],
+            String::new(),
+        )
+        .unwrap();
+    assert!(store.catch_up_catalog_unbounded().unwrap().projected);
+    store.close().unwrap();
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "UPDATE placement SET release_group_id = ?2 WHERE source_item_id = ?1",
+        (item_x, grp_y),
+    )
+    .unwrap();
+    drop(raw);
+
+    let reopened = crate::LibraryStore::open(&db_path, server_id, clock, entropy).unwrap();
+    assert!(reopened.resolve(req("catalog.resolve")).unwrap().is_some());
+
+    let (repaired_rel_grp, heard_after): (i64, i64) = reopened
+        .read(|c| {
+            Ok((
+                c.query_row(
+                    "SELECT release_group_id FROM release WHERE id = ?1",
+                    [rel_x],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT h.release_group_id
+                     FROM play_event pe JOIN heard_album h ON h.id = pe.heard_album_id",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(repaired_rel_grp, grp_y);
+    assert_eq!(heard_after, grp_y);
+    reopened.close().unwrap();
+}

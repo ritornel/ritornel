@@ -794,8 +794,7 @@ impl Plan {
         let app_rel = |app_id: i64, fallback: Option<i64>| {
             self.existing_appearances
                 .get(&TrackKey::from_raw(app_id))
-                .and_then(|&(_, r)| r.map(ReleaseKey::raw))
-                .or(fallback)
+                .map_or(fallback, |&(_, r)| r.map(ReleaseKey::raw))
         };
         let mut appearance_rows = Vec::with_capacity(res.appearances.len());
         let mut release_of_app = HashMap::new();
@@ -988,6 +987,7 @@ impl Plan {
                 .then_some((rid, gid))
             })
             .collect();
+        let mut extra_history_entities = Vec::new();
         for &rel in &self.disagreed_releases {
             if !release_group_updates.iter().any(|&(r, _)| r == rel.raw())
                 && let Some(&gid) = self.existing_release_groups.get(&rel)
@@ -999,6 +999,7 @@ impl Plan {
                         "UPDATE release SET release_group_id = ?2, rev = ?3 WHERE id = ?1",
                     )?
                     .execute((rel.raw(), gid.raw(), rev))?;
+                    extra_history_entities.push(rel.raw());
                 }
                 release_group_updates.push((rel.raw(), gid.raw()));
             }
@@ -1094,7 +1095,6 @@ impl Plan {
             }
         }
         let mut dirty_tracks = HashSet::new();
-        let mut extra_history_entities = Vec::new();
         for (i, (app, &app_id)) in res.appearances.iter().zip(&appearance_rows).enumerate() {
             let ak = (Kind::TrackAppearance, EntityKey::from_raw(app_id));
             let new_live = after_live.contains_key(&ak) && !self.before_live.contains_key(&ak);
