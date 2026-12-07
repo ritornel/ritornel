@@ -994,39 +994,71 @@ fn next_and_previous_end_a_listen_and_previous_restarts_after_three_seconds() {
     assert_eq!(rig.player.state().current, before.current);
 }
 
-#[test]
-fn previous_whose_receipt_failed_restarts_once_when_sent_again() {
-    let mut rig = Rig::new();
-    rig.play(1);
-    rig.pass(10_000);
-    let request = rig.request("playback.skip");
-    let (command, entry) = (request.command, rig.entry());
-    let skip = |rig: &mut Rig, request| {
-        rig.player.skip(
-            request,
-            entry,
-            Direction::Previous,
-            &rig.server,
-            Some(&rig.library),
-        )
-    };
-    let again = || Request {
+/// Sends Previous from `entry` as `command`.
+fn previous(rig: &mut Rig, command: Command, entry: Id) -> Result<super::Done, crate::Error> {
+    let request = Request {
         command,
         method: "playback.skip",
         answer: Box::new(|summary| format!("{}", summary.queue_revision)),
     };
-    // The track restarts, but its receipt cannot be written.
+    let library = Some(&rig.library as &dyn Catalog);
+    rig.player
+        .skip(request, entry, Direction::Previous, &rig.server, library)
+}
+
+/// Ten seconds into the second track, a Previous restarts it but its
+/// receipt cannot be written. Returns the command and the entry.
+fn restart_unrecorded(rig: &mut Rig) -> (Command, Id) {
+    rig.play(1);
+    rig.pass(10_000);
+    let (command, entry) = (rig.request("playback.skip").command, rig.entry());
     rig.break_writes("BEFORE INSERT ON command_receipt");
-    assert!(skip(&mut rig, request).is_err());
+    assert!(previous(rig, command, entry).is_err());
     rig.heal();
+    (command, entry)
+}
+
+#[test]
+fn previous_whose_receipt_failed_restarts_once_when_sent_again() {
+    let mut rig = Rig::new();
+    let (command, entry) = restart_unrecorded(&mut rig);
     // Sent again, it restarts the track rather than going back an entry.
-    let done = skip(&mut rig, again()).unwrap();
+    let done = previous(&mut rig, command, entry).unwrap();
     assert!(!done.replayed);
     let state = rig.player.state();
     assert_eq!((state.current.unwrap().index, state.position_ms), (1, 0));
     assert_eq!(rig.session_position(), 0);
     // And a third time, it is answered from its receipt.
-    assert!(skip(&mut rig, again()).unwrap().replayed);
+    assert!(previous(&mut rig, command, entry).unwrap().replayed);
+    assert_eq!(rig.player.state().current.unwrap().index, 1);
+}
+
+#[test]
+fn previous_whose_receipt_failed_outlasts_a_skip_that_changed_nothing() {
+    let mut rig = Rig::new();
+    let (command, entry) = restart_unrecorded(&mut rig);
+    // A late Next, naming an entry the player has left, is recorded.
+    let gone = rig.queue()[0].0;
+    let request = rig.request("playback.skip");
+    let library = Some(&rig.library as &dyn Catalog);
+    rig.player
+        .skip(request, gone, Direction::Next, &rig.server, library)
+        .unwrap();
+    previous(&mut rig, command, entry).unwrap();
+    assert_eq!(rig.player.state().current.unwrap().index, 1);
+}
+
+#[test]
+fn previous_whose_receipt_failed_outlasts_another_that_failed() {
+    let mut rig = Rig::new();
+    let (first, entry) = restart_unrecorded(&mut rig);
+    // Five seconds on, another Previous restarts the track, unrecorded too.
+    rig.pass(5_000);
+    let second = rig.request("playback.skip").command;
+    rig.break_writes("BEFORE INSERT ON command_receipt");
+    assert!(previous(&mut rig, second, entry).is_err());
+    rig.heal();
+    previous(&mut rig, first, entry).unwrap();
     assert_eq!(rig.player.state().current.unwrap().index, 1);
 }
 

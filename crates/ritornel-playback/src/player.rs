@@ -38,7 +38,7 @@
 //! `edits`. Shuffle is a stored play order, and repeat is off, all or one;
 //! [`Player::following`] is where both decide what comes next.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -86,6 +86,10 @@ const PROGRESS_EVERY_MS: i64 = 1_000;
 /// Previous restarts the track when it is further in than this, and goes
 /// back an entry otherwise.
 const RESTART_AFTER_MS: i64 = 3_000;
+
+/// Restarts waiting on their receipts that the player remembers, the oldest
+/// forgotten first.
+const RESTARTS_REMEMBERED: usize = 64;
 
 /// Entries that fail one after another before the player stops.
 const FAILURES_BEFORE_STOP: u32 = 3;
@@ -581,10 +585,10 @@ pub struct Player {
     queue_revision: i64,
     revision: u64,
     seeks: u64,
-    /// A Previous that restarted the track and has no receipt yet. Sent
-    /// again, it restarts the track again rather than finding it near its
-    /// start and going back an entry.
-    restarted: Option<Id>,
+    /// The Previous commands that restarted the track and have no receipt
+    /// yet. One sent again restarts the track again rather than finding it
+    /// near its start and going back an entry.
+    restarted: VecDeque<Command>,
     failures_in_a_row: u32,
     last_progress_mono: i64,
     last_progress_sent: Option<(Id, i64, bool)>,
@@ -721,7 +725,7 @@ impl Player {
             queue_revision: session.queue_revision,
             revision: u64::try_from(session.state_revision).unwrap_or(0),
             seeks: 0,
-            restarted: None,
+            restarted: VecDeque::new(),
             failures_in_a_row: 0,
             last_progress_mono: mono,
             last_progress_sent: None,
@@ -2157,14 +2161,19 @@ impl Player {
                 }
                 (Direction::Previous, Some(before))
                     if self.position() <= RESTART_AFTER_MS
-                        && self.restarted != Some(request.command.id) =>
+                        && !self.restarted.contains(&request.command) =>
                 {
                     self.fetched.clear();
                     self.leave(server, EndReason::Previous, &mut events);
                     self.go_to(before, StartReason::UserPick, server, library, &mut events)?;
                 }
                 (Direction::Previous, _) => {
-                    self.restarted = Some(request.command.id);
+                    if !self.restarted.contains(&request.command) {
+                        if self.restarted.len() == RESTARTS_REMEMBERED {
+                            self.restarted.pop_front();
+                        }
+                        self.restarted.push_back(request.command);
+                    }
                     self.fetched.clear();
                     let cut = EndReason::Previous;
                     self.seek_to(0, cut, server, Some(library), &mut events)?;
@@ -2172,8 +2181,9 @@ impl Player {
             }
             self.changed(&mut events);
         }
+        let command = request.command;
         let done = self.receipt(server, request, events)?;
-        self.restarted = None;
+        self.restarted.retain(|restarted| *restarted != command);
         Ok(done)
     }
 
