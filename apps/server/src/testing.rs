@@ -26,10 +26,17 @@ pub(crate) fn core() -> (Arc<Core>, Scratch) {
 }
 
 /// As [`core`], wiring caller-provided [`CoreServices`] at construction time.
-pub(crate) fn core_with(mut services: CoreServices) -> (Arc<Core>, Scratch) {
+pub(crate) fn core_with(services: CoreServices) -> (Arc<Core>, Scratch) {
+    core_with_clock(services, Arc::new(SystemClock))
+}
+
+pub(crate) fn core_with_clock(
+    mut services: CoreServices,
+    clock: Arc<dyn ritornel_engine::Clock>,
+) -> (Arc<Core>, Scratch) {
     let scratch = Scratch::new();
     let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
-    let store = ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+    let store = ServerStore::open_in_memory(Arc::clone(&clock), Arc::new(OsEntropy)).unwrap();
     let (identity, issued) = store.ensure_identity("desk").unwrap();
     let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
     services.bounds = Bounds {
@@ -41,7 +48,7 @@ pub(crate) fn core_with(mut services: CoreServices) -> (Arc<Core>, Scratch) {
         &identity,
         &dir,
         verifier,
-        Arc::new(SystemClock),
+        clock,
         Arc::new(OsEntropy),
         services,
     )
