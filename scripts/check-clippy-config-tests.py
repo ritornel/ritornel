@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+import guardrails_lib as gl
+
 script = pathlib.Path(__file__).resolve().parent / "check-clippy-config.py"
 failed = False
 
@@ -22,19 +24,23 @@ def write(path: pathlib.Path, content: str) -> None:
     path.write_text(content, encoding="utf-8", newline="\n")
 
 
-def run_check(root: pathlib.Path) -> bool:
-    done = subprocess.run(
+def run_check(root: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         [sys.executable, str(script), "--root", str(root), "--skip-cargo"],
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    return done.returncode == 0
 
 
 with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
     root = pathlib.Path(tmp)
+    for crate in gl.LEGACY_UNMIGRATED_CRATES:
+        name = pathlib.Path(crate).name
+        write(root / crate / "Cargo.toml", f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+    workspace = '[workspace]\nmembers = ["crates/*", "apps/*"]\n'
     write(root / "clippy.template.toml", TEMPLATE)
-    write(root / "Cargo.toml", '[workspace]\nmembers = ["crates/ritornel-domain", "crates/ritornel-store"]\n')
+    write(root / "Cargo.toml", workspace)
     write(root / "crates/ritornel-domain/Cargo.toml", '[package]\nname = "ritornel-domain"\nversion = "0.1.0"\n')
     write(root / "crates/ritornel-store/Cargo.toml", '[package]\nname = "ritornel-store"\nversion = "0.1.0"\n')
     write(
@@ -50,13 +56,24 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
         + '    { path = "rusqlite::Row::get_ref", reason = "use sql_row!" },\n]\n',
     )
 
-    def expect(want: bool, what: str) -> None:
+    def expect(want: bool, what: str, diagnostic: str = "") -> None:
         global failed
-        if run_check(root) != want:
-            print(f"error: check-clippy-config.py should {'pass' if want else 'fail'} {what}", file=sys.stderr)
+        result = run_check(root)
+        if (result.returncode == 0) != want or diagnostic not in result.stderr:
+            print(f"error: check-clippy-config.py should {'pass' if want else 'fail'} {what}\n{result.stderr}", file=sys.stderr)
             failed = True
 
     expect(True, "when every strict crate carries root and layer bans")
+
+    if gl.LEGACY_UNMIGRATED_CRATES:
+        legacy = root / sorted(gl.LEGACY_UNMIGRATED_CRATES)[0]
+        write(legacy / "clippy.toml", TEMPLATE)
+        expect(False, "when a migrated crate is still on the legacy list", "clippy.toml exists; remove crate")
+        (legacy / "clippy.toml").unlink()
+        removed = root / "removed-crate"
+        legacy.rename(removed)
+        expect(False, "when the legacy list names a missing workspace member", "remove missing crate")
+        removed.rename(legacy)
 
     # Shadowing `.clippy.toml` dotfile fails.
     write(root / "crates/ritornel-domain/.clippy.toml", "")
@@ -82,11 +99,10 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
     # Workspace Cargo.toml disabling `all` group fails.
     write(
         root / "Cargo.toml",
-        '[workspace]\nmembers = ["crates/ritornel-domain", "crates/ritornel-store"]\n'
-        '[workspace.lints.clippy]\nall = { level = "allow", priority = 1 }\n',
+        workspace + '[workspace.lints.clippy]\nall = { level = "allow", priority = 1 }\n',
     )
     expect(False, "when workspace Cargo.toml sets clippy all = allow")
-    write(root / "Cargo.toml", '[workspace]\nmembers = ["crates/ritornel-domain", "crates/ritornel-store"]\n')
+    write(root / "Cargo.toml", workspace)
 
     # Dropping a root ban in a crate clippy.toml fails.
     write(
@@ -113,6 +129,8 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
     )
 
     # Nested workspace members under apps/desktop require clippy.toml too.
+    if "apps/desktop" not in gl.LEGACY_UNMIGRATED_CRATES:
+        write(root / "apps/desktop/clippy.toml", TEMPLATE)
     write(
         root / "apps/desktop/Cargo.toml",
         '[package]\nname = "desktop"\nversion = "0.1.0"\n'

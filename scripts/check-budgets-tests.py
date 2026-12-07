@@ -369,6 +369,84 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-paths-") as tmp:
     except subprocess.TimeoutExpired:
         check(False, "resolving self-referential #[path] modules must terminate")
 
+# Count SQLite reads in the scope where the row is bound. Identical spellings
+# on collections, including a slice also named row, are common.
+for source, want in [
+    ("fn read(item: &rusqlite::Row<'_>) { item /* column */ . get ( 0 ); }", 1),
+    ("stm.query_map(params![call(a, b)], move |found| found.get :: <_, Option<[u8; 16]>> (3))", 1),
+    ("conn.query_row(SQL, [], |r| Ok((r.get(0)?, r.get(1)?)))", 2),
+    ("fn read(connection: &Connection) { ordered.visit(connection, |index, item| item.get(0)) }", 1),
+    ("fn read(connection: &Connection) { rows(connection, SQL, |f| f.get(0)) }", 1),
+    ("let mut rows = stmt.query([])?; while let Some(r) = rows.next()? { r.get(0); }", 1),
+    ("while let Some(row) = packets.next()? { row.get(0); }", 0),
+    ("fn read(r: &Row, i: usize) { r.get(i); r.get(i+2); }", 2),
+    ("fn read(r: &Row) { for i in 1..n { r.get(i); } }", 1),
+    ("rusqlite :: Row :: get :: <_, Vec<u8>> (rows.next()?, 0,)", 1),
+    ('fn read(row: &Row, name: &str) { row.get("title"); Row::get(row, name); }', 0),
+    ("fn read(row: &[u8]) { row.get(0); HashMap::get(map, &0); }", 0),
+    ("stmt.query_map([], |row| row.get(0)); values.iter().map(|row| row.get(0));", 1),
+    ("fn read(row: &Row) { { let row = bytes; row.get(0); } row.get(1); }", 1),
+    ("fn read(row: &Row) { data.iter().map(|row| row.get(0)); row.get(1); }", 1),
+    ("fn read(row: &Row) { self.row.get(1); values.get(0); row.get_ref(2); }", 1),
+    ("stmt.query_one([], |r| (r.get_unwrap(0), Row::get_ref_unwrap(r, 1)))", 2),
+    ('stmt.query_one([], |r| (r.get_ref("name"), r.get_unwrap("title")))', 0),
+    ("items.list(ctx, |row| row.get(0))", 0),
+    ("use rusqlite::Connection; items.list(ctx, |row| row.get(0))", 0),
+    ("items.rows(ctx, |row| row.get(0))", 0),
+    ("items.visit(ctx, |i, row| row.get(0))", 0),
+    ("for_each_in(ctx, xs, |row| row.get(0))", 0),
+    ("xs.map(|row: &Row| row.get(0)).and_then(|row| row.get(1))", 1),
+    ("let pair = (|row: &Row| row.get(0), row.get(1));", 1),
+    ("let ops = [|row: &Row| row.get(0)]; row.get(1);", 1),
+    ("{ let op = |row: &Row| row.get(0); } row.get(1);", 1),
+    ("let op = { |row: &Row| row.get(0) }; row.get(1);", 1),
+    ("let op = |n, row: &Row, i: usize| -> Result<_, Error> { row.get(i) }; row.get(1);", 1),
+    ("let mut rs = match kind { A => stmt.query([])?, B => other.query([])? }; "
+     "while let Some(r) = rs.next()? { r.get(0); }", 1),
+    ("let mut rs: rusqlite::Rows<'_> = self.conn.prepare(SQL)?.query([])?; "
+     "let Some(r) = rs.next()? else { return Ok(()); }; r.get(2);", 1),
+    ("{ let mut rs = self.stmt.raw_query(); let Some(r) = rs.next()? else { return }; r.get(0) } "
+     "r.get(1)", 1),
+    ("let rs = stmt.query([])?; let rs = packets; "
+     "while let Some(row) = rs.next()? { row.get(0); }", 0),
+]:
+    got = cb.positional_row_gets(gl.scan_rust(source.splitlines()).code_text)
+    check(got == want, f"{source}: counted {got} positional reads, want {want}")
+
+for source, want in [
+    ("r.unwrap_or_else(std :: sync :: PoisonError :: into_inner)", 1),
+    ("PoisonError::into_inner(err)", 1),
+    ("state.lock().unwrap_or_else(|err| err.into_inner())", 1),
+    ("state.write().unwrap_or_else(move |poison| { poison . into_inner ( ) })", 1),
+    ("m.lock().unwrap_or_else(|e| { report(&e); e.into_inner() })", 1),
+    ("match mutex.lock() { Ok(g) => g, Err(e) => e.into_inner() }", 1),
+    ("match writer.into_inner() { Ok(file) => file, Err(e) => e.into_inner() }", 0),
+    ("state.read().unwrap_or_else(|err| other.into_inner())", 0),
+    ("writer.into_inner().unwrap_or_else(|err| err.into_inner())", 0),
+    ("match self.get_state().lock() { Ok(g) => { match writer.into_inner() { "
+     "Err(e) => e.into_inner(), Ok(x) => x } }, Err(e) if check(&e) => Some(e.into_inner()), }", 1),
+    ("match m.lock() { Err(e) => { match writer.into_inner() { Err(e) => e.into_inner(), Ok(x) => x }; "
+     "e.into_inner() }, Ok(g) => g }", 1),
+    ("match m.lock() { Ok(g) => match writer.into_inner() { Err(e) => e.into_inner(), Ok(x) => x } "
+     "Err(e) => e.into_inner() }", 1),
+    ("match writer.into_inner() { Err(e) if ready() => Some(e.into_inner()), Ok(x) => x }", 0),
+    ("mutex.lock().unwrap_or_else(|mut e: std::sync::PoisonError<_>| (*e.into_inner()).clone())", 1),
+    ("state.read().map_or_else(|e| Some(e.into_inner()), |e| Some(e.into_inner()))", 1),
+    ("state.write().map_or_else(|e| other.into_inner(), |e| e.into_inner())", 0),
+    ("if let Err(mut e) = self.get_state().lock() { log(e.into_inner()) } else { e.into_inner() }", 1),
+    ("if let Err(e) = writer.into_inner() { log(e.into_inner()) }", 0),
+    ("match m.try_lock() { Err(TryLockError::Poisoned(mut e)) => Some(e.into_inner()), _ => None }", 1),
+    ("match err { std::sync::TryLockError::Poisoned(e) => e.into_inner(), _ => return }", 1),
+    ("if let Err(TryLockError::Poisoned(e)) = m.try_read() { e.into_inner() }", 1),
+    ("cv.wait(g).unwrap_or_else(|e| e.into_inner())", 1),
+    ("cv.wait_while(g, |x| check(x)).map_or_else(|e| Some(e.into_inner()), Some)", 1),
+    ("match cv.wait_timeout(g, duration()) { Err(e) => Some(e.into_inner()), Ok(v) => Some(v) }", 1),
+    ("if let Err(e) = cv.wait_timeout_while(g, d, |x| { check(x) }) { e.into_inner() }", 1),
+    ("Mutex::into_inner(lock); token.into_inner(); BufWriter::into_inner(output);", 0),
+]:
+    got = cb.poison_recoveries(gl.scan_rust(source.splitlines()).code_text)
+    check(got == want, f"{source}: counted {got} poison recoveries, want {want}")
+
 # --- External dependencies: colour, markers and first-party paths.
 ws = "/repo/crates/ritornel-contract"
 check(
@@ -436,6 +514,9 @@ def base_budgets(
 max_shipped_loc = {max_shipped}
 cutover_max_shipped_loc = {max_shipped if cutover_max is None else cutover_max}
 max_lint_exemptions = {max_exemptions}
+max_unmigrated_clippy_crates = {len(gl.LEGACY_UNMIGRATED_CRATES)}
+max_positional_row_gets = 0
+max_poison_into_inner = 0
 max_workspace_deps = 10
 max_headless_hub_deps = 10
 max_desktop_deps = 10
@@ -614,8 +695,8 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
         f"discover_crates must include nested desktop workspace members once, got {discovered}",
     )
     crate_dirs = {os.path.realpath(root / c) for c in discovered}
-    desktop_loc, _ = cb.measure_crate(root / "apps/desktop", exclude_dirs=crate_dirs)
-    ui_loc, _ = cb.measure_crate(root / "apps/desktop/crates/ui", exclude_dirs=crate_dirs)
+    desktop_loc = cb.measure_crate(root / "apps/desktop", exclude_dirs=crate_dirs).loc
+    ui_loc = cb.measure_crate(root / "apps/desktop/crates/ui", exclude_dirs=crate_dirs).loc
     check(
         desktop_loc == 1 and ui_loc == 2,
         f"nested desktop crate must not be double-counted: desktop={desktop_loc}, ui={ui_loc}",
@@ -642,10 +723,10 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
         root / "crates/alpha/src/sub/extra.rs",
         "#[allow(dead_code)]\npub fn hidden() {}\n",
     )
-    alpha_loc, alpha_ex = cb.measure_crate(root / "crates/alpha", exclude_dirs=crate_dirs)
+    alpha = cb.measure_crate(root / "crates/alpha", exclude_dirs=crate_dirs)
     check(
-        alpha_loc == 6 and alpha_ex == 1,
-        f"stray Cargo.toml must not hide code or exemptions: loc={alpha_loc}, ex={alpha_ex}",
+        alpha.loc == 6 and alpha.exemptions == 1,
+        f"stray Cargo.toml must not hide code or exemptions: loc={alpha.loc}, ex={alpha.exemptions}",
     )
     write(
         root / "budgets.toml",
@@ -668,5 +749,52 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
         + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
     )
     expect(True, "when stray Cargo.toml subdirectory is accounted for in LOC and exemptions")
+
+    # Exercise the three caps independently through the CLI and CI summary.
+    debt = "fn read(row: &rusqlite::Row) { row.get(0); lock.lock().unwrap_or_else(PoisonError::into_inner); }"
+    write(root / "crates/alpha/src/lib.rs", f'''
+{debt}
+// {debt}
+/* nested /* {debt} */ comment */
+const EXAMPLE: &str = r##"{debt}"##;
+#[cfg(test)] mod checks {{ {debt} }}
+#[test] {debt}
+#[tokio::test(start_paused = true)] {debt}
+#[cfg(test)] mod fixtures;
+''')
+    for rel in ["src/fixtures.rs", "tests/external.rs"]:
+        write(root / "crates/alpha" / rel, debt)
+    for name in ["ritornel-store", "tool"]:
+        write(root / f"crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\nversion = "1.0.0"\n')
+        write(root / f"crates/{name}/src/lib.rs", debt)
+    config = base_budgets(max_shipped=50, max_exemptions=5) + (
+        '[crates."crates/ritornel-store"]\nshipped = true\n'
+        '[crates."crates/tool"]\nshipped = false\n'
+        '[crates."apps/desktop"]\nshipped = true\n'
+        '[crates."apps/desktop/crates/ui"]\nshipped = true\n'
+    )
+    config = config.replace("max_positional_row_gets = 0", "max_positional_row_gets = 1")
+    config = config.replace("max_poison_into_inner = 0", "max_poison_into_inner = 2")
+    write(root / "budgets.toml", config)
+    summary = root / "debt-summary.md"
+    done = run_budgets(root, "--summary-out", str(summary))
+    check(done.returncode == 0, f"debt exactly at each cap should pass: {done.stderr}")
+    for metric, count in [
+        ("max_unmigrated_clippy_crates", len(gl.LEGACY_UNMIGRATED_CRATES)),
+        ("max_positional_row_gets", 1),
+        ("max_poison_into_inner", 2),
+    ]:
+        check(f"{metric}: {count}/{count}" in done.stdout, f"stdout missing {metric} count/cap")
+        check(f"| `{metric}` | {count} | {count} |" in summary.read_text(), f"summary missing {metric}")
+        exact = f"{metric} = {count}"
+        write(root / "budgets.toml", config.replace(exact, f"{metric} = {count - 1}"))
+        over = run_budgets(root)
+        check(over.returncode == 1 and f"{metric}: {count} exceeds cap {count - 1}" in over.stderr,
+              f"{metric} must independently reject growth: {over.stderr}")
+        if metric in {"max_positional_row_gets", "max_poison_into_inner"}:
+            check("crates/alpha: positional_row_gets=1, poison_into_inner=1" in over.stderr,
+                  f"{metric} must report the contributing crates: {over.stderr}")
+        write(root / "budgets.toml", config.replace(exact, f"{metric} = {count + 1}"))
+        expect(True, f"below {metric}")
 
 sys.exit(1 if failed else 0)

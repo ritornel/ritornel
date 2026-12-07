@@ -17,21 +17,6 @@ import guardrails_lib as gl
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Legacy v0.1 crates pending rewrite; remove each crate from this list as it is
-# rewritten to adopt clippy.template.toml. Every newly created crate is strict
-# from its first commit.
-LEGACY_UNMIGRATED_CRATES = {
-    "apps/desktop",
-    "apps/ritornelctl",
-    "apps/server",
-    "crates/ritornel-client",
-    "crates/ritornel-device-zune",
-    "crates/ritornel-engine",
-    "crates/ritornel-lastfm",
-    "crates/ritornel-musicbrainz",
-    "crates/ritornel-windows",
-}
-
 ASYNC_CRATES = {
     "apps/server",
     "crates/ritornel-catalog",
@@ -127,17 +112,22 @@ def main() -> None:
     check_manifest_disallowed_overrides(root / "Cargo.toml", root, errors)
 
     checked = 0
-    for crate in gl.discover_crates(root, use_cargo=not args.skip_cargo):
+    crates = gl.discover_crates(root, use_cargo=not args.skip_cargo)
+    for stale in sorted(gl.LEGACY_UNMIGRATED_CRATES.difference(crates)):
+        errors.append(f"{stale}: remove missing crate from LEGACY_UNMIGRATED_CRATES")
+    for crate in crates:
         check_manifest_disallowed_overrides(root / crate / "Cargo.toml", root, errors)
 
         cfg_path = root / crate / "clippy.toml"
         if not cfg_path.exists():
-            if crate not in LEGACY_UNMIGRATED_CRATES:
+            if crate not in gl.LEGACY_UNMIGRATED_CRATES:
                 errors.append(
                     f"{crate}: missing clippy.toml (every strict or newly added crate must copy clippy.template.toml)"
                 )
             continue
 
+        if crate in gl.LEGACY_UNMIGRATED_CRATES:
+            errors.append(f"{crate}: clippy.toml exists; remove crate from LEGACY_UNMIGRATED_CRATES")
         checked += 1
         cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
         methods = extract_paths(cfg.get("disallowed-methods", []))
