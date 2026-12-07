@@ -35,68 +35,161 @@ TREE_PACKAGE_RE = re.compile(r"^([A-Za-z0-9_-]+) v(\S+)(?: \((.*)\))?$")
 # and test-only items have already been removed. Bind the receiver at the
 # query callback, cursor loop or typed parameter: even a slice can be "row".
 TURBOFISH = r"(?:\s*::\s*<[\w\s:<>,&'\[\];()]+?>)?"
-# Include the project's row-mapping wrappers. Ordered::visit also passes a row number.
+# The project also has SQLite row-mapping wrappers with common names.
+SQLITE_TYPES = re.compile(r"\b(?:rusqlite|Row|Connection|Statement)\b")
+SQL_WRAPPERS = {"for_each_in", "rows", "list", "visit"}
 QUERY_CALL = re.compile(
-    r"\b(?:query_(?:map|row|and_then|row_and_then|vec|listener_map)|for_each_in|rows|list|visit)"
+    r"\b(query_(?:map|row|one|and_then|row_and_then|vec|listener_map)|for_each_in|rows|list|visit)"
     + TURBOFISH + r"\s*\("
 )
 ROW_PARAM = re.compile(r"\b(\w+)\s*:\s*&\s*(?:'\w+\s+)?(?:rusqlite\s*::\s*)?Row\b")
-SQL_CURSOR = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*\w+\s*\.\s*(?:raw_query|query)\s*\(")
-CURSOR_ROW = re.compile(r"\bSome\s*\(\s*(\w+)\s*\)\s*=\s*(\w+)\s*\.\s*next\s*\(\s*\)\s*\?\s*\{")
+LET_BINDING = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;{}]+)?=\s*")
+CURSOR_QUERY = re.compile(r"\.\s*(?:raw_query|query)\s*\(")
+CURSOR_ROW = re.compile(
+    r"\blet\s+Some\s*\(\s*(\w+)\s*\)\s*=\s*(\w+)\s*\.\s*next\s*\(\s*\)\s*\?\s*(else\s*)?\{"
+)
 INDEXED_CALLBACK = re.compile(r"\s*(?:move\s+)?\|\s*\w+\s*,\s*(\w+)\s*\|")
 CALLBACK = re.compile(r"\s*(?:move\s+)?\|\s*(\w+)\s*\|")
-ROW_GET = re.compile(r"\b(?:(\w+)\s*\.|(Row)\s*::)\s*get" + TURBOFISH + r"\s*\(")
+ROW_GET = re.compile(r"\b(?:(\w+)\s*\.|(Row)\s*::)\s*get(?:_ref)?(?:_unwrap)?" + TURBOFISH + r"\s*\(")
 POISON_PATH = re.compile(r"\bPoisonError" + TURBOFISH + r"\s*::\s*into_inner\b")
-LOCK_CALL = r"\.\s*(?:lock|read|write)\s*\(\s*\)"
-LOCK_FALLBACK = re.compile(LOCK_CALL + r"\s*\.\s*unwrap_or_else\s*\(\s*(?:move\s+)?\|\s*(\w+)\s*\|")
-LOCK_MATCH = re.compile(r"\bmatch\s+[\w.\s]+" + LOCK_CALL + r"\s*\{")
-ERR_ARM = re.compile(r"\bErr\s*\(\s*(\w+)\s*\)\s*=>")
+LOCK_CALL = re.compile(r"\.\s*(?:lock|read|write|try_lock|try_read|try_write|wait(?:_timeout)?(?:_while)?)\s*\(")
+LOCK_FALLBACK = re.compile(
+    r"\s*\.\s*(?:unwrap_or_else|map_or_else)\s*\(\s*(?:move\s+)?\|\s*(?:mut\s+)?(\w+)"
+    r"(?:\s*:\s*[^|]+)?\s*\|"
+)
+POISONED = r"(?:[\w:]+::)?TryLockError\s*::\s*Poisoned\s*\("
+ERR_BINDING = re.compile(
+    rf"(?:(?:Err\s*\(\s*)?(?P<poisoned>{POISONED})|Err\s*\()"
+    r"\s*(?:mut\s+)?(?P<name>\w+)\s*\)\s*\)?"
+)
+
+
+def _closing_delimiters(code: str) -> dict[int, int]:
+    """Map opening delimiters to their closing offsets in lexed Rust."""
+    closing = {}
+    stack = []
+    for token in re.finditer(r"[(){}\[\]]", code):
+        if token[0] in "([{":
+            stack.append(token.start())
+        else:
+            closing[stack.pop()] = token.start()
+    return closing
+
+
+def _until(code: str, closing: dict[int, int], i: int, stops: str) -> int:
+    """Find the next stop at this nesting depth, skipping balanced groups."""
+    while i < len(code) and code[i] not in stops:
+        i = closing.get(i, i) + 1
+    return i
+
+
+def _space_end(code: str, i: int) -> int:
+    while i < len(code) and code[i].isspace():
+        i += 1
+    return i
+
+
+def _body_end(code: str, closing: dict[int, int], start: int) -> int:
+    start = _space_end(code, start)
+    if code.startswith("->", start):  # Closure with an explicit return type.
+        start = _until(code, closing, start, "{;")
+    if code.startswith("{", start):
+        return closing[start] + 1
+    return _until(code, closing, start, ",;)]}")
 
 
 def poison_recoveries(code: str) -> int:
     count = len(POISON_PATH.findall(code))
     if not re.search(r"\.\s*into_inner\b", code):
         return count
+    closing = _closing_delimiters(code)
+    lock_ends = {closing[m.end() - 1] + 1 for m in LOCK_CALL.finditer(code)}
+    # A nested Err(e) can shadow an outer poisoned error of the same name.
+    # Assign each call to its innermost error binding.
+    calls: dict[int, tuple[int, bool]] = {}
 
-    def error_calls(binding: re.Match) -> int:
-        start = binding.end()
-        while start < len(code) and code[start].isspace():
-            start += 1
-        call = re.compile(r"\b" + binding[1] + r"\s*\.\s*into_inner\s*\(\s*\)")
-        if code.startswith("{", start):
-            return len(call.findall(code, start + 1, gl.matching_brace(code, start)))
-        return int(call.match(code, start) is not None)
+    def record(name: str, start: int, end: int, poisoned: bool) -> None:
+        method = re.compile(r"\b" + name + r"\s*\.\s*into_inner\s*\(\s*\)")
+        for m in method.finditer(code, start, end):
+            if m.start() not in calls or calls[m.start()][0] < start:
+                calls[m.start()] = (start, poisoned)
 
-    count += sum(error_calls(binding) for binding in LOCK_FALLBACK.finditer(code))
-    for lock in LOCK_MATCH.finditer(code):
-        for arm in ERR_ARM.finditer(code, lock.end(), gl.matching_brace(code, lock.end() - 1)):
-            count += error_calls(arm)
-    return count
+    for end in lock_ends:
+        if param := LOCK_FALLBACK.match(code, end):
+            record(param[1], param.end(), _body_end(code, closing, param.end()), True)
+
+    for keyword in re.finditer(r"\b(match|if\s+let)\s+", code):
+        brace = _until(code, closing, keyword.end(), "{;)]}")
+        if not code.startswith("{", brace):
+            continue
+        is_lock = len(code[:brace].rstrip()) in lock_ends
+        if keyword[1] != "match":
+            binding = ERR_BINDING.match(code, keyword.end())
+            if binding:
+                record(binding["name"], brace + 1, closing[brace], is_lock or bool(binding["poisoned"]))
+            continue
+
+        # Skip nested patterns and bodies. A block arm can omit its comma.
+        i = brace + 1
+        while i < closing[brace]:
+            binding = ERR_BINDING.match(code, i)
+            if binding:
+                arrow = _space_end(code, binding.end())
+                if code.startswith("if", arrow):
+                    while arrow < closing[brace] and not code.startswith("=>", arrow):
+                        arrow = closing.get(arrow, arrow) + 1
+                if code.startswith("=>", arrow):
+                    end = _body_end(code, closing, arrow + 2)
+                    record(binding["name"], arrow + 2, end, is_lock or bool(binding["poisoned"]))
+            i = closing.get(i, i) + 1
+    return count + sum(poisoned for _, poisoned in calls.values())
 
 
 def row_bindings(code: str, closing: dict[int, int]) -> Iterator[tuple[str, int, int]]:
     """Yield (name, start, end) for each SQLite row in its binding's body."""
+    sqlite = SQLITE_TYPES.search(code)
     for query in QUERY_CALL.finditer(code):
-        start = query.end()
-        end = closing[start - 1]
-        # Skip each argument as a unit, including calls and params![...].
-        callback = INDEXED_CALLBACK if query[0].startswith("visit") else CALLBACK
-        i = start
+        if query[1] in SQL_WRAPPERS:
+            if not sqlite or (query[1] != "visit" and code[:query.start()].rstrip().endswith(".")):
+                continue
+        i = query.end()
+        end = closing[i - 1]
+        callback = INDEXED_CALLBACK if query[1] == "visit" else CALLBACK
         while i < end:
-            if code[i] == "," and (param := callback.match(code, i + 1)):
+            i = _until(code, closing, i, ",)") + 1
+            if param := callback.match(code, i, end):
                 yield param[1], param.end(), end
                 break
-            i = closing.get(i, i) + 1
     for param in ROW_PARAM.finditer(code):
-        # Typed function/closure body, or an expression closure up to its ';'.
-        stop = param.end()
-        while stop < len(code) and code[stop] not in "{;":
-            stop = closing.get(stop, stop) + 1
-        yield param[1], param.end(), closing.get(stop, stop)
-    cursors = set(SQL_CURSOR.findall(code))
-    for cursor in CURSOR_ROW.finditer(code):
-        if cursor[2] in cursors:
-            yield cursor[1], cursor.end(), closing[cursor.end() - 1]
+        # The next unmatched ')' closes a function's parameter list. A '|'
+        # closes a typed closure's parameters, whose body can be an expression.
+        stop = _until(code, closing, param.end(), ")|;{}")
+        if code.startswith("|", stop):
+            yield param[1], stop + 1, _body_end(code, closing, stop + 1)
+        elif code.startswith(")", stop):
+            body = _until(code, closing, stop + 1, "{;")
+            if code.startswith("{", body):
+                yield param[1], body + 1, closing[body]
+
+    # Only inspect initializers for names actually used as a fallible cursor.
+    rows = list(CURSOR_ROW.finditer(code))
+    cursor_names = {row[2] for row in rows}
+    cursors: dict[str, list[tuple[int, int, bool]]] = {}
+    for binding in LET_BINDING.finditer(code):
+        if binding[1] in cursor_names:
+            end = _until(code, closing, binding.end(), ";}")
+            scope_end = _until(code, closing, end, "}")
+            sql = CURSOR_QUERY.search(code, binding.end(), end) is not None
+            cursors.setdefault(binding[1], []).append((end, scope_end, sql))
+    for row in rows:
+        visible = (sql for start, stop, sql in reversed(cursors.get(row[2], [])) if start < row.start() < stop)
+        if not next(visible, False):
+            continue
+        end = closing[row.end() - 1]
+        if row[3]:  # let Some(r) = rows.next()? else { ... }; binds r after the else.
+            yield row[1], end + 1, _until(code, closing, end + 1, "}")
+        else:
+            yield row[1], row.end(), end
 
 
 def row_is_visible(code: str, closing: dict[int, int], name: str, start: int, use: int) -> bool:
@@ -119,13 +212,7 @@ def positional_row_gets(code: str) -> int:
     calls = list(ROW_GET.finditer(code))
     if not calls:
         return 0
-    closing = {}
-    stack = []
-    for token in re.finditer(r"[(){}\[\]]", code):
-        if token[0] in "([{":
-            stack.append(token.start())
-        else:
-            closing[stack.pop()] = token.start()
+    closing = _closing_delimiters(code)
     bindings = list(row_bindings(code, closing))
     # Rust's RowIndex is either a column name or a usize. Include computed
     # offsets as well as literals, including the common iterator over 0..n.
@@ -137,9 +224,7 @@ def positional_row_gets(code: str) -> int:
     for call in calls:
         arg = call.end()
         if call[2]:  # Row::get(&row, column)
-            while arg < closing[call.end() - 1] and code[arg] != ",":
-                arg = closing.get(arg, arg) + 1
-            arg += 1
+            arg = _until(code, closing, arg, ",)") + 1
         elif code[:call.start()].rstrip().endswith(".") or not any(
             name == call[1] and start <= call.start() < end
             and row_is_visible(code, closing, name, start, call.start())
@@ -339,8 +424,7 @@ def main() -> None:
             errors.append(f"stale crate {c!r} in budgets.toml: no longer in Cargo workspace")
 
     rows: list[tuple[str, int, int, int | None, bool]] = []
-    row_gets = 0
-    poison = 0
+    crate_debt: dict[str, CrateCounts] = {}
     shipped_loc = 0
     total_exemptions = gl.count_cargo_toml_allows(root / "Cargo.toml")
 
@@ -356,8 +440,8 @@ def main() -> None:
         )
         loc = counts.loc
         total_exemptions += counts.exemptions
-        row_gets += counts.row_gets
-        poison += counts.poison
+        if counts.row_gets or counts.poison:
+            crate_debt[c] = counts
         max_loc = int(entry["max_loc"]) if "max_loc" in entry else None
         if shipped:
             shipped_loc += loc
@@ -384,14 +468,18 @@ def main() -> None:
     debt_counts = {}
     for name, count in (
         ("max_unmigrated_clippy_crates", len(gl.LEGACY_UNMIGRATED_CRATES)),
-        ("max_positional_row_gets", row_gets),
-        ("max_poison_into_inner", poison),
+        ("max_positional_row_gets", sum(c.row_gets for c in crate_debt.values())),
+        ("max_poison_into_inner", sum(c.poison for c in crate_debt.values())),
     ):
-        cap = ws_budget[name]
+        cap = int(ws_budget[name])
         debt_counts[name] = (count, cap)
         print(f"{name}: {count}/{cap}")
         if count > cap:
             errors.append(f"{name}: {count} exceeds cap {cap}")
+
+    if any(actual > cap for name, (actual, cap) in debt_counts.items() if name != "max_unmigrated_clippy_crates"):
+        for crate, counts in crate_debt.items():
+            print(f"{crate}: positional_row_gets={counts.row_gets}, poison_into_inner={counts.poison}", file=sys.stderr)
 
     lib_sql = root / "schema" / "library.sql"
     srv_sql = root / "schema" / "server.sql"

@@ -375,8 +375,8 @@ for source, want in [
     ("fn read(item: &rusqlite::Row<'_>) { item /* column */ . get ( 0 ); }", 1),
     ("stm.query_map(params![call(a, b)], move |found| found.get :: <_, Option<[u8; 16]>> (3))", 1),
     ("conn.query_row(SQL, [], |r| Ok((r.get(0)?, r.get(1)?)))", 2),
-    ("ordered.visit(connection, |index, item| item.get(0))", 1),
-    ("rows(connection, SQL, |f| f.get(0))", 1),
+    ("fn read(connection: &Connection) { ordered.visit(connection, |index, item| item.get(0)) }", 1),
+    ("fn read(connection: &Connection) { rows(connection, SQL, |f| f.get(0)) }", 1),
     ("let mut rows = stmt.query([])?; while let Some(r) = rows.next()? { r.get(0); }", 1),
     ("while let Some(row) = packets.next()? { row.get(0); }", 0),
     ("fn read(r: &Row, i: usize) { r.get(i); r.get(i+2); }", 2),
@@ -387,7 +387,28 @@ for source, want in [
     ("stmt.query_map([], |row| row.get(0)); values.iter().map(|row| row.get(0));", 1),
     ("fn read(row: &Row) { { let row = bytes; row.get(0); } row.get(1); }", 1),
     ("fn read(row: &Row) { data.iter().map(|row| row.get(0)); row.get(1); }", 1),
-    ("fn read(row: &Row) { self.row.get(1); values.get(0); row.get_ref(2); }", 0),
+    ("fn read(row: &Row) { self.row.get(1); values.get(0); row.get_ref(2); }", 1),
+    ("stmt.query_one([], |r| (r.get_unwrap(0), Row::get_ref_unwrap(r, 1)))", 2),
+    ('stmt.query_one([], |r| (r.get_ref("name"), r.get_unwrap("title")))', 0),
+    ("items.list(ctx, |row| row.get(0))", 0),
+    ("use rusqlite::Connection; items.list(ctx, |row| row.get(0))", 0),
+    ("items.rows(ctx, |row| row.get(0))", 0),
+    ("items.visit(ctx, |i, row| row.get(0))", 0),
+    ("for_each_in(ctx, xs, |row| row.get(0))", 0),
+    ("xs.map(|row: &Row| row.get(0)).and_then(|row| row.get(1))", 1),
+    ("let pair = (|row: &Row| row.get(0), row.get(1));", 1),
+    ("let ops = [|row: &Row| row.get(0)]; row.get(1);", 1),
+    ("{ let op = |row: &Row| row.get(0); } row.get(1);", 1),
+    ("let op = { |row: &Row| row.get(0) }; row.get(1);", 1),
+    ("let op = |n, row: &Row, i: usize| -> Result<_, Error> { row.get(i) }; row.get(1);", 1),
+    ("let mut rs = match kind { A => stmt.query([])?, B => other.query([])? }; "
+     "while let Some(r) = rs.next()? { r.get(0); }", 1),
+    ("let mut rs: rusqlite::Rows<'_> = self.conn.prepare(SQL)?.query([])?; "
+     "let Some(r) = rs.next()? else { return Ok(()); }; r.get(2);", 1),
+    ("{ let mut rs = self.stmt.raw_query(); let Some(r) = rs.next()? else { return }; r.get(0) } "
+     "r.get(1)", 1),
+    ("let rs = stmt.query([])?; let rs = packets; "
+     "while let Some(row) = rs.next()? { row.get(0); }", 0),
 ]:
     got = cb.positional_row_gets(gl.scan_rust(source.splitlines()).code_text)
     check(got == want, f"{source}: counted {got} positional reads, want {want}")
@@ -402,6 +423,25 @@ for source, want in [
     ("match writer.into_inner() { Ok(file) => file, Err(e) => e.into_inner() }", 0),
     ("state.read().unwrap_or_else(|err| other.into_inner())", 0),
     ("writer.into_inner().unwrap_or_else(|err| err.into_inner())", 0),
+    ("match self.get_state().lock() { Ok(g) => { match writer.into_inner() { "
+     "Err(e) => e.into_inner(), Ok(x) => x } }, Err(e) if check(&e) => Some(e.into_inner()), }", 1),
+    ("match m.lock() { Err(e) => { match writer.into_inner() { Err(e) => e.into_inner(), Ok(x) => x }; "
+     "e.into_inner() }, Ok(g) => g }", 1),
+    ("match m.lock() { Ok(g) => match writer.into_inner() { Err(e) => e.into_inner(), Ok(x) => x } "
+     "Err(e) => e.into_inner() }", 1),
+    ("match writer.into_inner() { Err(e) if ready() => Some(e.into_inner()), Ok(x) => x }", 0),
+    ("mutex.lock().unwrap_or_else(|mut e: std::sync::PoisonError<_>| (*e.into_inner()).clone())", 1),
+    ("state.read().map_or_else(|e| Some(e.into_inner()), |e| Some(e.into_inner()))", 1),
+    ("state.write().map_or_else(|e| other.into_inner(), |e| e.into_inner())", 0),
+    ("if let Err(mut e) = self.get_state().lock() { log(e.into_inner()) } else { e.into_inner() }", 1),
+    ("if let Err(e) = writer.into_inner() { log(e.into_inner()) }", 0),
+    ("match m.try_lock() { Err(TryLockError::Poisoned(mut e)) => Some(e.into_inner()), _ => None }", 1),
+    ("match err { std::sync::TryLockError::Poisoned(e) => e.into_inner(), _ => return }", 1),
+    ("if let Err(TryLockError::Poisoned(e)) = m.try_read() { e.into_inner() }", 1),
+    ("cv.wait(g).unwrap_or_else(|e| e.into_inner())", 1),
+    ("cv.wait_while(g, |x| check(x)).map_or_else(|e| Some(e.into_inner()), Some)", 1),
+    ("match cv.wait_timeout(g, duration()) { Err(e) => Some(e.into_inner()), Ok(v) => Some(v) }", 1),
+    ("if let Err(e) = cv.wait_timeout_while(g, d, |x| { check(x) }) { e.into_inner() }", 1),
     ("Mutex::into_inner(lock); token.into_inner(); BufWriter::into_inner(output);", 0),
 ]:
     got = cb.poison_recoveries(gl.scan_rust(source.splitlines()).code_text)
@@ -751,6 +791,9 @@ const EXAMPLE: &str = r##"{debt}"##;
         over = run_budgets(root)
         check(over.returncode == 1 and f"{metric}: {count} exceeds cap {count - 1}" in over.stderr,
               f"{metric} must independently reject growth: {over.stderr}")
+        if metric in {"max_positional_row_gets", "max_poison_into_inner"}:
+            check("crates/alpha: positional_row_gets=1, poison_into_inner=1" in over.stderr,
+                  f"{metric} must report the contributing crates: {over.stderr}")
         write(root / "budgets.toml", config.replace(exact, f"{metric} = {count + 1}"))
         expect(True, f"below {metric}")
 

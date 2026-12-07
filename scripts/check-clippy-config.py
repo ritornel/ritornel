@@ -14,7 +14,6 @@ import tomllib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import guardrails_lib as gl
-from guardrails_lib import LEGACY_UNMIGRATED_CRATES
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -113,17 +112,22 @@ def main() -> None:
     check_manifest_disallowed_overrides(root / "Cargo.toml", root, errors)
 
     checked = 0
-    for crate in gl.discover_crates(root, use_cargo=not args.skip_cargo):
+    crates = gl.discover_crates(root, use_cargo=not args.skip_cargo)
+    for stale in sorted(gl.LEGACY_UNMIGRATED_CRATES.difference(crates)):
+        errors.append(f"{stale}: remove missing crate from LEGACY_UNMIGRATED_CRATES")
+    for crate in crates:
         check_manifest_disallowed_overrides(root / crate / "Cargo.toml", root, errors)
 
         cfg_path = root / crate / "clippy.toml"
         if not cfg_path.exists():
-            if crate not in LEGACY_UNMIGRATED_CRATES:
+            if crate not in gl.LEGACY_UNMIGRATED_CRATES:
                 errors.append(
                     f"{crate}: missing clippy.toml (every strict or newly added crate must copy clippy.template.toml)"
                 )
             continue
 
+        if crate in gl.LEGACY_UNMIGRATED_CRATES:
+            errors.append(f"{crate}: clippy.toml exists; remove crate from LEGACY_UNMIGRATED_CRATES")
         checked += 1
         cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
         methods = extract_paths(cfg.get("disallowed-methods", []))
