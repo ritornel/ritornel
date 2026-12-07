@@ -70,6 +70,17 @@ class Compatibility(unittest.TestCase):
         self.check({"type": "string", "default": {"description": "old"}},
                    {"type": "string", "default": {}}, ok=False)
 
+    def test_enum_class_is_open_or_closed(self):
+        for value in (True, None, 1, "clsoed", "Open", ""):
+            with self.subTest(value=value):
+                node = {"enum": ["a"], "x-ritornel-enum-class": value}
+                with self.assertRaises(ValueError):
+                    schemas.validate(typed(node, "fromServer", "Model"))
+                with self.assertRaises(ValueError):
+                    self.check(node, {**node, "enum": ["a", "b"]}, ok=False)
+        for value in ("open", "closed"):
+            schemas.validate(typed({"enum": ["a"], "x-ritornel-enum-class": value}, "fromServer", "Model"))
+
     def test_enums_and_unions(self):
         a, b = {"const": "a", "type": "string"}, {"const": "b", "type": "string"}
         stamped = {**b, "x-ritornel-since": 13}
@@ -253,14 +264,11 @@ class GitChecks(unittest.TestCase):
     def write(self, name, value):
         (self.root / name).write_text(value, encoding="utf-8")
 
-    def check(self, ok, *args, base="release", released=None):
+    def check(self, ok, *args, base="release"):
         env = os.environ.copy()
         env.pop("RITORNEL_CONTRACT_BASE", None)
-        env.pop("RITORNEL_CONTRACT_RELEASED", None)
         if base is not None:
             env["RITORNEL_CONTRACT_BASE"] = base
-        if released is not None:
-            env["RITORNEL_CONTRACT_RELEASED"] = released
         result = subprocess.run([sys.executable, "scripts/check-contract.py", *args], cwd=self.root,
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
@@ -298,25 +306,41 @@ class GitChecks(unittest.TestCase):
         self.write("contract/contract.ts", "export const CONTRACT_VERSION = 14;\n")
         self.check(False)
 
-    def test_unreleased_version_is_amended_in_place(self):
-        for floor, ok in ((13, True), (12, False)):
-            with self.subTest(floor=floor):
-                self.snapshot(13, floor, permissions=["read"])
-                self.git("add", ".")
-                self.git("commit", "-qm", f"unreleased 13, floor {floor}")
-                self.git("tag", "-f", "unreleased")
-                self.snapshot(13, floor, permissions=["read", "write"])
-                # Without a release branch to read, a change raises the version.
-                self.check(False, base="unreleased")
-                # Released peers at 12 in the range keep it from being amended.
-                self.check(ok, base="unreleased", released="release")
-                # Once 13 is released, it is not amended again.
-                self.check(False, base="unreleased", released="unreleased")
-                self.snapshot(14, floor, permissions=["read", "write"])
-                self.check(True, base="unreleased", released="release")
-                # No peer holds an unreleased version, so even a removal amends it.
-                self.snapshot(13, floor, permissions=[])
-                self.check(ok, base="unreleased", released="release")
+    def commit(self, tag, version, floor, **updates):
+        self.snapshot(version, floor, **updates)
+        self.git("add", ".")
+        self.git("commit", "-qm", f"{version}, floor {floor}")
+        self.git("tag", "-f", tag)
+
+    def released(self, ref):
+        self.git("update-ref", "refs/remotes/origin/main", ref)
+
+    def test_unreleased_v18_is_amended_in_place(self):
+        self.commit("v18", 18, 18, permissions=["read"])
+        self.snapshot(18, 18, permissions=["read", "write"])
+        # Without a release branch to read, a change raises the version.
+        self.check(False, base="v18")
+        self.released("release")
+        self.check(True, base="v18")
+        # No peer holds an unreleased version, so even a removal amends it.
+        self.snapshot(18, 18, permissions=[])
+        self.check(True, base="v18")
+        self.snapshot(19, 18, permissions=["read", "write"])
+        self.check(True, base="v18")
+        # Once the release branch carries 18, it is not amended again.
+        self.released("v18")
+        self.snapshot(18, 18, permissions=["read", "write"])
+        self.check(False, base="v18")
+
+    def test_only_v18_at_floor_18_is_amended(self):
+        self.commit("v18", 18, 18)
+        for version, floor in ((18, 17), (17, 17), (19, 19), (19, 18)):
+            with self.subTest(version=version, floor=floor):
+                self.commit("base", version, floor, permissions=["read"])
+                self.snapshot(version, floor, permissions=[])
+                for released in ("release", "v18"):
+                    self.released(released)
+                    self.check(False, base="base")
 
     def test_real_wire_version_bump_preserves_owner_floor(self):
         path = "contract/contract.json"

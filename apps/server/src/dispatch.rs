@@ -3291,7 +3291,7 @@ mod tests {
     }
 
     #[test]
-    fn hello_takes_unknown_fields_and_refuses_only_an_unshared_range() {
+    fn hello_ignores_unknown_fields_across_ranges() {
         let (core, _scratch) = core();
         let ranges = [
             (CONTRACT_VERSION, MIN_CONTRACT_VERSION, true),

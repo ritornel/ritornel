@@ -75,9 +75,15 @@ def without(mapping, *keys):
     return {k: v for k, v in mapping.items() if k not in keys}
 
 
+ENUM_CLASSES = ("open", "closed")
+
+
 def enum_class(node):
     """An enum or union is closed unless annotated open: readers refuse an unknown value."""
-    return node.get("x-ritornel-enum-class", "closed")
+    value = node.get("x-ritornel-enum-class", "closed")
+    if not isinstance(value, str) or value not in ENUM_CLASSES:
+        raise ValueError(f"invalid x-ritornel-enum-class {value!r}")
+    return value
 
 
 def validate(doc):
@@ -91,6 +97,7 @@ def validate(doc):
         if isinstance(node, bool):
             return
         stamp(node, "x-ritornel-since")
+        enum_class(node)
         if "$ref" in node:
             resolve(doc, node["$ref"])
         for child in children(node):
@@ -184,7 +191,7 @@ class Comparison:
             for key in new_props.keys() - props.keys():
                 if not self.stamped(new_props[key], "x-ritornel-since"):
                     return f"{path}.{key} needs x-ritornel-since"
-        closed = enum_class(b) == "closed"
+        closed = enum_class(b) != "open"
         if "enum" in a and a["enum"] != b.get("enum"):
             old_values = {canonical(v) for v in a["enum"]}
             new_values = {canonical(v) for v in b.get("enum", [])}

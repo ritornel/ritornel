@@ -23,6 +23,9 @@ SQL = "schema/replica.sql"
 LEGACY = "contract/contract.version"
 TRUNKS = ("origin/main", "origin/v0.2")
 RELEASED = "origin/main"
+# The one version amended in place: it has not shipped while the release
+# branch carries an older one. Every later version is raised once instead.
+UNRELEASED = 18
 
 
 def fail(message: str) -> None:
@@ -70,13 +73,12 @@ def resolve_trunk_base() -> str:
 
 def released_version() -> int | None:
     """The contract version the release branch carries, or None where it cannot be read."""
-    ref = os.environ.get("RITORNEL_CONTRACT_RELEASED", RELEASED)
-    found = re.search(r"^version (\d+)$", source(LEGACY, ref) or "", re.M)
+    found = re.search(r"^version (\d+)$", source(LEGACY, RELEASED) or "", re.M)
     return int(found[1]) if found else None
 
 
 def source(path, ref=None):
-    if ref:
+    if ref is not None:
         return git("show", f"{ref}:{path}")
     p = pathlib.Path(path)
     return p.read_text(encoding="utf-8") if p.is_file() else None
@@ -124,10 +126,10 @@ class Contract:
 
     def compare(self, old, ref, trunk, released=None):
         changed = (self.digest, self.floor) != (old.digest, old.floor)
-        # While every version in the range is above the release branch's, no
-        # peer at it has shipped, so a change amends the version in place.
-        amended = (trunk and changed and self.version == old.version
-                   and released is not None and self.floor > released)
+        # Before the release branch carries it, no peer at the unreleased
+        # version has shipped, so a change amends that version in place.
+        amended = (trunk and changed and released is not None and released < UNRELEASED
+                   and old.version == self.version == self.floor == UNRELEASED)
         if trunk and not amended and self.version != old.version + int(changed):
             raise ValueError(f"expected CONTRACT_VERSION {old.version + int(changed)} against {ref}, got {self.version}")
         if not trunk and self.version == old.version and changed:

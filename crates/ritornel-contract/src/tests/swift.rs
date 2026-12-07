@@ -341,8 +341,7 @@ fn model(name: &str, s: &Value, types: &Names) -> String {
     out
 }
 
-/// Whether an enum keeps values it does not know: only one annotated open,
-/// since the server's own readers refuse them everywhere else.
+/// Whether an enum keeps values it does not know: only one annotated open.
 fn open(s: &Value) -> bool {
     match s["x-ritornel-enum-class"].as_str() {
         None | Some("closed") => false,
