@@ -335,15 +335,35 @@ fn settle(
         return Ok(None);
     }
     if let Some((recording, track)) = wanted {
+        let (release_id, release_group_id): (Option<i64>, Option<i64>) = match track {
+            Some(track_id) => connection
+                .prepare_cached(
+                    "SELECT t.release_id, r.release_group_id
+                     FROM track t LEFT JOIN release r ON r.id = t.release_id
+                     WHERE t.id = ?1",
+                )?
+                .query_row([track_id], |row| Ok((row.get(0)?, row.get(1)?)))?,
+            None => (None, None),
+        };
         connection
             .prepare_cached(
-                "INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-                 VALUES (?1, ?2, ?3, 'scrobble_text', ?4)
+                "INSERT INTO placement
+                   (source_item_id, recording_id, track_id, release_id, release_group_id,
+                    method, rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'scrobble_text', ?6)
                  ON CONFLICT(source_item_id) DO UPDATE SET recording_id = excluded.recording_id,
-                   track_id = excluded.track_id, method = excluded.method, by_user = 0,
-                   needs_review = 0, across_albums = 0, rev = excluded.rev",
+                   track_id = excluded.track_id, release_id = excluded.release_id,
+                   release_group_id = excluded.release_group_id, method = excluded.method,
+                   by_user = 0, needs_review = 0, across_albums = 0, rev = excluded.rev",
             )?
-            .execute((item, recording, track, write.rev()))?;
+            .execute((
+                item,
+                recording,
+                track,
+                release_id,
+                release_group_id,
+                write.rev(),
+            ))?;
     } else {
         connection
             .prepare_cached("DELETE FROM placement WHERE source_item_id = ?1")?

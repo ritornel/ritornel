@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  46f7c386485a3f4b68e6f9f50d957df3ee85484b1867c1abd825c7c03ef89f45
+--   0001_initial  9dbd3c2d6ee7a20f394ea9b5fb87bb771edf9a3c23aeeb8cdea21347c9a76b7b
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -188,21 +188,27 @@ BEGIN
 END;
 
 CREATE TABLE placement (
-  source_item_id INTEGER PRIMARY KEY REFERENCES source_item(id),
-  recording_id   INTEGER NOT NULL REFERENCES recording(id),
-  track_id       INTEGER,
-  method         TEXT NOT NULL CHECK (method IN
-                   ('user', 'same_audio', 'identifier', 'tags_duration', 'new', 'scrobble_text')),
-  by_user        INTEGER NOT NULL DEFAULT 0 CHECK (by_user IN (0, 1)),
-  needs_review   INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
-  across_albums  INTEGER NOT NULL DEFAULT 0 CHECK (across_albums IN (0, 1)),
-  rev            INTEGER NOT NULL,
-  FOREIGN KEY (track_id, recording_id) REFERENCES track (id, recording_id)
+  source_item_id   INTEGER PRIMARY KEY REFERENCES source_item(id),
+  recording_id     INTEGER NOT NULL REFERENCES recording(id),
+  track_id         INTEGER,
+  release_id       INTEGER REFERENCES entity(id),
+  release_group_id INTEGER REFERENCES entity(id),
+  method           TEXT NOT NULL CHECK (method IN
+                     ('user', 'same_audio', 'identifier', 'tags_duration', 'new', 'scrobble_text')),
+  by_user          INTEGER NOT NULL DEFAULT 0 CHECK (by_user IN (0, 1)),
+  needs_review     INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
+  across_albums    INTEGER NOT NULL DEFAULT 0 CHECK (across_albums IN (0, 1)),
+  rev              INTEGER NOT NULL,
+  FOREIGN KEY (track_id, recording_id) REFERENCES track (id, recording_id),
+  CHECK ((release_id IS NULL) = (release_group_id IS NULL)),
+  CHECK (track_id IS NOT NULL OR release_id IS NULL)
 ) STRICT;
 
 CREATE INDEX placement_recording ON placement (recording_id);
 
 CREATE INDEX placement_track ON placement (track_id) WHERE track_id IS NOT NULL;
+
+CREATE INDEX placement_release ON placement (release_id) WHERE release_id IS NOT NULL;
 
 CREATE TABLE audio_asset (
   id                 INTEGER PRIMARY KEY,

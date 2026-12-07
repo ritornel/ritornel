@@ -808,12 +808,12 @@ fn matches_in_place(schema: usize) {
          DROP TABLE assignment;
          DROP TABLE identity_decision;
          CREATE TABLE placement (
-           source_item_id INTEGER PRIMARY KEY, recording_id, track_id, method,
-           by_user, needs_review, across_albums, rev);
+           source_item_id INTEGER PRIMARY KEY, recording_id, track_id, release_id,
+           release_group_id, method, by_user, needs_review, across_albums, rev);
          INSERT INTO placement VALUES
-           (1, 10, 13, 'new', 0, 0, 0, 2),
-           (2, 18, 21, 'new', 0, 0, 0, 2),
-           (3, 10, 13, 'scrobble_text', 0, 0, 0, 3);",
+           (1, 10, 13, 12, 11, 'new', 0, 0, 0, 2),
+           (2, 18, 21, 20, 19, 'new', 0, 0, 0, 2),
+           (3, 10, 13, 12, 11, 'scrobble_text', 0, 0, 0, 3);",
         )
         .unwrap();
     imported
@@ -2810,4 +2810,78 @@ fn rejects_invalid_identity_versions_bytes_before_migration_0005() {
             "pre-0005 case {idx} ({expr}): {res:?}"
         );
     }
+}
+
+#[test]
+fn retired_and_scrobble_subject_placements_backfill_release_links() {
+    let dir = folder();
+    let (source, destination) = (dir.path().join("v01.db"), dir.path().join("v02.db"));
+    v01_library(&source, 16);
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(
+        "UPDATE source_item SET retired_at_ms = 1794776500000 WHERE id = 2;
+         INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (90, 'recording', randomblob(16), 4);
+         INSERT INTO recording (id, public_id, display_title, rev)
+           VALUES (90, randomblob(16), 'Albumless', 4);
+         INSERT INTO source_item
+           (id, public_id, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+           VALUES (4, randomblob(16), 2, 'scrobble_subject', '[\"Moss Arcade\",\"\",\"Albumless\"]',
+                   1794776510000, 4);
+         INSERT INTO identity_decision
+           (id, action, source_item_id, method, resolver_version, normalizer_version,
+            evidence_json, needs_review, actor_kind, decided_at_ms, rev)
+           VALUES (40, 'bind', 4, 'scrobble_text', 1, 1, '{}', 0, 'resolver', 1794776510000, 4);
+         INSERT INTO assignment
+           (id, source_item_id, recording_id, appearance_id, decision_id, effective_from_ms, rev)
+           VALUES (40, 4, 90, NULL, 40, 1794776510000, 4);",
+    )
+    .unwrap();
+    drop(db);
+
+    import(&source, &destination).unwrap();
+    let imported = Connection::open(&destination).unwrap();
+    assert_eq!(
+        listed(
+            &imported,
+            "SELECT p.source_item_id, si.item_kind, si.retired_at_ms IS NOT NULL,
+                    p.track_id, p.release_id, p.release_group_id
+             FROM placement p JOIN source_item si ON si.id = p.source_item_id
+             ORDER BY p.source_item_id"
+        ),
+        vec![
+            vec![
+                Value::Integer(1),
+                Value::Text("file".to_owned()),
+                Value::Integer(0),
+                Value::Integer(13),
+                Value::Integer(12),
+                Value::Integer(11),
+            ],
+            vec![
+                Value::Integer(2),
+                Value::Text("file".to_owned()),
+                Value::Integer(1),
+                Value::Integer(21),
+                Value::Integer(20),
+                Value::Integer(19),
+            ],
+            vec![
+                Value::Integer(3),
+                Value::Text("scrobble_subject".to_owned()),
+                Value::Integer(0),
+                Value::Integer(13),
+                Value::Integer(12),
+                Value::Integer(11),
+            ],
+            vec![
+                Value::Integer(4),
+                Value::Text("scrobble_subject".to_owned()),
+                Value::Integer(0),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+        ]
+    );
 }

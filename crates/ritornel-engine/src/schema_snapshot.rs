@@ -782,3 +782,61 @@ fn import_run_triggers_hold() {
         "unexpected replace error: {rep_err}"
     );
 }
+
+#[test]
+fn placement_release_link_check_constraints_hold() {
+    let lib = library();
+    seed_device_fixture(&lib);
+    lib.execute_batch(
+        "INSERT INTO entity (id, kind, public_uuid, rev)
+           VALUES (3, 'release_group', randomblob(16), 1),
+                  (4, 'release', randomblob(16), 1);
+         INSERT INTO source_item
+           (id, public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+           VALUES (3, randomblob(16), 1, 'file', 'c.flac', 100, 1);",
+    )
+    .unwrap();
+    // Both NULL when track_id is NULL is valid; non-null release_id requires
+    // release_group_id and track_id.
+    lib.execute(
+        "INSERT INTO placement
+           (source_item_id, recording_id, track_id, release_id, release_group_id, method, rev)
+         VALUES (1, 1, NULL, NULL, NULL, 'new', 1)",
+        [],
+    )
+    .unwrap();
+    assert!(
+        lib.execute(
+            "INSERT INTO placement
+               (source_item_id, recording_id, track_id, release_id, release_group_id, method, rev)
+             VALUES (2, 1, 2, 4, NULL, 'new', 1)",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        lib.execute(
+            "INSERT INTO placement
+               (source_item_id, recording_id, track_id, release_id, release_group_id, method, rev)
+             VALUES (2, 1, 2, NULL, 3, 'new', 1)",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        lib.execute(
+            "INSERT INTO placement
+               (source_item_id, recording_id, track_id, release_id, release_group_id, method, rev)
+             VALUES (2, 1, NULL, 4, 3, 'new', 1)",
+            [],
+        )
+        .is_err()
+    );
+    lib.execute(
+        "INSERT INTO placement
+           (source_item_id, recording_id, track_id, release_id, release_group_id, method, rev)
+         VALUES (3, 1, 2, 4, 3, 'new', 1)",
+        [],
+    )
+    .unwrap();
+}

@@ -318,26 +318,36 @@ impl World {
             );
         }
         for (item, out) in self.library.items.iter_mut().zip(&resolution.items) {
-            if !out.changed {
-                continue;
-            }
-            item.current = Some(Current {
-                recording: recording(out.recording.unwrap()),
-                appearance: out.appearance.map(|r| match r {
+            if out.changed {
+                let app = out.appearance.map(|r| match r {
                     Ref::Row(row) => row,
                     Ref::New(at) => appearances[at],
-                }),
-                method: out.decision.as_ref().unwrap().method,
-                by_user: false,
-                needs_review: out.decision.as_ref().unwrap().needs_review,
-                across_albums: out
-                    .decision
-                    .as_ref()
-                    .unwrap()
-                    .evidence
-                    .across_albums
-                    .is_some(),
-            });
+                });
+                let release = app.and_then(|a| self.library.appearances.get(&a)?.1);
+                let release_group =
+                    release.and_then(|r| Some(self.library.releases.get(&r)?.group));
+                item.current = Some(Current {
+                    recording: recording(out.recording.unwrap()),
+                    appearance: app,
+                    release,
+                    release_group,
+                    method: out.decision.as_ref().unwrap().method,
+                    by_user: false,
+                    needs_review: out.decision.as_ref().unwrap().needs_review,
+                    across_albums: out
+                        .decision
+                        .as_ref()
+                        .unwrap()
+                        .evidence
+                        .across_albums
+                        .is_some(),
+                });
+            } else if let Some(current) = &mut item.current
+                && let Some(rel) = current.release
+                && let Some(existing) = self.library.releases.get(&rel)
+            {
+                current.release_group = Some(existing.group);
+            }
         }
         let after = self.live_members();
         for key in created {
@@ -1554,6 +1564,8 @@ fn the_owners_assignment_is_kept_and_an_exclusion_removes_a_candidate() {
     world.library.items[1].current = Some(Current {
         recording: other,
         appearance: None,
+        release: None,
+        release_group: None,
         method: Method::User,
         by_user: true,
         needs_review: false,
@@ -4723,5 +4735,86 @@ fn track_appearance_reidentifies_from_member_memory_after_temporary_move() {
             .iter()
             .any(|s| s.kind == Kind::TrackAppearance && s.entity == original_app.into())
     );
+    world.assert_settled();
+}
+
+#[test]
+fn live_replaced_founders_preserve_release_and_group_after_derived_wipe() {
+    let mut world = World::default();
+    let t1 = world.add(
+        file("Moss Arcade/Tin Weather/01.flac", 1)
+            .song("Harbor Fog", "Moss Arcade", 200)
+            .on("Tin Weather", Some(1), 1)
+            .by("Moss Arcade")
+            .with(|f| f.release_mbid = Some("rel-orig".to_owned())),
+    );
+    world.settle();
+    let rel = world.release(t1).unwrap();
+    let group = world.group(t1);
+
+    let t2 = world.add(
+        file("Moss Arcade/Tin Weather/02.flac", 2)
+            .song("Low Tide", "Moss Arcade", 210)
+            .on("Tin Weather", Some(1), 2)
+            .by("Moss Arcade")
+            .with(|f| f.release_mbid = Some("rel-orig".to_owned())),
+    );
+    world.settle();
+    assert_eq!(world.release(t2), Some(rel));
+    assert_eq!(world.group(t2), group);
+
+    world.edit(Kind::Release, rel, "date", "1998");
+    world.edit(Kind::ReleaseGroup, group, "original_date", "1997");
+    world.library.items[0].retired = true;
+    world.settle();
+    assert!(
+        !world
+            .library
+            .emptied_memory
+            .contains_key(&(Kind::Release, EntityKey::from(rel)))
+            && !world
+                .library
+                .emptied_memory
+                .contains_key(&(Kind::ReleaseGroup, EntityKey::from(group)))
+    );
+
+    // Simulate a full derived wipe: clear derived maps and re-seed from durable `current`.
+    world.library.appearances.clear();
+    world.library.releases.clear();
+    world.library.groups.clear();
+    for item in &world.library.items {
+        if let Some(c) = item.current {
+            if let Some(app) = c.appearance {
+                world
+                    .library
+                    .appearances
+                    .entry(app)
+                    .or_insert((c.recording, c.release));
+            }
+            if let (Some(r), Some(g)) = (c.release, c.release_group) {
+                world.library.releases.entry(r).or_insert(ExistingRelease {
+                    chosen_group: None,
+                    group: g,
+                });
+                world.library.groups.entry(g).or_default();
+            }
+        }
+    }
+
+    let rebuilt = world.settle();
+    assert_eq!(world.release(t2), Some(rel));
+    assert_eq!(world.group(t2), group);
+    let rel_out = rebuilt
+        .releases
+        .iter()
+        .find(|out| out.r == Ref::Row(rel))
+        .unwrap();
+    assert_eq!(rel_out.date.as_deref(), Some("1998"));
+    let grp_out = rebuilt
+        .groups
+        .iter()
+        .find(|out| out.r == Ref::Row(group))
+        .unwrap();
+    assert_eq!(grp_out.first_date.as_deref(), Some("1997"));
     world.assert_settled();
 }

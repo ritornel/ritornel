@@ -1094,12 +1094,15 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
             first_seen_at_ms, rev)
            SELECT 900, randomblob(16), source_instance_id, 'file', 'Moss Arcade/copy.flac', 1, 0, 0, ?1
            FROM source_item WHERE item_kind = 'file' LIMIT 1;
-         INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
-           VALUES (900, 900, 901, 'new', ?1);",
+         INSERT INTO placement
+           (source_item_id, recording_id, track_id, release_id, release_group_id, method, rev)
+           SELECT 900, 900, 901, r.id, r.release_group_id, 'new', ?1
+           FROM track t JOIN release r ON r.id = t.release_id WHERE t.id = 901;",
     );
     // The play was bound to the merged recording before the merge.
     rig.exec(
-        "UPDATE placement SET recording_id = 900, track_id = NULL
+        "UPDATE placement SET recording_id = 900, track_id = NULL, release_id = NULL,
+                release_group_id = NULL
            WHERE source_item_id IN
              (SELECT id FROM source_item WHERE item_kind = 'scrobble_subject');",
     );
@@ -1128,7 +1131,12 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
         "INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
            SELECT 901, 'track', id, ?1 FROM track
            WHERE display_title = 'Paper Kites' AND id <> 901;
-         UPDATE placement SET recording_id = 900, track_id = 901
+         UPDATE placement SET recording_id = 900, track_id = 901,
+                release_id = (SELECT release_id FROM track WHERE id = 901),
+                release_group_id = (
+                  SELECT r.release_group_id FROM track t JOIN release r ON r.id = t.release_id
+                  WHERE t.id = 901
+                )
            WHERE source_item_id IN
              (SELECT id FROM source_item WHERE item_kind = 'scrobble_subject');",
     );
@@ -1165,7 +1173,12 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
          INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
            SELECT 951, 'track', id, ?1 FROM track
            WHERE display_title = 'Paper Kites' AND id NOT IN (901, 951);
-         UPDATE placement SET recording_id = 950, track_id = 951
+         UPDATE placement SET recording_id = 950, track_id = 951,
+                release_id = (SELECT release_id FROM track WHERE id = 951),
+                release_group_id = (
+                  SELECT r.release_group_id FROM track t JOIN release r ON r.id = t.release_id
+                  WHERE t.id = 951
+                )
            WHERE source_item_id IN
              (SELECT id FROM source_item WHERE item_kind = 'scrobble_subject');",
     );

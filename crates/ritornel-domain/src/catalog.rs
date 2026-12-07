@@ -924,20 +924,27 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             .entry(current.recording)
             .or_default()
             .push(item.id);
+        let rel = current.release.or_else(|| {
+            current
+                .appearance
+                .and_then(|app| library.appearances.get(&app)?.1)
+        });
         if let Some(app) = current.appearance {
             before_track_members.entry(app).or_default().push(item.id);
-            if let Some((_, Some(rel))) = library.appearances.get(&app) {
-                let rel_c = release_canon(*rel);
-                before_release_members
-                    .entry(rel_c)
-                    .or_default()
-                    .push(item.id);
-                if let Some(existing) = library.releases.get(&rel_c) {
-                    before_group_members
-                        .entry(existing.group)
-                        .or_default()
-                        .push(item.id);
-                }
+        }
+        if let Some(rel) = rel {
+            let rel_c = release_canon(rel);
+            before_release_members
+                .entry(rel_c)
+                .or_default()
+                .push(item.id);
+            let grp = library
+                .releases
+                .get(&rel_c)
+                .map(|existing| existing.group)
+                .or(current.release_group);
+            if let Some(grp) = grp {
+                before_group_members.entry(grp).or_default().push(item.id);
             }
         }
     }
@@ -1032,8 +1039,11 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
         .collect();
 
     let release_of = |item: &Item| -> Option<ReleaseKey> {
-        let appearance = item.current.and_then(|current| current.appearance)?;
-        let release = library.appearances.get(&appearance)?.1?;
+        let current = item.current?;
+        let release = current.release.or_else(|| {
+            let appearance = current.appearance?;
+            library.appearances.get(&appearance)?.1
+        })?;
         Some(release_canon(release))
     };
 

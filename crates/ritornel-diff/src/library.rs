@@ -33,8 +33,11 @@ const RETIRED_SETTINGS: &[&str] = &[
 ];
 
 const PLACEMENT: &str = "(SELECT a.source_item_id,a.recording_id,a.appearance_id AS track_id,
+    ta.release_id,rel.release_group_id,
     d.method,d.actor_kind <> 'resolver' AS by_user,d.needs_review,across_albums(d.evidence_json)
     AS across_albums,a.rev FROM assignment a JOIN identity_decision d ON d.id=a.decision_id
+    LEFT JOIN track_appearance ta ON ta.id=a.appearance_id
+    LEFT JOIN release rel ON rel.id=ta.release_id
     WHERE a.superseded_at_ms IS NULL)";
 
 const ENTITIES: &[(&str, &str, i64)] = &[
@@ -62,6 +65,8 @@ const REMAPS: &[(&str, &str, i64, bool)] = &[
     ("artist_picture", "artist_id", 1, false),
     ("placement", "recording_id", 2, false),
     ("placement", "track_id", 5, false),
+    ("placement", "release_id", 4, false),
+    ("placement", "release_group_id", 3, false),
     ("play_event", "recording_id", 2, false),
     ("play_event", "appearance_id", 5, false),
     ("history_adjustment", "recording_id", 2, false),
