@@ -236,7 +236,7 @@ Derivation reads the streams in force (`history_streams.rs`) beside the scrobble
 
 ## Export
 
-`history.export` (`crates/ritornel-history/src/export.rs`, `apps/server/src/dispatch/export.rs`, `ritornelctl export`) writes a portable, self-contained directory (`ritornel-record-<timestamp>`, staged under a dotted name and atomically renamed, with owner-only file permissions) from a single read-only SQLite transaction (`EXPORT_FORMAT = "ritornel-record"`, `EXPORT_VERSION = 6`), refused while a rebuild is under way ("Incremental updates and rebuilds"):
+`history.export` (`crates/ritornel-history/src/export.rs`, `apps/server/src/dispatch/export.rs`, `ritornelctl export`) writes a portable, self-contained directory (`ritornel-record-<timestamp>`, staged under a dotted name and atomically renamed, with owner-only file permissions) from a single read-only SQLite transaction (`EXPORT_FORMAT = "ritornel-record"`, `EXPORT_VERSION = 6`), refused while a rebuild is under way ("Incremental updates and rebuilds") and refused as `invalid` (`export_folder_inside`) into a folder that resolves inside the data directory, where it would be lost with the databases it was read from:
 
 | File | Contents |
 |---|---|

@@ -525,6 +525,23 @@ impl ServerStore {
         self.read(|connection| receipt(connection, &command))
     }
 
+    /// Keeps `result` as the receipt of a server-local command carried out
+    /// before, once: the same command again keeps the first, and the same ID
+    /// with another request is refused.
+    pub fn keep_result(
+        &self,
+        command: Command,
+        method: &'static str,
+        result: String,
+    ) -> Result<(), Error> {
+        self.transact(move |transaction, now_ms, _| {
+            if receipt(transaction, &command)?.is_none() {
+                record_receipt(transaction, &command, method, &result, now_ms)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Removes expired server-local command receipts after startup migrations finish.
     pub fn prune_receipts(&self) -> Result<(), Error> {
         self.transact(|tx, now_ms, _| prune_receipts(tx, now_ms))

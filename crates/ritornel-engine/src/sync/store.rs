@@ -1154,8 +1154,47 @@ impl LibraryStore {
     /// where it names a run that crashed as it finished, records that run
     /// complete, or failed in part where any of its actions failed.
     pub fn sync_marker(&self, target: Id, marker: Option<&str>) -> Result<MarkerState, Error> {
+        let state = self.marker_now(target, marker)?;
+        let (MarkerState::Finished(run), Some(text)) = (state, marker) else {
+            return Ok(state);
+        };
+        let text = text.to_owned();
+        // What was read may have ended since, by the run's own say: it is
+        // made complete only as it was read, in the transaction that does
+        // so. A run that ended so is left as it is.
+        let written = self.write(request(), move |write| {
+            let changed = write.connection().execute(
+                "UPDATE sync_run
+                 SET outcome = CASE WHEN actions_failed > 0 OR EXISTS (
+                       SELECT 1 FROM sync_action a
+                       WHERE a.run_id = sync_run.id
+                         AND (a.state = 'failed'
+                              OR (a.state = 'conflict'
+                                  AND a.kind IN ('add', 'replace', 'retag', 'remove'))
+                              OR (a.state = 'skipped'
+                                  AND a.kind IN ('add', 'replace', 'retag', 'remove')
+                                  AND coalesce(a.error_code, '') <> 'skip_retags')))
+                     THEN 'failed_in_part' ELSE 'complete' END,
+                     error_code = NULL,
+                     error_detail = NULL,
+                     ended_at_ms = coalesce(ended_at_ms, ?2), rev = ?3
+                 WHERE public_uuid = ?1 AND expected_marker = ?4
+                   AND coalesce(outcome, '') NOT IN ('complete', 'failed_in_part')",
+                (run.0, write.now_ms(), write.rev(), &text),
+            )?;
+            Ok(changed.to_string())
+        })?;
+        if written.result_json == "1" {
+            Ok(state)
+        } else {
+            self.marker_now(target, marker)
+        }
+    }
+
+    /// What the marker says of what is recorded now, written nowhere.
+    fn marker_now(&self, target: Id, marker: Option<&str>) -> Result<MarkerState, Error> {
         let text = marker.map(str::to_owned);
-        let state = self.read(move |connection| {
+        self.read(move |connection| {
             let row = target_row(connection, target)?;
             let epoch = epoch(connection, row)?.map(|(_, number, root)| (number, root));
             let mut failed = None;
@@ -1188,31 +1227,7 @@ impl LibraryStore {
                 Some(error) => Err(error.into()),
                 None => Ok(state),
             }
-        })?;
-        if let MarkerState::Finished(run) = state {
-            self.write(request(), move |write| {
-                write.connection().execute(
-                    "UPDATE sync_run
-                     SET outcome = CASE WHEN actions_failed > 0 OR EXISTS (
-                           SELECT 1 FROM sync_action a
-                           WHERE a.run_id = sync_run.id
-                             AND (a.state = 'failed'
-                                  OR (a.state = 'conflict'
-                                      AND a.kind IN ('add', 'replace', 'retag', 'remove'))
-                                  OR (a.state = 'skipped'
-                                      AND a.kind IN ('add', 'replace', 'retag', 'remove')
-                                      AND coalesce(a.error_code, '') <> 'skip_retags')))
-                         THEN 'failed_in_part' ELSE 'complete' END,
-                         error_code = NULL,
-                         error_detail = NULL,
-                         ended_at_ms = coalesce(ended_at_ms, ?2), rev = ?3
-                     WHERE public_uuid = ?1",
-                    (run.0, write.now_ms(), write.rev()),
-                )?;
-                Ok(String::new())
-            })?;
-        }
-        Ok(state)
+        })
     }
 
     /// Every action of a target whose run has ended and that nothing says the

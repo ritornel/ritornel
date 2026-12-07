@@ -9,7 +9,7 @@ use ritornel_engine::EXPORT_VERSION;
 use tracing::{info, warn};
 
 use super::{Core, Stores};
-use crate::backup::{publish, reserve_named, stamp};
+use crate::backup::{is_inside, publish, reserve_named, stamp};
 use crate::platform::close_to_others;
 
 impl Core {
@@ -28,6 +28,18 @@ impl Core {
                 RpcError::new(ErrorCode::Invalid, "the folder must be an absolute path")
                     .with_detail("field", "folder"),
             );
+        }
+        // Never inside the data directory, where no backup is written
+        // either: the record would be lost with the databases it was read
+        // from. That is asked first, of a folder that is not there too, as a
+        // backup asks it.
+        if is_inside(folder, self.dir.root()) {
+            return Err(RpcError::new(
+                ErrorCode::Invalid,
+                format!("{} is inside the data directory", folder.display()),
+            )
+            .with_detail("field", "folder")
+            .with_detail("reason", "export_folder_inside"));
         }
         // It is never made: a folder on a disk that is not connected
         // would be made on another.

@@ -45,17 +45,33 @@ fn request() -> WriteRequest {
 }
 
 fn rig() -> Rig {
+    rig_at(None)
+}
+
+/// As [`rig`], with the library in a file in `dir` where one is given, so
+/// that a read goes on beside a write, as it does in a server.
+fn rig_at(dir: Option<&std::path::Path>) -> Rig {
     let clock = Arc::new(FixedClock::at(T0));
     let entropy = Arc::new(CountingEntropy::default());
     let servers = ServerStore::open_in_memory(clock.clone(), entropy.clone()).unwrap();
     let (server, _) = servers.ensure_identity("desk").unwrap();
-    let (library, _) = LibraryStore::create_in_memory(
-        &server,
-        request(),
-        |_| String::new(),
-        clock.clone(),
-        entropy,
-    )
+    let (library, _) = match dir {
+        Some(dir) => LibraryStore::create(
+            &dir.join("library.db"),
+            &server,
+            request(),
+            |_| String::new(),
+            clock.clone(),
+            entropy,
+        ),
+        None => LibraryStore::create_in_memory(
+            &server,
+            request(),
+            |_| String::new(),
+            clock.clone(),
+            entropy,
+        ),
+    }
     .unwrap();
     catalog(&library, server.server_id, &ALBUM);
     let added = library
@@ -548,6 +564,63 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
         (last.actions_total, last.actions_done, last.actions_failed),
         (1, 0, 1)
     );
+}
+
+#[test]
+fn marker_read_before_run_ends_leaves_its_outcome() {
+    let scratch = tempfile::tempdir().unwrap();
+    let at = rig_at(Some(scratch.path()));
+    at.frozen(1, 1, true);
+    at.issue(1, Vec::new(), &[0]).unwrap();
+    at.issue(1, vec![done(0)], &[]).unwrap();
+    let marker = RootMarker {
+        target: Token(*at.target.as_bytes()),
+        root: ROOT,
+        epoch: 1,
+        run: Some(Token(*run_id(1).as_bytes())),
+    }
+    .to_text();
+    at.library.expect_sync_marker(run_id(1), &marker).unwrap();
+    let (holding, held) = std::sync::mpsc::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    let (looked, finished) = std::sync::mpsc::channel();
+    let (library, target, text) = (&at.library, at.target, &marker);
+    let state = std::thread::scope(|scope| {
+        // The run ends, in part, by its own say, while the marker is
+        // looked at: what its actions alone say would make it complete.
+        scope.spawn(move || {
+            let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+            library
+                .write(scoped, move |write| {
+                    holding.send(()).unwrap();
+                    going.recv().unwrap();
+                    write.connection().execute(
+                        "UPDATE sync_run SET outcome = 'failed_in_part', ended_at_ms = ?1",
+                        [T0],
+                    )?;
+                    Ok(String::new())
+                })
+                .unwrap();
+        });
+        held.recv().unwrap();
+        scope.spawn(move || {
+            looked
+                .send(library.sync_marker(target, Some(text)))
+                .unwrap()
+        });
+        // Given time to, the look reads the run as it was before it ended,
+        // and then waits for the write. The wait proves only that it cannot
+        // finish while the run is ending.
+        let early = finished.recv_timeout(std::time::Duration::from_millis(500));
+        go.send(()).unwrap();
+        assert!(early.is_err(), "a look finished while the run was ending");
+        finished.recv().unwrap().unwrap()
+    });
+    assert_eq!(
+        at.library.last_sync(at.target).unwrap().unwrap().outcome,
+        DeviceOutcome::FailedInPart
+    );
+    assert_eq!(state, MarkerState::Current);
 }
 
 #[test]

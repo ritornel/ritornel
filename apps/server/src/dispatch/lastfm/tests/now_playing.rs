@@ -3,7 +3,7 @@
 //! fall exactly between a start and the end of its settling delay.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{CONTRACT_VERSION, Id, RecordingId, TokenRole, TrackId};
@@ -22,6 +22,8 @@ pub(super) struct Hub {
     pub(super) cli: Arc<Session>,
     pub(super) fake: FakeLastfm,
     pub(super) songs: Vec<Value>,
+    /// The key of the next sign-in: each is a command of its own.
+    sign_ins: AtomicU8,
 }
 
 impl Hub {
@@ -71,11 +73,13 @@ impl Hub {
             cli,
             fake,
             songs,
+            sign_ins: AtomicU8::new(0x50),
         }
     }
 
     pub(super) async fn sign_in(&self) {
-        self.sign_in_again(5).await;
+        self.sign_in_again(self.sign_ins.fetch_add(1, Ordering::SeqCst))
+            .await;
     }
 
     pub(super) async fn sign_in_again(&self, byte: u8) {
