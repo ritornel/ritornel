@@ -79,9 +79,14 @@ impl ClientKind {
 }
 
 /// The params of `server.hello`: who is calling.
+///
+/// The one call whose params take fields they do not know: a hello is read
+/// before either side knows the other's contract version, so a peer whose
+/// range this build shares is greeted whatever a later contract added, and
+/// one whose range it does not share hears `unsupported`, never `invalid`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct HelloParams {
     /// The program's name, such as `ritornelctl`. At most
     /// [`MAX_CLIENT_TEXT`] characters, and not empty.
@@ -1161,7 +1166,15 @@ mod tests {
             "minContractVersion": 14,
         });
         assert_eq!(serde_json::to_value(&hello).unwrap(), wire);
-        assert_eq!(serde_json::from_value::<HelloParams>(wire).unwrap(), hello);
+        assert_eq!(
+            serde_json::from_value::<HelloParams>(wire.clone()).unwrap(),
+            hello
+        );
+        // A hello is read before the versions are compared, so it takes a
+        // field a later contract adds.
+        let mut later = wire;
+        later["futureField"] = json!(true);
+        assert_eq!(serde_json::from_value::<HelloParams>(later).unwrap(), hello);
 
         for role in [
             ServerRole::Unassigned,

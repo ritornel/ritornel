@@ -341,14 +341,11 @@ fn model(name: &str, s: &Value, types: &Names) -> String {
     out
 }
 
-fn open(name: &str, s: &Value) -> bool {
+/// Whether an enum keeps values it does not know: only one annotated open.
+fn open(s: &Value) -> bool {
     match s["x-ritornel-enum-class"].as_str() {
-        Some("closed") => false,
+        None | Some("closed") => false,
         Some("open") => true,
-        None => !matches!(
-            name,
-            "Frame" | "LinkHandoffParams" | "HandoffResult" | "HealthStatus"
-        ),
         Some(class) => panic!("unknown enum class {class}"),
     }
 }
@@ -469,7 +466,7 @@ fn external_enum(name: &str, variants: &[Value], open: bool, types: &Names) -> S
 fn union(name: &str, s: &Value, doc: &Value, types: &Names) -> String {
     let variants = s["oneOf"].as_array().unwrap();
     if variants.iter().any(|v| v["type"] == "string") {
-        return external_enum(name, variants, open(name, s), types);
+        return external_enum(name, variants, open(s), types);
     }
 
     let swift_name = types.declaration(name);
@@ -533,7 +530,7 @@ fn union(name: &str, s: &Value, doc: &Value, types: &Names) -> String {
         }
     }
     let key = tag_key.unwrap();
-    let fallback = if open(name, s) {
+    let fallback = if open(s) {
         out.push_str("    case unrecognized([String: JSONValue])\n");
         encode.push_str("        case let .unrecognized(object): try object.encode(to: encoder)\n");
         "self = .unrecognized(try [String: JSONValue](from: decoder))"
@@ -785,17 +782,13 @@ fn generate(doc: &Value) -> String {
                     field_type(s, &types)
                 )
             } else if let Some(values) = s["enum"].as_array() {
-                string_enum(
-                    &swift_name,
-                    &values.iter().collect::<Vec<_>>(),
-                    open(name, s),
-                )
+                string_enum(&swift_name, &values.iter().collect::<Vec<_>>(), open(s))
             } else if let Some(variants) = s["oneOf"].as_array() {
                 if variants.iter().all(|v| v["const"].is_string()) {
                     string_enum(
                         &swift_name,
                         &variants.iter().map(|v| &v["const"]).collect::<Vec<_>>(),
-                        open(name, s),
+                        open(s),
                     )
                 } else {
                     union(name, s, doc, &types)
@@ -833,11 +826,19 @@ fn swift_annotations_select_the_id_kind_patch_and_enum_class() {
         "default":{"type":["string","null"], "x-ritornel-id-prefix":"play", "x-ritornel-patch":true}
     }});
     defs["Flag"] = json!({"enum":["private"], "x-ritornel-enum-class":"closed"});
+    defs["Mood"] = json!({"enum":["calm"]});
+    defs["Weather"] = json!({"enum":["fair"], "x-ritornel-enum-class":"open"});
     let swift = generate(&doc);
     assert!(swift.contains("public let MIN_CONTRACT_VERSION = 7\n"));
     assert!(swift.contains("typealias PlayId = RitornelID<IDKinds.play>"));
     assert!(swift.contains("var `default`: Patch<RitornelID<IDKinds.play>>"));
     assert!(swift.contains("case `private` = \"private\""));
+    // Unannotated, an enum is closed; only one annotated open keeps a value
+    // it does not know.
+    assert!(swift.contains("public enum Mood: String, Codable"));
+    assert!(swift.contains("public enum Weather: RawRepresentable, Codable"));
+    let (_, weather) = swift.split_once("public enum Weather:").unwrap();
+    assert!(weather.contains("case unrecognized(String)"));
 }
 
 #[test]

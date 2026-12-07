@@ -597,14 +597,13 @@ public enum AlbumLocateTarget: Codable, Hashable, Sendable {
         }
     }
     case `prefix`(Prefix)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "album": self = .album(try Album(from: decoder))
         case "prefix": self = .`prefix`(try Prefix(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -617,7 +616,6 @@ public enum AlbumLocateTarget: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("prefix", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -637,14 +635,13 @@ public enum AlbumRef: Codable, Hashable, Sendable {
         }
     }
     case release(Release)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "release_group": self = .releaseGroup(try ReleaseGroup(from: decoder))
         case "release": self = .release(try Release(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -657,7 +654,6 @@ public enum AlbumRef: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("release", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -715,14 +711,13 @@ public enum ArtistLocateTarget: Codable, Hashable, Sendable {
         }
     }
     case `prefix`(Prefix)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "artist": self = .artist(try Artist(from: decoder))
         case "prefix": self = .`prefix`(try Prefix(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -735,7 +730,6 @@ public enum ArtistLocateTarget: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("prefix", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -765,7 +759,6 @@ public enum Awake: Codable, Hashable, Sendable {
     case whileActive(WhileActive)
     case always
     case never
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -773,7 +766,7 @@ public enum Awake: Codable, Hashable, Sendable {
         case "while_active": self = .whileActive(try WhileActive(from: decoder))
         case "always": self = .always
         case "never": self = .never
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -788,7 +781,6 @@ public enum Awake: Codable, Hashable, Sendable {
         case .never:
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("never", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -811,36 +803,13 @@ public struct Choice: Codable, Hashable, Sendable {
     }
 }
 
-public enum ClientKind: RawRepresentable, Codable, Hashable, Sendable {
-    case desktop
-    case browser
-    case phone
-    case cli
-    case agent
-    case server
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "desktop": self = .desktop
-        case "browser": self = .browser
-        case "phone": self = .phone
-        case "cli": self = .cli
-        case "agent": self = .agent
-        case "server": self = .server
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .desktop: return "desktop"
-        case .browser: return "browser"
-        case .phone: return "phone"
-        case .cli: return "cli"
-        case .agent: return "agent"
-        case .server: return "server"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ClientKind: String, Codable, Hashable, Sendable {
+    case desktop = "desktop"
+    case browser = "browser"
+    case phone = "phone"
+    case cli = "cli"
+    case agent = "agent"
+    case server = "server"
 }
 
 public struct Confirmation: Codable, Hashable, Sendable {
@@ -937,7 +906,6 @@ public enum CurationApplyParams: Codable, Hashable, Sendable {
         }
     }
     case undo(Undo)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -946,7 +914,7 @@ public enum CurationApplyParams: Codable, Hashable, Sendable {
         case "decline": self = .decline(try Decline(from: decoder))
         case "keep_apart": self = .keepApart(try KeepApart(from: decoder))
         case "undo": self = .undo(try Undo(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -967,32 +935,14 @@ public enum CurationApplyParams: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("undo", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
 
-public enum DeviceChoice: RawRepresentable, Codable, Hashable, Sendable {
-    case keepLibrary
-    case keepDevice
-    case skip
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "keep_library": self = .keepLibrary
-        case "keep_device": self = .keepDevice
-        case "skip": self = .skip
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .keepLibrary: return "keep_library"
-        case .keepDevice: return "keep_device"
-        case .skip: return "skip"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceChoice: String, Codable, Hashable, Sendable {
+    case keepLibrary = "keep_library"
+    case keepDevice = "keep_device"
+    case skip = "skip"
 }
 
 public struct DeviceCommandParams: Codable, Hashable, Sendable {
@@ -1019,14 +969,13 @@ public enum DeviceFormat: Codable, Hashable, Sendable {
         }
     }
     case encode(Encode)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "lossless": self = .lossless(try Lossless(from: decoder))
         case "encode": self = .encode(try Encode(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -1039,75 +988,25 @@ public enum DeviceFormat: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("encode", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
 
-public enum DeviceGroupBy: RawRepresentable, Codable, Hashable, Sendable {
-    case album
-    case artist
-    case track
-    case rule
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "album": self = .album
-        case "artist": self = .artist
-        case "track": self = .track
-        case "rule": self = .rule
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .album: return "album"
-        case .artist: return "artist"
-        case .track: return "track"
-        case .rule: return "rule"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceGroupBy: String, Codable, Hashable, Sendable {
+    case album = "album"
+    case artist = "artist"
+    case track = "track"
+    case rule = "rule"
 }
 
-public enum DeviceHiRes: RawRepresentable, Codable, Hashable, Sendable {
-    case asIs
-    case cd
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "as_is": self = .asIs
-        case "cd": self = .cd
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .asIs: return "as_is"
-        case .cd: return "cd"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceHiRes: String, Codable, Hashable, Sendable {
+    case asIs = "as_is"
+    case cd = "cd"
 }
 
-public enum DeviceLogClock: RawRepresentable, Codable, Hashable, Sendable {
-    case local
-    case utc
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "local": self = .local
-        case "utc": self = .utc
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .local: return "local"
-        case .utc: return "utc"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceLogClock: String, Codable, Hashable, Sendable {
+    case local = "local"
+    case utc = "utc"
 }
 
 public enum DeviceLossyTarget: Codable, Hashable, Sendable {
@@ -1129,14 +1028,13 @@ public enum DeviceLossyTarget: Codable, Hashable, Sendable {
         }
     }
     case opus(Opus)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "mp3": self = .mp3(try Mp3Payload(from: decoder))
         case "opus": self = .opus(try Opus(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -1149,7 +1047,6 @@ public enum DeviceLossyTarget: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("opus", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -1169,47 +1066,15 @@ public struct DeviceMusicParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceOnConnect: RawRepresentable, Codable, Hashable, Sendable {
-    case nothing
-    case ask
-    case sync
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "nothing": self = .nothing
-        case "ask": self = .ask
-        case "sync": self = .sync
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .nothing: return "nothing"
-        case .ask: return "ask"
-        case .sync: return "sync"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceOnConnect: String, Codable, Hashable, Sendable {
+    case nothing = "nothing"
+    case ask = "ask"
+    case sync = "sync"
 }
 
-public enum DeviceOnLibraryChange: RawRepresentable, Codable, Hashable, Sendable {
-    case nothing
-    case sync
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "nothing": self = .nothing
-        case "sync": self = .sync
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .nothing: return "nothing"
-        case .sync: return "sync"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceOnLibraryChange: String, Codable, Hashable, Sendable {
+    case nothing = "nothing"
+    case sync = "sync"
 }
 
 public struct DevicePageParams: Codable, Hashable, Sendable {
@@ -1230,30 +1095,11 @@ public struct DeviceParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum DevicePurpose: RawRepresentable, Codable, Hashable, Sendable {
-    case carStereo
-    case phone
-    case otherPlayer
-    case plainCopy
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "car_stereo": self = .carStereo
-        case "phone": self = .phone
-        case "other_player": self = .otherPlayer
-        case "plain_copy": self = .plainCopy
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .carStereo: return "car_stereo"
-        case .phone: return "phone"
-        case .otherPlayer: return "other_player"
-        case .plainCopy: return "plain_copy"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DevicePurpose: String, Codable, Hashable, Sendable {
+    case carStereo = "car_stereo"
+    case phone = "phone"
+    case otherPlayer = "other_player"
+    case plainCopy = "plain_copy"
 }
 
 public struct DeviceResolution: Codable, Hashable, Sendable {
@@ -1267,27 +1113,10 @@ public struct DeviceResolution: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceRole: RawRepresentable, Codable, Hashable, Sendable {
-    case inOrder
-    case always
-    case exclude
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "in_order": self = .inOrder
-        case "always": self = .always
-        case "exclude": self = .exclude
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .inOrder: return "in_order"
-        case .always: return "always"
-        case .exclude: return "exclude"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceRole: String, Codable, Hashable, Sendable {
+    case inOrder = "in_order"
+    case always = "always"
+    case exclude = "exclude"
 }
 
 public struct DeviceSyncParams: Codable, Hashable, Sendable {
@@ -1326,44 +1155,14 @@ public struct DeviceSyncParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceUnit: RawRepresentable, Codable, Hashable, Sendable {
-    case albums
-    case tracks
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "albums": self = .albums
-        case "tracks": self = .tracks
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .albums: return "albums"
-        case .tracks: return "tracks"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceUnit: String, Codable, Hashable, Sendable {
+    case albums = "albums"
+    case tracks = "tracks"
 }
 
-public enum DeviceWhenFull: RawRepresentable, Codable, Hashable, Sendable {
-    case ask
-    case fill
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "ask": self = .ask
-        case "fill": self = .fill
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .ask: return "ask"
-        case .fill: return "fill"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceWhenFull: String, Codable, Hashable, Sendable {
+    case ask = "ask"
+    case fill = "fill"
 }
 
 public struct DiscsParams: Codable, Hashable, Sendable {
@@ -1402,48 +1201,17 @@ public struct Filter: Codable, Hashable, Sendable {
     }
 }
 
-public enum HardwareKind: RawRepresentable, Codable, Hashable, Sendable {
-    case computer
-    case phone
-    case tablet
-    case watch
-    case speaker
-    case tv
-    case car
-    case console
-    case group
-    case other
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "computer": self = .computer
-        case "phone": self = .phone
-        case "tablet": self = .tablet
-        case "watch": self = .watch
-        case "speaker": self = .speaker
-        case "tv": self = .tv
-        case "car": self = .car
-        case "console": self = .console
-        case "group": self = .group
-        case "other": self = .other
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .computer: return "computer"
-        case .phone: return "phone"
-        case .tablet: return "tablet"
-        case .watch: return "watch"
-        case .speaker: return "speaker"
-        case .tv: return "tv"
-        case .car: return "car"
-        case .console: return "console"
-        case .group: return "group"
-        case .other: return "other"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum HardwareKind: String, Codable, Hashable, Sendable {
+    case computer = "computer"
+    case phone = "phone"
+    case tablet = "tablet"
+    case watch = "watch"
+    case speaker = "speaker"
+    case tv = "tv"
+    case car = "car"
+    case console = "console"
+    case group = "group"
+    case other = "other"
 }
 
 public struct HeardListParams: Codable, Hashable, Sendable {
@@ -1457,27 +1225,10 @@ public struct HeardListParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum HeardOrder: RawRepresentable, Codable, Hashable, Sendable {
-    case plays
-    case first
-    case last
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "plays": self = .plays
-        case "first": self = .first
-        case "last": self = .last
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .plays: return "plays"
-        case .first: return "first"
-        case .last: return "last"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum HeardOrder: String, Codable, Hashable, Sendable {
+    case plays = "plays"
+    case first = "first"
+    case last = "last"
 }
 
 public struct HelloParams: Codable, Hashable, Sendable {
@@ -1555,27 +1306,10 @@ public struct HistoryRecentParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum ImportAction: RawRepresentable, Codable, Hashable, Sendable {
-    case dryRun
-    case apply
-    case undo
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "dry_run": self = .dryRun
-        case "apply": self = .apply
-        case "undo": self = .undo
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .dryRun: return "dry_run"
-        case .apply: return "apply"
-        case .undo: return "undo"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ImportAction: String, Codable, Hashable, Sendable {
+    case dryRun = "dry_run"
+    case apply = "apply"
+    case undo = "undo"
 }
 
 public struct ImportImagesParams: Codable, Hashable, Sendable {
@@ -1779,7 +1513,6 @@ public enum LinkManageParams: Codable, Hashable, Sendable {
         }
     }
     case rotate(Rotate)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -1787,7 +1520,7 @@ public enum LinkManageParams: Codable, Hashable, Sendable {
         case "join": self = .join(try Join(from: decoder))
         case "unlink": self = .unlink(try Unlink(from: decoder))
         case "rotate": self = .rotate(try Rotate(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -1804,7 +1537,6 @@ public enum LinkManageParams: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("rotate", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -1876,7 +1608,6 @@ public enum LinkPlayerEvent: Codable, Hashable, Sendable {
         }
     }
     case began(Began)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "topic" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -1885,7 +1616,7 @@ public enum LinkPlayerEvent: Codable, Hashable, Sendable {
         case "progress": self = .progress(try Progress(from: decoder))
         case "queue": self = .queue(try Queue(from: decoder))
         case "began": self = .began(try Began(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -1906,7 +1637,6 @@ public enum LinkPlayerEvent: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("began", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -1948,27 +1678,10 @@ public struct LinkTracksParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum ListKind: RawRepresentable, Codable, Hashable, Sendable {
-    case artists
-    case albums
-    case songs
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "artists": self = .artists
-        case "albums": self = .albums
-        case "songs": self = .songs
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .artists: return "artists"
-        case .albums: return "albums"
-        case .songs: return "songs"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ListKind: String, Codable, Hashable, Sendable {
+    case artists = "artists"
+    case albums = "albums"
+    case songs = "songs"
 }
 
 public struct ListParams: Codable, Hashable, Sendable {
@@ -2011,14 +1724,13 @@ public enum LoadTracksAction: Codable, Hashable, Sendable {
         }
     }
     case add(Add)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "play": self = .play(try PlayPayload(from: decoder))
         case "add": self = .add(try Add(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -2031,38 +1743,16 @@ public enum LoadTracksAction: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("add", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
 
-public enum LogLevel: RawRepresentable, Codable, Hashable, Sendable {
-    case error
-    case warn
-    case info
-    case debug
-    case trace
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "error": self = .error
-        case "warn": self = .warn
-        case "info": self = .info
-        case "debug": self = .debug
-        case "trace": self = .trace
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .error: return "error"
-        case .warn: return "warn"
-        case .info: return "info"
-        case .debug: return "debug"
-        case .trace: return "trace"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum LogLevel: String, Codable, Hashable, Sendable {
+    case error = "error"
+    case warn = "warn"
+    case info = "info"
+    case debug = "debug"
+    case trace = "trace"
 }
 
 public struct LookupParams: Codable, Hashable, Sendable {
@@ -2097,36 +1787,13 @@ public struct LookupParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum MetadataField: RawRepresentable, Codable, Hashable, Sendable {
-    case name
-    case title
-    case album
-    case date
-    case originalDate
-    case primaryType
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "name": self = .name
-        case "title": self = .title
-        case "album": self = .album
-        case "date": self = .date
-        case "original_date": self = .originalDate
-        case "primary_type": self = .primaryType
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .name: return "name"
-        case .title: return "title"
-        case .album: return "album"
-        case .date: return "date"
-        case .originalDate: return "original_date"
-        case .primaryType: return "primary_type"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum MetadataField: String, Codable, Hashable, Sendable {
+    case name = "name"
+    case title = "title"
+    case album = "album"
+    case date = "date"
+    case originalDate = "original_date"
+    case primaryType = "primary_type"
 }
 
 public enum MetadataTarget: Codable, Hashable, Sendable {
@@ -2165,7 +1832,6 @@ public enum MetadataTarget: Codable, Hashable, Sendable {
         }
     }
     case releaseGroup(ReleaseGroup)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -2175,7 +1841,7 @@ public enum MetadataTarget: Codable, Hashable, Sendable {
         case "track": self = .track(try Track(from: decoder))
         case "release": self = .release(try Release(from: decoder))
         case "release_group": self = .releaseGroup(try ReleaseGroup(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -2200,7 +1866,6 @@ public enum MetadataTarget: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("release_group", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -2215,7 +1880,6 @@ public enum Mp3: Codable, Hashable, Sendable {
         }
     }
     case cbr(Cbr)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -2223,7 +1887,7 @@ public enum Mp3: Codable, Hashable, Sendable {
         case "v0": self = .v0
         case "v2": self = .v2
         case "cbr": self = .cbr(try Cbr(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -2238,7 +1902,6 @@ public enum Mp3: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("cbr", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -2264,24 +1927,9 @@ public struct OpsConflictsParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum OpsDb: RawRepresentable, Codable, Hashable, Sendable {
-    case library
-    case server
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "library": self = .library
-        case "server": self = .server
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .library: return "library"
-        case .server: return "server"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum OpsDb: String, Codable, Hashable, Sendable {
+    case library = "library"
+    case server = "server"
 }
 
 public enum OpsEntityParams: Codable, Hashable, Sendable {
@@ -2320,7 +1968,6 @@ public enum OpsEntityParams: Codable, Hashable, Sendable {
         }
     }
     case audioAsset(AudioAsset)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -2330,7 +1977,7 @@ public enum OpsEntityParams: Codable, Hashable, Sendable {
         case "release": self = .release(try Release(from: decoder))
         case "source_item": self = .sourceItem(try SourceItem(from: decoder))
         case "audio_asset": self = .audioAsset(try AudioAsset(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -2355,7 +2002,6 @@ public enum OpsEntityParams: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("audio_asset", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -2373,24 +2019,9 @@ public struct OpsLogsParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum OpsOrder: RawRepresentable, Codable, Hashable, Sendable {
-    case asc
-    case desc
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "asc": self = .asc
-        case "desc": self = .desc
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .asc: return "asc"
-        case .desc: return "desc"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum OpsOrder: String, Codable, Hashable, Sendable {
+    case asc = "asc"
+    case desc = "desc"
 }
 
 public struct OpsPlayParams: Codable, Hashable, Sendable {
@@ -2450,24 +2081,9 @@ public struct OutputInfo: Codable, Hashable, Sendable {
     }
 }
 
-public enum OutputMode: RawRepresentable, Codable, Hashable, Sendable {
-    case shared
-    case direct
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "shared": self = .shared
-        case "direct": self = .direct
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .shared: return "shared"
-        case .direct: return "direct"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum OutputMode: String, Codable, Hashable, Sendable {
+    case shared = "shared"
+    case direct = "direct"
 }
 
 public struct OutputProblem: Codable, Hashable, Sendable {
@@ -2483,97 +2099,30 @@ public struct OutputProblem: Codable, Hashable, Sendable {
     }
 }
 
-public enum OutputProblemReason: RawRepresentable, Codable, Hashable, Sendable {
-    case lost
-    case takenOver
-    case unreachable
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "lost": self = .lost
-        case "taken_over": self = .takenOver
-        case "unreachable": self = .unreachable
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .lost: return "lost"
-        case .takenOver: return "taken_over"
-        case .unreachable: return "unreachable"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum OutputProblemReason: String, Codable, Hashable, Sendable {
+    case lost = "lost"
+    case takenOver = "taken_over"
+    case unreachable = "unreachable"
 }
 
-public enum Permission: RawRepresentable, Codable, Hashable, Sendable {
-    case libraryRead
-    case libraryWrite
-    case playbackControl
-    case statusRead
-    case foldersManage
-    case serverManage
-    case servicesConnect
-    case accessManage
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "library:read": self = .libraryRead
-        case "library:write": self = .libraryWrite
-        case "playback:control": self = .playbackControl
-        case "status:read": self = .statusRead
-        case "folders:manage": self = .foldersManage
-        case "server:manage": self = .serverManage
-        case "services:connect": self = .servicesConnect
-        case "access:manage": self = .accessManage
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .libraryRead: return "library:read"
-        case .libraryWrite: return "library:write"
-        case .playbackControl: return "playback:control"
-        case .statusRead: return "status:read"
-        case .foldersManage: return "folders:manage"
-        case .serverManage: return "server:manage"
-        case .servicesConnect: return "services:connect"
-        case .accessManage: return "access:manage"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum Permission: String, Codable, Hashable, Sendable {
+    case libraryRead = "library:read"
+    case libraryWrite = "library:write"
+    case playbackControl = "playback:control"
+    case statusRead = "status:read"
+    case foldersManage = "folders:manage"
+    case serverManage = "server:manage"
+    case servicesConnect = "services:connect"
+    case accessManage = "access:manage"
 }
 
-public enum Platform: RawRepresentable, Codable, Hashable, Sendable {
-    case ios
-    case android
-    case mac
-    case windows
-    case linux
-    case other
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "ios": self = .ios
-        case "android": self = .android
-        case "mac": self = .mac
-        case "windows": self = .windows
-        case "linux": self = .linux
-        case "other": self = .other
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .ios: return "ios"
-        case .android: return "android"
-        case .mac: return "mac"
-        case .windows: return "windows"
-        case .linux: return "linux"
-        case .other: return "other"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum Platform: String, Codable, Hashable, Sendable {
+    case ios = "ios"
+    case android = "android"
+    case mac = "mac"
+    case windows = "windows"
+    case linux = "linux"
+    case other = "other"
 }
 
 public enum PlayContext: Codable, Hashable, Sendable {
@@ -2595,7 +2144,6 @@ public enum PlayContext: Codable, Hashable, Sendable {
     case playlist
     case query
     case agent
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -2606,7 +2154,7 @@ public enum PlayContext: Codable, Hashable, Sendable {
         case "playlist": self = .playlist
         case "query": self = .query
         case "agent": self = .agent
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -2631,7 +2179,6 @@ public enum PlayContext: Codable, Hashable, Sendable {
         case .agent:
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("agent", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -2675,7 +2222,6 @@ public enum PlaySource: Codable, Hashable, Sendable {
         }
     }
     case query(QueryPayload)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -2683,7 +2229,7 @@ public enum PlaySource: Codable, Hashable, Sendable {
         case "tracks": self = .tracks(try Tracks(from: decoder))
         case "release": self = .release(try Release(from: decoder))
         case "query": self = .query(try QueryPayload(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -2700,7 +2246,6 @@ public enum PlaySource: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("query", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -2849,65 +2394,21 @@ public struct PlaybackState<TrackSummaryModel: Codable & Hashable & Sendable>: C
     }
 }
 
-public enum PlaybackStatus: RawRepresentable, Codable, Hashable, Sendable {
-    case stopped
-    case playing
-    case paused
-    case buffering
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "stopped": self = .stopped
-        case "playing": self = .playing
-        case "paused": self = .paused
-        case "buffering": self = .buffering
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .stopped: return "stopped"
-        case .playing: return "playing"
-        case .paused: return "paused"
-        case .buffering: return "buffering"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum PlaybackStatus: String, Codable, Hashable, Sendable {
+    case stopped = "stopped"
+    case playing = "playing"
+    case paused = "paused"
+    case buffering = "buffering"
 }
 
-public enum PlayedVia: RawRepresentable, Codable, Hashable, Sendable {
-    case app
-    case web
-    case cast
-    case connect
-    case airplay
-    case upnp
-    case other
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "app": self = .app
-        case "web": self = .web
-        case "cast": self = .cast
-        case "connect": self = .connect
-        case "airplay": self = .airplay
-        case "upnp": self = .upnp
-        case "other": self = .other
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .app: return "app"
-        case .web: return "web"
-        case .cast: return "cast"
-        case .connect: return "connect"
-        case .airplay: return "airplay"
-        case .upnp: return "upnp"
-        case .other: return "other"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum PlayedVia: String, Codable, Hashable, Sendable {
+    case app = "app"
+    case web = "web"
+    case cast = "cast"
+    case connect = "connect"
+    case airplay = "airplay"
+    case upnp = "upnp"
+    case other = "other"
 }
 
 public struct PlayerLoadTracksParams: Codable, Hashable, Sendable {
@@ -3008,7 +2509,6 @@ public enum Predicate: Codable, Hashable, Sendable {
         }
     }
     case all(All)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -3024,7 +2524,7 @@ public enum Predicate: Codable, Hashable, Sendable {
         case "albums": self = .albums(try Albums(from: decoder))
         case "tracks": self = .tracks(try Tracks(from: decoder))
         case "all": self = .all(try All(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -3072,7 +2572,6 @@ public enum Predicate: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("all", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -3130,21 +2629,8 @@ public struct Query: Codable, Hashable, Sendable {
     }
 }
 
-public enum QueryCollection: RawRepresentable, Codable, Hashable, Sendable {
-    case tracks
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "tracks": self = .tracks
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .tracks: return "tracks"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum QueryCollection: String, Codable, Hashable, Sendable {
+    case tracks = "tracks"
 }
 
 public enum QueueEditParams: Codable, Hashable, Sendable {
@@ -3206,7 +2692,6 @@ public enum QueueEditParams: Codable, Hashable, Sendable {
         }
     }
     case clear(Clear)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -3215,7 +2700,7 @@ public enum QueueEditParams: Codable, Hashable, Sendable {
         case "remove": self = .remove(try Remove(from: decoder))
         case "move": self = .move(try Move(from: decoder))
         case "clear": self = .clear(try Clear(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -3236,7 +2721,6 @@ public enum QueueEditParams: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("clear", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -3250,27 +2734,10 @@ public struct QueueEvent: Codable, Hashable, Sendable {
     }
 }
 
-public enum QueueOrder: RawRepresentable, Codable, Hashable, Sendable {
-    case queue
-    case play
-    case upNext
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "queue": self = .queue
-        case "play": self = .play
-        case "up_next": self = .upNext
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .queue: return "queue"
-        case .play: return "play"
-        case .upNext: return "up_next"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum QueueOrder: String, Codable, Hashable, Sendable {
+    case queue = "queue"
+    case play = "play"
+    case upNext = "up_next"
 }
 
 public enum QueuePlace: Codable, Hashable, Sendable {
@@ -3283,7 +2750,6 @@ public enum QueuePlace: Codable, Hashable, Sendable {
         }
     }
     case after(After)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -3291,7 +2757,7 @@ public enum QueuePlace: Codable, Hashable, Sendable {
         case "next": self = .next
         case "end": self = .end
         case "after": self = .after(try After(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -3306,7 +2772,6 @@ public enum QueuePlace: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("after", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -3335,33 +2800,12 @@ public struct RatingSetParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum RecordType: RawRepresentable, Codable, Hashable, Sendable {
-    case album
-    case ep
-    case single
-    case broadcast
-    case other
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "album": self = .album
-        case "ep": self = .ep
-        case "single": self = .single
-        case "broadcast": self = .broadcast
-        case "other": self = .other
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .album: return "album"
-        case .ep: return "ep"
-        case .single: return "single"
-        case .broadcast: return "broadcast"
-        case .other: return "other"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum RecordType: String, Codable, Hashable, Sendable {
+    case album = "album"
+    case ep = "ep"
+    case single = "single"
+    case broadcast = "broadcast"
+    case other = "other"
 }
 
 public struct RecordingHistoryParams: Codable, Hashable, Sendable {
@@ -3371,27 +2815,10 @@ public struct RecordingHistoryParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum Repeat: RawRepresentable, Codable, Hashable, Sendable {
-    case off
-    case all
-    case one
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "off": self = .off
-        case "all": self = .all
-        case "one": self = .one
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .off: return "off"
-        case .all: return "all"
-        case .one: return "one"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum Repeat: String, Codable, Hashable, Sendable {
+    case off = "off"
+    case all = "all"
+    case one = "one"
 }
 
 public struct ResolveDeviceParams: Codable, Hashable, Sendable {
@@ -3526,24 +2953,9 @@ public struct SignInFinishParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum SkipDirection: RawRepresentable, Codable, Hashable, Sendable {
-    case next
-    case previous
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "next": self = .next
-        case "previous": self = .previous
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .next: return "next"
-        case .previous: return "previous"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SkipDirection: String, Codable, Hashable, Sendable {
+    case next = "next"
+    case previous = "previous"
 }
 
 public struct Sort: Codable, Hashable, Sendable {
@@ -3553,42 +2965,15 @@ public struct Sort: Codable, Hashable, Sendable {
     }
 }
 
-public enum SortKey: RawRepresentable, Codable, Hashable, Sendable {
-    case name
-    case artist
-    case title
-    case year
-    case added
-    case album
-    case discography
-    case plays
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "name": self = .name
-        case "artist": self = .artist
-        case "title": self = .title
-        case "year": self = .year
-        case "added": self = .added
-        case "album": self = .album
-        case "discography": self = .discography
-        case "plays": self = .plays
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .name: return "name"
-        case .artist: return "artist"
-        case .title: return "title"
-        case .year: return "year"
-        case .added: return "added"
-        case .album: return "album"
-        case .discography: return "discography"
-        case .plays: return "plays"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SortKey: String, Codable, Hashable, Sendable {
+    case name = "name"
+    case artist = "artist"
+    case title = "title"
+    case year = "year"
+    case added = "added"
+    case album = "album"
+    case discography = "discography"
+    case plays = "plays"
 }
 
 public struct SourcesAddParams: Codable, Hashable, Sendable {
@@ -3646,74 +3031,24 @@ public struct SpotifyStream: Codable, Hashable, Sendable {
     }
 }
 
-public enum SyncActionKind: RawRepresentable, Codable, Hashable, Sendable {
-    case add
-    case replace
-    case retag
-    case remove
-    case conflict
-    case blocked
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "add": self = .add
-        case "replace": self = .replace
-        case "retag": self = .retag
-        case "remove": self = .remove
-        case "conflict": self = .conflict
-        case "blocked": self = .blocked
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .add: return "add"
-        case .replace: return "replace"
-        case .retag: return "retag"
-        case .remove: return "remove"
-        case .conflict: return "conflict"
-        case .blocked: return "blocked"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SyncActionKind: String, Codable, Hashable, Sendable {
+    case add = "add"
+    case replace = "replace"
+    case retag = "retag"
+    case remove = "remove"
+    case conflict = "conflict"
+    case blocked = "blocked"
 }
 
-public enum SyncActionState: RawRepresentable, Codable, Hashable, Sendable {
-    case waiting
-    case preparing
-    case copying
-    case verifying
-    case done
-    case inDoubt
-    case failed
-    case skipped
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "waiting": self = .waiting
-        case "preparing": self = .preparing
-        case "copying": self = .copying
-        case "verifying": self = .verifying
-        case "done": self = .done
-        case "in_doubt": self = .inDoubt
-        case "failed": self = .failed
-        case "skipped": self = .skipped
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .waiting: return "waiting"
-        case .preparing: return "preparing"
-        case .copying: return "copying"
-        case .verifying: return "verifying"
-        case .done: return "done"
-        case .inDoubt: return "in_doubt"
-        case .failed: return "failed"
-        case .skipped: return "skipped"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SyncActionState: String, Codable, Hashable, Sendable {
+    case waiting = "waiting"
+    case preparing = "preparing"
+    case copying = "copying"
+    case verifying = "verifying"
+    case done = "done"
+    case inDoubt = "in_doubt"
+    case failed = "failed"
+    case skipped = "skipped"
 }
 
 public struct SyncActionsParams: Codable, Hashable, Sendable {
@@ -3800,71 +3135,23 @@ public struct TimeZonePeriod: Codable, Hashable, Sendable {
     }
 }
 
-public enum TokenRole: RawRepresentable, Codable, Hashable, Sendable {
-    case owner
-    case personal
-    case satellite
-    case guest
-    case monitor
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "owner": self = .owner
-        case "personal": self = .personal
-        case "satellite": self = .satellite
-        case "guest": self = .guest
-        case "monitor": self = .monitor
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .owner: return "owner"
-        case .personal: return "personal"
-        case .satellite: return "satellite"
-        case .guest: return "guest"
-        case .monitor: return "monitor"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum TokenRole: String, Codable, Hashable, Sendable {
+    case owner = "owner"
+    case personal = "personal"
+    case satellite = "satellite"
+    case guest = "guest"
+    case monitor = "monitor"
 }
 
-public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
-    case servers
-    case players
-    case jobs
-    case library
-    case playback
-    case progress
-    case queue
-    case devices
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "servers": self = .servers
-        case "players": self = .players
-        case "jobs": self = .jobs
-        case "library": self = .library
-        case "playback": self = .playback
-        case "progress": self = .progress
-        case "queue": self = .queue
-        case "devices": self = .devices
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .servers: return "servers"
-        case .players: return "players"
-        case .jobs: return "jobs"
-        case .library: return "library"
-        case .playback: return "playback"
-        case .progress: return "progress"
-        case .queue: return "queue"
-        case .devices: return "devices"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum Topic: String, Codable, Hashable, Sendable {
+    case servers = "servers"
+    case players = "players"
+    case jobs = "jobs"
+    case library = "library"
+    case playback = "playback"
+    case progress = "progress"
+    case queue = "queue"
+    case devices = "devices"
 }
 
 public struct TopicsParams: Codable, Hashable, Sendable {
@@ -3898,14 +3185,13 @@ public enum TrackLocateTarget: Codable, Hashable, Sendable {
         }
     }
     case `prefix`(Prefix)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "track": self = .track(try Track(from: decoder))
         case "prefix": self = .`prefix`(try Prefix(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -3918,7 +3204,6 @@ public enum TrackLocateTarget: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("prefix", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -3957,14 +3242,13 @@ public enum TranscodeRunParams: Codable, Hashable, Sendable {
         }
     }
     case prune(Prune)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "encode": self = .encode(try Encode(from: decoder))
         case "prune": self = .prune(try Prune(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -3977,32 +3261,14 @@ public enum TranscodeRunParams: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("prune", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
 
-public enum Vbr: RawRepresentable, Codable, Hashable, Sendable {
-    case variable
-    case constrained
-    case hardCbr
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "variable": self = .variable
-        case "constrained": self = .constrained
-        case "hard_cbr": self = .hardCbr
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .variable: return "variable"
-        case .constrained: return "constrained"
-        case .hardCbr: return "hard_cbr"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum Vbr: String, Codable, Hashable, Sendable {
+    case variable = "variable"
+    case constrained = "constrained"
+    case hardCbr = "hard_cbr"
 }
 
 public struct WatchingParams: Codable, Hashable, Sendable {
@@ -4390,33 +3656,12 @@ public struct AnswerList: Codable, Hashable, Sendable {
     }
 }
 
-public enum AnswerVerb: RawRepresentable, Codable, Hashable, Sendable {
-    case confirm
-    case decline
-    case stopAsking
-    case keepApart
-    case undo
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "confirm": self = .confirm
-        case "decline": self = .decline
-        case "stop_asking": self = .stopAsking
-        case "keep_apart": self = .keepApart
-        case "undo": self = .undo
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .confirm: return "confirm"
-        case .decline: return "decline"
-        case .stopAsking: return "stop_asking"
-        case .keepApart: return "keep_apart"
-        case .undo: return "undo"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum AnswerVerb: String, Codable, Hashable, Sendable {
+    case confirm = "confirm"
+    case decline = "decline"
+    case stopAsking = "stop_asking"
+    case keepApart = "keep_apart"
+    case undo = "undo"
 }
 
 public struct AnswerWritten: Codable, Hashable, Sendable {
@@ -4637,33 +3882,12 @@ public struct AutoRun: Codable, Hashable, Sendable {
     }
 }
 
-public enum AutoTrigger: RawRepresentable, Codable, Hashable, Sendable {
-    case change
-    case lost
-    case returned
-    case start
-    case timer
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "change": self = .change
-        case "lost": self = .lost
-        case "returned": self = .returned
-        case "start": self = .start
-        case "timer": self = .timer
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .change: return "change"
-        case .lost: return "lost"
-        case .returned: return "returned"
-        case .start: return "start"
-        case .timer: return "timer"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum AutoTrigger: String, Codable, Hashable, Sendable {
+    case change = "change"
+    case lost = "lost"
+    case returned = "returned"
+    case start = "start"
+    case timer = "timer"
 }
 
 public struct BackedUp: Codable, Hashable, Sendable {
@@ -4705,24 +3929,9 @@ public struct BackupMade: Codable, Hashable, Sendable {
     }
 }
 
-public enum BackupReason: RawRepresentable, Codable, Hashable, Sendable {
-    case onDemand
-    case beforeMigration
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "on_demand": self = .onDemand
-        case "before_migration": self = .beforeMigration
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .onDemand: return "on_demand"
-        case .beforeMigration: return "before_migration"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum BackupReason: String, Codable, Hashable, Sendable {
+    case onDemand = "on_demand"
+    case beforeMigration = "before_migration"
 }
 
 public struct BackupStatus: Codable, Hashable, Sendable {
@@ -4787,24 +3996,9 @@ public struct ConflictsReport: Codable, Hashable, Sendable {
     }
 }
 
-public enum CopyRole: RawRepresentable, Codable, Hashable, Sendable {
-    case master
-    case derived
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "master": self = .master
-        case "derived": self = .derived
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .master: return "master"
-        case .derived: return "derived"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum CopyRole: String, Codable, Hashable, Sendable {
+    case master = "master"
+    case derived = "derived"
 }
 
 public struct Count: Codable, Hashable, Sendable {
@@ -4965,30 +4159,11 @@ public struct Device: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceActivity: RawRepresentable, Codable, Hashable, Sendable {
-    case idle
-    case reading
-    case syncing
-    case ejecting
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "idle": self = .idle
-        case "reading": self = .reading
-        case "syncing": self = .syncing
-        case "ejecting": self = .ejecting
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .idle: return "idle"
-        case .reading: return "reading"
-        case .syncing: return "syncing"
-        case .ejecting: return "ejecting"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceActivity: String, Codable, Hashable, Sendable {
+    case idle = "idle"
+    case reading = "reading"
+    case syncing = "syncing"
+    case ejecting = "ejecting"
 }
 
 public struct DeviceAmount: Codable, Hashable, Sendable {
@@ -5011,98 +4186,32 @@ public struct DeviceAttention: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceAttentionCode: RawRepresentable, Codable, Hashable, Sendable {
-    case doesNotFit
-    case conflict
-    case manyChanges
-    case pathsBlocked
-    case recordBehind
-    case storageChanged
-    case anotherDevices
-    case askToSync
-    case connect
-    case rootUnbound
-    case unsupportedDriver
-    case replayGainUnread
-    case logTooLong
-    case syncFailed
-    case syncFailedInPart
-    case syncCutOff
-    case readFailed
-    case badRule
-    case loggingOff
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "does_not_fit": self = .doesNotFit
-        case "conflict": self = .conflict
-        case "many_changes": self = .manyChanges
-        case "paths_blocked": self = .pathsBlocked
-        case "record_behind": self = .recordBehind
-        case "storage_changed": self = .storageChanged
-        case "another_devices": self = .anotherDevices
-        case "ask_to_sync": self = .askToSync
-        case "connect": self = .connect
-        case "root_unbound": self = .rootUnbound
-        case "unsupported_driver": self = .unsupportedDriver
-        case "replay_gain_unread": self = .replayGainUnread
-        case "log_too_long": self = .logTooLong
-        case "sync_failed": self = .syncFailed
-        case "sync_failed_in_part": self = .syncFailedInPart
-        case "sync_cut_off": self = .syncCutOff
-        case "read_failed": self = .readFailed
-        case "bad_rule": self = .badRule
-        case "logging_off": self = .loggingOff
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .doesNotFit: return "does_not_fit"
-        case .conflict: return "conflict"
-        case .manyChanges: return "many_changes"
-        case .pathsBlocked: return "paths_blocked"
-        case .recordBehind: return "record_behind"
-        case .storageChanged: return "storage_changed"
-        case .anotherDevices: return "another_devices"
-        case .askToSync: return "ask_to_sync"
-        case .connect: return "connect"
-        case .rootUnbound: return "root_unbound"
-        case .unsupportedDriver: return "unsupported_driver"
-        case .replayGainUnread: return "replay_gain_unread"
-        case .logTooLong: return "log_too_long"
-        case .syncFailed: return "sync_failed"
-        case .syncFailedInPart: return "sync_failed_in_part"
-        case .syncCutOff: return "sync_cut_off"
-        case .readFailed: return "read_failed"
-        case .badRule: return "bad_rule"
-        case .loggingOff: return "logging_off"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceAttentionCode: String, Codable, Hashable, Sendable {
+    case doesNotFit = "does_not_fit"
+    case conflict = "conflict"
+    case manyChanges = "many_changes"
+    case pathsBlocked = "paths_blocked"
+    case recordBehind = "record_behind"
+    case storageChanged = "storage_changed"
+    case anotherDevices = "another_devices"
+    case askToSync = "ask_to_sync"
+    case connect = "connect"
+    case rootUnbound = "root_unbound"
+    case unsupportedDriver = "unsupported_driver"
+    case replayGainUnread = "replay_gain_unread"
+    case logTooLong = "log_too_long"
+    case syncFailed = "sync_failed"
+    case syncFailedInPart = "sync_failed_in_part"
+    case syncCutOff = "sync_cut_off"
+    case readFailed = "read_failed"
+    case badRule = "bad_rule"
+    case loggingOff = "logging_off"
 }
 
-public enum DeviceAttentionLevel: RawRepresentable, Codable, Hashable, Sendable {
-    case `none`
-    case needsYou
-    case failed
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "none": self = .`none`
-        case "needs_you": self = .needsYou
-        case "failed": self = .failed
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .`none`: return "none"
-        case .needsYou: return "needs_you"
-        case .failed: return "failed"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceAttentionLevel: String, Codable, Hashable, Sendable {
+    case `none` = "none"
+    case needsYou = "needs_you"
+    case failed = "failed"
 }
 
 public struct DeviceAttentionReason: Codable, Hashable, Sendable {
@@ -5116,24 +4225,9 @@ public struct DeviceAttentionReason: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceBasis: RawRepresentable, Codable, Hashable, Sendable {
-    case live
-    case lastSeen
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "live": self = .live
-        case "last_seen": self = .lastSeen
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .live: return "live"
-        case .lastSeen: return "last_seen"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceBasis: String, Codable, Hashable, Sendable {
+    case live = "live"
+    case lastSeen = "last_seen"
 }
 
 public struct DeviceByRule: Codable, Hashable, Sendable {
@@ -5166,36 +4260,13 @@ public struct DeviceCapabilities: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceChange: RawRepresentable, Codable, Hashable, Sendable {
-    case state
-    case settings
-    case plan
-    case actions
-    case music
-    case plays
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "state": self = .state
-        case "settings": self = .settings
-        case "plan": self = .plan
-        case "actions": self = .actions
-        case "music": self = .music
-        case "plays": self = .plays
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .state: return "state"
-        case .settings: return "settings"
-        case .plan: return "plan"
-        case .actions: return "actions"
-        case .music: return "music"
-        case .plays: return "plays"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceChange: String, Codable, Hashable, Sendable {
+    case state = "state"
+    case settings = "settings"
+    case plan = "plan"
+    case actions = "actions"
+    case music = "music"
+    case plays = "plays"
 }
 
 public struct DeviceClock: Codable, Hashable, Sendable {
@@ -5293,7 +4364,6 @@ public enum DeviceDelivery: Codable, Hashable, Sendable {
         }
     }
     case notSent(NotSent)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -5306,7 +4376,7 @@ public enum DeviceDelivery: Codable, Hashable, Sendable {
         case "unknown": self = .unknown
         case "withdrawn": self = .withdrawn
         case "not_sent": self = .notSent(try NotSent(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -5336,7 +4406,6 @@ public enum DeviceDelivery: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("not_sent", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -5450,27 +4519,10 @@ public struct DeviceFacts: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceFamily: RawRepresentable, Codable, Hashable, Sendable {
-    case folder
-    case rockbox
-    case zune
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "folder": self = .folder
-        case "rockbox": self = .rockbox
-        case "zune": self = .zune
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .folder: return "folder"
-        case .rockbox: return "rockbox"
-        case .zune: return "zune"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceFamily: String, Codable, Hashable, Sendable {
+    case folder = "folder"
+    case rockbox = "rockbox"
+    case zune = "zune"
 }
 
 public struct DeviceFigures: Codable, Hashable, Sendable {
@@ -5572,27 +4624,10 @@ public struct DeviceGroupRow: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceHow: RawRepresentable, Codable, Hashable, Sendable {
-    case asIs
-    case encode
-    case resample
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "as_is": self = .asIs
-        case "encode": self = .encode
-        case "resample": self = .resample
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .asIs: return "as_is"
-        case .encode: return "encode"
-        case .resample: return "resample"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceHow: String, Codable, Hashable, Sendable {
+    case asIs = "as_is"
+    case encode = "encode"
+    case resample = "resample"
 }
 
 public struct DeviceIcon: Codable, Hashable, Sendable {
@@ -5615,24 +4650,9 @@ public struct DeviceIcon: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceKind: RawRepresentable, Codable, Hashable, Sendable {
-    case portable
-    case folder
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "portable": self = .portable
-        case "folder": self = .folder
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .portable: return "portable"
-        case .folder: return "folder"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceKind: String, Codable, Hashable, Sendable {
+    case portable = "portable"
+    case folder = "folder"
 }
 
 public struct DeviceLastSync: Codable, Hashable, Sendable {
@@ -5661,50 +4681,16 @@ public struct DeviceList: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceLogging: RawRepresentable, Codable, Hashable, Sendable {
-    case on
-    case off
-    case unknown
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "on": self = .on
-        case "off": self = .off
-        case "unknown": self = .unknown
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .on: return "on"
-        case .off: return "off"
-        case .unknown: return "unknown"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceLogging: String, Codable, Hashable, Sendable {
+    case on = "on"
+    case off = "off"
+    case unknown = "unknown"
 }
 
-public enum DeviceMode: RawRepresentable, Codable, Hashable, Sendable {
-    case rockboxUsb
-    case diskMode
-    case mtpz
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "rockbox_usb": self = .rockboxUsb
-        case "disk_mode": self = .diskMode
-        case "mtpz": self = .mtpz
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .rockboxUsb: return "rockbox_usb"
-        case .diskMode: return "disk_mode"
-        case .mtpz: return "mtpz"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceMode: String, Codable, Hashable, Sendable {
+    case rockboxUsb = "rockbox_usb"
+    case diskMode = "disk_mode"
+    case mtpz = "mtpz"
 }
 
 public struct DeviceMusic: Codable, Hashable, Sendable {
@@ -5873,14 +4859,13 @@ public enum DeviceMusicRow: Codable, Hashable, Sendable {
         }
     }
     case track(Track)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "group": self = .group(try Group(from: decoder))
         case "track": self = .track(try Track(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -5893,7 +4878,6 @@ public enum DeviceMusicRow: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("track", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -5954,65 +4938,21 @@ public struct DeviceMusicTrackRow: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceNotSent: RawRepresentable, Codable, Hashable, Sendable {
-    case tooOld
-    case undated
-    case clockWrong
-    case scrobblingOff
-    case unmatched
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "too_old": self = .tooOld
-        case "undated": self = .undated
-        case "clock_wrong": self = .clockWrong
-        case "scrobbling_off": self = .scrobblingOff
-        case "unmatched": self = .unmatched
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .tooOld: return "too_old"
-        case .undated: return "undated"
-        case .clockWrong: return "clock_wrong"
-        case .scrobblingOff: return "scrobbling_off"
-        case .unmatched: return "unmatched"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceNotSent: String, Codable, Hashable, Sendable {
+    case tooOld = "too_old"
+    case undated = "undated"
+    case clockWrong = "clock_wrong"
+    case scrobblingOff = "scrobbling_off"
+    case unmatched = "unmatched"
 }
 
-public enum DeviceOutcome: RawRepresentable, Codable, Hashable, Sendable {
-    case complete
-    case cutOff
-    case failedInPart
-    case failed
-    case stopped
-    case notStarted
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "complete": self = .complete
-        case "cut_off": self = .cutOff
-        case "failed_in_part": self = .failedInPart
-        case "failed": self = .failed
-        case "stopped": self = .stopped
-        case "not_started": self = .notStarted
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .complete: return "complete"
-        case .cutOff: return "cut_off"
-        case .failedInPart: return "failed_in_part"
-        case .failed: return "failed"
-        case .stopped: return "stopped"
-        case .notStarted: return "not_started"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceOutcome: String, Codable, Hashable, Sendable {
+    case complete = "complete"
+    case cutOff = "cut_off"
+    case failedInPart = "failed_in_part"
+    case failed = "failed"
+    case stopped = "stopped"
+    case notStarted = "not_started"
 }
 
 public struct DevicePendingChange: Codable, Hashable, Sendable {
@@ -6084,24 +5024,9 @@ public struct DeviceProbe: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceProbeNote: RawRepresentable, Codable, Hashable, Sendable {
-    case databaseManual
-    case sidecarsPresent
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "database_manual": self = .databaseManual
-        case "sidecars_present": self = .sidecarsPresent
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .databaseManual: return "database_manual"
-        case .sidecarsPresent: return "sidecars_present"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceProbeNote: String, Codable, Hashable, Sendable {
+    case databaseManual = "database_manual"
+    case sidecarsPresent = "sidecars_present"
 }
 
 public struct DeviceProblem: Codable, Hashable, Sendable {
@@ -6111,24 +5036,9 @@ public struct DeviceProblem: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceProblemReason: RawRepresentable, Codable, Hashable, Sendable {
-    case rootUnbound
-    case unsupportedDriver
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "root_unbound": self = .rootUnbound
-        case "unsupported_driver": self = .unsupportedDriver
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .rootUnbound: return "root_unbound"
-        case .unsupportedDriver: return "unsupported_driver"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceProblemReason: String, Codable, Hashable, Sendable {
+    case rootUnbound = "root_unbound"
+    case unsupportedDriver = "unsupported_driver"
 }
 
 public struct DeviceReplaceCounts: Codable, Hashable, Sendable {
@@ -6300,14 +5210,13 @@ public enum DeviceRow: Codable, Hashable, Sendable {
         }
     }
     case track(Track)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .tag) {
         case "group": self = .group(try Group(from: decoder))
         case "track": self = .track(try Track(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -6320,7 +5229,6 @@ public enum DeviceRow: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("track", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -6389,27 +5297,10 @@ public struct DeviceSettings: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceSetup: RawRepresentable, Codable, Hashable, Sendable {
-    case new
-    case ignored
-    case ready
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "new": self = .new
-        case "ignored": self = .ignored
-        case "ready": self = .ready
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .new: return "new"
-        case .ignored: return "ignored"
-        case .ready: return "ready"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceSetup: String, Codable, Hashable, Sendable {
+    case new = "new"
+    case ignored = "ignored"
+    case ready = "ready"
 }
 
 public struct DeviceSpace: Codable, Hashable, Sendable {
@@ -6423,27 +5314,10 @@ public struct DeviceSpace: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceSpeed: RawRepresentable, Codable, Hashable, Sendable {
-    case full
-    case high
-    case `super`
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "full": self = .full
-        case "high": self = .high
-        case "super": self = .`super`
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .full: return "full"
-        case .high: return "high"
-        case .`super`: return "super"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum DeviceSpeed: String, Codable, Hashable, Sendable {
+    case full = "full"
+    case high = "high"
+    case `super` = "super"
 }
 
 public struct DeviceStart: Codable, Hashable, Sendable {
@@ -6759,45 +5633,16 @@ public struct EntityProvenance: Codable, Hashable, Sendable {
     }
 }
 
-public enum ErrorCode: RawRepresentable, Codable, Hashable, Sendable {
-    case invalid
-    case notFound
-    case conflict
-    case planStale
-    case unavailable
-    case forbidden
-    case unsupported
-    case idempotencyMismatch
-    case `internal`
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "invalid": self = .invalid
-        case "not_found": self = .notFound
-        case "conflict": self = .conflict
-        case "plan_stale": self = .planStale
-        case "unavailable": self = .unavailable
-        case "forbidden": self = .forbidden
-        case "unsupported": self = .unsupported
-        case "idempotency_mismatch": self = .idempotencyMismatch
-        case "internal": self = .`internal`
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .invalid: return "invalid"
-        case .notFound: return "not_found"
-        case .conflict: return "conflict"
-        case .planStale: return "plan_stale"
-        case .unavailable: return "unavailable"
-        case .forbidden: return "forbidden"
-        case .unsupported: return "unsupported"
-        case .idempotencyMismatch: return "idempotency_mismatch"
-        case .`internal`: return "internal"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ErrorCode: String, Codable, Hashable, Sendable {
+    case invalid = "invalid"
+    case notFound = "not_found"
+    case conflict = "conflict"
+    case planStale = "plan_stale"
+    case unavailable = "unavailable"
+    case forbidden = "forbidden"
+    case unsupported = "unsupported"
+    case idempotencyMismatch = "idempotency_mismatch"
+    case `internal` = "internal"
 }
 
 public struct ErrorData: Codable, Hashable, Sendable {
@@ -6892,7 +5737,6 @@ public enum Event: Codable, Hashable, Sendable {
         }
     }
     case devices(Devices)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "topic" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -6905,7 +5749,7 @@ public enum Event: Codable, Hashable, Sendable {
         case "progress": self = .progress(try Progress(from: decoder))
         case "queue": self = .queue(try Queue(from: decoder))
         case "devices": self = .devices(try Devices(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -6941,7 +5785,6 @@ public enum Event: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("devices", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -6957,39 +5800,14 @@ public struct Fact: Codable, Hashable, Sendable {
     }
 }
 
-public enum FactKind: RawRepresentable, Codable, Hashable, Sendable {
-    case songPlays
-    case firstHeard
-    case itsYear
-    case timeOfDay
-    case onThisDay
-    case playedMost
-    case notSince
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "song_plays": self = .songPlays
-        case "first_heard": self = .firstHeard
-        case "its_year": self = .itsYear
-        case "time_of_day": self = .timeOfDay
-        case "on_this_day": self = .onThisDay
-        case "played_most": self = .playedMost
-        case "not_since": self = .notSince
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .songPlays: return "song_plays"
-        case .firstHeard: return "first_heard"
-        case .itsYear: return "its_year"
-        case .timeOfDay: return "time_of_day"
-        case .onThisDay: return "on_this_day"
-        case .playedMost: return "played_most"
-        case .notSince: return "not_since"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum FactKind: String, Codable, Hashable, Sendable {
+    case songPlays = "song_plays"
+    case firstHeard = "first_heard"
+    case itsYear = "its_year"
+    case timeOfDay = "time_of_day"
+    case onThisDay = "on_this_day"
+    case playedMost = "played_most"
+    case notSince = "not_since"
 }
 
 public struct FileFacts: Codable, Hashable, Sendable {
@@ -7134,42 +5952,15 @@ public struct HealthProblem: Codable, Hashable, Sendable {
     }
 }
 
-public enum HealthProblemKind: RawRepresentable, Codable, Hashable, Sendable {
-    case listenUnsaved
-    case listensUndelivered
-    case scrobblesUnknown
-    case scrobblesWithdrawn
-    case scrobblesRefused
-    case signInNeeded
-    case importFailed
-    case unreadable
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "listen_unsaved": self = .listenUnsaved
-        case "listens_undelivered": self = .listensUndelivered
-        case "scrobbles_unknown": self = .scrobblesUnknown
-        case "scrobbles_withdrawn": self = .scrobblesWithdrawn
-        case "scrobbles_refused": self = .scrobblesRefused
-        case "sign_in_needed": self = .signInNeeded
-        case "import_failed": self = .importFailed
-        case "unreadable": self = .unreadable
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .listenUnsaved: return "listen_unsaved"
-        case .listensUndelivered: return "listens_undelivered"
-        case .scrobblesUnknown: return "scrobbles_unknown"
-        case .scrobblesWithdrawn: return "scrobbles_withdrawn"
-        case .scrobblesRefused: return "scrobbles_refused"
-        case .signInNeeded: return "sign_in_needed"
-        case .importFailed: return "import_failed"
-        case .unreadable: return "unreadable"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum HealthProblemKind: String, Codable, Hashable, Sendable {
+    case listenUnsaved = "listen_unsaved"
+    case listensUndelivered = "listens_undelivered"
+    case scrobblesUnknown = "scrobbles_unknown"
+    case scrobblesWithdrawn = "scrobbles_withdrawn"
+    case scrobblesRefused = "scrobbles_refused"
+    case signInNeeded = "sign_in_needed"
+    case importFailed = "import_failed"
+    case unreadable = "unreadable"
 }
 
 public struct HealthReport: Codable, Hashable, Sendable {
@@ -7430,21 +6221,8 @@ public struct ImagesImported: Codable, Hashable, Sendable {
     }
 }
 
-public enum ImportProblem: RawRepresentable, Codable, Hashable, Sendable {
-    case noZone
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "no_zone": self = .noZone
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .noZone: return "no_zone"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ImportProblem: String, Codable, Hashable, Sendable {
+    case noZone = "no_zone"
 }
 
 public struct ImportReport: Codable, Hashable, Sendable {
@@ -7730,7 +6508,6 @@ public enum InspectedEntity: Codable, Hashable, Sendable {
         }
     }
     case audioAsset(AudioAsset)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -7740,7 +6517,7 @@ public enum InspectedEntity: Codable, Hashable, Sendable {
         case "release": self = .release(try Release(from: decoder))
         case "source_item": self = .sourceItem(try SourceItem(from: decoder))
         case "audio_asset": self = .audioAsset(try AudioAsset(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -7765,7 +6542,6 @@ public enum InspectedEntity: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("audio_asset", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -8089,36 +6865,13 @@ public struct JobStarted: Codable, Hashable, Sendable {
     }
 }
 
-public enum JobState: RawRepresentable, Codable, Hashable, Sendable {
-    case queued
-    case running
-    case cancelling
-    case succeeded
-    case failed
-    case cancelled
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "queued": self = .queued
-        case "running": self = .running
-        case "cancelling": self = .cancelling
-        case "succeeded": self = .succeeded
-        case "failed": self = .failed
-        case "cancelled": self = .cancelled
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .queued: return "queued"
-        case .running: return "running"
-        case .cancelling: return "cancelling"
-        case .succeeded: return "succeeded"
-        case .failed: return "failed"
-        case .cancelled: return "cancelled"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum JobState: String, Codable, Hashable, Sendable {
+    case queued = "queued"
+    case running = "running"
+    case cancelling = "cancelling"
+    case succeeded = "succeeded"
+    case failed = "failed"
+    case cancelled = "cancelled"
 }
 
 public enum JobTarget: Codable, Hashable, Sendable {
@@ -8150,7 +6903,6 @@ public enum JobTarget: Codable, Hashable, Sendable {
         }
     }
     case importRun(ImportRunPayload)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -8159,7 +6911,7 @@ public enum JobTarget: Codable, Hashable, Sendable {
         case "source": self = .source(try SourcePayload(from: decoder))
         case "service_account": self = .serviceAccount(try ServiceAccount(from: decoder))
         case "import_run": self = .importRun(try ImportRunPayload(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -8180,7 +6932,6 @@ public enum JobTarget: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("import_run", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -8312,59 +7063,19 @@ public struct LastfmSyncStarted: Codable, Hashable, Sendable {
     }
 }
 
-public enum LayoutMethod: RawRepresentable, Codable, Hashable, Sendable {
-    case log
-    case cue
-    case renamedCue
-    case accuraterip
-    case cddb
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "log": self = .log
-        case "cue": self = .cue
-        case "renamed_cue": self = .renamedCue
-        case "accuraterip": self = .accuraterip
-        case "cddb": self = .cddb
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .log: return "log"
-        case .cue: return "cue"
-        case .renamedCue: return "renamed_cue"
-        case .accuraterip: return "accuraterip"
-        case .cddb: return "cddb"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum LayoutMethod: String, Codable, Hashable, Sendable {
+    case log = "log"
+    case cue = "cue"
+    case renamedCue = "renamed_cue"
+    case accuraterip = "accuraterip"
+    case cddb = "cddb"
 }
 
-public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
-    case membership
-    case metadata
-    case stats
-    case ratings
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "membership": self = .membership
-        case "metadata": self = .metadata
-        case "stats": self = .stats
-        case "ratings": self = .ratings
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .membership: return "membership"
-        case .metadata: return "metadata"
-        case .stats: return "stats"
-        case .ratings: return "ratings"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum LibraryChange: String, Codable, Hashable, Sendable {
+    case membership = "membership"
+    case metadata = "metadata"
+    case stats = "stats"
+    case ratings = "ratings"
 }
 
 public struct LibraryCreated: Codable, Hashable, Sendable {
@@ -8651,24 +7362,9 @@ public struct ListSupport: Codable, Hashable, Sendable {
     }
 }
 
-public enum ListenNetwork: RawRepresentable, Codable, Hashable, Sendable {
-    case loopback
-    case `private`
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "loopback": self = .loopback
-        case "private": self = .`private`
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .loopback: return "loopback"
-        case .`private`: return "private"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ListenNetwork: String, Codable, Hashable, Sendable {
+    case loopback = "loopback"
+    case `private` = "private"
 }
 
 public struct ListenOn: Codable, Hashable, Sendable {
@@ -8742,30 +7438,11 @@ public struct LookupDone: Codable, Hashable, Sendable {
     }
 }
 
-public enum LookupOutcome: RawRepresentable, Codable, Hashable, Sendable {
-    case replied
-    case notFound
-    case kept
-    case failed
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "replied": self = .replied
-        case "not_found": self = .notFound
-        case "kept": self = .kept
-        case "failed": self = .failed
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .replied: return "replied"
-        case .notFound: return "not_found"
-        case .kept: return "kept"
-        case .failed: return "failed"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum LookupOutcome: String, Codable, Hashable, Sendable {
+    case replied = "replied"
+    case notFound = "not_found"
+    case kept = "kept"
+    case failed = "failed"
 }
 
 public struct MasterPullSample: Codable, Hashable, Sendable {
@@ -8826,27 +7503,10 @@ public struct NearlyMatched: Codable, Hashable, Sendable {
     }
 }
 
-public enum ObservationTaken: RawRepresentable, Codable, Hashable, Sendable {
-    case stored
-    case duplicate
-    case conflict
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "stored": self = .stored
-        case "duplicate": self = .duplicate
-        case "conflict": self = .conflict
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .stored: return "stored"
-        case .duplicate: return "duplicate"
-        case .conflict: return "conflict"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ObservationTaken: String, Codable, Hashable, Sendable {
+    case stored = "stored"
+    case duplicate = "duplicate"
+    case conflict = "conflict"
 }
 
 public struct OnThisDay: Codable, Hashable, Sendable {
@@ -8990,30 +7650,11 @@ public struct Play: Codable, Hashable, Sendable {
     }
 }
 
-public enum PlayOutcome: RawRepresentable, Codable, Hashable, Sendable {
-    case listened
-    case skipped
-    case partial
-    case unknown
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "listened": self = .listened
-        case "skipped": self = .skipped
-        case "partial": self = .partial
-        case "unknown": self = .unknown
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .listened: return "listened"
-        case .skipped: return "skipped"
-        case .partial: return "partial"
-        case .unknown: return "unknown"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum PlayOutcome: String, Codable, Hashable, Sendable {
+    case listened = "listened"
+    case skipped = "skipped"
+    case partial = "partial"
+    case unknown = "unknown"
 }
 
 public struct PlayProvenance: Codable, Hashable, Sendable {
@@ -9161,24 +7802,9 @@ public struct PlayerInfo: Codable, Hashable, Sendable {
     }
 }
 
-public enum PlayerKind: RawRepresentable, Codable, Hashable, Sendable {
-    case server
-    case external
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "server": self = .server
-        case "external": self = .external
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .server: return "server"
-        case .external: return "external"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum PlayerKind: String, Codable, Hashable, Sendable {
+    case server = "server"
+    case external = "external"
 }
 
 public struct PlayersList: Codable, Hashable, Sendable {
@@ -9188,51 +7814,18 @@ public struct PlayersList: Codable, Hashable, Sendable {
     }
 }
 
-public enum PredicateName: RawRepresentable, Codable, Hashable, Sendable {
-    case byArtist
-    case withArtist
-    case noRecord
-    case ratedAtLeast
-    case addedWithin
-    case playedWithin
-    case ofKind
-    case artists
-    case albums
-    case tracks
-    case all
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "by_artist": self = .byArtist
-        case "with_artist": self = .withArtist
-        case "no_record": self = .noRecord
-        case "rated_at_least": self = .ratedAtLeast
-        case "added_within": self = .addedWithin
-        case "played_within": self = .playedWithin
-        case "of_kind": self = .ofKind
-        case "artists": self = .artists
-        case "albums": self = .albums
-        case "tracks": self = .tracks
-        case "all": self = .all
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .byArtist: return "by_artist"
-        case .withArtist: return "with_artist"
-        case .noRecord: return "no_record"
-        case .ratedAtLeast: return "rated_at_least"
-        case .addedWithin: return "added_within"
-        case .playedWithin: return "played_within"
-        case .ofKind: return "of_kind"
-        case .artists: return "artists"
-        case .albums: return "albums"
-        case .tracks: return "tracks"
-        case .all: return "all"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum PredicateName: String, Codable, Hashable, Sendable {
+    case byArtist = "by_artist"
+    case withArtist = "with_artist"
+    case noRecord = "no_record"
+    case ratedAtLeast = "rated_at_least"
+    case addedWithin = "added_within"
+    case playedWithin = "played_within"
+    case ofKind = "of_kind"
+    case artists = "artists"
+    case albums = "albums"
+    case tracks = "tracks"
+    case all = "all"
 }
 
 public struct PreviewShown: Codable, Hashable, Sendable {
@@ -9315,27 +7908,10 @@ public struct ProposalCandidate: Codable, Hashable, Sendable {
     }
 }
 
-public enum ProposalChange: RawRepresentable, Codable, Hashable, Sendable {
-    case knows
-    case gains
-    case moves
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "knows": self = .knows
-        case "gains": self = .gains
-        case "moves": self = .moves
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .knows: return "knows"
-        case .gains: return "gains"
-        case .moves: return "moves"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ProposalChange: String, Codable, Hashable, Sendable {
+    case knows = "knows"
+    case gains = "gains"
+    case moves = "moves"
 }
 
 public struct ProposalEvidence: Codable, Hashable, Sendable {
@@ -9496,24 +8072,9 @@ public struct Receipt: Codable, Hashable, Sendable {
     }
 }
 
-public enum ReceiptStatus: RawRepresentable, Codable, Hashable, Sendable {
-    case accepted
-    case done
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "accepted": self = .accepted
-        case "done": self = .done
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .accepted: return "accepted"
-        case .done: return "done"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ReceiptStatus: String, Codable, Hashable, Sendable {
+    case accepted = "accepted"
+    case done = "done"
 }
 
 public struct RecentPlays: Codable, Hashable, Sendable {
@@ -9592,27 +8153,10 @@ public struct RecordingHistory: Codable, Hashable, Sendable {
     }
 }
 
-public enum ReplayGain: RawRepresentable, Codable, Hashable, Sendable {
-    case off
-    case track
-    case album
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "off": self = .off
-        case "track": self = .track
-        case "album": self = .album
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .off: return "off"
-        case .track: return "track"
-        case .album: return "album"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ReplayGain: String, Codable, Hashable, Sendable {
+    case off = "off"
+    case track = "track"
+    case album = "album"
 }
 
 public struct Review: Codable, Hashable, Sendable {
@@ -9632,45 +8176,16 @@ public struct Review: Codable, Hashable, Sendable {
     }
 }
 
-public enum ReviewCause: RawRepresentable, Codable, Hashable, Sendable {
-    case contradiction
-    case otherAlbum
-    case sameRelease
-    case closeRunnerUp
-    case artistSpelling
-    case titleNote
-    case lengthOtherAlbum
-    case lengthSameAlbum
-    case other
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "contradiction": self = .contradiction
-        case "other_album": self = .otherAlbum
-        case "same_release": self = .sameRelease
-        case "close_runner_up": self = .closeRunnerUp
-        case "artist_spelling": self = .artistSpelling
-        case "title_note": self = .titleNote
-        case "length_other_album": self = .lengthOtherAlbum
-        case "length_same_album": self = .lengthSameAlbum
-        case "other": self = .other
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .contradiction: return "contradiction"
-        case .otherAlbum: return "other_album"
-        case .sameRelease: return "same_release"
-        case .closeRunnerUp: return "close_runner_up"
-        case .artistSpelling: return "artist_spelling"
-        case .titleNote: return "title_note"
-        case .lengthOtherAlbum: return "length_other_album"
-        case .lengthSameAlbum: return "length_same_album"
-        case .other: return "other"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ReviewCause: String, Codable, Hashable, Sendable {
+    case contradiction = "contradiction"
+    case otherAlbum = "other_album"
+    case sameRelease = "same_release"
+    case closeRunnerUp = "close_runner_up"
+    case artistSpelling = "artist_spelling"
+    case titleNote = "title_note"
+    case lengthOtherAlbum = "length_other_album"
+    case lengthSameAlbum = "length_same_album"
+    case other = "other"
 }
 
 public struct ReviewList: Codable, Hashable, Sendable {
@@ -9883,27 +8398,10 @@ public struct ServerInfo: Codable, Hashable, Sendable {
     }
 }
 
-public enum ServerRole: RawRepresentable, Codable, Hashable, Sendable {
-    case unassigned
-    case hub
-    case satellite
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "unassigned": self = .unassigned
-        case "hub": self = .hub
-        case "satellite": self = .satellite
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .unassigned: return "unassigned"
-        case .hub: return "hub"
-        case .satellite: return "satellite"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum ServerRole: String, Codable, Hashable, Sendable {
+    case unassigned = "unassigned"
+    case hub = "hub"
+    case satellite = "satellite"
 }
 
 public struct ServerSettings: Codable, Hashable, Sendable {
@@ -9999,33 +8497,12 @@ public struct ServersList: Codable, Hashable, Sendable {
     }
 }
 
-public enum SetBy: RawRepresentable, Codable, Hashable, Sendable {
-    case `default`
-    case file
-    case environment
-    case flag
-    case call
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "default": self = .`default`
-        case "file": self = .file
-        case "environment": self = .environment
-        case "flag": self = .flag
-        case "call": self = .call
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .`default`: return "default"
-        case .file: return "file"
-        case .environment: return "environment"
-        case .flag: return "flag"
-        case .call: return "call"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SetBy: String, Codable, Hashable, Sendable {
+    case `default` = "default"
+    case file = "file"
+    case environment = "environment"
+    case flag = "flag"
+    case call = "call"
 }
 
 public struct Setting_of_Awake: Codable, Hashable, Sendable {
@@ -10120,33 +8597,12 @@ public struct Setting_of_uint64: Codable, Hashable, Sendable {
     }
 }
 
-public enum Shelf: RawRepresentable, Codable, Hashable, Sendable {
-    case albums
-    case singles
-    case live
-    case collections
-    case appearsOn
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "albums": self = .albums
-        case "singles": self = .singles
-        case "live": self = .live
-        case "collections": self = .collections
-        case "appears_on": self = .appearsOn
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .albums: return "albums"
-        case .singles: return "singles"
-        case .live: return "live"
-        case .collections: return "collections"
-        case .appearsOn: return "appears_on"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum Shelf: String, Codable, Hashable, Sendable {
+    case albums = "albums"
+    case singles = "singles"
+    case live = "live"
+    case collections = "collections"
+    case appearsOn = "appears_on"
 }
 
 public struct SignInFinished: Codable, Hashable, Sendable {
@@ -10394,21 +8850,8 @@ public struct SourceItems: Codable, Hashable, Sendable {
     }
 }
 
-public enum SourceKind: RawRepresentable, Codable, Hashable, Sendable {
-    case folder
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "folder": self = .folder
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .folder: return "folder"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SourceKind: String, Codable, Hashable, Sendable {
+    case folder = "folder"
 }
 
 public struct SourcesList: Codable, Hashable, Sendable {
@@ -10450,27 +8893,10 @@ public struct StreamLayer: Codable, Hashable, Sendable {
     }
 }
 
-public enum StreamTier: RawRepresentable, Codable, Hashable, Sendable {
-    case start
-    case during
-    case renamed
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "start": self = .start
-        case "during": self = .during
-        case "renamed": self = .renamed
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .start: return "start"
-        case .during: return "during"
-        case .renamed: return "renamed"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum StreamTier: String, Codable, Hashable, Sendable {
+    case start = "start"
+    case during = "during"
+    case renamed = "renamed"
 }
 
 public struct Subscriptions: Codable, Hashable, Sendable {
@@ -10493,125 +8919,41 @@ public struct SyncActionError: Codable, Hashable, Sendable {
     }
 }
 
-public enum SyncActionErrorCode: RawRepresentable, Codable, Hashable, Sendable {
-    case undecided
-    case blocked
-    case skipRetags
-    case noSpace
-    case pathTaken
-    case changedOnDevice
-    case masterGone
-    case masterUnavailable
-    case noEncoder
-    case coverUnavailable
-    case prepareFailed
-    case readFailed
-    case writeFailed
-    case digestMismatch
-    case stopped
-    case cutOff
-    case notAuthorised
-    case noTrack
-    case epochEnded
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "undecided": self = .undecided
-        case "blocked": self = .blocked
-        case "skip_retags": self = .skipRetags
-        case "no_space": self = .noSpace
-        case "path_taken": self = .pathTaken
-        case "changed_on_device": self = .changedOnDevice
-        case "master_gone": self = .masterGone
-        case "master_unavailable": self = .masterUnavailable
-        case "no_encoder": self = .noEncoder
-        case "cover_unavailable": self = .coverUnavailable
-        case "prepare_failed": self = .prepareFailed
-        case "read_failed": self = .readFailed
-        case "write_failed": self = .writeFailed
-        case "digest_mismatch": self = .digestMismatch
-        case "stopped": self = .stopped
-        case "cut_off": self = .cutOff
-        case "not_authorised": self = .notAuthorised
-        case "no_track": self = .noTrack
-        case "epoch_ended": self = .epochEnded
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .undecided: return "undecided"
-        case .blocked: return "blocked"
-        case .skipRetags: return "skip_retags"
-        case .noSpace: return "no_space"
-        case .pathTaken: return "path_taken"
-        case .changedOnDevice: return "changed_on_device"
-        case .masterGone: return "master_gone"
-        case .masterUnavailable: return "master_unavailable"
-        case .noEncoder: return "no_encoder"
-        case .coverUnavailable: return "cover_unavailable"
-        case .prepareFailed: return "prepare_failed"
-        case .readFailed: return "read_failed"
-        case .writeFailed: return "write_failed"
-        case .digestMismatch: return "digest_mismatch"
-        case .stopped: return "stopped"
-        case .cutOff: return "cut_off"
-        case .notAuthorised: return "not_authorised"
-        case .noTrack: return "no_track"
-        case .epochEnded: return "epoch_ended"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SyncActionErrorCode: String, Codable, Hashable, Sendable {
+    case undecided = "undecided"
+    case blocked = "blocked"
+    case skipRetags = "skip_retags"
+    case noSpace = "no_space"
+    case pathTaken = "path_taken"
+    case changedOnDevice = "changed_on_device"
+    case masterGone = "master_gone"
+    case masterUnavailable = "master_unavailable"
+    case noEncoder = "no_encoder"
+    case coverUnavailable = "cover_unavailable"
+    case prepareFailed = "prepare_failed"
+    case readFailed = "read_failed"
+    case writeFailed = "write_failed"
+    case digestMismatch = "digest_mismatch"
+    case stopped = "stopped"
+    case cutOff = "cut_off"
+    case notAuthorised = "not_authorised"
+    case noTrack = "no_track"
+    case epochEnded = "epoch_ended"
 }
 
-public enum SyncActionReason: RawRepresentable, Codable, Hashable, Sendable {
-    case rule
-    case tags
-    case cover
-    case audio
-    case format
-    case notWanted
-    case changedOnDevice
-    case masterGone
-    case pathTaken
-    case noMaster
-    case noFormat
-    case masterUnavailable
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "rule": self = .rule
-        case "tags": self = .tags
-        case "cover": self = .cover
-        case "audio": self = .audio
-        case "format": self = .format
-        case "not_wanted": self = .notWanted
-        case "changed_on_device": self = .changedOnDevice
-        case "master_gone": self = .masterGone
-        case "path_taken": self = .pathTaken
-        case "no_master": self = .noMaster
-        case "no_format": self = .noFormat
-        case "master_unavailable": self = .masterUnavailable
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .rule: return "rule"
-        case .tags: return "tags"
-        case .cover: return "cover"
-        case .audio: return "audio"
-        case .format: return "format"
-        case .notWanted: return "not_wanted"
-        case .changedOnDevice: return "changed_on_device"
-        case .masterGone: return "master_gone"
-        case .pathTaken: return "path_taken"
-        case .noMaster: return "no_master"
-        case .noFormat: return "no_format"
-        case .masterUnavailable: return "master_unavailable"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SyncActionReason: String, Codable, Hashable, Sendable {
+    case rule = "rule"
+    case tags = "tags"
+    case cover = "cover"
+    case audio = "audio"
+    case format = "format"
+    case notWanted = "not_wanted"
+    case changedOnDevice = "changed_on_device"
+    case masterGone = "master_gone"
+    case pathTaken = "path_taken"
+    case noMaster = "no_master"
+    case noFormat = "no_format"
+    case masterUnavailable = "master_unavailable"
 }
 
 public struct SyncActions: Codable, Hashable, Sendable {
@@ -10719,83 +9061,27 @@ public struct SyncRunError: Codable, Hashable, Sendable {
     }
 }
 
-public enum SyncRunErrorCode: RawRepresentable, Codable, Hashable, Sendable {
-    case cutOff
-    case planStale
-    case logTooLong
-    case beginAgain
-    case doesNotFit
-    case badRule
-    case replayGainUnread
-    case neverRead
-    case forgotten
-    case readFailed
-    case device
-    case notAuthorised
-    case writeFailed
-    case engine
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "cut_off": self = .cutOff
-        case "plan_stale": self = .planStale
-        case "log_too_long": self = .logTooLong
-        case "begin_again": self = .beginAgain
-        case "does_not_fit": self = .doesNotFit
-        case "bad_rule": self = .badRule
-        case "replay_gain_unread": self = .replayGainUnread
-        case "never_read": self = .neverRead
-        case "forgotten": self = .forgotten
-        case "read_failed": self = .readFailed
-        case "device": self = .device
-        case "not_authorised": self = .notAuthorised
-        case "write_failed": self = .writeFailed
-        case "engine": self = .engine
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .cutOff: return "cut_off"
-        case .planStale: return "plan_stale"
-        case .logTooLong: return "log_too_long"
-        case .beginAgain: return "begin_again"
-        case .doesNotFit: return "does_not_fit"
-        case .badRule: return "bad_rule"
-        case .replayGainUnread: return "replay_gain_unread"
-        case .neverRead: return "never_read"
-        case .forgotten: return "forgotten"
-        case .readFailed: return "read_failed"
-        case .device: return "device"
-        case .notAuthorised: return "not_authorised"
-        case .writeFailed: return "write_failed"
-        case .engine: return "engine"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SyncRunErrorCode: String, Codable, Hashable, Sendable {
+    case cutOff = "cut_off"
+    case planStale = "plan_stale"
+    case logTooLong = "log_too_long"
+    case beginAgain = "begin_again"
+    case doesNotFit = "does_not_fit"
+    case badRule = "bad_rule"
+    case replayGainUnread = "replay_gain_unread"
+    case neverRead = "never_read"
+    case forgotten = "forgotten"
+    case readFailed = "read_failed"
+    case device = "device"
+    case notAuthorised = "not_authorised"
+    case writeFailed = "write_failed"
+    case engine = "engine"
 }
 
-public enum SyncRunState: RawRepresentable, Codable, Hashable, Sendable {
-    case running
-    case stopping
-    case ended
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "running": self = .running
-        case "stopping": self = .stopping
-        case "ended": self = .ended
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .running: return "running"
-        case .stopping: return "stopping"
-        case .ended: return "ended"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SyncRunState: String, Codable, Hashable, Sendable {
+    case running = "running"
+    case stopping = "stopping"
+    case ended = "ended"
 }
 
 public struct SyncStep: Codable, Hashable, Sendable {
@@ -10807,56 +9093,18 @@ public struct SyncStep: Codable, Hashable, Sendable {
     }
 }
 
-public enum SyncStepName: RawRepresentable, Codable, Hashable, Sendable {
-    case read
-    case plan
-    case beginAgain
-    case `copy`
-    case finish
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "read": self = .read
-        case "plan": self = .plan
-        case "begin_again": self = .beginAgain
-        case "copy": self = .`copy`
-        case "finish": self = .finish
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .read: return "read"
-        case .plan: return "plan"
-        case .beginAgain: return "begin_again"
-        case .`copy`: return "copy"
-        case .finish: return "finish"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SyncStepName: String, Codable, Hashable, Sendable {
+    case read = "read"
+    case plan = "plan"
+    case beginAgain = "begin_again"
+    case `copy` = "copy"
+    case finish = "finish"
 }
 
-public enum SyncStepState: RawRepresentable, Codable, Hashable, Sendable {
-    case toCome
-    case running
-    case done
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "to_come": self = .toCome
-        case "running": self = .running
-        case "done": self = .done
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .toCome: return "to_come"
-        case .running: return "running"
-        case .done: return "done"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum SyncStepState: String, Codable, Hashable, Sendable {
+    case toCome = "to_come"
+    case running = "running"
+    case done = "done"
 }
 
 public struct SyncSummary: Codable, Hashable, Sendable {
@@ -10878,50 +9126,16 @@ public struct SyncSummary: Codable, Hashable, Sendable {
     }
 }
 
-public enum TableLayer: RawRepresentable, Codable, Hashable, Sendable {
-    case evidence
-    case decision
-    case bookkeeping
-    case rebuildable
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "evidence": self = .evidence
-        case "decision": self = .decision
-        case "bookkeeping": self = .bookkeeping
-        case "rebuildable": self = .rebuildable
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .evidence: return "evidence"
-        case .decision: return "decision"
-        case .bookkeeping: return "bookkeeping"
-        case .rebuildable: return "rebuildable"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum TableLayer: String, Codable, Hashable, Sendable {
+    case evidence = "evidence"
+    case decision = "decision"
+    case bookkeeping = "bookkeeping"
+    case rebuildable = "rebuildable"
 }
 
-public enum TableObjectKind: RawRepresentable, Codable, Hashable, Sendable {
-    case table
-    case view
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "table": self = .table
-        case "view": self = .view
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .table: return "table"
-        case .view: return "view"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum TableObjectKind: String, Codable, Hashable, Sendable {
+    case table = "table"
+    case view = "view"
 }
 
 public struct TablePage: Codable, Hashable, Sendable {
@@ -10988,7 +9202,6 @@ public enum Target: Codable, Hashable, Sendable {
     }
     case opus(Opus)
     case flac
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -10996,7 +9209,7 @@ public enum Target: Codable, Hashable, Sendable {
         case "mp3": self = .mp3(try Mp3Payload(from: decoder))
         case "opus": self = .opus(try Opus(from: decoder))
         case "flac": self = .flac
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -11012,7 +9225,6 @@ public enum Target: Codable, Hashable, Sendable {
         case .flac:
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("flac", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -11124,27 +9336,10 @@ public struct TrackLove: Codable, Hashable, Sendable {
     }
 }
 
-public enum TranscodeBlocked: RawRepresentable, Codable, Hashable, Sendable {
-    case noSource
-    case noFormat
-    case noEncoder
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "no_source": self = .noSource
-        case "no_format": self = .noFormat
-        case "no_encoder": self = .noEncoder
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .noSource: return "no_source"
-        case .noFormat: return "no_format"
-        case .noEncoder: return "no_encoder"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum TranscodeBlocked: String, Codable, Hashable, Sendable {
+    case noSource = "no_source"
+    case noFormat = "no_format"
+    case noEncoder = "no_encoder"
 }
 
 public enum TranscodeItem: Codable, Hashable, Sendable {
@@ -11188,7 +9383,6 @@ public enum TranscodeItem: Codable, Hashable, Sendable {
         }
     }
     case failed(Failed)
-    case unrecognized([String: JSONValue])
     private enum Keys: String, CodingKey { case tag = "type" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -11197,7 +9391,7 @@ public enum TranscodeItem: Codable, Hashable, Sendable {
         case "passed_through": self = .passedThrough(try PassedThrough(from: decoder))
         case "blocked": self = .blocked(try Blocked(from: decoder))
         case "failed": self = .failed(try Failed(from: decoder))
-        default: self = .unrecognized(try [String: JSONValue](from: decoder))
+        default: throw DecodingError.dataCorruptedError(forKey: .tag, in: c, debugDescription: "Unknown tag")
         }
     }
     public func encode(to encoder: Encoder) throws {
@@ -11218,7 +9412,6 @@ public enum TranscodeItem: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("failed", forKey: .tag)
-        case let .unrecognized(object): try object.encode(to: encoder)
         }
     }
 }
@@ -11255,27 +9448,10 @@ public struct Versions: Codable, Hashable, Sendable {
     }
 }
 
-public enum WatchState: RawRepresentable, Codable, Hashable, Sendable {
-    case watching
-    case polling
-    case offline
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "watching": self = .watching
-        case "polling": self = .polling
-        case "offline": self = .offline
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .watching: return "watching"
-        case .polling: return "polling"
-        case .offline: return "offline"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum WatchState: String, Codable, Hashable, Sendable {
+    case watching = "watching"
+    case polling = "polling"
+    case offline = "offline"
 }
 
 public struct WatchStatus: Codable, Hashable, Sendable {
@@ -11308,24 +9484,9 @@ public struct WatchedFolder: Codable, Hashable, Sendable {
     }
 }
 
-public enum WatchedKind: RawRepresentable, Codable, Hashable, Sendable {
-    case music
-    case images
-    case unrecognized(String)
-    public init(rawValue: String) {
-        switch rawValue {
-        case "music": self = .music
-        case "images": self = .images
-        default: self = .unrecognized(rawValue)
-        }
-    }
-    public var rawValue: String {
-        switch self {
-        case .music: return "music"
-        case .images: return "images"
-        case let .unrecognized(s): return s
-        }
-    }
+public enum WatchedKind: String, Codable, Hashable, Sendable {
+    case music = "music"
+    case images = "images"
 }
 
 public struct WatchingSet: Codable, Hashable, Sendable {

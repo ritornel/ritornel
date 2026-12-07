@@ -29,6 +29,9 @@ def fieldset(**fields):
     return {"type": "object", "properties": fields}
 
 
+OPEN = {"x-ritornel-enum-class": "open"}
+
+
 def typed(s, side, name):
     doc = fixture()
     doc["$defs"][side]["$defs"][name] = s
@@ -67,20 +70,56 @@ class Compatibility(unittest.TestCase):
         self.check({"type": "string", "default": {"description": "old"}},
                    {"type": "string", "default": {}}, ok=False)
 
+    def test_enum_class_is_open_or_closed(self):
+        for value in (True, None, 1, "clsoed", "Open", ""):
+            with self.subTest(value=value):
+                node = {"enum": ["a"], "x-ritornel-enum-class": value}
+                with self.assertRaises(ValueError):
+                    schemas.validate(typed(node, "fromServer", "Model"))
+                with self.assertRaises(ValueError):
+                    self.check(node, {**node, "enum": ["a", "b"]}, ok=False)
+        for value in ("open", "closed"):
+            schemas.validate(typed({"enum": ["a"], "x-ritornel-enum-class": value}, "fromServer", "Model"))
+
     def test_enums_and_unions(self):
         a, b = {"const": "a", "type": "string"}, {"const": "b", "type": "string"}
+        stamped = {**b, "x-ritornel-since": 13}
         for key in ("oneOf", "anyOf"):
-            self.check({key: [a]}, {key: [a, b]}, ok=True)
             self.check({key: [a, b]}, {key: [b, a]}, ok=True)
             self.check({key: [a, b]}, {key: [b]}, ok=False)
-            self.check({key: [a]}, {key: [a, b]}, name="HealthStatus", ok=False)
-            self.check({key: [a]}, {key: [a, b]}, side="toServer", ok=False)
-            self.check({key: [a]}, {key: [a, {**b, "x-ritornel-since": 13}]}, side="toServer", ok=True)
-            self.check({key: [{"type": "integer"}]}, {key: [{"type": "integer"}, {"type": "string"}]}, ok=False)
+            self.check({key: [a, b], **OPEN}, {key: [b], **OPEN}, ok=False)
+            for side in ("fromServer", "toServer"):
+                # Unmarked, an enum is closed: a reader refuses a value it does not know.
+                self.check({key: [a]}, {key: [a, b]}, side=side, ok=False)
+                self.check({key: [a]}, {key: [a, stamped]}, side=side, ok=False)
+                for name in ("Model", "HealthStatus", "Frame"):
+                    self.check({key: [a]}, {key: [a, b]}, side=side, name=name, ok=False)
+                # Opening or closing an enum changes what an old reader accepts.
+                self.check({key: [a]}, {key: [a], **OPEN}, side=side, ok=False)
+                self.check({key: [a], **OPEN}, {key: [a]}, side=side, ok=False)
+            self.check({key: [a], **OPEN}, {key: [a, b], **OPEN}, ok=True)
+            self.check({key: [a], **OPEN}, {key: [a, b], **OPEN}, side="toServer", ok=False)
+            self.check({key: [a], **OPEN}, {key: [a, stamped], **OPEN}, side="toServer", ok=True)
+            self.check({key: [{"type": "integer"}], **OPEN},
+                       {key: [{"type": "integer"}, {"type": "string"}], **OPEN}, ok=False)
         for side in ("fromServer", "toServer"):
-            self.check({"oneOf": [a]}, {"oneOf": [a, {"type": "string"}]}, side=side, ok=False)
-        self.check({"enum": ["a"]}, {"enum": ["a", "b"]}, ok=True)
-        self.check({"enum": ["a"]}, {"enum": ["a", "b"]}, name="HandoffResult", ok=False)
+            self.check({"oneOf": [a], **OPEN}, {"oneOf": [a, {"type": "string"}], **OPEN}, side=side, ok=False)
+            self.check({"enum": ["a"]}, {"enum": ["a", "b"]}, side=side, ok=False)
+        self.check({"enum": ["a"], **OPEN}, {"enum": ["a", "b"], **OPEN}, ok=True)
+        self.check({"enum": ["a"], **OPEN}, {"enum": ["a", "b"], **OPEN}, side="toServer", ok=False)
+
+    def test_reference_to_other_enum_class(self):
+        old = fixture()
+        defs = old["$defs"]["fromServer"]["$defs"]
+        defs["Shut"] = {"enum": ["a"]}
+        defs["Model"] = fieldset(state={"$ref": "#/$defs/fromServer/$defs/Shut"})
+        new = copy.deepcopy(old)
+        defs = new["$defs"]["fromServer"]["$defs"]
+        defs["Ajar"] = {"enum": ["a"], **OPEN}
+        defs["Model"]["properties"]["state"]["$ref"] = "#/$defs/fromServer/$defs/Ajar"
+        self.assertIn("fromServer.Model.state.$ref enum class", problems(old, new))
+        defs["Ajar"] = {"enum": ["a"]}
+        self.assertFalse(problems(old, new))
 
     def test_recursive_variant(self):
         for side in ("toServer", "fromServer"):
@@ -107,8 +146,8 @@ class Compatibility(unittest.TestCase):
 
     def test_untagged_union_variance(self):
         for keyword in ("anyOf", "oneOf"):
-            narrow = {keyword: [{"type": "string"}, {"type": "boolean"}]}
-            wide = {keyword: narrow[keyword] + [{"type": "integer"}]}
+            narrow = {keyword: [{"type": "string"}, {"type": "boolean"}], **OPEN}
+            wide = {**narrow, keyword: narrow[keyword] + [{"type": "integer"}]}
             for side in ("fromServer", "toServer"):
                 self.check(narrow, wide, side=side, ok=False)
                 self.check(wide, narrow, side=side, ok=False)
@@ -117,16 +156,17 @@ class Compatibility(unittest.TestCase):
             del wide[keyword][-1]["since"]
             wide[keyword][-1]["x-ritornel-since"] = 13
             self.check(narrow, wide, side="toServer", ok=True)
-            self.check(narrow, {keyword: narrow[keyword] + [{"type": "integer", "const": 1}]}, ok=False)
-            nullable = {keyword: narrow[keyword] + [{"type": "null"}]}
+            self.check(narrow, {**narrow, keyword: narrow[keyword] + [{"type": "integer", "const": 1}]}, ok=False)
+            nullable = {**narrow, keyword: narrow[keyword] + [{"type": "null"}]}
             self.check(nullable, narrow, ok=False)
             self.check(narrow, nullable, side="toServer", ok=False)
 
     def test_external_union_tags(self):
         def variant(name):
             return {**fieldset(**{name: {"type": "integer"}}), "required": [name], "additionalProperties": False}
-        old = {"oneOf": [variant("first")]}
-        new = {"oneOf": [variant("first"), variant("second")]}
+        self.check({"oneOf": [variant("first")]}, {"oneOf": [variant("first"), variant("second")]}, ok=False)
+        old = {"oneOf": [variant("first")], **OPEN}
+        new = {"oneOf": [variant("first"), variant("second")], **OPEN}
         self.check(old, new, ok=True)
         self.check(new, old, ok=False)
         self.check(old, new, side="toServer", ok=False)
@@ -145,7 +185,7 @@ class Compatibility(unittest.TestCase):
         old = fixture()
         defs = old["$defs"]["toServer"]["$defs"]
         tag = lambda value: {"type": "string", "const": value}
-        defs["First"] = {"oneOf": [tag("first")]}
+        defs["First"] = {"oneOf": [tag("first")], **OPEN}
         defs["Second"] = {"oneOf": [tag("second")]}
         defs["Choice"] = {"oneOf": [{"$ref": "#/$defs/toServer/$defs/" + name} for name in ("First", "Second")]}
         new = copy.deepcopy(old)
@@ -265,6 +305,47 @@ class GitChecks(unittest.TestCase):
         self.check(True)
         self.write("contract/contract.ts", "export const CONTRACT_VERSION = 14;\n")
         self.check(False)
+
+    def commit(self, tag, version, floor, **updates):
+        self.snapshot(version, floor, **updates)
+        self.git("add", ".")
+        self.git("commit", "-qm", f"{version}, floor {floor}")
+        self.git("tag", "-f", tag)
+
+    def released(self, ref):
+        self.git("update-ref", "refs/remotes/origin/main", ref)
+
+    def test_unreleased_v18_is_amended_in_place(self):
+        self.commit("v18", 18, 18, permissions=["read"])
+        self.snapshot(18, 18, permissions=["read", "write"])
+        # Without a release branch to read, a change raises the version.
+        self.check(False, base="v18")
+        self.released("release")
+        self.check(True, base="v18")
+        # No peer holds an unreleased version, so even a removal amends it.
+        self.snapshot(18, 18, permissions=[])
+        self.check(True, base="v18")
+        self.snapshot(19, 18, permissions=["read", "write"])
+        self.check(True, base="v18")
+        # Once the release branch carries 18, it is not amended again.
+        self.released("v18")
+        self.snapshot(18, 18, permissions=["read", "write"])
+        self.check(False, base="v18")
+
+    def test_only_v18_at_floor_18_is_amended(self):
+        self.commit("v18", 18, 18)
+        for version, floor in ((18, 17), (17, 17), (19, 19), (19, 18)):
+            with self.subTest(version=version, floor=floor):
+                self.commit("base", version, floor, permissions=["read"])
+                self.snapshot(version, floor, permissions=[])
+                for released in ("release", "v18"):
+                    self.released(released)
+                    self.check(False, base="base")
+        # Raising the floor to 18 in place would drop peers at 17 unseen.
+        self.commit("base", 18, 17, permissions=["read"])
+        self.snapshot(18, 18, permissions=["read", "write"])
+        self.released("release")
+        self.check(False, base="base")
 
     def test_real_wire_version_bump_preserves_owner_floor(self):
         path = "contract/contract.json"

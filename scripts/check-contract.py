@@ -22,6 +22,10 @@ SCHEMA = "contract/contract.json"
 SQL = "schema/replica.sql"
 LEGACY = "contract/contract.version"
 TRUNKS = ("origin/main", "origin/v0.2")
+RELEASED = "origin/main"
+# The one version amended in place: it has not shipped while the release
+# branch carries an older one. Every later version is raised once instead.
+UNRELEASED = 18
 
 
 def fail(message: str) -> None:
@@ -67,8 +71,14 @@ def resolve_trunk_base() -> str:
     )
 
 
+def released_version() -> int | None:
+    """The contract version the release branch carries, or None where it cannot be read."""
+    found = re.search(r"^version (\d+)$", source(LEGACY, RELEASED) or "", re.M)
+    return int(found[1]) if found else None
+
+
 def source(path, ref=None):
-    if ref:
+    if ref is not None:
         return git("show", f"{ref}:{path}")
     p = pathlib.Path(path)
     return p.read_text(encoding="utf-8") if p.is_file() else None
@@ -114,20 +124,25 @@ class Contract:
         data = schemas.canonical([wire, sorted(ddl.items()), fingerprint[1]]).encode()
         return cls(version, floor, pin, wire, ddl, hashlib.sha256(data).hexdigest())
 
-    def compare(self, old, ref, trunk):
+    def compare(self, old, ref, trunk, released=None):
         changed = (self.digest, self.floor) != (old.digest, old.floor)
-        if trunk and self.version != old.version + int(changed):
+        # Before the release branch carries it, no peer at the unreleased
+        # version has shipped, so a change amends that version in place.
+        amended = (trunk and changed and released is not None and released < UNRELEASED
+                   and old.version == old.floor == self.version == self.floor == UNRELEASED)
+        if trunk and not amended and self.version != old.version + int(changed):
             raise ValueError(f"expected CONTRACT_VERSION {old.version + int(changed)} against {ref}, got {self.version}")
         if not trunk and self.version == old.version and changed:
             raise ValueError(f"version {self.version} differs from pinned release {ref}")
         if self.floor < old.floor or self.version < old.version:
             raise ValueError(f"contract version or floor moved backwards against {ref}")
-        if self.floor > old.version:
-            return  # Peers at that revision are outside the supported range.
+        if self.floor > old.version or amended:
+            return amended  # Peers at that revision are outside the supported range, or never shipped.
         diff = schemas.Comparison(old.wire, self.wire, old.version, self.version)
         problems = list(diff.changes()) + list(replica.changes(old.replica, self.replica))
         if problems:
             raise ValueError(f"breaks supported version {old.version} at {ref}: " + "; ".join(problems[:10]))
+        return False
 
 
 def check_versions(current):
@@ -154,7 +169,8 @@ def main():
     if not ref.strip():
         raise ValueError("empty RITORNEL_CONTRACT_BASE")
     old = Contract.read(ref)
-    current.compare(old, ref, trunk=True)
+    released = released_version()
+    amended = current.compare(old, ref, trunk=True, released=released)
     if old.pin and not pin:
         raise ValueError("cannot clear the released floor_commit")
     if pin:
@@ -162,7 +178,8 @@ def main():
         if floor.version > current.floor:
             raise ValueError(f"floor_commit {pin} has version {floor.version}, above compatibility floor {current.floor}")
         current.compare(floor, pin, trunk=False)
-    print(f"Contract version: ok ({current.version}, {ref} at {old.version}, floor {current.floor}).")
+    note = f", amended in place above released {released}" if amended else ""
+    print(f"Contract version: ok ({current.version}, {ref} at {old.version}, floor {current.floor}{note}).")
 
 
 if __name__ == "__main__":

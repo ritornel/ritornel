@@ -4318,6 +4318,11 @@ export type HeardOrder = "plays" | "first" | "last";
 
 /**
  * The params of `server.hello`: who is calling.
+ *
+ * The one call whose params take fields they do not know: a hello is read
+ * before either side knows the other's contract version, so a peer whose
+ * range this build shares is greeted whatever a later contract added, and
+ * one whose range it does not share hears `unsupported`, never `invalid`.
  */
 export type HelloParams = {
   /**
