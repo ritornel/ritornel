@@ -129,7 +129,7 @@ class Contract:
         # Before the release branch carries it, no peer at the unreleased
         # version has shipped, so a change amends that version in place.
         amended = (trunk and changed and released is not None and released < UNRELEASED
-                   and old.version == self.version == self.floor == UNRELEASED)
+                   and old.version == old.floor == self.version == self.floor == UNRELEASED)
         if trunk and not amended and self.version != old.version + int(changed):
             raise ValueError(f"expected CONTRACT_VERSION {old.version + int(changed)} against {ref}, got {self.version}")
         if not trunk and self.version == old.version and changed:

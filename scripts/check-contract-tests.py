@@ -341,6 +341,11 @@ class GitChecks(unittest.TestCase):
                 for released in ("release", "v18"):
                     self.released(released)
                     self.check(False, base="base")
+        # Raising the floor to 18 in place would drop peers at 17 unseen.
+        self.commit("base", 18, 17, permissions=["read"])
+        self.snapshot(18, 18, permissions=["read", "write"])
+        self.released("release")
+        self.check(False, base="base")
 
     def test_real_wire_version_bump_preserves_owner_floor(self):
         path = "contract/contract.json"
