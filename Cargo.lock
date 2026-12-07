@@ -2356,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "image",
@@ -2372,11 +2372,11 @@ dependencies = [
 
 [[package]]
 name = "ritornel-build"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ritornel-catalog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "image",
@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-sink",
  "futures-util",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-conformance-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2434,7 +2434,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-contract"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "schemars",
  "serde",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-device"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "ritornel-windows",
@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-device-rockbox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ritornel-device",
  "tempfile",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-device-zune"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "blake3",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-diff"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "clap",
@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "image",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-history"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "jiff",
@@ -2560,7 +2560,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-lastfm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ritornel-source",
  "scrobl",
@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-musicbrainz"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reqwest",
  "ritornel-source",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-playback"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "cpal",
@@ -2607,14 +2607,14 @@ dependencies = [
 
 [[package]]
 name = "ritornel-playback-alloc-test"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ritornel-playback",
 ]
 
 [[package]]
 name = "ritornel-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "blake3",
@@ -2662,11 +2662,11 @@ dependencies = [
 
 [[package]]
 name = "ritornel-source"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ritornel-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -2684,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ritornel-device",
  "ritornel-device-rockbox",
@@ -2693,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-transcode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "futures-util",
@@ -2715,7 +2715,7 @@ dependencies = [
 
 [[package]]
 name = "ritornel-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
  "windows",
@@ -2724,7 +2724,7 @@ dependencies = [
 
 [[package]]
 name = "ritornelctl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "jiff",
