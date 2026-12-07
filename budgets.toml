@@ -1,43 +1,38 @@
 # Size and surface budgets for Ritornel (protected by .github/CODEOWNERS).
 #
 # Every crate in the root Cargo workspace and apps/desktop must appear under
-# [crates]; an unlisted crate fails CI. Caps start at the exact v0.1 baseline on
-# the v0.2 branch so surface area can only shrink from here, then tighten to the
-# final v0.2 ceilings (60/14/16 tables, 0 views, 117 RPCs, 0 non-test lint
-# exemptions, shipped code lines at or below cutover_max_shipped_loc, and
-# per-crate max_loc locks) as each subsystem rewrite lands. Test code is unbudgeted so
-# caps never reward deleting tests.
+# [crates]; an unlisted crate fails CI. Every cap below is locked at or just
+# above the measured v0.2 figures (5a2f7904), so surface area can only shrink
+# from here: raising one is a deliberate, reviewed change to this file. Test code is
+# unbudgeted so caps never reward deleting tests.
 #
 # "Code lines" are lines holding code or part of a literal, outside test files,
 # `#[cfg(test)]` modules (inline or in their own files) and `#[cfg(test)]`
-# items; blank and comment lines never count. The v0.1 figures below are
-# scripts/check-budgets.py's measurements of v0.1 (10eebaf9).
+# items; blank and comment lines never count. `baseline_loc` figures are
+# scripts/check-budgets.py's measurements of v0.1 (10eebaf9), kept for
+# comparison.
 
 [workspace]
-# Shipped code lines across shipped crates. v0.1 measures 167,068.
-# Both caps provide working room for the projected v0.2 buildout peak while
-# per-slice issue bounds remain the active size control; the final cutover
-# ceiling will be set from measured sizes once the storage epic (#455) finishes
-# (see #459). Both caps are apples-to-apples against v0.1's counted set: any PR
-# moving `ritornel-invent` out of shipped code lowers both `max_shipped_loc`
+# Shipped code lines across shipped crates. v0.1 measures 167,068 and v0.2
+# measures 180,500 at 5a2f7904; both caps sit 500 lines above that. Both caps
+# are apples-to-apples against v0.1's counted set: any PR moving
+# `ritornel-invent` out of shipped code (#502) lowers both `max_shipped_loc`
 # and `cutover_max_shipped_loc` by the same line count in the same PR.
-cutover_max_shipped_loc = 183000
-max_shipped_loc = 183000
+cutover_max_shipped_loc = 181000
+max_shipped_loc = 181000
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
-# v0.1 measures 57, and so does v0.2 at a2333053.
-max_lint_exemptions = 57
+# v0.1 measures 57 and v0.2 measures 56 at 5a2f7904; #502 takes this to 0.
+max_lint_exemptions = 56
 # Unique third-party normal dependency packages across all targets: every
 # package but the members of the root and apps/desktop workspaces (a path
-# crate outside both counts). Set to the exact counts at a2333053, plus the
-# three packages `zstd` adds for history raw blobs (zstd, zstd-safe, zstd-sys),
-# which the headless hub's count already had room for.
+# crate outside both counts). Set to the exact counts at 5a2f7904.
 max_workspace_deps = 364
-max_headless_hub_deps = 276
+max_headless_hub_deps = 273
 max_desktop_deps = 556
 
 [schema]
-# Final v0.2 targets: 60 library base tables (+ 1 FTS5), 0 views, 14 server
+# Exact v0.2 counts: 60 library base tables (+ 1 FTS5), 0 views, 14 server
 # tables, and 16 replica tables (+ 1 FTS5).
 max_library_tables = 60
 max_library_virtual_tables = 1
@@ -48,42 +43,52 @@ max_replica_tables = 16
 max_replica_virtual_tables = 1
 
 [contract]
-# Final v0.2 target: 117 RPC methods.
-max_rpcs = 117
-max_wire_types = 501
+# Exact v0.2 counts at contract v18: 116 RPC methods and 499 wire types.
+max_rpcs = 116
+max_wire_types = 499
 
 [binaries]
-# Stripped arm64 release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
+# Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).
 max_player_server_mib = 27
 max_ritornelctl_mib = 8
 
+# Each shipped crate's max_loc is its measured code lines at 5a2f7904 plus 3%
+# or 50 lines, whichever is more, rounded up to a multiple of 50. Crates with
+# shipped = false are tools, tracked but not capped.
 [crates."apps/desktop"]
 baseline_loc = 41243
 shipped = true
+max_loc = 42750
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
 shipped = true
+max_loc = 1300
 
 [crates."apps/ritornelctl"]
 baseline_loc = 8152
 shipped = true
+max_loc = 7650
 
 [crates."apps/server"]
 baseline_loc = 37911
 shipped = true
+max_loc = 42150
 
 [crates."crates/ritornel-audio"]
 baseline_loc = 0
 shipped = true
+max_loc = 2000
 
 [crates."crates/ritornel-build"]
 baseline_loc = 127
 shipped = true
+max_loc = 200
 
 [crates."crates/ritornel-client"]
 baseline_loc = 1701
 shipped = true
+max_loc = 2300
 
 [crates."crates/ritornel-conformance-server"]
 baseline_loc = 0
@@ -92,46 +97,57 @@ shipped = false
 [crates."crates/ritornel-contract"]
 baseline_loc = 7641
 shipped = true
+max_loc = 9250
 
 [crates."crates/ritornel-device"]
 baseline_loc = 1811
 shipped = true
+max_loc = 1900
 
 [crates."crates/ritornel-device-rockbox"]
 baseline_loc = 235
 shipped = true
+max_loc = 300
 
 [crates."crates/ritornel-device-zune"]
 baseline_loc = 3437
 shipped = true
+max_loc = 3800
 
 [crates."crates/ritornel-domain"]
 baseline_loc = 9709
 shipped = true
+max_loc = 11050
 
 [crates."crates/ritornel-catalog"]
 baseline_loc = 0
 shipped = true
+max_loc = 13850
 
 [crates."crates/ritornel-engine"]
 baseline_loc = 52670
 shipped = true
+max_loc = 11150
 
 [crates."crates/ritornel-history"]
 baseline_loc = 0
 shipped = true
+max_loc = 14100
 
 [crates."crates/ritornel-lastfm"]
 baseline_loc = 891
 shipped = true
+max_loc = 950
 
 [crates."crates/ritornel-musicbrainz"]
 baseline_loc = 207
 shipped = true
+max_loc = 250
 
 [crates."crates/ritornel-playback"]
 baseline_loc = 0
 shipped = true
+max_loc = 10300
 
 [crates."crates/ritornel-playback-alloc-test"]
 baseline_loc = 0
@@ -140,22 +156,27 @@ shipped = false
 [crates."crates/ritornel-source"]
 baseline_loc = 126
 shipped = true
+max_loc = 200
 
 [crates."crates/ritornel-store"]
 baseline_loc = 0
 shipped = true
+max_loc = 6750
 
 [crates."crates/ritornel-sync"]
 baseline_loc = 0
 shipped = true
+max_loc = 100
 
 [crates."crates/ritornel-transcode"]
 baseline_loc = 0
 shipped = true
+max_loc = 3050
 
 [crates."crates/ritornel-windows"]
 baseline_loc = 1207
 shipped = true
+max_loc = 1450
 
 [crates."crates/ritornel-diff"]
 baseline_loc = 0
