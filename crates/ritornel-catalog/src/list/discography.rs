@@ -18,8 +18,6 @@
 //! unknown kind is the common case and not an exception: it is filed with
 //! the albums, which is where such a record nearly always belongs.
 
-use std::cmp::Ordering;
-
 use ritornel_contract::{RecordType, Shelf};
 
 /// The marks that make a record one of the collections and rarities.
@@ -74,23 +72,6 @@ pub fn shelf(primary: Option<RecordType>, marks: &[String], theirs: bool) -> She
         Some(RecordType::Album | RecordType::Ep | RecordType::Broadcast | RecordType::Other)
         | None => Shelf::Albums,
     }
-}
-
-/// The order within a shelf: newest first by the year a record first came
-/// out, records with no year last, then by title as it is filed.
-pub(crate) fn newest_first(
-    a_year: Option<i64>,
-    a_title: &str,
-    b_year: Option<i64>,
-    b_title: &str,
-) -> Ordering {
-    let years = match (a_year, b_year) {
-        (Some(a), Some(b)) => b.cmp(&a),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    };
-    years.then_with(|| super::open::by_name_for_order(a_title, b_title))
 }
 
 #[cfg(test)]
@@ -162,31 +143,6 @@ mod tests {
             assert_eq!(shelf(primary, &[], false), Shelf::AppearsOn);
             assert_eq!(shelf(primary, &marked(&["live"]), false), Shelf::AppearsOn);
         }
-    }
-
-    #[test]
-    fn newest_first_by_first_year_with_no_year_last_then_by_title() {
-        let mut records = [
-            (Some(1999), "Morning"),
-            (None, "Undated"),
-            (Some(2014), "Late"),
-            (Some(1999), "Evening"),
-            (None, "Another undated"),
-            (Some(2020), "Newest"),
-        ];
-        records.sort_by(|a, b| newest_first(a.0, a.1, b.0, b.1));
-        let titles: Vec<&str> = records.iter().map(|record| record.1).collect();
-        assert_eq!(
-            titles,
-            [
-                "Newest",
-                "Late",
-                "Evening",
-                "Morning",
-                "Another undated",
-                "Undated"
-            ]
-        );
     }
 
     #[test]

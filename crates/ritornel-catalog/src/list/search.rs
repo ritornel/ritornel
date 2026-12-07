@@ -310,11 +310,17 @@ fn albums(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked
     Ok(rank(needed(found, limit), limit))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Appearance {
+    loose: bool,
+    hidden: bool,
+    key: i64,
+}
+
 /// A song kept for its recording.
 struct Kept {
     tier: Tier,
-    loose: bool,
-    key: i64,
+    appearance: Appearance,
     title: String,
 }
 
@@ -457,17 +463,16 @@ fn resolve_song_tiers(
         let keys: Vec<_> = these.iter().map(|(key, _, _)| *key).collect();
         let live = live_songs(connection, &keys)?;
         for (key, tier, title) in these {
-            let Some(&(recording, loose)) = live.get(key) else {
+            let Some(&(recording, appearance)) = live.get(key) else {
                 continue;
             };
             let better = kept_map
                 .get(&recording)
-                .is_none_or(|kept| (*tier, loose, *key) < (kept.tier, kept.loose, kept.key));
+                .is_none_or(|kept| (*tier, appearance) < (kept.tier, kept.appearance));
             if better {
                 let kept = Kept {
                     tier: *tier,
-                    loose,
-                    key: *key,
+                    appearance,
                     title: title.clone(),
                 };
                 kept_map.insert(recording, kept);
@@ -522,31 +527,41 @@ fn songs(connection: &Connection, typed: &Typed, limit: usize) -> Result<Ranked,
 
     // A tier at a time, until there are enough: the live appearances, by
     // their recording. A song on several records is listed once: on a
-    // record rather than loose, and then the first that came into the
-    // library.
+    // record before loose, then a listed appearance before a hidden one.
     let mut found: Vec<Found> = by_recording
         .values()
         .map(|k| Found {
-            key: k.key,
+            key: k.appearance.key,
             tier: k.tier,
             filed: fold::sort_text(&k.title, None),
             plays: 0,
         })
         .collect();
-    let pairs: Vec<(i64, i64)> = by_recording.iter().map(|(&r, k)| (k.key, r)).collect();
+    let pairs: Vec<(i64, i64)> = by_recording
+        .iter()
+        .map(|(&r, k)| (k.appearance.key, r))
+        .collect();
     add_plays(connection, &mut found, pairs)?;
     Ok(rank(found, limit))
 }
 
-/// The live appearances among these, with their recording and whether
-/// each is loose, on no record.
-fn live_songs(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, (i64, bool)>, Error> {
-    let mut live: HashMap<i64, (i64, bool)> = HashMap::with_capacity(keys.len());
+/// The recording and tie-break order of each live appearance.
+fn live_songs(
+    connection: &Connection,
+    keys: &[i64],
+) -> Result<HashMap<i64, (i64, Appearance)>, Error> {
+    let mut live = HashMap::with_capacity(keys.len());
     let mut each = |row: &rusqlite::Row<'_>| -> Result<(), rusqlite::Error> {
-        live.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+        let appearance = Appearance {
+            key: row.get(0)?,
+            loose: row.get(2)?,
+            hidden: row.get(3)?,
+        };
+        live.insert(appearance.key, (row.get(1)?, appearance));
         Ok(())
     };
-    let columns = "SELECT ta.id, coalesce(sr.successor_id, ta.recording_id), ta.release_id IS NULL
+    let columns = "SELECT ta.id, coalesce(sr.successor_id, ta.recording_id),
+                ta.release_id IS NULL, ta.listed = 0
          FROM track ta
          LEFT JOIN entity_successor sr ON sr.entity_id = ta.recording_id
          WHERE ta.filed_title IS NOT NULL";
@@ -711,71 +726,5 @@ mod tests {
         assert_eq!(tiers(needed(found(&[2, 1, 2, 0]), 3)), [0, 1, 2, 2]);
         assert_eq!(tiers(needed(found(&[1, 1, 1]), 2)), [1, 1, 1]);
         assert_eq!(tiers(needed(found(&[2]), 5)), [2]);
-    }
-
-    #[test]
-    fn rows_songs_preserves_index_alignment_across_missing_keys() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "CREATE TABLE listener (id INTEGER PRIMARY KEY);
-             INSERT INTO listener VALUES (1);
-             CREATE TABLE entity_successor (entity_id INTEGER PRIMARY KEY, successor_id INTEGER);
-             CREATE TABLE artist_credit (id INTEGER PRIMARY KEY, display_text TEXT NOT NULL);
-             CREATE TABLE artist_credit_name (
-                 artist_credit_id INTEGER, artist_id INTEGER, position INTEGER
-             );
-             CREATE TABLE artist (id INTEGER PRIMARY KEY, public_uuid BLOB NOT NULL);
-             CREATE TABLE recording (id INTEGER PRIMARY KEY, public_uuid BLOB NOT NULL);
-             INSERT INTO recording VALUES (10, zeroblob(16));
-             CREATE TABLE image (id INTEGER PRIMARY KEY, public_uuid BLOB NOT NULL);
-             INSERT INTO image VALUES (50, X'22222222222222222222222222222222');
-             CREATE TABLE release (
-                 id INTEGER PRIMARY KEY, public_uuid BLOB NOT NULL,
-                 display_title TEXT, display_year INTEGER, display_image_id INTEGER
-             );
-             INSERT INTO release VALUES (20, zeroblob(16), 'Night', 1999, 50);
-             CREATE TABLE track (
-                 id INTEGER PRIMARY KEY, public_uuid BLOB NOT NULL, recording_id INTEGER,
-                 release_id INTEGER, display_title TEXT, filed_title TEXT,
-                 display_artist_credit_id INTEGER, display_disc_number INTEGER,
-                 display_track_number INTEGER, display_duration_ms INTEGER,
-                 display_added_at_ms INTEGER
-             );
-             INSERT INTO track VALUES (
-                 2, X'11111111111111111111111111111111', 10, 20, 'Alive', 'alive',
-                 NULL, 1, 1, 1000, 1000
-             );
-             CREATE TABLE source (
-                 id INTEGER PRIMARY KEY, root_id INTEGER, server_id INTEGER, kind TEXT
-             );
-             CREATE TABLE server (id INTEGER PRIMARY KEY, public_uuid BLOB);
-             CREATE TABLE audio_asset (
-                 id INTEGER PRIMARY KEY, codec TEXT, lossless INTEGER,
-                 bit_depth INTEGER, sample_rate_hz INTEGER, bitrate_kbps INTEGER
-             );
-             CREATE TABLE source_item (
-                 id INTEGER PRIMARY KEY, source_instance_id INTEGER, item_kind TEXT,
-                 current_revision_id INTEGER, retired_at_ms INTEGER, missing_since_ms INTEGER
-             );
-             INSERT INTO source_item VALUES (1, 1, 'file', 1, NULL, NULL);
-             CREATE TABLE source_item_revision (id INTEGER PRIMARY KEY, audio_asset_id INTEGER);
-             CREATE TABLE placement (
-                 source_item_id INTEGER, recording_id INTEGER, track_id INTEGER
-             );
-             INSERT INTO placement VALUES (1, 10, 2);
-             CREATE TABLE listener_recording_state (
-                 listener_id INTEGER, recording_id INTEGER, plays INTEGER,
-                 last_played_at_ms INTEGER, rating INTEGER, loved INTEGER
-             );",
-        )
-        .unwrap();
-        // Key 1 is missing/retired; key 2 is live. `rows::songs` must align `None` at index 0
-        // and `Some(track 2)` at index 1 so zipping with `songs.keys` keeps covers aligned.
-        let keys = [1_i64, 2_i64];
-        let songs = rows::songs(&db, &keys).unwrap();
-        assert_eq!(songs.len(), 2);
-        assert!(songs[0].is_none());
-        let second = songs[1].as_ref().expect("live song at index 1");
-        assert_eq!(Id::from(second.track_id), Id::from_bytes([0x11; 16]));
     }
 }

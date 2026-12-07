@@ -11,7 +11,7 @@ use ritornel_contract::{
 };
 use rusqlite::Connection;
 
-use super::{fold, for_each_in};
+use super::for_each_in;
 use crate::Error;
 
 fn id(bytes: [u8; 16]) -> Id {
@@ -75,14 +75,6 @@ struct ArtistTile {
     art: Option<[u8; 16]>,
 }
 
-/// What an artist's records add up to.
-#[derive(Default)]
-struct Records {
-    /// The groups shown as one tile, and the releases of groups shown
-    /// expanded, that name the artist.
-    tiles: HashMap<i64, ArtistTile>,
-}
-
 pub(super) fn artists(
     connection: &Connection,
     keys: &[i64],
@@ -105,54 +97,21 @@ pub(super) fn artists(
         .filter(|key| found.contains_key(key))
         .collect();
 
-    // Their records, by `release_display_artist_credit`. The credits'
-    // names are a small table, read whole.
-    let mut records: HashMap<i64, Records> = HashMap::new();
+    let mut records: HashMap<i64, Vec<ArtistTile>> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT coalesce(sca.successor_id, acn.artist_id), r.id, r.release_group_id,
-                rg.presentation, rg.display_release_id,
-                coalesce(rg.display_first_year, r.display_year), r.display_title, p.public_uuid
-         FROM artist_credit_name acn
-         LEFT JOIN entity_successor sca ON sca.entity_id = acn.artist_id
-         JOIN release r ON r.display_artist_credit_id = acn.artist_credit_id
-         JOIN release_group rg ON rg.id = r.release_group_id
+        "SELECT s.artist_id, r.id, r.sort_year, r.plain_title, p.public_uuid
+         FROM artist_tile_shelf s JOIN release r ON r.tile_key = s.tile_key AND r.listed = 1
          LEFT JOIN image p ON p.id = r.display_image_id
-         WHERE r.tile_key IS NOT NULL
-           AND coalesce(sca.successor_id, acn.artist_id) IN ({})",
+         WHERE s.artist_id IN ({}) AND s.shelf < 4",
         &live,
         |row| {
-            let (artist, release, group): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            let pres: Option<String> = row.get(3)?;
-            let display: Option<i64> = row.get(4)?;
-            let title: Option<String> = row.get(6)?;
-            let tile = if pres.as_deref() == Some("expanded") {
-                -release
-            } else {
-                group
-            };
-            let entry = records.entry(artist).or_default();
-            let candidate = ArtistTile {
-                release,
-                year: row.get(5)?,
-                title_key: fold::sort_text(title.as_deref().unwrap_or_default(), None),
-                art: row.get(7)?,
-            };
-            match entry.tiles.get_mut(&tile) {
-                // A collapsed group shows the release it is set to show, or
-                // else its oldest.
-                Some(held)
-                    if tile > 0
-                        && (display == Some(release)
-                            || (display != Some(held.release) && release < held.release)) =>
-                {
-                    *held = candidate;
-                }
-                Some(_) => {}
-                None => {
-                    entry.tiles.insert(tile, candidate);
-                }
-            }
+            records.entry(row.get(0)?).or_default().push(ArtistTile {
+                release: row.get(1)?,
+                year: row.get(2)?,
+                title_key: row.get(3)?,
+                art: row.get(4)?,
+            });
             Ok(())
         },
     )?;
@@ -175,7 +134,7 @@ pub(super) fn artists(
     // `track_release`.
     let shown: Vec<i64> = records
         .values()
-        .flat_map(|records| records.tiles.values().map(|tile| tile.release))
+        .flat_map(|records| records.iter().map(|tile| tile.release))
         .collect();
     let tracks = track_counts(connection, &shown)?;
 
@@ -183,11 +142,11 @@ pub(super) fn artists(
         .iter()
         .map(|key| {
             let (artist_id, name, sort_name) = found.get(key)?;
-            let tiles = records.get(key).map(|records| &records.tiles);
-            let album_count = tiles.map_or(0, HashMap::len) as u64;
+            let tiles = records.get(key);
+            let album_count = tiles.map_or(0, Vec::len) as u64;
             let track_count = tiles.map_or(0, |tiles| {
                 tiles
-                    .values()
+                    .iter()
                     .map(|tile| tracks.get(&tile.release).map_or(0, |(count, _)| *count))
                     .sum()
             });
@@ -198,7 +157,7 @@ pub(super) fn artists(
             let cover = || {
                 tiles.and_then(|tiles| {
                     tiles
-                        .values()
+                        .iter()
                         .filter(|tile| tile.art.is_some())
                         .min_by(|a, b| {
                             a.year
@@ -267,16 +226,15 @@ pub(super) fn albums(
         .map(|key| -key)
         .collect();
 
-    // The groups: their public IDs, the release each is set to show, and the
-    // year each first came out.
-    let mut group_rows: HashMap<i64, (Id, Option<i64>, Option<i64>)> = HashMap::new();
+    // The groups: their public IDs, and the year each first came out.
+    let mut group_rows: HashMap<i64, (Id, Option<i64>)> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT id, public_uuid, display_release_id, display_first_year FROM release_group
+        "SELECT id, public_uuid, display_first_year FROM release_group
          WHERE id IN ({})",
         &groups,
         |row| {
-            group_rows.insert(row.get(0)?, (id(row.get(1)?), row.get(2)?, row.get(3)?));
+            group_rows.insert(row.get(0)?, (id(row.get(1)?), row.get(2)?));
             Ok(())
         },
     )?;
@@ -293,44 +251,30 @@ pub(super) fn albums(
             Ok(())
         },
     )?;
-    // Every live release of those groups, for the release a group shows and
-    // how many versions it has, by `release_release_group`.
+    // Count live versions in both collapsed and expanded groups.
     let all_groups: Vec<i64> = groups
         .iter()
         .copied()
         .chain(release_rows.values().map(|(_, group)| *group))
         .collect();
-    let mut versions: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut versions: HashMap<i64, u64> = HashMap::new();
     for_each_in(
         connection,
-        "SELECT release_group_id, id FROM release
+        "SELECT release_group_id, count(*) FROM release
          WHERE release_group_id IN ({}) AND tile_key IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = release.id)",
+           AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = release.id)
+         GROUP BY release_group_id",
         &all_groups,
         |row| {
-            versions.entry(row.get(0)?).or_default().push(row.get(1)?);
+            versions.insert(row.get(0)?, count(row.get(1)?));
             Ok(())
         },
     )?;
 
-    // The release each tile shows.
-    let mut shown_of: HashMap<i64, i64> = HashMap::new();
-    for key in keys {
-        if *key < 0 {
-            if release_rows.contains_key(&-key) {
-                shown_of.insert(*key, -key);
-            }
-        } else if let Some((_, display, _)) = group_rows.get(key) {
-            let live = versions.get(key);
-            let shown = display
-                .filter(|display| live.is_some_and(|live| live.contains(display)))
-                .or_else(|| live.and_then(|live| live.iter().min().copied()));
-            if let Some(shown) = shown {
-                shown_of.insert(*key, shown);
-            }
-        }
-    }
-    let shown_keys: Vec<i64> = shown_of.values().copied().collect();
+    // Explicit edition pages can also request a hidden version of a collapsed tile.
+    let mut tile_releases = super::listed_releases(connection, &groups)?;
+    tile_releases.extend(release_rows.keys().map(|&key| (-key, key)));
+    let shown_keys: Vec<i64> = tile_releases.values().copied().collect();
     let mut shown: HashMap<i64, ShownRelease> = HashMap::new();
     for_each_in(
         connection,
@@ -380,7 +324,7 @@ pub(super) fn albums(
     Ok(keys
         .iter()
         .map(|key| {
-            let release_key = shown_of.get(key)?;
+            let release_key = tile_releases.get(key)?;
             let release = shown.get(release_key)?;
             let (album, year, group) = if *key < 0 {
                 let (release_id, group) = release_rows.get(&-key)?;
@@ -392,7 +336,7 @@ pub(super) fn albums(
                     *group,
                 )
             } else {
-                let (group_id, _, first_year) = group_rows.get(key)?;
+                let (group_id, first_year) = group_rows.get(key)?;
                 (
                     AlbumRef::ReleaseGroup {
                         id: (*group_id).into(),
@@ -411,9 +355,7 @@ pub(super) fn albums(
                 year,
                 track_count,
                 duration_ms,
-                version_count: versions
-                    .get(&group)
-                    .map_or(1, |live| live.len().max(1) as u64),
+                version_count: versions.get(&group).copied().unwrap_or(1),
                 image_id: release.art.map(Into::into),
                 quality: qualities.get(release_key).cloned(),
             })

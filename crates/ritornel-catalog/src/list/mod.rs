@@ -6,17 +6,15 @@
 //! read the rows in the same snapshot transaction, and stamp `catalogRevision`
 //! from `projected_catalog_revision`.
 //!
-//! The order is worked out here and not in SQL, because it is the order a
-//! person files things in (`fold`), which SQLite's collations do not know:
-//! a leading article set aside, accents and case ignored, names that start
-//! with no letter after Z.
+//! Indexed SQL orders rows by their stored filing keys. Filters restrict membership
+//! in that same order for list pages, sections, playback and locating.
 
 pub mod discography;
 pub mod fold;
 mod narrow;
 mod open;
 #[cfg(feature = "test-helpers")]
-pub use open::{HOT_LIST_QUERIES, by_name_for_tests};
+pub use open::hot_list_queries;
 mod pages;
 mod rows;
 mod search;
@@ -377,11 +375,7 @@ pub fn row_tracks(
             on.entry(release).or_default().push((track, Some(release)));
         }
     }
-    let releases = open::releases(connection, None)?;
-    let shown: HashMap<i64, i64> = open::tiles(&releases)
-        .into_iter()
-        .filter_map(|tile| Some((tile.key, releases.get(tile.shown)?.id)))
-        .collect();
+    let shown = listed_releases(connection, &ids)?;
     Ok(ids
         .into_iter()
         .map(|key| {
@@ -392,6 +386,33 @@ pub fn row_tracks(
                 .unwrap_or_default()
         })
         .collect())
+}
+
+const LISTED_RELEASE_BY_TILE_SQL: &str =
+    "SELECT tile_key, id FROM release WHERE tile_key IN ({}) AND likely(listed = 1)";
+const LISTED_RELEASE_BY_GROUP_SQL: &str = "SELECT r.release_group_id, r.id FROM release r
+         JOIN release_group g ON g.id = r.release_group_id
+         WHERE r.release_group_id IN ({}) AND likely(r.listed = 1)
+         ORDER BY r.release_group_id, (r.id IS g.display_release_id) DESC,
+                  r.sort_year IS NULL, r.sort_year, r.id";
+
+/// The release shown by each listed tile key.
+fn listed_releases(connection: &Connection, keys: &[i64]) -> Result<HashMap<i64, i64>, Error> {
+    let mut shown = HashMap::new();
+    for_each_in(connection, LISTED_RELEASE_BY_TILE_SQL, keys, |row| {
+        shown.insert(row.get(0)?, row.get(1)?);
+        Ok(())
+    })?;
+    let groups: Vec<_> = keys
+        .iter()
+        .copied()
+        .filter(|key| *key > 0 && !shown.contains_key(key))
+        .collect();
+    for_each_in(connection, LISTED_RELEASE_BY_GROUP_SQL, &groups, |row| {
+        shown.entry(row.get(0)?).or_insert(row.get(1)?);
+        Ok(())
+    })?;
+    Ok(shown)
 }
 
 /// The Albums tiles of these release groups, in the same order, read on a
@@ -502,7 +523,6 @@ mod tests {
                     plain_title, filed_artist, listed, plays, rev)
                  VALUES (21, randomblob(16), 20, 20, 'Album A', 'album a', 'artist', 1, 0, 1),
                         (23, randomblob(16), 22, 22, 'Album B', 'album b', 'artist', 1, 0, 1);
-                 UPDATE release_group SET display_release_id = id + 1 WHERE id IN (20, 22);
                  INSERT INTO track
                    (id, public_uuid, recording_id, release_id, display_title,
                     filed_title, listed, plays, rev)
@@ -586,5 +606,44 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(rel_plays, (9, 5));
+    }
+
+    #[test]
+    fn listed_releases_queries_use_tile_and_group_indexes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(ritornel_store::REPLICA_SCHEMA).unwrap();
+        let explain = |sql_template: &str| -> Vec<String> {
+            let sql = sql_template.replace("{}", "?, ?, ?");
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([1_i64, 2_i64, 3_i64], |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        for analyzed in [false, true] {
+            if analyzed {
+                conn.execute_batch("ANALYZE;").unwrap();
+            }
+            let by_tile = explain(super::LISTED_RELEASE_BY_TILE_SQL);
+            assert!(
+                by_tile.iter().any(|step| step.contains("release_tile")),
+                "analyzed={analyzed} missed release_tile: {by_tile:?}"
+            );
+            assert!(
+                by_tile.iter().all(|step| !step.contains("album_")),
+                "analyzed={analyzed} scanned album index: {by_tile:?}"
+            );
+            let by_group = explain(super::LISTED_RELEASE_BY_GROUP_SQL);
+            assert!(
+                by_group
+                    .iter()
+                    .any(|step| step.contains("release_release_group")),
+                "analyzed={analyzed} missed release_release_group: {by_group:?}"
+            );
+            assert!(
+                by_group.iter().all(|step| !step.contains("album_")),
+                "analyzed={analyzed} scanned album index: {by_group:?}"
+            );
+        }
     }
 }
