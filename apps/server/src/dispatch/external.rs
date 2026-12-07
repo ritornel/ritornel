@@ -1441,8 +1441,8 @@ mod tests {
         let ext_id = hub.device.player_id;
         let ext_slot = hub.core.external_slot(ext_id).unwrap();
         assert!(hub.core.has_player());
-        assert!(hub.core.own.try_lock_player().unwrap().unwrap().is_some());
-        assert!(ext_slot.try_lock_player().unwrap().unwrap().is_some());
+        assert!(hub.core.own.lock_player().unwrap().is_some());
+        assert!(ext_slot.lock_player().unwrap().is_some());
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             hub.core
