@@ -2354,3 +2354,46 @@ fn retagged_away_key_readded_independently_starts_fresh_window() {
         (T0 + 2 * HOUR, T0 + 3 * HOUR)
     );
 }
+
+#[test]
+fn write_scope_for_sync_target() {
+    let at = rig();
+    super::assert_non_catalog_commit(&at.library, crate::InvalidationSet::NONE, || {
+        add_zune_target(&at.library, "SECOND-DEVICE");
+    });
+}
+
+#[test]
+fn write_scope_for_sync_object_closure() {
+    let at = rig();
+    let object = at.sync_add(1, true, 1, [0xaa; 32]);
+    super::assert_non_catalog_commit(&at.library, crate::InvalidationSet::NONE, || {
+        let closing = crate::sync::Closing {
+            object,
+            reason: crate::sync::EndReason::Missing,
+        };
+        at.library.sync_close(at.target, vec![closing]).unwrap();
+    });
+}
+
+#[test]
+fn write_scope_for_counter_changes() {
+    use crate::InvalidationSet as Domains;
+
+    let at = rig();
+    at.sync_add(1, true, 1, [0xaa; 32]);
+    for (play_count, rating, touched) in [
+        (0, 0, Domains::NONE),
+        (1, 0, Domains::STATS),
+        (1, TEST_HEART_RATING, Domains::RATINGS),
+        (2, 0, Domains::STATS | Domains::RATINGS),
+    ] {
+        super::assert_non_catalog_commit(&at.library, touched, || {
+            at.ingest(&[CounterEntry {
+                object_key: ObjectKey::Persistent(1).to_storage(),
+                play_count,
+                rating,
+            }]);
+        });
+    }
+}

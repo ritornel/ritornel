@@ -2914,3 +2914,23 @@ fn echo_pinned_primary_with_overridden_recording_merged_onto_another_line_regrou
     );
     at.stands();
 }
+
+#[test]
+fn write_scope_for_log_reads() {
+    let at = rig();
+    let log = line(T0 - HOUR, 240_000, KITES);
+    for touched in [crate::InvalidationSet::STATS, crate::InvalidationSet::NONE] {
+        super::assert_non_catalog_commit(&at.library, touched, || {
+            at.read(&log);
+        });
+    }
+}
+
+#[test]
+fn write_scope_for_delivery_queue() {
+    let at = rig();
+    at.read(&line(T0 - HOUR, 240_000, KITES));
+    super::assert_non_catalog_commit(&at.library, crate::InvalidationSet::NONE, || {
+        assert_eq!(at.plan(), 1);
+    });
+}
