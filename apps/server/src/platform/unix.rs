@@ -72,6 +72,157 @@ pub(crate) fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// Returns whether an opened `file` and link-resolved `other` share the same underlying inode.
+pub(crate) fn same_opened_file(file: &File, other: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let ma = file.metadata()?;
+    match std::fs::metadata(other) {
+        Ok(mb) => Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn is_non_dir_or_link_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind as K;
+    matches!(err.kind(), K::NotADirectory | K::NotFound | K::InvalidData)
+        || rustix::io::Errno::from_io_error(err) == Some(rustix::io::Errno::LOOP)
+}
+
+/// An opened subdirectory pinned to its directory fd.
+pub(crate) struct OpenedSubdir {
+    fd: std::os::fd::OwnedFd,
+    id: (i128, u128),
+}
+
+fn ensure_regular(st: &rustix::fs::Stat, msg: &str) -> std::io::Result<()> {
+    use rustix::fs::{FileType, RawMode};
+    (FileType::from_raw_mode(RawMode::from(st.st_mode)) == FileType::RegularFile)
+        .then_some(())
+        .ok_or_else(|| super::invalid_data(msg))
+}
+
+impl OpenedSubdir {
+    pub(crate) fn identity(&self) -> (i128, u128) {
+        self.id
+    }
+
+    pub(crate) fn open_regular(&self, name: &str) -> std::io::Result<File> {
+        use rustix::fs::{AtFlags, Mode, OFlags, fstat, openat, statat};
+        let check = |st: &rustix::fs::Stat| ensure_regular(st, "expected regular file");
+        check(&statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?)?;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let fd = openat(&self.fd, name, flags, Mode::empty())?;
+        check(&fstat(&fd)?)?;
+        Ok(File::from(fd))
+    }
+
+    pub(crate) fn list_regular_files(&self) -> std::io::Result<Vec<String>> {
+        use rustix::fs::{AtFlags, Dir, Mode, OFlags, openat, statat};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY;
+        let iter_fd = openat(&self.fd, ".", flags, Mode::empty())?;
+        let mut dir = Dir::read_from(&iter_fd)?;
+        let mut names = Vec::new();
+        while let Some(entry) = dir.read() {
+            let entry = entry?;
+            let cname = entry.file_name();
+            if !matches!(cname.to_bytes(), b"." | b"..") {
+                ensure_regular(
+                    &statat(&self.fd, cname, AtFlags::SYMLINK_NOFOLLOW)?,
+                    "directory contains non-regular entry",
+                )?;
+                let s = cname
+                    .to_str()
+                    .map_err(|_| super::invalid_data("non-UTF-8"))?;
+                names.push(s.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub(crate) fn remove_verified(
+        self,
+        parent: &Path,
+        name: &str,
+        expected_files: &[String],
+    ) -> std::io::Result<()> {
+        use rustix::fs::{AtFlags, Mode, mkdirat, renameat, statat, unlinkat};
+        use rustix::io::Errno;
+        let files = super::verify_and_order_removal(self.list_regular_files()?, expected_files)?;
+        let parent_dir = open_dir(rustix::fs::CWD, parent, true)?;
+        if stat_id(&statat(&parent_dir.fd, name, AtFlags::SYMLINK_NOFOLLOW)?) != self.id {
+            return Err(std::io::Error::other("directory identity changed"));
+        }
+        let mut stage = String::new();
+        for attempt in 0..8 {
+            stage = format!(".ritornel-prune-{:x}-{attempt}", self.id.1);
+            match mkdirat(&parent_dir.fd, stage.as_str(), Mode::RWXU) {
+                Ok(()) => break,
+                Err(Errno::EXIST) if attempt < 7 => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let stage_dir = open_dir(&parent_dir.fd, Path::new(stage.as_str()), false)?;
+        let stage_err = |sub: &str, e: std::io::Error| {
+            std::io::Error::other(format!("{e}; {}/{stage}{sub}", parent.display()))
+        };
+        if let Err(e) = renameat(&parent_dir.fd, name, &stage_dir.fd, "dir") {
+            if statat(&parent_dir.fd, &stage, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|s| stat_id(&s) == stage_dir.id)
+            {
+                let _ = unlinkat(&parent_dir.fd, &stage, AtFlags::REMOVEDIR);
+            }
+            return Err(e.into());
+        }
+        (|| -> std::io::Result<()> {
+            if stat_id(&statat(&stage_dir.fd, "dir", AtFlags::SYMLINK_NOFOLLOW)?) != self.id {
+                return Err(std::io::Error::other("directory identity changed"));
+            }
+            for file in &files {
+                unlinkat(&self.fd, file.as_str(), AtFlags::empty())?;
+            }
+            drop(self);
+            unlinkat(&stage_dir.fd, "dir", AtFlags::REMOVEDIR).map_err(Into::into)
+        })()
+        .map_err(|e| stage_err("/dir", e))?;
+        unlinkat(&parent_dir.fd, &stage, AtFlags::REMOVEDIR).map_err(|e| stage_err("", e.into()))
+    }
+}
+
+fn stat_id(st: &rustix::fs::Stat) -> (i128, u128) {
+    (i128::from(st.st_dev), u128::from(st.st_ino))
+}
+
+fn open_dir(
+    parent: impl rustix::fd::AsFd,
+    name: &Path,
+    follow: bool,
+) -> std::io::Result<OpenedSubdir> {
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+    let mut flags = OFlags::RDONLY | OFlags::DIRECTORY;
+    if !follow {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let fd = openat(parent, name, flags, Mode::empty())?;
+    Ok(OpenedSubdir {
+        id: stat_id(&fstat(&fd)?),
+        fd,
+    })
+}
+
+pub(crate) fn open_root_subdir(path: &Path) -> std::io::Result<OpenedSubdir> {
+    open_dir(rustix::fs::CWD, path, true)
+}
+
+pub(crate) fn open_subdir_no_follow(parent: &Path, name: &str) -> std::io::Result<OpenedSubdir> {
+    open_dir(&open_root_subdir(parent)?.fd, Path::new(name), false)
+}
+
+pub(crate) fn read_regular_in_dir(dir: &Path, name: &str, max: usize) -> std::io::Result<Vec<u8>> {
+    open_root_subdir(dir)?.read_regular_file(name, max)
+}
+
 /// Closes the file at `path` to everyone but the OS user: mode `0600`.
 pub(crate) fn close_to_others(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;

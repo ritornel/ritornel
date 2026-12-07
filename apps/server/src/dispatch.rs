@@ -3457,8 +3457,8 @@ mod tests {
         let scratch = crate::testing::Scratch::new();
         let place = scratch.path().join("elsewhere");
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
-        let store =
-            ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+        let store = ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+            .unwrap();
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
         let core = Core::new(
@@ -3477,15 +3477,6 @@ mod tests {
                 ..Default::default()
             },
         )
-        .unwrap();
-        // This core's server.db is in memory; a backup copies the file.
-        ServerStore::open(
-            &scratch.path().join("data").join("server.db"),
-            Arc::new(SystemClock),
-            Arc::new(OsEntropy),
-        )
-        .unwrap()
-        .ensure_identity("desk")
         .unwrap();
         let session = greeted(&core, SessionGrant::OWNER);
         let status = || call(&core, &session, "server.status", Some(json!({}))).unwrap();

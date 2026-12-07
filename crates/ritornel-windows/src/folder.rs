@@ -7,24 +7,31 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::Path;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    NtCreateFile,
+    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
     UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ,
+    DELETE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_GENERIC_READ,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
-    GetFileInformationByHandleEx, SYNCHRONIZE,
+    FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfo, FileDispositionInfoEx,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+    SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+const DIR_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 /// What a name is opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +51,195 @@ pub enum Open {
 /// still be read, written, renamed and deleted by others. A name that is
 /// empty, `.` or `..`, or holds a separator, a colon or a NUL, is refused.
 pub fn open_in(dir: &File, name: &OsStr, open: Open, follow: bool) -> io::Result<File> {
+    let (access, mut options) = match open {
+        Open::Folder => (DIR_ACCESS, FILE_DIRECTORY_FILE),
+        Open::Read => (FILE_GENERIC_READ, 0),
+        Open::Attributes => (FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0),
+    };
+    if !follow {
+        options |= FILE_OPEN_REPARSE_POINT;
+    }
+    // Synchronous, as the standard library's own handles are.
+    open_in_raw(
+        dir,
+        name,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        options | FILE_SYNCHRONOUS_IO_NONALERT,
+    )
+}
+
+/// Opens a configured root directory at `path` (following symlinks on the root itself),
+/// pinning a handle so every child operation inside stays link-safe.
+pub fn open_root(path: &Path, rename: bool) -> io::Result<File> {
+    let access = if rename {
+        DIR_ACCESS | FILE_ADD_SUBDIRECTORY
+    } else {
+        DIR_ACCESS
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    file.metadata()?
+        .is_dir()
+        .then_some(file)
+        .ok_or_else(|| io::Error::other("not a directory"))
+}
+
+fn check_entry(file: &File, is_dir: bool) -> io::Result<()> {
+    if crate::file::is_link(file)? || file.metadata()?.is_dir() != is_dir {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected kind",
+        ));
+    }
+    Ok(())
+}
+
+fn open_checked_in(
+    dir: &File,
+    name: &OsStr,
+    access: u32,
+    share: u32,
+    expected_id: Option<(u64, u128)>,
+    is_dir: bool,
+) -> io::Result<File> {
+    let base = if is_dir { FILE_DIRECTORY_FILE } else { 0 };
+    let opts = base | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+    let file = open_in_raw(dir, name, access, share, opts)?;
+    check_entry(&file, is_dir)?;
+    if let Some(exp) = expected_id
+        && crate::file::identity(&file)? != Some(exp)
+    {
+        return Err(io::Error::other("directory identity changed"));
+    }
+    Ok(file)
+}
+
+/// Opens a regular non-link file or directory `name` inside `dir` without
+/// following reparse points and without delete/rename sharing.
+pub fn open_pinned_in(dir: &File, name: &OsStr, is_dir: bool) -> io::Result<File> {
+    let acc = if is_dir {
+        DIR_ACCESS
+    } else {
+        FILE_GENERIC_READ
+    };
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    open_checked_in(dir, name, acc, share, None, is_dir)
+}
+
+fn set_disposition<T>(file: &File, class: i32, info: &T) -> io::Result<()> {
+    let size = u32::try_from(std::mem::size_of::<T>()).unwrap_or(u32::MAX);
+    // SAFETY: `file` is open with `DELETE`; `info` is valid for `size` bytes.
+    let ok = unsafe {
+        let ptr = (info as *const T).cast();
+        SetFileInformationByHandle(file.as_raw_handle() as HANDLE, class, ptr, size)
+    };
+    (ok != 0).then_some(()).ok_or_else(io::Error::last_os_error)
+}
+
+/// Opens `name` inside `dir` without following reparse points, checks its type
+/// and optional volume+file ID on the open handle, and marks it for deletion (preferring
+/// POSIX delete semantics with `FileDispositionInfo` fallback).
+pub fn delete_verified_in(
+    dir: &File,
+    name: &OsStr,
+    expected_id: Option<(u64, u128)>,
+    is_dir: bool,
+) -> io::Result<()> {
+    let del = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let file = open_checked_in(dir, name, del, 0, expected_id, is_dir)?;
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    match set_disposition(&file, FileDispositionInfoEx, &ex) {
+        Err(e) if matches!(e.raw_os_error(), Some(1 | 50 | 87)) => set_disposition(
+            &file,
+            FileDispositionInfo,
+            &FILE_DISPOSITION_INFO { DeleteFile: true },
+        ),
+        other => other,
+    }
+}
+
+fn nt_result(status: i32) -> io::Result<()> {
+    if status < 0 {
+        // SAFETY: a plain conversion of one status code.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(code).unwrap_or(i32::MAX),
+        ));
+    }
+    Ok(())
+}
+
+/// Opens directory `from` inside `parent` without following reparse points, checks its
+/// volume+file ID, and atomically renames it to `to` inside `parent` (failing if `to` exists).
+/// Returns the open, pinned handle to the renamed directory.
+pub fn rename_verified_in(
+    parent: &File,
+    from: &OsStr,
+    to: &OsStr,
+    expected_id: (u64, u128),
+) -> io::Result<File> {
+    use std::mem::{align_of, offset_of, size_of};
+    #[repr(C)]
+    struct RenameInfoBuf {
+        flags: u32,
+        root_directory: HANDLE,
+        file_name_length: u32,
+        file_name: [u16; 262],
+    }
+    const {
+        assert!(
+            align_of::<RenameInfoBuf>() == align_of::<FILE_RENAME_INFORMATION>()
+                && offset_of!(RenameInfoBuf, flags)
+                    == offset_of!(FILE_RENAME_INFORMATION, Anonymous)
+                && offset_of!(RenameInfoBuf, root_directory)
+                    == offset_of!(FILE_RENAME_INFORMATION, RootDirectory)
+                && offset_of!(RenameInfoBuf, file_name_length)
+                    == offset_of!(FILE_RENAME_INFORMATION, FileNameLength)
+                && offset_of!(RenameInfoBuf, file_name)
+                    == offset_of!(FILE_RENAME_INFORMATION, FileName)
+                && size_of::<FILE_RENAME_INFORMATION>() + 259 * 2 <= size_of::<RenameInfoBuf>()
+        );
+    }
+    let (wide, name_bytes) = plain_wide(to)?;
+    if wide.len() >= 260 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "too long"));
+    }
+    let acc = DIR_ACCESS | DELETE;
+    let dir = open_checked_in(parent, from, acc, 0, Some(expected_id), true)?;
+    let mut buf = RenameInfoBuf {
+        flags: 0,
+        root_directory: parent.as_raw_handle() as HANDLE,
+        file_name_length: u32::from(name_bytes),
+        file_name: [0; 262],
+    };
+    if let Some(dst) = buf.file_name.get_mut(..wide.len()) {
+        dst.copy_from_slice(&wide);
+    }
+    let len = u32::try_from(size_of::<FILE_RENAME_INFORMATION>() + usize::from(name_bytes))
+        .unwrap_or(u32::MAX);
+    // SAFETY: plain data, for which all zeroes is valid.
+    let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is open with `DELETE`, `parent` is an open directory handle,
+    // and `buf` matches `FILE_RENAME_INFORMATION` for `len` initialized bytes.
+    let done = unsafe {
+        NtSetInformationFile(
+            dir.as_raw_handle() as HANDLE,
+            &mut status,
+            (&raw const buf).cast(),
+            len,
+            FileRenameInformation,
+        )
+    };
+    nt_result(done).map(|()| dir)
+}
+
+fn plain_wide(name: &OsStr) -> io::Result<(Vec<u16>, u16)> {
     let wide: Vec<u16> = name.encode_wide().collect();
     let plain = !wide.is_empty()
         && name != "."
@@ -51,13 +247,23 @@ pub fn open_in(dir: &File, name: &OsStr, open: Open, follow: bool) -> io::Result
         && !wide
             .iter()
             .any(|&unit| [0, u16::from(b'\\'), u16::from(b'/'), u16::from(b':')].contains(&unit));
-    let bytes = u16::try_from(wide.len() * 2).ok().filter(|_| plain);
-    let Some(bytes) = bytes else {
+    let Some(bytes) = u16::try_from(wide.len() * 2).ok().filter(|_| plain) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a single name",
         ));
     };
+    Ok((wide, bytes))
+}
+
+fn open_in_raw(
+    dir: &File,
+    name: &OsStr,
+    access: u32,
+    share: u32,
+    options: u32,
+) -> io::Result<File> {
+    let (wide, bytes) = plain_wide(name)?;
     let object = UNICODE_STRING {
         Length: bytes,
         MaximumLength: bytes,
@@ -72,19 +278,6 @@ pub fn open_in(dir: &File, name: &OsStr, open: Open, follow: bool) -> io::Result
         SecurityDescriptor: std::ptr::null(),
         SecurityQualityOfService: std::ptr::null(),
     };
-    let (access, mut options) = match open {
-        Open::Folder => (
-            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_DIRECTORY_FILE,
-        ),
-        Open::Read => (FILE_GENERIC_READ, 0),
-        Open::Attributes => (FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0),
-    };
-    // Synchronous, as the standard library's own handles are.
-    options |= FILE_SYNCHRONOUS_IO_NONALERT;
-    if !follow {
-        options |= FILE_OPEN_REPARSE_POINT;
-    }
     let mut handle: HANDLE = std::ptr::null_mut();
     // SAFETY: plain data, for which all zeroes is valid.
     let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
@@ -98,20 +291,14 @@ pub fn open_in(dir: &File, name: &OsStr, open: Open, follow: bool) -> io::Result
             &mut status,
             std::ptr::null(),
             0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            share,
             FILE_OPEN,
             options,
             std::ptr::null(),
             0,
         )
     };
-    if done < 0 {
-        // SAFETY: a plain conversion of one status code.
-        let code = unsafe { RtlNtStatusToDosError(done) };
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(code).unwrap_or(i32::MAX),
-        ));
-    }
+    nt_result(done)?;
     // SAFETY: the call succeeded, so `handle` is open and now owned here.
     Ok(unsafe { File::from_raw_handle(handle as _) })
 }
@@ -311,6 +498,28 @@ mod tests {
         assert!(!crate::file::is_link(&followed).unwrap());
         assert_eq!(list(&followed).unwrap()[0].name, "escaped.flac");
         drop((root, link, followed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_is_staged_by_verified_id_without_replacing_existing() {
+        let dir = scratch();
+        std::fs::create_dir(dir.join("target")).unwrap();
+        std::fs::write(dir.join("target/file.txt"), b"ok").unwrap();
+        std::fs::create_dir(dir.join("taken")).unwrap();
+        let id = crate::file::identity(&open_dir(&dir.join("target")))
+            .unwrap()
+            .unwrap();
+        let parent = open_root(&dir, true).unwrap();
+        let err =
+            rename_verified_in(&parent, OsStr::new("target"), OsStr::new("taken"), id).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err:?}");
+        let staged =
+            rename_verified_in(&parent, OsStr::new("target"), OsStr::new(".staged"), id).unwrap();
+        assert!(!dir.join("target").exists());
+        assert!(dir.join(".staged").is_dir());
+        assert_eq!(list(&staged).unwrap()[0].name, "file.txt");
+        drop((staged, parent));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

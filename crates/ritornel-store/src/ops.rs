@@ -36,6 +36,8 @@ pub struct TableManifest {
     pub name: &'static str,
     /// Inspection layer reported by `ops.db`.
     pub layer: TableLayer,
+    /// Whether this table's rows are kept in durable-only online backups.
+    pub backup: bool,
     /// Columns holding keys, token hashes, or service secrets (always blocked on ops).
     pub secret_columns: &'static [&'static str],
     /// Non-secret columns exposed by `ops.db` and `ops.table`.

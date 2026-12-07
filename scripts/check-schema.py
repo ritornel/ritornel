@@ -258,6 +258,12 @@ def check_tables_manifest(root: pathlib.Path, errors: list[str]) -> None:
                         errors.append(
                             f"schema/tables.toml: [library.{name}] missing bool '{bool_field}'"
                         )
+                expected_backup = isinstance(role, str) and role.startswith("durable")
+                if entry.get("backup") is not expected_backup:
+                    errors.append(
+                        f"schema/tables.toml: [library.{name}] backup={entry.get('backup')!r} "
+                        f"must equal {expected_backup!r} for role {role!r}"
+                    )
                 if role == "durable_immutable":
                     trigs = lib_triggers.get(name, set())
                     for req in (f"{name}_no_update", f"{name}_no_delete"):
