@@ -831,17 +831,30 @@ impl Player {
     }
 
     /// The files this player has open or will open again to play on: of the
-    /// track loaded, and of the one prepared to follow it.
+    /// track loaded, of the one prepared to follow it, and the masters
+    /// fetched for the current or following entry that it has yet to open.
     pub fn files(&self) -> Vec<PathBuf> {
         let prepared = self
             .phase
             .active()
             .and_then(|a| a.prepared.as_ref())
             .and_then(|prepared| prepared.loaded.as_ref());
+        let next = self.following().and_then(|index| self.queue.get(index));
+        let upcoming = [
+            self.current_appearance(),
+            next.map(|entry| entry.appearance),
+        ];
+        let fetched = self
+            .fetched
+            .iter()
+            .filter(|(fetch, _)| upcoming.contains(&Some(fetch.appearance)))
+            .filter_map(|(_, copy)| copy.own_file());
         [self.phase.loaded(), prepared]
             .into_iter()
             .flatten()
-            .map(|loaded| loaded.path.clone())
+            .map(|loaded| loaded.path.as_path())
+            .chain(fetched)
+            .map(Path::to_path_buf)
             .collect()
     }
 
