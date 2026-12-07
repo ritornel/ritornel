@@ -1667,8 +1667,23 @@ impl Player {
         request: Request,
         events: Vec<PlayerEvent>,
     ) -> Result<Done, Error> {
-        let answer = (request.answer)(self.summary());
         let place = (self.entry_row(), self.position(), self.resume_listen);
+        Ok(Done {
+            answer: self.record(server, request, place)?,
+            replayed: false,
+            events,
+        })
+    }
+
+    /// Records a transport command's receipt with `place` as the player's,
+    /// and returns its answer.
+    fn record(
+        &self,
+        server: &ServerStore,
+        request: Request,
+        place: (Option<i64>, i64, Option<Id>),
+    ) -> Result<String, Error> {
+        let answer = (request.answer)(self.summary());
         record_command(
             server,
             self.setup.player_id,
@@ -1677,11 +1692,7 @@ impl Player {
             answer.clone(),
             Some(place),
         )?;
-        Ok(Done {
-            answer,
-            replayed: false,
-            events,
-        })
+        Ok(answer)
     }
 
     /// Takes the library's first listener as the one listening, if there
@@ -2112,7 +2123,8 @@ impl Player {
     /// Skips from the entry named. A skip that names another entry than
     /// the current one changes nothing, so a retried skip cannot skip
     /// twice. Previous restarts the track when it is more than three
-    /// seconds in.
+    /// seconds in, and records that it did before it does, so a retry
+    /// cannot restart it and then go back an entry.
     pub fn skip(
         &mut self,
         request: Request,
@@ -2155,10 +2167,21 @@ impl Player {
                     self.leave(server, EndReason::Previous, &mut events);
                     self.go_to(before, StartReason::UserPick, server, library, &mut events)?;
                 }
+                // A restart leaves the player on the entry, so its receipt is
+                // written first: sent again after a receipt that failed, it
+                // would find the track near its start and go back an entry.
                 (Direction::Previous, _) => {
+                    let place = (self.entry_row(), 0, self.resume_listen);
+                    let answer = self.record(server, request, place)?;
                     self.fetched.clear();
                     let cut = EndReason::Previous;
                     self.seek_to(0, cut, server, Some(library), &mut events)?;
+                    self.changed(&mut events);
+                    return Ok(Done {
+                        answer,
+                        replayed: false,
+                        events,
+                    });
                 }
             }
             self.changed(&mut events);

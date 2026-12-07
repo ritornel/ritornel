@@ -995,6 +995,43 @@ fn next_and_previous_end_a_listen_and_previous_restarts_after_three_seconds() {
 }
 
 #[test]
+fn previous_whose_receipt_failed_restarts_once_when_sent_again() {
+    let mut rig = Rig::new();
+    rig.play(1);
+    rig.pass(10_000);
+    let request = rig.request("playback.skip");
+    let (command, entry) = (request.command, rig.entry());
+    let skip = |rig: &mut Rig, request| {
+        rig.player.skip(
+            request,
+            entry,
+            Direction::Previous,
+            &rig.server,
+            Some(&rig.library),
+        )
+    };
+    let again = || Request {
+        command,
+        method: "playback.skip",
+        answer: Box::new(|summary| format!("{}", summary.queue_revision)),
+    };
+    // The receipt cannot be written: the restart is not made either.
+    rig.break_writes("BEFORE INSERT ON command_receipt");
+    assert!(skip(&mut rig, request).is_err());
+    rig.heal();
+    assert_eq!(rig.player.state().position_ms, 10_000);
+    // Sent again, it restarts the track rather than going back an entry.
+    let done = skip(&mut rig, again()).unwrap();
+    assert!(!done.replayed);
+    let state = rig.player.state();
+    assert_eq!((state.current.unwrap().index, state.position_ms), (1, 0));
+    assert_eq!(rig.session_position(), 0);
+    // And a third time, it is answered from its receipt.
+    assert!(skip(&mut rig, again()).unwrap().replayed);
+    assert_eq!(rig.player.state().current.unwrap().index, 1);
+}
+
+#[test]
 fn a_command_sent_again_is_answered_from_its_receipt_and_does_nothing() {
     let mut rig = Rig::new();
     rig.play(0);
