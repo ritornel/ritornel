@@ -1369,11 +1369,12 @@ impl Player {
     }
 
     /// After a call that failed: pauses a player it left buffering on
-    /// nothing it awaits, and says so. The server does this as every command
-    /// or tick that fails returns, so that no call leaves the player stranded
-    /// and the pause is said at once, whatever comes after.
-    pub fn settle(&mut self, events: &mut Vec<PlayerEvent>) {
-        if self.pause_if_stranded() {
+    /// nothing it awaits, and says the state changed if that did, or if the
+    /// call `changed` it, as a new revision. The server does this as every
+    /// command or tick that fails returns, so that no call leaves the player
+    /// stranded and what it did is said at once, whatever comes after.
+    pub fn settle(&mut self, changed: bool, events: &mut Vec<PlayerEvent>) {
+        if self.pause_if_stranded() || changed {
             self.changed(events);
         }
     }

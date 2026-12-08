@@ -182,25 +182,28 @@ pub(super) fn track(display: &TrackDisplay) -> TrackSummary {
 }
 
 /// Runs a call on the player. Should it fail, the player is settled
-/// before anything reads it, and the state is said to have changed where
-/// it did: no failed call leaves it stranded, and nothing it changed goes
-/// unsaid, whatever call comes after.
+/// before anything reads it, and what the call changed is said: no failed
+/// call leaves it stranded, and nothing it changed goes unsaid, whatever
+/// call comes after.
 pub(super) fn settled<T>(
     player: &mut Player,
     call: impl FnOnce(&mut Player) -> Result<T, ritornel_engine::Error>,
 ) -> Result<T, (ritornel_engine::Error, Vec<PlayerEvent>)> {
-    // What a call may change without saying so: whether it plays, and what.
+    // What a call may change before it fails: whether the player plays, what
+    // it is on and the state's revision, and the queue.
     let seen = |player: &Player| {
         let state = player.state();
-        (state.status, state.current.map(|now| now.entry_id))
+        let now = state.current.map(|now| now.entry_id);
+        ((state.status, now, state.revision), state.queue_revision)
     };
-    let before = seen(player);
+    let (before, queue_before) = seen(player);
     call(player).map_err(|error| {
+        let (after, queue) = seen(player);
         let mut events = Vec::new();
-        player.settle(&mut events);
-        if events.is_empty() && seen(player) != before {
-            events.push(PlayerEvent::State);
+        if queue != queue_before {
+            events.push(PlayerEvent::Queue(queue));
         }
+        player.settle(after != before, &mut events);
         (error, events)
     })
 }

@@ -4478,32 +4478,30 @@ mod tests {
         assert_eq!(said.last().unwrap_or(paused), &state);
     }
 
-    /// A call that pauses the player and then fails still says it paused.
+    /// A call that pauses the player without saying so and then fails is
+    /// said to have paused it, as a new revision that clients take.
     #[test]
     fn failed_call_that_paused_says_so() {
         let (core, scratch) = core();
         let session = greeted(&core, SessionGrant::OWNER);
         playing(&core, &session, scratch.path(), &["a.flac"]);
+        let before = call(&core, &session, "playback.get", None).unwrap();
+        assert_eq!(before["status"], json!("playing"));
         let topics = json!({ "topics": ["playback"] });
         call(&core, &session, "events.subscribe", Some(topics)).unwrap();
-        let pause = ritornel_playback::Request {
-            command: ritornel_engine::Command {
-                id: Id::from_bytes([0xd8; 16]),
-                fingerprint: ritornel_engine::Fingerprint::of("playback.pause", &[0xd8]),
-            },
-            method: "playback.pause",
-            answer: Box::new(|_| String::new()),
-        };
         let handles = core.store_handles().unwrap();
         let guard = core.own.lock_player().unwrap();
+        // Shutting down pauses where it is and says nothing of it.
         let failed = core.with_player(guard, &handles, &core.own, |player, server, _| {
-            player.pause(pause, server)?;
+            player.shutdown(server)?;
             Err::<((), _), _>(ritornel_engine::Error::Invalid("refused after pausing"))
         });
         assert!(failed.is_err());
         let said = playback_said(&session);
         let paused = said.last().expect("the pause was never said");
         assert_eq!(paused["status"], json!("paused"));
+        let revision = |state: &Value| state["revision"].as_u64().unwrap();
+        assert!(revision(paused) > revision(&before));
     }
 
     #[tokio::test]

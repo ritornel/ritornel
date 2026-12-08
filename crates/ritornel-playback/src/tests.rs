@@ -3911,7 +3911,7 @@ impl Rig {
     /// whether that said the state changed.
     fn settle(&mut self) -> bool {
         let mut events = Vec::new();
-        self.player.settle(&mut events);
+        self.player.settle(false, &mut events);
         events.contains(&super::PlayerEvent::State)
     }
 
