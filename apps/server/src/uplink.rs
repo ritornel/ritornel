@@ -727,7 +727,7 @@ impl Uplink {
             }
             Err(ritornel_client::Error::Call(error)) => {
                 let _ = self.answered(None, None);
-                Err(error)
+                Err(*error)
             }
             // Cut short by the stop: the hub was not given the time to
             // answer, so nothing is known of it.

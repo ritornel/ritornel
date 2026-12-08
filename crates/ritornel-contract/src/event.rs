@@ -18,59 +18,42 @@ use crate::{
 /// The method of every event notification.
 pub const EVENT_METHOD: &str = "event";
 
-/// What a client can subscribe to.
-///
-/// The set is open where a server writes it: a client passes over a topic a
-/// newer server adds. A server refuses one it does not know in params.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Topic {
-    /// One server's full status, whenever it changes.
-    Servers,
-    /// A place to play changed. Read `players.list` again.
-    Players,
-    /// One job's full summary, whenever it changes: at most four times a
-    /// second for one job. Subscribing requires `status:read`.
-    Jobs,
-    /// The library changed: a hint to read again what is on screen.
-    Library,
-    /// The player's state, whole, whenever it changes.
-    Playback,
-    /// Where the playing entry is, about once a second.
-    Progress,
-    /// A hint that the queue changed, with its revision.
-    Queue,
-    /// A portable player or a synced folder changed: a hint to read it
-    /// again.
-    Devices,
-    /// A topic this side does not know, from a newer server. It is read and
-    /// never written.
-    #[serde(other, skip_serializing)]
-    #[cfg_attr(test, schemars(skip), ts(skip))]
-    Unrecognized,
+open_enum! { in_params
+    /// What a client can subscribe to.
+    ///
+    /// The set is open where a server writes it: a client passes over a topic a
+    /// newer server adds. A server refuses one it does not know in params.
+    #[derive(PartialOrd, Ord)]
+    pub enum Topic {
+        /// One server's full status, whenever it changes.
+        Servers = "servers",
+        /// A place to play changed. Read `players.list` again.
+        Players = "players",
+        /// One job's full summary, whenever it changes: at most four times a
+        /// second for one job. Subscribing requires `status:read`.
+        Jobs = "jobs",
+        /// The library changed: a hint to read again what is on screen.
+        Library = "library",
+        /// The player's state, whole, whenever it changes.
+        Playback = "playback",
+        /// Where the playing entry is, about once a second.
+        Progress = "progress",
+        /// A hint that the queue changed, with its revision.
+        Queue = "queue",
+        /// A portable player or a synced folder changed: a hint to read it
+        /// again.
+        Devices = "devices",
+    }
 }
 
 impl Topic {
     /// Whether this topic can be followed for a particular player.
-    pub const fn is_per_player(self) -> bool {
+    pub const fn is_per_player(&self) -> bool {
         matches!(self, Self::Playback | Self::Progress | Self::Queue)
     }
 
-    /// Every topic.
-    pub const ALL: &[Self] = &[
-        Self::Servers,
-        Self::Players,
-        Self::Jobs,
-        Self::Library,
-        Self::Playback,
-        Self::Progress,
-        Self::Queue,
-        Self::Devices,
-    ];
-
     /// Whether a session with `permissions` may subscribe to this topic.
-    pub const fn any_permission(self) -> &'static [Permission] {
+    pub const fn any_permission(&self) -> &'static [Permission] {
         match self {
             Self::Servers => &[Permission::StatusRead, Permission::LibraryRead],
             Self::Players => &[
@@ -81,22 +64,7 @@ impl Topic {
             Self::Jobs => &[Permission::StatusRead],
             Self::Library | Self::Devices => &[Permission::LibraryRead],
             Self::Playback | Self::Progress | Self::Queue => &[Permission::PlaybackControl],
-            Self::Unrecognized => &[],
-        }
-    }
-
-    /// The topic as it is written on the wire.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Servers => "servers",
-            Self::Players => "players",
-            Self::Jobs => "jobs",
-            Self::Library => "library",
-            Self::Playback => "playback",
-            Self::Progress => "progress",
-            Self::Queue => "queue",
-            Self::Devices => "devices",
-            Self::Unrecognized => "unrecognized",
+            Self::Unrecognized(_) => &[],
         }
     }
 }
@@ -153,8 +121,9 @@ impl Event {
         }
     }
 
-    /// The topic the event is on.
-    pub const fn topic(&self) -> Topic {
+    /// The topic the event is on. An event on a topic this side does not
+    /// know keeps no word of it, so its topic is `Unrecognized` and empty.
+    pub fn topic(&self) -> Topic {
         match self {
             Self::Players => Topic::Players,
             Self::Servers(_) => Topic::Servers,
@@ -164,7 +133,7 @@ impl Event {
             Self::Progress(_) => Topic::Progress,
             Self::Queue(_) => Topic::Queue,
             Self::Devices(_) => Topic::Devices,
-            Self::Unrecognized => Topic::Unrecognized,
+            Self::Unrecognized => Topic::Unrecognized(String::new()),
         }
     }
 }
@@ -261,7 +230,7 @@ pub struct TopicsParams {
 /// Topics as params name them: a server refuses one it does not know.
 fn known_topics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Topic>, D::Error> {
     let topics = Vec::<Topic>::deserialize(deserializer)?;
-    if topics.contains(&Topic::Unrecognized) {
+    if !topics.iter().all(Topic::is_known) {
         return Err(D::Error::custom("unknown topic"));
     }
     Ok(topics)
@@ -347,7 +316,7 @@ mod tests {
         let wire = json!({ "topic": "weather", "temp": 72, "nested": { "x": [1, 2, null] } });
         let event = serde_json::from_value::<Event>(wire).unwrap();
         assert_eq!(event, Event::Unrecognized);
-        assert_eq!(event.topic(), Topic::Unrecognized);
+        assert!(!event.topic().is_known());
         assert!(serde_json::to_value(&event).is_err());
     }
 
@@ -355,8 +324,10 @@ mod tests {
     fn subscriptions_read_a_topic_they_do_not_know() {
         let wire = json!({ "topics": ["servers", "weather"] });
         let subscriptions = serde_json::from_value::<Subscriptions>(wire).unwrap();
-        assert_eq!(subscriptions.topics, [Topic::Servers, Topic::Unrecognized]);
-        assert!(serde_json::to_value(Topic::Unrecognized).is_err());
+        let weather = Topic::Unrecognized("weather".into());
+        assert_eq!(subscriptions.topics, [Topic::Servers, weather]);
+        let written = serde_json::to_value(&subscriptions).unwrap();
+        assert_eq!(written["topics"], json!(["servers", "weather"]));
     }
 
     #[test]

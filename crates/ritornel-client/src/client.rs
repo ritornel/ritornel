@@ -816,7 +816,9 @@ async fn run(
                                     }
                                     Ok(value)
                                 }
-                                (_, outcome) => outcome.map_err(Error::Call),
+                                (_, outcome) => {
+                                    outcome.map_err(|error| Error::Call(Box::new(error)))
+                                }
                             };
                             let _ = pending.sender.send(delivered);
                         }

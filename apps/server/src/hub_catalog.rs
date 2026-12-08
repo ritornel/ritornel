@@ -1254,7 +1254,7 @@ mod tests {
 
         use super::{Offered, failed};
 
-        let mut later = RpcError::new(ErrorCode::Unrecognized, "a newer hub's refusal");
+        let mut later = RpcError::new(ErrorCode::parse("quota_spent"), "a newer hub's refusal");
         later.data.retryable = true;
         assert!(matches!(
             Offered::of(Err(failed(&later))),

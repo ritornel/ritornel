@@ -341,7 +341,7 @@ fn read_rules(path: &std::path::Path) -> Result<Vec<SyncRuleSpec>, Error> {
 
 /// What is asked of the server where a device is named.
 fn not_found(message: &str) -> ritornel_client::Error {
-    ritornel_client::Error::Call(RpcError::new(ErrorCode::NotFound, message))
+    ritornel_client::Error::Call(Box::new(RpcError::new(ErrorCode::NotFound, message)))
 }
 
 /// Resolves a device argument: a device ID is passed straight through to the server;

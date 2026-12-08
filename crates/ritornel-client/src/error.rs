@@ -68,7 +68,7 @@ pub enum Error {
     /// What answered is not speaking the contract.
     Protocol(String),
     /// The server answered a call with an error.
-    Call(RpcError),
+    Call(Box<RpcError>),
     /// The system gave no random numbers to make an idempotency key from.
     NoRandom(String),
     /// A server could not be started on the data directory: what it or
@@ -256,10 +256,10 @@ mod tests {
             "the server refused the connection (HTTP 403)"
         );
         assert_eq!(
-            Error::Call(RpcError::new(
+            Error::Call(Box::new(RpcError::new(
                 ErrorCode::Forbidden,
                 "server.status requires status:read"
-            ))
+            )))
             .to_string(),
             "the server answered with an error: forbidden: server.status requires status:read"
         );

@@ -3036,6 +3036,10 @@ impl Wall {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::result_large_err,
+    reason = "a fake server answers with a whole `RpcError`, as the wire carries it"
+)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};

@@ -599,18 +599,19 @@ const UNKNOWN: &str = "not_a_word_of_this_contract";
 /// Every enum and tagged union of the contract, by its name in the schema,
 /// and what its Rust reader does with a value it does not know (a word, or
 /// an object tagged by `type` or by `topic`): refuses it (`closed`), reads
-/// it as a value that cannot be written (`open`), or reads one it would
-/// write as its own.
+/// it and writes it back exactly as it came (`open`), reads it and cannot
+/// write it (`read only`), or reads it as another value of its own.
 macro_rules! readers {
     ($($kind:ty),* $(,)?) => {
         BTreeSet::from([$((
             <$kind as schemars::JsonSchema>::schema_name().into_owned(),
             [json!(UNKNOWN), json!({ "type": UNKNOWN }), json!({ "topic": UNKNOWN })]
                 .into_iter()
-                .find_map(|value| serde_json::from_value::<$kind>(value).ok())
-                .map_or("closed", |read| match serde_json::to_value(read) {
-                    Ok(_) => "written as its own",
-                    Err(_) => "open",
+                .find_map(|value| Some((serde_json::from_value::<$kind>(value.clone()).ok()?, value)))
+                .map_or("closed", |(read, value)| match serde_json::to_value(read) {
+                    Ok(written) if written == value => "open",
+                    Ok(_) => "written as another",
+                    Err(_) => "read only",
                 }),
         ),)*])
     };
@@ -1043,6 +1044,9 @@ fn every_enums_class_is_what_its_rust_reader_does() {
     let unknown = json!({ "topics": [UNKNOWN] });
     assert!(serde_json::from_value::<TopicsParams>(unknown).is_err());
     rust.insert(("Topic".into(), "closed"));
+    // An event on a topic this side does not know is passed over, not relayed.
+    assert!(rust.remove(&("Event".into(), "read only")));
+    rust.insert(("Event".into(), "open"));
     let document = document(false);
     let read_open = open_in_to_server(&document);
     assert!(read_open.is_empty(), "open in toServer: {read_open:?}");

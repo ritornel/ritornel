@@ -451,8 +451,11 @@ mod tests {
             let Err(error) = &response.outcome else {
                 panic!("not an error");
             };
-            assert_eq!(error.kind(), ErrorCode::Unrecognized);
-            assert!(serde_json::to_value(error).is_err());
+            assert_eq!(error.kind(), ErrorCode::Unrecognized("quota_spent".into()));
+            assert_eq!(
+                serde_json::to_value(error).unwrap()["data"]["code"],
+                "quota_spent"
+            );
             let written = &value(&Frame::Response(response))["error"];
             let data = json!({ "code": code, "retryable": retryable, "details": { "after": 3 } });
             assert_eq!(
@@ -478,7 +481,10 @@ mod tests {
         };
         // A reason from a newer server is read, and written on unchanged.
         let later = refused(frame(json!({ "reason": "quota_spent" })));
-        assert_eq!(later.reason(), Some(ErrorReason::Unrecognized));
+        assert_eq!(
+            later.reason(),
+            Some(ErrorReason::Unrecognized("quota_spent".into()))
+        );
         let relayed = value(&Frame::Response(Response {
             id: None,
             outcome: Err(later),
@@ -489,14 +495,6 @@ mod tests {
         );
         // A reason that is not a string is no error of this contract.
         assert!(frame(json!({ "reason": 3 })).is_err());
-        // A reason this side cannot name is never written.
-        let unnamed =
-            RpcError::new(ErrorCode::Invalid, "no").with_reason(ErrorReason::Unrecognized);
-        let written = value(&Frame::Response(Response {
-            id: None,
-            outcome: Err(unnamed),
-        }));
-        assert_eq!(written["error"]["data"]["details"], json!({}));
     }
 
     #[test]

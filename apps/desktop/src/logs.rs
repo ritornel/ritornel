@@ -164,7 +164,7 @@ pub(crate) fn connection_failure(error: &Error, previous: &mut Option<&'static s
             _ => "server unreachable",
         },
         Error::ContractVersion { .. } => "incompatible contract",
-        Error::Call(rpc) => rpc.known_kind().as_str(),
+        Error::Call(rpc) => rpc.known_kind().known_str().unwrap_or_default(),
         Error::Protocol(_) => "protocol",
         Error::Refused { .. } => "refused",
         Error::Timeout { .. } => "timed out",
@@ -196,7 +196,7 @@ fn rpc_code(error: &Error) -> Option<&'static str> {
     match error {
         Error::Call(rpc) => match rpc.known_kind() {
             code @ (ErrorCode::Internal | ErrorCode::Invalid | ErrorCode::IdempotencyMismatch) => {
-                Some(code.as_str())
+                code.known_str()
             }
             _ => None,
         },
@@ -336,7 +336,12 @@ mod tests {
 
     #[test]
     fn rpc_diagnostics_keep_only_unexpected_codes() {
-        let call = |code| Error::Call(ritornel_contract::RpcError::new(code, "private reply"));
+        let call = |code| {
+            Error::Call(Box::new(ritornel_contract::RpcError::new(
+                code,
+                "private reply",
+            )))
+        };
         assert_eq!(rpc_code(&call(ErrorCode::Internal)), Some("internal"));
         assert_eq!(rpc_code(&call(ErrorCode::Conflict)), None);
         assert_eq!(
@@ -348,9 +353,10 @@ mod tests {
     #[test]
     fn rpc_diagnostics_read_newer_codes_by_retryable() {
         let later = |retryable| {
-            let mut rpc = ritornel_contract::RpcError::new(ErrorCode::Unrecognized, "later");
+            let mut rpc =
+                ritornel_contract::RpcError::new(ErrorCode::parse("quota_spent"), "later");
             rpc.data.retryable = retryable;
-            Error::Call(rpc)
+            Error::Call(Box::new(rpc))
         };
         assert_eq!(rpc_code(&later(false)), Some("internal"));
         assert_eq!(rpc_code(&later(true)), None);

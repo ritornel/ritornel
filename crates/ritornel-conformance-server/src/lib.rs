@@ -832,7 +832,7 @@ async fn dispatch_rpc(
             let is_sub = method == "events.subscribe";
             for topic in &parsed.topics {
                 if is_sub {
-                    topics.insert(*topic);
+                    topics.insert(topic.clone());
                 } else {
                     topics.remove(topic);
                 }
@@ -846,7 +846,7 @@ async fn dispatch_rpc(
             };
             let result = Subscriptions {
                 player_id: parsed.player_id,
-                topics: topics.iter().copied().collect(),
+                topics: topics.iter().cloned().collect(),
                 server,
             };
             serde_json::to_value(result)

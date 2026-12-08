@@ -126,7 +126,7 @@ fn permanent(error: &RpcError) -> bool {
         | ErrorCode::Unsupported
         | ErrorCode::IdempotencyMismatch => true,
         // A code a newer peer added says only whether trying again may pass.
-        ErrorCode::Unrecognized => !error.data.retryable,
+        ErrorCode::Unrecognized(_) => !error.data.retryable,
         _ => false,
     }
 }
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn unknown_code_is_permanent_only_when_not_retryable() {
         let unknown = |retryable| {
-            let mut error = RpcError::new(ErrorCode::Unrecognized, "later");
+            let mut error = RpcError::new(ErrorCode::parse("quota_spent"), "later");
             error.data.retryable = retryable;
             error
         };

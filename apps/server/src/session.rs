@@ -327,7 +327,8 @@ impl Session {
                         "too many players followed on this session",
                     ));
                 }
-                state.topics.entry(player).or_default().extend(topics);
+                let held = state.topics.entry(player).or_default();
+                held.extend(topics.iter().cloned());
             }
         } else {
             if let Some(held) = state.topics.get_mut(&player) {
@@ -348,7 +349,7 @@ impl Session {
             .get(&player)
             .into_iter()
             .flatten()
-            .copied()
+            .cloned()
             .collect())
     }
 
@@ -379,12 +380,12 @@ impl Session {
         {
             return;
         }
-        let key = key(&event);
-        match state.events.get_mut(&(player, topic, key.clone())) {
+        let at = (player, topic, key(&event));
+        match state.events.get_mut(&at) {
             Some(unsent) => merge(unsent, event),
             None => {
-                state.events.insert((player, topic, key.clone()), event);
-                state.queue.push_back(Queued::Event(player, topic, key));
+                state.events.insert(at.clone(), event);
+                state.queue.push_back(Queued::Event(at.0, at.1, at.2));
             }
         }
         drop(state);
