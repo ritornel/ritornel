@@ -1684,10 +1684,14 @@ impl Core {
                 return Err(invalid("folderPurpose", "only a folder has a purpose"));
             }
             changes.purpose = Some(purpose);
-            described.settings.folder_purpose = Some(purpose);
-            let defaults = purpose_defaults(purpose);
-            changes.format = Some(defaults.format);
-            changes.cover_px = Some(Some(defaults.cover_px));
+            // Only a new purpose brings its defaults: the one the folder has
+            // already, sent again, leaves its format and picture as set.
+            if target.settings.folder_purpose != Some(purpose) {
+                described.settings.folder_purpose = Some(purpose);
+                let defaults = purpose_defaults(purpose);
+                changes.format = Some(defaults.format);
+                changes.cover_px = Some(Some(defaults.cover_px));
+            }
         }
         let known = crate::devices::known_description(self, &described);
         let family_edit = params.format.is_some()
@@ -2617,5 +2621,137 @@ mod tests {
         assert_eq!(worst([Done, Copying].into_iter()), Copying);
         assert_eq!(worst([Done, Waiting].into_iter()), Waiting);
         assert_eq!(worst([Skipped, Done].into_iter()), Done);
+    }
+
+    /// `devices.set`'s `folderPurpose`, on a folder added as a plain copy.
+    mod folder_purpose {
+        use std::sync::Arc;
+
+        use ritornel_contract::Id;
+        use ritornel_contract::transcode::Mp3;
+        use ritornel_contract::{
+            CONTRACT_VERSION, CommandId, DeviceDetail, DeviceFormat, DeviceHiRes, DeviceId,
+            DeviceLossyTarget, Frame, MIN_CONTRACT_VERSION, Request, RequestId,
+        };
+        use serde_json::{Value, json};
+
+        use crate::dispatch::Core;
+        use crate::session::{Session, SessionGrant};
+        use crate::testing::Scratch;
+
+        fn call(core: &Core, session: &Session, method: &str, params: Value) -> Value {
+            let request = Frame::Request(Request {
+                id: RequestId::Number(1),
+                method: method.to_owned(),
+                params: Some(params),
+            });
+            let Some(Frame::Response(response)) = core.dispatch(session, request) else {
+                panic!("a request gets a response");
+            };
+            response
+                .outcome
+                .unwrap_or_else(|error| panic!("{method}: {error}"))
+        }
+
+        fn key(byte: u8) -> Value {
+            json!(CommandId::from(Id::from_bytes([byte; 16])))
+        }
+
+        struct Folder {
+            core: Arc<Core>,
+            session: Arc<Session>,
+            device: DeviceId,
+            _scratch: Scratch,
+            keys: std::cell::Cell<u8>,
+        }
+
+        impl Folder {
+            fn new() -> Self {
+                let (core, scratch) = crate::testing::core();
+                let session = core.open_session(SessionGrant::OWNER).unwrap();
+                let hello = json!({
+                    "name": "test", "kind": "cli", "version": "1.2.3",
+                    "contractVersion": CONTRACT_VERSION,
+                    "minContractVersion": MIN_CONTRACT_VERSION,
+                });
+                call(&core, &session, "server.hello", hello);
+                call(
+                    &core,
+                    &session,
+                    "library.create",
+                    json!({ "commandId": key(1) }),
+                );
+                let path = scratch.path().join("folder");
+                std::fs::create_dir_all(&path).unwrap();
+                let added = call(
+                    &core,
+                    &session,
+                    "devices.addFolder",
+                    json!({
+                        "commandId": key(2), "path": path, "name": "folder",
+                        "purpose": "plain_copy",
+                    }),
+                );
+                let device = serde_json::from_value(added["device"]["deviceId"].clone()).unwrap();
+                Self {
+                    core,
+                    session,
+                    device,
+                    _scratch: scratch,
+                    keys: std::cell::Cell::new(3),
+                }
+            }
+
+            fn set(&self, mut params: Value) {
+                let at = self.keys.replace(self.keys.get() + 1);
+                params["commandId"] = key(at);
+                params["deviceId"] = json!(self.device);
+                call(&self.core, &self.session, "devices.set", params);
+            }
+
+            fn settings(&self) -> (DeviceFormat, Option<u32>) {
+                let got = call(
+                    &self.core,
+                    &self.session,
+                    "devices.get",
+                    json!({ "deviceId": self.device }),
+                );
+                let detail: DeviceDetail = serde_json::from_value(got).unwrap();
+                (detail.settings.format, detail.settings.cover_px)
+            }
+        }
+
+        fn mp3(mode: Mp3) -> DeviceFormat {
+            DeviceFormat::Encode {
+                target: DeviceLossyTarget::Mp3 { mode },
+            }
+        }
+
+        #[test]
+        fn unchanged_keeps_format_and_cover() {
+            let folder = Folder::new();
+            folder.set(json!({ "format": mp3(Mp3::V2), "coverPx": 300 }));
+            folder.set(json!({ "folderPurpose": "plain_copy" }));
+            assert_eq!(folder.settings(), (mp3(Mp3::V2), Some(300)));
+        }
+
+        #[test]
+        fn changed_applies_its_defaults() {
+            let folder = Folder::new();
+            let plain = DeviceFormat::Lossless {
+                hi_res: DeviceHiRes::AsIs,
+            };
+            assert_eq!(folder.settings(), (plain, Some(500)));
+            folder.set(json!({ "folderPurpose": "car_stereo" }));
+            assert_eq!(folder.settings(), (mp3(Mp3::V0), Some(300)));
+        }
+
+        #[test]
+        fn unchanged_with_explicit_format_keeps_that_format() {
+            let folder = Folder::new();
+            folder.set(json!({ "coverPx": 300 }));
+            folder.set(json!({ "folderPurpose": "plain_copy", "format": mp3(Mp3::V2) }));
+            assert_eq!(folder.settings(), (mp3(Mp3::V2), Some(300)));
+        }
     }
 }

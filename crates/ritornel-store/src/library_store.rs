@@ -1859,7 +1859,13 @@ fn write_in(
             write.history_input_changed.get(),
         )
     };
-    debug_assert!(request.scope != WriteScope::NonCatalog || !catalog_changed);
+    // Checked in every build: a non-catalog write that changed the catalog
+    // is rolled back rather than committed under the wrong scope.
+    if request.scope == WriteScope::NonCatalog && catalog_changed {
+        return Err(Error::CatalogInNonCatalogWrite {
+            method: request.origin.method,
+        });
+    }
     let was_synced = projected_catalog_revision == catalog_revision;
     if catalog_changed {
         connection.execute(
@@ -2151,6 +2157,30 @@ mod tests {
 
     fn settings(store: &LibraryStore) -> Vec<String> {
         rows(store, "SELECT key, rev FROM library_setting ORDER BY id")
+    }
+
+    #[test]
+    fn non_catalog_write_that_changes_catalog_is_rolled_back() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        let catalog = || rows(&store, "SELECT catalog_revision FROM library_meta");
+        let (before, catalog_before) = (bookkeeping(&store), catalog());
+        let refused = store.write(setting_request(Some(command(0x01, "a"))), |write| {
+            let result = set("volume")(write)?;
+            write.advance_catalog_revision();
+            Ok(result)
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(Error::CatalogInNonCatalogWrite {
+                    method: "test.write"
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(bookkeeping(&store), before);
+        assert_eq!(catalog(), catalog_before);
+        assert!(settings(&store).is_empty());
     }
 
     #[test]

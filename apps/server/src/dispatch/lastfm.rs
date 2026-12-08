@@ -2168,10 +2168,9 @@ mod tests {
     }
 
     #[test]
-    fn sign_in_finish_refused_by_its_receipt_writes_no_account() {
+    fn sign_in_finish_refused_by_its_receipt_keeps_no_session() {
         let (core, _scratch, store, [other, this]) = reused_sign_in_key(0x43);
         let library = library_of(&core);
-        let before = accounts(&library);
         // Another call with this ID kept its receipt while this one waited
         // on Last.fm.
         store
@@ -2182,17 +2181,21 @@ mod tests {
             matches!(kept, Err(ritornel_engine::Error::CommandMismatch { .. })),
             "{kept:?}"
         );
-        assert_eq!(accounts(&library), before);
+        assert!(store.service_session(SERVICE).unwrap().is_none());
+        assert_eq!(
+            store.stored_result(other).unwrap().as_deref(),
+            Some("\"someone\"")
+        );
     }
 
     #[test]
-    fn sign_in_finish_receipt_cannot_come_between_its_check_and_its_account() {
+    fn sign_in_finish_refused_after_its_account_keeps_no_session() {
         use std::sync::{Mutex, mpsc};
-        use std::time::Duration;
         let (core, _scratch, store, [other, this]) = reused_sign_in_key(0x44);
         let library = library_of(&core);
-        // While this call writes its account, another with this ID tries to
-        // keep its receipt.
+        // Once this call has written its account, another with this ID keeps
+        // its receipt. `server.db` is not held across the account's write, so
+        // that receipt is kept at once.
         let (competed_tx, competed) = mpsc::channel();
         let competing = Mutex::new(Some((Arc::clone(&store), competed_tx)));
         library.on_commit(Arc::new(move |committed| {
@@ -2203,28 +2206,24 @@ mod tests {
             else {
                 return;
             };
-            let (kept_tx, kept) = mpsc::channel();
-            std::thread::spawn(move || {
-                let result = store.keep_result(other, "lastfm.signInFinish", "\"else\"".into());
-                let _ = kept_tx.send(());
-                competed_tx.send(result).unwrap();
-            });
-            // Given time, the other receipt would be kept by now.
-            let _ = kept.recv_timeout(Duration::from_millis(500));
+            let result = store.keep_result(other, "lastfm.signInFinish", "\"else\"".into());
+            competed_tx.send(result).unwrap();
         }));
         let kept = keep_session(&store, &library, &approved("someone"), None, this);
-        // The receipt this call checked for is the one it keeps, with the
-        // account it wrote: the other call is refused.
-        assert!(kept.is_ok(), "{kept:?}");
-        assert!(store.service_session(SERVICE).unwrap().is_some());
         let competed = competed.recv().unwrap();
+        assert!(competed.is_ok(), "{competed:?}");
+        // This call is refused, and keeps neither a session nor a receipt:
+        // the account it wrote is left signed out.
         assert!(
-            matches!(
-                competed,
-                Err(ritornel_engine::Error::CommandMismatch { .. })
-            ),
-            "{competed:?}"
+            matches!(kept, Err(ritornel_engine::Error::CommandMismatch { .. })),
+            "{kept:?}"
         );
+        assert!(store.service_session(SERVICE).unwrap().is_none());
+        assert_eq!(
+            store.stored_result(other).unwrap().as_deref(),
+            Some("\"else\"")
+        );
+        assert_eq!(accounts(&library).0, 1);
     }
 
     #[tokio::test]

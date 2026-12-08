@@ -513,9 +513,28 @@ enum Offered {
     Failed(Error),
 }
 
+impl Offered {
+    /// What the hub's answer comes to: one it did not give, or a refusal
+    /// that may pass later, falls back to a kept copy.
+    fn of(answer: Result<LinkCopies, Error>) -> Self {
+        match answer {
+            Ok(copies) => Self::Answered(copies),
+            Err(Error::HubUnreachable(why)) => {
+                warn!(%why, "a track's copies could not be read from the hub");
+                Self::Unreachable(why)
+            }
+            Err(error) => {
+                warn!(%error, "the hub refused a track's copies");
+                Self::Failed(error)
+            }
+        }
+    }
+}
+
 /// A call the hub refused or could not be asked, as the player reports it.
+/// A code from a newer hub that may pass later is a hub that did not answer.
 fn failed(error: &RpcError) -> Error {
-    if error.kind() == ErrorCode::Unavailable {
+    if error.known_kind() == ErrorCode::Unavailable {
         Error::HubUnreachable(error.message.clone())
     } else {
         Error::Playback(error.message.clone())
@@ -632,19 +651,9 @@ impl HubCatalog {
     /// The copies the hub offers of an appearance, best first, distinguishing
     /// a hub that did not answer from a refusal or an empty copy list.
     fn offered(&self, appearance: Id) -> Offered {
-        match self.call::<LinkCopiesCall>(&LinkCopiesParams {
+        Offered::of(self.call::<LinkCopiesCall>(&LinkCopiesParams {
             track_id: appearance.into(),
-        }) {
-            Ok(copies) => Offered::Answered(copies),
-            Err(Error::HubUnreachable(why)) => {
-                warn!(%why, "a track's copies could not be read from the hub");
-                Offered::Unreachable(why)
-            }
-            Err(error) => {
-                warn!(%error, "the hub refused a track's copies");
-                Offered::Failed(error)
-            }
-        }
+        }))
     }
 
     /// Brings the first of the hub's copies of the track that `fetch` asks for
@@ -1234,6 +1243,28 @@ mod tests {
         // lowered since is kept to, sparing what the player is paused on.
         tidy(&cache, 1, &keep[..1]);
         assert_eq!(left(), ["a.flac"]);
+    }
+
+    /// A refusal from a newer hub, in a code this build does not know, that
+    /// may pass later is taken as a hub that did not answer, so `fetch`
+    /// plays a kept copy; one that will not pass is a refusal.
+    #[test]
+    fn newer_hub_refusal_that_may_pass_is_offered_as_unreachable() {
+        use ritornel_contract::{ErrorCode, RpcError};
+
+        use super::{Offered, failed};
+
+        let mut later = RpcError::new(ErrorCode::Unrecognized, "a newer hub's refusal");
+        later.data.retryable = true;
+        assert!(matches!(
+            Offered::of(Err(failed(&later))),
+            Offered::Unreachable(_)
+        ));
+        later.data.retryable = false;
+        assert!(matches!(
+            Offered::of(Err(failed(&later))),
+            Offered::Failed(_)
+        ));
     }
 
     #[test]

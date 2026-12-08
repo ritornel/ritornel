@@ -494,7 +494,7 @@ impl Core {
                         }
                         return Ok(list);
                     }
-                    Err(error) if error.kind() == ErrorCode::Unavailable => {}
+                    Err(error) if error.known_kind() == ErrorCode::Unavailable => {}
                     Err(error) => return Err(error),
                 }
             }

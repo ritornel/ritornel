@@ -3014,7 +3014,7 @@ async fn name_of(client: &Client, spec: SyncRuleSpec) -> Result<Option<String>, 
 
 fn code(error: &Error) -> Option<ErrorCode> {
     match error {
-        Error::Call(rpc) => Some(rpc.data.code),
+        Error::Call(rpc) => Some(rpc.known_kind()),
         _ => None,
     }
 }

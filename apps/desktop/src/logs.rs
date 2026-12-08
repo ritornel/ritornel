@@ -164,7 +164,7 @@ pub(crate) fn connection_failure(error: &Error, previous: &mut Option<&'static s
             _ => "server unreachable",
         },
         Error::ContractVersion { .. } => "incompatible contract",
-        Error::Call(rpc) => rpc.data.code.as_str(),
+        Error::Call(rpc) => rpc.known_kind().as_str(),
         Error::Protocol(_) => "protocol",
         Error::Refused { .. } => "refused",
         Error::Timeout { .. } => "timed out",
@@ -194,14 +194,12 @@ pub(crate) fn server_exit(result: std::io::Result<std::process::ExitStatus>) {
 
 fn rpc_code(error: &Error) -> Option<&'static str> {
     match error {
-        Error::Call(rpc)
-            if matches!(
-                rpc.data.code,
-                ErrorCode::Internal | ErrorCode::Invalid | ErrorCode::IdempotencyMismatch
-            ) =>
-        {
-            Some(rpc.data.code.as_str())
-        }
+        Error::Call(rpc) => match rpc.known_kind() {
+            code @ (ErrorCode::Internal | ErrorCode::Invalid | ErrorCode::IdempotencyMismatch) => {
+                Some(code.as_str())
+            }
+            _ => None,
+        },
         Error::Protocol(_) => Some("protocol"),
         _ => None,
     }
@@ -345,5 +343,19 @@ mod tests {
             rpc_code(&Error::Protocol("private reply".into())),
             Some("protocol")
         );
+    }
+
+    #[test]
+    fn rpc_diagnostics_read_newer_codes_by_retryable() {
+        let later = |retryable| {
+            let mut rpc = ritornel_contract::RpcError::new(ErrorCode::Unrecognized, "later");
+            rpc.data.retryable = retryable;
+            Error::Call(rpc)
+        };
+        assert_eq!(rpc_code(&later(false)), Some("internal"));
+        assert_eq!(rpc_code(&later(true)), None);
+        let mut previous = None;
+        connection_failure(&later(true), &mut previous);
+        assert_eq!(previous, Some("unavailable"));
     }
 }
