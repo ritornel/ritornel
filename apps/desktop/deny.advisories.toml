@@ -1,6 +1,8 @@
 # RustSec advisory policy for the desktop workspace. Checked by `mise run licenses`.
-# Every ignored entry below is an unmaintained transitive crate with no safe
-# upgrade; remove it once its upstream dependency moves off it.
+# Every ignored advisory below is an unmaintained transitive crate with no safe
+# upgrade; remove it once its upstream dependency moves off it. Each ignored
+# crate version is a yanked release kept on purpose; remove it once the lockfile
+# moves past it.
 [graph]
 all-features = true
 
@@ -15,4 +17,7 @@ ignore = [
     "RUSTSEC-2026-0371", # zbus 5 and atspi-common depend on zbus_names.
     "RUSTSEC-2026-0372", # zvariant uses zvariant_derive for its derive macros.
     "RUSTSEC-2026-0543", # gpui-pre still depends on chrono.
+    { crate = "serde@1.0.229", reason = "Yanked upstream on 2026-12-08 with no advisory; kept while 1.0.230 soaks (#728)." },
+    { crate = "serde_core@1.0.229", reason = "Yanked upstream on 2026-12-08 with no advisory; kept while 1.0.230 soaks (#728)." },
+    { crate = "serde_derive@1.0.229", reason = "Yanked upstream on 2026-12-08 with no advisory; kept while 1.0.230 soaks (#728)." },
 ]

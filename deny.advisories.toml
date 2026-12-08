@@ -1,6 +1,8 @@
 # RustSec advisory policy for the main workspace. Checked by `mise run licenses`.
-# Every ignored entry below is an unmaintained transitive crate with no safe
-# upgrade; remove it once its upstream dependency moves off it.
+# Every ignored advisory below is an unmaintained transitive crate with no safe
+# upgrade; remove it once its upstream dependency moves off it. Each ignored
+# crate version is a yanked release kept on purpose; remove it once the lockfile
+# moves past it.
 [graph]
 all-features = true
 
@@ -10,4 +12,7 @@ unsound = "all"
 yanked = "deny"
 ignore = [
     "RUSTSEC-2024-0436", # lofty uses paste for its macros.
+    { crate = "serde@1.0.229", reason = "Yanked upstream on 2026-12-08 with no advisory; kept while 1.0.230 soaks (#728)." },
+    { crate = "serde_core@1.0.229", reason = "Yanked upstream on 2026-12-08 with no advisory; kept while 1.0.230 soaks (#728)." },
+    { crate = "serde_derive@1.0.229", reason = "Yanked upstream on 2026-12-08 with no advisory; kept while 1.0.230 soaks (#728)." },
 ]
