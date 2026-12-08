@@ -40,7 +40,7 @@ fn play(row: PlayRow) -> Play {
         played_at_ms: row.at_ms,
         local_date: row.local_date.map(date),
         local_hour: row.local_hour.and_then(|hour| u32::try_from(hour).ok()),
-        zone: row.zone,
+        zone_name: row.zone_name,
         utc_offset_minutes: row
             .offset_minutes
             .and_then(|minutes| i32::try_from(minutes).ok()),
@@ -75,7 +75,7 @@ fn play(row: PlayRow) -> Play {
                 end_position_ms: unsigned(listen.end_position_ms),
                 played_ms: unsigned(listen.played_ms),
                 continues_observation_id: listen.continues.map(Into::into),
-                zone: listen.zone,
+                zone_name: listen.zone_name,
             })
             .collect(),
     }
@@ -331,9 +331,9 @@ impl Core {
                 .periods
                 .into_iter()
                 .map(|period| TimeZonePeriod {
-                    from_date: period.from_ms.and_then(|at| day_of(at, &period.zone)),
-                    until_date: period.to_ms.and_then(|at| day_of(at, &period.zone)),
-                    zone: period.zone,
+                    from_date: period.from_ms.and_then(|at| day_of(at, &period.zone_name)),
+                    until_date: period.to_ms.and_then(|at| day_of(at, &period.zone_name)),
+                    zone_name: period.zone_name,
                 })
                 .collect(),
         })
@@ -350,7 +350,7 @@ impl Core {
         };
         let mut periods = Vec::with_capacity(params.periods.len());
         for period in &params.periods {
-            if !ritornel_engine::known_zone(&period.zone) {
+            if !ritornel_engine::known_zone(&period.zone_name) {
                 return Err(invalid(
                     "a zone is an IANA name the zone database knows, such as Europe/London",
                 ));
@@ -359,13 +359,15 @@ impl Core {
                 day.as_deref()
                     .map(|day| {
                         full_date(day)
-                            .and_then(|day| ritornel_engine::start_of_day_ms(day, &period.zone))
+                            .and_then(|day| {
+                                ritornel_engine::start_of_day_ms(day, &period.zone_name)
+                            })
                             .ok_or_else(|| invalid("a day is written YYYY-MM-DD"))
                     })
                     .transpose()
             };
             periods.push(ZonePeriodRow {
-                zone: period.zone.clone(),
+                zone_name: period.zone_name.clone(),
                 from_ms: bound(&period.from_date)?,
                 to_ms: bound(&period.until_date)?,
             });

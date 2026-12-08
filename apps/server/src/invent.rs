@@ -189,7 +189,7 @@ pub(crate) fn run(args: &InventArgs, env: Env<'_>, out: &mut dyn Write) -> Resul
             seed: args.seed,
             now_ms: plan.now_ms,
             years: args.years,
-            zone,
+            zone_name: zone,
         };
         let stored = invent::invent_plays(&library, &plan, |done, of| {
             let _ = writeln!(out, "invented {} of {of} plays", done.min(of));

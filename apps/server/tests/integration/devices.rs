@@ -5447,7 +5447,7 @@ async fn log_clock_is_seeded_from_probe_changed_with_set_and_updates_skew_and_pl
             db.execute(
                 "UPDATE listener
                  SET zone_periods_json =
-                     '[{\"zone\":\"Pacific/Honolulu\",\"fromMs\":null,\"toMs\":null}]',
+                     '[{\"zoneName\":\"Pacific/Honolulu\",\"fromMs\":null,\"toMs\":null}]',
                      zones_rev = rev + 1,
                      rev = rev + 1
                  WHERE id = (SELECT min(id) FROM listener)",

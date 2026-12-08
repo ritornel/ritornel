@@ -7655,7 +7655,7 @@ export type Play = {
    */
   playedAtMs?: number,
   /**
-   * Its local date, as `YYYY-MM-DD`, in `zone`.
+   * Its local date, as `YYYY-MM-DD`, in `zoneName`.
    */
   localDate?: string,
   /**
@@ -7665,7 +7665,7 @@ export type Play = {
   /**
    * The zone its local date is in.
    */
-  zone?: string,
+  zoneName?: string,
   /**
    * That zone's offset from UTC then, in minutes.
    */
@@ -8233,7 +8233,7 @@ export type PlayedCapture = {
   /**
    * The zone the playing server was in at its start.
    */
-  zone?: string,
+  zoneName?: string,
 };
 
 /**
@@ -11082,7 +11082,7 @@ export type TimeZonePeriod = {
   /**
    * The zone, by its IANA name, such as `Europe/London`.
    */
-  zone: string,
+  zoneName: string,
   /**
    * The first day, as `YYYY-MM-DD` in that zone. Left out for every day
    * before.

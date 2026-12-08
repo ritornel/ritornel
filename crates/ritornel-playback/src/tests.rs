@@ -560,7 +560,7 @@ fn the_recording_example_pause_seek_and_next_with_its_checkpoints_and_its_crash(
     assert_eq!(first.started.started_at_ms, T0);
     assert_eq!(first.started.context_kind.as_str(), "album");
     assert_eq!(first.started.context_uuid, Some(id(0xa1)));
-    assert_eq!(first.started.zone.as_deref(), Some("America/New_York"));
+    assert_eq!(first.started.zone_name.as_deref(), Some("America/New_York"));
     // The machine's boot, which its monotonic clock counts from.
     assert_eq!(first.started.boot, MACHINE_BOOT);
     assert_eq!(first.started.played_on_server, rig.identity.server_id);
@@ -1222,7 +1222,7 @@ fn a_sender_whose_wall_clock_is_an_hour_fast_still_dates_the_play_by_its_age() {
     assert_eq!(play.at_ms, Some(T0));
     assert_eq!(play.clock_basis, "hub_age");
     assert_eq!(play.local_hour, Some(16));
-    assert_eq!(play.zone.as_deref(), Some("America/New_York"));
+    assert_eq!(play.zone_name.as_deref(), Some("America/New_York"));
 }
 
 #[test]
@@ -1389,16 +1389,19 @@ fn the_zone_is_captured_at_the_start_of_each_listen() {
     rig.skip(Direction::Next);
     rig.pass(1_000);
     let staged = rig.staged();
-    assert_eq!(staged[0].started.zone.as_deref(), Some("Europe/Lisbon"));
-    assert_eq!(staged[1].started.zone, None);
+    assert_eq!(
+        staged[0].started.zone_name.as_deref(),
+        Some("Europe/Lisbon")
+    );
+    assert_eq!(staged[1].started.zone_name, None);
     let request = rig.request("playback.stop");
     rig.player.stop(request, &rig.server).unwrap();
     rig.deliver();
     let plays = rig.plays();
-    assert_eq!(plays[0].zone.as_deref(), Some("Europe/Lisbon"));
+    assert_eq!(plays[0].zone_name.as_deref(), Some("Europe/Lisbon"));
     // 21:00 UTC is 21:00 in Lisbon in November.
     assert_eq!(plays[0].local_hour, Some(21));
-    assert_eq!(plays[1].zone, None);
+    assert_eq!(plays[1].zone_name, None);
     assert_eq!(plays[1].local_date, None);
     let zone: Option<String> = rig
         .library

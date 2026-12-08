@@ -101,7 +101,7 @@ pub(crate) fn record(
         source_item_id: started.source_item.into(),
         source_revision_number: started.source_revision,
         started_at_ms: started.started_at_ms,
-        zone_name: started.zone.clone(),
+        zone_name: started.zone_name.clone(),
         started_mono_ms: started.started_mono_ms,
         boot_id: started.boot.into(),
         start_reason: started.start_reason.as_str().to_owned(),

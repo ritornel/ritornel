@@ -11230,7 +11230,7 @@
               "type": "boolean"
             },
             "localDate": {
-              "description": "Its local date, as `YYYY-MM-DD`, in `zone`.",
+              "description": "Its local date, as `YYYY-MM-DD`, in `zoneName`.",
               "type": [
                 "string",
                 "null"
@@ -11284,7 +11284,7 @@
                 "null"
               ]
             },
-            "zone": {
+            "zoneName": {
               "description": "The zone its local date is in.",
               "type": [
                 "string",
@@ -11910,7 +11910,7 @@
               "format": "int64",
               "type": "integer"
             },
-            "zone": {
+            "zoneName": {
               "description": "The zone the playing server was in at its start.",
               "type": [
                 "string",
@@ -16140,13 +16140,13 @@
                 "null"
               ]
             },
-            "zone": {
+            "zoneName": {
               "description": "The zone, by its IANA name, such as `Europe/London`.",
               "type": "string"
             }
           },
           "required": [
-            "zone"
+            "zoneName"
           ],
           "type": "object"
         },
@@ -23133,13 +23133,13 @@
                 "null"
               ]
             },
-            "zone": {
+            "zoneName": {
               "description": "The zone, by its IANA name, such as `Europe/London`.",
               "type": "string"
             }
           },
           "required": [
-            "zone"
+            "zoneName"
           ],
           "type": "object"
         },

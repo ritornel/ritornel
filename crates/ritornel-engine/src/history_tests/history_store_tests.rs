@@ -2231,7 +2231,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
                 connection.execute(
                     "UPDATE listener
                      SET zone_periods_json =
-                       '[{\"zone\":\"Europe/London\",\"fromMs\":1483228800000,\
+                       '[{\"zoneName\":\"Europe/London\",\"fromMs\":1483228800000,\
                          \"toMs\":1704067200000}]',
                          zones_rev = ?1, rev = ?1
                      WHERE id = 1",
@@ -2276,7 +2276,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
         manifest["zonePeriods"],
         serde_json::json!([{
             "listenerId": ritornel_contract::ListenerId::from(at.listener).to_string(),
-            "zone": "Europe/London",
+            "zoneName": "Europe/London",
             "fromAtMs": 1_483_228_800_000_i64,
             "toAtMs": 1_704_067_200_000_i64,
         }])
@@ -2478,7 +2478,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
                 "fromAtMs": 1_483_228_800_000_i64,
                 "listenerId": "listener_01a1e10280807e5fa061626364656667",
                 "toAtMs": 1_704_067_200_000_i64,
-                "zone": "Europe/London",
+                "zoneName": "Europe/London",
             },
         ],
     });
@@ -2640,7 +2640,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
     assert_eq!(
         rows.next(),
         Some(concat!(
-            "play_id,listener_id,played_at_ms,local_date,zone,artist,title,album,",
+            "play_id,listener_id,played_at_ms,local_date,zone_name,artist,title,album,",
             "played_ms,duration_ms,outcome,counts,excluded,played_from,source,",
             "endpoint_id,external_key,corroborated_by"
         ))
@@ -6045,7 +6045,7 @@ fn excluded_shifted_read_import_cannot_hijack_restore_or_suppress_scrobbling() {
 fn zone_periods_that_cannot_be_told_apart_or_end_as_they_begin_are_refused_and_nothing_changes() {
     let at = library();
     let period = |zone: &str, from_ms: Option<i64>, to_ms: Option<i64>| ZonePeriodRow {
-        zone: zone.to_owned(),
+        zone_name: zone.to_owned(),
         from_ms,
         to_ms,
     };
@@ -6112,8 +6112,8 @@ fn zone_periods_that_cannot_be_told_apart_or_end_as_they_begin_are_refused_and_n
         .unwrap()
         .periods;
     let mut expected = kept;
-    read.sort_by(|a, b| a.zone.cmp(&b.zone));
-    expected.sort_by(|a, b| a.zone.cmp(&b.zone));
+    read.sort_by(|a, b| a.zone_name.cmp(&b.zone_name));
+    expected.sort_by(|a, b| a.zone_name.cmp(&b.zone_name));
     assert_eq!(read, expected);
 }
 
@@ -6204,7 +6204,7 @@ fn zone_periods_an_older_build_took_are_answered_from_their_receipt() {
         )
         .unwrap();
     let alike = |zone: &str| ZonePeriodRow {
-        zone: zone.to_owned(),
+        zone_name: zone.to_owned(),
         from_ms: Some(T0),
         to_ms: None,
     };
@@ -6244,11 +6244,48 @@ fn zone_periods_an_older_build_took_are_answered_from_their_receipt() {
 }
 
 #[test]
+fn zone_periods_are_kept_on_disk_by_zone_name() {
+    let at = library();
+    at.library
+        .history()
+        .set_zone_periods(
+            WriteRequest {
+                method: "history.setTimeZones",
+                command: None,
+                client: None,
+            },
+            at.listener,
+            None,
+            vec![ZonePeriodRow {
+                zone_name: "Europe/London".to_owned(),
+                from_ms: Some(T0),
+                to_ms: None,
+            }],
+            |changed| changed.to_string(),
+        )
+        .unwrap();
+    let kept: String = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT zone_periods_json FROM listener WHERE public_uuid = ?1",
+                [at.listener.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        kept,
+        format!(r#"[{{"zoneName":"Europe/London","fromMs":{T0},"toMs":null}}]"#)
+    );
+}
+
+#[test]
 fn a_set_decided_on_zones_that_have_changed_since_is_refused_and_a_replay_is_not() {
     let at = library();
     let zone = |zone: &str| {
         vec![ZonePeriodRow {
-            zone: zone.to_owned(),
+            zone_name: zone.to_owned(),
             from_ms: None,
             to_ms: None,
         }]
@@ -6331,7 +6368,7 @@ fn clearing_the_zones_moves_their_revision_on_so_none_read_before_is_not_none_re
             zones
                 .iter()
                 .map(|zone| ZonePeriodRow {
-                    zone: (*zone).to_owned(),
+                    zone_name: (*zone).to_owned(),
                     from_ms: None,
                     to_ms: None,
                 })

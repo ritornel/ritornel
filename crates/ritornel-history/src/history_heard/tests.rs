@@ -56,7 +56,7 @@ fn rig() -> Rig {
             listener,
             None,
             vec![ZonePeriodRow {
-                zone: "Europe/London".to_owned(),
+                zone_name: "Europe/London".to_owned(),
                 from_ms: None,
                 to_ms: None,
             }],

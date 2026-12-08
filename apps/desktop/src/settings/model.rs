@@ -1169,7 +1169,7 @@ impl Model {
             return;
         };
         let period = TimeZonePeriod {
-            zone: adding.zone,
+            zone_name: adding.zone,
             from_date: (!adding.from.is_empty()).then_some(adding.from),
             until_date: None,
         };
@@ -1878,7 +1878,7 @@ mod tests {
 
         fn period(zone: &str, from: Option<&str>) -> TimeZonePeriod {
             TimeZonePeriod {
-                zone: zone.to_owned(),
+                zone_name: zone.to_owned(),
                 from_date: from.map(str::to_owned),
                 until_date: None,
             }

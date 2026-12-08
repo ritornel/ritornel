@@ -708,7 +708,7 @@ mod tests {
     fn says_the_days_a_zone_holds_the_last_of_them_included() {
         let style = Style::BRITISH;
         let period = |zone: &str, from: Option<&str>, until: Option<&str>| TimeZonePeriod {
-            zone: zone.to_owned(),
+            zone_name: zone.to_owned(),
             from_date: from.map(str::to_owned),
             until_date: until.map(str::to_owned),
         };

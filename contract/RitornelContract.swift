@@ -3040,11 +3040,11 @@ public struct SyncRuleSpec: Codable, Hashable, Sendable {
 public struct TimeZonePeriod: Codable, Hashable, Sendable {
     public var fromDate: String?
     public var untilDate: String?
-    public var zone: String
-    public init(fromDate: String? = nil, untilDate: String? = nil, zone: String) {
+    public var zoneName: String
+    public init(fromDate: String? = nil, untilDate: String? = nil, zoneName: String) {
         self.fromDate = fromDate
         self.untilDate = untilDate
-        self.zone = zone
+        self.zoneName = zoneName
     }
 }
 
@@ -6594,8 +6594,8 @@ public struct Play: Codable, Hashable, Sendable {
     public var playedMs: Int64?
     public var track: PlayedTrack
     public var utcOffsetMinutes: Int64?
-    public var zone: String?
-    public init(captures: [PlayedCapture], clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, localDate: String? = nil, localHour: Int64? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil, playedMs: Int64? = nil, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zone: String? = nil) {
+    public var zoneName: String?
+    public init(captures: [PlayedCapture], clockBasis: String, counts: Bool, durationMs: Int64? = nil, excluded: Bool, localDate: String? = nil, localHour: Int64? = nil, outcome: PlayOutcome, playId: RitornelID<IDKinds.play>, playedAtMs: Int64? = nil, playedMs: Int64? = nil, track: PlayedTrack, utcOffsetMinutes: Int64? = nil, zoneName: String? = nil) {
         self.captures = captures
         self.clockBasis = clockBasis
         self.counts = counts
@@ -6609,7 +6609,7 @@ public struct Play: Codable, Hashable, Sendable {
         self.playedMs = playedMs
         self.track = track
         self.utcOffsetMinutes = utcOffsetMinutes
-        self.zone = zone
+        self.zoneName = zoneName
     }
 }
 
@@ -6649,8 +6649,8 @@ public struct PlayedCapture: Codable, Hashable, Sendable {
     public var startPositionMs: Int64
     public var startReason: String
     public var startedAtMs: Int64
-    public var zone: String?
-    public init(continuesObservationId: RitornelID<IDKinds.observation>? = nil, endPositionMs: Int64, endReason: String, endedAtMs: Int64, observationId: RitornelID<IDKinds.observation>, playedMs: Int64, startPositionMs: Int64, startReason: String, startedAtMs: Int64, zone: String? = nil) {
+    public var zoneName: String?
+    public init(continuesObservationId: RitornelID<IDKinds.observation>? = nil, endPositionMs: Int64, endReason: String, endedAtMs: Int64, observationId: RitornelID<IDKinds.observation>, playedMs: Int64, startPositionMs: Int64, startReason: String, startedAtMs: Int64, zoneName: String? = nil) {
         self.continuesObservationId = continuesObservationId
         self.endPositionMs = endPositionMs
         self.endReason = endReason
@@ -6660,7 +6660,7 @@ public struct PlayedCapture: Codable, Hashable, Sendable {
         self.startPositionMs = startPositionMs
         self.startReason = startReason
         self.startedAtMs = startedAtMs
-        self.zone = zone
+        self.zoneName = zoneName
     }
 }
 

@@ -1270,7 +1270,7 @@ mod tests {
         // With a zone for the listener, nothing is without a date.
         let zones = [TimeZonePeriod {
             listener: listener(1),
-            zone: "Europe/London".to_owned(),
+            zone_name: "Europe/London".to_owned(),
             from_ms: None,
             to_ms: None,
         }];

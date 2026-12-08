@@ -52,7 +52,7 @@ fn a_page_counts_the_bound_plays_of_its_artist_and_its_album_as_counting_by_hand
         seed: 3,
         now_ms: NOW,
         years: 12,
-        zone: "Europe/London".to_owned(),
+        zone_name: "Europe/London".to_owned(),
     };
     let stored = invent_plays(store, &plan, |_, _| {}).unwrap();
     assert!(stored > 3_900, "about as many as asked for: {stored}");
@@ -193,7 +193,7 @@ fn played(plays: usize) -> (crate::invent::testing::Library, Id, Id) {
         seed: 3,
         now_ms: NOW,
         years: 3,
-        zone: "Europe/London".to_owned(),
+        zone_name: "Europe/London".to_owned(),
     };
     invent_plays(&invented.store, &plan, |_, _| {}).unwrap();
     let listener = invented

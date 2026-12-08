@@ -422,7 +422,7 @@ pub struct Listen {
     /// How it was sent and taken in.
     pub received: Received,
     /// The zone the sender captured at the start, by its IANA name.
-    pub zone: Option<String>,
+    pub zone_name: Option<String>,
     /// The sender's wall clock at the start.
     pub started_at_ms: i64,
     /// The sender's wall clock at the end.
@@ -594,7 +594,7 @@ pub struct TimeZonePeriod {
     /// Whose.
     pub listener: ListenerKey,
     /// The zone, by its IANA name.
-    pub zone: String,
+    pub zone_name: String,
     /// From when, as Unix milliseconds. `None` is open.
     pub from_ms: Option<i64>,
     /// Until when, not included. `None` is open.
@@ -773,7 +773,7 @@ pub struct PlayTime {
     /// How far the instant may be off.
     pub precision_ms: Option<i64>,
     /// The zone the local date is read in.
-    pub zone: Option<String>,
+    pub zone_name: Option<String>,
     /// Where that zone came from.
     pub zone_basis: ZoneBasis,
     /// The local date and hour.
@@ -963,14 +963,14 @@ fn zone_of(
     event_at_ms: i64,
     periods: &[TimeZonePeriod],
 ) -> (Option<String>, ZoneBasis) {
-    let captured = listen.zone.as_ref().filter(|name| known_zone(name));
+    let captured = listen.zone_name.as_ref().filter(|name| known_zone(name));
     if let Some(captured) = captured
         && !says_nothing(captured)
     {
         return (Some(captured.clone()), ZoneBasis::Captured);
     }
     if let Some(period) = assumed_zone(listen.listener, event_at_ms, periods) {
-        return (Some(period.zone.clone()), ZoneBasis::Assumed);
+        return (Some(period.zone_name.clone()), ZoneBasis::Assumed);
     }
     match captured {
         Some(captured) => (Some(captured.clone()), ZoneBasis::Captured),
@@ -988,13 +988,13 @@ fn source_time(
     periods: &[TimeZonePeriod],
 ) -> PlayTime {
     let zone = assumed_zone(listener, at_ms, periods);
-    let local = zone.and_then(|period| local_time(at_ms, &period.zone));
+    let local = zone.and_then(|period| local_time(at_ms, &period.zone_name));
     PlayTime {
         event_at_ms: Some(at_ms),
         anchor,
         clock_basis: ClockBasis::SourceUtc,
         precision_ms: Some(SOURCE_SECOND_PRECISION_MS),
-        zone: zone.map(|period| period.zone.clone()),
+        zone_name: zone.map(|period| period.zone_name.clone()),
         zone_basis: if zone.is_some() {
             ZoneBasis::Assumed
         } else {
@@ -1022,7 +1022,7 @@ fn play_time(head: &Listen, periods: &[TimeZonePeriod]) -> PlayTime {
         anchor: TimeAnchor::Start,
         clock_basis,
         precision_ms: Some(precision_ms),
-        zone,
+        zone_name: zone,
         zone_basis,
         calendar_basis: if local.is_some() {
             CalendarBasis::Zone
@@ -1098,7 +1098,7 @@ pub fn device_instant(
     match clock {
         LogClock::Utc => {
             let zone = assumed_zone(listener, near, periods)
-                .map(|period| period.zone.as_str())
+                .map(|period| period.zone_name.as_str())
                 .into_iter()
                 .chain(host_zone)
                 .find(|name| known_zone(name))
@@ -1111,16 +1111,16 @@ pub fn device_instant(
             // whose converted UTC instant actually resolves back to that period.
             let mut candidates: Vec<&TimeZonePeriod> = periods
                 .iter()
-                .filter(|period| period.listener == listener && known_zone(&period.zone))
+                .filter(|period| period.listener == listener && known_zone(&period.zone_name))
                 .collect();
             candidates.sort_by_key(|period| std::cmp::Reverse(period.from_ms.unwrap_or(i64::MIN)));
             for period in candidates {
-                let Some((first, second)) = wall_instants(wall_s, &period.zone) else {
+                let Some((first, second)) = wall_instants(wall_s, &period.zone_name) else {
                     continue;
                 };
                 for at in std::iter::once(first).chain(second) {
                     if assumed_zone(listener, at, periods) == Some(period) {
-                        return Some((at, Some(period.zone.clone())));
+                        return Some((at, Some(period.zone_name.clone())));
                     }
                 }
             }
@@ -1151,7 +1151,7 @@ pub fn device_clock_skew_ms(
         LogClock::Utc => device_ms.checked_sub(host_ms),
         LogClock::Local => {
             let zone_name = assumed_zone(listener, host_ms, periods)
-                .map(|period| period.zone.as_str())
+                .map(|period| period.zone_name.as_str())
                 .into_iter()
                 .chain(host_zone)
                 .find(|name| known_zone(name))?;
@@ -1471,7 +1471,7 @@ fn line_time(line: &DeviceLine, periods: &[TimeZonePeriod]) -> PlayTime {
             anchor: TimeAnchor::None,
             clock_basis: ClockBasis::None,
             precision_ms: None,
-            zone: None,
+            zone_name: None,
             zone_basis: ZoneBasis::None,
             local: None,
             calendar_basis: CalendarBasis::None,
@@ -1482,7 +1482,7 @@ fn line_time(line: &DeviceLine, periods: &[TimeZonePeriod]) -> PlayTime {
     let zone = match line.log_clock {
         LogClock::Local => end_zone,
         LogClock::Utc => assumed_zone(line.listener, start, periods)
-            .map(|period| period.zone.as_str())
+            .map(|period| period.zone_name.as_str())
             .into_iter()
             .chain(line.host_zone.as_deref())
             .find(|name| known_zone(name))
@@ -1518,7 +1518,7 @@ fn line_time(line: &DeviceLine, periods: &[TimeZonePeriod]) -> PlayTime {
             (true, LogClock::Utc) => CalendarBasis::Zone,
             (false, _) => CalendarBasis::None,
         },
-        zone,
+        zone_name: zone,
         local,
         bounds_ms: None,
     }
@@ -2393,7 +2393,7 @@ fn derive_counters(
                 anchor: TimeAnchor::None,
                 clock_basis: ClockBasis::None,
                 precision_ms: None,
-                zone: None,
+                zone_name: None,
                 zone_basis: ZoneBasis::None,
                 local: None,
                 calendar_basis: CalendarBasis::None,

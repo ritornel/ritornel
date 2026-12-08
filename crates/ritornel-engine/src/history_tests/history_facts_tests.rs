@@ -77,7 +77,7 @@ fn lean_back_counts_a_record_as_its_page_does() {
         seed: 3,
         now_ms: NOW,
         years: 12,
-        zone: "Europe/London".to_owned(),
+        zone_name: "Europe/London".to_owned(),
     };
     invent_plays(store, &plan, |_, _| {}).unwrap();
     let (group, appearance) = favourite(store);
@@ -137,7 +137,7 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
         seed: 3,
         now_ms: NOW,
         years: 12,
-        zone: "Europe/London".to_owned(),
+        zone_name: "Europe/London".to_owned(),
     };
     invent_plays(store, &plan, |_, _| {}).unwrap();
     let (_, appearance) = favourite(store);

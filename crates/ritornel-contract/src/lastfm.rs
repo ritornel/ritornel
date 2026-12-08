@@ -353,7 +353,7 @@ pub struct LastfmReport {
 #[cfg_attr(test, ts(optional_fields))]
 pub struct TimeZonePeriod {
     /// The zone, by its IANA name, such as `Europe/London`.
-    pub zone: String,
+    pub zone_name: String,
     /// The first day, as `YYYY-MM-DD` in that zone. Left out for every day
     /// before.
     #[serde(default, skip_serializing_if = "Option::is_none")]

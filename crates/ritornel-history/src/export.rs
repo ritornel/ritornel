@@ -248,7 +248,7 @@ fn manifest(
         for p in crate::history_store::parse_zone_periods(&json_text)? {
             zone_periods.push(json!({
                 "listenerId": listener_id,
-                "zone": p.zone,
+                "zoneName": p.zone_name,
                 "fromAtMs": p.from_ms,
                 "toAtMs": p.to_ms,
             }));
@@ -871,7 +871,7 @@ const PLAY_COLUMNS: [&str; 18] = [
     "listener_id",
     "played_at_ms",
     "local_date",
-    "zone",
+    "zone_name",
     "artist",
     "title",
     "album",

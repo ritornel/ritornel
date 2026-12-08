@@ -1240,7 +1240,7 @@ fn played_and_rated() -> Library {
         seed: 5,
         now_ms: crate::invent::testing::NOW,
         years: 4,
-        zone: "Europe/London".to_owned(),
+        zone_name: "Europe/London".to_owned(),
     };
     crate::invent::invent_plays(&library.store, &plan, |_, _| {}).unwrap();
     for (at, song) in tracks_page(&library, &params(None))

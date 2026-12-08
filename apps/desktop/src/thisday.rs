@@ -209,7 +209,7 @@ mod tests {
             ),
             local_date: Some(format!("{year}-11-16")),
             local_hour: Some(hour),
-            zone: None,
+            zone_name: None,
             utc_offset_minutes: None,
             clock_basis: "source_utc".to_owned(),
             track: PlayedTrack {
