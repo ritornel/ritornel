@@ -11,7 +11,7 @@ use crate::transcode::{Mp3, Vbr};
 use crate::{
     CommandId, DeviceId, ImageId, JobId, ServerId, SyncActionId, SyncRuleId, SyncRunId, TrackId,
 };
-use crate::{Format, Job, ListKind, Patch, Query, Receipt};
+use crate::{Format, Job, ListKind, Patch, Query, Receipt, SortKey};
 
 /// The most rows one `devices.actions`, `devices.music`, `devices.plays` or
 /// `devices.unmanaged` answers.
@@ -703,18 +703,21 @@ pub enum DeviceUnit {
 }
 
 /// One rule of what a device holds, as it is set.
+// `L` and `K` are its list kind's and sort keys' words: closed in params, and
+// open where only a server writes them, as in `SyncRule`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[cfg_attr(test, schemars(rename = "SyncRuleSpec"))]
 #[serde(rename_all = "camelCase")]
-pub struct SyncRuleSpec {
+pub struct SyncRuleSpec<L = ListKind, K = SortKey> {
     /// The rule. A new one's is made by the client.
     pub sync_rule_id: SyncRuleId,
     /// What it does.
     pub role: DeviceRole,
     /// What its query is over: albums or tracks.
-    pub list: ListKind,
+    pub list: L,
     /// What it names, in order: a query as catalog list calls take one.
-    pub query: Query,
+    pub query: Query<K>,
     /// What it is cut by.
     pub unit: DeviceUnit,
     /// How many rows of the query it takes, from the first.
@@ -739,22 +742,18 @@ pub struct DeviceAmount {
 /// One rule, with what it comes to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-// Only a server writes a rule with what it comes to, so TypeScript opens
-// its list and its sort keys, which `SyncRuleSpec` keeps closed.
+#[cfg_attr(test, schemars(rename = "SyncRule"))]
+// Only a server writes it, so TypeScript reads its words open: a list kind
+// or sort key a newer server adds.
 #[cfg_attr(
     test,
-    ts(type = "Omit<SyncRuleSpec, \"list\" | \"query\"> & DeviceAmount & {
-/** What of it does not fit. */
-cut: DeviceAmount,
-list: ListKind | (string & {}),
-query: Omit<Query, \"sort\"> & {
-  sort?: Array<Omit<Sort, \"key\"> & { key: SortKey | (string & {}) }>,
-}, }")
+    ts(concrete(L = crate::open::Open<ListKind>, K = crate::open::Open<SortKey>))
 )]
-pub struct SyncRule {
+#[serde(rename_all = "camelCase")]
+pub struct SyncRule<L = ListKind, K = SortKey> {
     /// The rule as it is set.
     #[serde(flatten)]
-    pub spec: SyncRuleSpec,
+    pub spec: SyncRuleSpec<L, K>,
     /// What it comes to.
     #[serde(flatten)]
     pub amount: DeviceAmount,
@@ -2491,7 +2490,7 @@ mod tests {
         use crate::{AlbumRef, Filter, Predicate};
         let rule_id = SyncRuleId::from(Id::from_bytes([0x41; 16]));
         let group_id = crate::ReleaseGroupId::from(Id::from_bytes([0x42; 16]));
-        let mut wire = serde_json::to_value(SyncRule {
+        let mut wire = serde_json::to_value::<SyncRule>(SyncRule {
             spec: SyncRuleSpec {
                 sync_rule_id: rule_id,
                 role: DeviceRole::InOrder,

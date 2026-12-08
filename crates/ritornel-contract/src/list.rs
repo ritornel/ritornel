@@ -116,12 +116,14 @@ open_enum! { in_params
 }
 
 /// One key of a query's order.
+// `K` is its word: closed in params, and open where only a server writes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[cfg_attr(test, schemars(rename = "Sort"))]
 #[serde(rename_all = "camelCase")]
-pub struct Sort {
+pub struct Sort<K = SortKey> {
     /// The order.
-    pub key: SortKey,
+    pub key: K,
 }
 
 /// The version of the filter language this server reads. A filter carries
@@ -401,11 +403,14 @@ impl Filter {
 }
 
 /// What a list is of, and in what order.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+// `K` is its sort keys' word, as in `Sort`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, schemars(rename = "Query"))]
+// serde would ask `K: Default` for the fields it defaults, each an `Option`.
+#[serde(rename_all = "camelCase", bound(deserialize = "K: Deserialize<'de>"))]
 #[cfg_attr(test, ts(optional_fields))]
-pub struct Query {
+pub struct Query<K = SortKey> {
     /// A substring that the row's title, artist or album must contain,
     /// ignoring case and accents. A query of one or two characters matches
     /// the start of a word instead, since nearly every row contains a
@@ -418,7 +423,17 @@ pub struct Query {
     /// The order. At most one key in this version: each key carries its
     /// own tiebreak. Left out, a list takes its kind's first order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sort: Option<Vec<Sort>>,
+    pub sort: Option<Vec<Sort<K>>>,
+}
+
+impl<K> Default for Query<K> {
+    fn default() -> Self {
+        Self {
+            text: None,
+            filter: None,
+            sort: None,
+        }
+    }
 }
 
 impl Query {

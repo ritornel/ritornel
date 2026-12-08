@@ -1823,8 +1823,10 @@ impl Core {
             return self.changed_device(at, command.id, Some(written.revision), id);
         }
         let name = name(&params.name)?;
-        let library = at.library;
-        let targets = library.sync_targets_without_rules().map_err(in_library)?;
+        let targets = at
+            .library
+            .sync_targets_without_rules()
+            .map_err(in_library)?;
         let of_marker = |token: Token| {
             targets
                 .iter()

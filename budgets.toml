@@ -25,9 +25,9 @@
 # are apples-to-apples against v0.1's counted set: any PR moving
 # `ritornel-invent` out of shipped code (#502) lowers both `max_shipped_loc`
 # and `cutover_max_shipped_loc` by the same line count in the same PR.
-# Raised by 106 on 8 December for the open value lists; comes back down by at least 106 when #642 lands.
-cutover_max_shipped_loc = 181106
-max_shipped_loc = 181106
+# Raised by 126 on 8 December for the open value lists; comes back down by at least 126 when #642 lands.
+cutover_max_shipped_loc = 181126
+max_shipped_loc = 181126
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -56,9 +56,11 @@ max_replica_tables = 16
 max_replica_virtual_tables = 1
 
 [contract]
-# Exact v0.2 counts at contract v18: 116 RPC methods and 500 wire types.
+# Exact v0.2 counts at contract v18: 116 RPC methods and 501 wire types.
 max_rpcs = 116
-max_wire_types = 500
+# Raised by 1 on 8 December for `Open`, the generated type `SyncRule` reads
+# its list kind and sort keys through, so it is not written by hand.
+max_wire_types = 501
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).

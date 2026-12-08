@@ -465,7 +465,7 @@ fn declared<'a>(typescript: &'a str, name: &str) -> Option<&'a str> {
             typescript
                 .split_once(&format!("\nexport type {name}<"))?
                 .1
-                .split_once(" = ")?
+                .split_once("> = ")?
                 .1
         }
     };
@@ -504,21 +504,10 @@ struct Member {
 type Members = BTreeMap<String, Member>;
 
 /// The members of one alternative of a TypeScript type: those of each
-/// object in it, and of each type it is intersected with by name, less what
-/// an `Omit` leaves out.
+/// object in it, and of each type it is intersected with by name.
 fn ts_members(typescript: &str, alternative: &str) -> Members {
     let mut members = Members::new();
     for part in split_outside(alternative, '&').into_iter().map(str::trim) {
-        let omit = part.strip_prefix("Omit<").and_then(|p| p.strip_suffix('>'));
-        if let Some([named, keys]) = omit.map(|omit| split_outside(omit, ',')).as_deref() {
-            let named = declared(typescript, named.trim()).unwrap_or_else(|| panic!("{part}"));
-            let mut kept = ts_members(typescript, named);
-            for key in split_outside(keys, '|') {
-                kept.remove(key.trim().trim_matches('"'));
-            }
-            members.extend(kept);
-            continue;
-        }
         if let Some(object) = part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
             for member in split_outside(object, ',') {
                 let Some((key, value)) = member.split_once(':') else {
@@ -653,6 +642,81 @@ fn typescript_requires_exactly_what_the_schema_does() {
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
+/// The TypeScript type of the member `key` of the object type `name`.
+fn ts_member_type<'a>(typescript: &'a str, name: &str, key: &str) -> &'a str {
+    let declaration = declared(typescript, name).unwrap_or_else(|| panic!("no {name}"));
+    let object = declaration
+        .trim()
+        .strip_prefix('{')
+        .and_then(|d| d.strip_suffix('}'));
+    let object = object.unwrap_or_else(|| panic!("{name} is not one object"));
+    split_outside(object, ',')
+        .into_iter()
+        .find_map(|member| {
+            let (member, value) = member.split_once(':')?;
+            (member.trim().trim_end_matches('?') == key).then(|| value.trim())
+        })
+        .unwrap_or_else(|| panic!("{name} has no {key}"))
+}
+
+/// Only a server writes a rule with what it comes to, so TypeScript reads
+/// its list kind and sort keys open through the same generated types that
+/// params take closed: `SyncRule` has exactly the members `fromServer`'s
+/// schema gives it, and each word the schema marks open is open there.
+#[test]
+fn sync_rule_reads_open_the_words_its_spec_takes_closed() {
+    let document = super::document(false);
+    let typescript = crate::typescript::generate();
+    let typescript = format!("{}\n", uncommented(&format!("\n{typescript}")));
+    let defs = |side| document["$defs"][side]["$defs"].as_object().unwrap();
+    let (written, read) = (defs("fromServer"), defs("toServer"));
+    assert!(written.contains_key("SyncRule") && !read.contains_key("SyncRule"));
+
+    let mut schema = Members::new();
+    schema_members(&document, &written["SyncRule"], &mut schema);
+    let ts = ts_members(&typescript, declared(&typescript, "SyncRule").unwrap());
+    let presence = |members: &Members| {
+        let presence = members
+            .iter()
+            .map(|(key, member)| (key.clone(), member.required));
+        presence.collect::<Vec<_>>()
+    };
+    assert_eq!(presence(&ts), presence(&schema));
+
+    // The schema's way from a rule to each word, and TypeScript's.
+    let refers = |schema: &Value, to: &str| {
+        let reference = schema["$ref"].as_str().or(schema["items"]["$ref"].as_str());
+        assert_eq!(reference, Some(&*format!("#/$defs/fromServer/$defs/{to}")));
+    };
+    let member = |name: &str, key: &str| &written[name]["properties"][key];
+    refers(member("SyncRule", "list"), "ListKind");
+    refers(member("SyncRule", "query"), "Query");
+    refers(member("Query", "sort"), "Sort");
+    refers(member("Sort", "key"), "SortKey");
+    for word in ["ListKind", "SortKey"] {
+        assert_eq!(written[word]["x-ritornel-enum-class"], "open", "{word}");
+        assert!(read.contains_key(word), "params take {word}");
+    }
+    assert_eq!(declared(&typescript, "Open"), Some("T | (string & {})"));
+    let member = |name, key| ts_member_type(&typescript, name, key);
+    assert_eq!(member("SyncRule", "list"), "Open<ListKind>");
+    assert_eq!(member("SyncRule", "query"), "Query<Open<SortKey>>");
+    assert_eq!(member("Query", "sort"), "Array<Sort<K>>");
+    assert_eq!(member("Sort", "key"), "K");
+    for closed in [
+        "Sort<K = SortKey>",
+        "Query<K = SortKey>",
+        "SyncRuleSpec<L = ListKind, K = SortKey>",
+    ] {
+        assert!(
+            typescript.contains(&format!("\nexport type {closed} = ")),
+            "{closed}"
+        );
+    }
+    let rules = member("SetDeviceParams", "rules");
+    assert_eq!(rules, "Array<SyncRuleSpec<ListKind, SortKey>>");
+}
+
 #[test]
 fn presence_audit_reads_each_alternative_and_intersection() {
     use serde_json::json;
@@ -750,13 +814,20 @@ struct PatchAndSecretAudit {
     type_fields: Vec<String>,
 }
 
+/// Skips what follows a meta's path, up to the next comma, as tokens: a
+/// value need not be an expression, as `ts(concrete(K = Open<SortKey>))`'s
+/// is a type.
 fn skip_meta_value(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
-    if meta.input.peek(syn::Token![=]) {
-        let _: syn::Expr = meta.value()?.parse()?;
-    } else if meta.input.peek(syn::token::Paren) {
-        meta.parse_nested_meta(|nested| skip_meta_value(&nested))?;
-    }
-    Ok(())
+    meta.input.step(|cursor| {
+        let mut rest = *cursor;
+        while rest.punct().is_none_or(|(punct, _)| punct.as_char() != ',') {
+            let Some((_, next)) = rest.token_tree() else {
+                break;
+            };
+            rest = next;
+        }
+        Ok(((), rest))
+    })
 }
 
 fn serde_has_flatten(attrs: &[syn::Attribute]) -> bool {

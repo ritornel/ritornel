@@ -135,6 +135,9 @@ impl TypeVisitor for Declarations {
         }
         self.by_name.insert(name, declaration);
         T::visit_dependencies(self);
+        // ts-rs writes the declaration from the type without its generics,
+        // which `ts(concrete)` makes of other types: they are declared too.
+        T::WithoutGenerics::visit_dependencies(self);
     }
 }
 

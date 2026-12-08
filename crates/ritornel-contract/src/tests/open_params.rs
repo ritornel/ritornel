@@ -298,10 +298,16 @@ fn every_open_word_in_params_is_refused_when_unknown() {
                 .unwrap_or_else(|why| panic!("{method} {path:?} {with_known}: {why}"));
             let with_unknown = schema.value(params, &path, &|_| json!(UNKNOWN));
             assert_ne!(with_known, with_unknown, "{method} {path:?}");
-            assert!(
-                read(with_unknown.clone()).is_err(),
-                "{method} reads {open} {UNKNOWN:?} at {path:?}: {with_unknown}"
+            let why = read(with_unknown.clone()).err().unwrap_or_else(|| {
+                panic!("{method} reads {open} {UNKNOWN:?} at {path:?}: {with_unknown}")
+            });
+            // The refusal names the word and the words the server knows.
+            let first = known(&schema.defs[open.as_str()]);
+            let expected = format!(
+                "unknown variant `{UNKNOWN}`, expected one of `{}`",
+                first.as_str().unwrap()
             );
+            assert!(why.starts_with(&expected), "{method} {path:?}: {why}");
             tried += 1;
         }
     }

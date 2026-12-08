@@ -7298,6 +7298,12 @@ export type OnThisDayParams = {
 };
 
 /**
+ * A word of `T` as a server writes it: one of `T`, or one a newer server
+ * adds. Params take only `T`.
+ */
+export type Open<T> = T | (string & {});
+
+/**
  * The params of `ops.conflicts`.
  */
 export type OpsConflictsParams = {
@@ -8803,7 +8809,7 @@ export type Quality = {
 /**
  * What a list is of, and in what order.
  */
-export type Query = {
+export type Query<K = SortKey> = {
   /**
    * A substring that the row's title, artist or album must contain,
    * ignoring case and accents. A query of one or two characters matches
@@ -8819,7 +8825,7 @@ export type Query = {
    * The order. At most one key in this version: each key carries its
    * own tiebreak. Left out, a list takes its kind's first order.
    */
-  sort?: Array<Sort>,
+  sort?: Array<Sort<K>>,
 };
 
 /**
@@ -10009,7 +10015,7 @@ export type SetDeviceParams = {
   /**
    * What it holds: the whole list, in order.
    */
-  rules?: Array<SyncRuleSpec>,
+  rules?: Array<SyncRuleSpec<ListKind, SortKey>>,
   /**
    * Optimistic concurrency guard for `rules`: if given and `rules` is also
    * given, the server refuses with `conflict` (`details.currentRevision`)
@@ -10276,11 +10282,11 @@ export type SocketTicket = {
 /**
  * One key of a query's order.
  */
-export type Sort = {
+export type Sort<K = SortKey> = {
   /**
    * The order.
    */
-  key: SortKey,
+  key: K,
 };
 
 /**
@@ -10736,19 +10742,11 @@ export type SyncPlan = {
 /**
  * One rule, with what it comes to.
  */
-export type SyncRule = Omit<SyncRuleSpec, "list" | "query"> & DeviceAmount & {
-  /** What of it does not fit. */
+export type SyncRule = {
+  /**
+   * What of it does not fit.
+   */
   cut: DeviceAmount,
-  list: ListKind | (string & {}),
-  query: Omit<Query, "sort"> & {
-    sort?: Array<Omit<Sort, "key"> & { key: SortKey | (string & {}) }>,
-  },
-};
-
-/**
- * One rule of what a device holds, as it is set.
- */
-export type SyncRuleSpec = {
   /**
    * The rule. A new one's is made by the client.
    */
@@ -10760,11 +10758,53 @@ export type SyncRuleSpec = {
   /**
    * What its query is over: albums or tracks.
    */
-  list: ListKind,
+  list: Open<ListKind>,
   /**
    * What it names, in order: a query as catalog list calls take one.
    */
-  query: Query,
+  query: Query<Open<SortKey>>,
+  /**
+   * What it is cut by.
+   */
+  unit: DeviceUnit,
+  /**
+   * How many rows of the query it takes, from the first.
+   */
+  limit?: number,
+  /**
+   * Albums.
+   */
+  albums: number,
+  /**
+   * Tracks.
+   */
+  tracks: number,
+  /**
+   * Bytes, in the device's format.
+   */
+  bytes: number,
+};
+
+/**
+ * One rule of what a device holds, as it is set.
+ */
+export type SyncRuleSpec<L = ListKind, K = SortKey> = {
+  /**
+   * The rule. A new one's is made by the client.
+   */
+  syncRuleId: `syncrule_${string}`,
+  /**
+   * What it does.
+   */
+  role: DeviceRole,
+  /**
+   * What its query is over: albums or tracks.
+   */
+  list: L,
+  /**
+   * What it names, in order: a query as catalog list calls take one.
+   */
+  query: Query<K>,
   /**
    * What it is cut by.
    */
