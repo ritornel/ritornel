@@ -1039,7 +1039,7 @@ impl Watcher {
             && self
                 .core
                 .watching()
-                .is_none_or(|watching| watching.shown().0.as_deref() != Some(WATCHER_PANIC_STATUS))
+                .is_none_or(|watching| watching.fatal_off().is_none())
         {
             error!(%error, "the folder watcher task panicked");
         }

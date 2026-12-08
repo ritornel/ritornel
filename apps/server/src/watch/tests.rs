@@ -661,6 +661,8 @@ fn set_watching_from_off_with_unreadable_trigger_is_kept_and_answered() {
     // An older command sent again answers with the setting as it is now.
     let replayed = set(0x51, false);
     assert_eq!(replayed["watch"]["enabled"], json!(true));
+    assert_eq!(replayed["watch"]["on"], json!(true));
+    assert_eq!(replayed["watch"]["off"], json!(null));
     assert!(kept());
     // A watcher that stopped for good stays off whatever the setting.
     watching.show(Some(WATCHER_PANIC_STATUS.to_owned()), Vec::new());

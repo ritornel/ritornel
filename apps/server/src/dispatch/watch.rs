@@ -79,8 +79,11 @@ impl Core {
     }
 
     fn watch_off_in(&self, stores: &Stores) -> Option<String> {
+        if let Some(off) = self.watch_off_now() {
+            return Some(off);
+        }
         match stores.server().watching() {
-            Ok(enabled) => self.watch_off_for(enabled),
+            Ok(enabled) => (!enabled).then(|| "watching is turned off".to_owned()),
             Err(failed) => Some(failed.to_string()),
         }
     }
@@ -88,6 +91,12 @@ impl Core {
     /// Why watching is off with the setting `enabled`, read already: a
     /// watcher that stopped for good stays off whatever the setting.
     fn watch_off_for(&self, enabled: bool) -> Option<String> {
+        self.watch_off_now()
+            .or_else(|| (!enabled).then(|| "watching is turned off".to_owned()))
+    }
+
+    /// Why watching is off whatever the setting, known without reading it.
+    fn watch_off_now(&self) -> Option<String> {
         if let Some(fatal) = self.watching().and_then(Watching::fatal_off) {
             return Some(fatal);
         }
@@ -97,7 +106,7 @@ impl Core {
         if lock(&self.this).role != ServerRole::Hub {
             return Some("this server is not the library's hub".to_owned());
         }
-        (!enabled).then(|| "watching is turned off".to_owned())
+        None
     }
 
     /// The folders the hub watches: each folder source's root and each
@@ -296,16 +305,27 @@ impl Core {
     /// What the status says of watching. A last automatic rescan that
     /// cannot be read is an error, never none.
     pub(crate) fn watch_status(&self, stores: &Stores) -> Result<WatchStatus, RpcError> {
-        let (off, shown) = self.watching().map(Watching::shown).unwrap_or_else(|| {
-            (
-                Some("this run of the server does not watch".to_owned()),
-                Vec::new(),
-            )
-        });
         // The thread says what it last found, and the role or the setting
         // may have changed since.
-        let off = off.or_else(|| self.watch_off_in(stores));
-        let folders = shown
+        let off = (self.watching().and_then(|watching| watching.shown().0))
+            .or_else(|| self.watch_off_in(stores));
+        let folders = self.watch_folders(stores)?;
+        Ok(WatchStatus {
+            on: off.is_none(),
+            enabled: stores.server().watching().unwrap_or(true),
+            off,
+            folders,
+        })
+    }
+
+    /// The watched folders as shown, with each music folder's last
+    /// automatic rescan, which can fail to be read.
+    fn watch_folders(&self, stores: &Stores) -> Result<Vec<WatchedFolder>, RpcError> {
+        let shown = self
+            .watching()
+            .map(|watching| watching.shown().1)
+            .unwrap_or_default();
+        shown
             .into_iter()
             .map(|shown| {
                 let last_auto = match shown.kind {
@@ -324,13 +344,7 @@ impl Core {
                     last_auto,
                 })
             })
-            .collect::<Result<_, RpcError>>()?;
-        Ok(WatchStatus {
-            on: off.is_none(),
-            enabled: stores.server().watching().unwrap_or(true),
-            off,
-            folders,
-        })
+            .collect()
     }
 
     /// `sources.setWatching`: the setting is kept in `server.db` with the
@@ -348,7 +362,7 @@ impl Core {
         };
         // The answer carries the folders, and reading them can fail: they
         // are read first, so a toggle that would be refused has not been kept.
-        let before = self.watch_status(stores)?;
+        let folders = self.watch_folders(stores)?;
         let changed = stores
             .server()
             .change_once(
@@ -371,7 +385,7 @@ impl Core {
                 on: off.is_none(),
                 enabled: changed.watching,
                 off,
-                folders: before.folders,
+                folders,
             },
         })
     }
