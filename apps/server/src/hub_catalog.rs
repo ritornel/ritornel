@@ -32,7 +32,7 @@ const TRACKS_PER_CALL: usize = 500;
 const MAX_MEMORY_TRACKS: usize = 4_096;
 
 /// The most the cache of pulled masters holds, in bytes, unless the
-/// `cache_size` setting says otherwise. The oldest go first once it holds
+/// `cache_budget` setting says otherwise. The oldest go first once it holds
 /// more.
 pub(crate) const DEFAULT_CACHE_BYTES: u64 = 2 << 30;
 

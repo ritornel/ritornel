@@ -91,7 +91,7 @@ fn render_stats(stats: &LibraryStats) -> String {
     let mut text = server::facts(&[
         ("Library revision", stats.library_revision.to_string()),
         ("Files", stats.files.to_string()),
-        ("Size", crate::status::size(stats.file_bytes)),
+        ("Size", crate::server::size(stats.file_bytes)),
         ("Missing", stats.files_missing.to_string()),
         ("Retired", stats.files_retired.to_string()),
         ("Unreadable", share(stats.files_unreadable, stats.files)),
@@ -191,7 +191,7 @@ mod tests {
             "\
 Library revision  31
 Files             14000
-Size              330.0 GB
+Size              307.3 GiB
 Missing           2
 Retired           1
 Unreadable        7 (0.1%)

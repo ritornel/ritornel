@@ -1,4 +1,4 @@
-//! `ritornelctl artists pictures <folder>`: takes each artist's portrait
+//! `ritornelctl images import <folder>`: takes each artist's portrait
 //! from a picture folder, as `scan` takes music from a folder. See "Catalog
 //! projection and displayed metadata" in docs/internals/identity.md.
 //!
@@ -28,7 +28,7 @@ pub(crate) fn pictures(
     let folder = std::fs::canonicalize(&args.folder).map_err(Error::ImageFolder)?;
     let (Some(path), true) = (folder.to_str(), folder.is_dir()) else {
         return Err(Error::Usage(
-            "artists pictures needs a folder whose path is UTF-8",
+            "images import needs a folder whose path is UTF-8",
         ));
     };
     let name = match &args.name {

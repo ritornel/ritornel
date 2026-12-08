@@ -251,7 +251,7 @@ pub(crate) fn server_binary() -> PathBuf {
 /// A `ritornel-server serve` command on `data_dir` and a system-picked port,
 /// clearing ambient settings and credentials (`RITORNEL_DATA_DIR`,
 /// `RITORNEL_LISTEN`, `RITORNEL_LOG_LEVEL`, `RITORNEL_BACKUP_DIR`,
-/// `RITORNEL_NAME`, `RITORNEL_CACHE_SIZE`, `RITORNEL_VOLUME_CURVE`, and the
+/// `RITORNEL_NAME`, `RITORNEL_CACHE_BUDGET`, `RITORNEL_VOLUME_CURVE`, and the
 /// Last.fm API key and secret under both their names).
 pub(crate) fn server_command(data_dir: &Path) -> Command {
     let mut command = Command::new(server_binary());
@@ -265,7 +265,7 @@ pub(crate) fn server_command(data_dir: &Path) -> Command {
         .env_remove("RITORNEL_LOG_LEVEL")
         .env_remove("RITORNEL_BACKUP_DIR")
         .env_remove("RITORNEL_NAME")
-        .env_remove("RITORNEL_CACHE_SIZE")
+        .env_remove("RITORNEL_CACHE_BUDGET")
         .env_remove("RITORNEL_VOLUME_CURVE")
         .env_remove("RITORNEL_LASTFM_API_KEY")
         .env_remove("RITORNEL_LASTFM_API_SECRET")

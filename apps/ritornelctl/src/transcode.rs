@@ -56,8 +56,8 @@ pub(crate) fn run(
             return server::print(args, out, &status, |s| {
                 format!(
                     "{} of {} used, {} derivatives\n{} workers\nProfiles: {}\n",
-                    crate::status::size(s.used_bytes),
-                    crate::status::size(s.budget_bytes.value),
+                    crate::server::size(s.used_bytes),
+                    crate::server::size(s.budget_bytes.value),
                     s.derivatives,
                     s.workers.value,
                     s.profiles
@@ -108,7 +108,7 @@ pub(crate) fn run(
             let outcome = match &item.outcome {
                 TranscodeOutcome::Encoded {
                     key, size_bytes, ..
-                } => format!("encoded  {key}  {size_bytes} bytes"),
+                } => format!("encoded  {key}  {}", server::size(*size_bytes)),
                 TranscodeOutcome::PassedThrough => "passed through".to_owned(),
                 TranscodeOutcome::Blocked { reason } => format!("blocked: {}", reason.as_str()),
                 TranscodeOutcome::Failed { reason } => format!("failed: {reason}"),

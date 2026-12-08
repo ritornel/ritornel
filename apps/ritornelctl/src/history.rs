@@ -21,7 +21,9 @@ use ritornel_client::contract::{
 };
 use ritornel_client::{Client, local};
 
-use crate::cli::{Error, HeardArgs, HistoryArgs, HistoryCommand, OfArgs, ServerArgs, ZoneCommand};
+use crate::cli::{
+    Error, HeardArgs, HistoryArgs, HistoryCommand, OfArgs, ServerArgs, TimeZonesArgs, ZoneCommand,
+};
 use crate::playback::clock;
 use crate::server;
 
@@ -472,6 +474,30 @@ fn history_of(
     }
 }
 
+/// `history time-zones`: lists the zones, or adds or clears them.
+fn time_zones(args: &TimeZonesArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
+    match &args.command {
+        None => {
+            let found = server::ask(&args.server, env, async |client| {
+                client.call::<HistoryTimeZones>(&NoParams {}).await
+            })?;
+            server::print(&args.server, out, &found, render_zones)
+        }
+        Some(ZoneCommand::Add(add)) => {
+            let period = TimeZonePeriod {
+                zone_name: add.zone.clone(),
+                from_date: add.from.clone(),
+                until_date: add.until.clone(),
+            };
+            set_zones(&add.server, env, out, |mut periods| {
+                periods.push(period);
+                periods
+            })
+        }
+        Some(ZoneCommand::Clear(clear)) => set_zones(clear, env, out, |_| Vec::new()),
+    }
+}
+
 /// Makes `periods` the zones, and prints them as they now are.
 fn set_zones(
     args: &ServerArgs,
@@ -540,26 +566,7 @@ pub(crate) fn history(
             })?;
             server::print(&day.server, out, &found, render_day)
         }
-        Some(HistoryCommand::Zones(zones)) => {
-            let found = server::ask(zones, env, async |client| {
-                client.call::<HistoryTimeZones>(&NoParams {}).await
-            })?;
-            server::print(zones, out, &found, render_zones)
-        }
-        Some(HistoryCommand::Zone(ZoneCommand::Add(add))) => {
-            let period = TimeZonePeriod {
-                zone_name: add.zone.clone(),
-                from_date: add.from.clone(),
-                until_date: add.until.clone(),
-            };
-            set_zones(&add.server, env, out, |mut periods| {
-                periods.push(period);
-                periods
-            })
-        }
-        Some(HistoryCommand::Zone(ZoneCommand::Clear(clear))) => {
-            set_zones(clear, env, out, |_| Vec::new())
-        }
+        Some(HistoryCommand::TimeZones(zones)) => time_zones(zones, env, out),
         Some(HistoryCommand::Rebuild(rebuild)) => {
             let dry_run = rebuild.dry_run;
             let rebuilt = server::ask(&rebuild.server, env, async |client| {

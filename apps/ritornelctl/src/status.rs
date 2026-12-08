@@ -37,7 +37,7 @@ fn render(status: &ServerStatus) -> String {
     let free = status
         .free_disk
         .data_bytes
-        .map_or_else(|| "unknown".to_owned(), size);
+        .map_or_else(|| "unknown".to_owned(), server::size);
     let mut lines = vec![
         ("Server ID", status.server_id.to_string()),
         ("Name", status.name.clone()),
@@ -212,24 +212,6 @@ fn watched(folder: &WatchedFolder) -> String {
     line
 }
 
-/// A number of bytes in the largest decimal unit that keeps it above one.
-pub(crate) fn size(bytes: u64) -> String {
-    const UNITS: [(u64, &str); 4] = [
-        (1_000_000_000_000, "TB"),
-        (1_000_000_000, "GB"),
-        (1_000_000, "MB"),
-        (1_000, "kB"),
-    ];
-    for (unit, name) in UNITS {
-        if bytes >= unit {
-            // Tenths, cut and not rounded: free space is not overstated.
-            let tenths = bytes / (unit / 10);
-            return format!("{}.{} {name}", tenths / 10, tenths % 10);
-        }
-    }
-    format!("{bytes} B")
-}
-
 #[cfg(test)]
 mod tests {
     use ritornel_client::contract::{
@@ -306,7 +288,7 @@ Contract version  0
 SQLite version    3.54.1
 Server schema     2
 Library           none
-Free disk, data   412.3 GB
+Free disk, data   384.0 GiB
 Log path          /srv/ritornel/logs
 "
         );
@@ -534,7 +516,7 @@ Server schema     2
 Library schema    1
 Library ID        library_1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b
 Library revision  58
-Free disk, data   412.3 GB
+Free disk, data   384.0 GiB
 Log path          /srv/ritornel/logs
 "
         );
@@ -599,16 +581,5 @@ Watched folders   music (music): watching, changes waiting since 2025-11-16 12:0
         let mut status = example();
         status.free_disk.data_bytes = None;
         assert!(render(&status).contains("Free disk, data   unknown\n"));
-    }
-
-    #[test]
-    fn a_size_is_cut_to_a_tenth_of_its_unit() {
-        assert_eq!(size(0), "0 B");
-        assert_eq!(size(999), "999 B");
-        assert_eq!(size(1_000), "1.0 kB");
-        assert_eq!(size(1_999_999), "1.9 MB");
-        assert_eq!(size(412_345_678_901), "412.3 GB");
-        assert_eq!(size(8_000_000_000_000), "8.0 TB");
-        assert_eq!(size(u64::MAX), "18446744.0 TB");
     }
 }

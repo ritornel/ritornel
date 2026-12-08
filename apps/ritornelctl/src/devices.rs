@@ -31,8 +31,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::cli::{Error, ServerArgs};
-use crate::server::{self, facts, safe_text};
-use crate::status::size;
+use crate::server::{self, facts, safe_text, size};
 
 /// How many rows a page is where nothing says.
 const PAGE: u64 = 50;

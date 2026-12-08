@@ -41,7 +41,7 @@ Layouts and proposals are derived on demand in process RAM inside `ResolverHandl
 
 ### Queries
 
-`curation.discs` (query, `folders:manage`) lists every layout with its root, folder, disc ID, track count, length, methods and whether its files were matched, with counts of folders holding audio and of those with a layout that is not provisional. With `folder` it lists one folder's layouts with the file at each position. `ritornelctl corrections discs [<folder>]` prints it.
+`curation.discs` (query, `folders:manage`) lists every layout with its root, folder, disc ID, track count, length, methods and whether its files were matched, with counts of folders holding audio and of those with a layout that is not provisional. With `folder` it lists one folder's layouts with the file at each position. `ritornelctl curation discs [<folder>]` prints it.
 
 ## MusicBrainz lookups
 
@@ -49,7 +49,7 @@ MusicBrainz is asked about a disc by its disc ID, and each reply is kept as it c
 
 ### The switch
 
-A library is not asked about until its `lookups` setting is on, and with it on, only an album or a folder that `curation.lookup` names is asked about: nothing is looked up by itself, after a scan or otherwise. `library.settings` (query) reports it as a `Setting`, with `setBy` `default` until a call sets it, and `library.setSettings` (command) changes it, taking a `commandId` and the settings to change (`library:read` and `library:write` respectively, and forwarded to the hub on a satellite, as other library calls are). It is kept in `library_setting` under `corrections.lookups`; absent is off. `ritornelctl corrections musicbrainz on | off` sets it. What leaves the machine is the disc ID and the fixed inclusions: never a path, a file, or anything about who runs it. The User-Agent is `Ritornel/<version> ( https://ritornel.app )` (`USER_AGENT` in `ritornel-musicbrainz`).
+A library is not asked about until its `lookups` setting is on, and with it on, only an album or a folder that `curation.lookup` names is asked about: nothing is looked up by itself, after a scan or otherwise. `library.settings` (query) reports it as a `Setting`, with `setBy` `default` until a call sets it, and `library.setSettings` (command) changes it, taking a `commandId` and the settings to change (`library:read` and `library:write` respectively, and forwarded to the hub on a satellite, as other library calls are). It is kept in `library_setting` under `corrections.lookups`; absent is off. `ritornelctl curation musicbrainz on | off` sets it. What leaves the machine is the disc ID and the fixed inclusions: never a path, a file, or anything about who runs it. The User-Agent is `Ritornel/<version> ( https://ritornel.app )` (`USER_AGENT` in `ritornel-musicbrainz`).
 
 ### Asking about one album
 
@@ -59,7 +59,7 @@ A library is not asked about until its `lookups` setting is on, and with it on, 
 - **Asked, then kept.** The catalogue is asked before the library is written. The replies and the receipt are then kept in one library write (`curation.lookup`), so the same `commandId` is answered from the receipt and asks nothing. One lookup runs at a time, from the check of its receipt to its commit, so no two ask the same thing at once, and the switch is read again before each request, so a lookup turned off on its way stops there.
 - **Only a reply is kept.** A reply is JSON in UTF-8 that reads as an answer about the disc asked: its releases, or MusicBrainz's own "no such disc". Anything else (a timeout, no network, 503 or 429, any other refusal, a redirect, a page from something in the way) is that disc's `failed` outcome with a one-line reason, nothing is kept for it, and the reply it had stays current.
 - **Paced.** `ritornel-musicbrainz` sends at most one request a second from the server, whatever the number of callers, holds its turn until the reply is in, follows no redirect and retries nothing on its own.
-- **Reported.** The result gives each disc's outcome (`replied`, `not_found`, `kept`, `failed`) and the albums its current reply names: each release group with its title, credit, first year and how many of the reply's releases are of it. `ritornelctl corrections lookup <folder> [--root <name>] | --album <release> [--again]` prints it.
+- **Reported.** The result gives each disc's outcome (`replied`, `not_found`, `kept`, `failed`) and the albums its current reply names: each release group with its title, credit, first year and how many of the reply's releases are of it. `ritornelctl curation lookup <folder> [--root <name>] | --album <release> [--again]` prints it.
 
 ### Replies and facts
 
@@ -90,9 +90,9 @@ A value replaces the file's own tag for its field before anything is formed (`va
 
 - `curation.list` counts the open proposals and their groups, by what their likeliest candidate would change, and says whether lookups are on.
 - `curation.list` lists every proposal by group, with its candidates but without their values. `curation.get` gives one whole: its files, each disc it rests on with how its layout was found and how many releases the reply names, and each candidate with the values a yes would put on each file.
-- `curation.preview` takes proposals, each with a candidate or its likeliest, and runs the projector twice, read-only (`values::preview`): on the library as it is, and with every chosen value in place. It reports the albums the touched files and everything else on those albums are on now, and after: each one's title, credit, kind, first year, releases, discs and tracks. It also counts the recordings the values would join into others (`recordingsJoined`), such as two editions' copies of one recording that are two recordings now and would be one, and those they would part from the one they are on (`recordingsParted`); `ritornelctl corrections preview` says both first, as they move what plays and ratings count on.
+- `curation.preview` takes proposals, each with a candidate or its likeliest, and runs the projector twice, read-only (`values::preview`): on the library as it is, and with every chosen value in place. It reports the albums the touched files and everything else on those albums are on now, and after: each one's title, credit, kind, first year, releases, discs and tracks. It also counts the recordings the values would join into others (`recordingsJoined`), such as two editions' copies of one recording that are two recordings now and would be one, and those they would part from the one they are on (`recordingsParted`); `ritornelctl curation preview` says both first, as they move what plays and ratings count on.
 
-`ritornelctl corrections list`, `show <proposal>` and `preview <proposal>... [--candidate <release group>]` print them.
+`ritornelctl curation list`, `show <proposal>` and `preview <proposal>... [--candidate <release group>]` print them.
 
 ## Edition proposals
 
@@ -100,7 +100,7 @@ The discs of an album the library holds two or more of are also proposed as one 
 
 A yes to an edition names its release (`Confirmation.release`) and puts `mb_release` on each file, with its disc's medium as `disc_number` and its place on the disc's layout as `track_number`. It is said with or after the yeses to its discs' album: one whose files are not of that album by a standing yes, or by one given with it, is refused as `invalid`. Its `confirm` record stores the standing decision IDs it depends on (`dependsOn`), so undoing one undoes the edition too; undoing the edition alone leaves the album's join. It also stores the joined releases and release groups (`joins`) inside the `confirm` record. A release ID an answer gave is split by folder where two folders claim one disc and track, as a title is, so two copies of one edition said yes to stay two releases; a release ID the files' own tags give is not, as before.
 
-`ritornelctl corrections confirm <edition> [--release <release>]` and `preview <edition> [--release <release>]` take a release; `list` and `show` say which proposals are editions and each release's title, country, year and discs.
+`ritornelctl curation confirm <edition> [--release <release>]` and `preview <edition> [--release <release>]` take a release; `list` and `show` say which proposals are editions and each release's title, country, year and discs.
 
 ## Answers
 
@@ -135,7 +135,7 @@ Projection then runs again from the remaining active decisions and member-anchor
 - **Stop asking.** A file asked no more about is in no proposal of the kind it was asked about (`about` in the `stop_asking` record): no edition, after a stop on one, and no album or edition, after a stop on an album, since an edition rests on a yes to its album.
 - **Keep apart.** The proposer never joins a disc to one kept apart from it, and never proposes them as one edition. The projector never forms a release that holds files of both sides, splitting one that would, each file going with the first part it is not kept apart from, and never joins two groups that would hold both sides, nor keeps a release in a group chosen for one kept apart from it. No call sets a `release_group_choice` yet; the one that does must keep a keep-apart from evicting a release that is not of the pair from a group a person chose, which the projector does today when that release shares an album ID with the side kept out. The resolver takes their songs as songs of two albums, which tags alone bind only as `tags_bind_across_albums` lets them, and tells two tracks of one release apart by the releases the projector forms for them. Where the projector had them together, the answer parts them, and `entity_successor` routes any emptied row to where its files went.
 
-A decline and a stop move nothing shown; a keep-apart may. `ritornelctl corrections decline <proposal> [--candidate <release group>] [--release <release>]`, `stop <proposal>` and `apart <release> <release>` give them.
+A decline and a stop move nothing shown; a keep-apart may. `ritornelctl curation decline <proposal> [--candidate <release group>] [--release <release>]`, `stop-asking <proposal>` and `keep-apart <release> <release>` give them.
 
 ### Values in force, and what survives
 
@@ -143,7 +143,7 @@ For a file and a field, the values in force are those of the newest answer that 
 
 ### The ledger, and what a write says
 
-`curation.answers` lists the answers, newest first, a page at a time (`limit`, 50 by default and 500 at most, and `beforeDecisionId`, the `nextDecisionId` the last page gave): what each said, the album's title as it was shown, how many files it put values on, and which undo undid it. `curation.answer` opens one to what it rested on and said, read back from `curation_decision.record` as it was kept: the album said yes to and those it was chosen among, each disc with when its reply came, each layout of them with how it was found, the values it put on each file, named as the file is now, and for a withdrawal of an answer that rested on others, the answers it was undone with. `ritornelctl corrections confirm <proposal>... [--candidate <release group>] [--fingerprint <f>]` confirms each proposal as it is when it runs or, for one, as the fingerprint `show` printed says; `undo <answer>...` undoes them and names first the answers that rested on them and went with them, `preview --undo <answer>...` shows what an undo would do, `answers [--before <answer>] [--limit <n>]` pages the ledger, and `answer <answer>` opens one.
+`curation.answers` lists the answers, newest first, a page at a time (`limit`, 50 by default and 500 at most, and `beforeDecisionId`, the `nextDecisionId` the last page gave): what each said, the album's title as it was shown, how many files it put values on, and which undo undid it. `curation.answer` opens one to what it rested on and said, read back from `curation_decision.record` as it was kept: the album said yes to and those it was chosen among, each disc with when its reply came, each layout of them with how it was found, the values it put on each file, named as the file is now, and for a withdrawal of an answer that rested on others, the answers it was undone with. `ritornelctl curation confirm <proposal>... [--candidate <release group>] [--fingerprint <f>]` confirms each proposal as it is when it runs or, for one, as the fingerprint `show` printed says; `undo <answer>...` undoes them and names first the answers that rested on them and went with them, `preview --undo <answer>...` shows what an undo would do, `answers [--before <answer>] [--limit <n>]` pages the ledger, and `answer <answer>` opens one.
 
 Recording a curation decision declares `CurationOnly` and an empty invalidation set. The subsequent projection reports the visible changes.
 

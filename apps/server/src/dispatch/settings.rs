@@ -82,7 +82,7 @@ impl Core {
             awake,
             cache_budget_bytes: Setting {
                 value: self.cache_bytes(),
-                set_by: set_by(origins.cache_size),
+                set_by: set_by(origins.cache_budget),
             },
             listen: Setting {
                 value: start_up.listen.into(),

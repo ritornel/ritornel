@@ -1,19 +1,19 @@
-//! `ritornelctl corrections discs`: the disc layouts the library's
+//! `ritornelctl curation discs`: the disc layouts the library's
 //! sidecars give, and the disc ID each would be asked about by. See "Disc
 //! layouts" in docs/internals/corrections.md.
 //!
-//! `ritornelctl corrections musicbrainz` and `lookup`: the switch that
+//! `ritornelctl curation musicbrainz` and `lookup`: the switch that
 //! lets the library be asked about at MusicBrainz, and asking about one
 //! album or folder, which is the only way it is asked. See "MusicBrainz
 //! lookups" there.
 //!
-//! `ritornelctl corrections list`, `show` and `preview`: what the replies
+//! `ritornelctl curation list`, `show` and `preview`: what the replies
 //! propose each disc is, and what a yes would change. See "Album
 //! proposals" and "Edition proposals" there.
 //!
-//! `ritornelctl corrections confirm`, `decline`, `stop`, `apart`, `undo`,
-//! `answers` and `answer`: a yes, a no, two albums kept apart, the undo of
-//! an answer, and the ledger. See "Answers" and "Saying no" there.
+//! `ritornelctl curation confirm`, `decline`, `stop-asking`, `keep-apart`,
+//! `undo`, `answers` and `answer`: a yes, a no, two albums kept apart, the
+//! undo of an answer, and the ledger. See "Answers" and "Saying no" there.
 
 use std::io::Write;
 
@@ -72,7 +72,7 @@ pub(crate) fn musicbrainz(
     server::print(&args.server, out, &set, |set: &LibrarySettingsSet| {
         if set.settings.lookups.value {
             "MusicBrainz may be asked about this library, one album or folder at a time, \
-                 with `ritornelctl corrections lookup`. Nothing is asked by itself.\n"
+                 with `ritornelctl curation lookup`. Nothing is asked by itself.\n"
                 .to_owned()
         } else {
             "MusicBrainz is not asked about this library.\n".to_owned()
@@ -410,7 +410,7 @@ pub(crate) fn stop(
     let proposal_id = args
         .proposal
         .parse::<ProposalId>()
-        .map_err(|_| Error::Usage("stop needs a proposal ID"))?;
+        .map_err(|_| Error::Usage("stop-asking needs a proposal ID"))?;
     let done = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {
         let got = client
             .call::<CurationGet>(&ProposalGetParams { proposal_id })
@@ -442,7 +442,7 @@ pub(crate) fn apart(
         .iter()
         .map(|text| {
             text.parse::<ReleaseId>()
-                .map_err(|_| Error::Usage("apart needs two release IDs"))
+                .map_err(|_| Error::Usage("keep-apart needs two release IDs"))
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let done = server::ask_for(&args.server, env, Some(LOOKUP_WAIT), async |client| {

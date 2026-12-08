@@ -884,12 +884,18 @@ impl Model {
             )
             .await;
             let _ = model.update(cx, |model, cx| match path {
-                Ok(Some(path)) => { model.import_pictures(Some(path.display().to_string()), cx); }
+                Ok(Some(path)) => {
+                    model.import_pictures(Some(path.display().to_string()), cx);
+                }
                 Ok(None) => {}
                 Err(error) => {
-                    model.problems.insert(Group::Pictures, format!(
-                        "The folder chooser failed ({error}). Try again or run ritornelctl artists pictures with the folder path."
-                    ));
+                    model.problems.insert(
+                        Group::Pictures,
+                        format!(
+                            "The folder chooser failed ({error}). Try again or run \
+                             ritornelctl images import with the folder path."
+                        ),
+                    );
                     cx.notify();
                 }
             });

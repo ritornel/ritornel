@@ -235,12 +235,12 @@ fn a_last_fm_history_is_imported_through_a_kill_and_a_play_is_scrobbled_once() {
     // A sync waits for the zones.
     let (code, _, stderr) = ritornelctl(&data_dir, &["lastfm", "sync"]);
     assert_eq!(code, Some(1));
-    assert!(stderr.contains("history zone add"), "{stderr}");
+    assert!(stderr.contains("history time-zones add"), "{stderr}");
     for zone in [
-        &["history", "zone", "add", "America/New_York"][..],
+        &["history", "time-zones", "add", "America/New_York"][..],
         &[
             "history",
-            "zone",
+            "time-zones",
             "add",
             "Europe/Helsinki",
             "--from",
@@ -251,7 +251,7 @@ fn a_last_fm_history_is_imported_through_a_kill_and_a_play_is_scrobbled_once() {
     ] {
         ok(&data_dir, zone);
     }
-    let zones = json(&data_dir, &["history", "zones"]);
+    let zones = json(&data_dir, &["history", "time-zones"]);
     assert_eq!(zones["periods"][1]["fromDate"], "2009-06-01");
 
     // Started, it dies part way.
@@ -408,7 +408,7 @@ fn the_hub_imports_on_its_own_when_it_starts_and_a_failure_waits_for_the_next_tr
         text.contains("Next import       only by hand: no zones"),
         "{text}"
     );
-    let zone = ["history", "zone", "add", "America/New_York"];
+    let zone = ["history", "time-zones", "add", "America/New_York"];
     ok(&data_dir, &zone);
     let status = json(&data_dir, &["lastfm", "status"]);
     assert!(status["import"]["nextAtMs"].is_i64(), "{status}");

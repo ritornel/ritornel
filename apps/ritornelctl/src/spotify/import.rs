@@ -384,7 +384,7 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
             text.push_str(match problem {
                 ImportProblem::NoTimeZone => {
                     "  Some streams fall where no zone covers, so they would have no local date: \
-                     say where you were then, with `ritornelctl history zone add`.\n"
+                     say where you were then, with `ritornelctl history time-zones add`.\n"
                 }
             });
         }

@@ -14,8 +14,7 @@ use ritornel_client::contract::{
 use ritornel_client::local;
 
 use crate::cli::{Error, JobsArgs};
-use crate::server;
-use crate::status::size;
+use crate::server::{self, size};
 
 /// Print a progress line when it changes. JSON commands print only their final result.
 pub(crate) fn progress<T>(
@@ -419,7 +418,7 @@ Kind              scan
 State             succeeded
 Took              12.3 s
 Files read        1500 of 14000
-Bytes read        31.2 GB
+Bytes read        29.0 GiB
 Files found       14000
 Unchanged         12500
 New               1490

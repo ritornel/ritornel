@@ -261,6 +261,25 @@ pub(crate) fn write_output<T: serde::Serialize>(
         .map_err(Error::Output)
 }
 
+/// A number of bytes in the largest binary unit, up to TiB, that keeps it
+/// at one or more, in tenths cut and not rounded so that free space is not
+/// overstated.
+pub(crate) fn size(bytes: u64) -> String {
+    const UNITS: [(u32, &str); 4] = [(40, "TiB"), (30, "GiB"), (20, "MiB"), (10, "KiB")];
+    for (shift, name) in UNITS {
+        if bytes >> shift == 0 {
+            continue;
+        }
+        let tenths = (u128::from(bytes) * 10) >> shift;
+        return format!("{}.{} {name}", tenths / 10, tenths % 10);
+    }
+    if bytes == 1 {
+        "1 byte".to_owned()
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
 /// Facts as a person reads them: one a line, the values in a column.
 pub(crate) fn facts(lines: &[(&str, String)]) -> String {
     lines
@@ -280,6 +299,21 @@ mod tests {
 
     fn id(byte: u8) -> PlayerId {
         Id::from_bytes([byte; 16]).into()
+    }
+
+    #[test]
+    fn size_is_binary_and_cut_to_a_tenth_of_its_unit() {
+        assert_eq!(size(0), "0 bytes");
+        assert_eq!(size(1), "1 byte");
+        assert_eq!(size(1023), "1023 bytes");
+        assert_eq!(size(1024), "1.0 KiB");
+        assert_eq!(size(1025), "1.0 KiB");
+        assert_eq!(size(2047), "1.9 KiB");
+        assert_eq!(size(512 << 20), "512.0 MiB");
+        assert_eq!(size((2 << 30) - 1), "1.9 GiB");
+        assert_eq!(size(412_345_678_901), "384.0 GiB");
+        assert_eq!(size(8 << 40), "8.0 TiB");
+        assert_eq!(size(u64::MAX), "16777215.9 TiB");
     }
 
     #[test]

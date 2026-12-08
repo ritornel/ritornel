@@ -136,10 +136,10 @@ struct Cli {
 
 const PLAYER_TARGET: &str = "Select the player by name or ID.";
 const SERVER_TARGET: &str = "Select the server by name or ID.";
-const ON_NEEDS_TARGET: &str = "--on needs a playback, queue, inspect, or logs command";
+const ON_NEEDS_TARGET: &str = "--on needs a playback, queue, ops runtime, or ops logs command";
 
 // A target belongs to this command and its children. Clap propagates the
-// selected value back to Cli::on, including when it follows "inspect runtime".
+// selected value back to Cli::on, including when it follows "ops runtime".
 fn on_arg(help: &'static str) -> clap::Arg {
     clap::Arg::new("on")
         .long("on")
@@ -152,12 +152,9 @@ fn on_arg(help: &'static str) -> clap::Arg {
 enum Command {
     /// Show server health and listening activity.
     Status(StatusArgs),
-    /// Inspect a server's runtime.
-    #[command(subcommand, arg = on_arg(SERVER_TARGET))]
-    Inspect(InspectCommand),
-    /// Show recent server log entries.
-    #[command(arg = on_arg(SERVER_TARGET))]
-    Logs(LogsArgs),
+    /// Diagnose a server: its runtime, its logs and matches to review.
+    #[command(subcommand)]
+    Ops(OpsCommand),
     /// Back up the server's databases.
     ///
     /// Start the server with --backup-dir to choose where it writes backups.
@@ -176,15 +173,12 @@ enum Command {
     Scan(ScanArgs),
     /// Manage artist portraits.
     #[command(subcommand)]
-    Artists(ArtistsCommand),
+    Images(ImagesCommand),
     /// List jobs, inspect a job or cancel it.
     Jobs(JobsArgs),
-    /// Inspect how files match recordings.
-    #[command(subcommand)]
-    Identity(IdentityCommand),
     /// Review and correct album matches.
     #[command(subcommand)]
-    Corrections(CorrectionsCommand),
+    Curation(CurationCommand),
     /// Replace the queue and play tracks, a folder or an album.
     #[command(arg = on_arg(PLAYER_TARGET))]
     Play(PlayArgs),
@@ -291,12 +285,18 @@ pub(crate) struct SpotifyReadArgs {
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
-pub(crate) enum InspectCommand {
+pub(crate) enum OpsCommand {
     /// Show process, playback and connection diagnostics.
+    #[command(arg = on_arg(SERVER_TARGET))]
     Runtime(ServerArgs),
+    /// Show recent server log entries.
+    #[command(arg = on_arg(SERVER_TARGET))]
+    Logs(LogsArgs),
+    /// List uncertain matches of files to recordings and why they need review.
+    IdentityReview(ServerArgs),
 }
 
-/// Minimum log severity accepted by `ritornelctl logs --level`.
+/// Minimum log severity accepted by `ritornelctl ops logs --level`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum LogLevelArg {
     Error,
@@ -570,11 +570,19 @@ pub(crate) enum HistoryCommand {
     OnThisDay(DayArgs),
     /// Rebuild plays from recorded listens.
     Rebuild(RebuildArgs),
-    /// List the time zones used to date plays.
-    Zones(ServerArgs),
-    /// Change the time zones used to date plays.
+    /// List or change the time zones used to date plays.
+    TimeZones(TimeZonesArgs),
+}
+
+/// What `history time-zones` takes: with no command it lists the zones, and
+/// like `history` it refuses an option given before a command.
+#[derive(Debug, Default, PartialEq, Eq, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub(crate) struct TimeZonesArgs {
     #[command(subcommand)]
-    Zone(ZoneCommand),
+    pub(crate) command: Option<ZoneCommand>,
+    #[command(flatten)]
+    pub(crate) server: ServerArgs,
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
@@ -648,7 +656,7 @@ enum LibraryCommand {
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
-enum CorrectionsCommand {
+enum CurationCommand {
     /// List disc layouts found beside the music files.
     Discs(DiscsArgs),
     /// Allow or disable disc lookups on MusicBrainz.
@@ -670,9 +678,9 @@ enum CorrectionsCommand {
     /// Reject a candidate for these files.
     Decline(DeclineArgs),
     /// Suppress further proposals for these files.
-    Stop(ProposalArgs),
+    StopAsking(ProposalArgs),
     /// Keep two releases apart.
-    Apart(ApartArgs),
+    KeepApart(ApartArgs),
     /// List previous answers, newest first.
     Answers(AnswersArgs),
     /// Show the evidence and changes for one answer.
@@ -773,7 +781,7 @@ pub(crate) struct ConfirmArgs {
     /// For one edition: the candidate release, by its ID.
     #[arg(long, value_name = "release")]
     pub(crate) release: Option<String>,
-    /// The fingerprint `corrections show` printed, for one proposal: the
+    /// The fingerprint `curation show` printed, for one proposal: the
     /// answer is refused if the proposal changed since.
     #[arg(long, value_name = "fingerprint")]
     pub(crate) fingerprint: Option<String>,
@@ -817,12 +825,6 @@ pub(crate) struct DiscsArgs {
     pub(crate) server: ServerArgs,
 }
 
-#[derive(Debug, PartialEq, Eq, Subcommand)]
-enum IdentityCommand {
-    /// List uncertain matches and why they need review.
-    Review(ServerArgs),
-}
-
 #[derive(Debug, Default, PartialEq, Eq, Args)]
 pub(crate) struct ScanArgs {
     /// The folder to scan.
@@ -839,9 +841,9 @@ pub(crate) struct ScanArgs {
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
-pub(crate) enum ArtistsCommand {
+pub(crate) enum ImagesCommand {
     /// Import artist portraits from a folder.
-    Pictures(PicturesArgs),
+    Import(PicturesArgs),
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Args)]
@@ -980,9 +982,10 @@ fn try_run(
         Command::Now(args) => playback::now(&args, on, env, out),
         Command::Queue(args) => playback::queue(&args, on, env, out),
         Command::Move(args) => playback::move_playback(&args, on, env, out),
-        Command::Inspect(command) => inspect::inspect(&command, on, env, out),
-        Command::Logs(args) => logs::logs(&args, on, env, out),
+        Command::Ops(OpsCommand::Runtime(args)) => inspect::runtime(&args, on, env, out),
+        Command::Ops(OpsCommand::Logs(args)) => logs::logs(&args, on, env, out),
         _ if on.is_some() => Err(Error::Usage(ON_NEEDS_TARGET)),
+        Command::Ops(OpsCommand::IdentityReview(args)) => identity::review(&args, env, out),
         Command::Players(args) => players::players(&args, env, out),
         Command::Devices(command) => crate::devices::run(command, env, out),
         Command::Status(args) => status::status(&args, env, out),
@@ -993,40 +996,9 @@ fn try_run(
         Command::Library(LibraryCommand::Create(args)) => library::create(&args, env, out),
         Command::Library(LibraryCommand::Stats(args)) => library::stats(&args, env, out),
         Command::Scan(args) => scan::scan(&args, env, out),
-        Command::Artists(ArtistsCommand::Pictures(args)) => artists::pictures(&args, env, out),
+        Command::Images(ImagesCommand::Import(args)) => artists::pictures(&args, env, out),
         Command::Jobs(args) => jobs::jobs(&args, env, out),
-        Command::Identity(IdentityCommand::Review(args)) => identity::review(&args, env, out),
-        Command::Corrections(CorrectionsCommand::Discs(args)) => {
-            corrections::discs(&args, env, out)
-        }
-        Command::Corrections(CorrectionsCommand::Musicbrainz(args)) => {
-            corrections::musicbrainz(&args, env, out)
-        }
-        Command::Corrections(CorrectionsCommand::Lookup(args)) => {
-            corrections::lookup(&args, env, out)
-        }
-        Command::Corrections(CorrectionsCommand::List(args)) => corrections::list(&args, env, out),
-        Command::Corrections(CorrectionsCommand::Show(args)) => corrections::show(&args, env, out),
-        Command::Corrections(CorrectionsCommand::Preview(args)) => {
-            corrections::preview(&args, env, out)
-        }
-        Command::Corrections(CorrectionsCommand::Confirm(args)) => {
-            corrections::confirm(&args, env, out)
-        }
-        Command::Corrections(CorrectionsCommand::Undo(args)) => corrections::undo(&args, env, out),
-        Command::Corrections(CorrectionsCommand::Decline(args)) => {
-            corrections::decline(&args, env, out)
-        }
-        Command::Corrections(CorrectionsCommand::Stop(args)) => corrections::stop(&args, env, out),
-        Command::Corrections(CorrectionsCommand::Apart(args)) => {
-            corrections::apart(&args, env, out)
-        }
-        Command::Corrections(CorrectionsCommand::Answer(args)) => {
-            corrections::answer(&args, env, out)
-        }
-        Command::Corrections(CorrectionsCommand::Answers(args)) => {
-            corrections::answers(&args, env, out)
-        }
+        Command::Curation(command) => curation(command, env, out),
         Command::History(args) => history::history(&args, env, out),
         Command::Show(args) => lastfm::show(&args, env, out),
         Command::Lastfm(command) => lastfm::lastfm(&command, env, out, err),
@@ -1037,6 +1009,24 @@ fn try_run(
         Command::Spotify(SpotifyCommand::Apply(args)) => spotify::apply(&args, env, out),
         Command::Spotify(SpotifyCommand::Undo(args)) => spotify::undo(&args, env, out),
         Command::Spotify(SpotifyCommand::Runs(args)) => spotify::runs(&args, env, out),
+    }
+}
+
+fn curation(command: CurationCommand, env: Env<'_>, out: &mut dyn Write) -> Result<(), Error> {
+    match command {
+        CurationCommand::Discs(args) => corrections::discs(&args, env, out),
+        CurationCommand::Musicbrainz(args) => corrections::musicbrainz(&args, env, out),
+        CurationCommand::Lookup(args) => corrections::lookup(&args, env, out),
+        CurationCommand::List(args) => corrections::list(&args, env, out),
+        CurationCommand::Show(args) => corrections::show(&args, env, out),
+        CurationCommand::Preview(args) => corrections::preview(&args, env, out),
+        CurationCommand::Confirm(args) => corrections::confirm(&args, env, out),
+        CurationCommand::Undo(args) => corrections::undo(&args, env, out),
+        CurationCommand::Decline(args) => corrections::decline(&args, env, out),
+        CurationCommand::StopAsking(args) => corrections::stop(&args, env, out),
+        CurationCommand::KeepApart(args) => corrections::apart(&args, env, out),
+        CurationCommand::Answer(args) => corrections::answer(&args, env, out),
+        CurationCommand::Answers(args) => corrections::answers(&args, env, out),
     }
 }
 
@@ -1126,16 +1116,10 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(args(&[
-                "artists",
-                "pictures",
-                "/pictures",
-                "--name",
-                "faces"
-            ]))
-            .unwrap()
-            .command,
-            Command::Artists(ArtistsCommand::Pictures(PicturesArgs {
+            parse(args(&["images", "import", "/pictures", "--name", "faces"]))
+                .unwrap()
+                .command,
+            Command::Images(ImagesCommand::Import(PicturesArgs {
                 folder: PathBuf::from("/pictures"),
                 name: Some("faces".to_owned()),
                 server: ServerArgs::default(),
@@ -1186,7 +1170,7 @@ mod tests {
             err.starts_with("ritornelctl: cannot scan that folder: "),
             "{err}"
         );
-        let (code, _, err) = program(&["artists", "pictures", "/there/is/no/such/folder"]);
+        let (code, _, err) = program(&["images", "import", "/there/is/no/such/folder"]);
         assert_eq!(code, EXIT_FAILED);
         assert!(
             err.starts_with("ritornelctl: cannot read the artist picture folder: "),
@@ -1195,10 +1179,10 @@ mod tests {
     }
 
     #[test]
-    fn corrections_confirm_takes_a_candidate_and_the_fingerprint_shown() {
+    fn curation_confirm_takes_a_candidate_and_the_fingerprint_shown() {
         assert_eq!(
             parse(args(&[
-                "corrections",
+                "curation",
                 "confirm",
                 "proposal",
                 "--candidate",
@@ -1208,7 +1192,7 @@ mod tests {
             ]))
             .unwrap()
             .command,
-            Command::Corrections(CorrectionsCommand::Confirm(ConfirmArgs {
+            Command::Curation(CurationCommand::Confirm(ConfirmArgs {
                 proposals: vec!["proposal".to_owned()],
                 candidate: Some("group".to_owned()),
                 release: None,
@@ -1219,38 +1203,31 @@ mod tests {
     }
 
     #[test]
-    fn corrections_answers_pages_and_answer_opens_one_and_preview_takes_an_undo() {
+    fn curation_answers_pages_and_answer_opens_one_and_preview_takes_an_undo() {
         assert_eq!(
             parse(args(&[
-                "corrections",
-                "answers",
-                "--before",
-                "earlier",
-                "--limit",
-                "10",
+                "curation", "answers", "--before", "earlier", "--limit", "10",
             ]))
             .unwrap()
             .command,
-            Command::Corrections(CorrectionsCommand::Answers(AnswersArgs {
+            Command::Curation(CurationCommand::Answers(AnswersArgs {
                 before: Some("earlier".to_owned()),
                 limit: Some(10),
                 server: ServerArgs::default(),
             }))
         );
         assert_eq!(
-            parse(args(&["corrections", "answer", "one"]))
-                .unwrap()
-                .command,
-            Command::Corrections(CorrectionsCommand::Answer(AnswerArgs {
+            parse(args(&["curation", "answer", "one"])).unwrap().command,
+            Command::Curation(CurationCommand::Answer(AnswerArgs {
                 answer: "one".to_owned(),
                 server: ServerArgs::default(),
             }))
         );
         assert_eq!(
-            parse(args(&["corrections", "preview", "--undo", "one"]))
+            parse(args(&["curation", "preview", "--undo", "one"]))
                 .unwrap()
                 .command,
-            Command::Corrections(CorrectionsCommand::Preview(PreviewArgs {
+            Command::Curation(CurationCommand::Preview(PreviewArgs {
                 proposals: vec!["one".to_owned()],
                 candidate: None,
                 release: None,
@@ -1261,10 +1238,10 @@ mod tests {
     }
 
     #[test]
-    fn corrections_says_no_three_ways() {
+    fn curation_says_no_three_ways() {
         assert_eq!(
             parse(args(&[
-                "corrections",
+                "curation",
                 "decline",
                 "one",
                 "--candidate",
@@ -1272,7 +1249,7 @@ mod tests {
             ]))
             .unwrap()
             .command,
-            Command::Corrections(CorrectionsCommand::Decline(DeclineArgs {
+            Command::Curation(CurationCommand::Decline(DeclineArgs {
                 proposal: "one".to_owned(),
                 candidate: Some("group".to_owned()),
                 release: None,
@@ -1280,31 +1257,31 @@ mod tests {
             }))
         );
         assert_eq!(
-            parse(args(&["corrections", "stop", "one"]))
+            parse(args(&["curation", "stop-asking", "one"]))
                 .unwrap()
                 .command,
-            Command::Corrections(CorrectionsCommand::Stop(ProposalArgs {
+            Command::Curation(CurationCommand::StopAsking(ProposalArgs {
                 proposal: "one".to_owned(),
                 server: ServerArgs::default(),
             }))
         );
         assert_eq!(
-            parse(args(&["corrections", "apart", "a", "b"]))
+            parse(args(&["curation", "keep-apart", "a", "b"]))
                 .unwrap()
                 .command,
-            Command::Corrections(CorrectionsCommand::Apart(ApartArgs {
+            Command::Curation(CurationCommand::KeepApart(ApartArgs {
                 releases: vec!["a".to_owned(), "b".to_owned()],
                 server: ServerArgs::default(),
             }))
         );
-        assert!(parse(args(&["corrections", "apart", "a"])).is_err());
+        assert!(parse(args(&["curation", "keep-apart", "a"])).is_err());
     }
 
     #[test]
-    fn identity_takes_its_review() {
+    fn ops_takes_identity_review() {
         assert_eq!(
-            parse(args(&["identity", "review"])).unwrap().command,
-            Command::Identity(IdentityCommand::Review(ServerArgs::default()))
+            parse(args(&["ops", "identity-review"])).unwrap().command,
+            Command::Ops(OpsCommand::IdentityReview(ServerArgs::default()))
         );
     }
 
@@ -1312,19 +1289,33 @@ mod tests {
     fn an_option_before_a_history_command_is_refused_and_never_dropped() {
         // `history` takes options of its own for the recent plays. Placed
         // before one of its commands they were once read and then
-        // ignored, so `zone clear` acted on the default data directory.
+        // ignored, so `time-zones clear` acted on the default data
+        // directory.
         for line in [
-            &["history", "--data-dir", "/srv/ritornel", "zone", "clear"][..],
+            &[
+                "history",
+                "--data-dir",
+                "/srv/ritornel",
+                "time-zones",
+                "clear",
+            ][..],
             &["history", "--data-dir", "/srv/ritornel", "rebuild"],
             &[
                 "history",
                 "--data-dir",
                 "/srv/ritornel",
-                "zone",
+                "time-zones",
                 "add",
                 "UTC",
             ],
-            &["history", "--json", "zones"],
+            &[
+                "history",
+                "time-zones",
+                "--data-dir",
+                "/srv/ritornel",
+                "clear",
+            ],
+            &["history", "--json", "time-zones"],
             &["history", "--limit", "5", "on-this-day"],
         ] {
             assert!(parse(args(line)).is_err(), "{line:?}");
@@ -1339,7 +1330,7 @@ mod tests {
         assert_eq!(
             parse(args(&[
                 "history",
-                "zone",
+                "time-zones",
                 "clear",
                 "--data-dir",
                 "/srv/ritornel"
@@ -1347,10 +1338,13 @@ mod tests {
             .unwrap()
             .command,
             Command::History(HistoryArgs {
-                command: Some(HistoryCommand::Zone(ZoneCommand::Clear(ServerArgs {
-                    data_dir: Some(PathBuf::from("/srv/ritornel")),
-                    json: false,
-                }))),
+                command: Some(HistoryCommand::TimeZones(TimeZonesArgs {
+                    command: Some(ZoneCommand::Clear(ServerArgs {
+                        data_dir: Some(PathBuf::from("/srv/ritornel")),
+                        json: false,
+                    })),
+                    server: ServerArgs::default(),
+                })),
                 limit: None,
                 server: ServerArgs::default(),
             })
@@ -1550,8 +1544,8 @@ mod tests {
         for line in [
             &["--on", "Desk", "now"][..],
             &["now", "--on", "Desk"],
-            &["inspect", "--on", "Desk", "runtime"],
-            &["inspect", "runtime", "--on", "Desk"],
+            &["--on", "Desk", "ops", "logs"],
+            &["ops", "runtime", "--on", "Desk"],
         ] {
             assert_eq!(
                 parse(args(line)).unwrap().on.as_deref(),
@@ -1562,6 +1556,7 @@ mod tests {
         for line in [
             &["--on", "private-name", "status"][..],
             &["status", "--on", "private-name"],
+            &["--on", "private-name", "ops", "identity-review"],
         ] {
             let (code, out, err) = program(line);
             assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
@@ -1621,9 +1616,8 @@ mod tests {
                     | "now"
                     | "queue"
                     | "move"
-                    | "inspect"
-                    | "inspect runtime"
-                    | "logs"
+                    | "ops runtime"
+                    | "ops logs"
             );
             assert_eq!(offers_on, targetable, "{path}");
             for sub in command.get_subcommands() {
@@ -1649,7 +1643,7 @@ mod tests {
                 ][..],
             ),
             (
-                "corrections musicbrainz",
+                "curation musicbrainz",
                 &["only disc IDs", "File paths stay", "only when you request"],
             ),
             ("link invite", &["--listen private:<port>"]),
@@ -1805,25 +1799,19 @@ mod tests {
     }
 
     #[test]
-    fn inspect_runtime_and_logs_parse_their_options() {
-        let parsed = parse(args(&[
-            "inspect",
-            "runtime",
-            "--on",
-            "living-room",
-            "--json",
-        ]))
-        .unwrap();
+    fn ops_runtime_and_logs_parse_their_options() {
+        let parsed = parse(args(&["ops", "runtime", "--on", "living-room", "--json"])).unwrap();
         assert_eq!(parsed.on.as_deref(), Some("living-room"));
         assert_eq!(
             parsed.command,
-            Command::Inspect(InspectCommand::Runtime(ServerArgs {
+            Command::Ops(OpsCommand::Runtime(ServerArgs {
                 data_dir: None,
                 json: true,
             }))
         );
 
         let parsed = parse(args(&[
+            "ops",
             "logs",
             "--on",
             "desk",
@@ -1839,7 +1827,7 @@ mod tests {
         assert_eq!(parsed.on.as_deref(), Some("desk"));
         assert_eq!(
             parsed.command,
-            Command::Logs(LogsArgs {
+            Command::Ops(OpsCommand::Logs(LogsArgs {
                 limit: Some(50),
                 level: Some(LogLevelArg::Warn),
                 since: Some(1_763_744_462_000),
@@ -1847,20 +1835,20 @@ mod tests {
                     data_dir: None,
                     json: true,
                 },
-            })
+            }))
         );
 
         for (line, expected) in [
             (
-                &["logs", "--limit", "0"][..],
+                &["ops", "logs", "--limit", "0"][..],
                 "--limit must be between 1 and 500",
             ),
             (
-                &["logs", "--limit", "501"],
+                &["ops", "logs", "--limit", "501"],
                 "--limit must be between 1 and 500",
             ),
             (
-                &["logs", "--level", "verbose"],
+                &["ops", "logs", "--level", "verbose"],
                 "--level must be error, warn, info, debug, or trace",
             ),
         ] {

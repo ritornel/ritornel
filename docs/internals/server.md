@@ -176,7 +176,7 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 | Transcode workers | `--transcode-workers` | `RITORNEL_TRANSCODE_WORKERS` | Available cores minus one, minimum one |
 | Transcode cache budget | `--transcode-cache-size` | `RITORNEL_TRANSCODE_CACHE_SIZE` | `10 GiB` |
 | Named encoder profiles | `--transcode-profiles` | `RITORNEL_TRANSCODE_PROFILES` | Built-in profiles |
-| Satellite master cache | `--cache-size` | `RITORNEL_CACHE_SIZE` | `2 GiB` |
+| Satellite master cache budget | `--cache-budget` | `RITORNEL_CACHE_BUDGET` | `2 GiB` |
 | Player volume curve | `--volume-curve` | `RITORNEL_VOLUME_CURVE` | `cubic` (`cubic` or `log`) |
 
 `--data-dir` / `RITORNEL_DATA_DIR` selects `<data-dir>` before reading `config.toml`; `--output` (`default`, `null`, `none`) selects audio output.
@@ -196,8 +196,8 @@ Logs (`apps/server/src/logs.rs`) write daily-rotated JSON lines (`server.YYYY-MM
 
 ### Runtime and log diagnostics
 
-- **`ops.runtime` (`ritornelctl inspect runtime`):** Gated on `status:read` + `server:manage`. Reads outbox depths under a brief stores lock, then computes bounded `<data-dir>` storage breakdown (never external `backup_dir` or music roots), zero-I/O audio telemetry (`Player::output_runtime`), and satellite cache/link metrics. Passing `serverId` on a hub routes to a satellite over its presence socket (`Core::call_satellite`).
-- **`ops.logs` (`ritornelctl logs`):** Gated on `status:read` + `server:manage` + `folders:manage` (logs can contain host paths). Reads recent entries in chronological order with default limit 100, max 500, 2 MiB reverse-scan cap, 64 KiB single-entry cap, and 512 KiB response budget (`truncated: true` when capped), supporting `minLevel`, `sinceAtMs`, and hub-to-satellite routing. Both `ops.runtime` and `ops.logs` are excluded from `from_a_link`.
+- **`ops.runtime` (`ritornelctl ops runtime`):** Gated on `status:read` + `server:manage`. Reads outbox depths under a brief stores lock, then computes bounded `<data-dir>` storage breakdown (never external `backup_dir` or music roots), zero-I/O audio telemetry (`Player::output_runtime`), and satellite cache/link metrics. Passing `serverId` on a hub routes to a satellite over its presence socket (`Core::call_satellite`).
+- **`ops.logs` (`ritornelctl ops logs`):** Gated on `status:read` + `server:manage` + `folders:manage` (logs can contain host paths). Reads recent entries in chronological order with default limit 100, max 500, 2 MiB reverse-scan cap, 64 KiB single-entry cap, and 512 KiB response budget (`truncated: true` when capped), supporting `minLevel`, `sinceAtMs`, and hub-to-satellite routing. Both `ops.runtime` and `ops.logs` are excluded from `from_a_link`.
 
 ## Build identity
 

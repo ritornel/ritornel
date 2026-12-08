@@ -30,7 +30,7 @@ fn progress(job: &Job) -> String {
         "{}: {} of {total} files read, {}, {} unreadable  {label}\n",
         job.state.as_str(),
         job.done,
-        crate::status::size(job.bytes),
+        crate::server::size(job.bytes),
         job.failed
     )
 }
@@ -164,13 +164,14 @@ mod tests {
         job.label = Some("Moss Arcade/Tin Weather/02.flac".to_owned());
         assert_eq!(
             progress(&job),
-            "running: 1500 of 14000 files read, 31.2 GB, 3 unreadable  Moss Arcade/Tin Weather/02.flac\n"
+            "running: 1500 of 14000 files read, 29.0 GiB, \
+             3 unreadable  Moss Arcade/Tin Weather/02.flac\n"
         );
         job.total = None;
         job.label = None;
         assert_eq!(
             progress(&job),
-            "running: 1500 of ? files read, 31.2 GB, 3 unreadable  \n"
+            "running: 1500 of ? files read, 29.0 GiB, 3 unreadable  \n"
         );
     }
 }

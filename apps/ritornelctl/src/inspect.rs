@@ -1,4 +1,4 @@
-//! `ritornelctl inspect runtime`: on-demand runtime, audio pipeline, outbox,
+//! `ritornelctl ops runtime`: on-demand runtime, audio pipeline, outbox,
 //! and satellite link diagnostics. See "Runtime and log diagnostics" in
 //! docs/internals/server.md.
 
@@ -11,7 +11,7 @@ use ritornel_client::contract::{
 };
 use ritornel_client::local;
 
-use crate::cli::{Error, InspectCommand, ServerArgs};
+use crate::cli::{Error, ServerArgs};
 use crate::server;
 
 /// Matches a server name against the known server candidates (ASCII
@@ -58,18 +58,7 @@ pub(crate) async fn resolve_server(
     Ok(match_server(local.server_id.into(), &candidates, name))
 }
 
-pub(crate) fn inspect(
-    command: &InspectCommand,
-    on: Option<&str>,
-    env: local::Env<'_>,
-    out: &mut dyn Write,
-) -> Result<(), Error> {
-    match command {
-        InspectCommand::Runtime(args) => runtime(args, on, env, out),
-    }
-}
-
-fn runtime(
+pub(crate) fn runtime(
     args: &ServerArgs,
     on: Option<&str>,
     env: local::Env<'_>,
@@ -121,29 +110,29 @@ fn format_storage(storage: &StorageStatus) -> String {
     match (storage.available_bytes, storage.total_bytes) {
         (Some(avail), Some(total)) => parts.push(format!(
             "{} free / {} total",
-            crate::status::size(avail),
-            crate::status::size(total)
+            crate::server::size(avail),
+            crate::server::size(total)
         )),
-        (Some(avail), None) => parts.push(format!("{} free", crate::status::size(avail))),
-        (None, Some(total)) => parts.push(format!("{} total", crate::status::size(total))),
+        (Some(avail), None) => parts.push(format!("{} free", crate::server::size(avail))),
+        (None, Some(total)) => parts.push(format!("{} total", crate::server::size(total))),
         (None, None) => {}
     }
     if let Some(library) = storage.library_db_bytes {
-        parts.push(format!("library {}", crate::status::size(library)));
+        parts.push(format!("library {}", crate::server::size(library)));
     }
     parts.push(format!(
         "server {}",
-        crate::status::size(storage.server_db_bytes)
+        crate::server::size(storage.server_db_bytes)
     ));
     parts.push(format!(
         "cache {}",
-        crate::status::size(storage.cache_used_bytes)
+        crate::server::size(storage.cache_used_bytes)
     ));
     parts.push(format!(
         "local backups {}",
-        crate::status::size(storage.local_backups_bytes)
+        crate::server::size(storage.local_backups_bytes)
     ));
-    parts.push(format!("logs {}", crate::status::size(storage.logs_bytes)));
+    parts.push(format!("logs {}", crate::server::size(storage.logs_bytes)));
     let mut summary = parts.join(", ");
     if storage.truncated {
         summary.push_str(" (truncated)");
@@ -225,7 +214,7 @@ fn render_runtime(snap: &RuntimeSnapshot) -> String {
                 link.cache_hits,
                 link.cache_misses,
                 link.cached_entries,
-                crate::status::size(link.cached_bytes)
+                crate::server::size(link.cached_bytes)
             ),
         ));
         if let Some(last) = &link.last_pull {
@@ -233,7 +222,7 @@ fn render_runtime(snap: &RuntimeSnapshot) -> String {
                 "Last pull",
                 format!(
                     "{} in {} ms",
-                    crate::status::size(last.bytes),
+                    crate::server::size(last.bytes),
                     last.duration_ms
                 ),
             ));
@@ -243,7 +232,7 @@ fn render_runtime(snap: &RuntimeSnapshot) -> String {
                 "Worst pull",
                 format!(
                     "{} in {} ms",
-                    crate::status::size(worst.bytes),
+                    crate::server::size(worst.bytes),
                     worst.duration_ms
                 ),
             ));
@@ -343,7 +332,10 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains("50.0 GB free / 100.0 GB total, server 128.0 kB, cache 15.0 MB, local backups 0 B, logs 4.0 kB"),
+            rendered.contains(
+                "46.5 GiB free / 93.1 GiB total, server 125.0 KiB, \
+                 cache 14.3 MiB, local backups 0 bytes, logs 3.9 KiB"
+            ),
             "{rendered}"
         );
         assert!(
@@ -351,11 +343,11 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains("5 hits, 2 misses; 3 audio files (15.0 MB)"),
+            rendered.contains("5 hits, 2 misses; 3 audio files (14.3 MiB)"),
             "{rendered}"
         );
-        assert!(rendered.contains("4.5 MB in 120 ms"), "{rendered}");
-        assert!(rendered.contains("9.0 MB in 450 ms"), "{rendered}");
+        assert!(rendered.contains("4.2 MiB in 120 ms"), "{rendered}");
+        assert!(rendered.contains("8.5 MiB in 450 ms"), "{rendered}");
         assert!(rendered.contains("14 ms"), "{rendered}");
     }
 
