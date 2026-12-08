@@ -248,7 +248,7 @@ fn told(plan: &Plan) -> Vec<(Kind, Reason, i64)> {
         .map(|action| {
             (
                 action.kind,
-                action.reason,
+                action.reason.clone(),
                 action.appearance.unwrap_or_default(),
             )
         })
@@ -309,7 +309,7 @@ fn a_file_is_replaced_for_the_most_that_changed_and_keeps_its_path_but_for_its_f
         file.key = new;
         states.want(n, Ok(file)).holds(n, 4_600);
         let plan = states.plan();
-        assert_eq!(told(&plan), [(Kind::Replace, reason, 1)]);
+        assert_eq!(told(&plan), [(Kind::Replace, reason.clone(), 1)]);
         let replace = &plan.actions[0];
         assert_eq!(action_path(replace), Some(path(1)));
         assert_eq!(replace.old, Some((101, keyed(&path(1)))));
@@ -526,7 +526,7 @@ fn a_conflict_over_a_file_that_is_not_wanted_is_settled_by_its_choice() {
         (false, sig(9_000, 50), Reason::ChangedOnDevice),
     ] {
         let removed = of(gone, DeviceChoice::KeepLibrary);
-        assert_eq!(told(&removed), [(Kind::Remove, reason, 1)]);
+        assert_eq!(told(&removed), [(Kind::Remove, reason.clone(), 1)]);
         assert_eq!(removed.actions[0].expect_old, Some(shown));
         let kept = of(gone, DeviceChoice::KeepDevice);
         assert!(kept.actions.is_empty());
@@ -549,7 +549,10 @@ fn what_cannot_be_written_is_blocked_and_what_is_there_stays() {
         let plan = states.plan();
         assert_eq!(
             told(&plan),
-            [(Kind::Blocked, reason, 1), (Kind::Blocked, reason, 2)]
+            [
+                (Kind::Blocked, reason.clone(), 1),
+                (Kind::Blocked, reason, 2)
+            ]
         );
         assert!(plan.close.is_empty());
     }
@@ -566,7 +569,10 @@ fn what_cannot_be_written_is_blocked_and_what_is_there_stays() {
         states.masters.extend([(1, master), (2, master)]);
         assert_eq!(
             states.told(),
-            [(Kind::Blocked, reason, 1), (Kind::Blocked, reason, 2)]
+            [
+                (Kind::Blocked, reason.clone(), 1),
+                (Kind::Blocked, reason, 2)
+            ]
         );
     }
     // A file Ritornel did not write is where it would go, whatever its case.

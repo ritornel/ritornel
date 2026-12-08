@@ -1207,9 +1207,9 @@ impl DevicesPage {
         let may_add = devices.may_add();
         let doing = devices.doing();
         let mut asked = Vec::new();
-        let problem = detail.device.connection.problem;
-        if let Some(problem) = &problem {
-            let (what, then) = words::problem(problem.reason, detail.device.kind);
+        let problem = &detail.device.connection.problem;
+        if let Some(problem) = problem {
+            let (what, then) = words::problem(&problem.reason, detail.device.kind);
             let find = (problem.reason == DeviceProblemReason::RootUnbound
                 && detail.device.kind == DeviceKind::Folder
                 && may_add)
@@ -1227,7 +1227,7 @@ impl DevicesPage {
             if one.reason == DeviceAttentionCode::RootUnbound && problem.is_some() {
                 continue;
             }
-            let (what, then) = words::attention(one.reason);
+            let (what, then) = words::attention(&one.reason);
             let then = match one.since_at_ms {
                 Some(since) if one.reason != DeviceAttentionCode::Connect => {
                     format!(
@@ -1237,14 +1237,14 @@ impl DevicesPage {
                 }
                 _ => then.to_owned(),
             };
-            let name = format!("attention-{}", words::attention_id(one.reason));
+            let name = format!("attention-{}", words::attention_id(&one.reason));
             let status = words::attention_status(one.level);
             let (what, then, actions) = match self.cut(detail, doing, cx) {
                 Some(cut) if one.reason == DeviceAttentionCode::DoesNotFit => cut,
                 _ => (
                     what.to_owned(),
                     then,
-                    self.way_out(one.reason, open, cx).into_iter().collect(),
+                    self.way_out(&one.reason, open, cx).into_iter().collect(),
                 ),
             };
             asked.push(Asked {
@@ -1405,7 +1405,7 @@ impl DevicesPage {
     /// The button that does what a reason asks, where one can.
     fn way_out(
         &self,
-        reason: DeviceAttentionCode,
+        reason: &DeviceAttentionCode,
         open: &Open,
         cx: &Context<Self>,
     ) -> Option<Button> {

@@ -219,7 +219,7 @@ impl DevicesPage {
 fn pending(row: Row, pending: Option<&DevicePendingChange>) -> Row {
     match pending {
         Some(pending) => {
-            let (pill, tone) = rows::kind_pill(pending.kind, pending.reason);
+            let (pill, tone) = rows::kind_pill(pending.kind, pending.reason.as_ref());
             row.pill(pill, tone)
         }
         None => row,

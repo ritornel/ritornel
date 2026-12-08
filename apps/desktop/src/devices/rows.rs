@@ -40,7 +40,7 @@ pub(super) enum Tone {
 /// The pill for a kind of action, and its tone.
 pub(super) fn kind_pill(
     kind: Option<SyncActionKind>,
-    reason: Option<SyncActionReason>,
+    reason: Option<&SyncActionReason>,
 ) -> (&'static str, Tone) {
     match kind {
         // A group whose actions do not all do the same.

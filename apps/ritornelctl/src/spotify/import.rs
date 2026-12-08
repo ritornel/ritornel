@@ -264,11 +264,12 @@ pub(crate) fn runs(
     })
 }
 
-fn tier_name(tier: StreamTier) -> &'static str {
+fn tier_name(tier: &StreamTier) -> &str {
     match tier {
         StreamTier::Start => "A, at the start",
         StreamTier::During => "B, while playing",
         StreamTier::Renamed => "C, renamed",
+        StreamTier::Unrecognized(word) => word,
     }
 }
 
@@ -329,7 +330,7 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
         .iter()
         .map(|tier| {
             (
-                tier_name(tier.tier),
+                tier_name(&tier.tier),
                 format!("{} joined, {} second reports", tier.joined, tier.second),
             )
         })
@@ -381,11 +382,12 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
     if !report.problems.is_empty() {
         text.push_str("\nIn the way\n");
         for problem in &report.problems {
-            text.push_str(match problem {
-                ImportProblem::NoTimeZone => {
-                    "  Some streams fall where no zone covers, so they would have no local date: \
-                     say where you were then, with `ritornelctl history time-zones add`.\n"
-                }
+            text.push_str(&match problem {
+                ImportProblem::NoTimeZone => "  Some streams fall where no zone covers, so they \
+                     would have no local date: say where you were then, with `ritornelctl \
+                     history time-zones add`.\n"
+                    .to_owned(),
+                ImportProblem::Unrecognized(word) => format!("  {word}\n"),
             });
         }
     }
@@ -395,7 +397,7 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
             let _ = writeln!(
                 text,
                 "  {}{}  {:+} s  {}  {} - {} | {} - {}",
-                tier_name(sample.tier),
+                tier_name(&sample.tier),
                 if sample.second { ", second" } else { "" },
                 sample.from_start_ms / 1000,
                 minutes(sample.played_ms),

@@ -22,19 +22,18 @@ use serde::{Deserialize, Serialize};
 use crate::{AlbumRef, AlbumTile, Receipt};
 use crate::{ArtistId, CommandId, ObservationId, PlayId, RecordingId, ReleaseGroupId, TrackId};
 
-/// What became of a play.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum PlayOutcome {
-    /// It counts.
-    Listened,
-    /// It does not count, and the listener moved on.
-    Skipped,
-    /// It does not count, and the listener did not move on.
-    Partial,
-    /// Nothing says.
-    Unknown,
+open_enum! {
+    /// What became of a play.
+    pub enum PlayOutcome {
+        /// It counts.
+        Listened = "listened",
+        /// It does not count, and the listener moved on.
+        Skipped = "skipped",
+        /// It does not count, and the listener did not move on.
+        Partial = "partial",
+        /// Nothing says.
+        Unknown = "unknown",
+    }
 }
 
 /// What a play was of: its track as the library shows it. For a play whose
@@ -550,27 +549,26 @@ pub struct RecordingHistoryParams {
     pub track_id: TrackId,
 }
 
-/// What a fact Lean back shows is about, so that a client can tell them
-/// apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum FactKind {
-    /// How many times the recording was played, wherever it was heard, and
-    /// when last.
-    RecordingPlays,
-    /// When the record was first heard.
-    FirstHeard,
-    /// The year that held most of the record's plays.
-    ItsYear,
-    /// The time of day the record is mostly played at.
-    TimeOfDay,
-    /// The record was played on this day in an earlier year.
-    OnThisDay,
-    /// The record's song that is played most.
-    PlayedMost,
-    /// The record had not been played for over a year before today.
-    NotSince,
+open_enum! {
+    /// What a fact Lean back shows is about, so that a client can tell them
+    /// apart.
+    pub enum FactKind {
+        /// How many times the recording was played, wherever it was heard, and
+        /// when last.
+        RecordingPlays = "recording_plays",
+        /// When the record was first heard.
+        FirstHeard = "first_heard",
+        /// The year that held most of the record's plays.
+        ItsYear = "its_year",
+        /// The time of day the record is mostly played at.
+        TimeOfDay = "time_of_day",
+        /// The record was played on this day in an earlier year.
+        OnThisDay = "on_this_day",
+        /// The record's song that is played most.
+        PlayedMost = "played_most",
+        /// The record had not been played for over a year before today.
+        NotSince = "not_since",
+    }
 }
 
 /// One thing worth saying about what is playing, as Lean back sets it: a

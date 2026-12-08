@@ -279,13 +279,15 @@ pub(crate) fn scan_ended(job: &Job, clock: &Clock) -> String {
 
 /// How changes to a folder are noticed: "Watching", "Polling (no events)", "Offline".
 pub(crate) fn watch_state(folder: &WatchedFolder) -> String {
-    match folder.state {
+    match &folder.state {
         WatchState::Watching => "Watching".to_owned(),
         WatchState::Offline => "Offline".to_owned(),
         WatchState::Polling => match &folder.detail {
             Some(detail) => format!("Polling ({detail})"),
             None => "Polling".to_owned(),
         },
+        // From a newer hub: what it says of it, if anything.
+        WatchState::Unrecognized(_) => folder.detail.clone().unwrap_or_default(),
     }
 }
 
@@ -663,6 +665,12 @@ mod tests {
             ..folder.clone()
         };
         assert_eq!(watch_state(&offline), "Offline");
+        // A state from a newer hub decides nothing: what it says, or nothing.
+        let unknown = WatchedFolder {
+            state: WatchState::parse("dozing"),
+            ..polling.clone()
+        };
+        assert_eq!(watch_state(&unknown), "no events");
         assert_eq!(last_auto(&folder, &clock), None);
         let run = AutoRun {
             trigger: AutoTrigger::Change,

@@ -687,44 +687,36 @@ pub struct Section {
     pub shelf: Option<Shelf>,
 }
 
-/// The kinds of record an artist's discography is filed under, in the
-/// order it files them. See [`SortKey::Discography`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Shelf {
-    /// Albums, EPs among them, and every record whose kind is not known.
-    Albums,
-    /// Singles.
-    Singles,
-    /// Live recordings, of whatever kind.
-    Live,
-    /// Collections and rarities: compilations, remixes, demos and the
-    /// like.
-    Collections,
-    /// Records of others that the artist appears on: their name is on a
-    /// song and not on the record.
-    AppearsOn,
+open_enum! {
+    /// The kinds of record an artist's discography is filed under, in the
+    /// order it files them. See [`SortKey::Discography`].
+    #[derive(PartialOrd, Ord)]
+    pub enum Shelf {
+        /// Albums, EPs among them, and every record whose kind is not known.
+        Albums = "albums",
+        /// Singles.
+        Singles = "singles",
+        /// Live recordings, of whatever kind.
+        Live = "live",
+        /// Collections and rarities: compilations, remixes, demos and the
+        /// like.
+        Collections = "collections",
+        /// Records of others that the artist appears on: their name is on a
+        /// song and not on the record.
+        AppearsOn = "appears_on",
+    }
 }
 
 impl Shelf {
-    /// Every shelf, in the order a discography files them.
-    pub const ALL: &[Self] = &[
-        Self::Albums,
-        Self::Singles,
-        Self::Live,
-        Self::Collections,
-        Self::AppearsOn,
-    ];
-
     /// The shelf's name, as a section's label gives it.
-    pub const fn label(self) -> &'static str {
+    pub const fn label(&self) -> &'static str {
         match self {
             Self::Albums => "Albums",
             Self::Singles => "Singles",
             Self::Live => "Live",
             Self::Collections => "Collections and rarities",
             Self::AppearsOn => "Appears on",
+            Self::Unrecognized(_) => "Other records",
         }
     }
 }

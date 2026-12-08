@@ -178,10 +178,10 @@ impl DevicesPage {
             .plays
             .iter()
             .flat_map(|plays| &plays.deliveries)
-            .filter(|one| one.count > 0 && (scrobble_capable || !is_undated(one.delivery)))
+            .filter(|one| one.count > 0 && (scrobble_capable || !is_undated(&one.delivery)))
             .map(|one| {
-                let (_, status) = words::delivery(one.delivery);
-                said(status.into(), words::delivered(one.delivery, one.count)).flex_none()
+                let (_, status) = words::delivery(&one.delivery);
+                said(status.into(), words::delivered(&one.delivery, one.count)).flex_none()
             })
             .collect();
         if !counts.is_empty() {
@@ -253,14 +253,14 @@ impl DevicesPage {
                 .map(str::to_owned)
         });
         let at = words::play_when(play, clock);
-        let (delivery, status) = words::delivery(play.delivery);
+        let (delivery, status) = words::delivery(&play.delivery);
         let row = Row::new(title)
             .lead(self.thumbs.cover(play.image_id.map(Into::into)))
             .sub(under);
         // Only exceptions are said on a row: undated plays are normal on a
         // counter player, and accepted plays are counted above the list.
         let expected = play.delivery == DeviceDelivery::Accepted
-            || (!scrobble_capable && is_undated(play.delivery));
+            || (!scrobble_capable && is_undated(&play.delivery));
         let row = if expected {
             row
         } else {
@@ -282,8 +282,8 @@ impl DevicesPage {
 }
 
 /// Whether a play was withheld solely because the player writes undated counts.
-fn is_undated(delivery: DeviceDelivery) -> bool {
-    delivery
+fn is_undated(delivery: &DeviceDelivery) -> bool {
+    *delivery
         == DeviceDelivery::NotSent {
             why: DeviceNotSent::Undated,
         }
@@ -313,7 +313,7 @@ pub(super) fn warnings(
         .iter()
         .any(|one| one.reason == DeviceAttentionCode::LoggingOff);
     if logging_off && !said_so {
-        let (what, then) = words::attention(DeviceAttentionCode::LoggingOff);
+        let (what, then) = words::attention(&DeviceAttentionCode::LoggingOff);
         warnings.push((
             "logging_off",
             Status::Need,

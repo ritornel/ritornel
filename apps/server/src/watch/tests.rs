@@ -260,7 +260,7 @@ impl Rig {
     fn import(&mut self) -> usize {
         let asked = self.watch.take_imports();
         for (id, folder, trigger) in &asked {
-            let run = self.core.auto_import(folder, *trigger);
+            let run = self.core.auto_import(folder, trigger.clone());
             self.watch.imported(&folder.key(), *id, Some(run));
         }
         self.core.watching().unwrap().show(None, self.watch.shown());
@@ -540,6 +540,24 @@ fn hidden_files_and_other_folders_are_not_changes() {
     rig.at(T0 + 30 * SECOND);
     rig.look();
     assert_eq!(rig.jobs().len(), 2);
+}
+
+#[test]
+fn unknown_trigger_is_neither_kept_nor_read() {
+    let rig = Rig::new();
+    let before = rig.jobs().len();
+    let weekly = AutoTrigger::parse("weekly");
+    let queued = rig.core.auto_scan("music", rig.source, weekly, None);
+    assert!(matches!(queued, super::Rescan::Failed(_)));
+    assert_eq!(rig.jobs().len(), before);
+    let queued = rig
+        .core
+        .auto_scan("music", rig.source, AutoTrigger::Change, None);
+    assert!(matches!(queued, super::Rescan::Started(_)));
+    let mut job = rig.jobs().pop().unwrap();
+    assert!(super::auto_run(&job).is_some());
+    job.params_json = job.params_json.replace("\"change\"", "\"weekly\"");
+    assert!(super::auto_run(&job).is_none());
 }
 
 #[test]
@@ -847,7 +865,7 @@ fn a_picture_folder_with_a_music_roots_name_is_watched_beside_it() {
         .signal(Signal::Lost(vec![rig.music()], "dropped".to_owned()), now);
     rig.look();
     assert!(rig.fake.0.lock().unwrap().watched.is_empty());
-    let states: Vec<WatchState> = rig.watch.shown().iter().map(|s| s.state).collect();
+    let states: Vec<WatchState> = rig.watch.shown().iter().map(|s| s.state.clone()).collect();
     assert_eq!(states, [WatchState::Polling, WatchState::Polling]);
 }
 

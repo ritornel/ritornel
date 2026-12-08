@@ -48,11 +48,12 @@ fn render_play(play: &Play) -> String {
         Some(artist) => format!("{title} — {artist}"),
         None => title.to_owned(),
     };
-    let outcome = match play.outcome {
+    let outcome = match &play.outcome {
         PlayOutcome::Listened => "listened",
         PlayOutcome::Skipped => "skipped",
         PlayOutcome::Partial => "partial",
         PlayOutcome::Unknown => "unknown",
+        PlayOutcome::Unrecognized(word) => word,
     };
     let length = play.duration_ms.map_or_else(|| "?".to_owned(), clock);
     let counts = if play.excluded {
@@ -621,6 +622,22 @@ mod tests {
                 "{basis}"
             );
         }
+    }
+
+    #[test]
+    fn unknown_outcome_is_shown_as_it_came() {
+        let play: Play = serde_json::from_value(json!({
+            "playId": PlayId::from(Id::from_bytes([1; 16])),
+            "playedAtMs": 0, "localDate": "1970-01-01", "clockBasis": "hub_age",
+            "track": {"title": "Test track"}, "outcome": "abandoned", "counts": false,
+            "excluded": false, "captures": [],
+        }))
+        .unwrap();
+        assert!(
+            render_play(&play).contains("  abandoned "),
+            "{}",
+            render_play(&play)
+        );
     }
 
     #[tokio::test]

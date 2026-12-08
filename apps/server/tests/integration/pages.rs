@@ -139,7 +139,7 @@ impl Discography {
                     .sections
                     .get(at + 1)
                     .map_or(tiles.len(), |(_, next)| *next);
-                (*shelf, tiles[*start..end].to_vec())
+                (shelf.clone(), tiles[*start..end].to_vec())
             })
             .collect()
     }
@@ -159,6 +159,7 @@ async fn discography(client: &Client, predicate: Predicate) -> Discography {
         .map(|section| {
             let shelf = section
                 .shelf
+                .clone()
                 .expect("a discography's section names its shelf");
             assert_eq!(section.label, shelf.label());
             (shelf, section.index as usize)
@@ -194,7 +195,7 @@ async fn a_discography_files_every_kind_newest_first_and_the_records_they_appear
     )
     .await;
     let shelves = opened.shelves();
-    let order: Vec<Shelf> = shelves.iter().map(|(shelf, _)| *shelf).collect();
+    let order: Vec<Shelf> = shelves.iter().map(|(shelf, _)| shelf.clone()).collect();
     assert_eq!(order, Shelf::ALL);
     for (shelf, tiles) in &shelves {
         assert!(newest_first(tiles), "{shelf:?}: {tiles:?}");
@@ -259,7 +260,11 @@ async fn a_discography_files_every_kind_newest_first_and_the_records_they_appear
     .await;
     assert_eq!(theirs.total(), opened.total() - 3);
     assert_eq!(theirs.total(), calla.album_count);
-    let order: Vec<Shelf> = theirs.shelves().iter().map(|(shelf, _)| *shelf).collect();
+    let order: Vec<Shelf> = theirs
+        .shelves()
+        .iter()
+        .map(|(shelf, _)| shelf.clone())
+        .collect();
     assert_eq!(order, &Shelf::ALL[..4]);
 }
 
@@ -276,7 +281,10 @@ async fn records_of_no_known_kind_are_albums_and_those_with_no_year_come_last(vi
     .await;
     let shelves = opened.shelves();
     assert_eq!(
-        shelves.iter().map(|(shelf, _)| *shelf).collect::<Vec<_>>(),
+        shelves
+            .iter()
+            .map(|(shelf, _)| shelf.clone())
+            .collect::<Vec<_>>(),
         [Shelf::Albums, Shelf::AppearsOn]
     );
     let albums = &shelves[0].1;

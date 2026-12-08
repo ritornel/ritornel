@@ -94,12 +94,12 @@ fn recording(record: &HealthReport, lines: &mut Vec<(&str, String)>) {
     }
     for (n, problem) in record.problems.iter().enumerate() {
         lines.push((if n == 0 { "Record" } else { "" }, stopped(problem)));
-        lines.push(("", record::then(problem, WORDS)));
+        lines.extend(record::then(problem, WORDS).map(|then| ("", then)));
     }
     // What happened that no one can act on: told, and quieter.
     for (n, note) in record.notes.iter().enumerate() {
         lines.push((if n == 0 { "Note" } else { "" }, stopped(note)));
-        lines.push(("", record::then(note, WORDS)));
+        lines.extend(record::then(note, WORDS).map(|then| ("", then)));
     }
 }
 
@@ -196,9 +196,10 @@ fn watched(folder: &WatchedFolder) -> String {
             crate::lastfm::utc(since)
         ));
     }
-    let what = match folder.kind {
+    let what = match &folder.kind {
         WatchedKind::Music => "rescan",
         WatchedKind::Images => "import",
+        WatchedKind::Unrecognized(_) => "run",
     };
     match &folder.last_auto {
         Some(last) => line.push_str(&format!(
@@ -394,6 +395,7 @@ Backup failed     2025-11-22 17:01 UTC: the backup folder /Volumes/Backups/Ritor
             count,
             detail: detail.map(str::to_owned),
             dismissable,
+            failed: false,
         };
         assert_eq!(
             tail(HealthReport {
@@ -467,6 +469,7 @@ Note              1 scrobble may not have reached Last.fm, since 2025-11-21 17:0
                     count: 3,
                     detail: None,
                     dismissable: false,
+                    failed: true,
                 },
                 HealthProblem {
                     kind: HealthProblemKind::Unreadable,
@@ -474,6 +477,7 @@ Note              1 scrobble may not have reached Last.fm, since 2025-11-21 17:0
                     count: 1,
                     detail: Some("disk I/O error".to_owned()),
                     dismissable: false,
+                    failed: true,
                 },
             ],
             notes: vec![],

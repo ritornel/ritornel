@@ -56,30 +56,19 @@ pub struct OptionalSetting {
     pub set_by: SetBy,
 }
 
-/// Which network a server listens on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ListenNetwork {
-    /// This machine alone, on `127.0.0.1`.
-    Loopback,
-    /// The private network, for satellites to reach it: every interface,
-    /// taking connections only from private addresses.
-    Private,
-}
-
-impl ListenNetwork {
-    /// The network as it is written on the wire.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Loopback => "loopback",
-            Self::Private => "private",
-        }
+open_enum! {
+    /// Which network a server listens on.
+    pub enum ListenNetwork {
+        /// This machine alone, on `127.0.0.1`.
+        Loopback = "loopback",
+        /// The private network, for satellites to reach it: every interface,
+        /// taking connections only from private addresses.
+        Private = "private",
     }
 }
 
 /// Where a server is set to listen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ListenOn {

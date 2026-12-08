@@ -5,7 +5,7 @@ use ritornel_contract::{
     BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason, BackupStatus, ErrorCode,
     ErrorReason, Receipt, RpcError,
 };
-use ritornel_engine::{BackupFailed, BackupTaken, ServerStore};
+use ritornel_engine::{BackupFailed, BackupTaken, Error, ServerStore};
 use tracing::{info, warn};
 
 use super::{Core, Stores};
@@ -21,11 +21,16 @@ pub(crate) fn record_backup(
     failed: Option<&str>,
 ) {
     let kept = match (taken, failed) {
-        (Some(taken), _) => store.backup_taken(&BackupTaken {
-            at_ms: taken.at_ms,
-            path: taken.path.to_string_lossy().into_owned(),
-            reason: taken.reason.as_str().to_owned(),
-        }),
+        (Some(taken), _) => match taken.reason.known_str() {
+            Some(reason) => store.backup_taken(&BackupTaken {
+                at_ms: taken.at_ms,
+                path: taken.path.to_string_lossy().into_owned(),
+                reason: reason.to_owned(),
+            }),
+            None => Err(Error::Corrupt(
+                "a backup reason this server does not know is not kept",
+            )),
+        },
         (None, Some(message)) => store.backup_failed(&BackupFailed {
             at_ms,
             message: message.to_owned(),
@@ -35,6 +40,22 @@ pub(crate) fn record_backup(
     if let Err(error) = kept {
         warn!(%error, "what a backup did could not be recorded in server.db");
     }
+}
+
+/// The last backup taken, with its reason, and the last that failed.
+type Kept = (Option<(BackupTaken, BackupReason)>, Option<BackupFailed>);
+
+/// What `server.db` keeps of backups, refused if the last names a reason
+/// this server does not know, which it never keeps.
+fn kept_backups(store: &ServerStore) -> Result<Kept, Error> {
+    let (last, failed) = store.backups()?;
+    let last = last.map(|taken| match BackupReason::parse(&taken.reason) {
+        reason if reason.is_known() => Ok((taken, reason)),
+        _ => Err(Error::Corrupt(
+            "a kept backup reason is one this server does not know",
+        )),
+    });
+    Ok((last.transpose()?, failed))
 }
 
 impl Core {
@@ -53,17 +74,17 @@ impl Core {
     /// omitted when `show_paths` is false (caller lacks `folders:manage`).
     pub(super) fn backup_status(&self, stores: &Stores, show_paths: bool) -> BackupStatus {
         let place = self.backup_place(show_paths);
-        let (last, failed) = stores.server().backups().unwrap_or_else(|error| {
+        let (last, failed) = kept_backups(stores.server()).unwrap_or_else(|error| {
             warn!(%error, "what backups did could not be read from server.db");
             (None, None)
         });
         BackupStatus {
             place,
-            last: last.map(|taken| BackupMade {
+            last: last.map(|(taken, reason)| BackupMade {
                 made_at_ms: taken.at_ms,
                 present: std::path::Path::new(&taken.path).is_dir(),
                 path: show_paths.then_some(taken.path),
-                reason: BackupReason::from_wire(&taken.reason).unwrap_or(BackupReason::OnDemand),
+                reason,
             }),
             failed: failed.map(|failed| BackupFailure {
                 failed_at_ms: failed.at_ms,
@@ -147,7 +168,7 @@ fn refused(error: &BackupError) -> RpcError {
         BackupError::Unclear { .. } => (ErrorCode::Unavailable, ErrorReason::BackupPlaceUnclear),
         BackupError::Busy => (ErrorCode::Unavailable, ErrorReason::BackupRunning),
         BackupError::Settling => (ErrorCode::Unavailable, ErrorReason::LibrarySettling),
-        BackupError::Io { .. } | BackupError::Copy(..) => {
+        BackupError::Io { .. } | BackupError::Copy(..) | BackupError::UnknownReason(_) => {
             (ErrorCode::Unavailable, ErrorReason::BackupFailed)
         }
     };
@@ -204,5 +225,30 @@ mod tests {
         assert_eq!(err.data, RpcError::new(ErrorCode::Unavailable, "").data);
         let (_, failed) = store.backups().unwrap();
         assert!(failed.is_some());
+    }
+
+    #[test]
+    fn unknown_backup_reason_is_neither_kept_nor_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ServerStore::open(
+            &dir.path().join("server.db"),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        let taken = Taken {
+            path: "/srv/backups/weekly".into(),
+            at_ms: 1_000,
+            reason: BackupReason::parse("weekly"),
+        };
+        record_backup(&store, 1_000, Some(&taken), None);
+        assert_eq!(store.backups().unwrap(), (None, None));
+        let kept = BackupTaken {
+            at_ms: 1_000,
+            path: "/srv/backups/weekly".to_owned(),
+            reason: "weekly".to_owned(),
+        };
+        store.backup_taken(&kept).unwrap();
+        assert!(matches!(kept_backups(&store), Err(Error::Corrupt(_))));
     }
 }

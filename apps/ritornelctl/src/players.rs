@@ -44,10 +44,11 @@ fn render(list: &PlayersList) -> String {
         .iter()
         .zip(&list.players)
         .map(|(name, player)| {
-            let kind = match player.kind {
+            let kind = match &player.kind {
                 PlayerKind::Server if player.is_local => "this server",
                 PlayerKind::Server => "server",
                 PlayerKind::External => "external",
+                PlayerKind::Unrecognized(word) => word,
             };
             format!("{name:<width$}  {kind:<11}  {}\n", doing(player))
         })
@@ -150,6 +151,19 @@ mod tests {
 
     fn external() -> PlayerInfo {
         player("Living Room", PlayerKind::External)
+    }
+
+    #[test]
+    fn unknown_kind_is_shown_as_it_came_and_never_in_use() {
+        let radio = PlayerInfo {
+            external_source: Some("FM".to_owned()),
+            ..player("Radio", PlayerKind::parse("radio"))
+        };
+        assert_eq!(in_use_by(&radio), None);
+        let said = render(&PlayersList {
+            players: vec![radio],
+        });
+        assert!(said.starts_with("Radio  radio"), "{said}");
     }
 
     #[test]

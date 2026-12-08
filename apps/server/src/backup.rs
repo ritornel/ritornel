@@ -192,6 +192,8 @@ pub(crate) enum BackupError {
     },
     /// A database could not be copied.
     Copy(&'static str, ritornel_engine::Error),
+    /// A reason this server does not know, which no backup is written for.
+    UnknownReason(String),
 }
 
 impl fmt::Display for BackupError {
@@ -243,6 +245,7 @@ impl fmt::Display for BackupError {
                 source,
             } => write!(f, "cannot {doing} {}: {source}", path.display()),
             Self::Copy(file, error) => write!(f, "cannot copy {file}: {error}"),
+            Self::UnknownReason(word) => write!(f, "no backup is written for the reason {word}"),
         }
     }
 }
@@ -330,7 +333,7 @@ impl Backups {
             let _both = self.both.write().unwrap_or_else(PoisonError::into_inner);
             to_place(dir, place, at_ms, reason, about)?
         };
-        if reason == BackupReason::OnDemand
+        if taken.reason == BackupReason::OnDemand
             && let Err(error) = prune(place, dir.root(), held, DEFAULT_KEEP, Some(&taken.path))
         {
             warn!(%error, "could not prune older backups");
@@ -803,7 +806,7 @@ fn snapshot_before(
     let reason = BackupReason::BeforeMigration;
     let mut failed = None;
     if let Some(place) = place {
-        match to_place(dir, place, at_ms, reason, about) {
+        match to_place(dir, place, at_ms, reason.clone(), about) {
             Ok((taken, _)) => {
                 info!(path = %taken.path.display(), "backed up before migrating");
                 return Ok((taken, None));
@@ -957,13 +960,16 @@ fn write(
     if !place.is_dir() {
         return Err(BackupError::Missing(place.to_owned()));
     }
-    let suffix = match reason {
+    // Only a reason this server knows is written, in the name and the
+    // manifest, as it is read back.
+    let suffix = match &reason {
         BackupReason::OnDemand => "",
         BackupReason::BeforeMigration => "-before-migration",
+        BackupReason::Unrecognized(word) => return Err(BackupError::UnknownReason(word.clone())),
     };
     let (name, partial) =
         reserve_named(place, &format!("ritornel-backup-{}{suffix}", stamp(at_ms)))?;
-    let about = fill(dir, &partial, at_ms, reason, about).inspect_err(|_| {
+    let about = fill(dir, &partial, at_ms, &reason, about).inspect_err(|_| {
         // What was written of it is no backup.
         let _ = std::fs::remove_dir_all(&partial);
     })?;
@@ -1047,7 +1053,7 @@ fn fill(
     dir: &DataDir,
     into: &Path,
     at_ms: i64,
-    reason: BackupReason,
+    reason: &BackupReason,
     mut about: About,
 ) -> Result<About, BackupError> {
     let mut files = Vec::new();
@@ -1058,7 +1064,7 @@ fn fill(
         ("server.db", dir.server_db()),
         ("library.db", dir.library_db()),
     ] {
-        if reason == BackupReason::OnDemand && name == "library.db" && about.library_id.is_none() {
+        if *reason == BackupReason::OnDemand && name == "library.db" && about.library_id.is_none() {
             continue;
         }
         // A server that holds no library has an empty file, or none. A
@@ -1076,7 +1082,7 @@ fn fill(
         let copy = into.join(name);
         let copy_err = |error| BackupError::Copy(name, error);
         let bad_copy = |msg| copy_err(ritornel_engine::Error::Invalid(msg));
-        if reason == BackupReason::OnDemand {
+        if *reason == BackupReason::OnDemand {
             if name == "library.db" {
                 // Put back, it holds plays Last.fm may have taken since.
                 let OnlineLibraryBackup::Copied(h, ds, nv) =
@@ -1181,7 +1187,7 @@ fn fill(
         "library": about.library_schema,
         "derivedSchema": derived_schema,
         "normalizer": snapshot_normalizer,
-        "producer": (reason == BackupReason::OnDemand && about.library_schema.is_some()).then(|| {
+        "producer": (*reason == BackupReason::OnDemand && about.library_schema.is_some()).then(|| {
             serde_json::json!({
                 "catalog": ritornel_engine::CATALOG_VERSION,
                 "resolver": ritornel_engine::RESOLVER_VERSION,
@@ -1658,6 +1664,18 @@ mod tests {
             [Preparing::Backup, Preparing::Migration]
         );
         assert_eq!(finished(&dir.backups()).len(), 1);
+    }
+
+    #[test]
+    fn unknown_reason_writes_no_backup() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let place = scratch.path().join("elsewhere");
+        std::fs::create_dir(&place).unwrap();
+        let weekly = BackupReason::parse("weekly");
+        let taken = Backups::new(Some(place.clone())).take(&dir, AT, weekly, About::default());
+        assert!(matches!(taken, Err(BackupError::UnknownReason(word)) if word == "weekly"));
+        assert!(finished(&place).is_empty());
     }
 
     #[test]

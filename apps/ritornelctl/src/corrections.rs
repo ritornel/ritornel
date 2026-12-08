@@ -589,7 +589,7 @@ fn render_answer(got: &AnswerGot) -> String {
                 .iter()
                 .filter(|layout| layout.disc_id == reply.disc_id)
                 .map(|layout| {
-                    let ways: Vec<&str> = layout.methods.iter().map(|way| method(*way)).collect();
+                    let ways: Vec<&str> = layout.methods.iter().map(method).collect();
                     format!("{} ({})", layout.folder, ways.join(", "))
                 })
                 .collect();
@@ -617,7 +617,7 @@ fn render_answer(got: &AnswerGot) -> String {
 }
 
 fn answer_line(answer: &Answer) -> String {
-    let said = match answer.verb {
+    let said = match &answer.verb {
         AnswerVerb::Confirm => match &answer.mb_release_id {
             Some(release) => format!(
                 "yes: edition {} (release {release}), {}",
@@ -650,6 +650,7 @@ fn answer_line(answer: &Answer) -> String {
                 .map(|id| id.to_string())
                 .unwrap_or_default()
         ),
+        AnswerVerb::Unrecognized(word) => word.clone(),
     };
     let undone = answer
         .undone_by_decision_id
@@ -740,7 +741,7 @@ fn render_proposal(proposal: &Proposal) -> String {
         proposal.fingerprint
     );
     for evidence in &proposal.rests_on {
-        let methods: Vec<&str> = evidence.methods.iter().copied().map(method).collect();
+        let methods: Vec<&str> = evidence.methods.iter().map(method).collect();
         text.push_str(&format!(
             "  disc {}, from {}; MusicBrainz names {}\n",
             evidence.disc_id,
@@ -850,13 +851,14 @@ fn render_preview(shown: &PreviewShown) -> String {
     text
 }
 
-fn method(method: LayoutMethod) -> &'static str {
+fn method(method: &LayoutMethod) -> &str {
     match method {
         LayoutMethod::Log => "rip log",
         LayoutMethod::Cue => "CUE sheet",
         LayoutMethod::RenamedCue => "CUE sheet of renamed files",
         LayoutMethod::AccurateRip => "lengths and AccurateRip ID",
         LayoutMethod::Cddb => "lengths and CDDB ID",
+        LayoutMethod::Unrecognized(word) => word,
     }
 }
 
@@ -866,7 +868,7 @@ fn disc(disc: &Disc) -> String {
     } else {
         format!("{}/{}", disc.root, disc.folder)
     };
-    let methods: Vec<&str> = disc.methods.iter().copied().map(method).collect();
+    let methods: Vec<&str> = disc.methods.iter().map(method).collect();
     let tracks = if disc.tracks == 1 {
         "1 track".to_owned()
     } else {
@@ -915,6 +917,21 @@ mod tests {
     use ritornel_client::contract::DiscFile;
 
     use super::*;
+
+    #[test]
+    fn unknown_verb_and_method_are_shown_as_they_came() {
+        let answer: Answer = serde_json::from_value(serde_json::json!({
+            "decisionId": DecisionId::from(ritornel_client::contract::Id::from_bytes([1; 16])),
+            "verb": "maybe", "files": 1, "answeredAtMs": 0,
+        }))
+        .unwrap();
+        assert!(
+            answer_line(&answer).ends_with("  maybe\n"),
+            "{}",
+            answer_line(&answer)
+        );
+        assert_eq!(method(&LayoutMethod::parse("hdcd")), "hdcd");
+    }
 
     #[test]
     fn a_disc_is_shown_with_how_it_was_found_and_its_files() {

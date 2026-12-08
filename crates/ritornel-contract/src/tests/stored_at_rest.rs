@@ -25,12 +25,16 @@ use crate::{
     DeviceFormat, DeviceHow, DeviceLogClock, DeviceLogging, DeviceLossyTarget, Format,
     HandoffResult, HistoryRebuilt, ImagesImported, ImportReport, JobState, LibraryCreated,
     LibrarySettingsSet, ListKind, LookupDone, Permission, PlaybackChanged, PlaybackMoveParams,
-    Predicate, Query, RatingSet, Receipt, ScanSummary, SourceAdded, SpotifyStream, SyncSummary,
-    TokenRole, TranscodeOutcome,
+    Predicate, Query, RatingSet, Receipt, ScanSummary, SourceAdded, SpotifyStream,
+    SyncActionErrorCode, SyncActionReason, SyncRunErrorCode, SyncStepName, SyncSummary, TokenRole,
+    TranscodeOutcome,
 };
 
-/// The digest [`digest`] makes of [`STORED_AT_REST`].
-const EXPECTED_DIGEST: &str = "d2f6203894b5e57f9d20c2a03e521a723dcaa05a68fb1a4ba659e48ad19aab07";
+/// The digest [`digest`] makes of [`STORED_AT_REST`]. Opening the word
+/// lists kept here changed none of their words: a server keeps and reads
+/// back only the words it knows, refusing any other where it writes or
+/// reads one, so nothing on disk is affected.
+const EXPECTED_DIGEST: &str = "03bf3c25806c3a67da254937dc90444d21dd55dd4cf6b73b20a6c54ef3cee738";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
@@ -83,6 +87,10 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     SourceAdded => "a stored command result",
     SpotifyStream => "a staged import run's files in the data directory, and \
         `history_observation.record` in library.db once applied",
+    SyncActionErrorCode => "`sync_action.error_code` in library.db",
+    SyncActionReason => "`sync_action.reason` in library.db",
+    SyncRunErrorCode => "`sync_run.error_code` in library.db",
+    SyncStepName => "`sync_run.last_step` in library.db",
     SyncSummary => "`job.checkpoint_json` of a Last.fm sync in server.db",
     TokenRole => "`session.role` in server.db",
     TranscodeOutcome => "`job.checkpoint_json` of an encode job in server.db",
@@ -151,10 +159,11 @@ fn backup_reason_is_kept_as_it_is_spelled() {
         // A new reason fails to build here until it is spelled above.
         match reason {
             BackupReason::OnDemand | BackupReason::BeforeMigration => {}
+            BackupReason::Unrecognized(_) => unreachable!(),
         }
-        assert_eq!(reason.as_str(), kept);
-        assert_eq!(serde_json::to_value(reason).unwrap(), json!(kept));
-        assert_eq!(BackupReason::from_wire(kept), Some(reason));
+        assert_eq!(reason.known_str(), Some(kept));
+        assert_eq!(serde_json::to_value(&reason).unwrap(), json!(kept));
+        assert_eq!(BackupReason::parse(kept), reason);
     }
 }
 

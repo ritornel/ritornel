@@ -247,7 +247,8 @@ pub(super) fn project(
                     rev,
                 ))?;
                 if listed {
-                    let shelf_kind = discography::shelf(primary, &grp.secondary_types, true) as i64;
+                    let shelf_kind =
+                        discography::rank(&discography::shelf(primary, &grp.secondary_types, true));
                     let appears = expanded
                         .then(|| rel_track_artists.get(&member.id))
                         .flatten()

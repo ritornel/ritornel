@@ -848,7 +848,7 @@ export type AnswerParams = {
 /**
  * What an answer said.
  */
-export type AnswerVerb = "confirm" | "decline" | "stop_asking" | "keep_apart" | "undo";
+export type AnswerVerb = "confirm" | "decline" | "stop_asking" | "keep_apart" | "undo" | (string & {});
 
 /**
  * One answer a command wrote.
@@ -1236,7 +1236,7 @@ export type AutoRun = {
 /**
  * What starts a rescan or an import on its own.
  */
-export type AutoTrigger = "change" | "lost" | "returned" | "start" | "timer";
+export type AutoTrigger = "change" | "lost" | "returned" | "start" | "timer" | (string & {});
 
 /**
  * When a hub keeps its machine from sleeping for its linked servers: a
@@ -1334,7 +1334,7 @@ export type BackupParams = {
 /**
  * Why a backup was taken.
  */
-export type BackupReason = "on_demand" | "before_migration";
+export type BackupReason = "on_demand" | "before_migration" | (string & {});
 
 /**
  * Where a server writes its backups, and the last it wrote. A backup is a
@@ -1928,7 +1928,7 @@ export type DeviceAttention = {
 /**
  * Why a device asks for attention, or why a plan is not ready yet.
  */
-export type DeviceAttentionCode = "does_not_fit" | "conflict" | "many_changes" | "paths_blocked" | "record_behind" | "storage_changed" | "another_devices" | "ask_to_sync" | "connect" | "root_unbound" | "unsupported_driver" | "replay_gain_unread" | "log_too_long" | "sync_failed" | "sync_failed_in_part" | "sync_cut_off" | "read_failed" | "bad_rule" | "logging_off";
+export type DeviceAttentionCode = "does_not_fit" | "conflict" | "many_changes" | "paths_blocked" | "record_behind" | "storage_changed" | "another_devices" | "ask_to_sync" | "connect" | "root_unbound" | "unsupported_driver" | "replay_gain_unread" | "log_too_long" | "sync_failed" | "sync_failed_in_part" | "sync_cut_off" | "read_failed" | "bad_rule" | "logging_off" | (string & {});
 
 /**
  * Whether a device asks for anything.
@@ -2015,7 +2015,7 @@ export type DeviceCapabilities = {
 /**
  * What of a device changed.
  */
-export type DeviceChange = "state" | "settings" | "plan" | "actions" | "music" | "plays";
+export type DeviceChange = "state" | "settings" | "plan" | "actions" | "music" | "plays" | (string & {});
 
 /**
  * What is done about a conflict.
@@ -2373,7 +2373,7 @@ export type DeviceFacts = {
 /**
  * The kind of software a device is synced through.
  */
-export type DeviceFamily = "folder" | "rockbox" | "zune";
+export type DeviceFamily = "folder" | "rockbox" | "zune" | (string & {});
 
 /**
  * The figures of a plan.
@@ -2627,7 +2627,7 @@ export type DeviceLossyTarget = { "type": "mp3",
 /**
  * How a device is connected, where that changes what it is good for.
  */
-export type DeviceMode = "rockbox_usb" | "disk_mode" | "mtpz";
+export type DeviceMode = "rockbox_usb" | "disk_mode" | "mtpz" | (string & {});
 
 /**
  * The result of `devices.music`.
@@ -2788,7 +2788,7 @@ export type DeviceMusicTrackRow = {
 /**
  * Why a play read from a device is not sent.
  */
-export type DeviceNotSent = "too_old" | "undated" | "clock_wrong" | "scrobbling_off" | "unmatched";
+export type DeviceNotSent = "too_old" | "undated" | "clock_wrong" | "scrobbling_off" | "unmatched" | (string & {});
 
 /**
  * What happens when a removable device is attached.
@@ -2963,7 +2963,7 @@ export type DeviceProbe = {
 /**
  * An informational note a device or its hub reported during a probe.
  */
-export type DeviceProbeNote = "database_manual" | "sidecars_present";
+export type DeviceProbeNote = "database_manual" | "sidecars_present" | (string & {});
 
 /**
  * What keeps a device that is there from being reached.
@@ -2978,7 +2978,7 @@ export type DeviceProblem = {
 /**
  * Why a device that is there cannot be reached.
  */
-export type DeviceProblemReason = "root_unbound" | "unsupported_driver";
+export type DeviceProblemReason = "root_unbound" | "unsupported_driver" | (string & {});
 
 /**
  * What a folder is for, which sets what it starts with.
@@ -3158,7 +3158,7 @@ export type DeviceSpace = {
 /**
  * How fast a device's connection is.
  */
-export type DeviceSpeed = "full" | "high" | "super";
+export type DeviceSpeed = "full" | "high" | "super" | (string & {});
 
 /**
  * What starting `devices.sync` allows and requires right now.
@@ -3802,7 +3802,7 @@ export type Fact = {
  * What a fact Lean back shows is about, so that a client can tell them
  * apart.
  */
-export type FactKind = "recording_plays" | "first_heard" | "its_year" | "time_of_day" | "on_this_day" | "played_most" | "not_since";
+export type FactKind = "recording_plays" | "first_heard" | "its_year" | "time_of_day" | "on_this_day" | "played_most" | "not_since" | (string & {});
 
 /**
  * A file as the owner judges it: where it is and what its tags say.
@@ -4040,12 +4040,18 @@ export type HealthProblem = { kind: HealthProblemKind,
    * end when what is wrong is put right.
    */
   dismissable: boolean,
+  /**
+   * Whether something failed, said as a failure; otherwise it asks for
+   * attention. A client reads this, not `kind`, to tell the two apart.
+   * Never set on a note.
+   */
+  failed: boolean,
 };
 
 /**
  * What a warning or a note is about.
  */
-export type HealthProblemKind = "capture_unsaved" | "captures_undelivered" | "scrobbles_unknown" | "scrobbles_withdrawn" | "scrobbles_refused" | "sign_in_needed" | "import_failed" | "unreadable";
+export type HealthProblemKind = "capture_unsaved" | "captures_undelivered" | "scrobbles_unknown" | "scrobbles_withdrawn" | "scrobbles_refused" | "sign_in_needed" | "import_failed" | "unreadable" | (string & {});
 
 /**
  * Whether the listening record is advancing: each listen saved and taken
@@ -4727,7 +4733,7 @@ export type ImportImagesParams = {
 /**
  * What stands in the way of applying a run, and what to do about it.
  */
-export type ImportProblem = "no_time_zone";
+export type ImportProblem = "no_time_zone" | (string & {});
 
 /**
  * What a dry run found: what the run holds, and what applying it would
@@ -6151,13 +6157,13 @@ export type LastfmSyncStarted = {
 /**
  * How a disc's layout was found.
  */
-export type LayoutMethod = "log" | "cue" | "renamed_cue" | "accuraterip" | "cddb";
+export type LayoutMethod = "log" | "cue" | "renamed_cue" | "accuraterip" | "cddb" | (string & {});
 
 /**
  * What kind of change a library write made, for a client deciding what to
  * read again.
  */
-export type LibraryChange = "membership" | "metadata" | "stats" | "ratings";
+export type LibraryChange = "membership" | "metadata" | "stats" | "ratings" | (string & {});
 
 /**
  * The params of `library.create`.
@@ -6947,7 +6953,7 @@ export type ListSupport = {
 /**
  * Which network a server listens on.
  */
-export type ListenNetwork = "loopback" | "private";
+export type ListenNetwork = "loopback" | "private" | (string & {});
 
 /**
  * Where a server is set to listen.
@@ -7739,7 +7745,7 @@ export type PlayCursor = {
 /**
  * What became of a play.
  */
-export type PlayOutcome = "listened" | "skipped" | "partial" | "unknown";
+export type PlayOutcome = "listened" | "skipped" | "partial" | "unknown" | (string & {});
 
 /**
  * The result of `ops.play`.
@@ -8328,7 +8334,7 @@ export type PlayerInfo = {
 /**
  * What drives a player. It does not depend on which server is asked.
  */
-export type PlayerKind = "server" | "external";
+export type PlayerKind = "server" | "external" | (string & {});
 
 /**
  * The params of `player.loadTracks`: hub-resolved tracks sent by the hub to
@@ -10140,7 +10146,7 @@ export type Setting<T> = {
  * The kinds of record an artist's discography is filed under, in the
  * order it files them. See [`SortKey::Discography`].
  */
-export type Shelf = "albums" | "singles" | "live" | "collections" | "appears_on";
+export type Shelf = "albums" | "singles" | "live" | "collections" | "appears_on" | (string & {});
 
 /**
  * The params of `lastfm.signInFinish`.
@@ -10537,7 +10543,7 @@ export type StreamLayer = {
 /**
  * A rule that joins a scrobble to a stream.
  */
-export type StreamTier = "start" | "during" | "renamed";
+export type StreamTier = "start" | "during" | "renamed" | (string & {});
 
 /**
  * The result of `events.subscribe` and `events.unsubscribe`.
@@ -10576,7 +10582,7 @@ export type SyncActionError = {
 /**
  * Why an action failed or was skipped during a run.
  */
-export type SyncActionErrorCode = "undecided" | "blocked" | "skip_retags" | "no_space" | "path_taken" | "changed_on_device" | "master_gone" | "master_unavailable" | "no_encoder" | "cover_unavailable" | "prepare_failed" | "read_failed" | "write_failed" | "digest_mismatch" | "stopped" | "cut_off" | "not_authorized" | "no_track" | "epoch_ended";
+export type SyncActionErrorCode = "undecided" | "blocked" | "skip_retags" | "no_space" | "path_taken" | "changed_on_device" | "master_gone" | "master_unavailable" | "no_encoder" | "cover_unavailable" | "prepare_failed" | "read_failed" | "write_failed" | "digest_mismatch" | "stopped" | "cut_off" | "not_authorized" | "no_track" | "epoch_ended" | (string & {});
 
 /**
  * What an action does.
@@ -10586,7 +10592,7 @@ export type SyncActionKind = "add" | "replace" | "retag" | "remove" | "conflict"
 /**
  * Why an action is there.
  */
-export type SyncActionReason = "rule" | "tags" | "cover" | "audio" | "format" | "not_wanted" | "changed_on_device" | "master_gone" | "path_taken" | "no_master" | "no_format" | "master_unavailable";
+export type SyncActionReason = "rule" | "tags" | "cover" | "audio" | "format" | "not_wanted" | "changed_on_device" | "master_gone" | "path_taken" | "no_master" | "no_format" | "master_unavailable" | (string & {});
 
 /**
  * Where an action is.
@@ -10878,7 +10884,7 @@ export type SyncRunError = {
 /**
  * Why a run failed, was cut off, or did not start.
  */
-export type SyncRunErrorCode = "cut_off" | "plan_stale" | "log_too_long" | "begin_again" | "does_not_fit" | "bad_rule" | "replay_gain_unread" | "never_read" | "forgotten" | "read_failed" | "device" | "not_authorized" | "write_failed" | "engine";
+export type SyncRunErrorCode = "cut_off" | "plan_stale" | "log_too_long" | "begin_again" | "does_not_fit" | "bad_rule" | "replay_gain_unread" | "never_read" | "forgotten" | "read_failed" | "device" | "not_authorized" | "write_failed" | "engine" | (string & {});
 
 /**
  * Whether a run goes on.
@@ -10902,7 +10908,7 @@ export type SyncStep = {
 /**
  * One step of a run.
  */
-export type SyncStepName = "read" | "plan" | "begin_again" | "copy" | "finish";
+export type SyncStepName = "read" | "plan" | "begin_again" | "copy" | "finish" | (string & {});
 
 /**
  * Where a step of a run is.
@@ -11521,7 +11527,7 @@ export type TracksLocateParams = {
 /**
  * Why no copy of an appearance can be sent.
  */
-export type TranscodeBlocked = "no_source" | "no_format" | "no_encoder";
+export type TranscodeBlocked = "no_source" | "no_format" | "no_encoder" | (string & {});
 
 /**
  * What came of one appearance of a batch.
@@ -11668,7 +11674,7 @@ export type Versions = {
 /**
  * How changes to a watched folder are noticed.
  */
-export type WatchState = "watching" | "polling" | "offline";
+export type WatchState = "watching" | "polling" | "offline" | (string & {});
 
 /**
  * How a hub notices changes to its folders: it watches them, rescans a
@@ -11730,7 +11736,7 @@ export type WatchedFolder = {
 /**
  * What a watched folder holds.
  */
-export type WatchedKind = "music" | "images";
+export type WatchedKind = "music" | "images" | (string & {});
 
 /**
  * The params of `sources.setWatching`.

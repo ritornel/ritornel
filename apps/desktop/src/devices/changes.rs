@@ -368,7 +368,7 @@ impl DevicesPage {
             group.tracks,
             group.album_tracks,
         );
-        let (pill, tone) = rows::kind_pill(group.kind, group.reason);
+        let (pill, tone) = rows::kind_pill(group.kind, group.reason.as_ref());
         let id = group.group_key.clone();
         let label = title.clone();
         let row = Row::new(title)
@@ -379,7 +379,11 @@ impl DevicesPage {
             Some(size) => row.size(size),
             None => row,
         };
-        let why = group.reason.and_then(words::reason).unwrap_or_default();
+        let why = group
+            .reason
+            .as_ref()
+            .and_then(words::reason)
+            .unwrap_or_default();
         let row = match run.then(|| group_state(group.state)).flatten() {
             Some(state) => row.about_with(state),
             None => row.about(why),
@@ -441,9 +445,9 @@ impl DevicesPage {
             track.to.as_ref(),
             track.how,
         ));
-        about.extend(words::reason(track.reason).map(str::to_owned));
+        about.extend(words::reason(&track.reason).map(str::to_owned));
         let title = track.title.clone().unwrap_or_else(|| "Untitled".to_owned());
-        let (pill, tone) = rows::kind_pill(Some(track.kind), Some(track.reason));
+        let (pill, tone) = rows::kind_pill(Some(track.kind), Some(&track.reason));
         let row = match within {
             Some(mixed) => {
                 let row = Row::nested(title);
@@ -465,7 +469,7 @@ impl DevicesPage {
         let mut whole = div().flex().flex_col().child(row.draw());
         // Why it was not done, in full, under it.
         if let Some(error) = &track.error {
-            let why = words::error(error.code);
+            let why = words::error(&error.code);
             let status = words::action_status(track.state);
             whole = whole.child(
                 rows::under()
@@ -500,40 +504,13 @@ impl DevicesPage {
     }
 }
 
-/// The wire name of an action error code, to detect details that merely repeat
-/// the code without allocating per draw.
-fn error_code_id(code: SyncActionErrorCode) -> &'static str {
-    use SyncActionErrorCode as Code;
-    match code {
-        Code::Undecided => "undecided",
-        Code::Blocked => "blocked",
-        Code::SkipRetags => "skip_retags",
-        Code::NoSpace => "no_space",
-        Code::PathTaken => "path_taken",
-        Code::ChangedOnDevice => "changed_on_device",
-        Code::MasterGone => "master_gone",
-        Code::MasterUnavailable => "master_unavailable",
-        Code::NoEncoder => "no_encoder",
-        Code::CoverUnavailable => "cover_unavailable",
-        Code::PrepareFailed => "prepare_failed",
-        Code::ReadFailed => "read_failed",
-        Code::WriteFailed => "write_failed",
-        Code::DigestMismatch => "digest_mismatch",
-        Code::Stopped => "stopped",
-        Code::CutOff => "cut_off",
-        Code::NotAuthorized => "not_authorized",
-        Code::NoTrack => "no_track",
-        Code::EpochEnded => "epoch_ended",
-    }
-}
-
 /// What the server said of why an action was not done, where that says more
 /// than its code does. Of a file that changed on the device it is the file's
 /// signature, which says nothing to a person.
 pub(super) fn error_detail(error: &SyncActionError) -> Option<&str> {
     let detail = error.detail.trim();
     let said = !detail.is_empty()
-        && detail != error_code_id(error.code)
+        && detail != error.code.as_str()
         && error.code != SyncActionErrorCode::ChangedOnDevice;
     said.then_some(detail)
 }
@@ -680,8 +657,7 @@ pub(super) fn notes(detail: &DeviceDetail) -> Vec<String> {
         .probe
         .iter()
         .flat_map(|probe| &probe.notes)
-        .copied()
-        .map(words::note)
+        .filter_map(words::note)
         .map(str::to_owned)
         .collect();
     let large = detail

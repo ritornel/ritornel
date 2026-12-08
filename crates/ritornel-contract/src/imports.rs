@@ -252,21 +252,21 @@ pub struct ImportRun {
     pub applied: Option<AppliedRun>,
 }
 
-/// A rule that joins a scrobble to a stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum StreamTier {
-    /// The same names, stamped within ten seconds of the stream's start.
-    Start,
-    /// The same names, stamped while the stream played.
-    During,
-    /// The artist or the title renamed, stamped as in `start`.
-    Renamed,
+open_enum! {
+    /// A rule that joins a scrobble to a stream.
+    #[derive(PartialOrd, Ord)]
+    pub enum StreamTier {
+        /// The same names, stamped within ten seconds of the stream's start.
+        Start = "start",
+        /// The same names, stamped while the stream played.
+        During = "during",
+        /// The artist or the title renamed, stamped as in `start`.
+        Renamed = "renamed",
+    }
 }
 
 /// What a tier joins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TierJoins {
@@ -345,15 +345,14 @@ pub struct JoinSample {
     pub played_ms: i64,
 }
 
-/// What stands in the way of applying a run, and what to do about it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ImportProblem {
-    /// Streams fall where no time zone covers: they would have no local
-    /// date.
-    /// Say where the listener was then (`history.setTimeZones`).
-    NoTimeZone,
+open_enum! {
+    /// What stands in the way of applying a run, and what to do about it.
+    pub enum ImportProblem {
+        /// Streams fall where no time zone covers: they would have no local
+        /// date.
+        /// Say where the listener was then (`history.setTimeZones`).
+        NoTimeZone = "no_time_zone",
+    }
 }
 
 /// What a dry run found: what the run holds, and what applying it would

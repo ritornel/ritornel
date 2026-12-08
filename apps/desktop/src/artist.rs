@@ -49,7 +49,7 @@ use crate::tracks::Tracks;
 use crate::wall::{TileRow, viewport_of};
 use crate::words::artist::{
     CARD, FIRST_CARD, HISTORY_ACROSS, HISTORY_GAP, SHELF_GAP, artist_facts, has_history,
-    history_beside, history_column, shelf_heading, song_columns,
+    history_beside, history_column, song_columns,
 };
 use crate::words::{pictured, plural, said};
 
@@ -105,6 +105,14 @@ fn filter(predicate: Predicate) -> Option<Filter> {
     })
 }
 
+/// Whether a library event may change what the page lists: all but plays
+/// and ratings, so a change this app does not know among them.
+fn catalog_changed(changed: &[LibraryChange]) -> bool {
+    let catalog =
+        |change: &LibraryChange| !matches!(change, LibraryChange::Stats | LibraryChange::Ratings);
+    changed.is_empty() || changed.iter().any(catalog)
+}
+
 /// Albums into shelves, by the sections that say where each begins.
 fn shelve(albums: &[AlbumTile], sections: &[Section]) -> Vec<(Shelf, Vec<AlbumTile>)> {
     let mut shelves = Vec::new();
@@ -117,7 +125,7 @@ fn shelve(albums: &[AlbumTile], sections: &[Section]) -> Vec<(Shelf, Vec<AlbumTi
             .get(start..end.min(albums.len()))
             .unwrap_or_default()
             .to_vec();
-        if let Some(shelf) = section.shelf
+        if let Some(shelf) = section.shelf.clone()
             && !records.is_empty()
         {
             shelves.push((shelf, records));
@@ -302,13 +310,7 @@ impl Artist {
                 }
                 LinkEvent::Server(Event::Library(event))
                     if {
-                        let has_catalog = event.changed.is_empty()
-                            || event.changed.iter().any(|change| {
-                                matches!(
-                                    change,
-                                    LibraryChange::Membership | LibraryChange::Metadata
-                                )
-                            });
+                        let has_catalog = catalog_changed(&event.changed);
                         let has_history_or_ratings = event.changed.iter().any(|change| {
                             matches!(change, LibraryChange::Stats | LibraryChange::Ratings)
                         });
@@ -1260,7 +1262,7 @@ impl Artist {
                         row_bottom_max >= view_min && row_top_min <= view_max
                     };
                     cards_row = cards_row.child(self.card(
-                        (shelf_id(*shelf), index),
+                        (shelf_id(shelf), index),
                         tile,
                         track,
                         words,
@@ -1279,7 +1281,7 @@ impl Artist {
                         .child(
                             div()
                                 .mb(px(14.))
-                                .child(record::heading(shelf_heading(*shelf), window)),
+                                .child(record::heading(shelf.label(), window)),
                         )
                         .child(cards),
                 );
@@ -1435,13 +1437,14 @@ impl Artist {
     }
 }
 
-fn shelf_id(shelf: Shelf) -> &'static str {
+fn shelf_id(shelf: &Shelf) -> &'static str {
     match shelf {
         Shelf::Albums => "albums",
         Shelf::Singles => "singles",
         Shelf::Live => "live",
         Shelf::Collections => "collections",
         Shelf::AppearsOn => "appears-on",
+        Shelf::Unrecognized(_) => "other",
     }
 }
 
@@ -1601,7 +1604,7 @@ impl Render for Artist {
             let counts: Vec<(Shelf, u64)> = self
                 .shelves
                 .iter()
-                .map(|(shelf, records)| (*shelf, records.len() as u64))
+                .map(|(shelf, records)| (shelf.clone(), records.len() as u64))
                 .collect();
             artist_facts(&counts, artist.artist.track_count)
         });
@@ -2130,6 +2133,34 @@ mod tests {
             );
             assert!(page.covers.len() <= 3);
         });
+    }
+
+    #[test]
+    fn unknown_library_change_is_taken_for_a_catalog_change() {
+        assert!(catalog_changed(&[LibraryChange::parse("lyrics")]));
+        assert!(catalog_changed(&[LibraryChange::Metadata]));
+        assert!(!catalog_changed(&[
+            LibraryChange::Stats,
+            LibraryChange::Ratings
+        ]));
+    }
+
+    #[test]
+    fn album_on_unknown_shelf_is_shown_under_a_heading() {
+        let section = |index, shelf| Section {
+            label: String::new(),
+            index,
+            shelf: Some(shelf),
+        };
+        let vinyl = Shelf::parse("vinyl");
+        let sections = [section(0, Shelf::Albums), section(1, vinyl.clone())];
+        let shelves = shelve(&[album(0), album(1)], &sections);
+        let expected = [
+            (Shelf::Albums, vec![album(0)]),
+            (vinyl.clone(), vec![album(1)]),
+        ];
+        assert_eq!(shelves, expected);
+        assert_eq!(vinyl.label(), "Other records");
     }
 
     /// An invented album of theirs, the `n`th, with no cover.

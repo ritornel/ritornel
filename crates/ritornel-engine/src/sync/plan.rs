@@ -1275,7 +1275,7 @@ impl Making<'_> {
                     old: Some((old.object, old.object_key.clone())),
                     expect_old: Some(*expect_old),
                     file: file.cloned(),
-                    ..base(Kind::Replace, *reason, &old_text)
+                    ..base(Kind::Replace, reason.clone(), &old_text)
                 })
             }
             Wanted::Retag { reason, expect_old } => {
@@ -1290,12 +1290,12 @@ impl Making<'_> {
                         bytes: 0,
                         exact: true,
                     },
-                    ..base(Kind::Retag, *reason, &old_text)
+                    ..base(Kind::Retag, reason.clone(), &old_text)
                 })
             }
             Wanted::Blocked(reason) => Some(Action {
                 destination: baseline.map(|(old, _)| Destination::Key(old.object_key.clone())),
-                ..base(Kind::Blocked, *reason, &track.id.to_string())
+                ..base(Kind::Blocked, reason.clone(), &track.id.to_string())
             }),
             Wanted::Conflict => {
                 let (old, standing) = baseline?;
@@ -1371,7 +1371,7 @@ impl Making<'_> {
         let storage = &self.inputs.storage;
         let mut counts = DeviceCounts::default();
         for action in &actions {
-            let count: &mut DeviceCount = match (action.kind, action.reason) {
+            let count: &mut DeviceCount = match (action.kind, &action.reason) {
                 (Kind::Add, _) => &mut counts.add,
                 (Kind::Replace, Reason::Tags) => &mut counts.replace.tags,
                 (Kind::Replace, Reason::Cover) => &mut counts.replace.cover,

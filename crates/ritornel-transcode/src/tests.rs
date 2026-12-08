@@ -440,7 +440,7 @@ fn a_master_deeper_than_flac_holds_is_not_cut_short_unless_a_ceiling_says_so() {
         match choose_source(&[copy], p, |_| true).unwrap() {
             SourceChoice::Encode(_) => "encode",
             SourceChoice::PassThrough(..) => "pass",
-            SourceChoice::Blocked(reason) => reason.as_str(),
+            SourceChoice::Blocked(reason) => reason.known_str().unwrap(),
         }
     };
     for (codec, bits) in [

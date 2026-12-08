@@ -74,6 +74,14 @@ pub fn shelf(primary: Option<RecordType>, marks: &[String], theirs: bool) -> She
     }
 }
 
+/// Where `shelf` is filed, as the discography's column keeps it: its place
+/// in [`Shelf::ALL`]. [`shelf`] gives only shelves this side knows; any
+/// other would be filed with the albums, as the column is read.
+pub fn rank(shelf: &Shelf) -> i64 {
+    let at = Shelf::ALL.iter().position(|known| known == shelf);
+    at.map_or(0, |at| at as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

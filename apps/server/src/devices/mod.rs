@@ -388,7 +388,7 @@ impl Live {
             } else {
                 SyncRunState::Running
             },
-            steps: steps(self.begin_again, self.step, None),
+            steps: steps(self.begin_again, self.step.as_ref(), None),
             outcome: None,
             error: None,
             actions_done: self.actions_done,
@@ -411,20 +411,20 @@ impl Live {
 /// The steps of a run at `at`, live (`outcome: None`) or ended (`Some`).
 pub(crate) fn steps(
     begin_again: bool,
-    at: Option<SyncStepName>,
+    at: Option<&SyncStepName>,
     outcome: Option<DeviceOutcome>,
 ) -> Vec<SyncStep> {
     use DeviceOutcome::{Complete, FailedInPart};
     use SyncStepName::{BeginAgain, Copy, Finish, Plan, Read};
     let order = [Read, Plan, BeginAgain, Copy, Finish];
-    let place = |step| order.iter().position(|one| *one == step);
+    let place = |step: &SyncStepName| order.iter().position(|one| one == step);
     let now = at.and_then(place);
     let finished_all = matches!(outcome, Some(Complete | FailedInPart));
     order
-        .into_iter()
-        .filter(|step| begin_again || *step != BeginAgain)
+        .iter()
+        .filter(|step| begin_again || **step != BeginAgain)
         .map(|step| SyncStep {
-            step,
+            step: step.clone(),
             state: match (outcome, finished_all, now, place(step)) {
                 (Some(_), true, ..) => SyncStepState::Done,
                 (Some(_), false, Some(now), Some(this)) if this < now => SyncStepState::Done,
@@ -766,7 +766,7 @@ impl Devices {
         {
             let mut state = device.state();
             state.revision += 1;
-            state.changed.extend(changes.iter().copied());
+            state.changed.extend(changes.iter().cloned());
         }
         lock(&self.outbox.pending).0.insert(device.id);
         self.outbox.woken.notify_all();
@@ -1188,8 +1188,8 @@ mod tests {
         use DeviceOutcome::{Complete, Failed};
         use SyncStepName::{BeginAgain, Copy, Finish, Plan, Read};
         use SyncStepState::{Done, Running, ToCome};
-        let states = |begin_again, at, outcome| -> Vec<_> {
-            steps(begin_again, at, outcome)
+        let states = |begin_again, at: Option<SyncStepName>, outcome| -> Vec<_> {
+            steps(begin_again, at.as_ref(), outcome)
                 .into_iter()
                 .map(|step| (step.step, step.state))
                 .collect()

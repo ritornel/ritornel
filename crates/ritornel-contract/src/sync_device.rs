@@ -30,17 +30,16 @@ pub enum DeviceKind {
     Folder,
 }
 
-/// The kind of software a device is synced through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceFamily {
-    /// A plain folder.
-    Folder,
-    /// A player running Rockbox.
-    Rockbox,
-    /// A Microsoft Zune player over MTPZ.
-    Zune,
+open_enum! {
+    /// The kind of software a device is synced through.
+    pub enum DeviceFamily {
+        /// A plain folder.
+        Folder = "folder",
+        /// A player running Rockbox.
+        Rockbox = "rockbox",
+        /// A Microsoft Zune player over MTPZ.
+        Zune = "zune",
+    }
 }
 
 /// A device's picture. A key is a short lowercase word path, such as
@@ -71,46 +70,43 @@ pub enum DeviceSetup {
     Ready,
 }
 
-/// How a device is connected, where that changes what it is good for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceMode {
-    /// Rockbox's own USB mode.
-    RockboxUsb,
-    /// Apple's disk mode.
-    DiskMode,
-    /// Microsoft Zune's MTPZ USB protocol.
-    Mtpz,
+open_enum! {
+    /// How a device is connected, where that changes what it is good for.
+    pub enum DeviceMode {
+        /// Rockbox's own USB mode.
+        RockboxUsb = "rockbox_usb",
+        /// Apple's disk mode.
+        DiskMode = "disk_mode",
+        /// Microsoft Zune's MTPZ USB protocol.
+        Mtpz = "mtpz",
+    }
 }
 
-/// How fast a device's connection is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceSpeed {
-    /// USB 1.
-    Full,
-    /// USB 2.
-    High,
-    /// USB 3 or later.
-    Super,
+open_enum! {
+    /// How fast a device's connection is.
+    pub enum DeviceSpeed {
+        /// USB 1.
+        Full = "full",
+        /// USB 2.
+        High = "high",
+        /// USB 3 or later.
+        Super = "super",
+    }
 }
 
-/// Why a device that is there cannot be reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceProblemReason {
-    /// A folder whose place on its server is not known: `devices.addFolder`
-    /// is given it again.
-    RootUnbound,
-    /// Its USB device is bound to a driver Ritornel cannot speak to.
-    UnsupportedDriver,
+open_enum! {
+    /// Why a device that is there cannot be reached.
+    pub enum DeviceProblemReason {
+        /// A folder whose place on its server is not known: `devices.addFolder`
+        /// is given it again.
+        RootUnbound = "root_unbound",
+        /// Its USB device is bound to a driver Ritornel cannot speak to.
+        UnsupportedDriver = "unsupported_driver",
+    }
 }
 
 /// What keeps a device that is there from being reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceProblem {
@@ -177,55 +173,54 @@ pub enum DeviceAttentionLevel {
     Failed,
 }
 
-/// Why a device asks for attention, or why a plan is not ready yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceAttentionCode {
-    /// What is wanted does not fit, and the device asks before cutting.
-    DoesNotFit,
-    /// One or more conflicts wait for a choice.
-    Conflict,
-    /// More managed files would change than an unattended sync carries out.
-    ManyChanges,
-    /// Existing unmanaged files on the device are blocking wanted tracks at
-    /// matching paths.
-    PathsBlocked,
-    /// The library's record is behind the device's marker.
-    RecordBehind,
-    /// The device's marker is gone or names another storage epoch.
-    StorageChanged,
-    /// The storage carries another device's marker.
-    AnotherDevices,
-    /// The device is attached with work waiting and `onConnect` is `ask`.
-    AskToSync,
-    /// The device has been away past `remindAfterDays`.
-    Connect,
-    /// A folder target's path is not bound on this server.
-    RootUnbound,
-    /// The device's USB interface is bound to a system driver Ritornel cannot speak to.
-    UnsupportedDriver,
-    /// The library's ReplayGain tags are still being read; needs nothing from
-    /// the user (`level: "none"`).
-    ReplayGainUnread,
-    /// The device's play log is too large to read safely.
-    LogTooLong,
-    /// The last sync run failed.
-    SyncFailed,
-    /// Some files failed in the last sync run.
-    SyncFailedInPart,
-    /// The last sync run was cut off before finishing.
-    SyncCutOff,
-    /// Reading the device failed.
-    ReadFailed,
-    /// A rule's query is invalid or unsupported.
-    BadRule,
-    /// Play logging is turned off on the device while `readPlays` is enabled.
-    LoggingOff,
+open_enum! {
+    /// Why a device asks for attention, or why a plan is not ready yet.
+    pub enum DeviceAttentionCode {
+        /// What is wanted does not fit, and the device asks before cutting.
+        DoesNotFit = "does_not_fit",
+        /// One or more conflicts wait for a choice.
+        Conflict = "conflict",
+        /// More managed files would change than an unattended sync carries out.
+        ManyChanges = "many_changes",
+        /// Existing unmanaged files on the device are blocking wanted tracks at
+        /// matching paths.
+        PathsBlocked = "paths_blocked",
+        /// The library's record is behind the device's marker.
+        RecordBehind = "record_behind",
+        /// The device's marker is gone or names another storage epoch.
+        StorageChanged = "storage_changed",
+        /// The storage carries another device's marker.
+        AnotherDevices = "another_devices",
+        /// The device is attached with work waiting and `onConnect` is `ask`.
+        AskToSync = "ask_to_sync",
+        /// The device has been away past `remindAfterDays`.
+        Connect = "connect",
+        /// A folder target's path is not bound on this server.
+        RootUnbound = "root_unbound",
+        /// The device's USB interface is bound to a system driver Ritornel cannot speak to.
+        UnsupportedDriver = "unsupported_driver",
+        /// The library's ReplayGain tags are still being read; needs nothing from
+        /// the user (`level: "none"`).
+        ReplayGainUnread = "replay_gain_unread",
+        /// The device's play log is too large to read safely.
+        LogTooLong = "log_too_long",
+        /// The last sync run failed.
+        SyncFailed = "sync_failed",
+        /// Some files failed in the last sync run.
+        SyncFailedInPart = "sync_failed_in_part",
+        /// The last sync run was cut off before finishing.
+        SyncCutOff = "sync_cut_off",
+        /// Reading the device failed.
+        ReadFailed = "read_failed",
+        /// A rule's query is invalid or unsupported.
+        BadRule = "bad_rule",
+        /// Play logging is turned off on the device while `readPlays` is enabled.
+        LoggingOff = "logging_off",
+    }
 }
 
 /// One reason a device asks for attention (or explains why it is waiting).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceAttentionReason {
@@ -444,17 +439,16 @@ pub struct DeviceClock {
     pub skew_ms: Option<i64>,
 }
 
-/// An informational note a device or its hub reported during a probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceProbeNote {
-    /// The player's tag database updates manually, so newly synced files need a
-    /// database refresh on the device.
-    DatabaseManual,
-    /// OS sidecar files (such as AppleDouble `._*`) are present in the music
-    /// folder.
-    SidecarsPresent,
+open_enum! {
+    /// An informational note a device or its hub reported during a probe.
+    pub enum DeviceProbeNote {
+        /// The player's tag database updates manually, so newly synced files need a
+        /// database refresh on the device.
+        DatabaseManual = "database_manual",
+        /// OS sidecar files (such as AppleDouble `._*`) are present in the music
+        /// folder.
+        SidecarsPresent = "sidecars_present",
+    }
 }
 
 /// What a device said of itself.
@@ -878,21 +872,20 @@ pub struct DeviceStart {
     pub requires_accept_cut: bool,
 }
 
-/// One step of a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SyncStepName {
-    /// Read what is on it and its plays.
-    Read,
-    /// Work out what to do.
-    Plan,
-    /// Start a new storage epoch on the device.
-    BeginAgain,
-    /// Remove, replace and add.
-    Copy,
-    /// Make sure of what was written.
-    Finish,
+open_enum! {
+    /// One step of a run.
+    pub enum SyncStepName {
+        /// Read what is on it and its plays.
+        Read = "read",
+        /// Work out what to do.
+        Plan = "plan",
+        /// Start a new storage epoch on the device.
+        BeginAgain = "begin_again",
+        /// Remove, replace and add.
+        Copy = "copy",
+        /// Make sure of what was written.
+        Finish = "finish",
+    }
 }
 
 /// Where a step of a run is.
@@ -909,7 +902,7 @@ pub enum SyncStepState {
 }
 
 /// A step of a run, and where it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStep {
@@ -932,39 +925,38 @@ pub enum SyncRunState {
     Ended,
 }
 
-/// Why a run failed, was cut off, or did not start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SyncRunErrorCode {
-    /// The device detached or the server stopped before the run ended.
-    CutOff,
-    /// The preview revision changed before the run froze.
-    PlanStale,
-    /// A play log on the device exceeded the size limit.
-    LogTooLong,
-    /// The storage state required or disagreed with `beginAgain`.
-    BeginAgain,
-    /// What is wanted does not fit and `acceptCut` was not set.
-    DoesNotFit,
-    /// A sync rule query is invalid.
-    BadRule,
-    /// Volume levels are still being scanned for tracks in the plan.
-    ReplayGainUnread,
-    /// The device has no inventory yet.
-    NeverRead,
-    /// The device was forgotten before the run began.
-    Forgotten,
-    /// Reading the device failed.
-    ReadFailed,
-    /// The device transport or driver returned an error.
-    Device,
-    /// The device session rejected the write authority.
-    NotAuthorized,
-    /// Repeated write failures stopped the run.
-    WriteFailed,
-    /// An internal library or storage error stopped the run.
-    Engine,
+open_enum! {
+    /// Why a run failed, was cut off, or did not start.
+    pub enum SyncRunErrorCode {
+        /// The device detached or the server stopped before the run ended.
+        CutOff = "cut_off",
+        /// The preview revision changed before the run froze.
+        PlanStale = "plan_stale",
+        /// A play log on the device exceeded the size limit.
+        LogTooLong = "log_too_long",
+        /// The storage state required or disagreed with `beginAgain`.
+        BeginAgain = "begin_again",
+        /// What is wanted does not fit and `acceptCut` was not set.
+        DoesNotFit = "does_not_fit",
+        /// A sync rule query is invalid.
+        BadRule = "bad_rule",
+        /// Volume levels are still being scanned for tracks in the plan.
+        ReplayGainUnread = "replay_gain_unread",
+        /// The device has no inventory yet.
+        NeverRead = "never_read",
+        /// The device was forgotten before the run began.
+        Forgotten = "forgotten",
+        /// Reading the device failed.
+        ReadFailed = "read_failed",
+        /// The device transport or driver returned an error.
+        Device = "device",
+        /// The device session rejected the write authority.
+        NotAuthorized = "not_authorized",
+        /// Repeated write failures stopped the run.
+        WriteFailed = "write_failed",
+        /// An internal library or storage error stopped the run.
+        Engine = "engine",
+    }
 }
 
 /// Why a run failed, was cut off, or did not start, with optional detail.
@@ -1021,25 +1013,24 @@ pub struct SyncRun {
     pub working: Vec<DeviceTrackRow>,
 }
 
-/// Why a play read from a device is not sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceNotSent {
-    /// It is older than a service takes.
-    TooOld,
-    /// It has no time that can be trusted.
-    Undated,
-    /// The device's clock was checked when it was read and did not agree.
-    ClockWrong,
-    /// Scrobbling is off.
-    ScrobblingOff,
-    /// It matched no track.
-    Unmatched,
+open_enum! {
+    /// Why a play read from a device is not sent.
+    pub enum DeviceNotSent {
+        /// It is older than a service takes.
+        TooOld = "too_old",
+        /// It has no time that can be trusted.
+        Undated = "undated",
+        /// The device's clock was checked when it was read and did not agree.
+        ClockWrong = "clock_wrong",
+        /// Scrobbling is off.
+        ScrobblingOff = "scrobbling_off",
+        /// It matched no track.
+        Unmatched = "unmatched",
+    }
 }
 
 /// What became of sending a play read from a device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeviceDelivery {
@@ -1065,7 +1056,7 @@ pub enum DeviceDelivery {
 }
 
 /// How many plays came to one delivery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceDeliveryCount {
@@ -1194,35 +1185,34 @@ pub enum SyncActionKind {
     Blocked,
 }
 
-/// Why an action is there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SyncActionReason {
-    /// A rule wants it.
-    Rule,
-    /// Its tags changed.
-    Tags,
-    /// Its picture changed.
-    Cover,
-    /// Its audio changed.
-    Audio,
-    /// The device's format changed.
-    Format,
-    /// No rule wants it.
-    NotWanted,
-    /// The file on the device is not the one Ritornel wrote.
-    ChangedOnDevice,
-    /// The library has no master to make the file again from.
-    MasterGone,
-    /// A file Ritornel did not write is in its place.
-    PathTaken,
-    /// No copy of it is there to send.
-    NoMaster,
-    /// No copy of it is in a format the device plays.
-    NoFormat,
-    /// Its master cannot be reached now.
-    MasterUnavailable,
+open_enum! {
+    /// Why an action is there.
+    pub enum SyncActionReason {
+        /// A rule wants it.
+        Rule = "rule",
+        /// Its tags changed.
+        Tags = "tags",
+        /// Its picture changed.
+        Cover = "cover",
+        /// Its audio changed.
+        Audio = "audio",
+        /// The device's format changed.
+        Format = "format",
+        /// No rule wants it.
+        NotWanted = "not_wanted",
+        /// The file on the device is not the one Ritornel wrote.
+        ChangedOnDevice = "changed_on_device",
+        /// The library has no master to make the file again from.
+        MasterGone = "master_gone",
+        /// A file Ritornel did not write is in its place.
+        PathTaken = "path_taken",
+        /// No copy of it is there to send.
+        NoMaster = "no_master",
+        /// No copy of it is in a format the device plays.
+        NoFormat = "no_format",
+        /// Its master cannot be reached now.
+        MasterUnavailable = "master_unavailable",
+    }
 }
 
 /// How a file is made.
@@ -1261,49 +1251,48 @@ pub enum SyncActionState {
     Skipped,
 }
 
-/// Why an action failed or was skipped during a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SyncActionErrorCode {
-    /// A conflict had no choice made.
-    Undecided,
-    /// The action was blocked in the plan.
-    Blocked,
-    /// The run skipped tag- and cover-only retags.
-    SkipRetags,
-    /// The device ran out of free space.
-    NoSpace,
-    /// An unmanaged file already exists at the target path.
-    PathTaken,
-    /// The file on the device changed before it could be replaced or removed.
-    ChangedOnDevice,
-    /// The library no longer has a master for the track.
-    MasterGone,
-    /// The track's master file could not be reached.
-    MasterUnavailable,
-    /// The hub lacks the required encoder.
-    NoEncoder,
-    /// The track's cover image could not be read.
-    CoverUnavailable,
-    /// Preparing (encoding or packaging) the file failed.
-    PrepareFailed,
-    /// Reading live usage counters from the device before replacing a track failed.
-    ReadFailed,
-    /// Writing or deleting on the device failed.
-    WriteFailed,
-    /// The written file's digest did not match what was expected.
-    DigestMismatch,
-    /// The run was stopped by a person.
-    Stopped,
-    /// The run was cut off when the device or server went away.
-    CutOff,
-    /// The device session rejected the write authority.
-    NotAuthorized,
-    /// The action referenced no track or file recipe.
-    NoTrack,
-    /// The storage epoch ended before an in-doubt action could be settled.
-    EpochEnded,
+open_enum! {
+    /// Why an action failed or was skipped during a run.
+    pub enum SyncActionErrorCode {
+        /// A conflict had no choice made.
+        Undecided = "undecided",
+        /// The action was blocked in the plan.
+        Blocked = "blocked",
+        /// The run skipped tag- and cover-only retags.
+        SkipRetags = "skip_retags",
+        /// The device ran out of free space.
+        NoSpace = "no_space",
+        /// An unmanaged file already exists at the target path.
+        PathTaken = "path_taken",
+        /// The file on the device changed before it could be replaced or removed.
+        ChangedOnDevice = "changed_on_device",
+        /// The library no longer has a master for the track.
+        MasterGone = "master_gone",
+        /// The track's master file could not be reached.
+        MasterUnavailable = "master_unavailable",
+        /// The hub lacks the required encoder.
+        NoEncoder = "no_encoder",
+        /// The track's cover image could not be read.
+        CoverUnavailable = "cover_unavailable",
+        /// Preparing (encoding or packaging) the file failed.
+        PrepareFailed = "prepare_failed",
+        /// Reading live usage counters from the device before replacing a track failed.
+        ReadFailed = "read_failed",
+        /// Writing or deleting on the device failed.
+        WriteFailed = "write_failed",
+        /// The written file's digest did not match what was expected.
+        DigestMismatch = "digest_mismatch",
+        /// The run was stopped by a person.
+        Stopped = "stopped",
+        /// The run was cut off when the device or server went away.
+        CutOff = "cut_off",
+        /// The device session rejected the write authority.
+        NotAuthorized = "not_authorized",
+        /// The action referenced no track or file recipe.
+        NoTrack = "no_track",
+        /// The storage epoch ended before an in-doubt action could be settled.
+        EpochEnded = "epoch_ended",
+    }
 }
 
 /// How an action failed.
@@ -1556,7 +1545,7 @@ pub struct SyncActions {
 /// pending `add` actions for tracks belonging to the same group that are not
 /// yet on the device are included, so `tracks` may count tracks not yet in the
 /// group's `tracks` total.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
@@ -1993,23 +1982,23 @@ pub struct DeviceCommandParams {
 
 // ------------------------------------------------------------------ event
 
-/// What of a device changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceChange {
-    /// What it is doing, or whether it is here.
-    State,
-    /// Its settings.
-    Settings,
-    /// What the next sync would do.
-    Plan,
-    /// The rows of `devices.actions`.
-    Actions,
-    /// The rows of `devices.music`, or what is pending on them.
-    Music,
-    /// The plays read from it.
-    Plays,
+open_enum! {
+    /// What of a device changed.
+    #[derive(PartialOrd, Ord)]
+    pub enum DeviceChange {
+        /// What it is doing, or whether it is here.
+        State = "state",
+        /// Its settings.
+        Settings = "settings",
+        /// What the next sync would do.
+        Plan = "plan",
+        /// The rows of `devices.actions`.
+        Actions = "actions",
+        /// The rows of `devices.music`, or what is pending on them.
+        Music = "music",
+        /// The plays read from it.
+        Plays = "plays",
+    }
 }
 
 /// What an event on the `devices` topic carries: at most four a second for

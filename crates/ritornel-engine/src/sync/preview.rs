@@ -123,7 +123,7 @@ impl PlanRow {
         Self {
             id: action.id,
             kind: action.kind,
-            reason: action.reason,
+            reason: action.reason.clone(),
             rule: action.rule,
             appearance: action.appearance_id,
             album: action.album,

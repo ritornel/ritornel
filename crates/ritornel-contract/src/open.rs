@@ -1,6 +1,15 @@
 //! Open enums: word lists a newer server may add to. See "Schema definition
 //! and code generation" in docs/internals/contract.md.
 
+/// A word list declared with `open_enum!`, for code that keeps its words:
+/// a server stores and reads back only the words it knows.
+pub trait OpenEnum: Sized {
+    /// The word as the wire spells it, if this side knows it.
+    fn known_str(&self) -> Option<&'static str>;
+    /// The word `word` names, kept as it came if this side does not know it.
+    fn parse(word: &str) -> Self;
+}
+
 /// Declares an open enum from one line per word: its variant and how the
 /// wire spells it. A word this side does not know is read as
 /// `Unrecognized` holding it as it came, and written back as it came, so a
@@ -67,6 +76,16 @@ macro_rules! open_enum {
                     $($wire => Self::$variant,)*
                     _ => Self::Unrecognized(word.to_owned()),
                 }
+            }
+        }
+
+        impl $crate::OpenEnum for $name {
+            fn known_str(&self) -> Option<&'static str> {
+                Self::known_str(self)
+            }
+
+            fn parse(word: &str) -> Self {
+                Self::parse(word)
             }
         }
 

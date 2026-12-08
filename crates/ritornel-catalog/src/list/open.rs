@@ -297,7 +297,7 @@ fn section(row: &Row<'_>, sort: SortKey, now_ms: i64) -> rusqlite::Result<(Strin
         SortKey::Discography => {
             let shelf = Shelf::ALL
                 .get(row.get::<_, u8>(1)? as usize)
-                .copied()
+                .cloned()
                 .unwrap_or(Shelf::Albums);
             return Ok((shelf.label().to_owned(), Some(shelf)));
         }

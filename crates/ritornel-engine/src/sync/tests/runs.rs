@@ -1124,6 +1124,115 @@ fn not_started_run_preserves_last_sync_and_records_last_step() {
     assert_eq!(latest.last_step, Some(SyncStepName::Plan));
 }
 
+/// Whether `result` is the refusal of a word this server does not know.
+fn refused_unknown<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
+    matches!(result, Err(Error::Corrupt(why)) if why.contains("does not know"))
+}
+
+#[test]
+fn unknown_sync_words_are_refused_when_written() {
+    let at = rig();
+    at.frozen(1, 1, true);
+    at.issue(1, Vec::new(), &[0]).unwrap();
+    let too_hot = SyncActionErrorCode::parse("too_hot");
+    let failed = WindowResult {
+        failed: Some(("failed", too_hot.clone(), None)),
+        ..done(0)
+    };
+    assert!(refused_unknown(at.issue(1, vec![failed], &[])));
+    let melted = SyncRunError {
+        code: SyncRunErrorCode::parse("melted"),
+        detail: None,
+    };
+    let close = |error, step| {
+        let outcome = DeviceOutcome::Failed;
+        at.library
+            .close_sync_run(run_id(1), outcome, error, step, None)
+    };
+    assert!(refused_unknown(close(Some(melted), None)));
+    assert!(refused_unknown(close(
+        None,
+        Some(SyncStepName::parse("defrag"))
+    )));
+    close(None, Some(SyncStepName::Finish)).unwrap();
+    at.open(2, false).unwrap();
+    for (reason, left_out) in [
+        (Reason::parse("lyrics"), None),
+        (Reason::Rule, Some(too_hot)),
+    ] {
+        let action = FrozenAction {
+            row: row(0, Kind::Add, reason),
+            appearance: None,
+            source: None,
+            object: None,
+            key: None,
+            expect_old: None,
+            left_out,
+        };
+        let frozen = FrozenRun {
+            session: Token([1; 16]),
+            inventory: Token([2; 16]),
+            inventory_at_ms: T0,
+            library_revision: 1,
+            probe: probe(),
+            actions: vec![action],
+        };
+        assert!(refused_unknown(
+            at.library.freeze_sync_run(run_id(2), frozen)
+        ));
+    }
+}
+
+#[test]
+fn unknown_sync_words_are_refused_when_read() {
+    let at = rig();
+    at.frozen(1, 1, true);
+    at.issue(1, Vec::new(), &[0]).unwrap();
+    at.issue(1, vec![done(0)], &[]).unwrap();
+    let error = SyncRunError {
+        code: SyncRunErrorCode::Engine,
+        detail: None,
+    };
+    let (outcome, step) = (DeviceOutcome::Failed, Some(SyncStepName::Finish));
+    at.library
+        .close_sync_run(run_id(1), outcome, Some(error), step, None)
+        .unwrap();
+    let write = |sql: &'static str| {
+        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+        at.library.write(scoped, move |write| {
+            write.connection().execute_batch(sql)?;
+            Ok(String::new())
+        })
+    };
+    let set = |sql| write(sql).unwrap();
+    let run = || at.library.sync_run(at.target, run_id(1));
+    let rows = || at.library.sync_run_rows(run_id(1));
+    assert!(run().unwrap().is_some() && rows().unwrap().is_some());
+    set("UPDATE sync_run SET error_code = 'melted'");
+    assert!(refused_unknown(run()));
+    set("UPDATE sync_run SET error_code = 'engine'");
+    // The table holds no step but those it lists, and a read refuses any
+    // other all the same.
+    assert!(write("UPDATE sync_run SET last_step = 'defrag'").is_err());
+    let step = crate::sync::records::of_known_word::<SyncStepName>("defrag");
+    assert!(refused_unknown(step));
+    for (spoil, mend) in [
+        (
+            "UPDATE sync_action SET reason = 'lyrics'",
+            "UPDATE sync_action SET reason = 'rule'",
+        ),
+        (
+            "UPDATE sync_action SET error_code = 'too_hot'",
+            "UPDATE sync_action SET error_code = NULL",
+        ),
+    ] {
+        set(spoil);
+        assert!(refused_unknown(rows()), "{spoil}");
+        set(mend);
+    }
+    assert!(run().unwrap().is_some() && rows().unwrap().is_some());
+}
+
 #[test]
 fn expected_rules_revision_guards_updates_and_increments_on_save() {
     use ritornel_contract::{DeviceRole, DeviceUnit, ListKind, Query, SyncRuleSpec};

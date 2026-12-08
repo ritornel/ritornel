@@ -268,6 +268,11 @@ impl Core {
                     outcome,
                 })
                 .collect();
+            if !items.iter().all(|item| known(&item.outcome)) {
+                return Err(
+                    Error::Corrupt("a reason this server does not know is not kept").into(),
+                );
+            }
             progress.step = 1;
             progress.checkpoint_json = Some(serde_json::to_string(&items).map_err(Error::Json)?);
             self.with_stores(|stores| stores.server().save_progress(job.id, progress))
@@ -289,6 +294,12 @@ impl Core {
 }
 
 /// Whether an outcome leaves its track with nothing to send.
+/// Whether an outcome holds only words this server knows: a job keeps no
+/// other, and reads no other back.
+pub(super) fn known(outcome: &TranscodeOutcome) -> bool {
+    !matches!(outcome, TranscodeOutcome::Blocked { reason } if !reason.is_known())
+}
+
 fn unsent(outcome: &TranscodeOutcome) -> bool {
     matches!(
         outcome,

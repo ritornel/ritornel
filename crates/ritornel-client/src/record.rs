@@ -57,19 +57,25 @@ pub fn what(problem: &HealthProblem) -> String {
         HealthProblemKind::Unreadable => {
             "Ritornel can’t tell whether every listen is being recorded".to_owned()
         }
+        // A kind from a newer server: what it says is in its detail.
+        HealthProblemKind::Unrecognized(_) if problem.failed => {
+            "Something stopped the listening record".to_owned()
+        }
+        HealthProblemKind::Unrecognized(_) => "The listening record needs attention".to_owned(),
     }
 }
 
 /// For a warning, what the person can do about it; for a note, what
-/// Ritornel does about it, and why nothing is lost. Whole sentences.
-pub fn then(problem: &HealthProblem, words: Words<'_>) -> String {
+/// Ritornel does about it, and why nothing is lost. Whole sentences. None
+/// for a kind from a newer server, which this client cannot advise on.
+pub fn then(problem: &HealthProblem, words: Words<'_>) -> Option<String> {
     let Words {
         dismiss,
         restart,
         sign_in,
     } = words;
     let one = problem.count == 1;
-    match problem.kind {
+    Some(match problem.kind {
         HealthProblemKind::CaptureUnsaved => "Check that the disk Ritornel’s data is on has free \
              space. Ritornel keeps trying, and saves the listen as soon as it can."
             .to_owned(),
@@ -113,7 +119,8 @@ pub fn then(problem: &HealthProblem, words: Words<'_>) -> String {
             "Check that the disk Ritornel’s data is on is connected and has free space, then \
              {restart}."
         ),
-    }
+        HealthProblemKind::Unrecognized(_) => return None,
+    })
 }
 
 /// A number with a comma between each three digits: 241,920.
@@ -140,6 +147,7 @@ mod tests {
             count,
             detail: None,
             dismissable: false,
+            failed: false,
         }
     }
 
@@ -167,7 +175,7 @@ mod tests {
 
     #[test]
     fn each_client_names_its_own_dismiss_and_restart() {
-        let refused = then(&problem(HealthProblemKind::ScrobblesRefused, 1), APP);
+        let refused = then(&problem(HealthProblemKind::ScrobblesRefused, 1), APP).unwrap();
         assert!(
             refused.contains("then quit and reopen Ritornel."),
             "{refused}"
@@ -183,9 +191,10 @@ mod tests {
         };
         assert!(
             then(&problem(HealthProblemKind::Unreadable, 1), cli)
+                .unwrap()
                 .ends_with("then restart the server.")
         );
-        let sign_in = then(&problem(HealthProblemKind::SignInNeeded, 1), cli);
+        let sign_in = then(&problem(HealthProblemKind::SignInNeeded, 1), cli).unwrap();
         assert!(
             sign_in.contains("`ritornelctl lastfm signin`. If you sign in to the same account"),
             "{sign_in}"
@@ -199,7 +208,7 @@ mod tests {
             HealthProblemKind::ScrobblesWithdrawn,
         ] {
             for count in [1, 2] {
-                let said = then(&problem(kind, count), APP);
+                let said = then(&problem(kind.clone(), count), APP).unwrap();
                 assert!(said.contains("still in your history here"), "{said}");
                 assert!(
                     said.ends_with("Dismiss sets every scrobble note and warning aside."),
@@ -207,5 +216,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unknown_kind_says_calmly_and_invents_no_remedy() {
+        let mut unknown = problem(HealthProblemKind::parse("disk_on_fire"), 1);
+        assert_eq!(what(&unknown), "The listening record needs attention");
+        assert_eq!(then(&unknown, APP), None);
+        unknown.failed = true;
+        assert_eq!(what(&unknown), "Something stopped the listening record");
     }
 }

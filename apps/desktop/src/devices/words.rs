@@ -157,26 +157,29 @@ fn standing(device: &Device, clock: &Clock) -> Option<State> {
     if let Some(problem) = &device.connection.problem {
         return Some(State::new(
             mark(Status::Need),
-            problem_state(problem.reason),
+            problem_state(&problem.reason),
         ));
     }
     let first = device.attention.reasons.first();
     match device.attention.level {
         DeviceAttentionLevel::Failed => {
-            let said = first.map_or("Something went wrong", |one| attention_state(one.reason));
+            let said = first.map_or("Something went wrong", |one| attention_state(&one.reason));
             // What went wrong is wrong whether or not the device is here,
             // so it keeps its dot.
             return Some(State::new(Mark::here(Status::Fail), said));
         }
         DeviceAttentionLevel::NeedsYou => {
-            let said = first.map_or("Needs you", |one| attention_state(one.reason));
+            let said = first.map_or("Needs you", |one| attention_state(&one.reason));
             return Some(State::new(mark(Status::Need), said));
         }
         DeviceAttentionLevel::None => {
             // Neutral explanations (such as waiting for ReplayGain analysis)
             // stay calm without an amber badge.
             if let Some(one) = first {
-                return Some(State::new(mark(Status::Quiet), attention_state(one.reason)));
+                return Some(State::new(
+                    mark(Status::Quiet),
+                    attention_state(&one.reason),
+                ));
             }
         }
     }
@@ -193,7 +196,7 @@ fn standing(device: &Device, clock: &Clock) -> Option<State> {
         ),
         Some(_) => State::new(
             mark(Status::Need),
-            attention_state(DeviceAttentionCode::Connect),
+            attention_state(&DeviceAttentionCode::Connect),
         ),
         None => State::new(mark(Status::Quiet), "Not connected"),
     })
@@ -321,10 +324,11 @@ pub(crate) fn syncing(percent: Option<u64>) -> String {
 }
 
 /// A problem of the connection, on a device's tab.
-fn problem_state(reason: DeviceProblemReason) -> &'static str {
+fn problem_state(reason: &DeviceProblemReason) -> &'static str {
     match reason {
         DeviceProblemReason::RootUnbound => "Folder not found",
         DeviceProblemReason::UnsupportedDriver => "Needs a USB driver",
+        DeviceProblemReason::Unrecognized(_) => "Can’t be reached",
     }
 }
 
@@ -334,7 +338,7 @@ const WINUSB_DRIVER_HELP: &str =
 
 /// A problem of the connection on the page: what it is, and what to do.
 pub(crate) fn problem(
-    reason: DeviceProblemReason,
+    reason: &DeviceProblemReason,
     kind: DeviceKind,
 ) -> (&'static str, &'static str) {
     match reason {
@@ -352,37 +356,18 @@ pub(crate) fn problem(
             "It is connected, but the system driver blocks direct USB access.",
             WINUSB_DRIVER_HELP,
         ),
+        // From a newer hub: what it is, this app cannot say.
+        DeviceProblemReason::Unrecognized(_) => ("Something keeps it from being reached.", ""),
     }
 }
 
 /// Stable identifier suffix for an attention code in debug selectors and button IDs.
-pub(crate) fn attention_id(reason: DeviceAttentionCode) -> &'static str {
-    use DeviceAttentionCode as Code;
-    match reason {
-        Code::DoesNotFit => "does_not_fit",
-        Code::Conflict => "conflict",
-        Code::ManyChanges => "many_changes",
-        Code::PathsBlocked => "paths_blocked",
-        Code::RecordBehind => "record_behind",
-        Code::StorageChanged => "storage_changed",
-        Code::AnotherDevices => "another_devices",
-        Code::AskToSync => "ask_to_sync",
-        Code::Connect => "connect",
-        Code::RootUnbound => "root_unbound",
-        Code::UnsupportedDriver => "unsupported_driver",
-        Code::ReplayGainUnread => "replay_gain_unread",
-        Code::LogTooLong => "log_too_long",
-        Code::SyncFailed => "sync_failed",
-        Code::SyncFailedInPart => "sync_failed_in_part",
-        Code::SyncCutOff => "sync_cut_off",
-        Code::ReadFailed => "read_failed",
-        Code::BadRule => "bad_rule",
-        Code::LoggingOff => "logging_off",
-    }
+pub(crate) fn attention_id(reason: &DeviceAttentionCode) -> &str {
+    reason.as_str()
 }
 
 /// An attention reason, on a device's tab or pill.
-fn attention_state(reason: DeviceAttentionCode) -> &'static str {
+fn attention_state(reason: &DeviceAttentionCode) -> &'static str {
     use DeviceAttentionCode as Code;
     match reason {
         Code::DoesNotFit => "Not enough space",
@@ -404,11 +389,12 @@ fn attention_state(reason: DeviceAttentionCode) -> &'static str {
         Code::ReadFailed => "Couldn’t be read",
         Code::BadRule => "A rule can’t be read",
         Code::LoggingOff => "Plays are being lost",
+        Code::Unrecognized(_) => "Needs a look",
     }
 }
 
 /// An attention reason on the page: what it is, and what to do about it.
-pub(crate) fn attention(reason: DeviceAttentionCode) -> (&'static str, &'static str) {
+pub(crate) fn attention(reason: &DeviceAttentionCode) -> (&'static str, &'static str) {
     use DeviceAttentionCode as Code;
     match reason {
         Code::DoesNotFit => (
@@ -487,6 +473,8 @@ pub(crate) fn attention(reason: DeviceAttentionCode) -> (&'static str, &'static 
             "Plays on it are being lost.",
             "Playback logging is off. On the player, open Settings, Playback Settings, Logging, and turn it on. Then connect it again.",
         ),
+        // From a newer hub: its colour says how much it matters.
+        Code::Unrecognized(_) => ("Something about it needs a look.", ""),
     }
 }
 
@@ -500,7 +488,7 @@ pub(crate) fn attention_status(level: DeviceAttentionLevel) -> Status {
 }
 
 /// Why an action was not done.
-pub(crate) fn error(code: SyncActionErrorCode) -> &'static str {
+pub(crate) fn error(code: &SyncActionErrorCode) -> &'static str {
     use SyncActionErrorCode as Code;
     match code {
         Code::Undecided => "Waiting for a choice.",
@@ -522,37 +510,42 @@ pub(crate) fn error(code: SyncActionErrorCode) -> &'static str {
         Code::NotAuthorized => "The device wasn’t authorized for writing.",
         Code::NoTrack => "That track isn’t available to send.",
         Code::EpochEnded => "The device was started fresh before this finished.",
+        Code::Unrecognized(_) => "It wasn’t done.",
     }
 }
 
-/// What a device said of itself that is worth knowing.
-pub(crate) fn note(note: DeviceProbeNote) -> &'static str {
+/// What a device said of itself that is worth knowing, where this app
+/// knows what that is.
+pub(crate) fn note(note: &DeviceProbeNote) -> Option<&'static str> {
     match note {
-        DeviceProbeNote::DatabaseManual => {
-            "Rockbox’s database doesn’t show new music until it’s updated: Settings → General Settings → Database → Update Now. Auto Update there does it by itself, with Directory Cache on."
-        }
-        DeviceProbeNote::SidecarsPresent => {
-            "Files starting with “._” are on it, which Rockbox shows as broken tracks. Those Ritornel didn’t cause are left alone."
-        }
+        DeviceProbeNote::DatabaseManual => Some(
+            "Rockbox’s database doesn’t show new music until it’s updated: Settings → General Settings → Database → Update Now. Auto Update there does it by itself, with Directory Cache on.",
+        ),
+        DeviceProbeNote::SidecarsPresent => Some(
+            "Files starting with “._” are on it, which Rockbox shows as broken tracks. Those Ritornel didn’t cause are left alone.",
+        ),
+        DeviceProbeNote::Unrecognized(_) => None,
     }
 }
 
 // ---------------------------------------------------------------- its facts
 
-/// The speed of a connection.
-pub(crate) fn speed(speed: DeviceSpeed) -> &'static str {
+/// The speed of a connection, where this app knows it.
+pub(crate) fn speed(speed: &DeviceSpeed) -> Option<&'static str> {
     match speed {
-        DeviceSpeed::Full => "USB 1",
-        DeviceSpeed::High => "USB 2.0",
-        DeviceSpeed::Super => "USB 3",
+        DeviceSpeed::Full => Some("USB 1"),
+        DeviceSpeed::High => Some("USB 2.0"),
+        DeviceSpeed::Super => Some("USB 3"),
+        DeviceSpeed::Unrecognized(_) => None,
     }
 }
 
-fn mode(mode: DeviceMode) -> &'static str {
+fn mode(mode: &DeviceMode) -> Option<&'static str> {
     match mode {
-        DeviceMode::RockboxUsb => "Rockbox USB mode",
-        DeviceMode::DiskMode => "Disk Mode",
-        DeviceMode::Mtpz => "MTP",
+        DeviceMode::RockboxUsb => Some("Rockbox USB mode"),
+        DeviceMode::DiskMode => Some("Disk Mode"),
+        DeviceMode::Mtpz => Some("MTP"),
+        DeviceMode::Unrecognized(_) => None,
     }
 }
 
@@ -575,15 +568,9 @@ pub(crate) fn about(detail: &DeviceDetail, host: Option<&str>) -> Vec<(&'static 
     add("Folder", facts.path.clone());
     add("File system", facts.filesystem.clone());
     add("Capacity", facts.capacity_bytes.map(size));
-    add(
-        "Layout",
-        Some(layout(detail.device.family, &facts.music_root)),
-    );
-    let how: Vec<&str> = connection
-        .speed
-        .map(speed)
-        .into_iter()
-        .chain(connection.mode.map(mode))
+    add("Layout", layout(&detail.device.family, &facts.music_root));
+    let how: Vec<&str> = (connection.speed.as_ref().and_then(speed).into_iter())
+        .chain(connection.mode.as_ref().and_then(mode))
         .collect();
     add("Connection", Some(how.join(" · ")));
     add("Connected to", host.map(str::to_owned));
@@ -648,16 +635,16 @@ pub(crate) fn plan_had_changed(detail: &DeviceDetail) -> bool {
 }
 
 /// The step a run is at.
-pub(crate) fn step(run: &SyncRun) -> Option<SyncStepName> {
+pub(crate) fn step(run: &SyncRun) -> Option<&SyncStepName> {
     let running = |state| run.steps.iter().find(move |step| step.state == state);
     running(SyncStepState::Running)
         // Between two steps, it is about to begin the next.
         .or_else(|| running(SyncStepState::ToCome))
-        .map(|step| step.step)
+        .map(|step| &step.step)
 }
 
 /// What a run is doing at a step other than its copy, which names its track.
-pub(crate) fn step_words(step: Option<SyncStepName>, stopping: bool) -> &'static str {
+pub(crate) fn step_words(step: Option<&SyncStepName>, stopping: bool) -> &'static str {
     if stopping {
         return "Stopping";
     }
@@ -667,6 +654,7 @@ pub(crate) fn step_words(step: Option<SyncStepName>, stopping: bool) -> &'static
         Some(SyncStepName::BeginAgain) => "Setting up the device",
         Some(SyncStepName::Copy) => "Copying",
         Some(SyncStepName::Finish) | None => "Finishing",
+        Some(SyncStepName::Unrecognized(_)) => "Syncing",
     }
 }
 
@@ -817,16 +805,17 @@ pub(crate) fn cover(px: Option<u32>, embedded: bool) -> String {
     }
 }
 
-/// How files are laid out on a device.
-pub(crate) fn layout(family: DeviceFamily, music_root: &str) -> String {
+/// How files are laid out on a device, where this app knows its family.
+pub(crate) fn layout(family: &DeviceFamily, music_root: &str) -> Option<String> {
     let said = match family {
         DeviceFamily::Zune => "Managed by the device",
         DeviceFamily::Folder | DeviceFamily::Rockbox => "Artist / Album / 01 Title",
+        DeviceFamily::Unrecognized(_) => return None,
     };
-    match music_root.trim_matches('/') {
+    Some(match music_root.trim_matches('/') {
         "" => said.to_owned(),
         root => format!("{said}, in {root}"),
-    }
+    })
 }
 
 // ----------------------------------------------------------------- rules
@@ -967,7 +956,7 @@ pub(crate) fn kind_name(kind: RecordType) -> &'static str {
 
 /// What an action does, at the head of its row. A file sent again for its
 /// tags or cover alone is a retag, which a sync can leave for another day.
-pub(crate) fn kind(kind: SyncActionKind, reason: Option<SyncActionReason>) -> &'static str {
+pub(crate) fn kind(kind: SyncActionKind, reason: Option<&SyncActionReason>) -> &'static str {
     match kind {
         SyncActionKind::Add => "Add",
         SyncActionKind::Replace => match reason {
@@ -982,7 +971,7 @@ pub(crate) fn kind(kind: SyncActionKind, reason: Option<SyncActionReason>) -> &'
 }
 
 /// Why an action is there, where that says more than what it does.
-pub(crate) fn reason(reason: SyncActionReason) -> Option<&'static str> {
+pub(crate) fn reason(reason: &SyncActionReason) -> Option<&'static str> {
     match reason {
         SyncActionReason::Rule => None,
         SyncActionReason::Tags => Some("tags changed"),
@@ -996,6 +985,7 @@ pub(crate) fn reason(reason: SyncActionReason) -> Option<&'static str> {
         SyncActionReason::NoMaster => Some("no file to send"),
         SyncActionReason::NoFormat => Some("not in a format it plays"),
         SyncActionReason::MasterUnavailable => Some("its folder is offline"),
+        SyncActionReason::Unrecognized(_) => None,
     }
 }
 
@@ -1012,11 +1002,11 @@ pub(crate) fn pending(pending: &DevicePendingChange, tracks: u64) -> Option<Stri
         {
             Some(format!(
                 "{some} to {}",
-                kind(k, pending.reason).to_lowercase()
+                kind(k, pending.reason.as_ref()).to_lowercase()
             ))
         }
         None => Some(format!("{} to change", plural(pending.tracks, "track"))),
-        Some(_) => pending.reason.and_then(reason).map(str::to_owned),
+        Some(_) => pending.reason.as_ref().and_then(reason).map(str::to_owned),
     }
 }
 
@@ -1101,7 +1091,7 @@ pub(crate) fn play_when(play: &DevicePlay, clock: &Clock) -> String {
 }
 
 /// What became of sending a play, and its status.
-pub(crate) fn delivery(delivery: DeviceDelivery) -> (&'static str, Status) {
+pub(crate) fn delivery(delivery: &DeviceDelivery) -> (&'static str, Status) {
     match delivery {
         DeviceDelivery::Pending => ("Waiting to be sent", Status::Quiet),
         DeviceDelivery::Sending => ("Being sent", Status::Working),
@@ -1117,6 +1107,7 @@ pub(crate) fn delivery(delivery: DeviceDelivery) -> (&'static str, Status) {
                 DeviceNotSent::ClockWrong => "History only, clock was wrong",
                 DeviceNotSent::ScrobblingOff => "History only, scrobbling is off",
                 DeviceNotSent::Unmatched => "Not matched to your library",
+                DeviceNotSent::Unrecognized(_) => "History only",
             },
             Status::Quiet,
         ),
@@ -1124,7 +1115,7 @@ pub(crate) fn delivery(delivery: DeviceDelivery) -> (&'static str, Status) {
 }
 
 /// How many plays came to one delivery, in a few words.
-pub(crate) fn delivered(delivery: DeviceDelivery, count: u64) -> String {
+pub(crate) fn delivered(delivery: &DeviceDelivery, count: u64) -> String {
     let words = match delivery {
         DeviceDelivery::Pending => "waiting to be sent",
         DeviceDelivery::Sending => "being sent",
@@ -1139,6 +1130,7 @@ pub(crate) fn delivered(delivery: DeviceDelivery, count: u64) -> String {
             DeviceNotSent::ClockWrong => "with the clock wrong",
             DeviceNotSent::ScrobblingOff => "kept while scrobbling is off",
             DeviceNotSent::Unmatched => "not matched to your library",
+            DeviceNotSent::Unrecognized(_) => "kept in history only",
         },
     };
     format!("{} {words}", thousands(count))

@@ -760,8 +760,8 @@ fn progress(run: &SyncRun) -> String {
         .steps
         .iter()
         .find(|step| step.state == SyncStepState::Running)
-        .map(|step| step.step);
-    let step = active.map_or_else(|| said(&run.state), |step| said(&step));
+        .map(|step| &step.step);
+    let step = active.map_or_else(|| said(&run.state), said);
     if run.actions_total == 0
         && matches!(
             active,

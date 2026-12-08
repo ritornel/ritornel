@@ -141,10 +141,7 @@ impl From<DeviceError> for Ended {
 }
 
 fn run_error_text(error: &SyncRunError) -> String {
-    let code = serde_json::to_value(error.code)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "engine".to_owned());
+    let code = error.code.to_string();
     match error.detail.as_deref() {
         Some(detail) if !detail.is_empty() => format!("{code}: {detail}"),
         _ => code,
@@ -298,7 +295,7 @@ fn let_go(core: &Core, device: &Device, job: Id) {
     let (was_frozen, last_step) = match state.run.as_ref() {
         #[cfg(any(test, feature = "test-hooks"))]
         Some(live) if live.crashed => return,
-        Some(live) if live.job == job => (live.frozen, live.step),
+        Some(live) if live.job == job => (live.frozen, live.step.clone()),
         _ => return,
     };
     state.run = None;
@@ -514,7 +511,7 @@ impl<'a> Run<'a> {
     }
 
     fn step(&mut self, step: SyncStepName) {
-        self.last_step = Some(step);
+        self.last_step = Some(step.clone());
         if let Some(live) = &mut self.device.state().run {
             live.step = Some(step);
         }
@@ -586,7 +583,7 @@ impl<'a> Run<'a> {
                         self.run,
                         outcome,
                         run_error.clone(),
-                        self.last_step,
+                        self.last_step.clone(),
                         self.write_bps,
                     )
                 });
@@ -1643,7 +1640,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             ordinal: todo.ordinal,
             settled: None,
             written_key: None,
-            failed: Some((state, code, said.clone())),
+            failed: Some((state, code.clone(), said.clone())),
         });
         self.copied.in_part = true;
         self.copied.failed += u64::from(state != "skipped");
@@ -1824,7 +1821,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             ordinal: todo.ordinal,
             settled: Some(Settled::NotDone),
             written_key: None,
-            failed: Some((state, code, None)),
+            failed: Some((state, code.clone(), None)),
         });
         self.settle_live(todo, live_failed_state(state), Some((code, None)));
     }
@@ -2097,7 +2094,11 @@ impl<'r, 'a> Copying<'r, 'a> {
                 .then(|| failed.to_string());
             self.copied.in_part = true;
             self.copied.failed += 1;
-            self.settle_live(todo, live_failed_state(state), Some((code, said.clone())));
+            self.settle_live(
+                todo,
+                live_failed_state(state),
+                Some((code.clone(), said.clone())),
+            );
             warn!(
                 run = %self.run.run,
                 ?code,
@@ -2200,7 +2201,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             ordinal: todo.ordinal,
             settled: Some(how),
             written_key: None,
-            failed: Some((state, code, said.clone())),
+            failed: Some((state, code.clone(), said.clone())),
         });
         if matches!(failed, DeviceError::Cancelled) {
             self.settle_live(todo, live_failed_state(state), Some((code, said)));
@@ -2211,7 +2212,11 @@ impl<'r, 'a> Copying<'r, 'a> {
         }
         self.copied.in_part = true;
         self.copied.failed += 1;
-        self.settle_live(todo, live_failed_state(state), Some((code, said.clone())));
+        self.settle_live(
+            todo,
+            live_failed_state(state),
+            Some((code.clone(), said.clone())),
+        );
         warn!(run = %self.run.run, ?code, error = %failed, "an action was not done");
         match failed {
             DeviceError::NotAuthorized => {

@@ -85,10 +85,11 @@ fn cache_budget(bytes: u64) -> String {
 }
 
 /// Where the server is set to listen, as `--listen` takes it.
-fn listen(listen: ListenOn) -> String {
-    match listen.network {
+fn listen(listen: &ListenOn) -> String {
+    match &listen.network {
         ListenNetwork::Loopback => format!("127.0.0.1:{}", listen.port),
         ListenNetwork::Private => format!("private:{}", listen.port),
+        ListenNetwork::Unrecognized(word) => format!("{word}:{}", listen.port),
     }
 }
 
@@ -123,7 +124,7 @@ fn render(settings: &ServerSettings) -> String {
         ),
         (
             "Listen",
-            given(listen(settings.listen.value), settings.listen.set_by),
+            given(listen(&settings.listen.value), settings.listen.set_by),
         ),
         (
             "Log level",
@@ -158,6 +159,12 @@ mod tests {
             minutes: minutes.map(str::to_owned),
             ..AwakeArgs::default()
         }
+    }
+
+    #[test]
+    fn unknown_network_is_shown_as_it_came() {
+        let network = ListenNetwork::parse("tailnet");
+        assert_eq!(listen(&ListenOn { network, port: 7 }), "tailnet:7");
     }
 
     #[test]

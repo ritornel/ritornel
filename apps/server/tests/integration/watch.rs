@@ -107,7 +107,7 @@ async fn a_file_copied_into_a_watched_root_is_scanned_in_on_its_own() {
                 .unwrap()
                 .watch
                 .unwrap();
-            if status.folders.first().map(|folder| folder.state) == Some(WatchState::Watching) {
+            if status.folders.first().map(|folder| &folder.state) == Some(&WatchState::Watching) {
                 assert!(status.on);
                 break;
             }

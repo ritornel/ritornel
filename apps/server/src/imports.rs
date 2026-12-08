@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ritornel_contract::{
-    Id, ImportReport, ImportRun, MAX_CLIENT_TEXT, MAX_STREAMS_PER_PIECE, SpotifyStream,
+    Id, ImportProblem, ImportReport, ImportRun, MAX_CLIENT_TEXT, MAX_STREAMS_PER_PIECE,
+    SpotifyStream,
 };
 use ritornel_engine::{JobCancel, JobState, JobStop, StoredStream};
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,33 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Err
             }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(io_error("read", path)(error)),
+    }
+}
+
+/// Whether every word of a report is one this server knows: it keeps no
+/// other, and reads no other back.
+fn known(report: &ImportReport) -> bool {
+    report.problems.iter().all(ImportProblem::is_known)
+        && report.tiers.iter().all(|joins| joins.tier.is_known())
+        && report.samples.iter().all(|sample| sample.tier.is_known())
+}
+
+/// A report as it was kept, refused if it holds a word this server does
+/// not know.
+fn read_report(path: &Path) -> Result<Option<ImportReport>, Error> {
+    match read_json::<ImportReport>(path)? {
+        Some(report) if !known(&report) => Err(unknown_word("read", path)),
+        report => Ok(report),
+    }
+}
+
+fn unknown_word(doing: &'static str, path: &Path) -> Error {
+    let source = std::io::Error::other("a word this server does not know");
+    let path = path.to_owned();
+    Error::Io {
+        doing,
+        path,
+        source,
     }
 }
 
@@ -272,7 +300,7 @@ impl Staging {
             received: u32::try_from(meta.received.len()).unwrap_or(u32::MAX),
             streams: meta.received.values().sum(),
             expires_at_ms: meta.begun_at + KEEP_MS,
-            report: read_json(&self.run_dir(run).join("report.json"))
+            report: read_report(&self.run_dir(run).join("report.json"))
                 .ok()
                 .flatten(),
             applied: None,
@@ -298,7 +326,7 @@ impl Staging {
         let Some((streams, begun_at)) = self.streams_held(run, now)? else {
             return Ok(None);
         };
-        let report = read_json(&self.run_dir(run).join("report.json"))?;
+        let report = read_report(&self.run_dir(run).join("report.json"))?;
         Ok(Some(Whole {
             streams,
             begun_at,
@@ -387,7 +415,7 @@ impl Staging {
 
     /// The report of a run's apply, when one was kept.
     pub(crate) fn applied_report(&self, run: Id) -> Option<ImportReport> {
-        read_json(&self.run_dir(run).join("applied.json"))
+        read_report(&self.run_dir(run).join("applied.json"))
             .ok()
             .flatten()
     }
@@ -414,7 +442,11 @@ impl Staging {
             Some(meta)
                 if meta.begun_at == begun_at && meta.received.len() == meta.pieces as usize =>
             {
-                write_json(&self.run_dir(run).join(name), report)?;
+                let path = self.run_dir(run).join(name);
+                if !known(report) {
+                    return Err(unknown_word("write", &path));
+                }
+                write_json(&path, report)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -763,6 +795,9 @@ fn undo_job(
 #[cfg(test)]
 mod tests {
 
+    use ritornel_contract::{StreamTier, TierJoins};
+    use serde_json::json;
+
     use super::*;
     use crate::platform::assert_private_mode;
     use crate::testing::Scratch;
@@ -951,7 +986,21 @@ mod tests {
                 NOW + KEEP_MS + 2,
             )
             .unwrap();
-        let report = ImportReport {
+        let report = report();
+        assert!(!staging.save_report(run(), begun_at, &report).unwrap());
+        let later = NOW + KEEP_MS + 2;
+        assert!(staging.run(run(), later).unwrap().unwrap().report.is_none());
+        let (_, begun_again) = staging.streams(run(), later).unwrap().unwrap();
+        assert!(staging.save_report(run(), begun_again, &report).unwrap());
+        assert!(staging.run(run(), later).unwrap().unwrap().report.is_some());
+        // An apply's report is kept apart from the dry run's.
+        assert!(staging.applied_report(run()).is_none());
+        assert!(staging.save_applied(run(), begun_again, &report).unwrap());
+        assert_eq!(staging.applied_report(run()), Some(report));
+    }
+
+    fn report() -> ImportReport {
+        ImportReport {
             made_at_ms: NOW,
             grouper_version: 1,
             play_rule_version: 1,
@@ -970,17 +1019,49 @@ mod tests {
             paused: 0,
             problems: Vec::new(),
             samples: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn report_with_unknown_word_is_neither_kept_nor_read() {
+        let scratch = Scratch::new();
+        let staging = Staging::start(scratch.path().join("imports")).unwrap();
+        staging
+            .stage(run(), 0, 1, READER, &[stream("Low Tide")], NOW)
+            .unwrap();
+        let (_, begun_at) = staging.streams(run(), NOW).unwrap().unwrap();
+        let tier = |tier| TierJoins {
+            tier,
+            joined: 1,
+            second: 0,
         };
-        assert!(!staging.save_report(run(), begun_at, &report).unwrap());
-        let later = NOW + KEEP_MS + 2;
-        assert!(staging.run(run(), later).unwrap().unwrap().report.is_none());
-        let (_, begun_again) = staging.streams(run(), later).unwrap().unwrap();
-        assert!(staging.save_report(run(), begun_again, &report).unwrap());
-        assert!(staging.run(run(), later).unwrap().unwrap().report.is_some());
-        // An apply's report is kept apart from the dry run's.
+        for unknown in [
+            ImportReport {
+                problems: vec![ImportProblem::parse("no_passport")],
+                ..report()
+            },
+            ImportReport {
+                tiers: vec![tier(StreamTier::parse("d"))],
+                ..report()
+            },
+        ] {
+            assert!(staging.save_report(run(), begun_at, &unknown).is_err());
+            assert!(staging.save_applied(run(), begun_at, &unknown).is_err());
+        }
+        assert!(staging.run(run(), NOW).unwrap().unwrap().report.is_none());
         assert!(staging.applied_report(run()).is_none());
-        assert!(staging.save_applied(run(), begun_again, &report).unwrap());
-        assert_eq!(staging.applied_report(run()), Some(report));
+        let known = ImportReport {
+            tiers: vec![tier(StreamTier::Start)],
+            ..report()
+        };
+        for name in ["report.json", "applied.json"] {
+            let mut kept = serde_json::to_value(&known).unwrap();
+            kept["tiers"][0]["tier"] = json!("d");
+            write_json(&staging.run_dir(run()).join(name), &kept).unwrap();
+        }
+        assert!(staging.whole(run(), NOW).is_err());
+        assert!(staging.run(run(), NOW).unwrap().unwrap().report.is_none());
+        assert!(staging.applied_report(run()).is_none());
     }
 
     #[test]

@@ -452,7 +452,7 @@ impl Rig {
             .plan
             .actions
             .iter()
-            .map(|action| (action.kind, action.reason))
+            .map(|action| (action.kind, action.reason.clone()))
             .collect()
     }
 }
@@ -730,7 +730,7 @@ fn what_is_in_doubt_and_is_neither_side_is_a_conflict_and_is_signed_before_the_n
         .plan
         .actions
         .iter()
-        .map(|action| (action.kind, action.reason))
+        .map(|action| (action.kind, action.reason.clone()))
         .collect();
     assert_eq!(
         told,
@@ -770,9 +770,9 @@ fn a_file_put_where_an_artists_folder_was_is_in_the_way_and_stops_no_plan() {
             .plan
             .actions
             .iter()
-            .map(|action| (action.kind, action.reason))
+            .map(|action| (action.kind, action.reason.clone()))
             .collect::<Vec<_>>(),
-        [(Kind::Blocked, Reason::PathTaken); 4]
+        vec![(Kind::Blocked, Reason::PathTaken); 4]
     );
     assert_eq!(blocked.plan.close.len(), 4);
     assert_eq!(blocked.plan.unmanaged.len(), 1);
@@ -787,9 +787,9 @@ fn a_file_put_where_an_artists_folder_was_is_in_the_way_and_stops_no_plan() {
             .plan
             .actions
             .iter()
-            .map(|action| (action.kind, action.reason))
+            .map(|action| (action.kind, action.reason.clone()))
             .collect::<Vec<_>>(),
-        [(Kind::Blocked, Reason::PathTaken); 4]
+        vec![(Kind::Blocked, Reason::PathTaken); 4]
     );
     assert_eq!(blocked.plan.unmanaged[0].path, "Music");
     // Asked for by name all the same, they are not there.
@@ -923,7 +923,7 @@ fn a_file_is_removed_only_if_its_master_is_on_disk_at_that_moment() {
     at.cut_off(1, &mut first, 4);
     at.look();
     at.sql("DELETE FROM sync_rule");
-    assert_eq!(at.told(), [(Kind::Remove, Reason::NotWanted); 4]);
+    assert_eq!(at.told(), vec![(Kind::Remove, Reason::NotWanted); 4]);
     let master = |at: &Rig, n: usize| {
         at.library
             .sync_master(at.appearances[n], at.server, &at.roots())
@@ -974,7 +974,10 @@ fn a_file_is_removed_only_if_its_master_is_on_disk_at_that_moment() {
     let away = at.scratch.path().join("away");
     fs::rename(at.scratch.path().join("library"), &away).unwrap();
     assert_eq!(master(&at, 1), Master::Unreachable);
-    assert_eq!(at.told(), [(Kind::Blocked, Reason::MasterUnavailable); 4]);
+    assert_eq!(
+        at.told(),
+        vec![(Kind::Blocked, Reason::MasterUnavailable); 4]
+    );
     let unknown = at
         .library
         .sync_master(at.appearances[1], at.server, &HashMap::new())
@@ -986,7 +989,7 @@ fn a_file_is_removed_only_if_its_master_is_on_disk_at_that_moment() {
         "UPDATE source_item SET retired_at_ms = 5 WHERE id > 0;
          DELETE FROM placement;",
     );
-    assert_eq!(at.told(), [(Kind::Conflict, Reason::MasterGone); 4]);
+    assert_eq!(at.told(), vec![(Kind::Conflict, Reason::MasterGone); 4]);
 }
 
 #[test]
