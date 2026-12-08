@@ -17,7 +17,8 @@ const REBUILD: Migration = Migration {
 const INSERT_OBSERVATION: &str = "INSERT INTO history_observation (
     public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms, received_at_ms,
     zone_basis, ingested_at_revision, record_version, record, rev, device_read_id, device_object_id
-) VALUES (randomblob(16), 4, randomblob(16), ?1, 1, 21000, 21001, 'none', 5, 1, '{}', 5, ?2, ?3)";
+) VALUES (randomblob(16), coalesce((SELECT endpoint_id FROM device_read WHERE id = ?2), 4),
+          randomblob(16), ?1, 1, 21000, 21001, 'none', 5, 1, '{}', 5, ?2, ?3)";
 
 fn rows(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Vec<Value>>> {
     let mut stmt = conn.prepare(sql)?;

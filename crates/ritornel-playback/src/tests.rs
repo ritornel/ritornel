@@ -5044,6 +5044,37 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
 }
 
 #[test]
+fn listen_whose_id_another_player_holds_is_quarantined() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(60_000);
+    rig.stop();
+    let [staged] = rig.staged().try_into().unwrap();
+    let listen_id = staged.started.listen_id;
+    // Another server's player reported a listen under the same ID first.
+    let mut elsewhere = crate::outbox::record(&staged, None, None).unwrap();
+    elsewhere.played_on_server = id(0xab);
+    rig.library
+        .register_server(elsewhere.played_on_server, "Room", None)
+        .unwrap();
+    let taken = History::new(&rig.library)
+        .ingest_listen(&elsewhere, rig.stamps(), None)
+        .unwrap();
+    assert!(matches!(taken, ritornel_history::Ingested::Stored(_)));
+
+    let done = rig.deliver();
+    assert!(done.delivered.is_empty() && done.failed.is_empty());
+    assert_eq!(done.quarantined.len(), 1);
+    assert_eq!(done.quarantined[0].0, Some(listen_id));
+    assert_eq!(done.next_due_ms, None);
+    let [listed] = outbox_listens(&rig.server, true)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(listed.status, super::OutboxStatus::Quarantined);
+}
+
+#[test]
 fn corrupt_destination_keeps_listen_retriable() {
     use crate::Error;
 

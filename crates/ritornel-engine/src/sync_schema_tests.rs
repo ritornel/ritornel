@@ -662,19 +662,35 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
         "INSERT INTO device_read (kind, endpoint_id, read_at_ms, host_server_id, rev)
          VALUES ('counter', 1, 100, 1, 9)",
     );
+    refused(
+        &db,
+        "INSERT INTO device_read (kind, endpoint_id, read_at_ms, host_server_id, rev)
+         VALUES ('counter', 90, 100, 1, 9)",
+    );
+    // A player read by its counters, at a device_counter endpoint and with no log clock.
     db.execute_batch(
-        "INSERT INTO device_object
+        "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
+         VALUES (91, randomblob(16), 'device_counter', 'Invented counter', 9);
+         INSERT INTO device
+           (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json, id3v1,
+            layout, music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock,
+            created_at_ms, rev)
+         VALUES (2, randomblob(16), 'player', 'zune', 1, 'Invented counter', 'ready', 91, '{}', 0,
+                 'artist_album', 'Music', 'ask', 'nothing', 1, 0, NULL, 1, 9);
+         INSERT INTO device_epoch (id, device_id, number, root_uuid, started_at_ms, rev)
+         VALUES (2, 2, 1, randomblob(16), 1, 9);
+         INSERT INTO device_object
            (id, device_id, epoch_id, track_id, source_item_id, source_revision_id,
             object_key, projection_key, size_bytes, sampled_hash, file_hash, written_at_ms, rev)
-         VALUES (2, 1, 1, (SELECT id FROM track LIMIT 1), 1, 1,
+         VALUES (2, 2, 2, (SELECT id FROM track LIMIT 1), 1, 1,
                  '0000000000000002', zeroblob(32), 1000, zeroblob(32),
                  zeroblob(32), 2, 9);
          INSERT INTO device_read (id, kind, endpoint_id, read_at_ms, host_server_id, rev)
-         VALUES (10, 'counter', 90, 100, 1, 9);
+         VALUES (10, 'counter', 91, 100, 1, 9);
          INSERT INTO device_counter_snapshot
            (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms, play_count,
              rating, rev)
-         VALUES (1, 90, 10, 2, '0000000000000002', 'read', 100, 2, 8, 9);",
+         VALUES (1, 91, 10, 2, '0000000000000002', 'read', 100, 2, 8, 9);",
     )
     .unwrap();
     // Contradictory object_key for device_object_id on snapshot must be rejected.
@@ -683,7 +699,7 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
         "INSERT INTO device_counter_snapshot
            (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms, play_count,
              rating, rev)
-         VALUES (2, 90, 10, 1, '0000000000000001', 'read', 100, 2, 8, 9)",
+         VALUES (2, 91, 10, 1, '0000000000000001', 'read', 100, 2, 8, 9)",
     );
     // A counter play references a matching counter read and its file's source item.
     let play = |source_item: i64, device_object: &str, device_read: &str| {
@@ -692,7 +708,7 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
                (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
                 captured_at_ms, received_at_ms, zone_basis, device_read_id,
                 device_object_id, record_version, record, ingested_at_revision, rev)
-             VALUES (950, randomblob(16), 90, X'd1d1', 'device_counter', {source_item}, 1, 100,
+             VALUES (950, randomblob(16), 91, X'd1d1', 'device_counter', {source_item}, 1, 100,
                      100, 'none', {device_read}, {device_object}, 1, '{{}}', 9, 9)"
         )
     };
@@ -744,7 +760,7 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
         "INSERT INTO device_counter_snapshot
            (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
             play_count, rating, rev)
-         VALUES (2, 90, 11, 2, '0000000000000002', 'read', 100, 2, 8, 9)",
+         VALUES (2, 91, 11, 2, '0000000000000002', 'read', 100, 2, 8, 9)",
     );
     refused(&db, &play(1, "2", "11"));
     refused(
@@ -768,6 +784,9 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
         "UPDATE history_observation SET record = '{}' WHERE id = 950",
         "DELETE FROM history_observation WHERE id = 950",
         "UPDATE history_endpoint SET kind = 'player' WHERE id = 90",
+        "UPDATE history_endpoint SET kind = 'device_log' WHERE id = 91",
+        "UPDATE device SET log_clock = 'utc' WHERE id = 2",
+        "UPDATE device SET log_clock = NULL WHERE id = 1",
     ] {
         refused(&db, sql);
     }

@@ -324,7 +324,8 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
          INSERT INTO history_endpoint
            (id, public_uuid, kind, server_id, name, player_uuid, rev)
            VALUES (1, randomblob(16), 'player', 1, 'p', randomblob(16), 1),
-                  (2, randomblob(16), 'device_log', 1, 'd', NULL, 1);
+                  (2, randomblob(16), 'device_log', 1, 'd', NULL, 1),
+                  (3, randomblob(16), 'device_counter', 1, 'z', NULL, 1);
          INSERT INTO history_observation
            (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
             captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record,
@@ -367,10 +368,12 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
             log_clock, created_at_ms, rev)
            VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'ipod', 'new', 2, '{}',
-                   0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 1);
+                   0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 1),
+                  (2, randomblob(16), 'player', 'zune', 1, 'zune', 'new', 3, '{}',
+                   0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, NULL, 100, 1);
          INSERT INTO device_epoch
            (id, device_id, number, root_uuid, started_at_ms, rev)
-           VALUES (1, 1, 1, randomblob(16), 100, 1);
+           VALUES (1, 1, 1, randomblob(16), 100, 1), (2, 2, 1, randomblob(16), 100, 1);
          INSERT INTO device_read
            (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
             file_hash, file_bytes, read_at_ms, host_server_id, rev)
@@ -381,11 +384,13 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             object_key, projection_key, size_bytes, sampled_hash, file_hash,
             written_at_ms, rev)
            VALUES (1, 1, 1, 2, 1, 1, 'a.flac', zeroblob(32), 100, zeroblob(32), zeroblob(32),
+                   100, 1),
+                  (2, 2, 2, 2, 1, 1, 'a.wma', zeroblob(32), 100, zeroblob(32), zeroblob(32),
                    100, 1);
          INSERT INTO device_counter_snapshot
            (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
             play_count, rating, rev)
-           VALUES (1, 2, NULL, 1, 'a.flac', 'written', 100, 1, 0, 1);",
+           VALUES (1, 3, NULL, 2, 'a.wma', 'written', 100, 1, 0, 1);",
     )
     .unwrap();
 
@@ -509,7 +514,7 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             "INSERT OR REPLACE INTO device_counter_snapshot
                (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
                 play_count, rating, rev)
-             VALUES (1, 2, NULL, 1, 'a.flac', 'written', 200, 2, 0, 99)",
+             VALUES (1, 3, NULL, 2, 'a.wma', 'written', 200, 2, 0, 99)",
         ),
     ];
 
@@ -699,13 +704,13 @@ fn device_endpoint_triggers_hold() {
     // A device with only a device_counter_snapshot (no history_observation) is also locked.
     lib.execute_batch(
         "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
-           VALUES (4, randomblob(16), 'device_log', 'ipod4', 1);
+           VALUES (4, randomblob(16), 'device_counter', 'zune4', 1);
          INSERT INTO device
            (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
             id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
             log_clock, created_at_ms, rev)
-           VALUES (2, randomblob(16), 'player', 'rockbox', 1, 'ipod2', 'new', 4, '{}',
-                   0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 1);
+           VALUES (2, randomblob(16), 'player', 'zune', 1, 'zune2', 'new', 4, '{}',
+                   0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, NULL, 100, 1);
          INSERT INTO device_epoch
            (id, device_id, number, root_uuid, started_at_ms, rev)
            VALUES (2, 2, 1, randomblob(16), 100, 1);
@@ -718,17 +723,80 @@ fn device_endpoint_triggers_hold() {
          INSERT INTO device_counter_snapshot
            (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
             play_count, rating, rev)
-           VALUES (1, 4, NULL, 2, 'b.flac', 'written', 100, 0, 0, 1);",
+           VALUES (1, 4, NULL, 2, 'b.flac', 'written', 100, 0, 0, 1);
+         INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
+           VALUES (5, randomblob(16), 'device_counter', 'zune5', 1);",
     )
     .unwrap();
     let snap_err = lib
-        .execute("UPDATE device SET endpoint_id = 3 WHERE id = 2", [])
+        .execute("UPDATE device SET endpoint_id = 5 WHERE id = 2", [])
         .unwrap_err()
         .to_string();
     assert!(
         snap_err.contains("endpoint cannot change"),
         "unexpected device snapshot error: {snap_err}"
     );
+}
+
+#[test]
+fn device_log_clock_matches_its_endpoint_kind() {
+    let lib = library();
+    seed_device_fixture(&lib);
+    lib.execute(
+        "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
+         VALUES (3, randomblob(16), 'device_counter', 'zune', 1)",
+        [],
+    )
+    .unwrap();
+    let device = |id: i64, endpoint: i64, clock: Option<&str>| {
+        lib.execute(
+            "INSERT INTO device
+               (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
+                id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
+                log_clock, created_at_ms, rev)
+             VALUES (?1, randomblob(16), 'player', 'zune', 1, 'zune', 'new', ?2, '{}',
+                     0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, ?3, 100, 1)",
+            rusqlite::params![id, endpoint, clock],
+        )
+    };
+    let kind_err = |result: rusqlite::Result<usize>| {
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("a device with a log clock"), "{err}");
+    };
+    // A log clock goes with a device_log endpoint, and none with a counter one.
+    kind_err(device(2, 3, Some("utc")));
+    kind_err(device(2, 1, None));
+    device(2, 3, None).unwrap();
+    kind_err(lib.execute("UPDATE device SET log_clock = 'local' WHERE id = 2", []));
+    kind_err(lib.execute("UPDATE device SET log_clock = NULL WHERE id = 1", []));
+
+    // A read is of its endpoint's kind.
+    let read = |id: i64, kind: &str, endpoint: i64| {
+        let log = kind == "log";
+        lib.execute(
+            "INSERT INTO device_read
+               (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
+                file_hash, file_bytes, read_at_ms, host_server_id, rev)
+             VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN randomblob(16) END, CASE WHEN ?4 THEN 0 END,
+                     CASE WHEN ?4 THEN 'l.log' END, CASE WHEN ?4 THEN 1 END,
+                     CASE WHEN ?4 THEN zeroblob(32) END, CASE WHEN ?4 THEN 1 END, 100, 1, 1)",
+            rusqlite::params![id, kind, endpoint, log],
+        )
+    };
+    for (kind, endpoint) in [("log", 3), ("counter", 1)] {
+        let err = read(2, kind, endpoint).unwrap_err().to_string();
+        assert!(err.contains("a log read requires"), "{err}");
+    }
+    read(2, "counter", 3).unwrap();
+
+    // A counter endpoint a device is read from stays one.
+    for change in [
+        "UPDATE history_endpoint SET kind = 'device_log' WHERE id = 3",
+        "DELETE FROM history_endpoint WHERE id = 3",
+    ] {
+        let err = lib.execute(change, []).unwrap_err().to_string();
+        assert!(err.contains("stays one"), "{change}: {err}");
+    }
 }
 
 #[test]

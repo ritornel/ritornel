@@ -46,8 +46,20 @@ pub struct Delivered {
 /// Whether `error`, from the destination, is a permanent rejection of the
 /// listen that retrying will never fix. The destination's own corruption is
 /// not the listen's, and is tried again.
+///
+/// A hub's own player delivers into the library it holds, so a listen that
+/// library cannot take ([`Error::BadListen`]) names what this server itself
+/// lost, and waits in quarantine for an operator. A satellite's hub answers
+/// the same refusal as `invalid` with no reason, which the satellite tries
+/// again, since the hub it reaches may yet be restored or relinked; what
+/// reaches it here as [`Error::RejectedListen`] is only what no hub takes.
+/// [`Error::CommandMismatch`] is a listen whose ID another endpoint's listen
+/// holds, which no retry changes on either path.
 fn is_permanent(error: &Error) -> bool {
-    matches!(error, Error::BadListen(_) | Error::RejectedListen(_))
+    matches!(
+        error,
+        Error::BadListen(_) | Error::RejectedListen(_) | Error::CommandMismatch { .. }
+    )
 }
 
 /// The record a staged listen is sent as.

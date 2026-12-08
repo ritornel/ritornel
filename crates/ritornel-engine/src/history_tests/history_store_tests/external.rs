@@ -139,13 +139,17 @@ fn a_listen_on_an_external_player_is_kept_at_its_endpoint_and_taken_once() {
         rendered(&at.library),
         ["player master - -", "Kitchen stream_master speaker upnp"]
     );
-    // The same listen ID at the other endpoint is another listen.
-    let mut same_key = on_device(&at, 1, 0, T0 + 30 * MINUTE, 240_000);
-    assert!(matches!(
-        at.send(&same_key, PlayRule::CURRENT),
-        Ingested::Stored(_)
-    ));
+    // A capture keeps its ID as its public ID, so the same listen ID at the
+    // other endpoint is refused, and nothing is written.
+    let reused = on_device(&at, 1, 0, T0 + 30 * MINUTE, 240_000);
+    let stamps = at.stamps(&reused);
+    let refused = ingest_listen_by(&at.library.history(), &reused, stamps, PlayRule::CURRENT);
+    assert!(
+        matches!(refused, Err(Error::CommandMismatch { .. })),
+        "{refused:?}"
+    );
     // And with another payload at its own, a conflict.
+    let mut same_key = there.clone();
     same_key.seek_count = 4;
     assert_eq!(at.send(&same_key, PlayRule::CURRENT), Ingested::Conflict);
     assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);

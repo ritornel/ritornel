@@ -3835,9 +3835,9 @@ mod tests {
         conn.execute(
             "UPDATE library_meta
              SET catalog_revision = projected_catalog_revision,
-                 derived_schema_version = 0
+                 derived_schema_version = ?1
              WHERE id = 1",
-            [],
+            [ritornel_engine::DERIVED_SCHEMA_VERSION + 1],
         )
         .unwrap();
         assert!(matches!(

@@ -29,12 +29,11 @@ use crate::library_store::{OWN_PLAYER, Write, add_player_endpoint};
 use crate::{Client, Error, Id, WriteRequest};
 use ritornel_domain::scrobble::same_track;
 use ritornel_store::history_record::{
-    CAPTURE_RECORD_VERSION, CaptureHardwareKind, CapturePlayedVia, CorrectionRecord,
-    RECORD_VERSION, ScrobbleRecord,
+    AdjustmentRecord, CorrectionRecord, RECORD_VERSION, ScrobbleRecord,
 };
 pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
 pub use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
-use ritornel_store::{HistoryInputs, HistorySnapshotToken, sql_row};
+use ritornel_store::{HistoryInputs, HistorySnapshotToken, SelectSpec, sql_row};
 
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
 /// names it: what the library's commit hook is told.
@@ -998,8 +997,13 @@ fn drop_plays_of(
     Ok(dropped_keys)
 }
 
-/// Computes the deterministic 16-byte `history_observation.public_uuid` for
-/// `(endpoint, external_key)`.
+/// Computes the deterministic 16-byte `history_observation.public_uuid` of an
+/// imported or device observation from `(endpoint, external_key)`.
+///
+/// Observations minted by Ritornel, captures and corrections, keep their own
+/// UUID, their `external_key`, as `public_uuid`; imported and device
+/// observations derive it deterministically from `(endpoint_uuid,
+/// external_key)`, since their source key is no UUID of Ritornel's.
 pub(crate) fn obs_uuid(
     connection: &Connection,
     endpoint: i64,
@@ -1574,7 +1578,7 @@ struct Adjustment<'a> {
 fn insert_correction(
     write: &Write<'_>,
     (manual, key, listener): (i64, Id, i64),
-    record: &serde_json::Value,
+    record: &AdjustmentRecord,
     adjustment: &Adjustment<'_>,
     targets: &[i64],
 ) -> Result<i64, Error> {
@@ -1582,7 +1586,6 @@ fn insert_correction(
     // it yet, such as a window a rebuild under way has not derived.
     inputs_changed(write)?;
     let connection = write.connection();
-    let obs_id = obs_uuid(connection, manual, key.as_bytes())?;
     connection
         .prepare_cached(
             "INSERT INTO history_observation
@@ -1591,14 +1594,14 @@ fn insert_correction(
              VALUES (?1, ?2, ?3, 'correction', ?4, ?5, ?5, 'none', ?6, ?7, ?8, ?6)",
         )?
         .execute(rusqlite::params![
-            obs_id,
+            key.as_bytes(),
             manual,
             key.as_bytes(),
             listener,
             write.now_ms(),
             write.rev(),
             RECORD_VERSION,
-            record.to_string(),
+            serde_json::to_string(record)?,
         ])?;
     let correction = connection.last_insert_rowid();
     let window = adjustment.window;
@@ -1659,7 +1662,10 @@ test_helper! {
             )
             .optional()?
             .ok_or(Error::Corrupt("a library with no manual endpoint"))?;
-        let payload = serde_json::json!({ "verb": "exclude", "reason": reason, "note": note });
+        let payload = AdjustmentRecord::Exclude {
+            reason: reason.map(str::to_owned),
+            note: Some(note.to_owned()),
+        };
         for target in targets {
             let listener: i64 = connection.query_row(
                 "SELECT listener_id FROM history_observation WHERE id = ?1",
@@ -1712,11 +1718,10 @@ fn revoke_by(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let key = write.new_id()?;
-    let payload = serde_json::json!({
-        "verb": "revoke",
-        "target": Id::from_bytes(target).to_string(),
-        "note": note,
-    });
+    let payload = AdjustmentRecord::Revoke {
+        target: Id::from_bytes(target),
+        note: note.map(str::to_owned),
+    };
     let adjustment = Adjustment {
         verb: "revoke",
         note,
@@ -2039,28 +2044,17 @@ fn server_row(connection: &Connection, server: Id) -> Result<Option<i64>, Error>
 
 /// Whether `stored`, a listen's record as this library holds it, is `record`,
 /// written as `payload`: the same listen sent again, though its fields be
-/// written in another order, as a library imported from an older one holds
-/// them.
-fn same_listen(ver: i64, stored: &str, payload: &str, record: &ListenRecord) -> bool {
-    use CaptureHardwareKind::{Headphones, Other as HwOther};
-    use CapturePlayedVia::{Bluetooth, Carplay, Local, Other as ViaOther, Usb};
-    stored == payload
-        || serde_json::from_str::<ListenRecord>(stored).is_ok_and(|mut s| {
-            if ver < CAPTURE_RECORD_VERSION {
-                if s.device_kind == Some(HwOther) && record.device_kind == Some(Headphones) {
-                    s.device_kind = record.device_kind;
-                }
-                if s.via == Some(ViaOther)
-                    && matches!(record.via, Some(Local | Usb | Bluetooth | Carplay))
-                {
-                    s.via = record.via;
-                }
-                if s.output_name.is_none() && s.platform.is_none() {
-                    (s.output_name, s.platform) = (record.output_name.clone(), record.platform);
-                }
-            }
-            s == *record
-        })
+/// written in another order.
+fn same_listen(stored: &str, payload: &str, record: &ListenRecord) -> bool {
+    stored == payload || serde_json::from_str::<ListenRecord>(stored).is_ok_and(|s| s == *record)
+}
+
+ritornel_store::sql_row! {
+    /// A listen held under the key of one sent at its endpoint.
+    struct HeldListen {
+        id: i64,
+        record: String,
+    }
 }
 
 /// Stores one listen, in the transaction of `write`, and derives its play.
@@ -2097,16 +2091,17 @@ fn ingest(
             ));
         }
     };
-    let existing: Option<(i64, i64, String)> = connection
-        .query_row(
-            "SELECT id, record_version, record FROM history_observation WHERE endpoint_id = ?1
-              AND external_key = ?2",
-            (endpoint, record.listen_id.as_bytes()),
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    if let Some((first, stored_version, stored)) = existing {
-        if same_listen(stored_version, &stored, payload, record) {
+    let existing = HeldListen::query_optional(
+        connection,
+        "FROM history_observation WHERE endpoint_id = ?1 AND external_key = ?2",
+        (endpoint, record.listen_id.as_bytes()),
+    )?;
+    if let Some(HeldListen {
+        id: first,
+        record: stored,
+    }) = existing
+    {
+        if same_listen(&stored, payload, record) {
             return Ok(Ingested::Duplicate);
         }
         connection.execute(
@@ -2124,6 +2119,19 @@ fn ingest(
             ),
         )?;
         return Ok(Ingested::Conflict);
+    }
+    // A capture keeps its own ID as its public ID, so an observation that
+    // already holds it is of another endpoint: the ID was used again for
+    // another listen. The listen is well formed, and never this one.
+    let id_taken: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM history_observation WHERE public_uuid = ?1)",
+        [record.listen_id.as_bytes()],
+        sql_row::scalar,
+    )?;
+    if id_taken {
+        return Err(Error::CommandMismatch {
+            command: record.listen_id,
+        });
     }
     let one = |sql: &str, id: &Id| -> Result<Option<i64>, Error> {
         Ok(connection
@@ -2184,7 +2192,6 @@ fn ingest(
         .zone
         .as_deref()
         .and_then(|zone| derive::local_time(record.started_at_ms, zone));
-    let obs_id = obs_uuid(connection, endpoint, record.listen_id.as_bytes())?;
     connection.execute(
         "INSERT INTO history_observation
            (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
@@ -2194,7 +2201,7 @@ fn ingest(
          VALUES (?1, ?2, ?3, 'capture', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                  ?17, ?18, ?19, ?20, ?21, ?19)",
         rusqlite::params![
-            obs_id,
+            record.listen_id.as_bytes(),
             endpoint,
             record.listen_id.as_bytes(),
             source_item,
@@ -2217,7 +2224,7 @@ fn ingest(
             record.started_at_ms,
             record.continues.as_ref().map(Id::as_bytes),
             write.rev(),
-            CAPTURE_RECORD_VERSION,
+            record.v,
             payload,
         ],
     )?;
@@ -2473,17 +2480,17 @@ impl crate::History<'_> {
         }
     }
 
-    /// The record version and payload this library holds of the listen `record` is of.
-    fn stored_payload(&self, record: &ListenRecord) -> Result<Option<(i64, String)>, Error> {
+    /// The payload this library holds of the listen `record` is of.
+    fn stored_payload(&self, record: &ListenRecord) -> Result<Option<String>, Error> {
         let (player, key) = (record.played_by(), record.listen_id);
         self.read(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT o.record_version, o.record FROM history_observation o
+                    "SELECT o.record FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
                      WHERE e.kind = 'player' AND e.player_uuid = ?1 AND o.external_key = ?2",
                     (player.as_bytes(), key.as_bytes()),
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    sql_row::scalar,
                 )
                 .optional()?)
         })
@@ -2495,7 +2502,7 @@ impl crate::History<'_> {
         let payload = serde_json::to_string(record)?;
         Ok(self
             .stored_payload(record)?
-            .is_some_and(|(ver, stored)| !same_listen(ver, &stored, &payload, record)))
+            .is_some_and(|stored| !same_listen(&stored, &payload, record)))
     }
 
     fn ingest_listen_with(
@@ -2520,7 +2527,7 @@ impl crate::History<'_> {
         if read_first
             && self
                 .stored_payload(record)?
-                .is_some_and(|(ver, stored)| same_listen(ver, &stored, &payload, record))
+                .is_some_and(|stored| same_listen(&stored, &payload, record))
         {
             return Ok(Ingested::Duplicate);
         }
@@ -2963,12 +2970,11 @@ impl crate::History<'_> {
             };
 
             let correction_key = write.new_id()?;
-            let payload = serde_json::json!({
-                "verb": "set_recording",
-                "recording": recording.map(|id| id.to_string()),
-                "appearance": appearance.map(|id| id.to_string()),
-                "note": note,
-            });
+            let payload = AdjustmentRecord::SetRecording {
+                recording,
+                appearance,
+                note: note.clone(),
+            };
             let adjustment = Adjustment {
                 verb: "set_recording",
                 note: note.as_deref(),

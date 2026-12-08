@@ -1049,6 +1049,14 @@ impl LibraryStore {
                     [row],
                     |found| Ok((found.get(0)?, found.get(1)?)),
                 )?;
+                // An endpoint held with no log clock is a `device_counter`
+                // one, as the device's triggers keep it: a player read by
+                // its counters keeps no log for a clock to date.
+                if endpoint.is_some() && prev_clock.is_none() {
+                    return Err(Error::Invalid(
+                        "a player whose plays are read from its counters keeps no play log",
+                    ));
+                }
                 let next_clock = word(log_clock)?;
                 set("log_clock", &next_clock)?;
                 if let Some(endpoint) = endpoint

@@ -187,10 +187,14 @@ impl LibraryStore {
 
 fn ensure_replica_ready(conn: &Connection, schema: &str) -> Result<(), Error> {
     let sql = format!(
-        "SELECT (history_rebuild_pending <> 0 OR derived_schema_version = 0)
+        "SELECT (history_rebuild_pending <> 0 OR derived_schema_version <> ?1)
          FROM {schema}.library_meta WHERE id = 1"
     );
-    if conn.query_row(&sql, [], crate::sql_row::scalar)? {
+    if conn.query_row(
+        &sql,
+        [crate::DERIVED_SCHEMA_VERSION],
+        crate::sql_row::scalar,
+    )? {
         return Err(Error::HistoryRebuilding);
     }
     Ok(())
@@ -319,14 +323,6 @@ mod tests {
         .unwrap();
         store.close().unwrap();
 
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute(
-            "UPDATE library_meta SET derived_schema_version = 0 WHERE id = 1",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-
         let reopened = LibraryStore::open(
             &db_path,
             server.server_id,
@@ -334,6 +330,15 @@ mod tests {
             Arc::new(CountingEntropy::default()),
         )
         .unwrap();
+        // Derived tables of another version than this program's: opened
+        // first, since a newer one is refused at open.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE library_meta SET derived_schema_version = ?1 WHERE id = 1",
+            [crate::DERIVED_SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+        drop(conn);
         let out_dir = tempfile::tempdir().unwrap();
         let replica_path = out_dir.path().join("catalog.db");
         let err = reopened.export_catalog_replica(&replica_path).unwrap_err();
@@ -353,7 +358,10 @@ mod tests {
             Arc::new(CountingEntropy::default()),
         )
         .unwrap();
-        mem_store.exec_for_test("UPDATE library_meta SET derived_schema_version = 0 WHERE id = 1");
+        mem_store.exec_for_test(
+            "UPDATE library_meta SET derived_schema_version = derived_schema_version + 1
+             WHERE id = 1",
+        );
         let mem_replica = out_dir.path().join("mem-catalog.db");
         let mem_err = mem_store.export_catalog_replica(&mem_replica).unwrap_err();
         assert!(matches!(mem_err, Error::HistoryRebuilding), "{mem_err:?}");

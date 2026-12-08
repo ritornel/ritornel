@@ -748,6 +748,32 @@ fn counter_deltas_idle_narrowing_partial_reads_and_unmanaged_filtering() {
 }
 
 #[test]
+fn counter_player_reports_at_a_counter_endpoint_with_no_log_clock() {
+    let at = rig();
+    at.sync_add(1, true, 0x1111_0001, [0xaa; 32]);
+    let bound = "FROM device t JOIN history_endpoint e ON e.id = t.endpoint_id";
+    assert_eq!(
+        at.count(&format!(
+            "SELECT count(*) {bound} WHERE e.kind = 'device_counter' AND t.log_clock IS NULL"
+        )),
+        1
+    );
+    let refused = at.library.change_sync_target(
+        request(),
+        at.target,
+        TargetChanges {
+            log_clock: Some(ritornel_contract::DeviceLogClock::Utc),
+            ..TargetChanges::default()
+        },
+    );
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    assert_eq!(
+        at.count("SELECT count(*) FROM device WHERE log_clock IS NOT NULL"),
+        0
+    );
+}
+
+#[test]
 fn implausible_counter_delta_archives_snapshot_without_phantom_plays() {
     let at = rig();
     let key1 = ObjectKey::Persistent(0x1111_0001).to_storage();

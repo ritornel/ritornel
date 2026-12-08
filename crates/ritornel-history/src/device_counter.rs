@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::library_store::Write;
 use crate::{Error, Id, WriteRequest};
-use ritornel_store::history_record::RECORD_VERSION;
+use ritornel_store::history_record::{CounterRecord, RECORD_VERSION};
 
 /// What a write that takes in a device's counters is called. It marks `STATS`
 /// when plays change and `RATINGS` when loves do, each on its own.
@@ -106,7 +106,9 @@ fn target_of(connection: &Connection, target: Id) -> Result<Target, Error> {
 }
 
 /// Ensures a counter-based target has a `history_endpoint`, creating a new
-/// `device_log` endpoint if none exists yet.
+/// `device_counter` endpoint if none exists yet. A counter-based player
+/// keeps no play log, so its target's `log_clock` is left `NULL`, as the
+/// endpoint's kind requires.
 pub(crate) fn ensure_counter_endpoint(
     write: &Write<'_>,
     target_row: i64,
@@ -126,14 +128,12 @@ pub(crate) fn ensure_counter_endpoint(
     }
     connection.execute(
         "INSERT INTO history_endpoint (public_uuid, kind, name, rev)
-         VALUES (?1, 'device_log', ?2, ?3)",
+         VALUES (?1, 'device_counter', ?2, ?3)",
         (write.new_id()?.as_bytes(), name, write.rev()),
     )?;
     let endpoint = connection.last_insert_rowid();
     connection.execute(
-        "UPDATE device
-         SET endpoint_id = ?2, log_clock = coalesce(log_clock, 'utc'), rev = ?3
-         WHERE id = ?1",
+        "UPDATE device SET endpoint_id = ?2, log_clock = NULL, rev = ?3 WHERE id = ?1",
         (target_row, endpoint, write.rev()),
     )?;
     Ok(endpoint)
@@ -558,17 +558,16 @@ impl ToIngest {
             let ordinal = prev_count.saturating_add(offset);
             let ext_key = source_key(read_id, entry.object_key, ordinal);
             let obs_id = crate::history_store::obs_uuid(connection, endpoint, &ext_key)?;
-            let record = serde_json::json!({
-                "readId": read_id,
-                "snapshotId": snapshot_id,
-                "objectKey": entry.object_key,
-                "playOrdinal": ordinal,
-                "playCount": entry.play_count,
-                "rating": entry.rating,
-                "notBeforeMs": not_before_ms,
-                "notAfterMs": not_after_ms,
-            })
-            .to_string();
+            let record = serde_json::to_string(&CounterRecord {
+                read_id,
+                snapshot_id,
+                object_key: entry.object_key.to_owned(),
+                play_ordinal: ordinal.into(),
+                play_count: entry.play_count.into(),
+                rating: entry.rating.into(),
+                not_before_ms,
+                not_after_ms,
+            })?;
             connection
                 .prepare_cached(
                     "INSERT INTO history_observation

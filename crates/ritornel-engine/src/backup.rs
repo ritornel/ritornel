@@ -1233,9 +1233,9 @@ mod tests {
         let conn = Connection::open(&src).unwrap();
         conn.execute(
             "UPDATE library_meta
-             SET history_rebuild_pending = 0, derived_schema_version = 0
+             SET history_rebuild_pending = 0, derived_schema_version = ?1
              WHERE id = 1",
-            [],
+            [ritornel_store::DERIVED_SCHEMA_VERSION + 1],
         )
         .unwrap();
         assert_eq!(

@@ -1,7 +1,7 @@
 //! What `history_observation` and `history_observation_raw` hold, shared by
-//! the history store and by the import of an older library: the record's
-//! version, a scrobble's record, the raw-reply codec, and the token a reader
-//! of derived history takes. See "Observation records" in docs/internals/history.md.
+//! the history store and the playing server's outbox: the record's version,
+//! each kind's record, the raw-reply codec, and the token a reader of derived
+//! history takes. See "Observation records" in docs/internals/history.md.
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -11,8 +11,11 @@ use ritornel_contract::{HardwareKind, Id, Platform, PlayedVia};
 
 use crate::{Error, cold};
 
-/// Deterministic 16-byte `history_observation.public_uuid` derived from the
-/// observation's immutable `(endpoint_uuid, external_key)` identity.
+/// Deterministic 16-byte `history_observation.public_uuid` of an imported or
+/// device observation, derived from its immutable `(endpoint_uuid,
+/// external_key)` identity. An observation Ritornel mints itself, a capture
+/// or a correction, keeps its own UUID, its `external_key`, as its
+/// `public_uuid` instead.
 pub fn observation_uuid(endpoint_uuid: [u8; 16], external_key: &[u8]) -> [u8; 16] {
     let mut hash = Sha256::new();
     hash.update(b"ritornel:observation\0");
@@ -147,18 +150,52 @@ capture_words! {
     }
 }
 
-/// The `record_version` of non-listen observation records and migrated history rows.
+/// The `record_version` of every observation record but a capture's, whose
+/// row keeps its record's own version, [`ListenRecord::v`].
 pub const RECORD_VERSION: i64 = 1;
 
-/// The `record_version` of live `'listen'` observations written with capture-only
-/// `deviceKind` and `via` distinctions.
-pub const CAPTURE_RECORD_VERSION: i64 = 2;
-
 /// What a correction's record says: why an exclusion was made, if it says.
+/// It reads what [`AdjustmentRecord`] writes.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CorrectionRecord {
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// A correction's record as it is written, by its `verb`. What it does not
+/// say is left out rather than written as `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verb", rename_all = "snake_case")]
+pub enum AdjustmentRecord {
+    /// Sets an observation aside.
+    Exclude {
+        /// Why, where the code that made it says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// What the person who made it wrote.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Undoes another correction.
+    Revoke {
+        /// The correction undone, by its ID.
+        target: Id,
+        /// See `Exclude::note`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Says which recording, or which appearance of it, plays were of.
+    SetRecording {
+        /// The recording, or none to unbind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recording: Option<Id>,
+        /// The appearance, where one is named.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        appearance: Option<Id>,
+        /// See `Exclude::note`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
 }
 
 /// What a history service said of one play, as the `record` of an `import`
@@ -324,14 +361,20 @@ pub struct LineRecord {
     pub possible_repeat: bool,
 }
 
-/// What a counter play's observation record says of when it was.
-#[derive(Debug, Clone, Deserialize)]
+/// What a counter play's observation record says: the read and snapshot it
+/// came from, which play of the object's count it is, what the counters said,
+/// and when it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CounterRecord {
     pub read_id: i64,
     pub snapshot_id: i64,
     pub object_key: String,
     pub play_ordinal: i64,
+    /// The object's play count the read reported.
+    pub play_count: i64,
+    /// The object's raw rating the read reported.
+    pub rating: i64,
     pub not_before_ms: i64,
     pub not_after_ms: i64,
 }
@@ -566,6 +609,80 @@ mod tests {
                 "playedAtMs": 2000, "artist": "Field Notes", "album": "Daybreak",
                 "title": "First Light",
                 "artistMbid": "artist-id", "albumMbid": "album-id", "trackMbid": "track-id"
+            }),
+        );
+    }
+
+    #[test]
+    fn counter_record_shape() {
+        let counter = CounterRecord {
+            read_id: 4,
+            snapshot_id: 9,
+            object_key: "Music/a.wma".into(),
+            play_ordinal: 2,
+            play_count: 3,
+            rating: 8,
+            not_before_ms: 1000,
+            not_after_ms: 2000,
+        };
+        assert_stored_record(
+            &counter,
+            json!({
+                "readId": 4, "snapshotId": 9, "objectKey": "Music/a.wma", "playOrdinal": 2,
+                "playCount": 3, "rating": 8, "notBeforeMs": 1000, "notAfterMs": 2000
+            }),
+        );
+    }
+
+    #[test]
+    fn adjustment_record_shape() {
+        let id = |byte| Id::from_bytes([byte; 16]);
+        let bare = [
+            (
+                AdjustmentRecord::Exclude {
+                    reason: None,
+                    note: None,
+                },
+                json!({ "verb": "exclude" }),
+            ),
+            (
+                AdjustmentRecord::Revoke {
+                    target: id(1),
+                    note: None,
+                },
+                json!({ "verb": "revoke", "target": "01010101-0101-0101-0101-010101010101" }),
+            ),
+            (
+                AdjustmentRecord::SetRecording {
+                    recording: None,
+                    appearance: None,
+                    note: None,
+                },
+                json!({ "verb": "set_recording" }),
+            ),
+        ];
+        for (record, golden) in bare {
+            assert_stored_record(&record, golden);
+        }
+        let exclude = AdjustmentRecord::Exclude {
+            reason: Some("shifted_read".into()),
+            note: Some("a copy".into()),
+        };
+        let golden = json!({ "verb": "exclude", "reason": "shifted_read", "note": "a copy" });
+        assert_stored_record(&exclude, golden.clone());
+        let read: CorrectionRecord = serde_json::from_value(golden).unwrap();
+        assert_eq!(read.reason.as_deref(), Some("shifted_read"));
+        assert_stored_record(
+            &AdjustmentRecord::SetRecording {
+                recording: Some(id(2)),
+                appearance: Some(id(3)),
+                note: Some("fixed".into()),
+            },
+            json!({
+                "verb": "set_recording",
+                "recording": "02020202-0202-0202-0202-020202020202",
+                "appearance": "03030303-0303-0303-0303-030303030303",
+                "note": "fixed"
             }),
         );
     }
