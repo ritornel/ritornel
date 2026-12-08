@@ -48,9 +48,9 @@ max_replica_tables = 16
 max_replica_virtual_tables = 1
 
 [contract]
-# Exact v0.2 counts at contract v18: 116 RPC methods and 499 wire types.
+# Exact v0.2 counts at contract v18: 116 RPC methods and 500 wire types.
 max_rpcs = 116
-max_wire_types = 499
+max_wire_types = 500
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).

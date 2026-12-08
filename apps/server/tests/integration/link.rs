@@ -1916,6 +1916,27 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
             .await
             .unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::Invalid), "{refused}");
+        let reason = |error: &ritornel_client::Error| match error {
+            ritornel_client::Error::Call(error) => error.reason(),
+            _ => None,
+        };
+        assert_eq!(reason(&refused), Some(ErrorReason::MalformedRecord));
+        // A record of a later version, or one naming what this hub lacks,
+        // as after a restore, is refused but not called malformed.
+        let fresh = Id::from_bytes([0x5e; 16]);
+        let mut later = record.clone();
+        later["v"] = serde_json::json!(record["v"].as_u64().unwrap() + 1);
+        let mut elsewhere = record.clone();
+        elsewhere["sourceRevision"] = serde_json::json!(999_999);
+        for mut odd in [later, elsewhere] {
+            odd["listenId"] = serde_json::json!(fresh.to_string());
+            let refused = linked
+                .call::<LinkObservation>(&send(odd, fresh.into()))
+                .await
+                .unwrap_err();
+            assert_eq!(code(&refused), Some(ErrorCode::Invalid), "{refused}");
+            assert_eq!(reason(&refused), None, "{refused}");
+        }
         let again = linked
             .call::<LinkObservation>(&send(record.clone(), listen_id.into()))
             .await

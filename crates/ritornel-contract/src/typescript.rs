@@ -18,9 +18,10 @@
 //! - An `Option` that serde omits when empty needs an optional property
 //!   in TypeScript. The wire types mark it with `ts(optional)` on the field
 //!   or `ts(optional_fields)` on a container whose options all omit `None`.
-//! - A frame is written by hand in `frame.rs`, so its types and the runtime
-//!   compatibility helpers live in [`SUPPORT`] (`ts-support.ts`). They are
-//!   a client's code, not the wire, and are left out of [`wire_digest`].
+//! - A frame is written by hand in `frame.rs`, so its types live in
+//!   [`FRAMES`] (`ts-frames.ts`). The runtime compatibility helpers live in
+//!   [`SUPPORT`] (`ts-support.ts`), last, after [`HELPERS`]: they are a
+//!   client's code, not the wire, and [`wire_digest`] stops before them.
 
 use std::any::TypeId;
 use std::collections::{BTreeMap, HashSet};
@@ -79,13 +80,20 @@ const HEADER: &str = "\
 // Every integer fits in 53 bits, so each is a `number`.
 ";
 
-/// The hand-written TypeScript frames and capability helpers. `frame.rs` reads
-/// and writes frames by hand, so their types live in `ts-support.ts` alongside
-/// `contractsCompatible`, `can`, and `canFeature`.
+/// The hand-written TypeScript frames. `frame.rs` reads and writes frames by
+/// hand, so their types are written by hand too.
+const FRAMES: &str = include_str!("ts-frames.ts");
+
+/// The hand-written helpers a client runs: `contractsCompatible`, `can`,
+/// `canFeature` and `applyServersEvent`.
 const SUPPORT: &str = include_str!("ts-support.ts");
 
-fn support() -> String {
-    SUPPORT.replace("\r\n", "\n")
+/// The line [`SUPPORT`] follows, where the wire ends.
+const HELPERS: &str = "// The helpers a client runs, on the wire above. They are not the wire.\n";
+
+/// A hand-written file as it is generated, whatever the checkout's line ends.
+fn lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
 }
 
 /// How ts-rs writes a type. Every integer of the contract fits in 53 bits,
@@ -205,11 +213,6 @@ impl MethodVisitor for Table {
 /// are in the table's order, the types are in the order of their names,
 /// and nothing depends on the time or the place.
 pub(super) fn generate() -> String {
-    generate_with(&support())
-}
-
-/// `contract/contract.ts` with `support` in place of [`SUPPORT`].
-fn generate_with(support: &str) -> String {
     let mut table = Table {
         declarations: Declarations {
             config: config(),
@@ -426,7 +429,7 @@ export type MethodName = keyof MethodMap;
  */
 export type EventMap = {{
 {event_map}}};
-{support}",
+{frames}",
         routes = constants(ROUTES),
         capabilities = constants(CAPABILITIES),
         event_method = quoted(EVENT_METHOD),
@@ -439,11 +442,16 @@ export type EventMap = {{
             .collect::<Vec<_>>()
             .join(", "),
         topics = topics.join(", "),
+        frames = lf(FRAMES),
     );
     for declaration in declarations.by_name.values() {
         text.push('\n');
         text.push_str(declaration);
     }
+    text.push('\n');
+    text.push_str(HELPERS);
+    text.push('\n');
+    text.push_str(&lf(SUPPORT));
     text
 }
 
@@ -482,12 +490,13 @@ fn the_committed_typescript_is_what_the_contract_generates() {
 /// with main's: a wire that differs from main's is one version above it.
 const VERSION_FILE: &str = "contract/contract.version";
 
-/// A digest of the wire as `contract.ts` writes it, given without
-/// [`SUPPORT`]: FNV-1a, 64 bits, of its words, leaving out the version's
-/// line and the comments. It only has to change when the wire does, and
-/// neither a comment, nor where a comment moves the line breaks, nor a
-/// client's helper code is the wire.
+/// A digest of the wire as `contract.ts` writes it: FNV-1a, 64 bits, of its
+/// words up to [`HELPERS`], leaving out the version's line and the comments.
+/// It only has to change when the wire does, and neither a comment, nor
+/// where a comment moves the line breaks, nor a client's helper code is the
+/// wire.
 fn wire_digest(text: &str) -> String {
+    let text = text.split_once(HELPERS).map_or(text, |(wire, _)| wire);
     let comment = |line: &str| {
         let line = line.trim_start();
         line.starts_with("//") || line.starts_with("/*") || line.starts_with('*')
@@ -523,7 +532,7 @@ fn the_version_file_is_this_builds_version_and_wire() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(VERSION_FILE);
-    let digest = wire_digest(&generate_with(""));
+    let digest = wire_digest(&generate());
     let committed = std::fs::read_to_string(&path).unwrap_or_default();
     let field = |name: &str| {
         committed
@@ -545,8 +554,20 @@ fn the_version_file_is_this_builds_version_and_wire() {
 }
 
 #[test]
+fn the_wire_digest_holds_the_frames_and_not_the_helpers() {
+    let text = generate();
+    let request_id = "export type RequestId = number | string;";
+    let (wire, helpers) = text.split_once(HELPERS).unwrap();
+    assert!(wire.contains(request_id) && helpers.contains("export function can("));
+    let other_id = text.replace(request_id, "export type RequestId = string;");
+    assert_ne!(wire_digest(&text), wire_digest(&other_id));
+    let other_helper = text.replace("export function can(", "export function may(");
+    assert_eq!(wire_digest(&text), wire_digest(&other_helper));
+}
+
+#[test]
 fn the_wire_digest_follows_the_text_and_not_the_version() {
-    let text = generate_with("");
+    let text = generate().split_once(HELPERS).unwrap().0.to_owned();
     assert_eq!(wire_digest(&text), wire_digest(&text));
     assert_ne!(
         wire_digest(&text),
@@ -672,9 +693,9 @@ fn the_frame_types_have_the_members_a_frame_is_written_with() {
     /// The members of the frame type `name` that ends at `end`, one
     /// alternative at a time.
     fn alternatives(name: &str, end: &str) -> Vec<String> {
-        let support = support();
-        let start = support.find(&format!("export type {name}")).unwrap();
-        let (declaration, _) = support[start..].split_once(end).unwrap();
+        let frames = lf(FRAMES);
+        let start = frames.find(&format!("export type {name}")).unwrap();
+        let (declaration, _) = frames[start..].split_once(end).unwrap();
         declaration
             .lines()
             .filter(|line| line.contains("jsonrpc: \"2.0\";"))

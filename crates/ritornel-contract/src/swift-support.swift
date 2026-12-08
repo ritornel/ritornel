@@ -202,3 +202,25 @@ public func canFeature(_ feature: Capability, on endpoint: ContractEndpoint) -> 
         return info.forwarded ? hub.map(supportsFeature) == true : peer.capabilities.contains(feature.rawValue)
     }
 }
+
+// An error's reason, where it has one, is a string: `details` with any
+// other `reason` is refused, as the server refuses it.
+extension ErrorData {
+    private enum Keys: String, CodingKey { case code, details, retryable }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        let details = try c.decode([String: JSONValue].self, forKey: .details)
+        if let reason = details["reason"], case .string = reason {} else if details["reason"] != nil {
+            throw DecodingError.dataCorruptedError(forKey: .details, in: c, debugDescription: "a reason is a string")
+        }
+        self.init(code: try c.decode(ErrorCode.self, forKey: .code), details: details,
+                  retryable: try c.decode(Bool.self, forKey: .retryable))
+    }
+
+    /// `details.reason`, where the error has one.
+    public var reason: ErrorReason? {
+        if case let .string(reason)? = details["reason"] { return ErrorReason(rawValue: reason) }
+        return nil
+    }
+}

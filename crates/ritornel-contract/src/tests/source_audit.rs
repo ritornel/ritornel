@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use syn::ext::IdentExt;
 use syn::visit::Visit;
 
@@ -400,65 +400,177 @@ fn field_presence_matches_serde_across_variant_overrides() {
     );
 }
 
-/// Each property of a `toServer` type whose presence TypeScript states
-/// otherwise than serde reads it: one serde may be sent without is optional
-/// in `contract.ts`, and one it needs is required.
-fn input_presence_errors(to_server: &Map<String, Value>, typescript: &str) -> Vec<String> {
-    fn objects<'a>(schema: &'a Value, found: &mut Vec<&'a Map<String, Value>>) {
-        found.extend(schema.as_object().filter(|o| o.contains_key("properties")));
-        for key in ["oneOf", "anyOf", "allOf"] {
-            for variant in schema[key].as_array().into_iter().flatten() {
-                objects(variant, found);
+/// `text` without its comments.
+fn uncommented(text: &str) -> String {
+    let mut code = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("/*") {
+        code.push_str(&rest[..at]);
+        rest = rest[at..].split_once("*/").map_or("", |(_, after)| after);
+    }
+    code.push_str(rest);
+    let lines = code
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The parts of TypeScript `text` between each `separator` outside brackets
+/// and strings.
+fn split_outside(text: &str, separator: char) -> Vec<&str> {
+    let (mut depth, mut quote, mut start, mut parts) = (0, None, 0, Vec::new());
+    for (at, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '`') => quote = Some(c),
+            (None, '{' | '(' | '[' | '<') => depth += 1,
+            (None, '}' | ')' | ']' | '>') => depth -= 1,
+            (None, _) if c == separator && depth == 0 => {
+                parts.push(&text[start..at]);
+                start = at + 1;
             }
+            _ => {}
         }
     }
-    // Whether `text` declares `name` as a member: `name:`, or `name?:` when optional.
-    let declares = |text: &str, name: &str, optional: bool| {
-        let member = format!("{name}{}:", if optional { "?" } else { "" });
-        text.match_indices(&member).any(|(at, _)| {
-            !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '"')
-        })
-    };
-    let mut errors = Vec::new();
-    for (name, schema) in to_server {
-        let declaration = typescript
-            .split("export type ")
-            .find(|d| {
-                d.strip_prefix(name.as_str())
-                    .is_some_and(|r| r.starts_with([' ', '<']))
-            })
-            .unwrap_or_else(|| panic!("contract.ts declares no {name}"));
-        // Leave out the comments, which may name a member.
-        let code: String = declaration
-            .lines()
-            .filter(|l| !l.trim_start().starts_with(['/', '*']))
-            .collect();
-        let mut found = Vec::new();
-        objects(schema, &mut found);
-        let (mut needed, mut omitted) = (BTreeSet::new(), BTreeSet::new());
-        for object in found {
-            let required = object.get("required").and_then(Value::as_array);
-            for property in object["properties"].as_object().unwrap().keys() {
-                let set = if required.is_some_and(|r| r.contains(&property.as_str().into())) {
-                    &mut needed
-                } else {
-                    &mut omitted
+    parts.push(&text[start..]);
+    parts
+}
+
+/// What uncommented `typescript` declares the type `name` as.
+fn declared<'a>(typescript: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = typescript.split_once(&format!("\nexport type {name} = "))?;
+    Some(rest.split_once(";\n")?.0)
+}
+
+/// Each alternative of a TypeScript type, with an intersection of unions
+/// spread out: `A & (B | C)` is `A & B` and `A & C`.
+fn ts_alternatives(text: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    for alternative in split_outside(text, '|') {
+        let mut spread = vec![String::new()];
+        for part in split_outside(alternative, '&').into_iter().map(str::trim) {
+            let parts = match part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
+                Some(union) => ts_alternatives(union),
+                None => vec![part.to_owned()],
+            };
+            let product = spread
+                .iter()
+                .flat_map(|so_far| parts.iter().map(move |part| format!("{so_far} & {part}")));
+            spread = product.collect();
+        }
+        all.extend(spread);
+    }
+    all
+}
+
+/// The members of one alternative of a TypeScript type, and whether each is
+/// optional: those of each object in it, and of each type it is intersected
+/// with by name.
+fn ts_members(typescript: &str, alternative: &str) -> BTreeMap<String, bool> {
+    let mut members = BTreeMap::new();
+    for part in split_outside(alternative, '&').into_iter().map(str::trim) {
+        if let Some(object) = part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
+            for member in split_outside(object, ',') {
+                let Some((key, _)) = member.split_once(':') else {
+                    continue;
                 };
-                set.insert(property.clone());
+                let key = key.trim();
+                if !key.starts_with('[') {
+                    let (key, optional) = key.strip_suffix('?').map_or((key, false), |k| (k, true));
+                    members.insert(key.trim_matches('"').to_owned(), optional);
+                }
             }
+        } else if let Some(named) = declared(typescript, part) {
+            members.extend(ts_members(typescript, named));
         }
-        for property in omitted.difference(&needed) {
-            if declares(&code, property, false) {
-                errors.push(format!(
-                    "{name}.{property}: serde may omit it, so TypeScript must too"
-                ));
-            }
+    }
+    members
+}
+
+/// The properties of one alternative of a schema, and whether each is
+/// required, with those of the schemas it is made of.
+fn schema_members(document: &Value, schema: &Value, members: &mut BTreeMap<String, bool>) {
+    if let Some(reference) = schema["$ref"].as_str() {
+        schema_members(
+            document,
+            &document[reference.trim_start_matches('#')],
+            members,
+        );
+    }
+    let required = schema["required"].as_array().cloned().unwrap_or_default();
+    for property in schema["properties"]
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.keys())
+    {
+        members.insert(
+            property.clone(),
+            required.contains(&property.as_str().into()),
+        );
+    }
+    for part in schema["allOf"].as_array().into_iter().flatten() {
+        schema_members(document, part, members);
+    }
+}
+
+/// Each member whose presence `contract.ts` states otherwise than the
+/// schema, alternative by alternative. A type the server writes is typed as
+/// it writes it, though it is also read: a member always written is
+/// required. A type only read is typed as serde reads it: a member serde may
+/// do without is optional.
+fn presence_errors(document: &Value, typescript: &str) -> Vec<String> {
+    let typescript = format!("{}\n", uncommented(&format!("\n{typescript}")));
+    let defs = |side| document["$defs"][side]["$defs"].as_object().unwrap();
+    let (written, read) = (defs("fromServer"), defs("toServer"));
+    let mut errors = Vec::new();
+    for (name, schema) in written
+        .iter()
+        .chain(read.iter().filter(|(n, _)| !written.contains_key(*n)))
+    {
+        // A generic type's instances share its one declaration.
+        if name.contains("_of_") {
+            continue;
         }
-        for property in needed.difference(&omitted) {
-            if declares(&code, property, true) {
-                errors.push(format!(
-                    "{name}.{property}: serde needs it, so TypeScript must too"
-                ));
+        let declaration =
+            declared(&typescript, name).unwrap_or_else(|| panic!("contract.ts declares no {name}"));
+        let alternatives: Vec<_> = ["oneOf", "anyOf"]
+            .iter()
+            .find_map(|key| schema[key].as_array())
+            .map_or_else(|| vec![schema], |all| all.iter().collect());
+        // Members beside a `oneOf` are in each of its alternatives.
+        let mut shared = BTreeMap::new();
+        schema_members(document, schema, &mut shared);
+        let mut schemas = Vec::new();
+        for alternative in alternatives {
+            let mut members = shared.clone();
+            schema_members(document, alternative, &mut members);
+            schemas.push(members);
+        }
+        if schemas.iter().all(BTreeMap::is_empty) {
+            continue;
+        }
+        let ts = ts_alternatives(declaration);
+        if ts.len() != schemas.len() {
+            errors.push(format!(
+                "{name}: the schema and TypeScript have other alternatives"
+            ));
+            continue;
+        }
+        for (schema, ts) in schemas.iter().zip(ts) {
+            let ts = ts_members(&typescript, &ts);
+            for (member, required) in schema {
+                let error = match ts.get(member) {
+                    None => "is not in TypeScript",
+                    Some(optional) if optional == required && *required => {
+                        "is always there, so TypeScript must require it"
+                    }
+                    Some(optional) if optional == required => {
+                        "may be left out, so TypeScript must make it optional"
+                    }
+                    Some(_) => continue,
+                };
+                errors.push(format!("{name}.{member} {error}"));
             }
         }
     }
@@ -466,40 +578,54 @@ fn input_presence_errors(to_server: &Map<String, Value>, typescript: &str) -> Ve
 }
 
 #[test]
-fn input_fields_are_optional_in_typescript_exactly_where_serde_may_omit_them() {
-    let document = super::document(false);
-    let to_server = document["$defs"]["toServer"]["$defs"].as_object().unwrap();
-    let errors = input_presence_errors(to_server, &crate::typescript::generate());
+fn typescript_requires_exactly_what_the_schema_does() {
+    let errors = presence_errors(&super::document(false), &crate::typescript::generate());
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
 #[test]
-fn input_presence_audit_catches_both_directions() {
-    let to_server = serde_json::json!({
-        "Params": {
-            "properties": { "offset": {}, "limit": {}, "commandId": {} },
-            "required": ["commandId"],
-        },
-        "Load": { "oneOf": [{
-            "properties": { "type": {}, "snapshot": {}, "player": {} },
-            "required": ["type", "player"],
-        }] },
-    });
-    let typescript = "\
+fn presence_audit_reads_each_alternative_and_intersection() {
+    use serde_json::json;
+    let object = |properties, required| json!({ "properties": properties, "required": required });
+    let (any, kind) = (json!({}), json!({ "const": "a" }));
+    let document = json!({ "$defs": {
+        "fromServer": { "$defs": {
+            "Shared": object(json!({ "loved": any }), json!(["loved"])),
+        } },
+        "toServer": { "$defs": {
+            "Shared": object(json!({ "loved": any }), json!([])),
+            "Params": object(
+                json!({ "offset": any, "limit": any, "commandId": any }),
+                json!(["commandId"]),
+            ),
+            "Edit": { "oneOf": [
+                object(json!({ "type": kind, "at": any }), json!(["type"])),
+                object(json!({ "type": kind, "at": any }), json!(["type", "at"])),
+                object(json!({ "type": kind, "stop": any, "why": any }), json!(["type", "why"])),
+            ] },
+        } },
+    } });
+    let typescript = r#"export type Shared = { loved?: boolean, };
 export type Params = {
   /** offset: the first. */
   offset?: number,
   limit: number,
-  commandId?: string,
+  "commandId"?: string,
 };
-export type Load = { \"type\": \"load\", snapshot: Snapshot | null, player: string, };
-";
+export type Edit = { "type": "a", at: number, }
+  | { "type": "b", at?: number, } | { "type": "c" } & Stop;
+export type Stop = { stop: boolean, };
+"#;
     assert_eq!(
-        input_presence_errors(to_server.as_object().unwrap(), typescript),
+        presence_errors(&document, typescript),
         [
-            "Load.snapshot: serde may omit it, so TypeScript must too",
-            "Params.limit: serde may omit it, so TypeScript must too",
-            "Params.commandId: serde needs it, so TypeScript must too",
+            "Shared.loved is always there, so TypeScript must require it",
+            "Edit.at may be left out, so TypeScript must make it optional",
+            "Edit.at is always there, so TypeScript must require it",
+            "Edit.stop may be left out, so TypeScript must make it optional",
+            "Edit.why is not in TypeScript",
+            "Params.commandId is always there, so TypeScript must require it",
+            "Params.limit may be left out, so TypeScript must make it optional",
         ]
     );
 }

@@ -70,7 +70,6 @@ pub struct TrackSummary {
     pub rating: Option<u32>,
     /// Whether its recording is loved, here or at a service.
     #[serde(default)]
-    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub loved: bool,
 }
 

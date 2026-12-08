@@ -31,7 +31,6 @@ pub struct HandoffEntry {
     /// How this track was queued.
     pub context: PlayContext,
     /// Position in the shuffled play order, when enabled.
-    #[cfg_attr(test, ts(optional = nullable))]
     pub shuffle_position: Option<i64>,
 }
 
@@ -53,10 +52,8 @@ pub struct HandoffSnapshot {
     /// Repeat mode to carry with the queue.
     pub repeat: Repeat,
     /// Source listen to continue when audio starts.
-    #[cfg_attr(test, ts(optional = nullable))]
     pub observation_id: Option<ObservationId>,
     /// Library listener for the continued listen.
-    #[cfg_attr(test, ts(optional = nullable))]
     pub listener_id: Option<ListenerId>,
     /// Source revision used to guard a delayed release.
     pub queue_revision: u64,

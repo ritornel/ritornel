@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::Duration;
 
-use ritornel_contract::{
-    ErrorCode, ErrorReason, Id, PlaybackState, PlayerInfo, PlayerSummary, RpcError,
-};
+#[cfg(feature = "upnp")]
+use ritornel_contract::ErrorReason;
+use ritornel_contract::{ErrorCode, Id, PlaybackState, PlayerInfo, PlayerSummary, RpcError};
 use ritornel_playback::{OpenCancel, OutputFailing, OutputRuntime, Player};
 use serde_json::Value;
 use tokio::sync::Notify;

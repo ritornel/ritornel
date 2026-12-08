@@ -133,39 +133,28 @@ fn stamps_plausible(stamps: SendStamps) -> bool {
 
 /// Whether a `link.observation` error from the hub means this specific listen record
 /// is permanently unacceptable and retrying it will never succeed. Session or
-/// permission errors (`Forbidden`, `Unsupported`, `NotFound`), hub-role errors
-/// (`not_a_hub`), and regenerated send-stamp errors remain transient so
-/// re-linking or restoring the hub delivers queued listens.
+/// permission errors (`Forbidden`, `Unsupported`, `NotFound`), and `invalid`
+/// with any reason but `malformed_record` (`not_a_hub`, regenerated send
+/// stamps, or one from a newer hub), remain transient so re-linking or
+/// restoring the hub delivers queued listens.
 fn is_permanent_listen_rejection(error: &RpcError, stamps: SendStamps) -> bool {
     match error.kind() {
         ErrorCode::IdempotencyMismatch => true,
-        ErrorCode::Invalid => {
-            let reason = error.reason();
-            if matches!(
-                reason,
-                Some(
-                    ErrorReason::NotAHub | ErrorReason::BadSendStamps | ErrorReason::HelloRequired
-                )
-            ) {
-                return false;
-            }
-            if error.message == NOT_A_HUB_MESSAGE {
-                return false;
-            }
+        ErrorCode::Invalid => match error.reason() {
+            Some(ErrorReason::MalformedRecord) => true,
+            Some(_) => false,
             // Older hubs on the same contract version return an untagged
             // `Invalid` for both implausible listen records and implausible
-            // send timestamps. When the outgoing send stamps were out of range,
-            // keep the listen retriable because stamps are regenerated on retry.
-            if reason.is_none() && !stamps_plausible(stamps) {
-                return false;
-            }
-            true
-        }
+            // send timestamps. When the outgoing send stamps were out of
+            // range, keep the listen retriable because stamps are regenerated
+            // on retry.
+            None => error.message != NOT_A_HUB_MESSAGE && stamps_plausible(stamps),
+        },
         _ => false,
     }
 }
 
-/// A listen the hub will never take, however often it is sent.
+/// A listen no hub of this contract will take, however often it is sent.
 fn malformed(why: impl Into<String>) -> RpcError {
     RpcError::new(ErrorCode::Invalid, why).with_reason(ErrorReason::MalformedRecord)
 }
@@ -1339,10 +1328,16 @@ impl Core {
         let record: ListenRecord = serde_json::from_value(params.record)
             .map_err(|error| malformed(format!("that is not a listen: {error}")))?;
         if record.v != LISTEN_RECORD_VERSION {
-            return Err(malformed(format!(
+            let why = format!(
                 "that listen is of record version {}, and this hub reads {LISTEN_RECORD_VERSION}",
                 record.v
-            )));
+            );
+            // A later version may be read once this hub is newer.
+            return Err(if record.v < LISTEN_RECORD_VERSION {
+                malformed(why)
+            } else {
+                RpcError::new(ErrorCode::Invalid, why)
+            });
         }
         if record.played_on_server != peer
             || record.played_by() != peer
@@ -1370,8 +1365,9 @@ impl Core {
                 session.client(),
             )
             .map_err(|error| match error {
-                // The satellite's to put right, not the hub's.
-                ritornel_engine::Error::BadListen(why) => malformed(why),
+                // The satellite's to put right, not the hub's, or this
+                // hub's once a restore brings back what the listen names.
+                ritornel_engine::Error::BadListen(why) => RpcError::new(ErrorCode::Invalid, why),
                 other => internal(other),
             })?;
         let taken = match ingested {
@@ -1641,6 +1637,12 @@ mod tests {
         assert!(is_permanent_listen_rejection(
             &malformed("no clock reaches"),
             bad_stamps
+        ));
+
+        // A reason from a newer hub is never taken as final.
+        assert!(!is_permanent_listen_rejection(
+            &RpcError::new(ErrorCode::Invalid, "later").with_detail("reason", "future_reason"),
+            good_stamps,
         ));
 
         // Legacy untagged `Invalid` from an older hub when outgoing send stamps

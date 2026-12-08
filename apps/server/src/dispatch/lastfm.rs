@@ -2,7 +2,6 @@
 //! and the report. On a server built without Last.fm, `lastfm.status` says
 //! so and every other call answers `unsupported` with the reason `not_built`.
 
-use ritornel_contract::ErrorReason;
 use ritornel_contract::{
     KeyParams, LastfmReport, LastfmReportParams, LastfmStatus, LastfmSyncParams, LastfmSyncStarted,
     RpcError, ScrobblingParams, ScrobblingSet, SignInFinishParams, SignInFinished, SignInStarted,
@@ -128,8 +127,8 @@ mod enabled {
         LastfmSetScrobbling, LastfmSignInFinish, LastfmSignOut, LastfmSync, Method,
     };
     use ritornel_contract::{
-        DeliveryCount, DoubtfulTrack, ErrorCode, ImportSchedule, LastImport, NearlyMatched,
-        Receipt, ReceiptStatus,
+        DeliveryCount, DoubtfulTrack, ErrorCode, ErrorReason, ImportSchedule, LastImport,
+        NearlyMatched, Receipt, ReceiptStatus,
     };
     use ritornel_engine::{Command, LibraryStore, NewJob, ServiceSession, SettingChange, unsigned};
 

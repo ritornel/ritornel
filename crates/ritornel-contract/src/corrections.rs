@@ -560,6 +560,7 @@ pub struct DeclineParams {
     /// Ask no more about these files, by any proposal of this one's kind
     /// (and, for an album, its editions), in place of naming a candidate.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub stop_asking: bool,
 }
 

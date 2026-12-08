@@ -60,6 +60,12 @@ struct ContractChecks {
         precondition(code == .unrecognized("future") && written == .string("future"))
         let reasons = try [#""future""#, #""malformed_record""#].map { try read(ErrorReason.self, $0) }
         precondition(reasons == [.unrecognized("future"), .malformedRecord])
+        let data = { (reason: String) in #"{"code":"invalid","retryable":false,"details":{"reason":\#(reason)}}"# }
+        let later = try read(ErrorData.self, data(#""quota_spent""#))
+        precondition(later.reason == .unrecognized("quota_spent"))
+        let (relayed, sent) = (try json(later), try read(JSONValue.self, data(#""quota_spent""#)))
+        precondition(relayed == sent)
+        precondition((try? read(ErrorData.self, data("3"))) == nil)
         precondition((try? read(AlbumRef.self, #"{"type":"future","items":[3,true]}"#)) == nil)
         let text = #"{"type":"release_group","id":"releasegroup_\#(raw)"}"#
         let album = try read(AlbumRef.self, text)

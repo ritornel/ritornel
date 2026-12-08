@@ -811,7 +811,11 @@ fn error_reason_is_open_in_every_emitter_and_typed_under_details() {
     assert_eq!(details["additionalProperties"], true);
     let typescript = crate::typescript::generate();
     assert!(typescript.contains("details: { reason?: ErrorReason, [key: string]: JsonValue"));
-    assert!(typescript.contains("\"malformed_record\" | \"export_folder_inside\" |"));
+    let union = typescript
+        .lines()
+        .find_map(|l| l.strip_prefix("export type ErrorReason = "));
+    let union = union.unwrap();
+    assert!(union.contains("\"malformed_record\" |") && union.ends_with(" | (string & {});"));
     let swift = crate::swift::generate(&document);
     assert!(swift.contains("public enum ErrorReason: RawRepresentable"));
     assert!(swift.contains("    case malformedRecord\n"));

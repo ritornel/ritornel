@@ -3,7 +3,8 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 /// What went wrong. A client decides what to do by this and never by the
@@ -293,10 +294,10 @@ reasons! {
     BackupFailed = "backup_failed",
 }
 
-impl From<String> for ErrorReason {
-    /// The reason a string names, and [`Unrecognized`](Self::Unrecognized)
-    /// for one this side does not know. Only a string is a reason.
-    fn from(reason: String) -> Self {
+impl ErrorReason {
+    /// The reason `reason` names, and [`Unrecognized`](Self::Unrecognized)
+    /// for one this side does not know.
+    pub fn parse(reason: &str) -> Self {
         let known = Self::ALL
             .iter()
             .copied()
@@ -305,9 +306,26 @@ impl From<String> for ErrorReason {
     }
 }
 
+impl From<String> for ErrorReason {
+    /// The reason a string names, as [`parse`](Self::parse) reads it. Only a
+    /// string is a reason.
+    fn from(reason: String) -> Self {
+        Self::parse(&reason)
+    }
+}
+
 impl fmt::Display for ErrorReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Reads `details`, refusing a `reason` that is not a string.
+fn details<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Map<String, Value>, D::Error> {
+    let details = Map::<String, Value>::deserialize(deserializer)?;
+    match details.get("reason") {
+        Some(reason) if !reason.is_string() => Err(D::Error::custom("a reason is a string")),
+        _ => Ok(details),
     }
 }
 
@@ -340,6 +358,7 @@ pub struct ErrorData {
     /// What the client needs to act on the error, by code, with its reason
     /// as `reason` when it has one. It is an empty object when there is
     /// nothing to add.
+    #[serde(deserialize_with = "details")]
     #[cfg_attr(test, schemars(schema_with = "details_schema"))]
     #[cfg_attr(
         test,
@@ -407,19 +426,23 @@ impl RpcError {
         self
     }
 
-    /// Sets `details.reason`.
+    /// Sets `details.reason`. [`ErrorReason::Unrecognized`] is never
+    /// written, so it takes the reason away.
     #[must_use]
     pub fn with_reason(mut self, reason: ErrorReason) -> Self {
-        self.data
-            .details
-            .insert("reason".to_owned(), reason.as_str().into());
+        if reason == ErrorReason::Unrecognized {
+            self.data.details.remove("reason");
+        } else {
+            let reason = reason.as_str().into();
+            self.data.details.insert("reason".to_owned(), reason);
+        }
         self
     }
 
     /// `details.reason`, if the error has one.
     pub fn reason(&self) -> Option<ErrorReason> {
         let reason = self.data.details.get("reason")?.as_str()?;
-        Some(ErrorReason::from(reason.to_owned()))
+        Some(ErrorReason::parse(reason))
     }
 
     /// The contract's code: what a client acts on.
@@ -491,8 +514,14 @@ mod tests {
         assert_eq!(later, ErrorReason::Unrecognized);
         assert!(serde_json::to_value(later).is_err());
         assert!(serde_json::from_value::<ErrorReason>(json!(3)).is_err());
-        let relayed = RpcError::new(ErrorCode::Invalid, "").with_detail("why", "quota_spent");
-        assert_eq!(relayed.reason(), None);
+        let error = RpcError::new(ErrorCode::Invalid, "").with_reason(ErrorReason::Busy);
+        assert!(
+            error
+                .with_reason(ErrorReason::Unrecognized)
+                .data
+                .details
+                .is_empty()
+        );
     }
 
     #[test]
