@@ -1,15 +1,16 @@
-//! The listener: the HTTP routes and the socket, on loopback. See "Session
-//! and frames" and "Media" in docs/internals/contract.md; "Listener and
-//! transport boundaries" in docs/internals/linking.md; and "Process
-//! lifecycle" in docs/internals/server.md.
+//! The listener: the HTTP routes and the socket, on loopback or, with
+//! `private:<port>`, on the private network. See "Transport, routes, and
+//! authentication" and "Session and frames" in docs/internals/contract.md;
+//! "Listener and transport boundaries" in docs/internals/linking.md; and
+//! "Process lifecycle" in docs/internals/server.md.
 //!
 //! ```text
-//! GET, HEAD  /v1/descriptor      the public descriptor. The one route with no credential
+//! GET, HEAD  /v1/descriptor      the public descriptor. The one route open to anyone
 //! GET, HEAD  /v1/health          whether the server is up
-//! POST       /v1/ticket          trades the credential for a ticket that opens one socket
+//! POST       /v1/ticket          trades the local credential for a ticket that opens one socket
 //! GET        /v1/ws              the socket that carries calls and events
 //! GET, HEAD  /v1/images/{imageId}/{size}
-//!                                a cover, with the credential or a media token
+//!                                a cover, with a credential or a media token
 //! POST       /v1/link            a satellite joining, with an invite's secret (TLS only)
 //! GET, HEAD  /v1/audio/{trackId}/{sourceItemId}/{revision}
 //!                                a master, for a satellite, with its link session (TLS only)
@@ -19,18 +20,22 @@
 //!                                a track or cover under a renderer grant
 //! ```
 //!
-//! A connection is one of at most `Bounds::max_connections` being served,
-//! and has `Bounds::header_wait` to send a request, so connections that
-//! say nothing cost a bounded number of file descriptors for a bounded
-//! time. That holds before any credential is checked. A blocked socket write
-//! expires after 60 seconds, including after a WebSocket upgrade. A renderer
-//! can pause an authorized audio GET until the grant is revoked.
+//! A connection's first byte chooses plain HTTP or TLS pinned to the
+//! server's identity key. A connection is one of at most
+//! `Bounds::max_connections` being served, and has `Bounds::header_wait` to
+//! send a request, so connections that say nothing cost a bounded number of
+//! file descriptors for a bounded time. That holds before any credential is
+//! checked. A blocked socket write expires after 60 seconds, including after
+//! a WebSocket upgrade. A renderer can pause an authorized audio GET until
+//! the grant is revoked.
 //!
-//! Every route but the descriptor needs a credential, loopback included,
-//! because any web page can send a request to `127.0.0.1`. The one
-//! credential there is yet is the local one, and it rides in an
-//! `Authorization: Bearer` header, which a native client can send and a
-//! page opening a socket cannot.
+//! One gate, `auth::enforce`, guards every route. Every route but the
+//! descriptor, a join and a renderer stream needs a credential, loopback
+//! included, because any web page can send a request to `127.0.0.1`. The
+//! local credential rides in an `Authorization: Bearer` header over loopback
+//! or TLS. A link session's rides only over TLS, and one seen over plain
+//! HTTP is revoked. Off loopback, plain HTTP reaches only the descriptor,
+//! covers by media token, and renderer streams.
 //!
 //! A client that would rather keep the credential out of the upgrade opens
 //! the socket with a ticket in the query string, got by presenting the

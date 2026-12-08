@@ -2038,9 +2038,9 @@ fn not_running(found: Result<local::LocalServer, ritornel_client::Error>) -> Not
     }
 }
 
-/// The review's attack. A server is killed, and `server.json` stays. Its
-/// ID is public and its port is free, so anything on the machine can take
-/// the port and answer as that server.
+/// A server is killed, and `server.json` stays. Its ID is public and its
+/// port is free, so anything on the machine can take the port and answer as
+/// that server.
 #[tokio::test]
 async fn an_impersonator_on_a_killed_servers_port_is_sent_no_credential() {
     bounded(async {

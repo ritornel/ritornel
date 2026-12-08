@@ -1828,7 +1828,7 @@ fn veil(width: f32, height: f32, scale: f32, bg: gpui::Rgba) -> Vec<AnyElement> 
 
 impl Shell {
     /// Up next's card in its place, flying in as it opens and out once it
-    /// closes (24 points from the right, fading, eased by `cubicOut`); with
+    /// closes (24 points from the right, fading, eased by `upnext::cubic_out`); with
     /// reduced motion it simply comes and goes. Returns whether it is still
     /// flying.
     fn card(
