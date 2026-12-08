@@ -133,7 +133,7 @@ fn plain(items: &[Option<&str>]) -> Vec<MenuItem> {
 /// What an item does, once chosen and the menu has closed.
 pub(crate) type Run = Box<dyn FnOnce(&mut Window, &mut App)>;
 
-/// One line of a menu (`MenuEntry`).
+/// One line of a menu.
 pub(crate) enum Entry {
     Separator,
     Action {
@@ -378,8 +378,8 @@ pub(crate) struct Song {
 }
 
 /// A song of a list: what its row's double-click and + do, and the way to
-/// its album and artist (`songMenu`). A double-click already plays a song,
-/// so queueing it leads.
+/// its album and artist. A double-click already plays a song, so queueing
+/// it leads.
 pub(crate) fn song_menu(song: Song, play: Run) -> Vec<Option<Entry>> {
     let add = |place: QueuePlace| {
         let (id, title, context) = (song.appearance, song.title.clone(), song.context);
@@ -439,7 +439,7 @@ pub(crate) fn song_menu(song: Song, play: Run) -> Vec<Option<Entry>> {
 
 /// Opens the page of the artist of a track the queue holds. The queue
 /// names them only in words, so the track is found on its album, which
-/// credits it (`openArtistOf`).
+/// credits it.
 fn open_artist_of(track: &TrackSummary, window: &mut Window, cx: &mut App) {
     let (Some(release), Some(shell)) = (track.release_id, shell(cx)) else {
         return;
@@ -503,8 +503,8 @@ fn track_places(track: &TrackSummary) -> [Option<Entry>; 2] {
     ]
 }
 
-/// An entry of Up next, and whether it already plays next, or last
-/// (`entryMenu`). It is already in Up next, so playing it now leads.
+/// An entry of Up next, and whether it already plays next, or last. It is
+/// already in Up next, so playing it now leads.
 pub(crate) fn entry_menu(
     entry: Id,
     track: &TrackSummary,
@@ -549,7 +549,7 @@ pub(crate) fn entry_menu(
 }
 
 /// The song playing, in the player bar and at the head of Up next: where
-/// it is from, and its stars (`nowMenu`).
+/// it is from, and its stars.
 pub(crate) fn now_menu(track: &TrackSummary, cx: &App) -> Vec<Option<Entry>> {
     let mut entries: Vec<Option<Entry>> = track_places(track).into_iter().collect();
     entries.push(SEPARATOR);
@@ -583,9 +583,8 @@ pub(crate) fn now_menu(track: &TrackSummary, cx: &App) -> Vec<Option<Entry>> {
     entries
 }
 
-/// What a thing of many songs is played and queued through (`manyMenu`).
-/// Play and Shuffle are a click away on the page it opens, so queueing it
-/// leads.
+/// What a thing of many songs is played and queued through. Play and
+/// Shuffle are a click away on the page it opens, so queueing it leads.
 fn many_menu(many: Many) -> Vec<Option<Entry>> {
     let doing = |doing: Doing| {
         let many = many.clone();
@@ -604,8 +603,8 @@ fn many_menu(many: Many) -> Vec<Option<Entry>> {
     ]
 }
 
-/// A record, on a page or as the album's own cover (`recordMenu`). Go to
-/// Artist is left out on that artist's page.
+/// A record, on a page or as the album's own cover. Go to Artist is left
+/// out on that artist's page.
 pub(crate) fn record_entries(
     album: AlbumRef,
     title: &str,

@@ -1580,7 +1580,7 @@ impl Player {
     }
 
     /// A record's songs, read as it is played, so that a group gives the
-    /// release its page shows (`recordSongs`).
+    /// release its page shows.
     pub(crate) fn record_songs(
         &mut self,
         album: AlbumRef,

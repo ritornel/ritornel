@@ -47,7 +47,7 @@ pub(crate) const RAIL: f32 = 328.;
 /// over it.
 pub(crate) const ROOM_FOR_CARD: f32 = 1180.;
 /// Its flight in and out: 24 points from the right, fading, in 260 ms and
-/// out in 160 ms, eased by `cubicOut`.
+/// out in 160 ms, eased by [`cubic_out`].
 pub(crate) const FLY_X: f32 = 24.;
 pub(crate) const FLY_IN_MS: f32 = 260.;
 pub(crate) const FLY_OUT_MS: f32 = 160.;

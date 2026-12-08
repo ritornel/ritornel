@@ -3,20 +3,22 @@
 //! and "Time and time zones" in docs/internals/history.md.
 //!
 //! Derivation is a pure function of the observations, the corrections, the
-//! listener's zone periods, the current bindings and the policy versions.
-//! It currently runs four of the six derivation stages:
+//! listener's zone periods, the current bindings and the policy versions:
 //!
-//! 1. **Bind.** Each chain takes the recording and appearance of its first
-//!    listen's source item, through the item's current assignment. No
-//!    assignment gives an unbound play.
-//! 2. **Chain.** Listens linked by `continues` are joined when the later one
-//!    starts within 24 hours of the end of the earlier one, and a chain is
-//!    judged as one: its time from the first listen, its played time
-//!    summed.
-//! 5. **Judge.** [`PlayRule`] decides whether a chain counts, and the
-//!    outcome follows from that and from how the last listen ended.
-//! 6. **Exclude.** A play with an observation an active `exclude` targets
-//!    is marked excluded.
+//! - **Bind.** A chain takes the binding of the newest active
+//!   `set_recording` correction that matches any of its listens
+//!   ([`RecordingOverrides`]), including one that names no recording and so
+//!   leaves the play unbound. With none, it takes the recording and track of
+//!   its first listen's source item, through the item's current placement,
+//!   and no placement gives an unbound play.
+//! - **Chain.** Listens linked by `continues` are joined when the later one
+//!   starts within 24 hours of the end of the earlier one, and a chain is
+//!   judged as one: its time from the first listen, its played time
+//!   summed.
+//! - **Judge.** [`PlayRule`] decides whether a chain counts, and the
+//!   outcome follows from that and from how the last listen ended.
+//! - **Exclude.** A play with an observation an active `exclude` targets
+//!   is marked excluded.
 //!
 //! Plays another service reported, such as a Last.fm scrobble, are imports
 //! ([`Import`]). Each is a play of its own, which counts by the source's
@@ -26,10 +28,11 @@
 //!
 //! Lines a player kept of what it played are [`DeviceLine`]s. Each is a play
 //! of its own, judged by the position it reached, except one that another
-//! log of the same player's holds too, which joins the first. Grouping across
-//! sources by a window (step 3) and rank (step 4) arrive with a second source
-//! that reports the same plays at other times. The other correction verbs
-//! are not applied yet: no call records them.
+//! log of the same player's holds too, which joins the first. Which Spotify
+//! stream and which scrobble are one listen is worked out in
+//! [`crate::streams`], where `join` and `split` corrections pin a pair.
+//! `set_listener` and `set_clock_offset` corrections are not applied: no
+//! call records them.
 //!
 //! Local dates come from the IANA time zone database built into this crate
 //! (jiff's bundled copy), never from the machine's, so a derivation gives

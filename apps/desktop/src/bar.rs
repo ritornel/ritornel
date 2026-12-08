@@ -784,9 +784,9 @@ impl Render for PlayerBar {
                         });
                     },
                 );
-                // The song playing's menu: where it is from, and its stars
-                // (`nowMenu`). While it is open the block wears the menu's
-                // fill, reaching a little past it.
+                // The song playing's menu: where it is from, and its stars.
+                // While it is open the block wears the menu's fill, reaching
+                // a little past it.
                 let shown = crate::menu::mark("now", window, cx);
                 let summary = track.clone();
                 div()

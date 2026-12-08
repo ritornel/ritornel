@@ -208,7 +208,7 @@ impl Tracks {
         });
     }
 
-    /// A song's menu (`songMenu`), at `at` in the window.
+    /// A song's menu, at `at` in the window.
     pub(crate) fn menu(
         &mut self,
         index: usize,

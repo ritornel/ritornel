@@ -393,7 +393,11 @@ mod tests {
     /// Opens the system's default output and builds a stream on it, never
     /// starting it, so nothing is played. It touches a real device, so no
     /// run of the tests does it unasked:
-    /// `cargo test --package ritornel-engine -- --ignored the_default_output_opens`.
+    ///
+    /// ```text
+    /// cargo test -p ritornel-playback --features audio-output \
+    ///     -- --ignored the_default_output_opens
+    /// ```
     #[test]
     #[ignore = "opens the system's default output device"]
     fn the_default_output_opens() {

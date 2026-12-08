@@ -242,7 +242,7 @@ impl LibraryStore {
         .map_err(InspectTableError::Engine)
     }
 
-    /// Reads full provenance for a recording, appearance, release, source item, or audio asset.
+    /// Reads full provenance for a recording, track, release, source item, or audio asset.
     ///
     /// `local_roots` maps local root names to their absolute filesystem paths on this server;
     /// pass `None` when the calling session lacks `folders:manage`.
