@@ -816,7 +816,7 @@ fn error_reason_is_open_in_every_emitter_and_typed_under_details() {
         .find_map(|l| l.strip_prefix("export type ErrorReason = "));
     let union = union.unwrap();
     assert!(union.contains("\"malformed_record\" |") && union.ends_with(" | (string & {});"));
-    let swift = crate::swift::generate(&document);
+    let swift = crate::swift::generate(false);
     assert!(swift.contains("public enum ErrorReason: RawRepresentable"));
     assert!(swift.contains("    case malformedRecord\n"));
 }

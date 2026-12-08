@@ -206,6 +206,11 @@ fn in_name_order(value: Value) -> Value {
 /// order reversed, which a test uses to show that no name depends on the
 /// order.
 pub(super) fn document(backwards: bool) -> Value {
+    document_for(backwards, |_| true)
+}
+
+/// Collect only the selected methods' types, alongside the event, error and HTTP roots.
+pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> Value {
     let mut table = Table::default();
     visit_methods(&mut table);
     let mut sides = Sides::new();
@@ -216,6 +221,7 @@ pub(super) fn document(backwards: bool) -> Value {
     let methods: Map<String, Value> = table
         .0
         .into_iter()
+        .filter(|(name, _, _)| include(name))
         .map(|(name, mut row, define)| {
             let (params, result) = define(&mut sides);
             row["params"] = params.into();

@@ -235,6 +235,10 @@ Clients gate optional behavior on `PublicDescriptor.capabilities` rather than ve
 
 ## Database inspection
 
+The `ops.*` inspection calls are fully typed in Rust, `contract.ts`, and `contract.json`. Swift omits those calls and their private models. It keeps every type reachable from another call, an event, an error, or an HTTP or support type.
+
+After release, an inspection wire change raises `CONTRACT_VERSION`. A console that cannot decode an inspection response can fail that call and keep its session, so an incompatible change confined to `ops.*` leaves `MIN_CONTRACT_VERSION` in place. Shared types follow the usual compatibility rules.
+
 Developer tools inspect `library.db` and `server.db` through six read-only RPCs (`crates/ritornel-contract/src/inspect.rs`, `crates/ritornel-engine/src/inspect.rs`, `apps/server/src/dispatch/inspect.rs`) without exposing arbitrary SQL over the wire:
 
 - **`ops.db`** (`status:read`, `server:manage`): returns file/WAL sizes, SQLite page stats, applied migrations with SHA-256 checksums, every table and view grouped by durability layer (`evidence`, `decision`, `bookkeeping`, `rebuildable`) with row counts, columns (omitting all five `secret_*` columns and indexes referencing them on `server.db`, driven by `schema/tables.toml`), foreign keys, indexes, triggers, and operational queue depths (`observation_outbox`, `history_delivery`, `history_ingest_conflict`). On a satellite, answers locally for the satellite's own `server.db` (`library` is omitted).
