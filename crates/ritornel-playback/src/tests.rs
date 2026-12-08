@@ -5728,6 +5728,8 @@ fn repeat_all_wrap_failing_on_resume_pauses() {
     };
     let resumed = rig.player.resume(request, &rig.server, Some(&catalog));
     assert!(resumed.is_err());
+    let events = rig.player.tick(&rig.server, Some(&catalog)).unwrap();
+    assert!(events.contains(&super::PlayerEvent::State));
     let state = rig.player.state();
     assert_eq!(
         (state.status, state.current.unwrap().index),
@@ -5764,10 +5766,9 @@ fn skip_from_fetch_to_unreadable_track_info_pauses() {
             .skip(request, from, Direction::Next, &rig.server, Some(&catalog))
     };
     assert!(skipped.is_err());
-    assert_eq!(rig.player.wanted(), None);
     // The first's master handed back late changes nothing.
     rig.fetched(wanted, Ok(()));
-    rig.tick();
+    assert_eq!(rig.player.wanted(), None);
     let state = rig.player.state();
     assert_eq!(
         (state.status, state.current.unwrap().index),
@@ -5779,6 +5780,36 @@ fn skip_from_fetch_to_unreadable_track_info_pauses() {
     assert_eq!(
         (state.status, state.current.unwrap().index),
         (Status::Playing, 1)
+    );
+}
+
+#[test]
+fn unmarkable_file_changed_on_seek_pauses() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(20_000);
+    rig.fake.rewrite_loaded();
+    rig.break_writes("BEFORE UPDATE OF failed_reason ON queue_entry");
+    let (request, entry) = (rig.request("playback.seek"), rig.entry());
+    let sought = rig
+        .player
+        .seek(request, entry, 100_000, &rig.server, Some(&rig.library));
+    assert!(sought.is_err());
+    // The tick after says it paused on the entry rather than buffering.
+    let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(events.contains(&super::PlayerEvent::State));
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 0)
+    );
+
+    rig.heal();
+    rig.resume();
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Playing, 0)
     );
 }
 

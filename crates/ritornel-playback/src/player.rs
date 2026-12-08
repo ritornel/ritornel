@@ -1019,9 +1019,13 @@ impl Player {
         }
     }
 
-    /// Takes in what the output did since it was last asked, then saves the
-    /// listens if a save is due. Every command and tick does this first.
+    /// Pauses a player a failed call left stranded, takes in what the output
+    /// did since it was last asked, then saves the listens if a save is due.
+    /// Every command and tick does this first.
     pub(super) fn sync(&mut self, server: &ServerStore, events: &mut Vec<PlayerEvent>) {
+        if self.pause_if_stranded() {
+            self.changed(events);
+        }
         self.take_in(events);
         if self.went_on && forget_player_takes(server, self.setup.player_id).is_ok() {
             self.went_on = false;
@@ -1366,22 +1370,20 @@ impl Player {
         events: &mut Vec<PlayerEvent>,
     ) -> Result<(), Error> {
         self.start_entry(server, library, events, true)
-            .inspect_err(|_| self.pause_if_stranded())
     }
 
     /// Pauses a player left buffering on nothing it awaits, such as a fetch
-    /// for the entry it left, which no tick moves on from, so that play opens
-    /// its entry again. A handoff still to start is left to the next tick.
-    fn pause_if_stranded(&mut self) {
-        if let Phase::Buffering {
-            fetching,
-            start_handoff: false,
-            ..
-        } = self.phase
-            && fetching.is_none_or(|fetch| !self.awaits(fetch))
-        {
+    /// for the entry it left, so that play opens its entry again. Only a
+    /// call that failed between leaving a track and starting another leaves
+    /// it so, and no tick would move it on. A handoff still to start is left
+    /// to the next tick. Whether it paused.
+    fn pause_if_stranded(&mut self) -> bool {
+        let stranded = matches!(self.phase, Phase::Buffering { fetching, start_handoff: false, .. }
+            if fetching.is_none_or(|fetch| !self.awaits(fetch)));
+        if stranded {
             self.phase = Phase::paused_buffering(None, false);
         }
+        stranded
     }
 
     /// As [`start`](Self::start), preparing what follows before the track
