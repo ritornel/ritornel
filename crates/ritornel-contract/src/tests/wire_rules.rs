@@ -10,7 +10,10 @@
 //! - every call's params refuse a field they do not know, as each variant
 //!   of params that are an enum does, but for an event a satellite relays,
 //!   which stays tolerant as every event does, and `server.hello`'s, read
-//!   before either side knows the other's contract version.
+//!   before either side knows the other's contract version;
+//! - every enum and tagged union is closed but for one annotated
+//!   `x-ritornel-enum-class: "open"`, and its Rust reader agrees: a closed
+//!   one refuses a value it does not know, and an open one reads it.
 //!
 //! That no plain field is named `type` is read from the source, in
 //! `source_audit.rs`. An exception is a named entry in one of the lists
@@ -23,7 +26,9 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 
 use super::{FROM_SERVER, TO_SERVER, document};
-use crate::CONTRACT_VERSION;
+use crate::route::HealthStatus;
+use crate::transcode::{Mp3, ReplayGain, Target, Vbr};
+use crate::*;
 
 /// Why a field may break a rule. Each class admits only what its
 /// description says.
@@ -522,6 +527,61 @@ fn tags(document: &Value) -> Found {
     found
 }
 
+/// A value no enum of the contract knows.
+const UNKNOWN: &str = "not_a_word_of_this_contract";
+
+/// Every enum and tagged union of the contract, by its name in the schema,
+/// and what its Rust reader does with a value it does not know (a word, or
+/// an object tagged by `type` or by `topic`): refuses it (`closed`), reads
+/// it as a value that cannot be written (`open`), or reads one it would
+/// write as its own.
+macro_rules! readers {
+    ($($kind:ty),* $(,)?) => {
+        BTreeSet::from([$((
+            <$kind as schemars::JsonSchema>::schema_name().into_owned(),
+            [json!(UNKNOWN), json!({ "type": UNKNOWN }), json!({ "topic": UNKNOWN })]
+                .into_iter()
+                .find_map(|value| serde_json::from_value::<$kind>(value).ok())
+                .map_or("closed", |read| match serde_json::to_value(read) {
+                    Ok(_) => "written as its own",
+                    Err(_) => "open",
+                }),
+        ),)*])
+    };
+}
+
+/// Every enum and union of the schema, in each direction, by name, and its
+/// class.
+fn enum_classes(document: &Value) -> BTreeSet<(&'static str, String, &'static str)> {
+    let mut classes = BTreeSet::new();
+    for side in [TO_SERVER, FROM_SERVER] {
+        for (name, schema) in document["$defs"][side]["$defs"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            // An annotation counts alone: a type read through another, as
+            // `ErrorCode` is through a string, has no values of its own.
+            if ["enum", "oneOf", "anyOf", "x-ritornel-enum-class"]
+                .iter()
+                .any(|key| schema.get(key).is_some())
+            {
+                let open = schema["x-ritornel-enum-class"] == "open";
+                classes.insert((side, name.clone(), if open { "open" } else { "closed" }));
+            }
+        }
+    }
+    classes
+}
+
+/// The enums open in `toServer`: a server reads only what it knows, so only
+/// what it writes may be open.
+fn open_in_to_server(document: &Value) -> Vec<String> {
+    let classes = enum_classes(document).into_iter();
+    let open = classes.filter(|(side, _, class)| *side == TO_SERVER && *class == "open");
+    open.map(|(_, name, _)| name).collect()
+}
+
 /// Whether `schema` refuses a property it does not name.
 fn closed(schema: &Value) -> bool {
     schema["additionalProperties"] == Value::Bool(false)
@@ -596,6 +656,155 @@ fn every_calls_params_refuse_unknown_fields() {
     let methods = document["methods"].as_object().unwrap();
     assert_eq!(methods.len(), crate::methods::METHODS.len());
     strict_params(&document).holds("params that take unknown fields", LOOSE_PARAMS);
+}
+
+#[test]
+fn every_enums_class_is_what_its_rust_reader_does() {
+    // A new enum is listed here, and an open one reads what it does not know.
+    let rust = readers![
+        AlbumLocateTarget,
+        AlbumRef,
+        AnswerVerb,
+        ArtistLocateTarget,
+        AutoTrigger,
+        Awake,
+        BackupReason,
+        ClientKind,
+        CopyRole,
+        CurationApplyParams,
+        DeviceActivity,
+        DeviceAttentionCode,
+        DeviceAttentionLevel,
+        DeviceBasis,
+        DeviceChange,
+        DeviceChoice,
+        DeviceDelivery,
+        DeviceFamily,
+        DeviceFormat,
+        DeviceGroupBy,
+        DeviceHiRes,
+        DeviceHow,
+        DeviceKind,
+        DeviceLogClock,
+        DeviceLogging,
+        DeviceLossyTarget,
+        DeviceMode,
+        DeviceMusicRow,
+        DeviceNotSent,
+        DeviceOnConnect,
+        DeviceOnLibraryChange,
+        DeviceOutcome,
+        DeviceProbeNote,
+        DeviceProblemReason,
+        DevicePurpose,
+        DeviceRole,
+        DeviceRow,
+        DeviceSetup,
+        DeviceSpeed,
+        DeviceUnit,
+        DeviceWhenFull,
+        ErrorCode,
+        Event,
+        FactKind,
+        HandoffResult,
+        HardwareKind,
+        HealthProblemKind,
+        HealthStatus,
+        HeardOrder,
+        ImportAction,
+        ImportProblem,
+        InspectedEntity,
+        JobState,
+        JobTarget,
+        LayoutMethod,
+        LibraryChange,
+        LinkHandoffParams,
+        LinkManageParams,
+        LinkPlayerEvent,
+        ListKind,
+        ListenNetwork,
+        LoadTracksAction,
+        LogLevel,
+        LookupOutcome,
+        MetadataField,
+        MetadataTarget,
+        Mp3,
+        ObservationTaken,
+        OpsDb,
+        OpsEntityParams,
+        OpsOrder,
+        OutputMode,
+        OutputProblemReason,
+        Permission,
+        Platform,
+        PlayContext,
+        PlayOutcome,
+        PlaySource,
+        PlaybackStatus,
+        PlayedVia,
+        PlayerKind,
+        Predicate,
+        PredicateName,
+        ProposalChange,
+        QueryCollection,
+        QueueEditParams,
+        QueueOrder,
+        QueuePlace,
+        ReceiptStatus,
+        RecordType,
+        Repeat,
+        ReplayGain,
+        ReviewCause,
+        ServerRole,
+        SetBy,
+        Shelf,
+        SkipDirection,
+        SortKey,
+        SourceKind,
+        StreamTier,
+        SyncActionErrorCode,
+        SyncActionKind,
+        SyncActionReason,
+        SyncActionState,
+        SyncRunErrorCode,
+        SyncRunState,
+        SyncStepName,
+        SyncStepState,
+        TableLayer,
+        TableObjectKind,
+        Target,
+        TokenRole,
+        Topic,
+        TrackLocateTarget,
+        TranscodeBlocked,
+        TranscodeItem,
+        TranscodeRunParams,
+        Vbr,
+        WatchState,
+        WatchedKind
+    ];
+    let document = document(false);
+    let read_open = open_in_to_server(&document);
+    assert!(read_open.is_empty(), "open in toServer: {read_open:?}");
+    let classes = enum_classes(&document);
+    // A type whose two directions differ in class is listed twice.
+    let schema: BTreeSet<_> = classes
+        .into_iter()
+        .map(|(_, name, class)| (name, class))
+        .collect();
+    let drift: Vec<_> = schema.symmetric_difference(&rust).collect();
+    assert!(
+        drift.is_empty(),
+        "unlisted, or the schema and Rust disagree: {drift:?}"
+    );
+}
+
+#[test]
+fn enum_class_rule_holds_an_open_string_read_in_to_server() {
+    // `ErrorCode` in params would be read through a string, with no values.
+    let code = json!({ "type": "string", "x-ritornel-enum-class": "open" });
+    let document = json!({ "$defs": { TO_SERVER: { "$defs": { "Code": code } } } });
+    assert_eq!(open_in_to_server(&document), ["Code"]);
 }
 
 #[test]

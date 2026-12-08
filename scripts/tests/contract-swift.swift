@@ -53,6 +53,11 @@ struct ContractChecks {
         // An enum not annotated open is closed, as the server's own readers are.
         precondition((try? read(ServerRole.self, #""future""#)) == nil)
         precondition((try? read(HealthStatus.self, #""future""#)) == nil)
+        precondition((try? read(PlayedVia.self, #""future""#)) == nil)
+        // An open one keeps a value it does not know, and writes it back.
+        let code = try read(ErrorCode.self, #""future""#)
+        let written = try json(code)
+        precondition(code == .unrecognized("future") && written == .string("future"))
         precondition((try? read(AlbumRef.self, #"{"type":"future","items":[3,true]}"#)) == nil)
         let text = #"{"type":"release_group","id":"releasegroup_\#(raw)"}"#
         let album = try read(AlbumRef.self, text)

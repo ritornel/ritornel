@@ -5633,16 +5633,45 @@ public struct EntityProvenance: Codable, Hashable, Sendable {
     }
 }
 
-public enum ErrorCode: String, Codable, Hashable, Sendable {
-    case invalid = "invalid"
-    case notFound = "not_found"
-    case conflict = "conflict"
-    case planStale = "plan_stale"
-    case unavailable = "unavailable"
-    case forbidden = "forbidden"
-    case unsupported = "unsupported"
-    case idempotencyMismatch = "idempotency_mismatch"
-    case `internal` = "internal"
+public enum ErrorCode: RawRepresentable, Codable, Hashable, Sendable {
+    case invalid
+    case notFound
+    case conflict
+    case planStale
+    case unavailable
+    case forbidden
+    case unsupported
+    case idempotencyMismatch
+    case `internal`
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "invalid": self = .invalid
+        case "not_found": self = .notFound
+        case "conflict": self = .conflict
+        case "plan_stale": self = .planStale
+        case "unavailable": self = .unavailable
+        case "forbidden": self = .forbidden
+        case "unsupported": self = .unsupported
+        case "idempotency_mismatch": self = .idempotencyMismatch
+        case "internal": self = .`internal`
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .invalid: return "invalid"
+        case .notFound: return "not_found"
+        case .conflict: return "conflict"
+        case .planStale: return "plan_stale"
+        case .unavailable: return "unavailable"
+        case .forbidden: return "forbidden"
+        case .unsupported: return "unsupported"
+        case .idempotencyMismatch: return "idempotency_mismatch"
+        case .`internal`: return "internal"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct ErrorData: Codable, Hashable, Sendable {

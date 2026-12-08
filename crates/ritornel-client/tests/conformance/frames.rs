@@ -43,6 +43,21 @@ async fn what_a_newer_server_may_say_is_passed_over() {
         server.answer(&asked, more).await;
     });
     assert_eq!(read.unwrap(), playing(5, PlaybackStatus::Paused));
+    // An error code a newer server added is that call's refusal.
+    let (refused, ()) = tokio::join!(client.call_raw("jobs.list", json!({})), async {
+        let RequestId::Number(id) = server.asked("jobs.list").await.id else {
+            panic!("the client names its calls by number");
+        };
+        let error = json!({ "code": -32000, "message": "no", "data": {
+            "code": "a_code_of_the_future", "retryable": false, "details": {},
+        }});
+        let frame = json!({ "jsonrpc": "2.0", "id": id, "error": error });
+        server.say(&frame.to_string()).await;
+    });
+    assert!(
+        matches!(&refused, Err(Error::Call(said)) if said.kind() == ErrorCode::Unrecognized),
+        "{refused:?}"
+    );
     assert_eq!(client.try_next_event(), None);
 }
 
@@ -141,8 +156,8 @@ async fn a_refusal_or_a_result_that_cannot_be_read_is_that_calls_alone() {
 
 #[tokio::test(start_paused = true)]
 async fn what_is_not_a_frame_ends_every_call_at_once_and_not_the_events_before_it() {
-    let unknown_code = json!({ "code": -32000, "message": "no", "data": {
-        "code": "a_code_of_the_future", "retryable": false, "details": {},
+    let not_a_code = json!({ "code": -32000, "message": "no", "data": {
+        "code": { "future": null }, "retryable": false, "details": {},
     }});
     for wrong in [
         Message::text("not json"),
@@ -152,7 +167,7 @@ async fn what_is_not_a_frame_ends_every_call_at_once_and_not_the_events_before_i
         Message::text(json!({ "jsonrpc": "2.0", "id": 1.5, "result": {} }).to_string()),
         Message::text(json!({ "jsonrpc": "2.0", "id": 1 }).to_string()),
         Message::text(json!({ "jsonrpc": "2.0", "result": {} }).to_string()),
-        Message::text(json!({ "jsonrpc": "2.0", "id": 1, "error": unknown_code }).to_string()),
+        Message::text(json!({ "jsonrpc": "2.0", "id": 1, "error": not_a_code }).to_string()),
         Message::text(
             json!({ "jsonrpc": "2.0", "id": null, "error": RpcError::parse_error() }).to_string(),
         ),

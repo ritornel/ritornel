@@ -120,13 +120,15 @@ fn remaining(deadline: Instant) -> Result<Duration, RpcError> {
 }
 
 fn permanent(error: &RpcError) -> bool {
-    matches!(
-        error.kind(),
+    match error.kind() {
         ErrorCode::Invalid
-            | ErrorCode::Forbidden
-            | ErrorCode::Unsupported
-            | ErrorCode::IdempotencyMismatch
-    )
+        | ErrorCode::Forbidden
+        | ErrorCode::Unsupported
+        | ErrorCode::IdempotencyMismatch => true,
+        // A code a newer peer added says only whether trying again may pass.
+        ErrorCode::Unrecognized => !error.data.retryable,
+        _ => false,
+    }
 }
 
 fn stopping() -> RpcError {
@@ -624,9 +626,10 @@ mod tests {
 
     use ritornel_contract::{
         ContextKind, ErrorCode, HandoffEntry, HandoffResult, HandoffSnapshot, Id,
-        LinkHandoffParams, PlayContext, PlaybackMoveParams, Repeat,
+        LinkHandoffParams, PlayContext, PlaybackMoveParams, Repeat, RpcError,
     };
 
+    use super::permanent;
     use crate::testing::{core, with_player};
 
     /// A load the caller gave up on while the player was held never runs
@@ -691,5 +694,17 @@ mod tests {
         let answer = core.handoff_step(here, load, Duration::from_secs(60));
         assert_eq!(answer.unwrap(), HandoffResult::Loaded);
         assert!(revision() > before);
+    }
+
+    #[test]
+    fn unknown_code_is_permanent_only_when_not_retryable() {
+        let unknown = |retryable| {
+            let mut error = RpcError::new(ErrorCode::Unrecognized, "later");
+            error.data.retryable = retryable;
+            error
+        };
+        assert!(permanent(&unknown(false)));
+        assert!(!permanent(&unknown(true)));
+        assert!(!permanent(&RpcError::new(ErrorCode::Unavailable, "")));
     }
 }

@@ -26,6 +26,17 @@ pub fn observation_uuid(endpoint_uuid: [u8; 16], external_key: &[u8]) -> [u8; 16
     uuid
 }
 
+/// A word of what a listen or a stream played on, as kept: one a newer
+/// server kept that this one does not know reads as `other`, never refused,
+/// though the wire refuses it.
+pub fn stored_word<'de, D, W>(deserializer: D) -> Result<Option<W>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    W: for<'a> From<&'a str>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.map(|word| W::from(&word)))
+}
+
 macro_rules! capture_words {
     ($(#[$meta:meta])* $name:ident => $wire:ty {
         $($(#[$variant_meta:meta])* $variant:ident => $word:literal,)*
@@ -274,6 +285,7 @@ pub struct ListenRecord {
     pub output_name: Option<String>,
     /// The operating system of the device that played it, where it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "stored_word")]
     pub platform: Option<Platform>,
 }
 
@@ -463,7 +475,14 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .extend(context.as_object().unwrap().clone());
-        assert_stored_record(&listen, golden);
+        assert_stored_record(&listen, golden.clone());
+        // A platform a newer server kept reads as `other`.
+        golden["platform"] = json!("future");
+        listen.platform = Some(Platform::Other);
+        assert_eq!(
+            serde_json::from_value::<ListenRecord>(golden).unwrap(),
+            listen
+        );
     }
 
     #[test]

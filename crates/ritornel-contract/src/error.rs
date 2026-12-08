@@ -6,11 +6,16 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// What went wrong, from a closed set. A client decides what to do by this
-/// and never by the message.
+/// What went wrong. A client decides what to do by this and never by the
+/// message.
+///
+/// The set is open: a newer server may send a code an older client does not
+/// know, which that client reads as a failure it cannot act on rather than
+/// failing to read the whole response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, schemars(extend("x-ritornel-enum-class" = "open")))]
+#[serde(rename_all = "snake_case", from = "String")]
 pub enum ErrorCode {
     /// The call is wrong: its frame, its params, or its place in the
     /// session. The client fixes the call.
@@ -34,6 +39,13 @@ pub enum ErrorCode {
     IdempotencyMismatch,
     /// A bug in the server.
     Internal,
+    /// A code this side does not know, from a newer server. It is read and
+    /// never written: serializing it fails, and a frame carries it on as the
+    /// code its `retryable` makes it most like. The client acts as on a
+    /// failure it cannot fix.
+    #[serde(skip_serializing)]
+    #[cfg_attr(test, ts(untagged, type = "(string & {})"))]
+    Unrecognized,
 }
 
 impl ErrorCode {
@@ -51,7 +63,8 @@ impl ErrorCode {
         Self::Internal,
     ];
 
-    /// The code as it is written on the wire.
+    /// The code as it is written on the wire, and `unrecognized`, which
+    /// never is, for one this side does not know.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Invalid => "invalid",
@@ -63,6 +76,7 @@ impl ErrorCode {
             Self::Unsupported => "unsupported",
             Self::IdempotencyMismatch => "idempotency_mismatch",
             Self::Internal => "internal",
+            Self::Unrecognized => "unrecognized",
         }
     }
 
@@ -77,13 +91,25 @@ impl ErrorCode {
     /// own failures share -32000, the first of the range JSON-RPC leaves to
     /// the application; the frame-level failures have their own numbers in
     /// [`RpcError`]'s constructors.
-    const fn rpc_code(self) -> i32 {
+    pub(crate) const fn rpc_code(self) -> i32 {
         match self {
             Self::Invalid => INVALID_PARAMS,
             Self::Unsupported => METHOD_NOT_FOUND,
             Self::Internal => INTERNAL_ERROR,
             _ => APPLICATION_ERROR,
         }
+    }
+}
+
+impl From<String> for ErrorCode {
+    /// The code a string names, and [`Unrecognized`](Self::Unrecognized)
+    /// for one this side does not know. Only a string is a code.
+    fn from(code: String) -> Self {
+        let known = Self::ALL
+            .iter()
+            .copied()
+            .find(|known| known.as_str() == code);
+        known.unwrap_or(Self::Unrecognized)
     }
 }
 
@@ -194,7 +220,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_codes_are_the_closed_set_in_snake_case() {
+    fn the_codes_are_snake_case_and_an_unknown_one_is_read_only() {
         let written: Vec<_> = ErrorCode::ALL
             .iter()
             .map(|code| serde_json::to_value(code).unwrap())
@@ -220,7 +246,11 @@ mod tests {
                 *code
             );
         }
-        assert!(serde_json::from_value::<ErrorCode>(json!("transport")).is_err());
+        // A code a newer server adds is read, and never written.
+        let later = serde_json::from_value::<ErrorCode>(json!("transport")).unwrap();
+        assert_eq!(later, ErrorCode::Unrecognized);
+        assert!(serde_json::to_value(later).is_err());
+        assert!(serde_json::from_value::<ErrorCode>(json!({ "future": null })).is_err());
     }
 
     #[test]

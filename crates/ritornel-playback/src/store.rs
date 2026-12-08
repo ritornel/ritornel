@@ -410,7 +410,7 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
             device_kind: opt_parsed(row, 35, CaptureHardwareKind::parse)?,
             via: opt_parsed(row, 36, CapturePlayedVia::parse)?,
             output_name: row.get(37)?,
-            platform: opt_parsed(row, 38, |word| Some(Platform::of(word)))?,
+            platform: opt_parsed(row, 38, |word| Some(Platform::from(word)))?,
             source_item: id(row, 6)?,
             source_revision: row.get(7)?,
             started_at_ms: row.get(8)?,

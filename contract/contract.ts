@@ -3876,10 +3876,14 @@ export type EntityProvenance = {
 };
 
 /**
- * What went wrong, from a closed set. A client decides what to do by this
- * and never by the message.
+ * What went wrong. A client decides what to do by this and never by the
+ * message.
+ *
+ * The set is open: a newer server may send a code an older client does not
+ * know, which that client reads as a failure it cannot act on rather than
+ * failing to read the whole response.
  */
-export type ErrorCode = "invalid" | "not_found" | "conflict" | "plan_stale" | "unavailable" | "forbidden" | "unsupported" | "idempotency_mismatch" | "internal";
+export type ErrorCode = "invalid" | "not_found" | "conflict" | "plan_stale" | "unavailable" | "forbidden" | "unsupported" | "idempotency_mismatch" | "internal" | (string & {});
 
 /**
  * The `data` of an error: what a client acts on.

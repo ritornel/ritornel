@@ -10,7 +10,7 @@ use ritornel_domain::history::{Correction, StreamImport};
 use ritornel_domain::stream_report::{DryRunInput, OtherListener, dry_run, keyed};
 use ritornel_domain::streams::{Scrobble, Stream, kept, repeat_order};
 use ritornel_domain::{ListenerKey, ObservationKey};
-use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord};
+use ritornel_store::history_record::{RECORD_VERSION, ScrobbleRecord, stored_word};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
@@ -91,8 +91,11 @@ struct StoredStreamFields {
     offline: Option<bool>,
     offline_timestamp: Option<i64>,
     incognito: Option<bool>,
+    #[serde(default, deserialize_with = "stored_word")]
     platform: Option<Platform>,
+    #[serde(default, deserialize_with = "stored_word")]
     hardware_kind: Option<HardwareKind>,
+    #[serde(default, deserialize_with = "stored_word")]
     via: Option<PlayedVia>,
 }
 
@@ -760,5 +763,17 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stored, expected);
+
+        // A word a newer server kept is refused on the wire, read as `other`.
+        json["via"] = json!("bluetooth");
+        let mut wire = json.clone();
+        wire.as_object_mut().unwrap().remove("futureField");
+        assert!(serde_json::from_value::<SpotifyStream>(wire).is_err());
+        let stored = db
+            .query_row("SELECT ?1 AS record", [json.to_string()], |row| {
+                stored_stream(row, 0)
+            })
+            .unwrap();
+        assert_eq!(stored.via, Some(PlayedVia::Other));
     }
 }

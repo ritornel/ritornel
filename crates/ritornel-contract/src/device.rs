@@ -8,9 +8,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// An enum of words on the wire. A word it does not know, as a newer side
-/// may send, is read as `Other`, so that an older client or server never
-/// fails on it; and so the text is never repeated in an error or a log.
+/// An enum of words on the wire, as closed as every other: a word it does
+/// not know is refused, and the text is never repeated in the error or a
+/// log. `From<&str>` reads one kept at rest, which a newer server may have
+/// written, as `Other`.
 macro_rules! words {
     ($(#[$meta:meta])* $name:ident { $($(#[$variant_meta:meta])* $variant:ident => $word:literal,)* }) => {
         $(#[$meta])*
@@ -33,14 +34,15 @@ macro_rules! words {
                 }
             }
 
+            fn known(word: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|known| known.as_str() == word)
+            }
+        }
+
+        impl From<&str> for $name {
             /// The word for this text, `Other` when it is none of them.
-            #[must_use]
-            pub fn of(word: &str) -> Self {
-                Self::ALL
-                    .iter()
-                    .copied()
-                    .find(|known| known.as_str() == word)
-                    .unwrap_or(Self::Other)
+            fn from(word: &str) -> Self {
+                Self::known(word).unwrap_or(Self::Other)
             }
         }
 
@@ -50,10 +52,11 @@ macro_rules! words {
                 impl serde::de::Visitor<'_> for Word {
                     type Value = $name;
                     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("a word")
+                        f.write_str("a word it knows")
                     }
                     fn visit_str<E: serde::de::Error>(self, word: &str) -> Result<$name, E> {
-                        Ok($name::of(word))
+                        let unknown = serde::de::Unexpected::Other("another word");
+                        $name::known(word).ok_or_else(|| E::invalid_value(unknown, &self))
                     }
                 }
                 deserializer.deserialize_str(Word)
@@ -135,7 +138,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_word_reads_as_itself_and_one_unknown_as_other() {
+    fn a_word_reads_as_itself_and_one_unknown_only_at_rest() {
         for platform in Platform::ALL {
             let word = serde_json::to_value(platform).unwrap();
             assert_eq!(word, json!(platform.as_str()));
@@ -154,18 +157,14 @@ mod tests {
             serde_json::to_value(PlayedVia::Upnp).unwrap(),
             json!("upnp")
         );
-        // A word a newer side added is read as `other`, not refused.
-        assert_eq!(
-            serde_json::from_value::<Platform>(json!("fuchsia")).unwrap(),
-            Platform::Other
-        );
-        assert_eq!(
-            serde_json::from_value::<HardwareKind>(json!("headphones")).unwrap(),
-            HardwareKind::Other
-        );
-        assert_eq!(
-            serde_json::from_value::<PlayedVia>(json!("bluetooth")).unwrap(),
-            PlayedVia::Other
-        );
+        // On the wire a word a newer side added is refused; kept at rest,
+        // it is read as `other`.
+        assert!(serde_json::from_value::<Platform>(json!("fuchsia")).is_err());
+        assert!(serde_json::from_value::<HardwareKind>(json!("headphones")).is_err());
+        let refused = serde_json::from_value::<PlayedVia>(json!("bluetooth")).unwrap_err();
+        assert!(!refused.to_string().contains("bluetooth"), "{refused}");
+        assert_eq!(Platform::from("fuchsia"), Platform::Other);
+        assert_eq!(HardwareKind::from("headphones"), HardwareKind::Other);
+        assert_eq!(PlayedVia::from("bluetooth"), PlayedVia::Other);
     }
 }

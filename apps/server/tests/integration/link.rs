@@ -1920,6 +1920,15 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
             .await
             .unwrap();
         assert_eq!(again.taken, ObservationTaken::Duplicate);
+        // A platform a newer satellite names is read as `other`, not refused
+        // as invalid: this listen, now differing from what was kept, conflicts.
+        let mut future = record.clone();
+        future["platform"] = serde_json::json!("future");
+        let read = linked
+            .call::<LinkObservation>(&send(future, listen_id.into()))
+            .await
+            .unwrap();
+        assert_eq!(read.taken, ObservationTaken::Conflict);
         // Nor does a client of the hub report listens at all.
         let hub_client = client(&scratch, "hub", &hub).await;
         let refused = hub_client

@@ -8,7 +8,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::RpcError;
+use crate::{ErrorCode, RpcError};
 
 /// The `jsonrpc` member of every frame.
 const VERSION: &str = "2.0";
@@ -322,14 +322,23 @@ fn call(object: &mut Map<String, Value>, method: &str, params: Option<&Value>) {
 /// fail.
 fn error_value(error: &RpcError) -> Value {
     let mut data = Map::new();
-    data.insert("code".to_owned(), Value::from(error.data.code.as_str()));
+    // A server never writes a code it cannot name. One a newer hub sent a
+    // satellite goes on as the code its `retryable` makes it most like.
+    let (number, code) = match error.data.code {
+        ErrorCode::Unrecognized if error.data.retryable => {
+            (ErrorCode::Unavailable.rpc_code(), ErrorCode::Unavailable)
+        }
+        ErrorCode::Unrecognized => (ErrorCode::Internal.rpc_code(), ErrorCode::Internal),
+        code => (error.code, code),
+    };
+    data.insert("code".to_owned(), Value::from(code.as_str()));
     data.insert("retryable".to_owned(), Value::from(error.data.retryable));
     data.insert(
         "details".to_owned(),
         Value::Object(error.data.details.clone()),
     );
     let mut object = Map::new();
-    object.insert("code".to_owned(), Value::from(error.code));
+    object.insert("code".to_owned(), Value::from(number));
     object.insert("message".to_owned(), Value::from(error.message.as_str()));
     object.insert("data".to_owned(), Value::Object(data));
     Value::Object(object)
@@ -340,7 +349,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::ErrorCode;
 
     fn value(frame: &Frame) -> Value {
         serde_json::from_str(&frame.encode()).unwrap()
@@ -424,6 +432,31 @@ mod tests {
         let error =
             RpcError::new(ErrorCode::Unavailable, "the hub is offline").with_detail("after", 3);
         assert_eq!(error_value(&error), serde_json::to_value(&error).unwrap());
+    }
+
+    #[test]
+    fn unknown_error_code_is_read_and_written_on_as_its_retryable_says() {
+        for (retryable, number, code) in
+            [(true, -32000, "unavailable"), (false, -32603, "internal")]
+        {
+            let text = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32001,
+                "message": "later", "data": { "code": "quota_spent", "retryable": retryable,
+                "details": { "after": 3 } } } });
+            let Ok(Frame::Response(response)) = Frame::decode(&text.to_string()) else {
+                panic!("not a response");
+            };
+            let Err(error) = &response.outcome else {
+                panic!("not an error");
+            };
+            assert_eq!(error.kind(), ErrorCode::Unrecognized);
+            assert!(serde_json::to_value(error).is_err());
+            let written = &value(&Frame::Response(response))["error"];
+            let data = json!({ "code": code, "retryable": retryable, "details": { "after": 3 } });
+            assert_eq!(
+                *written,
+                json!({ "code": number, "message": "later", "data": data })
+            );
+        }
     }
 
     #[test]

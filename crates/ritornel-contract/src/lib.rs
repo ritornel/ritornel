@@ -8,7 +8,7 @@
 //! - [`Receipt`] is what a command returns: a call that changes something
 //!   lasting, and carries an idempotency key.
 //! - [`Event`] is what the server pushes, by [`Topic`].
-//! - [`RpcError`] is the error model: a code from the closed set
+//! - [`RpcError`] is the error model: a code from the open set
 //!   [`ErrorCode`], `retryable`, and `details`.
 //! - [`route`] is the HTTP side: the socket, the public descriptor, the
 //!   health check, and the [ticket](SocketTicket) a page opens the socket
