@@ -4495,6 +4495,36 @@ mod tests {
         assert_eq!(said.last().unwrap_or(paused), &state);
     }
 
+    /// Leaving the library stops the player and says so, even when the
+    /// player cannot then forget its listener.
+    #[test]
+    fn failed_leave_library_says_stopped() {
+        let (core, scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        playing(&core, &session, scratch.path(), &["a.flac"]);
+        core.with_stores(|stores| {
+            stores.server().transact(|transaction, _, _| {
+                Ok(transaction.execute_batch(
+                    "CREATE TEMP TRIGGER refuse_forget BEFORE UPDATE OF listener_uuid
+                     ON playback_session BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                )?)
+            })
+        })
+        .unwrap()
+        .unwrap();
+        let topics = json!({ "topics": ["playback"] });
+        call(&core, &session, "events.subscribe", Some(topics)).unwrap();
+
+        let left = core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())));
+        assert!(left.unwrap().is_err());
+
+        let said = playback_said(&session);
+        let stopped = said.last().expect("the stop was never said");
+        assert_eq!(stopped["status"], json!("stopped"));
+        let state = call(&core, &session, "playback.get", None).unwrap();
+        assert_eq!(&state, stopped);
+    }
+
     /// A call that pauses the player without saying so and then fails is
     /// said to have paused it, as a new revision that clients take.
     #[test]

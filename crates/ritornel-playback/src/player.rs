@@ -591,6 +591,9 @@ pub struct Player {
     last_progress_sent: Option<(Id, i64, bool)>,
     volume: f64,
     muted: bool,
+    /// What calls that failed had said before they failed, for
+    /// [`settle`](Player::settle) to say.
+    unsaid: Vec<PlayerEvent>,
 }
 
 fn no_library() -> Error {
@@ -732,6 +735,7 @@ impl Player {
             last_progress_sent: None,
             volume,
             muted,
+            unsaid: Vec::new(),
         };
         player.display = player.read_display(library);
         Ok((player, crashed))
@@ -1368,15 +1372,32 @@ impl Player {
         self.start_entry(server, library, events, true)
     }
 
-    /// After a call that failed: pauses a player it left buffering on
-    /// nothing it awaits, and says the state changed if that did, or if the
-    /// call `changed` it, as a new revision. The server does this as every
-    /// command or tick that fails returns, so that no call leaves the player
-    /// stranded and what it did is said at once, whatever comes after.
+    /// After a call that failed: says what it had said before it failed,
+    /// pauses a player it left buffering on nothing it awaits, and says the
+    /// state changed if that did, or if the call `changed` it, as a new
+    /// revision. The server does this as every command or tick that fails
+    /// returns, so that no call leaves the player stranded and what it did
+    /// is said at once, whatever comes after.
     pub fn settle(&mut self, changed: bool, events: &mut Vec<PlayerEvent>) {
+        events.append(&mut self.unsaid);
         if self.pause_if_stranded() || changed {
             self.changed(events);
         }
+    }
+
+    /// Runs a call with what it says. Should it fail, what it had said is
+    /// kept for [`settle`](Self::settle): a track it began, a listen it
+    /// closed or an entry it marked failed is said all the same.
+    fn saying<T>(
+        &mut self,
+        call: impl FnOnce(&mut Self, &mut Vec<PlayerEvent>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut events = Vec::new();
+        let done = call(self, &mut events);
+        if done.is_err() {
+            self.unsaid.append(&mut events);
+        }
+        done
     }
 
     /// Pauses a player left buffering on nothing it awaits, such as a fetch
@@ -1719,7 +1740,7 @@ impl Player {
         &self,
         server: &ServerStore,
         request: Request,
-        events: Vec<PlayerEvent>,
+        events: &mut Vec<PlayerEvent>,
     ) -> Result<Done, Error> {
         let answer = (request.answer)(self.summary());
         let place = (self.entry_row(), self.position(), self.resume_listen);
@@ -1734,7 +1755,7 @@ impl Player {
         Ok(Done {
             answer,
             replayed: false,
-            events,
+            events: std::mem::take(events),
         })
     }
 
@@ -1759,6 +1780,17 @@ impl Player {
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<Done, Error> {
+        self.saying(|player, events| player.play_saying(request, what, server, library, events))
+    }
+
+    fn play_saying(
+        &mut self,
+        request: Request,
+        what: PlayTracks,
+        server: &ServerStore,
+        library: Option<&dyn Catalog>,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<Done, Error> {
         let PlayTracks {
             tracks,
             start,
@@ -1774,8 +1806,7 @@ impl Player {
         if tracks.is_empty() {
             return Err(Error::Invalid("there is nothing to play"));
         }
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.sync(server, events);
         if start.is_some_and(|start| start >= tracks.len()) {
             return Err(Error::Invalid("start is past the end of the tracks"));
         }
@@ -1795,7 +1826,7 @@ impl Player {
         let write = self
             .queue
             .replace(entries, Some(start), shuffled, &mut random)?;
-        self.leave(server, EndReason::Replaced, &mut events);
+        self.leave(server, EndReason::Replaced, events);
         let change = Change {
             listener: None,
             command: None,
@@ -1812,7 +1843,7 @@ impl Player {
                 return Ok(Done {
                     answer,
                     replayed: true,
-                    events,
+                    events: std::mem::take(events),
                 });
             }
         };
@@ -1822,23 +1853,31 @@ impl Player {
         self.failures_in_a_row = 0;
         self.fetched.clear();
         events.push(PlayerEvent::Queue(self.queue_revision));
-        self.start(server, library, &mut events)?;
-        self.changed(&mut events);
+        self.start(server, library, events)?;
+        self.changed(events);
         Ok(Done {
             answer,
             replayed: false,
-            events,
+            events: std::mem::take(events),
         })
     }
 
     /// Pauses. The listen stays open across a pause of any length.
     pub fn pause(&mut self, request: Request, server: &ServerStore) -> Result<Done, Error> {
+        self.saying(|player, events| player.pause_saying(request, server, events))
+    }
+
+    fn pause_saying(
+        &mut self,
+        request: Request,
+        server: &ServerStore,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<Done, Error> {
         if let Some(done) = Self::replayed(server, &request)? {
             return Ok(done);
         }
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
-        self.pause_output(server, &mut events, None)?;
+        self.sync(server, events);
+        self.pause_output(server, events, None)?;
         self.receipt(server, request, events)
     }
 
@@ -1887,11 +1926,20 @@ impl Player {
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<Done, Error> {
+        self.saying(|player, events| player.resume_saying(request, server, library, events))
+    }
+
+    fn resume_saying(
+        &mut self,
+        request: Request,
+        server: &ServerStore,
+        library: Option<&dyn Catalog>,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<Done, Error> {
         if let Some(done) = Self::replayed(server, &request)? {
             return Ok(done);
         }
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.sync(server, events);
         self.taken_at = None;
         match &self.phase {
             Phase::Playing(_) | Phase::Buffering { .. } => {}
@@ -1899,16 +1947,16 @@ impl Player {
                 let span = active.loaded.span;
                 // A stale output would stall: it is closed, and opened again.
                 if !self.output_closed && self.renderer.stale() {
-                    self.close_output(&mut events);
+                    self.close_output(events);
                 }
                 // Playing from here, a track that cannot be loaded again is
                 // opened afresh as play opens any.
                 let mut began_unsaid = self.phase.resume_paused();
                 let reopening = self.output_closed;
                 if reopening {
-                    let reopened = self.reopen(server, library, &mut events);
+                    let reopened = self.reopen(server, library, events);
                     if !reopened.inspect_err(|_| self.phase.pause_playing())? {
-                        self.changed(&mut events);
+                        self.changed(events);
                         return self.receipt(server, request, events);
                     }
                     if let Some(a) = self.phase.active_mut() {
@@ -1916,12 +1964,12 @@ impl Player {
                     }
                     began_unsaid = true;
                 } else if let Err(failure) = self.renderer.check_unchanged(span) {
-                    self.fail_track(server, library, &failure, &mut events)
+                    self.fail_track(server, library, &failure, events)
                         .inspect_err(|_| self.phase.pause_playing())?;
                     if failure.is_cancelled() {
                         self.phase.pause_playing();
                     }
-                    self.changed(&mut events);
+                    self.changed(events);
                     return self.receipt(server, request, events);
                 }
                 self.renderer.play();
@@ -1932,7 +1980,7 @@ impl Player {
                 if !began_unsaid {
                     events.extend(self.began());
                 }
-                self.changed(&mut events);
+                self.changed(events);
             }
             _ if self.current.is_some() => {
                 let library = library.ok_or(no_library())?;
@@ -1946,8 +1994,8 @@ impl Player {
                     };
                 }
                 self.failures_in_a_row = 0;
-                self.start(server, library, &mut events)?;
-                self.changed(&mut events);
+                self.start(server, library, events)?;
+                self.changed(events);
             }
             _ => {}
         }
@@ -1957,18 +2005,26 @@ impl Player {
     /// Stops: the listen ends as `stopped`, and play starts the entry again
     /// from its beginning.
     pub fn stop(&mut self, request: Request, server: &ServerStore) -> Result<Done, Error> {
+        self.saying(|player, events| player.stop_saying(request, server, events))
+    }
+
+    fn stop_saying(
+        &mut self,
+        request: Request,
+        server: &ServerStore,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<Done, Error> {
         if let Some(done) = Self::replayed(server, &request)? {
             return Ok(done);
         }
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.sync(server, events);
         if !matches!(self.phase, Phase::Stopped) {
-            self.leave(server, EndReason::Stopped, &mut events);
+            self.leave(server, EndReason::Stopped, events);
             self.phase = Phase::Stopped;
             self.position_ms = 0;
             self.resume_listen = None;
             self.fetched.clear();
-            self.changed(&mut events);
+            self.changed(events);
         }
         self.receipt(server, request, events)
     }
@@ -1983,12 +2039,24 @@ impl Player {
         server: &ServerStore,
         library: Option<Id>,
     ) -> Result<Vec<PlayerEvent>, Error> {
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.saying(|player, events| {
+            player
+                .leave_library_saying(server, library, events)
+                .map(|()| std::mem::take(events))
+        })
+    }
+
+    fn leave_library_saying(
+        &mut self,
+        server: &ServerStore,
+        library: Option<Id>,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<(), Error> {
+        self.sync(server, events);
         if let Some(library) = library {
             self.recorder.leaves(library);
         }
-        self.leave(server, EndReason::Stopped, &mut events);
+        self.leave(server, EndReason::Stopped, events);
         self.phase = Phase::Stopped;
         self.position_ms = 0;
         self.resume_listen = None;
@@ -1996,8 +2064,8 @@ impl Player {
         self.display = None;
         self.listener = None;
         leave_listener(server, self.setup.player_id, self.entry_row())?;
-        self.changed(&mut events);
-        Ok(events)
+        self.changed(events);
+        Ok(())
     }
 
     /// Moves the entry named to `position_ms`. A seek that names another
@@ -2013,17 +2081,30 @@ impl Player {
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<Done, Error> {
+        self.saying(|player, events| {
+            player.seek_saying(request, entry, position_ms, server, library, events)
+        })
+    }
+
+    fn seek_saying(
+        &mut self,
+        request: Request,
+        entry: Id,
+        position_ms: i64,
+        server: &ServerStore,
+        library: Option<&dyn Catalog>,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<Done, Error> {
         if let Some(done) = Self::replayed(server, &request)? {
             return Ok(done);
         }
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.sync(server, events);
         if self
             .entry()
             .is_some_and(|current| current.entry_id == entry)
         {
-            self.seek_to(position_ms, EndReason::Jump, server, library, &mut events)?;
-            self.changed(&mut events);
+            self.seek_to(position_ms, EndReason::Jump, server, library, events)?;
+            self.changed(events);
         }
         self.receipt(server, request, events)
     }
@@ -2175,11 +2256,24 @@ impl Player {
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<Done, Error> {
+        self.saying(|player, events| {
+            player.skip_saying(request, from, direction, server, library, events)
+        })
+    }
+
+    fn skip_saying(
+        &mut self,
+        request: Request,
+        from: Id,
+        direction: Direction,
+        server: &ServerStore,
+        library: Option<&dyn Catalog>,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<Done, Error> {
         if let Some(done) = Self::replayed(server, &request)? {
             return Ok(done);
         }
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.sync(server, events);
         let on_it = self.entry().is_some_and(|current| current.entry_id == from);
         let command = request.command;
         let mut restarting = false;
@@ -2192,13 +2286,13 @@ impl Player {
             match (direction, before) {
                 (Direction::Next, _) => {
                     self.fetched.clear();
-                    self.leave(server, EndReason::Next, &mut events);
+                    self.leave(server, EndReason::Next, events);
                     match self.queue.after(index) {
                         Some(next) => {
-                            self.go_to(next, StartReason::UserPick, server, library, &mut events)?;
+                            self.go_to(next, StartReason::UserPick, server, library, events)?;
                         }
                         None if self.repeat == Repeat::All => {
-                            self.wrap(StartReason::UserPick, server, library, &mut events)?;
+                            self.wrap(StartReason::UserPick, server, library, events)?;
                         }
                         None => {
                             self.phase = Phase::Stopped;
@@ -2211,18 +2305,18 @@ impl Player {
                         && !self.restarted.contains(&command) =>
                 {
                     self.fetched.clear();
-                    self.leave(server, EndReason::Previous, &mut events);
-                    self.go_to(before, StartReason::UserPick, server, library, &mut events)?;
+                    self.leave(server, EndReason::Previous, events);
+                    self.go_to(before, StartReason::UserPick, server, library, events)?;
                 }
                 (Direction::Previous, _) => {
                     restarting = true;
                     self.fetched.clear();
                     let cut = EndReason::Previous;
-                    let restarted = self.seek_to(0, cut, server, Some(library), &mut events);
+                    let restarted = self.seek_to(0, cut, server, Some(library), events);
                     restarted.inspect_err(|_| self.remember_restart(command))?;
                 }
             }
-            self.changed(&mut events);
+            self.changed(events);
         }
         let done = self.receipt(server, request, events);
         match &done {
@@ -2255,35 +2349,43 @@ impl Player {
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<Vec<PlayerEvent>, Error> {
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.saying(|player, events| {
+            player
+                .tick_saying(server, library, events)
+                .map(|()| std::mem::take(events))
+        })
+    }
+
+    fn tick_saying(
+        &mut self,
+        server: &ServerStore,
+        library: Option<&dyn Catalog>,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<(), Error> {
+        self.sync(server, events);
         if self.phase.loaded().is_some()
             && self
                 .entry()
                 .is_some_and(|entry| entry.failed_reason.is_some())
         {
-            self.clear_failed(server, &mut events)?;
+            self.clear_failed(server, events)?;
         }
-        if matches!(
-            self.phase,
-            Phase::Buffering {
-                start_handoff: true,
-                ..
-            }
-        ) {
+        if let Phase::Buffering { start_handoff, .. } = &mut self.phase
+            && *start_handoff
+        {
+            // Once: a start that fails leaves the player buffering on
+            // nothing, and settling pauses it there for play to try again.
+            *start_handoff = false;
             let library = library.ok_or(no_library())?;
             self.find_listener(server, library)?;
-            self.start(server, library, &mut events)?;
-            if let Phase::Buffering { start_handoff, .. } = &mut self.phase {
-                *start_handoff = false;
-            }
-            self.changed(&mut events);
+            self.start(server, library, events)?;
+            self.changed(events);
         } else if let Phase::Paused(PausedTrack::Buffering { start_handoff, .. }) = &mut self.phase
             && *start_handoff
         {
             *start_handoff = false;
             self.display = self.read_display(library);
-            self.changed(&mut events);
+            self.changed(events);
         }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(limit) = self.fail_at_position_ms
@@ -2296,9 +2398,9 @@ impl Player {
             && self.phase.loaded().is_some()
             && let Some(lost) = self.renderer.lost()
         {
-            self.lose_output(server, &lost, &mut events)?;
-            self.changed(&mut events);
-            return Ok(events);
+            self.lose_output(server, &lost, events)?;
+            self.changed(events);
+            return Ok(());
         }
         // Nothing more of its master is coming: whether the hub has it still is
         // asked again, and the player pauses where it is if it does not answer.
@@ -2306,14 +2408,14 @@ impl Player {
             && let Some(loaded) = self.phase.loaded().cloned()
             && self.renderer.cut_off().is_some()
         {
-            self.wait_for_more(&loaded, None, server, library, &mut events)?;
-            self.changed(&mut events);
-            return Ok(events);
+            self.wait_for_more(&loaded, None, server, library, events)?;
+            self.changed(events);
+            return Ok(());
         }
         let moved_on = match self.phase.active_mut().and_then(|a| a.ran_out.take()) {
             Some((End::Failed(failed), heard)) => {
                 self.blame_copy(library);
-                self.leave(server, EndReason::Error, &mut events);
+                self.leave(server, EndReason::Error, events);
                 if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
                     events.push(PlayerEvent::Failed {
                         entry,
@@ -2323,18 +2425,18 @@ impl Player {
                 let marked = if heard {
                     Ok(())
                 } else {
-                    self.mark_failed(server, "unreadable", &mut events)
+                    self.mark_failed(server, "unreadable", events)
                 };
-                marked.and_then(|()| self.advance(false, server, library, &mut events))
+                marked.and_then(|()| self.advance(false, server, library, events))
             }
             Some((End::Joined { .. }, _)) => {
                 // It ran into a track taken out of the queue, which stops.
-                self.leave(server, EndReason::Removed, &mut events);
-                self.advance(true, server, library, &mut events)
+                self.leave(server, EndReason::Removed, events);
+                self.advance(true, server, library, events)
             }
             Some(_) => {
-                self.leave(server, EndReason::Finished, &mut events);
-                self.advance(true, server, library, &mut events)
+                self.leave(server, EndReason::Finished, events);
+                self.advance(true, server, library, events)
             }
             None => Ok(()),
         };
@@ -2344,11 +2446,11 @@ impl Player {
         if let Err(error) = moved_on {
             tracing::error!(%error, "could not move on from the track that ended");
             self.pause_if_stranded();
-            self.changed(&mut events);
-            return Ok(events);
+            self.changed(events);
+            return Ok(());
         }
-        self.reopen_if_stale(server, library, &mut events)?;
-        self.close_if_idle(&mut events);
+        self.reopen_if_stale(server, library, events)?;
+        self.close_if_idle(events);
         self.try_prepare_next(server, library);
         let mono = self.setup.timekeeper.mono_ms();
         if matches!(self.phase, Phase::Playing(_))
@@ -2363,10 +2465,10 @@ impl Player {
                 && self.last_progress_sent == Some((entry, position_ms, true))
                 && mono - self.last_progress_mono < 2 * PROGRESS_EVERY_MS;
             if !stale {
-                self.push_progress(entry, mono, &mut events);
+                self.push_progress(entry, mono, events);
             }
         }
-        Ok(events)
+        Ok(())
     }
 
     /// Closes the output once the player has wanted no sound for
@@ -3014,8 +3116,22 @@ impl Player {
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<Vec<PlayerEvent>, Error> {
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.saying(|player, events| {
+            player
+                .fetched_saying(fetch, outcome, server, library, events)
+                .map(|()| std::mem::take(events))
+        })
+    }
+
+    fn fetched_saying(
+        &mut self,
+        fetch: Fetch,
+        outcome: Result<Copy, String>,
+        server: &ServerStore,
+        library: Option<&dyn Catalog>,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<(), Error> {
+        self.sync(server, events);
         let current = self.entry().map(|entry| entry.appearance);
         let waiting = matches!(self.phase, Phase::Buffering { .. })
             && match &outcome {
@@ -3037,7 +3153,7 @@ impl Player {
             .as_ref()
             .is_ok_and(|copy| left && copy.arriving().is_some())
         {
-            return Ok(events);
+            return Ok(());
         }
         if let Some(a) = self.phase.active_mut()
             && (asked_next
@@ -3066,16 +3182,16 @@ impl Player {
                         display: None,
                     });
                 }
-                return Ok(events);
+                return Ok(());
             }
-            Err(_) => return Ok(events),
+            Err(_) => return Ok(()),
         }
         if waiting {
             let library = library.ok_or(no_library())?;
             if let Phase::Buffering { fetching, .. } = &mut self.phase {
                 *fetching = None;
             }
-            let started = self.start(server, library, &mut events);
+            let started = self.start(server, library, events);
             if let Phase::Buffering { unfetched, .. } = &mut self.phase {
                 *unfetched = None;
             }
@@ -3083,17 +3199,17 @@ impl Player {
                 // Paused where it waits, not buffering for nothing — preserving
                 // any track already loaded into the renderer.
                 self.phase.pause_playing();
-                self.changed(&mut events);
+                self.changed(events);
                 return Err(error);
             }
             // Where it is now, should it go down before a frame is heard:
             // another entry, if this one could not be fetched.
             save_player_place(server, self.setup.player_id, self.waits_at())?;
-            self.changed(&mut events);
+            self.changed(events);
         } else if joins {
             self.try_prepare_next(server, library);
         }
-        Ok(events)
+        Ok(())
     }
 
     /// A fetch asked for by [`wanted`](Self::wanted) failed because the hub
@@ -3107,8 +3223,21 @@ impl Player {
         why: String,
         server: &ServerStore,
     ) -> Result<Vec<PlayerEvent>, Error> {
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.saying(|player, events| {
+            player
+                .fetched_unreachable_saying(fetch, why, server, events)
+                .map(|()| std::mem::take(events))
+        })
+    }
+
+    fn fetched_unreachable_saying(
+        &mut self,
+        fetch: Fetch,
+        why: String,
+        server: &ServerStore,
+        events: &mut Vec<PlayerEvent>,
+    ) -> Result<(), Error> {
+        self.sync(server, events);
         let waiting =
             matches!(self.phase, Phase::Buffering { .. }) && self.phase.fetching() == Some(fetch);
         let next = self.following().and_then(|index| self.queue.get(index));
@@ -3125,7 +3254,7 @@ impl Player {
             });
             self.phase = Phase::paused_buffering(None, false);
             save_player_place(server, self.setup.player_id, self.waits_at())?;
-            self.changed(&mut events);
+            self.changed(events);
         } else if next_asked
             && asked_next
             && let Some(a) = self.phase.active_mut()
@@ -3136,7 +3265,7 @@ impl Player {
                 display: None,
             });
         }
-        Ok(events)
+        Ok(())
     }
 
     /// The copy fetched for an appearance, if one is kept.

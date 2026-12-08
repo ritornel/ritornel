@@ -200,10 +200,10 @@ pub(super) fn settled<T>(
     call(player).map_err(|error| {
         let (after, queue) = seen(player);
         let mut events = Vec::new();
-        if queue != queue_before {
-            events.push(PlayerEvent::Queue(queue));
-        }
         player.settle(after != before, &mut events);
+        if queue != queue_before && !events.contains(&PlayerEvent::Queue(queue)) {
+            events.insert(0, PlayerEvent::Queue(queue));
+        }
         (error, events)
     })
 }
@@ -964,6 +964,7 @@ impl Core {
     }
 
     /// Stops the player, held, for no listener, as it leaves `library`.
+    /// What it came to is said even should that fail.
     fn stop_player(
         &self,
         stores: &Stores,
@@ -971,12 +972,17 @@ impl Core {
         library: Option<Id>,
     ) -> Result<(), RpcError> {
         if let Some(player) = player {
-            let events = player
-                .leave_library(&stores.server, library)
-                .map_err(refused)?;
+            let left = settled(player, |player| {
+                player.leave_library(&stores.server, library)
+            });
             self.note_sounding(&self.own, player);
             self.refresh_live(&self.own, player);
+            let (left, events) = match left {
+                Ok(events) => (Ok(()), events),
+                Err((error, events)) => (Err(refused(error)), events),
+            };
             self.publish_player(&self.own, events, Some(player.state()));
+            left?;
         } else if library.is_some() || self.own.player.is_poisoned() || self.own.open.is_poisoned()
         {
             ritornel_playback::clear_listener(&stores.server, self.server_id).map_err(refused)?;

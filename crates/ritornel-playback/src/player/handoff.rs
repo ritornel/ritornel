@@ -108,11 +108,10 @@ impl Player {
                     );
                     if held {
                         self.recorder.handoff_end = self.taken_at.take();
-                        let done =
-                            self.empty(request, None, server, EndReason::Stopped, Vec::new())?;
+                        let done = self.empty(request, None, server, EndReason::Stopped, events)?;
                         events.extend(done.events);
                     } else {
-                        self.receipt(server, request, Vec::new())?;
+                        self.receipt(server, request, &mut Vec::new())?;
                     }
                 }
                 forget_take(server, self.setup.player_id, take)?;
@@ -201,7 +200,7 @@ impl Player {
         self.receipt(
             server,
             receipt_request(command, "link.handoff.take", &result)?,
-            Vec::new(),
+            &mut Vec::new(),
         )?;
         self.taken_at = self.open_listen().map(|id| {
             (

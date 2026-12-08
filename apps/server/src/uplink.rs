@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, ErrorCode, HelloParams, HubStatus, Id, MIN_CONTRACT_VERSION,
-    Permission, PresenceHello, RpcError, ServerRole, Topic,
+    Permission, PresenceHello, RpcError, ServerRole, Topic, TopicsParams,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{Clock, HubLink, SessionToken};
@@ -878,8 +878,7 @@ impl Uplink {
             if matches!(subscribe, Subscribe::Player(selected) if selected != player) {
                 continue;
             }
-            let params =
-                serde_json::json!({ "topics": topics, "playerId":player.map(PlayerId::from) });
+            let params = topics_params(player, topics);
             match self.ask(&client, "events.subscribe", params) {
                 (Ok(_), _) => {}
                 // The hub refused: asking again would be refused again.
@@ -1004,7 +1003,7 @@ impl Uplink {
         let Some(client) = lock(&self.sessions).get(&session.id()).cloned() else {
             return;
         };
-        let params = serde_json::json!({ "topics": topics, "playerId":player.map(PlayerId::from) });
+        let params = topics_params(player, topics.into_iter().copied());
         if let (Err(error), _) = self.ask(&client, "events.unsubscribe", params) {
             warn!(%error, "the hub's events could not be unsubscribed from");
             if !matches!(error, ritornel_client::Error::Call(_)) {
@@ -1058,8 +1057,7 @@ impl Uplink {
     async fn subscribe_media_topics(&self, client: &Client, player: Id) -> bool {
         let wait = wait_for("events.subscribe", self.call_wait);
         for (scope, topic) in [(Some(player), Topic::Playback), (None, Topic::Players)] {
-            let params =
-                serde_json::json!({ "topics": [topic], "playerId": scope.map(PlayerId::from) });
+            let params = topics_params(scope, [topic]);
             let sent = self
                 .wait_async(Some(wait), client.call_raw("events.subscribe", params))
                 .await
@@ -1115,6 +1113,15 @@ impl Cut {
 }
 
 /// Of `topics`, those the hub is asked for: its library, job, player and device events.
+/// The params of `events.subscribe` or `events.unsubscribe`: the hub's own
+/// player is named by leaving `playerId` out, never by `null`.
+fn topics_params(player: Option<Id>, topics: impl IntoIterator<Item = Topic>) -> Value {
+    serde_json::json!(TopicsParams {
+        player_id: player.map(PlayerId::from),
+        topics: topics.into_iter().collect(),
+    })
+}
+
 fn followed(session: &Session) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {
     let mut groups = session.subscriptions();
     if let Some(local) = groups.get_mut(&None) {
@@ -1857,6 +1864,55 @@ mod relay_tests {
             .cloned()
             .unwrap();
         assert!(Arc::ptr_eq(&held, &replacement));
+    }
+
+    /// Subscribing and unsubscribing a session's topics of the hub's own
+    /// player leaves `playerId` out, as the contract asks, rather than
+    /// sending it as `null`.
+    #[test]
+    fn hub_topics_leave_player_id_out() {
+        use ritornel_contract::{Response, Topic};
+
+        use crate::session::Session;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let (to_hub, mut from_client) = mpsc::channel::<String>(8);
+        let (to_client, from_hub) = mpsc::channel::<String>(8);
+        let (asked, heard) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            while let Some(raw) = from_client.recv().await {
+                let Ok(Frame::Request(request)) = Frame::decode(&raw) else {
+                    continue;
+                };
+                asked.send((request.method, request.params)).unwrap();
+                let reply = Frame::Response(Response {
+                    id: Some(request.id),
+                    outcome: Ok(json!({ "topics": [] })),
+                });
+                to_client.send(reply.encode()).await.unwrap();
+            }
+        });
+        let uplink = super::wait_tests::uplink();
+        let session = Arc::new(Session::new(1, SessionGrant::OWNER));
+        session.subscribe(&[Topic::Library]);
+        let client = Arc::new(Client::over_memory(to_hub, from_hub));
+        super::lock(&uplink.sessions).insert(session.id(), client);
+
+        uplink.subscribe(&session, None);
+        uplink.unsubscribe(&session, None, &[Topic::Library]);
+
+        for method in ["events.subscribe", "events.unsubscribe"] {
+            let (sent, params) = heard.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert_eq!(sent, method);
+            let params = params.unwrap();
+            assert_eq!(params["topics"], json!(["library"]));
+            assert!(params.get("playerId").is_none(), "{method} sent {params}");
+        }
     }
 
     #[cfg(feature = "media-session")]
