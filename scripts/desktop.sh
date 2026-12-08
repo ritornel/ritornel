@@ -14,7 +14,8 @@
 #                                          apps/desktop/target/release/bundle;
 #                                          on Linux a folder, `ritornel`
 #                                          there, of the app, that server
-#                                          and the icon
+#                                          and the icon. Prints the bundle path
+#                                          on stdout, or nothing when skipped.
 #   scripts/desktop.sh run [args]     run it against an invented library
 #                                          of 8,600 albums, never a real one:
 #                                          made once in apps/desktop/
@@ -140,8 +141,8 @@ case "${1:-}" in
         gpui clippy --locked --package ritornel-desktop-gpui --features dev-tools --all-targets -- -D warnings
         RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" gpui doc --locked --workspace --no-deps --document-private-items
         desktop=$(build_desktop)
-        python3 "$root/scripts/check-shipped-server.py" --desktop "$desktop"
         test_server=$(build_test_server)
+        python3 "$root/scripts/check-shipped-server.py" "$test_server" --desktop "$desktop"
         RITORNEL_TEST_SERVER_BIN="$test_server" cargo nextest run --locked --workspace --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}"
         cargo nextest run --locked --package ritornel-desktop-gpui --features dev-tools --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}" -E 'test(parse_args_gates_script)'
         # GPUI's Linux backend comes from Ritornel's patched copy. A

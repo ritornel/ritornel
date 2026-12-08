@@ -189,6 +189,9 @@ fn open_window(model: Entity<Model>, quiet: bool, cx: &mut App) {
         return;
     };
     // In a test, on its display no one sees, as the main window is.
+    #[cfg(not(any(test, feature = "dev-tools")))]
+    let display = None;
+    #[cfg(any(test, feature = "dev-tools"))]
     let display = cx
         .try_global::<crate::TestDisplay>()
         .and_then(|test| test.0);

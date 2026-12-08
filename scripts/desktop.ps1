@@ -113,12 +113,13 @@ switch ($Command) {
             $env:RUSTDOCFLAGS = $prevRustdocFlags
         }
         $gpui = Build-Bin apps/desktop/Cargo.toml ritornel-gpui
-        python "$root\scripts\check-shipped-server.py" --desktop $gpui
+        $testServer = Build-Bin apps/server/Cargo.toml ritornel-server
+        python "$root\scripts\check-shipped-server.py" $testServer --desktop $gpui
         Assert-Exit
         $nextestProfile = if ($env:NEXTEST_PROFILE) { $env:NEXTEST_PROFILE } else { 'ci' }
         $prevTestServerBin = $env:RITORNEL_TEST_SERVER_BIN
         try {
-            $env:RITORNEL_TEST_SERVER_BIN = Build-Bin apps/server/Cargo.toml ritornel-server
+            $env:RITORNEL_TEST_SERVER_BIN = $testServer
             cargo nextest run --locked --workspace --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile
             Assert-Exit
         } finally {

@@ -113,8 +113,10 @@ def run(server: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def check_no_test_hooks(binary: Path) -> None:
     if not binary.is_file():
         fail(f"no executable at {binary}")
-    if b"RITORNEL_TEST_" in binary.read_bytes():
-        fail(f"{binary} contains RITORNEL_TEST_")
+    data = binary.read_bytes()
+    if b"RITORNEL_TEST_" in data or "RITORNEL_TEST_".encode("utf-16le") in data:
+        fail(f"{binary} contains RITORNEL_TEST_: built with test-hooks or dev-tools, "
+             "or a test-only read is not cfg-gated")
 
 
 def check_refused(server: Path, scratch: Path) -> None:

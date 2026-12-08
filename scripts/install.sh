@@ -100,10 +100,11 @@ main() {
     cd "$(dirname "$0")/.."
 
     local bundle server ctl launch=""
-    bundle=$(scripts/desktop.sh app)
     if [ "$system" = Darwin ]; then
         refuse_unless_app Ritornel.app Contents/MacOS/ritornel-desktop
-    elif [ -n "$bundle" ]; then
+    fi
+    bundle=$(scripts/desktop.sh app)
+    if [ "$system" = Linux ] && [ -n "$bundle" ]; then
         refuse_unless_app ritornel ritornel-desktop
         launch=$(exec_quoted "$app_dir/ritornel/ritornel-desktop")
     fi

@@ -247,6 +247,7 @@ fn main() {
                 Some(found.id())
             }
         };
+        #[cfg(any(test, feature = "dev-tools"))]
         cx.set_global(TestDisplay(display));
         let first = Opening {
             display,
@@ -313,8 +314,10 @@ fn start_or_activate(script: Option<String>, window: gpui::AnyWindowHandle, cx: 
 
 /// The display no one sees that a test runs on (`RITORNEL_TEST_DISPLAY`),
 /// where every window of the app opens, or `None` outside a test.
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) struct TestDisplay(pub Option<gpui::DisplayId>);
 
+#[cfg(any(test, feature = "dev-tools"))]
 impl gpui::Global for TestDisplay {}
 
 /// How the main window opens.

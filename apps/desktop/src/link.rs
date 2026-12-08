@@ -3,10 +3,10 @@
 //!
 //! The data directory comes from `--data-dir`, `RITORNEL_DATA_DIR`, or the
 //! system's default. A `ritornel-server` beside the program is started when
-//! none is running. Test builds can override its output. With none
-//! beside it, the app only finds one. Where the server outlives the app
-//! (`platform::SERVER_APART`), it is started apart from it, and Quit stops
-//! it, on this run or a later one; elsewhere the launcher holds it, and it
+//! none is running. Without a bundled server, the app only finds one.
+//! Where the server outlives the app (`platform::SERVER_APART`), it is
+//! started apart from it, and Quit stops it on this run or a later one.
+//! Elsewhere the launcher holds it, and it
 //! stops when the app ends. While there is no server it keeps looking, a
 //! little less often each time up to every two seconds, and explains why;
 //! "Look again" looks at once. A session that ends is "lost", and looked
@@ -222,13 +222,6 @@ impl Link {
             .map(|dir| dir.join(crate::platform::server_program()))
             .filter(|path| path.is_file())
             .map(Program::new);
-        #[cfg(any(test, feature = "dev-tools"))]
-        let program = program.map(|mut program| {
-            if let Some(output) = env("RITORNEL_TEST_OUTPUT").filter(|output| !output.is_empty()) {
-                program.args = vec!["--output".into(), output];
-            }
-            program
-        });
         let (held, apart) = if crate::platform::SERVER_APART {
             (None, program.map(Arc::new))
         } else {

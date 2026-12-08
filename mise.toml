@@ -129,6 +129,7 @@ run = [
 description = "Build ritornel-server as it ships and check it holds no test hooks or invent, then start it once"
 run = [
     "cargo build --locked --package ritornel-server --bin ritornel-server",
+    "python scripts/check-shipped-server-tests.py",
     "python scripts/check-shipped-server.py",
 ]
 

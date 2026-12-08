@@ -257,7 +257,7 @@ struct TestHooks {
 }
 
 impl TestHooks {
-    #[cfg(feature = "test-hooks")]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn read(env: Env<'_>) -> Self {
         let text = |name: &str| env(name).and_then(|value| value.into_string().ok());
         let number = |name: &str| text(name).and_then(|value| value.parse::<i64>().ok());
@@ -281,7 +281,7 @@ impl TestHooks {
         }
     }
 
-    #[cfg(not(feature = "test-hooks"))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     fn read(_: Env<'_>) -> Self {
         Self::default()
     }
