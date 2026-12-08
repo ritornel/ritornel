@@ -2071,13 +2071,6 @@ fn ingest(
     payload: &str,
     rule: PlayRule,
 ) -> Result<Ingested, Error> {
-    // A record no hub takes is refused before it is compared with what is
-    // held, so sending it again never writes a conflict.
-    if !record.context_is_named() {
-        return Err(Error::BadListen(
-            "its context ID is not of the entity its context kind names",
-        ));
-    }
     let connection = write.connection();
     let played_on = Id::from(record.played_on_server_id);
     let server = server_row(connection, played_on)?.ok_or(Error::BadListen(
@@ -2526,6 +2519,13 @@ impl crate::History<'_> {
         cancel: Option<crate::JobCancel>,
         read_first: bool,
     ) -> Result<Ingested, Error> {
+        // A record no hub takes is refused before it is compared with what
+        // is held, whatever is held: never a duplicate, never a conflict.
+        if !record.context_is_named() {
+            return Err(Error::BadListen(
+                "its context ID is not of the entity its context kind names",
+            ));
+        }
         if let Some(cancel) = &cancel {
             cancel.check()?;
         }

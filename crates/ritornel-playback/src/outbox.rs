@@ -135,10 +135,11 @@ fn record_of(server: &ServerStore, staged: &Staged) -> Result<ListenRecord, Erro
 
 /// The record the staged listen `listen_id` is sent as, read in one
 /// snapshot. The inner error is the row's: [`Error::Corrupt`] where it can
-/// never be sent, because it cannot be read, is gone or is still open, and
-/// any other from reading what it names, which is tried again with the row
-/// alone. The outer one is the read's own, such as the reader pool's, and
-/// says nothing of the row.
+/// never be sent, because it cannot be read, is gone or is still open,
+/// [`Error::BadListen`] where it reads but is malformed, which delivery
+/// quarantines as no destination would take it, and any other from reading
+/// what it names, which is tried again with the row alone. The outer one is
+/// the read's own, such as the reader pool's, and says nothing of the row.
 fn record_to_send(
     server: &ServerStore,
     listen_id: crate::Id,
@@ -171,10 +172,14 @@ pub fn forget_superseded_resumes(
 ) -> Result<Vec<crate::Id>, Error> {
     let mut forgotten = Vec::new();
     for staged in staged_resumes(server)? {
-        // A listen no library would take cannot be held by this one: its
-        // delivery quarantines it, and the start goes on.
+        // A listen no library would take cannot be held by this one, nor
+        // continued: no resume names it, its row stays for delivery to
+        // quarantine, and the start goes on.
         let record = match record_of(server, &staged) {
-            Err(Error::BadListen(_)) => continue,
+            Err(Error::BadListen(_)) => {
+                forget_resume(server, staged.started.listen_id)?;
+                continue;
+            }
             other => other?,
         };
         if holds_another(&record)? {
@@ -518,5 +523,74 @@ mod tests {
         assert_eq!(*quarantined, Some(manual_id));
         assert!(reason.contains("context ID"), "{reason}");
         assert!(delivered.failed.is_empty());
+    }
+    #[test]
+    fn startup_forgets_resume_of_a_malformed_listen_and_delivery_quarantines_it() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let listen = Id::from_bytes([0x27; 16]);
+        server
+            .transact(move |tx, _, _| {
+                // Closed as a crash, its context kind names nothing yet it
+                // carries an ID, and the player would resume it.
+                tx.execute(
+                    "INSERT INTO observation_outbox (
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+                       start_reason, start_position_ms, track_duration_ms, context_kind,
+                       context_uuid, shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                       end_position_ms, end_reason, ended_at_ms,
+                       next_attempt_at_ms, queued_at_ms)
+                     VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                       zeroblob(16), 'master', zeroblob(16), 1, ?2, 0, zeroblob(16),
+                       'user_pick', 0, 1000, 'manual', ?1, 0, 500, ?2,
+                       500, 'crash', ?2, ?2, ?2)",
+                    (listen.as_bytes(), T0),
+                )?;
+                tx.execute(
+                    "INSERT INTO playback_session (player_uuid, resume_observation_uuid,
+                                                   updated_at_ms)
+                     VALUES (zeroblob(16), ?1, ?2)",
+                    (listen.as_bytes(), T0),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let forgotten = forget_superseded_resumes(&server, &|_| {
+            panic!("a listen no library takes is never asked after")
+        })
+        .unwrap();
+        assert!(forgotten.is_empty(), "{forgotten:?}");
+        let (resume, staged): (Option<Vec<u8>>, i64) = server
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT (SELECT resume_observation_uuid FROM playback_session) AS resume,
+                            (SELECT count(*) FROM observation_outbox) AS staged",
+                    [],
+                    |row| Ok((row.get("resume")?, row.get("staged")?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!((resume, staged), (None, 1));
+
+        let delivered = deliver_listens_to(
+            &server,
+            &Destination {
+                library: Id::from_bytes([0x36; 16]),
+                ingest: &|_| panic!("a malformed listen is never sent"),
+            },
+            &*clock,
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(delivered.quarantined.len(), 1);
+        assert_eq!(delivered.quarantined[0].0, Some(listen));
     }
 }
