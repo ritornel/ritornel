@@ -14,18 +14,17 @@ use ritornel_contract::{
     AddDeviceFolderParams, Device as WireDevice, DeviceActivity, DeviceAmount, DeviceAttention,
     DeviceAttentionCode, DeviceAttentionLevel, DeviceAttentionReason, DeviceBasis,
     DeviceCapabilities, DeviceChange, DeviceClock, DeviceCommandParams, DeviceConflict,
-    DeviceConflictSide, DeviceConnection, DeviceDetail, DeviceDone, DeviceFacts, DeviceFamily,
-    DeviceFormats, DeviceGroupBy, DeviceGroupRow, DeviceIcon, DeviceKind, DeviceLastSync,
-    DeviceList, DeviceLogClock, DeviceLogging, DeviceMode, DeviceMusic, DeviceMusicGroupRow,
-    DeviceMusicParams, DeviceMusicRow, DeviceMusicTrackRow, DeviceOnConnect, DeviceOutcome,
-    DevicePageParams, DeviceParams, DevicePendingChange, DevicePlays, DeviceProbe, DeviceProbeNote,
-    DeviceProblem, DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRoom, DeviceRow,
-    DeviceSetup, DeviceSpeed, DeviceStart, DeviceStarted, DeviceSyncParams, DeviceTrackRow,
-    DeviceUnmanaged, DeviceUnmanagedFile, DeviceUpdated, DeviceWhenFull, DevicesEvent, ErrorCode,
-    ErrorReason, Event, Id, ListKind, MAX_SYNC_DEVICE_ROWS, Permission, Receipt,
-    ResolveDeviceParams, RpcError, SetDeviceParams, SyncActionError, SyncActionKind,
-    SyncActionState, SyncActions, SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun,
-    SyncRunError, SyncRunState,
+    DeviceConflictSide, DeviceConnection, DeviceDetail, DeviceFacts, DeviceFamily, DeviceFormats,
+    DeviceGroupBy, DeviceGroupRow, DeviceIcon, DeviceKind, DeviceLastSync, DeviceList,
+    DeviceLogClock, DeviceLogging, DeviceMode, DeviceMusic, DeviceMusicGroupRow, DeviceMusicParams,
+    DeviceMusicRow, DeviceMusicTrackRow, DeviceOnConnect, DeviceOutcome, DevicePageParams,
+    DeviceParams, DevicePendingChange, DevicePlays, DeviceProbe, DeviceProbeNote, DeviceProblem,
+    DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRoom, DeviceRow, DeviceSetup,
+    DeviceSpeed, DeviceStart, DeviceStarted, DeviceSyncParams, DeviceTrackRow, DeviceUnmanaged,
+    DeviceUnmanagedFile, DeviceUpdated, DeviceWhenFull, DevicesEvent, ErrorCode, ErrorReason,
+    Event, Id, ListKind, MAX_SYNC_DEVICE_ROWS, Permission, Receipt, ResolveDeviceParams, RpcError,
+    SetDeviceParams, SyncActionError, SyncActionKind, SyncActionState, SyncActions,
+    SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunState,
 };
 use ritornel_engine::sync::{
     ChooseSyncError, Eject, FolderRefused, MarkerState, NewTarget, Overlaps, PlanRow, Policy,
@@ -2179,16 +2178,14 @@ impl Core {
         &self,
         stores: &Stores,
         params: DeviceCommandParams,
-    ) -> Result<DeviceDone, RpcError> {
+    ) -> Result<Receipt, RpcError> {
         self.ensure_hub()?;
         let server = stores.server();
         let command = Command {
             id: params.command_id.into(),
             fingerprint: fingerprint::<DevicesEject>(&params)?,
         };
-        let done = DeviceDone {
-            receipt: Receipt::done(command.id.into(), None),
-        };
+        let done = Receipt::done(command.id.into(), None);
         // What an eject came to, where it is known to be over.
         let over = |came_to: &Eject| match came_to {
             Eject::Done => Some(Ok(done)),
@@ -2212,7 +2209,7 @@ impl Core {
                         .map_err(stored)
                 })
             };
-        let refuse = |fallback: fn() -> RpcError| -> Result<DeviceDone, RpcError> {
+        let refuse = |fallback: fn() -> RpcError| -> Result<Receipt, RpcError> {
             let held = end_eject_guarded(Some(Eject::Refused), None)?;
             held.as_ref()
                 .and_then(over)
@@ -2376,14 +2373,12 @@ impl Core {
         both: Option<RwLockReadGuard<'_, ()>>,
         session: &Session,
         params: DeviceCommandParams,
-    ) -> Result<DeviceDone, RpcError> {
+    ) -> Result<Receipt, RpcError> {
         let command = Command {
             id: params.command_id.into(),
             fingerprint: fingerprint::<DevicesForget>(&params)?,
         };
-        let done = |rev: i64| DeviceDone {
-            receipt: Receipt::done(command.id.into(), Some(revision(rev))),
-        };
+        let done = |rev: i64| Receipt::done(command.id.into(), Some(revision(rev)));
         if let Some(written) = at.library.replay(&command).map_err(in_library)? {
             return Ok(done(written.revision));
         }

@@ -44,6 +44,7 @@ pub struct SearchParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct SearchResults {
     /// Artists who have a record in the library, as the Artists list has
     /// them.
@@ -53,8 +54,9 @@ pub struct SearchResults {
     /// Tracks, as the Tracks list has them, with their record's cover.
     pub tracks: Vec<TrackFound>,
     /// The kind whose first row is the best match of all: artists before
-    /// records before tracks among equals. Return opens it. `null` when
+    /// records before tracks among equals. Return opens it. Omitted when
     /// nothing matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<ListKind>,
     /// The library revision this was read at.
     pub library_revision: u64,
@@ -67,11 +69,13 @@ pub struct SearchResults {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct TrackFound {
     /// The track's row.
     #[serde(flatten)]
     pub track: TrackRow,
-    /// Its record's cover, for `GET /v1/images/{imageId}/{size}`. `null` when it
+    /// Its record's cover, for `GET /v1/images/{imageId}/{size}`. Omitted when it
     /// has none, or the track is on no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<ImageId>,
 }

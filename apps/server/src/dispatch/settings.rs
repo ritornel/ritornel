@@ -3,8 +3,8 @@
 
 use ritornel_contract::methods::{Method, ServerSetSettings};
 use ritornel_contract::{
-    Awake, ErrorCode, LogLevel, Receipt, RpcError, ServerSettings, ServerSettingsSet, SetBy,
-    SetServerSettingsParams, Setting,
+    Awake, ErrorCode, LogLevel, OptionalSetting, Receipt, RpcError, ServerSettings,
+    ServerSettingsSet, SetBy, SetServerSettingsParams, Setting,
 };
 use ritornel_engine::{Command, SettingChange};
 use tracing::Level;
@@ -92,7 +92,7 @@ impl Core {
                 value: log_level(start_up.log_level),
                 set_by: set_by(origins.log_level),
             },
-            backup_dir: Setting {
+            backup_dir: OptionalSetting {
                 value: self.backup_place(show_paths),
                 set_by: set_by(origins.backup_dir),
             },

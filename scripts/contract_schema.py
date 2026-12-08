@@ -7,6 +7,34 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def literal(value):
+    """A value as JSON Schema compares it: 1 and 1.0 are one number, and true is no number."""
+    if isinstance(value, float) and value.is_integer():
+        return canonical(int(value))
+    if isinstance(value, list):
+        return "[" + ",".join(map(literal, value)) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(canonical(k) + ":" + literal(v) for k, v in sorted(value.items())) + "}"
+    return canonical(value)
+
+
+def literal_branches(branches):
+    """A union's branches with each plain enum written as its values, as schemars writes
+    them once one value is documented or stamped with x-ritornel-since. Unchanged unless
+    every value is a branch of its own: a union whose values overlap means something else.
+    """
+    out = []
+    for branch in branches:
+        if isinstance(branch, dict) and "enum" in branch and branch.keys() <= {
+                "type", "enum", "description", "title", "$comment", "examples"}:
+            kind = {"type": branch["type"]} if "type" in branch else {}
+            out.extend({"const": value, **kind} for value in branch["enum"])
+        else:
+            out.append(branch)
+    values = [literal(b["const"]) for b in out if isinstance(b, dict) and "const" in b]
+    return out if len(values) == len(set(values)) else list(branches)
+
+
 def children(node):
     if not isinstance(node, dict):
         return
@@ -27,12 +55,30 @@ def references(node):
 
 
 def schema(s):
-    """Strip documentation only at schema nodes. Property names and defaults are data."""
+    """Strip documentation only at schema nodes. Property names and defaults are data.
+
+    A plain enum is a union of its values (`literal_branches`).
+    """
     if not isinstance(s, dict):
         return s
     out = dict(s)
     if out.get("x-ritornel-enum-class") == "closed":
         del out["x-ritornel-enum-class"]  # Closed is the default.
+    if "enum" in out:
+        unique, seen_lit = [], set()
+        for value in out["enum"]:
+            key = literal(value)
+            if key not in seen_lit:
+                seen_lit.add(key)
+                unique.append(json.loads(key))
+        if not out.keys() & {"oneOf", "anyOf", "allOf", "const"}:
+            kind = {"type": out.pop("type")} if "type" in out else {}
+            out.pop("enum")
+            out["oneOf"] = [{"enum": unique, **kind}]
+        else:
+            out["enum"] = sorted(unique, key=literal)
+    if "oneOf" in out:
+        out["oneOf"] = literal_branches(out["oneOf"])
     for key in ("description", "title", "$comment", "examples"):
         out.pop(key, None)
     for key in ("properties", "$defs", "patternProperties"):
@@ -46,7 +92,7 @@ def schema(s):
     for key in ("items", "additionalProperties", "not", "if", "then", "else", "contains"):
         if key in out:
             out[key] = schema(out[key])
-    for key in ("type", "enum", "required"):
+    for key in ("type", "required"):
         if isinstance(out.get(key), list):
             out[key] = sorted(out[key], key=canonical)
     return out
@@ -237,11 +283,6 @@ class Comparison:
                 if not self.stamped(new_props[key], "x-ritornel-since"):
                     return f"{path}.{key} needs x-ritornel-since"
         closed = enum_class(b) != "open"
-        if "enum" in a and a["enum"] != b.get("enum"):
-            old_values = {canonical(v) for v in a["enum"]}
-            new_values = {canonical(v) for v in b.get("enum", [])}
-            if closed or not old_values <= new_values or side == "toServer":
-                return path + ".enum"
         for keyword in ("oneOf", "anyOf"):
             if keyword in a or keyword in b:
                 issue = self.union(a.get(keyword, []), b.get(keyword, []), side, path, seen, closed, keyword)
@@ -252,9 +293,9 @@ class Comparison:
                 issue = self.compare(a[key], b[key], side, f"{path}.{key}", seen)
                 if issue:
                     return issue
-        handled = ["properties", "required", "enum", "anyOf", "oneOf"]
+        handled = ["properties", "required", "anyOf", "oneOf"]
         handled += [k for k in ("items", "additionalProperties") if k in a and k in b]
-        if ("enum" in a) != ("enum" in b) or canonical(without(a, *handled)) != canonical(without(b, *handled)):
+        if canonical(without(a, *handled)) != canonical(without(b, *handled)):
             return path
         return None
 
@@ -279,15 +320,23 @@ class Comparison:
                 return path + "." + keyword
         for branch in remaining:
             shape = variant_shape(self.new, branch)
-            tag = discriminator(shape)
-            # Old readers can receive a new branch only through an open enum.
-            # For oneOf, an overlapping addition can invalidate *old* inputs.
-            if closed or shape.get("type") == "null":
+            if shape.get("type") == "null":
                 return path + "." + keyword
+            # An old client receives a new branch only through an open enum. An
+            # old server never does, open or closed: a stamp keeps it from one.
+            tag = discriminator(shape)
+            old_tags = [discriminator(variant_shape(self.old, other)) for other in old]
             if side == "fromServer":
-                tags = [discriminator(variant_shape(self.old, other)) for other in old]
-                if not tag or not all(t and t[0] == tag[0] and t[1] != tag[1] for t in tags):
+                if closed or not tag or not all(
+                        t and t[0] == tag[0] and value_kind(t[1]) == value_kind(tag[1])
+                        and literal(t[1]) != literal(tag[1]) for t in old_tags):
                     return path + "." + keyword
+            # A reader keeps a value it does not know only as the kind its values are.
+            if tag and tag[0] is not None:
+                kinds = {value_kind(t[1]) for t in old_tags if t and t[0] == tag[0]}
+                if kinds - {value_kind(tag[1])}:
+                    return path + "." + keyword + " (a value of another kind)"
+            # For oneOf, an overlapping addition can invalidate *old* inputs.
             if keyword == "oneOf" and not all(disjoint(shape, variant_shape(self.old, other)) for other in old):
                 return path + ".oneOf (overlapping branches)"
             if side == "toServer" and not self.stamped(branch, "x-ritornel-since"):
@@ -357,8 +406,8 @@ def discriminator(branch):
     if "const" in branch:
         return ("", branch["const"])
     for key in branch.get("required", []):
-        field = branch.get("properties", {}).get(key, {})
-        if "const" in field:
+        field = branch.get("properties", {}).get(key)
+        if isinstance(field, dict) and "const" in field:
             return (key, field["const"])
     required = branch.get("required", [])
     if (branch.get("type") == "object" and branch.get("additionalProperties") is False and len(required) == 1
@@ -367,11 +416,13 @@ def discriminator(branch):
     return None
 
 
+def value_kind(value):
+    return "number" if type(value) in (int, float) else type(value).__name__
+
+
 def literal_values(schema):
     if "const" in schema:
-        return {canonical(schema["const"])}
-    if "enum" in schema:
-        return {canonical(v) for v in schema["enum"]}
+        return {literal(schema["const"])}
     for key in ("oneOf", "anyOf"):
         if key in schema:
             parts = [literal_values(branch) if isinstance(branch, dict) else None for branch in schema[key]]
@@ -385,7 +436,7 @@ def disjoint(a, b):
     if values is not None and other is not None:
         return values.isdisjoint(other)
     left, right = discriminator(a), discriminator(b)
-    if left and right and left[0] == right[0] and left[1] != right[1]:
+    if left and right and left[0] == right[0] and literal(left[1]) != literal(right[1]):
         return True
     x, y = a.get("type"), b.get("type")
     return isinstance(x, str) and isinstance(y, str) and x != y and {x, y} != {"integer", "number"}

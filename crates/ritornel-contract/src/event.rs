@@ -7,7 +7,8 @@
 //! with its revision, so missing one, or seeing two out of order, is
 //! harmless. There is no replay.
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::PlayerId;
 use crate::{
@@ -18,6 +19,9 @@ use crate::{
 pub const EVENT_METHOD: &str = "event";
 
 /// What a client can subscribe to.
+///
+/// The set is open where a server writes it: a client passes over a topic a
+/// newer server adds. A server refuses one it does not know in params.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +44,11 @@ pub enum Topic {
     /// A portable player or a synced folder changed: a hint to read it
     /// again.
     Devices,
+    /// A topic this side does not know, from a newer server. It is read and
+    /// never written.
+    #[serde(other, skip_serializing)]
+    #[cfg_attr(test, schemars(skip), ts(skip))]
+    Unrecognized,
 }
 
 impl Topic {
@@ -72,6 +81,7 @@ impl Topic {
             Self::Jobs => &[Permission::StatusRead],
             Self::Library | Self::Devices => &[Permission::LibraryRead],
             Self::Playback | Self::Progress | Self::Queue => &[Permission::PlaybackControl],
+            Self::Unrecognized => &[],
         }
     }
 
@@ -86,13 +96,17 @@ impl Topic {
             Self::Progress => "progress",
             Self::Queue => "queue",
             Self::Devices => "devices",
+            Self::Unrecognized => "unrecognized",
         }
     }
 }
 
 /// The params of an event notification: the topic, and what it carries.
+///
+/// The set is open, as the topics are where a server writes them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[cfg_attr(test, schemars(extend("x-ritornel-enum-class" = "open")))]
 #[serde(tag = "topic", rename_all = "snake_case")]
 pub enum Event {
     /// One server's status changed.
@@ -111,6 +125,11 @@ pub enum Event {
     Queue(QueueEvent),
     /// A portable player or a synced folder changed.
     Devices(Box<DevicesEvent>),
+    /// An event on a topic this side does not know, from a newer server. It
+    /// is read and never written.
+    #[serde(other, skip_serializing)]
+    #[cfg_attr(test, ts(skip))]
+    Unrecognized,
 }
 
 impl Event {
@@ -145,6 +164,7 @@ impl Event {
             Self::Progress(_) => Topic::Progress,
             Self::Queue(_) => Topic::Queue,
             Self::Devices(_) => Topic::Devices,
+            Self::Unrecognized => Topic::Unrecognized,
         }
     }
 }
@@ -234,7 +254,17 @@ pub struct TopicsParams {
     pub player_id: Option<PlayerId>,
     /// The topics to add or to remove. Naming one twice, adding one the
     /// session has, or removing one it has not, changes nothing.
+    #[serde(deserialize_with = "known_topics")]
     pub topics: Vec<Topic>,
+}
+
+/// Topics as params name them: a server refuses one it does not know.
+fn known_topics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Topic>, D::Error> {
+    let topics = Vec::<Topic>::deserialize(deserializer)?;
+    if topics.contains(&Topic::Unrecognized) {
+        return Err(D::Error::custom("unknown topic"));
+    }
+    Ok(topics)
 }
 
 /// The result of `events.subscribe` and `events.unsubscribe`.
@@ -247,6 +277,7 @@ pub struct Subscriptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_id: Option<PlayerId>,
     /// Topics held for the requested player, or local topics when the request omitted the player.
+    #[cfg_attr(test, ts(type = "Array<Topic | (string & {})>"))]
     pub topics: Vec<Topic>,
     /// Current server and hub snapshot returned when subscribing to the local
     /// `servers` topic, closing any gap between `server.hello` and subscription.
@@ -309,6 +340,23 @@ mod tests {
             json!({ "topics": ["servers"] })
         );
         assert!(serde_json::from_value::<TopicsParams>(json!({ "topics": ["weather"] })).is_err());
+    }
+
+    #[test]
+    fn event_on_an_unknown_topic_is_read_whatever_it_carries_and_never_written() {
+        let wire = json!({ "topic": "weather", "temp": 72, "nested": { "x": [1, 2, null] } });
+        let event = serde_json::from_value::<Event>(wire).unwrap();
+        assert_eq!(event, Event::Unrecognized);
+        assert_eq!(event.topic(), Topic::Unrecognized);
+        assert!(serde_json::to_value(&event).is_err());
+    }
+
+    #[test]
+    fn subscriptions_read_a_topic_they_do_not_know() {
+        let wire = json!({ "topics": ["servers", "weather"] });
+        let subscriptions = serde_json::from_value::<Subscriptions>(wire).unwrap();
+        assert_eq!(subscriptions.topics, [Topic::Servers, Topic::Unrecognized]);
+        assert!(serde_json::to_value(Topic::Unrecognized).is_err());
     }
 
     #[test]

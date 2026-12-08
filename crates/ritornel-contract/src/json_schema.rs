@@ -274,6 +274,10 @@ pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> V
 
     let mut input = sides.to_server.take_definitions(true);
     deny_unknown_on_to_server(&mut input, STRICT_WITHIN_PARAMS);
+    // A client passes over a topic a newer server writes, and a server
+    // refuses one it does not know in params.
+    let mut output = sides.from_server.take_definitions(true);
+    output["Topic"]["x-ritornel-enum-class"] = json!("open");
     in_name_order(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": DESCRIPTION,
@@ -297,7 +301,7 @@ pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> V
         "error": error,
         "$defs": {
             TO_SERVER: { "$defs": input },
-            FROM_SERVER: { "$defs": sides.from_server.take_definitions(true) },
+            FROM_SERVER: { "$defs": output },
         },
     }))
 }

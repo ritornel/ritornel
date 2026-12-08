@@ -23,10 +23,14 @@ export type ResponseFrame<M extends MethodName = MethodName> =
   | { jsonrpc: "2.0"; id: RequestId | null; error: RpcError; result?: never };
 
 /**
- * An event: a notification, which gets no response. A client ignores one
- * whose topic it does not know.
+ * An event: a notification, which gets no response. A newer server may send
+ * one on a topic this client does not know, which it ignores: `knownEvent`
+ * tells them apart, and narrows a known one to `Event`.
  */
-export type EventFrame = { jsonrpc: "2.0"; method: typeof EVENT_METHOD; params: Event };
+export type EventFrame = { jsonrpc: "2.0"; method: typeof EVENT_METHOD; params: Event | UnknownEvent };
+
+/** An event on a topic this client does not know. */
+type UnknownEvent = Record<"topic", string & {}> & Record<string, unknown>;
 
 /** A frame a server sends a client. */
 export type ServerFrame = ResponseFrame | EventFrame;

@@ -102,13 +102,16 @@ class Compatibility(unittest.TestCase):
             for side in ("fromServer", "toServer"):
                 # Unmarked, an enum is closed: a reader refuses a value it does not know.
                 self.check({key: [a]}, {key: [a, b]}, side=side, ok=False)
-                self.check({key: [a]}, {key: [a, stamped]}, side=side, ok=False)
+                # A stamp keeps a value from an old server, whatever the class,
+                # but an old client still reads it in a response.
+                self.check({key: [a]}, {key: [a, stamped]}, side=side, ok=side == "toServer")
                 for name in ("Model", "HealthStatus", "Frame"):
                     self.check({key: [a]}, {key: [a, b]}, side=side, name=name, ok=False)
                 # Opening or closing an enum changes what an old reader accepts.
                 self.check({key: [a]}, {key: [a], **OPEN}, side=side, ok=False)
                 self.check({key: [a], **OPEN}, {key: [a]}, side=side, ok=False)
             self.check({key: [a], **OPEN}, {key: [a, b], **OPEN}, ok=True)
+            self.check({key: [a], **OPEN}, {key: [a, stamped], **OPEN}, ok=True)
             self.check({key: [a], **OPEN}, {key: [a, b], **OPEN}, side="toServer", ok=False)
             self.check({key: [a], **OPEN}, {key: [a, stamped], **OPEN}, side="toServer", ok=True)
             self.check({key: [{"type": "integer"}], **OPEN},
@@ -118,6 +121,108 @@ class Compatibility(unittest.TestCase):
             self.check({"enum": ["a"]}, {"enum": ["a", "b"]}, side=side, ok=False)
         self.check({"enum": ["a"], **OPEN}, {"enum": ["a", "b"], **OPEN}, ok=True)
         self.check({"enum": ["a"], **OPEN}, {"enum": ["a", "b"], **OPEN}, side="toServer", ok=False)
+
+    def test_plain_enum_takes_a_value_as_schemars_writes_it(self):
+        plain = {"type": "string", "enum": ["a", "b"]}
+        c = {"const": "c", "type": "string"}
+        # A value with an attribute of its own, such as a stamp, is written apart.
+        for new, stamped in (({"oneOf": [plain, {**c, "x-ritornel-since": 13}]}, True),
+                             ({"oneOf": [plain, c]}, False), ({**plain, "enum": ["a", "b", "c"]}, False)):
+            for side in ("fromServer", "toServer"):
+                for enum_class in ({}, OPEN):
+                    ok = stamped if side == "toServer" else bool(enum_class)
+                    self.check({**plain, **enum_class}, {**new, **enum_class}, side=side, ok=ok)
+        documented = {"oneOf": [{**c, "const": value, "description": value} for value in "ab"]}
+        for side in ("fromServer", "toServer"):
+            self.check(plain, documented, side=side, ok=True)
+            self.check(documented, plain, side=side, ok=True)
+
+    def test_new_topic_keeps_the_floor(self):
+        old = json.loads((pathlib.Path(__file__).resolve().parents[1] / "contract/contract.json").read_bytes())
+        new, version = copy.deepcopy(old), old["contractVersion"] + 1
+        new["topics"]["weather"] = {"needsAny": [], "perPlayer": False, "since": version}
+        tag = {"const": "weather", "type": "string"}
+        for side in ("toServer", "fromServer"):
+            new["$defs"][side]["$defs"]["Topic"]["oneOf"].append({**tag, "x-ritornel-since": version})
+        event = {"type": "object", "properties": {"topic": tag}, "required": ["topic"]}
+        new["$defs"]["fromServer"]["$defs"]["Event"]["oneOf"].append(event)
+        diff = schemas.Comparison(schemas.wire(old), schemas.wire(new), old["contractVersion"], version)
+        self.assertEqual(list(diff.changes()), [])
+        # A non-string topic tag breaks Swift's open Event decoder, which reads `topic` as String.
+        bad = copy.deepcopy(old)
+        bad["$defs"]["fromServer"]["$defs"]["Event"]["oneOf"].append(
+            {"type": "object", "properties": {"topic": {"const": False}}, "required": ["topic"]}
+        )
+        self.assertTrue(list(schemas.Comparison(schemas.wire(old), schemas.wire(bad),
+                                                old["contractVersion"], version).changes()))
+
+    def test_enum_beside_a_union_is_not_written_as_one(self):
+        old = {"enum": ["a", "b"], "oneOf": [{"const": "a"}]}
+        self.assertNotEqual(schemas.schema(old), schemas.schema({**old, "oneOf": [{"const": "b"}]}))
+        for side in ("fromServer", "toServer"):
+            self.check(old, {**old, "oneOf": [{"const": "b"}]}, side=side, ok=False)
+            self.check(old, {**old, "enum": ["b", "a"]}, side=side, ok=True)
+        # Duplicate values inside one enum must not loop infinitely in schema().
+        self.assertEqual(schemas.schema({"enum": ["a", "a"]}), {"oneOf": [{"const": "a"}]})
+        self.assertEqual(schemas.canonical(schemas.schema({"type": "number", "enum": [1, 1.0]})),
+                         schemas.canonical({"oneOf": [{"const": 1, "type": "number"}]}))
+        self.assertEqual(schemas.canonical(schemas.schema({"type": "number", "enum": [1.0, 1]})),
+                         schemas.canonical({"oneOf": [{"const": 1, "type": "number"}]}))
+        self.assertEqual(schemas.canonical(schemas.schema({"enum": [1, 1.0], "oneOf": [{"const": 1}]})),
+                         schemas.canonical(schemas.schema({"enum": [1.0, 1], "oneOf": [{"const": 1}]})))
+        # Adding a doc-only `title` to a plain-enum branch inside oneOf is not a wire change.
+        plain = {"type": "string", "enum": ["a", "b"]}
+        titled = {"oneOf": [{**plain, "title": "Letters"}]}
+        self.assertEqual(schemas.schema(plain), schemas.schema(titled))
+
+    def test_boolean_branch_is_kept(self):
+        union = {"oneOf": [True, {"const": "a"}]}
+        self.assertEqual(schemas.schema(union)["oneOf"], [True, {"const": "a"}])
+        for side in ("fromServer", "toServer"):
+            self.check(union, union, side=side, ok=True)
+            self.check(union, {"oneOf": [True, {"const": "b"}]}, side=side, ok=False)
+        overlapping = {"oneOf": [{"type": "string", "enum": ["a", "b"]}, {"const": "a"}]}
+        self.assertEqual(len(schemas.schema(overlapping)["oneOf"]), 2)
+        # A boolean property schema inside an object branch must not crash discriminator lookup.
+        old_obj = {"type": "object", "required": ["data"], "properties": {"data": True}}
+        added = {"type": "object", "required": ["type"], "properties": {"type": {"const": "x"}}}
+        for side in ("fromServer", "toServer"):
+            self.check({"oneOf": [old_obj], **OPEN}, {"oneOf": [old_obj, added], **OPEN}, side=side, ok=False)
+
+    def test_open_string_enum_takes_only_a_string(self):
+        old = {"type": "string", "enum": ["a", "b"], **OPEN}
+        for value in (None, False, 1, {"x": 1}, ["a"]):
+            with self.subTest(value=value):
+                new = {"oneOf": [{"type": "string", "enum": ["a", "b"]}, {"const": value}], **OPEN}
+                self.check(old, new, ok=False)
+                stamped = {**new, "oneOf": [new["oneOf"][0], {"const": value, "x-ritornel-since": 13}]}
+                self.check(old, stamped, side="toServer", ok=False)
+        self.check(old, {"oneOf": [{"type": "string", "enum": ["a", "b"]}, {"const": "c"}], **OPEN}, ok=True)
+
+    def test_numbers_compare_as_json_schema_does(self):
+        one = {"const": 1, "type": "number"}
+        for same in (1.0, 1):
+            new = {"oneOf": [one, {"const": same, "type": "number", "x-ritornel-since": 13}]}
+            self.check({"oneOf": [one]}, new, side="toServer", ok=False)
+        self.check({"oneOf": [one]}, {"oneOf": [one, {"const": 2, "type": "number", "x-ritornel-since": 13}]},
+                   side="toServer", ok=True)
+        self.assertEqual(schemas.literal(1.0), schemas.literal(1))
+        self.assertNotEqual(schemas.literal(True), schemas.literal(1))
+        self.assertEqual(schemas.literal({"a": [1.0]}), schemas.literal({"a": [1]}))
+        self.assertTrue(schemas.disjoint({"const": True}, {"const": 1}))
+
+    def test_plain_enum_loses_a_value_or_gains_a_second_stamped_one(self):
+        plain = {"type": "string", "enum": ["a", "b"]}
+        for side in ("fromServer", "toServer"):
+            self.check(plain, {**plain, "enum": ["a"]}, side=side, ok=False)
+        mixed = {"oneOf": [plain, {"const": "c", "type": "string", "x-ritornel-since": 12}]}
+        d = {"const": "d", "type": "string"}
+        for added, stamped in (({**d, "x-ritornel-since": 13}, True), (d, False)):
+            new = {"oneOf": mixed["oneOf"] + [added]}
+            self.check(mixed, new, side="toServer", ok=stamped)
+            self.check(mixed, new, ok=False)
+            self.check({**mixed, **OPEN}, {**new, **OPEN}, ok=True)
+        self.check(mixed, {"oneOf": [{**plain, "enum": ["a"]}, mixed["oneOf"][1]]}, side="toServer", ok=False)
 
     def test_reference_to_other_enum_class(self):
         old = fixture()

@@ -17,14 +17,14 @@ use ritornel_client::contract::methods::{
 use ritornel_client::contract::transcode::{Mp3, Vbr};
 use ritornel_client::contract::{
     AddDeviceFolderParams, Device, DeviceActivity, DeviceAttentionLevel, DeviceChoice,
-    DeviceCommandParams, DeviceConnection, DeviceDelivery, DeviceDetail, DeviceDone, DeviceFormat,
+    DeviceCommandParams, DeviceConnection, DeviceDelivery, DeviceDetail, DeviceFormat,
     DeviceFormats, DeviceGroupBy, DeviceHiRes, DeviceId, DeviceKind, DeviceList, DeviceLogClock,
     DeviceLogging, DeviceLossyTarget, DeviceOnConnect, DeviceOnLibraryChange, DeviceOutcome,
     DevicePageParams, DeviceParams, DevicePlays, DevicePurpose, DeviceResolution, DeviceRow,
     DeviceSetup, DeviceSyncParams, DeviceUnmanaged, DeviceUpdated, DeviceWhenFull, ErrorCode, Id,
-    JobState, NoParams, Patch, ResolveDeviceParams, RpcError, SetDeviceParams, SyncActionId,
-    SyncActionKind, SyncActionState, SyncActions, SyncActionsParams, SyncRuleSpec, SyncRun,
-    SyncRunState, SyncStepName, SyncStepState, Topic,
+    JobState, NoParams, Patch, Receipt, ResolveDeviceParams, RpcError, SetDeviceParams,
+    SyncActionId, SyncActionKind, SyncActionState, SyncActions, SyncActionsParams, SyncRuleSpec,
+    SyncRun, SyncRunState, SyncStepName, SyncStepState, Topic,
 };
 use ritornel_client::local;
 use serde::Serialize;
@@ -461,7 +461,7 @@ async fn page(
 fn print_done(
     args: &ServerArgs,
     out: &mut dyn Write,
-    done: &DeviceDone,
+    done: &Receipt,
     text: &str,
 ) -> Result<(), Error> {
     server::print(args, out, done, |_| text.to_owned())

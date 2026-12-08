@@ -335,8 +335,8 @@ export type MethodMap = {
   "devices.addFolder": { params: AddDeviceFolderParams; result: DeviceUpdated };
   "devices.resolve": { params: ResolveDeviceParams; result: DeviceUpdated };
   "devices.sync": { params: DeviceSyncParams; result: DeviceStarted };
-  "devices.eject": { params: DeviceCommandParams; result: DeviceDone };
-  "devices.forget": { params: DeviceCommandParams; result: DeviceDone };
+  "devices.eject": { params: DeviceCommandParams; result: Receipt };
+  "devices.forget": { params: DeviceCommandParams; result: Receipt };
 };
 
 /** The name of a method. */
@@ -381,10 +381,14 @@ export type ResponseFrame<M extends MethodName = MethodName> =
   | { jsonrpc: "2.0"; id: RequestId | null; error: RpcError; result?: never };
 
 /**
- * An event: a notification, which gets no response. A client ignores one
- * whose topic it does not know.
+ * An event: a notification, which gets no response. A newer server may send
+ * one on a topic this client does not know, which it ignores: `knownEvent`
+ * tells them apart, and narrows a known one to `Event`.
  */
-export type EventFrame = { jsonrpc: "2.0"; method: typeof EVENT_METHOD; params: Event };
+export type EventFrame = { jsonrpc: "2.0"; method: typeof EVENT_METHOD; params: Event | UnknownEvent };
+
+/** An event on a topic this client does not know. */
+type UnknownEvent = Record<"topic", string & {}> & Record<string, unknown>;
 
 /** A frame a server sends a client. */
 export type ServerFrame = ResponseFrame | EventFrame;
@@ -493,7 +497,7 @@ export type AlbumPage = {
   /**
    * What kind of record it is, where that is known.
    */
-  recordType: RecordType | null,
+  recordType?: RecordType,
   /**
    * The shelf its artist's discography files it on.
    */
@@ -508,10 +512,10 @@ export type AlbumPage = {
    */
   versions: Array<AlbumVersion>,
   /**
-   * The colour of its cover. `null` when it has none, or it is close to
+   * The colour of its cover. Omitted when it has none, or it is close to
    * grey.
    */
-  dominantColor: DominantColor | null,
+  dominantColor?: DominantColor,
   /**
    * The library revision this was read at.
    */
@@ -525,18 +529,18 @@ export type AlbumPage = {
    */
   ref: AlbumRef,
   /**
-   * The title of the release it shows. `null` until the library has one.
+   * The title of the release it shows. Omitted until the library has one.
    */
-  title: string | null,
+  title?: string,
   /**
    * Who it is by.
    */
-  artistCredit: Credit | null,
+  artistCredit?: Credit,
   /**
    * The year it first came out, for a group shown as one tile, or the
    * release's own year.
    */
-  year: number | null,
+  year?: number,
   /**
    * How many tracks the release it shows has.
    */
@@ -550,14 +554,14 @@ export type AlbumPage = {
    */
   versionCount: number,
   /**
-   * Its cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none.
+   * Its cover, for `GET /v1/images/{imageId}/{size}`. Omitted when it has none.
    */
-  imageId: `image_${string}` | null,
+  imageId?: `image_${string}`,
   /**
-   * The best copy across its tracks. `null` when none of its tracks has
+   * The best copy across its tracks. Omitted when none of its tracks has
    * a copy the library has read.
    */
-  quality: Quality | null,
+  quality?: Quality,
 };
 
 /**
@@ -617,18 +621,18 @@ export type AlbumTile = {
    */
   ref: AlbumRef,
   /**
-   * The title of the release it shows. `null` until the library has one.
+   * The title of the release it shows. Omitted until the library has one.
    */
-  title: string | null,
+  title?: string,
   /**
    * Who it is by.
    */
-  artistCredit: Credit | null,
+  artistCredit?: Credit,
   /**
    * The year it first came out, for a group shown as one tile, or the
    * release's own year.
    */
-  year: number | null,
+  year?: number,
   /**
    * How many tracks the release it shows has.
    */
@@ -642,14 +646,14 @@ export type AlbumTile = {
    */
   versionCount: number,
   /**
-   * Its cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none.
+   * Its cover, for `GET /v1/images/{imageId}/{size}`. Omitted when it has none.
    */
-  imageId: `image_${string}` | null,
+  imageId?: `image_${string}`,
   /**
-   * The best copy across its tracks. `null` when none of its tracks has
+   * The best copy across its tracks. Omitted when none of its tracks has
    * a copy the library has read.
    */
-  quality: Quality | null,
+  quality?: Quality,
 };
 
 /**
@@ -663,20 +667,20 @@ export type AlbumVersion = {
   /**
    * Its title.
    */
-  title: string | null,
+  title?: string,
   /**
    * The year it came out.
    */
-  year: number | null,
+  year?: number,
   /**
    * How many tracks it has.
    */
   trackCount: number,
   /**
-   * The best copy across its tracks. `null` when none has a copy the
+   * The best copy across its tracks. Omitted when none has a copy the
    * library has read.
    */
-  quality: Quality | null,
+  quality?: Quality,
   /**
    * Whether it is the one the group is set to show.
    */
@@ -1053,10 +1057,10 @@ export type ArtistLocateTarget = { "type": "artist",
  */
 export type ArtistPage = {
   /**
-   * The colour of that picture. `null` when it has none, or it is close
+   * The colour of that picture. Omitted when it has none, or it is close
    * to grey.
    */
-  dominantColor: DominantColor | null,
+  dominantColor?: DominantColor,
   /**
    * The library revision this was read at.
    */
@@ -1070,14 +1074,14 @@ export type ArtistPage = {
    */
   artistId: `artist_${string}`,
   /**
-   * Their name, as displayed. `null` until the library has one.
+   * Their name, as displayed. Omitted until the library has one.
    */
-  name: string | null,
+  name?: string,
   /**
    * The name they are filed under, where it differs from how it is
    * written, such as "Beatles, The".
    */
-  sortName: string | null,
+  sortName?: string,
   /**
    * How many records name them in their credit, counted as the Albums
    * list shows them.
@@ -1090,9 +1094,9 @@ export type ArtistPage = {
   trackCount: number,
   /**
    * Their picture: their portrait where the library has one, else the
-   * cover of their earliest record that has one. `null` when neither.
+   * cover of their earliest record that has one. Omitted when neither.
    */
-  imageId: `image_${string}` | null,
+  imageId?: `image_${string}`,
   /**
    * Whether `imageId` is their portrait, not a cover.
    */
@@ -1108,14 +1112,14 @@ export type ArtistRow = {
    */
   artistId: `artist_${string}`,
   /**
-   * Their name, as displayed. `null` until the library has one.
+   * Their name, as displayed. Omitted until the library has one.
    */
-  name: string | null,
+  name?: string,
   /**
    * The name they are filed under, where it differs from how it is
    * written, such as "Beatles, The".
    */
-  sortName: string | null,
+  sortName?: string,
   /**
    * How many records name them in their credit, counted as the Albums
    * list shows them.
@@ -1128,9 +1132,9 @@ export type ArtistRow = {
   trackCount: number,
   /**
    * Their picture: their portrait where the library has one, else the
-   * cover of their earliest record that has one. `null` when neither.
+   * cover of their earliest record that has one. Omitted when neither.
    */
-  imageId: `image_${string}` | null,
+  imageId?: `image_${string}`,
   /**
    * Whether `imageId` is their portrait, not a cover.
    */
@@ -2314,37 +2318,6 @@ export type DeviceDetail = {
 };
 
 /**
- * The result of `devices.eject` and `devices.forget`: the receipt. Once
- * `devices.eject` answers, the device is safe to unplug.
- */
-export type DeviceDone = {
-  /**
-   * The command's ID, as it was sent.
-   */
-  commandId: `command_${string}`,
-  /**
-   * How far the command has got.
-   */
-  status: ReceiptStatus,
-  /**
-   * The library revision the command was committed at. It is left out
-   * for a command that changes no library.
-   */
-  libraryRevision?: number,
-  /**
-   * The catalog revision the command's change is projected at, for a
-   * command that changes what the catalog shows.
-   */
-  catalogRevision?: number,
-  /**
-   * Whether the catalog shows the change yet, for a command that changes
-   * what it shows: `false` when the decision is kept but its projection
-   * is still to come.
-   */
-  projected?: boolean,
-};
-
-/**
  * The encoder a format is made with.
  */
 export type DeviceEncoder = {
@@ -2511,11 +2484,11 @@ export type DeviceGroupRow = {
   /**
    * The title.
    */
-  title: string | null,
+  title?: string,
   /**
    * The artist.
    */
-  artist: string | null,
+  artist?: string,
   /**
    * The cover for album groups, or the artist's portrait (falling back to a
    * track's cover) for artist groups.
@@ -2560,9 +2533,9 @@ export type DeviceHow = "as_is" | "encode" | "resample";
  */
 export type DeviceIcon = {
   /**
-   * The one chosen, or `null` for the default.
+   * The one chosen. Omitted for the default.
    */
-  key: string | null,
+  key?: string,
   /**
    * The family's for this model.
    */
@@ -2695,11 +2668,11 @@ export type DeviceMusicGroupRow = {
   /**
    * The title.
    */
-  title: string | null,
+  title?: string,
   /**
    * The artist.
    */
-  artist: string | null,
+  artist?: string,
   /**
    * The cover for album groups, or the artist's portrait (falling back to a
    * track's cover) for artist groups.
@@ -2777,11 +2750,11 @@ export type DeviceMusicTrackRow = {
   /**
    * The title.
    */
-  title: string | null,
+  title?: string,
   /**
    * The artist.
    */
-  artist: string | null,
+  artist?: string,
   /**
    * The album.
    */
@@ -3109,21 +3082,24 @@ export type DeviceSettings = {
    */
   folderPurpose?: DevicePurpose,
   /**
-   * The longest side of an embedded picture, or `null` for none.
+   * The longest side of the cover sent with each track, in its file or
+   * beside it as the device takes covers. Omitted when no cover is sent.
    */
-  coverPx: number | null,
+  coverPx?: number,
   /**
    * Whether an MP3 also ends in an ID3v1 tag.
    */
   id3v1: boolean,
   /**
-   * What is kept free, or `null` for the larger of 1% and 256 MB.
+   * What is kept free. Omitted when the larger of 1% and 256 MB is kept
+   * free.
    */
-  reserveBytes: number | null,
+  reserveBytes?: number,
   /**
-   * The most an always-present folder may hold, or `null` for no cap.
+   * The most an always-present folder may hold. Omitted when it has no
+   * cap.
    */
-  limitBytes: number | null,
+  limitBytes?: number,
   /**
    * What happens when what is wanted does not fit.
    */
@@ -3150,9 +3126,10 @@ export type DeviceSettings = {
    */
   logClock?: DeviceLogClock,
   /**
-   * After how many days away it is asked for, or `null` for never.
+   * After how many days away it is asked for. Omitted when it is never
+   * asked for.
    */
-  remindAfterDays: number | null,
+  remindAfterDays?: number,
 };
 
 /**
@@ -3305,11 +3282,11 @@ export type DeviceTrackRow = {
   /**
    * The title.
    */
-  title: string | null,
+  title?: string,
   /**
    * The artist.
    */
-  artist: string | null,
+  artist?: string,
   /**
    * The cover.
    */
@@ -3617,8 +3594,8 @@ export type Dismissed = { record: HealthReport,
  * counting each pixel by how coloured it is, and how strong the colour
  * is there. It is a hue and not a colour to paint with: a client sets its
  * lightness for its own palette, so that it reads on a dark window and a
- * light one alike. `null` where it is given is a picture that is close to
- * grey all over, or one that could not be read.
+ * light one alike. It is omitted where it would be given for a picture
+ * that is close to grey all over, or one that could not be read.
  */
 export type DominantColor = {
   /**
@@ -3674,13 +3651,13 @@ export type Dsp = {
    */
   replayGain: ReplayGain,
   /**
-   * Sample-rate ceiling in Hz, or null to use the encoder default.
+   * Sample-rate ceiling in Hz. Omitted to use the encoder default.
    */
-  maxRateHz: number | null,
+  maxRateHz?: number,
   /**
-   * Bit-depth ceiling for FLAC, or null to keep the master's.
+   * Bit-depth ceiling for FLAC. Omitted to keep the master's.
    */
-  maxBits: number | null,
+  maxBits?: number,
 };
 
 /**
@@ -3797,6 +3774,8 @@ export type ErrorReason = "not_built" | "hello_required" | "too_many_calls" | "h
 
 /**
  * The params of an event notification: the topic, and what it carries.
+ *
+ * The set is open, as the topics are where a server writes them.
  */
 export type Event = { "topic": "servers" } & ServersEvent | { "topic": "players" } | { "topic": "jobs" } & JobsEvent | { "topic": "library" } & LibraryEvent | { "topic": "playback" } & PlaybackEvent | { "topic": "progress" } & ProgressEvent | { "topic": "queue" } & QueueEvent | { "topic": "devices" } & DevicesEvent;
 
@@ -3932,7 +3911,7 @@ export type Format = {
   /**
    * Bits a sample, for a format that has them.
    */
-  bitDepth: number | null,
+  bitDepth?: number,
   /**
    * Samples a second.
    */
@@ -3940,7 +3919,7 @@ export type Format = {
   /**
    * The bit rate, for a lossy format.
    */
-  bitrateKbps: number | null,
+  bitrateKbps?: number,
 };
 
 /**
@@ -3973,7 +3952,7 @@ export type HandoffEntry = {
   /**
    * Position in the shuffled play order, when enabled.
    */
-  shufflePosition: number | null,
+  shufflePosition?: number,
 };
 
 /**
@@ -4012,11 +3991,11 @@ export type HandoffSnapshot = {
   /**
    * Source listen to continue when audio starts.
    */
-  observationId: `observation_${string}` | null,
+  observationId?: `observation_${string}`,
   /**
    * Library listener for the continued listen.
    */
-  listenerId: `listener_${string}` | null,
+  listenerId?: `listener_${string}`,
   /**
    * Source revision used to guard a delayed release.
    */
@@ -7017,9 +6996,9 @@ export type LoadTracksAction = { "type": "play",
  */
 export type Located = {
   /**
-   * The row's index, or `null` when absent.
+   * The row's index. Omitted when it is not in the list.
    */
-  index: number | null,
+  index?: number,
   /**
    * Total matching items in the evaluated list.
    */
@@ -7480,6 +7459,22 @@ export type OpsTableParams = {
    * Exact value to match when `column` is given (matches integers, text, or UUID hex/strings).
    */
   equals?: string,
+};
+
+/**
+ * A setting that may have no value, or one the caller may not see, and
+ * what gave it.
+ */
+export type OptionalSetting = {
+  /**
+   * The value the server runs with. Omitted when there is none, or it
+   * is hidden from the caller.
+   */
+  value?: string,
+  /**
+   * What gave it, said even when the value is hidden.
+   */
+  setBy: SetBy,
 };
 
 /**
@@ -9073,7 +9068,7 @@ export type RatingSet = {
   /**
    * Its stars now.
    */
-  rating: number | null,
+  rating?: number,
   /**
    * The command's ID, as it was sent.
    */
@@ -9195,18 +9190,18 @@ export type RecordPlayed = {
    */
   ref: AlbumRef,
   /**
-   * The title of the release it shows. `null` until the library has one.
+   * The title of the release it shows. Omitted until the library has one.
    */
-  title: string | null,
+  title?: string,
   /**
    * Who it is by.
    */
-  artistCredit: Credit | null,
+  artistCredit?: Credit,
   /**
    * The year it first came out, for a group shown as one tile, or the
    * release's own year.
    */
-  year: number | null,
+  year?: number,
   /**
    * How many tracks the release it shows has.
    */
@@ -9220,14 +9215,14 @@ export type RecordPlayed = {
    */
   versionCount: number,
   /**
-   * Its cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none.
+   * Its cover, for `GET /v1/images/{imageId}/{size}`. Omitted when it has none.
    */
-  imageId: `image_${string}` | null,
+  imageId?: `image_${string}`,
   /**
-   * The best copy across its tracks. `null` when none of its tracks has
+   * The best copy across its tracks. Omitted when none of its tracks has
    * a copy the library has read.
    */
-  quality: Quality | null,
+  quality?: Quality,
 };
 
 /**
@@ -9698,10 +9693,10 @@ export type SearchResults = {
   tracks: Array<TrackFound>,
   /**
    * The kind whose first row is the best match of all: artists before
-   * records before tracks among equals. Return opens it. `null` when
+   * records before tracks among equals. Return opens it. Omitted when
    * nothing matched.
    */
-  top: ListKind | null,
+  top?: ListKind,
   /**
    * The library revision this was read at.
    */
@@ -9815,9 +9810,10 @@ export type ServerSettings = {
   logLevel: Setting<LogLevel>,
   /**
    * The folder backups are written to, outside the data directory.
-   * With none there is no backup.
+   * With none there is no backup. Its value is hidden from a caller
+   * without `folders:manage`.
    */
-  backupDir: Setting<string | null>,
+  backupDir: OptionalSetting,
 };
 
 /**
@@ -10554,7 +10550,7 @@ export type Subscriptions = {
   /**
    * Topics held for the requested player, or local topics when the request omitted the player.
    */
-  topics: Array<Topic>,
+  topics: Array<Topic | (string & {})>,
   /**
    * Current server and hub snapshot returned when subscribing to the local
    * `servers` topic, closing any gap between `server.hello` and subscription.
@@ -11158,6 +11154,9 @@ export type TokenRole = "owner" | "personal" | "satellite" | "guest" | "monitor"
 
 /**
  * What a client can subscribe to.
+ *
+ * The set is open where a server writes it: a client passes over a topic a
+ * newer server adds. A server refuses one it does not know in params.
  */
 export type Topic = "servers" | "players" | "jobs" | "library" | "playback" | "progress" | "queue" | "devices";
 
@@ -11200,7 +11199,7 @@ export type TrackCopy = {
   /**
    * Bits a sample, for a format that has them.
    */
-  bitDepth: number | null,
+  bitDepth?: number,
   /**
    * Samples a second.
    */
@@ -11208,7 +11207,7 @@ export type TrackCopy = {
   /**
    * The bit rate, for a lossy format.
    */
-  bitrateKbps: number | null,
+  bitrateKbps?: number,
 };
 
 /**
@@ -11255,10 +11254,10 @@ export type TrackDetail = {
  */
 export type TrackFound = {
   /**
-   * Its record's cover, for `GET /v1/images/{imageId}/{size}`. `null` when it
+   * Its record's cover, for `GET /v1/images/{imageId}/{size}`. Omitted when it
    * has none, or the track is on no record.
    */
-  imageId: `image_${string}` | null,
+  imageId?: `image_${string}`,
   /**
    * The track.
    */
@@ -11268,59 +11267,59 @@ export type TrackFound = {
    */
   recordingId: `recording_${string}`,
   /**
-   * The release it is on. `null` for a loose file.
+   * The release it is on. Omitted for a loose file.
    */
-  releaseId: `release_${string}` | null,
+  releaseId?: `release_${string}`,
   /**
    * Its title.
    */
-  title: string | null,
+  title?: string,
   /**
    * Who it is by.
    */
-  artistCredit: Credit | null,
+  artistCredit?: Credit,
   /**
    * The title of its release.
    */
-  albumTitle: string | null,
+  albumTitle?: string,
   /**
    * Its disc number.
    */
-  disc: number | null,
+  disc?: number,
   /**
    * Its track number.
    */
-  track: number | null,
+  track?: number,
   /**
    * The year of its release.
    */
-  year: number | null,
+  year?: number,
   /**
    * How long it is.
    */
-  durationMs: number | null,
+  durationMs?: number,
   /**
    * How many times its recording has been played, by the current rule.
    */
   playCount: number,
   /**
-   * When its recording was last played, or `null` when no dated play
+   * When its recording was last played. Omitted when no dated play
    * exists.
    */
-  lastPlayedAtMs: number | null,
+  lastPlayedAtMs?: number,
   /**
    * When it came into the library.
    */
-  addedAtMs: number | null,
+  addedAtMs?: number,
   /**
    * The copies of it that exist, and where.
    */
   copies: Array<TrackCopy>,
   /**
    * The listener's stars for its recording, 0 to 100, ten to the half
-   * star, or `null` when it has none.
+   * star. Omitted when it has none.
    */
-  rating: number | null,
+  rating?: number,
   /**
    * Whether its recording is loved, here or at a service.
    */
@@ -11378,59 +11377,59 @@ export type TrackRow = {
    */
   recordingId: `recording_${string}`,
   /**
-   * The release it is on. `null` for a loose file.
+   * The release it is on. Omitted for a loose file.
    */
-  releaseId: `release_${string}` | null,
+  releaseId?: `release_${string}`,
   /**
    * Its title.
    */
-  title: string | null,
+  title?: string,
   /**
    * Who it is by.
    */
-  artistCredit: Credit | null,
+  artistCredit?: Credit,
   /**
    * The title of its release.
    */
-  albumTitle: string | null,
+  albumTitle?: string,
   /**
    * Its disc number.
    */
-  disc: number | null,
+  disc?: number,
   /**
    * Its track number.
    */
-  track: number | null,
+  track?: number,
   /**
    * The year of its release.
    */
-  year: number | null,
+  year?: number,
   /**
    * How long it is.
    */
-  durationMs: number | null,
+  durationMs?: number,
   /**
    * How many times its recording has been played, by the current rule.
    */
   playCount: number,
   /**
-   * When its recording was last played, or `null` when no dated play
+   * When its recording was last played. Omitted when no dated play
    * exists.
    */
-  lastPlayedAtMs: number | null,
+  lastPlayedAtMs?: number,
   /**
    * When it came into the library.
    */
-  addedAtMs: number | null,
+  addedAtMs?: number,
   /**
    * The copies of it that exist, and where.
    */
   copies: Array<TrackCopy>,
   /**
    * The listener's stars for its recording, 0 to 100, ten to the half
-   * star, or `null` when it has none.
+   * star. Omitted when it has none.
    */
-  rating: number | null,
+  rating?: number,
   /**
    * Whether its recording is loved, here or at a service.
    */
@@ -11914,6 +11913,20 @@ export function canFeature(descriptor: Descriptor, capability: Capability): bool
     ) &&
     descriptor.hubContractVersion >= info.since &&
     descriptor.hubCapabilities.includes(capability)
+  );
+}
+
+/**
+ * Whether a server-sent `EventFrame["params"]` is on a topic this client knows,
+ * narrowing it to `Event`. Checks the topic at the validated frame boundary
+ * rather than validating every payload field at runtime.
+ */
+export function knownEvent(params: EventFrame["params"]): params is Event {
+  return (
+    typeof params === "object" &&
+    params !== null &&
+    typeof params.topic === "string" &&
+    (TOPICS as readonly string[]).includes(params.topic)
   );
 }
 

@@ -101,7 +101,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The colour of its cover. `null` when it has none, or it is close to grey."
+              "description": "The colour of its cover. Omitted when it has none, or it is close to grey."
             },
             "durationMs": {
               "description": "How long they are together.",
@@ -110,7 +110,7 @@
               "type": "integer"
             },
             "imageId": {
-              "description": "Its cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none.",
+              "description": "Its cover, for `GET /v1/images/{imageId}/{size}`. Omitted when it has none.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -133,7 +133,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The best copy across its tracks. `null` when none of its tracks has a copy the library has read."
+              "description": "The best copy across its tracks. Omitted when none of its tracks has a copy the library has read."
             },
             "recordType": {
               "anyOf": [
@@ -167,7 +167,7 @@
               "description": "The shelf its artist's discography files it on."
             },
             "title": {
-              "description": "The title of the release it shows. `null` until the library has one.",
+              "description": "The title of the release it shows. Omitted until the library has one.",
               "type": [
                 "string",
                 "null"
@@ -210,21 +210,14 @@
           },
           "required": [
             "ref",
-            "title",
-            "artistCredit",
-            "year",
             "trackCount",
             "durationMs",
             "versionCount",
-            "imageId",
-            "quality",
             "releaseId",
             "releaseGroupId",
-            "recordType",
             "shelf",
             "tracks",
             "versions",
-            "dominantColor",
             "libraryRevision",
             "catalogRevision"
           ],
@@ -355,7 +348,7 @@
               "type": "integer"
             },
             "imageId": {
-              "description": "Its cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none.",
+              "description": "Its cover, for `GET /v1/images/{imageId}/{size}`. Omitted when it has none.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -372,14 +365,14 @@
                   "type": "null"
                 }
               ],
-              "description": "The best copy across its tracks. `null` when none of its tracks has a copy the library has read."
+              "description": "The best copy across its tracks. Omitted when none of its tracks has a copy the library has read."
             },
             "ref": {
               "$ref": "#/$defs/fromServer/$defs/AlbumRef",
               "description": "What the tile is."
             },
             "title": {
-              "description": "The title of the release it shows. `null` until the library has one.",
+              "description": "The title of the release it shows. Omitted until the library has one.",
               "type": [
                 "string",
                 "null"
@@ -408,14 +401,9 @@
           },
           "required": [
             "ref",
-            "title",
-            "artistCredit",
-            "year",
             "trackCount",
             "durationMs",
-            "versionCount",
-            "imageId",
-            "quality"
+            "versionCount"
           ],
           "type": "object"
         },
@@ -431,7 +419,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The best copy across its tracks. `null` when none has a copy the library has read."
+              "description": "The best copy across its tracks. Omitted when none has a copy the library has read."
             },
             "releaseId": {
               "description": "The release, for `albums.get`.",
@@ -467,10 +455,7 @@
           },
           "required": [
             "releaseId",
-            "title",
-            "year",
             "trackCount",
-            "quality",
             "shown"
           ],
           "type": "object"
@@ -998,10 +983,10 @@
                   "type": "null"
                 }
               ],
-              "description": "The colour of that picture. `null` when it has none, or it is close to grey."
+              "description": "The colour of that picture. Omitted when it has none, or it is close to grey."
             },
             "imageId": {
-              "description": "Their picture: their portrait where the library has one, else the cover of their earliest record that has one. `null` when neither.",
+              "description": "Their picture: their portrait where the library has one, else the cover of their earliest record that has one. Omitted when neither.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -1016,7 +1001,7 @@
               "type": "integer"
             },
             "name": {
-              "description": "Their name, as displayed. `null` until the library has one.",
+              "description": "Their name, as displayed. Omitted until the library has one.",
               "type": [
                 "string",
                 "null"
@@ -1042,13 +1027,9 @@
           },
           "required": [
             "artistId",
-            "name",
-            "sortName",
             "albumCount",
             "trackCount",
-            "imageId",
             "portrait",
-            "dominantColor",
             "libraryRevision",
             "catalogRevision"
           ],
@@ -1070,7 +1051,7 @@
               "x-ritornel-id-prefix": "artist"
             },
             "imageId": {
-              "description": "Their picture: their portrait where the library has one, else the cover of their earliest record that has one. `null` when neither.",
+              "description": "Their picture: their portrait where the library has one, else the cover of their earliest record that has one. Omitted when neither.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -1079,7 +1060,7 @@
               "x-ritornel-id-prefix": "image"
             },
             "name": {
-              "description": "Their name, as displayed. `null` until the library has one.",
+              "description": "Their name, as displayed. Omitted until the library has one.",
               "type": [
                 "string",
                 "null"
@@ -1105,11 +1086,8 @@
           },
           "required": [
             "artistId",
-            "name",
-            "sortName",
             "albumCount",
             "trackCount",
-            "imageId",
             "portrait"
           ],
           "type": "object"
@@ -3086,51 +3064,6 @@
           ],
           "type": "object"
         },
-        "DeviceDone": {
-          "description": "The result of `devices.eject` and `devices.forget`: the receipt. Once `devices.eject` answers, the device is safe to unplug.",
-          "properties": {
-            "catalogRevision": {
-              "description": "The catalog revision the command's change is projected at, for a command that changes what the catalog shows.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "commandId": {
-              "description": "The command's ID, as it was sent.",
-              "pattern": "^command_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "command"
-            },
-            "libraryRevision": {
-              "description": "The library revision the command was committed at. It is left out for a command that changes no library.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "projected": {
-              "description": "Whether the catalog shows the change yet, for a command that changes what it shows: `false` when the decision is kept but its projection is still to come.",
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "status": {
-              "$ref": "#/$defs/fromServer/$defs/ReceiptStatus",
-              "description": "How far the command has got."
-            }
-          },
-          "required": [
-            "commandId",
-            "status"
-          ],
-          "type": "object"
-        },
         "DeviceEncoder": {
           "description": "The encoder a format is made with.",
           "properties": {
@@ -3475,8 +3408,6 @@
           },
           "required": [
             "groupKey",
-            "title",
-            "artist",
             "tracks",
             "bytes",
             "bytesDone",
@@ -3527,7 +3458,7 @@
               "type": "string"
             },
             "key": {
-              "description": "The one chosen, or `null` for the default.",
+              "description": "The one chosen. Omitted for the default.",
               "type": [
                 "string",
                 "null"
@@ -3535,7 +3466,6 @@
             }
           },
           "required": [
-            "key",
             "default"
           ],
           "type": "object"
@@ -3846,8 +3776,6 @@
           },
           "required": [
             "groupKey",
-            "title",
-            "artist",
             "tracks",
             "bytes"
           ],
@@ -3975,8 +3903,6 @@
           },
           "required": [
             "trackId",
-            "title",
-            "artist",
             "bytes",
             "writtenAtMs"
           ],
@@ -4508,7 +4434,7 @@
           "description": "A device's settings.",
           "properties": {
             "coverPx": {
-              "description": "The longest side of an embedded picture, or `null` for none.",
+              "description": "The longest side of the cover sent with each track, in its file or beside it as the device takes covers. Omitted when no cover is sent.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -4536,7 +4462,7 @@
               "type": "boolean"
             },
             "limitBytes": {
-              "description": "The most an always-present folder may hold, or `null` for no cap.",
+              "description": "The most an always-present folder may hold. Omitted when it has no cap.",
               "format": "uint64",
               "minimum": 0,
               "type": [
@@ -4582,7 +4508,7 @@
               "type": "boolean"
             },
             "remindAfterDays": {
-              "description": "After how many days away it is asked for, or `null` for never.",
+              "description": "After how many days away it is asked for. Omitted when it is never asked for.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -4591,7 +4517,7 @@
               ]
             },
             "reserveBytes": {
-              "description": "What is kept free, or `null` for the larger of 1% and 256 MB.",
+              "description": "What is kept free. Omitted when the larger of 1% and 256 MB is kept free.",
               "format": "uint64",
               "minimum": 0,
               "type": [
@@ -4610,14 +4536,10 @@
           },
           "required": [
             "format",
-            "coverPx",
             "id3v1",
-            "reserveBytes",
-            "limitBytes",
             "whenFull",
             "readPlays",
-            "scrobblePlays",
-            "remindAfterDays"
+            "scrobblePlays"
           ],
           "type": "object"
         },
@@ -4902,8 +4824,6 @@
             "syncActionId",
             "kind",
             "reason",
-            "title",
-            "artist",
             "bytes",
             "state",
             "bytesDone"
@@ -5297,7 +5217,7 @@
           "type": "object"
         },
         "DominantColor": {
-          "description": "The colour a picture is mostly made of: the hue it has most of, counting each pixel by how coloured it is, and how strong the colour is there. It is a hue and not a colour to paint with: a client sets its lightness for its own palette, so that it reads on a dark window and a light one alike. `null` where it is given is a picture that is close to grey all over, or one that could not be read.",
+          "description": "The colour a picture is mostly made of: the hue it has most of, counting each pixel by how coloured it is, and how strong the colour is there. It is a hue and not a colour to paint with: a client sets its lightness for its own palette, so that it reads on a dark window and a light one alike. It is omitted where it would be given for a picture that is close to grey all over, or one that could not be read.",
           "properties": {
             "hue": {
               "description": "The hue, in degrees from 0 to 359.",
@@ -5369,8 +5289,7 @@
           "description": "Sample processing applied before encoding.",
           "properties": {
             "maxBits": {
-              "default": null,
-              "description": "Bit-depth ceiling for FLAC, or null to keep the master's.",
+              "description": "Bit-depth ceiling for FLAC. Omitted to keep the master's.",
               "format": "uint16",
               "maximum": 65535,
               "minimum": 0,
@@ -5380,7 +5299,7 @@
               ]
             },
             "maxRateHz": {
-              "description": "Sample-rate ceiling in Hz, or null to use the encoder default.",
+              "description": "Sample-rate ceiling in Hz. Omitted to use the encoder default.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -5394,9 +5313,7 @@
             }
           },
           "required": [
-            "replayGain",
-            "maxRateHz",
-            "maxBits"
+            "replayGain"
           ],
           "type": "object"
         },
@@ -5884,7 +5801,7 @@
           "x-ritornel-enum-class": "open"
         },
         "Event": {
-          "description": "The params of an event notification: the topic, and what it carries.",
+          "description": "The params of an event notification: the topic, and what it carries.\n\nThe set is open, as the topics are where a server writes them.",
           "oneOf": [
             {
               "$ref": "#/$defs/fromServer/$defs/ServersEvent",
@@ -5997,7 +5914,8 @@
               ],
               "type": "object"
             }
-          ]
+          ],
+          "x-ritornel-enum-class": "open"
         },
         "Fact": {
           "description": "One thing worth saying about what is playing, as Lean back sets it: a line in large type and a smaller one under it.",
@@ -6245,9 +6163,7 @@
           "required": [
             "codec",
             "lossless",
-            "bitDepth",
-            "sampleRateHz",
-            "bitrateKbps"
+            "sampleRateHz"
           ],
           "type": "object"
         },
@@ -6297,8 +6213,7 @@
           "required": [
             "entryId",
             "trackId",
-            "context",
-            "shufflePosition"
+            "context"
           ],
           "type": "object"
         },
@@ -6429,8 +6344,6 @@
             "playing",
             "shuffle",
             "repeat",
-            "observationId",
-            "listenerId",
             "queueRevision"
           ],
           "type": "object"
@@ -10394,7 +10307,7 @@
               "type": "integer"
             },
             "index": {
-              "description": "The row's index, or `null` when absent.",
+              "description": "The row's index. Omitted when it is not in the list.",
               "format": "uint64",
               "minimum": 0,
               "type": [
@@ -10416,7 +10329,6 @@
             }
           },
           "required": [
-            "index",
             "total",
             "catalogRevision",
             "libraryRevision"
@@ -10857,6 +10769,26 @@
             "name",
             "entries",
             "truncated"
+          ],
+          "type": "object"
+        },
+        "OptionalSetting": {
+          "description": "A setting that may have no value, or one the caller may not see, and what gave it.",
+          "properties": {
+            "setBy": {
+              "$ref": "#/$defs/fromServer/$defs/SetBy",
+              "description": "What gave it, said even when the value is hidden."
+            },
+            "value": {
+              "description": "The value the server runs with. Omitted when there is none, or it is hidden from the caller.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "setBy"
           ],
           "type": "object"
         },
@@ -12516,8 +12448,6 @@
             "dsp": {
               "$ref": "#/$defs/fromServer/$defs/Dsp",
               "default": {
-                "maxBits": null,
-                "maxRateHz": null,
                 "replayGain": "off"
               },
               "description": "Sample processing for this profile."
@@ -13146,8 +13076,7 @@
           "required": [
             "commandId",
             "status",
-            "recordingId",
-            "rating"
+            "recordingId"
           ],
           "type": "object"
         },
@@ -13266,7 +13195,7 @@
               "type": "integer"
             },
             "imageId": {
-              "description": "Its cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none.",
+              "description": "Its cover, for `GET /v1/images/{imageId}/{size}`. Omitted when it has none.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -13297,14 +13226,14 @@
                   "type": "null"
                 }
               ],
-              "description": "The best copy across its tracks. `null` when none of its tracks has a copy the library has read."
+              "description": "The best copy across its tracks. Omitted when none of its tracks has a copy the library has read."
             },
             "ref": {
               "$ref": "#/$defs/fromServer/$defs/AlbumRef",
               "description": "What the tile is."
             },
             "title": {
-              "description": "The title of the release it shows. `null` until the library has one.",
+              "description": "The title of the release it shows. Omitted until the library has one.",
               "type": [
                 "string",
                 "null"
@@ -13333,14 +13262,9 @@
           },
           "required": [
             "ref",
-            "title",
-            "artistCredit",
-            "year",
             "trackCount",
             "durationMs",
             "versionCount",
-            "imageId",
-            "quality",
             "plays"
           ],
           "type": "object"
@@ -14027,7 +13951,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The kind whose first row is the best match of all: artists before records before tracks among equals. Return opens it. `null` when nothing matched."
+              "description": "The kind whose first row is the best match of all: artists before records before tracks among equals. Return opens it. Omitted when nothing matched."
             },
             "tracks": {
               "description": "Tracks, as the Tracks list has them, with their record's cover.",
@@ -14041,7 +13965,6 @@
             "artists",
             "albums",
             "tracks",
-            "top",
             "libraryRevision",
             "catalogRevision"
           ],
@@ -14148,8 +14071,8 @@
               "description": "When it keeps its machine from sleeping for its linked servers."
             },
             "backupDir": {
-              "$ref": "#/$defs/fromServer/$defs/Setting_of_Nullable_string",
-              "description": "The folder backups are written to, outside the data directory. With none there is no backup."
+              "$ref": "#/$defs/fromServer/$defs/OptionalSetting",
+              "description": "The folder backups are written to, outside the data directory. With none there is no backup. Its value is hidden from a caller without `folders:manage`."
             },
             "cacheBudgetBytes": {
               "$ref": "#/$defs/fromServer/$defs/Setting_of_uint64",
@@ -14537,27 +14460,6 @@
               },
               "description": "The value the server, or the library, runs with.",
               "type": "object"
-            }
-          },
-          "required": [
-            "value",
-            "setBy"
-          ],
-          "type": "object"
-        },
-        "Setting_of_Nullable_string": {
-          "description": "A setting's value, and what gave it.",
-          "properties": {
-            "setBy": {
-              "$ref": "#/$defs/fromServer/$defs/SetBy",
-              "description": "What gave it."
-            },
-            "value": {
-              "description": "The value the server, or the library, runs with.",
-              "type": [
-                "string",
-                "null"
-              ]
             }
           },
           "required": [
@@ -16354,7 +16256,7 @@
           ]
         },
         "Topic": {
-          "description": "What a client can subscribe to.",
+          "description": "What a client can subscribe to.\n\nThe set is open where a server writes it: a client passes over a topic a newer server adds. A server refuses one it does not know in params.",
           "oneOf": [
             {
               "const": "servers",
@@ -16396,7 +16298,8 @@
               "description": "A portable player or a synced folder changed: a hint to read it again.",
               "type": "string"
             }
-          ]
+          ],
+          "x-ritornel-enum-class": "open"
         },
         "TrackCopy": {
           "description": "One copy of a track: which server has it, and its format.",
@@ -16449,9 +16352,7 @@
             "role",
             "codec",
             "lossless",
-            "bitDepth",
-            "sampleRateHz",
-            "bitrateKbps"
+            "sampleRateHz"
           ],
           "type": "object"
         },
@@ -16574,7 +16475,7 @@
               ]
             },
             "imageId": {
-              "description": "Its record's cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none, or the track is on no record.",
+              "description": "Its record's cover, for `GET /v1/images/{imageId}/{size}`. Omitted when it has none, or the track is on no record.",
               "pattern": "^image_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -16583,7 +16484,7 @@
               "x-ritornel-id-prefix": "image"
             },
             "lastPlayedAtMs": {
-              "description": "When its recording was last played, or `null` when no dated play exists.",
+              "description": "When its recording was last played. Omitted when no dated play exists.",
               "format": "int64",
               "type": [
                 "integer",
@@ -16601,7 +16502,7 @@
               "type": "integer"
             },
             "rating": {
-              "description": "The listener's stars for its recording, 0 to 100, ten to the half star, or `null` when it has none.",
+              "description": "The listener's stars for its recording, 0 to 100, ten to the half star. Omitted when it has none.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -16616,7 +16517,7 @@
               "x-ritornel-id-prefix": "recording"
             },
             "releaseId": {
-              "description": "The release it is on. `null` for a loose file.",
+              "description": "The release it is on. Omitted for a loose file.",
               "pattern": "^release_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -16657,21 +16558,9 @@
           "required": [
             "trackId",
             "recordingId",
-            "releaseId",
-            "title",
-            "artistCredit",
-            "albumTitle",
-            "disc",
-            "track",
-            "year",
-            "durationMs",
             "playCount",
-            "lastPlayedAtMs",
-            "addedAtMs",
             "copies",
-            "rating",
-            "loved",
-            "imageId"
+            "loved"
           ],
           "type": "object"
         },
@@ -16747,7 +16636,7 @@
               ]
             },
             "lastPlayedAtMs": {
-              "description": "When its recording was last played, or `null` when no dated play exists.",
+              "description": "When its recording was last played. Omitted when no dated play exists.",
               "format": "int64",
               "type": [
                 "integer",
@@ -16765,7 +16654,7 @@
               "type": "integer"
             },
             "rating": {
-              "description": "The listener's stars for its recording, 0 to 100, ten to the half star, or `null` when it has none.",
+              "description": "The listener's stars for its recording, 0 to 100, ten to the half star. Omitted when it has none.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -16780,7 +16669,7 @@
               "x-ritornel-id-prefix": "recording"
             },
             "releaseId": {
-              "description": "The release it is on. `null` for a loose file.",
+              "description": "The release it is on. Omitted for a loose file.",
               "pattern": "^release_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -16821,19 +16710,8 @@
           "required": [
             "trackId",
             "recordingId",
-            "releaseId",
-            "title",
-            "artistCredit",
-            "albumTitle",
-            "disc",
-            "track",
-            "year",
-            "durationMs",
             "playCount",
-            "lastPlayedAtMs",
-            "addedAtMs",
             "copies",
-            "rating",
             "loved"
           ],
           "type": "object"
@@ -23296,7 +23174,7 @@
           ]
         },
         "Topic": {
-          "description": "What a client can subscribe to.",
+          "description": "What a client can subscribe to.\n\nThe set is open where a server writes it: a client passes over a topic a newer server adds. A server refuses one it does not know in params.",
           "oneOf": [
             {
               "const": "servers",
@@ -24056,7 +23934,7 @@
       "requiresCapability": "devices",
       "requiresHub": false,
       "result": {
-        "$ref": "#/$defs/fromServer/$defs/DeviceDone"
+        "$ref": "#/$defs/fromServer/$defs/Receipt"
       },
       "since": 18
     },
@@ -24075,7 +23953,7 @@
       "requiresCapability": "devices",
       "requiresHub": false,
       "result": {
-        "$ref": "#/$defs/fromServer/$defs/DeviceDone"
+        "$ref": "#/$defs/fromServer/$defs/Receipt"
       },
       "since": 18
     },

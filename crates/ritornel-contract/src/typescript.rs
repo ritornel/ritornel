@@ -85,7 +85,7 @@ const HEADER: &str = "\
 const FRAMES: &str = include_str!("ts-frames.ts");
 
 /// The hand-written helpers a client runs: `contractsCompatible`, `can`,
-/// `canFeature` and `applyServersEvent`.
+/// `canFeature`, `knownEvent` and `applyServersEvent`.
 const SUPPORT: &str = include_str!("ts-support.ts");
 
 /// The line [`SUPPORT`] follows, where the wire ends.

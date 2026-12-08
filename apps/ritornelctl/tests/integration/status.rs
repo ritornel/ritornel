@@ -457,10 +457,7 @@ fn settings_say_what_gave_each_and_the_wake_setting_is_changed_from_a_terminal()
         shown["logLevel"],
         json!({ "value": "info", "setBy": "default" })
     );
-    assert_eq!(
-        shown["backupDir"],
-        json!({ "value": null, "setBy": "default" })
-    );
+    assert_eq!(shown["backupDir"], json!({ "setBy": "default" }));
     assert_eq!(
         shown["awake"],
         json!({ "value": { "type": "while_active", "minutes": 30 }, "setBy": "default" })
