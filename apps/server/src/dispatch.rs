@@ -104,7 +104,6 @@ pub(crate) use calls::{ENCODE_JOB, PRUNE_JOB};
 pub(crate) use transcode::Transcodes;
 
 pub(crate) use backup::record_backup;
-pub(crate) use calls::job_state;
 pub(crate) use corrections::catalogue;
 #[cfg(feature = "portable-sync")]
 pub(crate) use devices::track_row;
