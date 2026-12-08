@@ -127,6 +127,49 @@ def resolve(doc, ref):
     return doc
 
 
+def definition_ref(side, name):
+    token = name.replace("~", "~0").replace("/", "~1")
+    return f"#/$defs/{side}/$defs/{token}"
+
+
+def is_ops(name):
+    return name.startswith("ops.")
+
+
+def ops_only_refs(doc):
+    """Find the definitions an inspection call alone can put on the wire."""
+    def reachable(roots):
+        pending = list(roots)
+        seen = set()
+        while pending:
+            for ref in references(pending.pop()):
+                if ref not in seen:
+                    seen.add(ref)
+                    pending.append(resolve(doc, ref))
+        return seen
+
+    ops, listener = [], [doc.get("event"), doc.get("error")]
+    for name, row in doc["methods"].items():
+        roots = ops if is_ops(name) else listener
+        roots.extend((row["params"], row["result"]))
+    inspection = reachable(ops)
+    # json_schema.rs also registers these support and HTTP bodies independently
+    # of any RPC. A reference from ops cannot make one inspection-only.
+    support = {
+        "toServer": {"LinkRequest"},
+        "fromServer": {"Receipt", "Topic", "Permission", "TokenRole", "PublicDescriptor",
+                       "Health", "SocketTicket", "LinkGranted"},
+    }
+    for side, group in doc["$defs"].items():
+        for name, node in group["$defs"].items():
+            ref = definition_ref(side, name)
+            if name in support.get(side, ()):
+                listener.append({"$ref": ref})
+            elif ref not in inspection:
+                listener.append(node)
+    return inspection - reachable(listener)
+
+
 class Comparison:
     def __init__(self, old, new, base_version, version):
         self.old = old
@@ -251,10 +294,13 @@ class Comparison:
 
     def changes(self):
         a, b = self.old, self.new
+        ops_only = ops_only_refs(a)
         for side, group in a["$defs"].items():
             defs = group["$defs"]
             current = b["$defs"].get(side, {}).get("$defs", {})
             for name, definition in defs.items():
+                if definition_ref(side, name) in ops_only:
+                    continue
                 path = f"{side}.{name}"
                 if name not in current:
                     yield path + " removed"
@@ -264,6 +310,8 @@ class Comparison:
                         yield issue
         for key in ("methods", "topics", "routes", "capabilities", "capabilityInfo", "tokenRoles"):
             for name, row in a.get(key, {}).items():
+                if key == "methods" and is_ops(name):
+                    continue
                 path = f"{key}.{name}"
                 if name not in b.get(key, {}):
                     yield path + " removed"

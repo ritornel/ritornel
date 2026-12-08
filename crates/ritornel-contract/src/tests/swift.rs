@@ -3,7 +3,15 @@ use std::fmt::Write;
 
 use serde_json::{Map, Value, json};
 
-use crate::{json_schema::document, typescript::committed_is};
+use crate::{json_schema, typescript::committed_is};
+
+fn listener(name: &str) -> bool {
+    !name.starts_with("ops.")
+}
+
+pub(super) fn generate() -> String {
+    render(&json_schema::document_for(false, listener))
+}
 
 fn object(value: &Value) -> &Map<String, Value> {
     value.as_object().unwrap()
@@ -718,7 +726,7 @@ fn id_prefixes<'a>(node: &'a Value, prefixes: &mut BTreeSet<&'a str>) {
     }
 }
 
-pub(super) fn generate(doc: &Value) -> String {
+fn render(doc: &Value) -> String {
     let mut out = include_str!("../swift-support.swift").replace("\r\n", "\n");
     constants(doc, &mut out);
     let mut prefixes = BTreeSet::new();
@@ -818,7 +826,7 @@ pub(super) fn generate(doc: &Value) -> String {
 
 #[test]
 fn swift_annotations_select_the_id_kind_patch_and_enum_class() {
-    let mut doc = document(false);
+    let mut doc = json_schema::document(false);
     doc["minContractVersion"] = json!(7);
     let defs = &mut doc["$defs"]["toServer"]["$defs"];
     defs["PlayId"] = json!({"type":"string", "x-ritornel-id-prefix":"play"});
@@ -828,7 +836,7 @@ fn swift_annotations_select_the_id_kind_patch_and_enum_class() {
     defs["Flag"] = json!({"enum":["private"], "x-ritornel-enum-class":"closed"});
     defs["Mood"] = json!({"enum":["calm"]});
     defs["Weather"] = json!({"enum":["fair"], "x-ritornel-enum-class":"open"});
-    let swift = generate(&doc);
+    let swift = render(&doc);
     assert!(swift.contains("public let MIN_CONTRACT_VERSION = 7\n"));
     assert!(swift.contains("typealias PlayId = RitornelID<IDKinds.play>"));
     assert!(swift.contains("var `default`: Patch<RitornelID<IDKinds.play>>"));
@@ -848,9 +856,22 @@ fn swift_rejects_colliding_case_names() {
 }
 
 #[test]
+fn swift_excludes_operator_inspection() {
+    let swift = generate();
+    assert!(!swift.contains("\"ops."));
+    for name in ["OpsEntityParams", "InspectedEntity"] {
+        assert!(!swift.contains(name), "{name}");
+    }
+    // ops.runtime shares OutputProblem with playback and ops.db shares NoParams.
+    for name in ["OutputProblem", "NoParams"] {
+        assert!(swift.contains(&format!("public struct {name}:")), "{name}");
+    }
+}
+
+#[test]
 fn swift_contract_matches_in_both_orders() {
-    let swift = generate(&document(false));
-    assert_eq!(swift, generate(&document(true)));
+    let swift = generate();
+    assert_eq!(swift, render(&json_schema::document_for(true, listener)));
     let (_, body) = swift.split_once("public struct SetDeviceParams:").unwrap();
     let (fields, _) = body.split_once("    public init(").unwrap();
     for (name, ty) in [
