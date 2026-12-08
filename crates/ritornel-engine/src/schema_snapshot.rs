@@ -414,7 +414,8 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             "UPDATE source_item_revision SET rev = 99 WHERE id = 1",
             "DELETE FROM source_item_revision WHERE id = 1",
             "INSERT OR REPLACE INTO source_item_revision
-               (id, source_item_id, revision_number, observed_at_ms, payload_hash, payload_zstd, rev)
+               (id, source_item_id, revision_number, observed_at_ms, payload_hash,
+                payload_zstd, rev)
              VALUES (1, 1, 1, 200, zeroblob(32), X'28B52FFD', 99)",
         ),
         (

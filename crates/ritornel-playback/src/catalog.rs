@@ -93,7 +93,7 @@ pub trait Catalog: Send + Sync {
     /// A copy that opened could not be played on: its master is `source_item`
     /// at revision `revision_number`. Another is offered before it from now on,
     /// where there is one to choose.
-    fn could_not_play(&self, _source_item: Id, _revision_no: i64) {}
+    fn could_not_play(&self, _source_item: Id, _revision_number: i64) {}
 
     /// Discards the fetched file if the cache still holds that copy and its
     /// bytes could not be opened for playback.

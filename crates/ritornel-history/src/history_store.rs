@@ -2148,7 +2148,8 @@ fn ingest(
     )?
     .ok_or(Error::BadListen("its source item is not in this library"))?;
     let revision_is_its: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM source_item_revision WHERE source_item_id = ?1 AND revision_number = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM source_item_revision
+                        WHERE source_item_id = ?1 AND revision_number = ?2)",
         (source_item, record.source_revision_number),
         |row| row.get(0),
     )?;

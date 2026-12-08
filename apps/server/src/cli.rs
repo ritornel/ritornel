@@ -41,8 +41,10 @@ Usage:
   ritornel-server service uninstall | status
   ritornel-server outbox list [--quarantined] [--data-dir <dir>] [--json]
   ritornel-server outbox export [--quarantined] [--data-dir <dir>]
-  ritornel-server outbox discard (<observation-id>... | --quarantined | --all) [--data-dir <dir>] [--json]
-  ritornel-server outbox retry (<observation-id>... | --quarantined | --all) [--data-dir <dir>] [--json]
+  ritornel-server outbox discard (<observation-id>... | --quarantined | --all)
+                                 [--data-dir <dir>] [--json]
+  ritornel-server outbox retry (<observation-id>... | --quarantined | --all)
+                               [--data-dir <dir>] [--json]
 
 Commands:
   serve              Run until asked to stop: by SIGINT or SIGTERM, or

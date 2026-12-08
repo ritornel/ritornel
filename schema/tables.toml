@@ -76,7 +76,7 @@ backup = true
 replica = false
 secret_columns = []
 ops_public_columns = ["id", "command_uuid", "request_fingerprint", "method", "result_json", "created_at_ms"]
-path_redacted_columns = ["result_json"]
+path_redacted_columns = ["request_fingerprint", "result_json"]
 
 [server.job]
 role = "durable_mutable"

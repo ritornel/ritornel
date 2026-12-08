@@ -327,11 +327,11 @@ pub struct KnownPictureFolder {
     pub portraits: u64,
 }
 
-/// The last import of a picture folder.
 /// The stored write of a picture folder imported again on its own, which
 /// [`Catalog::picture_folders_and_last_import`] finds beside `images.import`.
 pub const REFRESH_PICTURES: &str = "images.refresh";
 
+/// The last import of a picture folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastPictureImport {
     /// When it was committed.

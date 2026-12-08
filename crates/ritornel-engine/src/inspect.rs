@@ -885,7 +885,13 @@ mod tests {
             Arc::new(OsEntropy),
         )
         .unwrap();
-        for (byte, method) in [(1, "sources.add"), (2, "library.setSettings")] {
+        let methods = [
+            "sources.add",
+            "images.import",
+            "devices.addFolder",
+            "library.setSettings",
+        ];
+        for (byte, method) in (1..).zip(methods) {
             let request = crate::WriteRequest {
                 method,
                 command: Some(crate::Command {
@@ -921,27 +927,39 @@ mod tests {
         let results = |show_paths| {
             let page = page(show_paths, None).unwrap();
             let of = |name: &str| page.columns.iter().position(|c| c.name == name).unwrap();
-            let (method, result) = (of("method"), of("result_json"));
+            let (method, fingerprint) = (of("method"), of("request_fingerprint"));
+            let result = of("result_json");
             page.rows
                 .iter()
-                .map(|row| (row[method].clone(), row[result].clone()))
+                .skip(1)
+                .map(|row| {
+                    let shown = !row[fingerprint].is_null();
+                    (row[method].clone(), shown, row[result].clone())
+                })
                 .collect::<Vec<_>>()
         };
         let named = json!(r#"{"path":"/srv/music"}"#);
         assert_eq!(
             results(false),
             [
-                (json!("test.init"), Value::Null),
-                (json!("sources.add"), Value::Null),
-                (json!("library.setSettings"), named.clone()),
+                (json!("sources.add"), false, Value::Null),
+                (json!("images.import"), false, named.clone()),
+                (json!("devices.addFolder"), false, named.clone()),
+                (json!("library.setSettings"), false, named.clone()),
             ]
         );
-        assert_eq!(results(true)[1], (json!("sources.add"), named));
-        assert!(matches!(
-            page(false, Some("result_json")),
-            Err(InspectTableError::Forbidden(_))
-        ));
-        assert!(page(true, Some("result_json")).is_ok());
+        assert!(
+            results(true)
+                .iter()
+                .all(|(_, fingerprint, result)| *fingerprint && *result == named)
+        );
+        for column in ["request_fingerprint", "result_json"] {
+            assert!(matches!(
+                page(false, Some(column)),
+                Err(InspectTableError::Forbidden(_))
+            ));
+            assert!(page(true, Some(column)).is_ok(), "{column}");
+        }
     }
 
     #[test]
