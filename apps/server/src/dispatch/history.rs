@@ -13,7 +13,9 @@ use ritornel_contract::{
     RecentPlays, RecordingHistory, RecordingHistoryParams, RpcError, SetTimeZonesParams,
     TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail, TrackGetParams, TrackLove,
 };
-use ritornel_engine::{Command, Id, LibraryStore, PlayRow, Today, WriteRequest, ZonePeriodRow};
+use ritornel_engine::{
+    Command, Id, LibraryStore, PlayRow, Today, WriteRequest, ZonePeriodRow, unsigned,
+};
 use ritornel_playback::{SystemTimekeeper, Timekeeper, undelivered_listens};
 
 use super::playback::{refused, signed};
@@ -22,10 +24,6 @@ use crate::session::Session;
 
 /// The most plays one call returns.
 const MAX_PLAYS: u32 = 500;
-
-fn unsigned(number: i64) -> u64 {
-    u64::try_from(number).unwrap_or(0)
-}
 
 /// A local date as `YYYY-MM-DD`.
 fn date(yyyymmdd: i64) -> String {

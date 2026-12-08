@@ -71,7 +71,7 @@ An object is named by an `ObjectKey`: an `ObjectPath` under the storage root, or
 
 ### The folder
 
-`sync::FolderDriver` is a plain directory, on a server's own disk or a removable volume. `sync::check_folder` refuses one that is, holds or lies inside one of the library's folders, the data directory or another target's folder, by its real path and by what the system says each folder is, and one whose marker names a target that is bound elsewhere. Where a folder is on this machine is in `server.db` (`root` with `kind = 'sync'`). `sync::find_folder` finds a removable one wherever its volume is mounted, by the volume's serial, size and partition and by its marker, reading that marker through the volume's root and no link, and `sync::root_here` says whether an always-present one is where it was.
+`sync::FolderDriver` is a plain directory, on a server's own disk or a removable volume. `sync::check_folder` refuses one that is, holds or lies inside one of the library's folders, the data directory or another target's folder, by its real path and by what the system says each folder is, and one whose marker names a target that is bound elsewhere. Where a folder is on this machine is in `server.db` (`root` with `kind = 'sync'`). `sync::find_folder` finds a removable one wherever its volume is mounted, by the volume's serial, size and partition and by its marker, reading that marker through the volume's root and no link.
 
 ### Rockbox
 

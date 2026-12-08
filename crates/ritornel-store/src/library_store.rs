@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1252,38 +1252,6 @@ impl LibraryStore {
                 );
             }
             Ok(written)
-        })
-    }
-
-    /// Runs `work` as a write would, on the writer thread in one
-    /// transaction with the next revision, and always rolls it back:
-    /// nothing is kept, no revision is used up, and no one is told. A
-    /// preview made so is what the write would do.
-    pub fn rehearse<F, T>(&self, work: F) -> Result<T, Error>
-    where
-        F: FnOnce(&Write<'_>) -> Result<T, Error> + Send + 'static,
-        T: Send + 'static,
-    {
-        let (clock, entropy, hub) = (Arc::clone(&self.clock), Arc::clone(&self.entropy), self.hub);
-        self.writer.call(move |connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (rev, _, _) = take_revision(&transaction, hub)?;
-            let result = {
-                let write = Write {
-                    connection: &transaction,
-                    rev,
-                    now_ms: clock.now_ms(),
-                    entropy: &*entropy,
-                    touched: Cell::new(InvalidationSet::NONE),
-                    catalog_changed: Cell::new(false),
-                    projected_catalog_changed: Cell::new(false),
-                    history_input_changed: Cell::new(false),
-                };
-                work(&write)
-            };
-            transaction.rollback()?;
-            result
         })
     }
 
@@ -3065,17 +3033,6 @@ mod tests {
                 .unwrap();
             assert_eq!(plain.revision, 2);
             assert_eq!(plain.touched, InvalidationSet::RATINGS);
-            assert_eq!(history_rev(), 0);
-            assert!(hook_revs.lock().unwrap().is_empty());
-
-            // A rehearsed write rolls back and does not advance persisted `history_input_revision`.
-            let rehearsed = store
-                .rehearse(|write| {
-                    write.history_input_changed.set(true);
-                    Ok(write.rev())
-                })
-                .unwrap();
-            assert_eq!(rehearsed, 3);
             assert_eq!(history_rev(), 0);
             assert!(hook_revs.lock().unwrap().is_empty());
 

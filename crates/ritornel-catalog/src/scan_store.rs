@@ -115,20 +115,9 @@ fn source(row: &rusqlite::Row<'_>, hub: Id) -> rusqlite::Result<Source> {
 /// The bytes a hash of `len` bytes, written as hex, stands for. Anything
 /// but exactly `2 * len` hex digits is not a hash this program wrote.
 fn unhex(text: &str, len: usize) -> Result<Vec<u8>, Error> {
-    let malformed = Error::Corrupt("a hash that is not hex of its length");
-    if text.len() != 2 * len {
-        return Err(malformed);
-    }
-    text.as_bytes()
-        .chunks(2)
-        .map(|pair| {
-            std::str::from_utf8(pair)
-                .ok()
-                .filter(|pair| pair.bytes().all(|digit| digit.is_ascii_hexdigit()))
-                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-        })
-        .collect::<Option<Vec<u8>>>()
-        .ok_or(malformed)
+    ritornel_contract::hex::decode(text)
+        .filter(|bytes| bytes.len() == len)
+        .ok_or(Error::Corrupt("a hash that is not hex of its length"))
 }
 
 /// The length of an audio hash and a picture's, in bytes: BLAKE3's.

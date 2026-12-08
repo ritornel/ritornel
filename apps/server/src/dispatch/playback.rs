@@ -25,7 +25,7 @@ use ritornel_contract::{
     SongRow, SortKey, Source, SourceItems, SourcesItemsParams, TrackId, TrackLocateTarget,
     TrackSummary, TracksLocateParams,
 };
-use ritornel_engine::{Command, Fingerprint, LibraryStore, MAX_PAGE_ROWS, ServerStore};
+use ritornel_engine::{Command, Fingerprint, LibraryStore, MAX_PAGE_ROWS, ServerStore, unsigned};
 use ritornel_playback::{
     self as engine, AddTracks, Catalog, Direction, Done, Fetch, Order, Place, PlayTracks, Player,
     PlayerEvent, PlayerState, Request, Settings, Status, TrackDisplay, folder_tracks,
@@ -63,10 +63,6 @@ pub(super) const PLAYBACK_QUERY_SESSION_CLOSED_REASON: &str = "query_session_clo
 
 /// The most queue entries one `queue.window` returns.
 const MAX_WINDOW: u32 = 500;
-
-fn unsigned(number: i64) -> u64 {
-    u64::try_from(number).unwrap_or(0)
-}
 
 pub(super) fn signed(number: u64) -> i64 {
     i64::try_from(number).unwrap_or(i64::MAX)

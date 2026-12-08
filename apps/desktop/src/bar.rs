@@ -29,6 +29,7 @@ use crate::settings::words::{Clock, Style, when};
 use crate::speaker::Speaker;
 use crate::theme::{self, Status};
 use crate::wall::PLAYER_BAR;
+use crate::words::clock;
 
 /// The least each side of the bar keeps: the song playing at its left, and
 /// at its right the speaker, Up next and Lean back.
@@ -38,12 +39,6 @@ const SIDE: f32 = 240.;
 const TRANSPORT: f32 = 440.;
 /// Playback progress redraw cadence inside `ScrubBar`.
 const SCRUB_TICK: Duration = Duration::from_millis(250);
-
-/// Minutes and seconds, with seconds rounded.
-pub(crate) fn clock(ms: u64) -> String {
-    let seconds = (ms + 500) / 1000;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
-}
 
 pub(crate) fn tabular() -> gpui::FontFeatures {
     gpui::FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]))

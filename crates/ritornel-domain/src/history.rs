@@ -975,15 +975,20 @@ fn zone_of(
     }
 }
 
-/// When an import was: the time its source gives, in UTC, read in the zone
-/// the listener was in then. With no zone known for that date it has an
-/// instant and no local date.
-fn import_time(import: &Import, periods: &[TimeZonePeriod]) -> PlayTime {
-    let zone = assumed_zone(import.listener, import.played_at_ms, periods);
-    let local = zone.and_then(|period| local_time(import.played_at_ms, &period.zone));
+/// When an import or a stream was: the time its source gives, `at_ms` in
+/// UTC, dated from `anchor` and read in the zone the listener was in then.
+/// With no zone known for that date it has an instant and no local date.
+fn source_time(
+    listener: ListenerKey,
+    at_ms: i64,
+    anchor: TimeAnchor,
+    periods: &[TimeZonePeriod],
+) -> PlayTime {
+    let zone = assumed_zone(listener, at_ms, periods);
+    let local = zone.and_then(|period| local_time(at_ms, &period.zone));
     PlayTime {
-        event_at_ms: Some(import.played_at_ms),
-        anchor: TimeAnchor::Start,
+        event_at_ms: Some(at_ms),
+        anchor,
         clock_basis: ClockBasis::SourceUtc,
         precision_ms: Some(SOURCE_SECOND_PRECISION_MS),
         zone: zone.map(|period| period.zone.clone()),
@@ -2033,7 +2038,12 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
             recording: binding.map(|binding| binding.recording),
             appearance: binding.and_then(|binding| binding.appearance),
             source_item: import.source_item,
-            time: import_time(import, inputs.zone_periods),
+            time: source_time(
+                import.listener,
+                import.played_at_ms,
+                TimeAnchor::Start,
+                inputs.zone_periods,
+            ),
             ms_played: None,
             track_duration_ms: None,
             outcome: Outcome::Listened,
@@ -2055,34 +2065,6 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
 /// When a Spotify stream began: its end instant less the time played.
 pub fn stream_start_ms(stream: &ritornel_contract::SpotifyStream) -> i64 {
     stream.ended_at_ms.saturating_sub(stream.played_ms)
-}
-
-/// When a stream was: its end less the time played, in UTC, read in the
-/// zone the listener was in then, and marked as dated from its end, since
-/// a pause would make the start it gives late.
-fn stream_time(stream: &StreamImport, periods: &[TimeZonePeriod]) -> PlayTime {
-    let start = stream_start_ms(&stream.record);
-    let zone = assumed_zone(stream.listener, start, periods);
-    let local = zone.and_then(|period| local_time(start, &period.zone));
-    PlayTime {
-        event_at_ms: Some(start),
-        anchor: TimeAnchor::End,
-        clock_basis: ClockBasis::SourceUtc,
-        precision_ms: Some(SOURCE_SECOND_PRECISION_MS),
-        zone: zone.map(|period| period.zone.clone()),
-        zone_basis: if zone.is_some() {
-            ZoneBasis::Assumed
-        } else {
-            ZoneBasis::None
-        },
-        calendar_basis: if local.is_some() {
-            CalendarBasis::Zone
-        } else {
-            CalendarBasis::None
-        },
-        local,
-        bounds_ms: None,
-    }
 }
 
 /// The plays of Spotify's streams: one for each listen Spotify reported,
@@ -2258,7 +2240,9 @@ fn derive_streams_of(
             recording: binding.map(|binding| binding.recording),
             appearance: binding.and_then(|binding| binding.appearance),
             source_item: head.source_item,
-            time: stream_time(head, inputs.zone_periods),
+            // Its end less the time played, marked as dated from its end,
+            // since a pause would make the start it gives late.
+            time: source_time(head.listener, start, TimeAnchor::End, inputs.zone_periods),
             ms_played: Some(record.played_ms),
             track_duration_ms: None,
             outcome,

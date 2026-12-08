@@ -74,40 +74,20 @@ pub fn read_disc_reply(disc_id: &str, status: u16, body: &str) -> Result<Vec<Fac
         say("date", text(release, "date"), 0);
         say("country", text(release, "country"), 0);
         say("barcode", text(release, "barcode"), 0);
-        let credits = release
-            .get("artist-credit")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        for (ordinal, credit) in (0..).zip(credits) {
-            let artist = credit.get("artist").unwrap_or(&Value::Null);
-            say(
-                "album_artist",
-                text(credit, "name").or_else(|| text(artist, "name")),
-                ordinal,
-            );
-            say("album_artist_join", text(credit, "joinphrase"), ordinal);
-            say("mb_album_artist", text(artist, "id"), ordinal);
-        }
+        say_credits(
+            release,
+            ["album_artist", "album_artist_join", "mb_album_artist"],
+            &mut say,
+        );
         if let Some(group) = release.get("release-group") {
             say("mb_release_group", text(group, "id"), 0);
             say("release_group_title", text(group, "title"), 0);
             // The album's own credit, which an edition's may differ from.
-            let credits = group
-                .get("artist-credit")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            for (ordinal, credit) in (0..).zip(credits) {
-                let artist = credit.get("artist").unwrap_or(&Value::Null);
-                say(
-                    "group_artist",
-                    text(credit, "name").or_else(|| text(artist, "name")),
-                    ordinal,
-                );
-                say("group_artist_join", text(credit, "joinphrase"), ordinal);
-                say("mb_group_artist", text(artist, "id"), ordinal);
-            }
+            say_credits(
+                group,
+                ["group_artist", "group_artist_join", "mb_group_artist"],
+                &mut say,
+            );
             say("primary_type", text(group, "primary-type"), 0);
             say("first_release_date", text(group, "first-release-date"), 0);
             let secondary = group
@@ -152,6 +132,31 @@ pub fn read_disc_reply(disc_id: &str, status: u16, body: &str) -> Result<Vec<Fac
         }
     }
     Ok(facts)
+}
+
+/// Says each of `credited`'s artist credits as `fields`: the name it is
+/// credited under (else the artist's own), the phrase that joins it to the
+/// next, and the artist's MusicBrainz ID.
+fn say_credits(
+    credited: &Value,
+    [name, join, id]: [&'static str; 3],
+    say: &mut impl FnMut(&'static str, Option<String>, u32),
+) {
+    let credits = credited
+        .get("artist-credit")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for (ordinal, credit) in (0..).zip(credits) {
+        let artist = credit.get("artist").unwrap_or(&Value::Null);
+        say(
+            name,
+            text(credit, "name").or_else(|| text(artist, "name")),
+            ordinal,
+        );
+        say(join, text(credit, "joinphrase"), ordinal);
+        say(id, text(artist, "id"), ordinal);
+    }
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {

@@ -79,6 +79,7 @@
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use ritornel_contract::hex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 use serde_json::{Value, json};
 
@@ -171,16 +172,10 @@ fn key(bytes: Option<Vec<u8>>) -> Value {
     match bytes {
         Some(bytes) => match <[u8; 16]>::try_from(bytes.as_slice()) {
             Ok(id) => Value::String(crate::Id::from_bytes(id).to_string()),
-            Err(_) => Value::String(hex(&bytes)),
+            Err(_) => Value::String(hex::encode(&bytes)),
         },
         None => Value::Null,
     }
-}
-
-/// Bytes as lower-case hex, always: a source key is shown so whatever its
-/// length.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Unix milliseconds as UTC, to the millisecond.
@@ -352,7 +347,7 @@ fn observations(connection: &Connection, path: &Path) -> Result<u64, Error> {
         };
         let mut value = json!({
             "endpoint": key(row.get(1)?),
-            "sourceKey": hex(&row.get::<_, Vec<u8>>(2)?),
+            "sourceKey": hex::encode(&row.get::<_, Vec<u8>>(2)?),
             "kind": kind,
             "listener": key(row.get(4)?),
             "capturedAt": utc(row.get(5)?),
@@ -449,7 +444,7 @@ fn listen(connection: &Connection, text: &str) -> Result<Value, Error> {
         "endedAt": utc(Some(record.ended_at_ms)),
         "startReason": record.start_reason,
         "endReason": record.end_reason,
-        "continues": record.continues.map(|id| hex(id.as_bytes())),
+        "continues": record.continues.map(|id| hex::encode(id.as_bytes())),
         "startPositionMs": record.start_position_ms,
         "endPositionMs": record.end_position_ms,
         "maxPositionMs": record.max_position_ms,
@@ -714,7 +709,7 @@ fn correction(connection: &Connection, observation: i64) -> Result<Value, Error>
     let named = targets.query_map([observation], |row| {
         Ok(json!({
             "endpoint": key(row.get(0)?),
-            "sourceKey": hex(&row.get::<_, Vec<u8>>(1)?),
+            "sourceKey": hex::encode(&row.get::<_, Vec<u8>>(1)?),
         }))
     })?;
     put(
@@ -807,7 +802,7 @@ fn deliveries(connection: &Connection, path: &Path) -> Result<u64, Error> {
             // The listen sent, as observations.jsonl names it.
             "observation": {
                 "endpoint": key(row.get(0)?),
-                "sourceKey": hex(&row.get::<_, Vec<u8>>(1)?),
+                "sourceKey": hex::encode(&row.get::<_, Vec<u8>>(1)?),
             },
             // Where it was sent: an endpoint the manifest lists.
             "destination": key(row.get(2)?),
@@ -893,7 +888,7 @@ fn runs(connection: &Connection, path: &Path) -> Result<u64, Error> {
                 "appliedBy": key(row.get(3)?),
                 "session": key(row.get(4)?),
                 "reader": row.get::<_, String>(5)?,
-                "recordsHash": hex(&row.get::<_, Vec<u8>>(6)?),
+                "recordsHash": hex::encode(&row.get::<_, Vec<u8>>(6)?),
                 "streams": row.get::<_, i64>(7)?,
                 "newStreams": row.get::<_, i64>(8)?,
                 "createdAt": utc(row.get(9)?),
@@ -926,7 +921,7 @@ fn run_streams(connection: &Connection, path: &Path) -> Result<u64, Error> {
             &json!({
                 "run": key(row.get(0)?),
                 "endpoint": key(row.get(1)?),
-                "sourceKey": hex(&row.get::<_, Vec<u8>>(2)?),
+                "sourceKey": hex::encode(&row.get::<_, Vec<u8>>(2)?),
             }),
         )?;
         count += 1;
@@ -1044,7 +1039,7 @@ fn plays(
             row.get::<_, Option<String>>(14)?.unwrap_or_default(),
             text(key(row.get(15)?)),
             row.get::<_, Option<Vec<u8>>>(16)?
-                .map(|bytes| hex(&bytes))
+                .map(|bytes| hex::encode(&bytes))
                 .unwrap_or_default(),
             row.get::<_, Option<String>>(17)?
                 .map(|also| named_observations(&also))

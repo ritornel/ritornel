@@ -1,21 +1,20 @@
-//! What a handle says about the file it is open on: which file it is, the
-//! path it really has, and whether it is a link; the room left on a disk;
-//! and a rename written through to it.
+//! What a handle says about the file it is open on: which file it is and
+//! whether it is a link; the room left on a disk; and a rename written
+//! through to it.
 
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FileAttributeTagInfo, FileIdInfo, GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    VOLUME_NAME_DOS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileAttributeTagInfo,
+    FileIdInfo, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
 /// Which file or folder is at `path`: the serial number of its volume and
@@ -65,35 +64,6 @@ pub fn identity(file: &File) -> io::Result<Option<(u64, u128)>> {
     }
     let id = u128::from_ne_bytes(info.FileId.Identifier);
     Ok((id != 0).then_some((info.VolumeSerialNumber, id)))
-}
-
-/// The path `file` is really open at, with every link and junction on the
-/// way resolved, in the `\\?\` form.
-pub fn final_path(file: &File) -> io::Result<PathBuf> {
-    let mut buffer = vec![0u16; 512];
-    loop {
-        let capacity = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-        // SAFETY: the buffer holds `capacity` UTF-16 units.
-        let len = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle() as HANDLE,
-                buffer.as_mut_ptr(),
-                capacity,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-            )
-        } as usize;
-        if len == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Too small: `len` is what it needs, with the NUL.
-        if len > buffer.len() {
-            buffer.resize(len, 0);
-            continue;
-        }
-        buffer.truncate(len);
-        use std::os::windows::ffi::OsStringExt;
-        return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer)));
-    }
 }
 
 /// Whether `file`, opened without following it, is a link: a symbolic link,
@@ -208,6 +178,8 @@ fn move_file(from: &Path, to: &Path, how: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -230,17 +202,6 @@ mod tests {
         std::fs::rename(&first, &renamed).unwrap();
         assert_eq!(id(&renamed).unwrap(), before);
         assert!(id(&first).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_final_path_is_the_one_on_disk_whatever_it_was_opened_by() {
-        let dir = scratch("final");
-        std::fs::write(dir.join("Mixed.flac"), "x").unwrap();
-        let opened = File::open(dir.join("mixed.FLAC")).unwrap();
-        let real = final_path(&opened).unwrap();
-        assert_eq!(real.file_name().unwrap(), "Mixed.flac");
-        assert!(real.to_string_lossy().starts_with(r"\\?\"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

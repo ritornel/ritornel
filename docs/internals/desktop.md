@@ -54,18 +54,17 @@ A status's colour says whether it is fine, being done, waiting on you, or wrong 
 
 | `Role` | Looks | For |
 |---|---|---|
-| `Play` | `ink` ground, `bg` words | Starting music on a record, an artist or a playlist, and nothing else |
 | `Primary` | `acc()` ground, `theme::on_accent` words (`bg` in the dark, white in the light) | What the page is for, at most one in view |
 | `Secondary` | `fill` ground, `ink` words | Everything else, such as a blank page's button |
 | `Quiet` | `acc()` words, no ground | Opening more of the same thing, at a row's end or in a sentence |
 | `Destructive` | No ground, `fail_text` words, a `fail` edge | Taking something away |
 
-Under the pointer, `Play` lightens as a solid control does, `Secondary` takes `fill2`, and `Quiet` takes `fill`. `Primary` moves its accent 12% toward the ink (`theme::primary_hover`) and `Destructive` takes `fail` at 8% (`theme::fail_hover`), so their words stay at 4.5:1 under the pointer on every ground, which the tests in `theme.rs` check against the app's accent and several system ones. `Destructive` has no neutral ground because its red words fall to 4.1:1 on `fill` over `raised` in the dark. A blank page's button and a notice box's are `Secondary`. A device's page has the one `Primary` there is, its main button, and the one `Destructive`, Forget; its lists end in `Quiet` ones. `Play` has no caller: the banner's Play and Shuffle pills keep grounds of their own over its picture, and the Settings window's push buttons are drawn as AppKit's.
+Under the pointer, `Secondary` takes `fill2` and `Quiet` takes `fill`. `Primary` moves its accent 12% toward the ink (`theme::primary_hover`) and `Destructive` takes `fail` at 8% (`theme::fail_hover`), so their words stay at 4.5:1 under the pointer on every ground, which the tests in `theme.rs` check against the app's accent and several system ones. `Destructive` has no neutral ground because its red words fall to 4.1:1 on `fill` over `raised` in the dark. A blank page's button and a notice box's are `Secondary`. A device's page has the one `Primary` there is, its main button, and the one `Destructive`, Forget; its lists end in `Quiet` ones. The banner's Play and Shuffle pills keep grounds of their own over its picture, and the Settings window's push buttons are drawn as AppKit's.
 
 A button's other states are the builder's:
 
 - **`icon`:** An icon, 14 points, in the words' colour before the label.
-- **`busy`:** What it does is being done. The working arc stands in for the icon, or for a label with no icon, which stays laid out unseen, so the button keeps its width. The arc is `working`, but takes the words' colour on `Play` and `Primary`, whose grounds it would not show on. The button takes no click, hover or press.
+- **`busy`:** What it does is being done. The working arc stands in for the icon, or for a label with no icon, which stays laid out unseen, so the button keeps its width. The arc is `working`, but takes the words' colour on `Primary`, whose ground it would not show on. The button takes no click, hover or press.
 - **`disabled`:** It drops to `theme::DISABLED`, and takes no click, hover or press.
 - **`compact`:** 28 points tall, its label at 13, for a button in a row or a box.
 

@@ -7,7 +7,7 @@ use ritornel_contract::{
     AppliedRun, ErrorCode, ImportAction, ImportRun, ImportRuns, ImportsGetParams,
     ImportsJobStarted, ImportsRunParams, ImportsStageParams, ImportsStaged, Receipt, RpcError,
 };
-use ritornel_engine::{Command, NewJob, StoredRun};
+use ritornel_engine::{Command, NewJob, StoredRun, unsigned};
 
 use super::{Core, Stores, fingerprint};
 use crate::dispatch::calls::job_for;
@@ -36,10 +36,6 @@ fn no_library(stores: &Stores) -> Result<(), RpcError> {
 
 fn internal(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
-}
-
-fn unsigned(number: i64) -> u64 {
-    u64::try_from(number).unwrap_or(0)
 }
 
 /// A run as the contract carries it.

@@ -107,11 +107,6 @@ impl Launcher {
         &self.data_dir
     }
 
-    /// Whether a launch is under way.
-    pub fn is_launching(&self) -> bool {
-        self.launching.try_lock().is_err()
-    }
-
     /// The pid of the server this launcher started, while it holds one.
     pub fn owned_pid(&self) -> Option<u32> {
         self.live_owned().as_ref().map(Owned::pid)

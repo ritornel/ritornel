@@ -23,7 +23,7 @@ max_shipped_loc = 181000
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 56 at 5a2f7904; #502 takes this to 0.
-max_lint_exemptions = 56
+max_lint_exemptions = 54
 # Legacy debt measured at 9512aca7. Positional SQLite reads outside
 # ritornel-store and lock-poison recovery in all shipped crates.
 max_unmigrated_clippy_crates = 9
