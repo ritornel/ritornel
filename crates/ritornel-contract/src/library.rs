@@ -164,18 +164,17 @@ pub struct ImageFolder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ImageFolders {
     /// Every picture folder, in the order they were first imported.
     pub folders: Vec<ImageFolder>,
     /// When the last import that wrote something was committed, asked for
     /// or started on its own, as Unix milliseconds. Left out before any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub last_import_at_ms: Option<i64>,
     /// What that import answered, while the library keeps its receipt. One
     /// started on its own has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub last_import: Option<ImagesImported>,
 }
 
@@ -344,6 +343,7 @@ pub enum JobTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Job {
     /// The job's ID.
     pub job_id: JobId,
@@ -351,7 +351,6 @@ pub struct Job {
     pub kind: String,
     /// What it works on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub target: Option<JobTarget>,
     /// Where it is in its life.
     pub state: JobState,
@@ -359,7 +358,6 @@ pub struct Job {
     pub done: u64,
     /// Items in all. It is left out while that is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub total: Option<u64>,
     /// Bytes read.
     pub bytes: u64,
@@ -369,30 +367,24 @@ pub struct Job {
     pub skipped: u64,
     /// What it is doing now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub label: Option<String>,
     /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub error: Option<String>,
     /// When it was created, as Unix milliseconds.
     pub created_at_ms: i64,
     /// When it first started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub started_at_ms: Option<i64>,
     /// When it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub finished_at_ms: Option<i64>,
     /// What a scan has found so far, and at its end what came out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub scan: Option<ScanSummary>,
     /// What a sync of an account's history has read so far, and at its end
     /// what came out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub sync: Option<crate::SyncSummary>,
 }
 

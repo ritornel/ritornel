@@ -15,11 +15,9 @@
 //!
 //! - A 64-bit integer would be a `bigint`. Every integer of the contract
 //!   fits in 53 bits, so [`config`] makes each a `number`.
-//! - A field that is left out when it is nothing says so twice: with
-//!   `skip_serializing_if` for serde and with `ts(optional)` for
-//!   TypeScript. Without the second, ts-rs lets the field be `null`, and
-//!   unless serde's `default` is there too it calls the field always
-//!   present. Neither is what is on the wire.
+//! - An `Option` that serde omits when empty needs an optional property
+//!   in TypeScript. The wire types mark it with `ts(optional)` on the field
+//!   or `ts(optional_fields)` on a container whose options all omit `None`.
 //! - A frame is written by hand in `frame.rs`, so its types and the runtime
 //!   compatibility helpers live in [`SUPPORT`] (`ts-support.ts`).
 

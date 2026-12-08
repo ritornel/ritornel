@@ -120,35 +120,30 @@ pub struct DeviceProblem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceConnection {
     /// Whether it is attached to a server that can be reached.
     pub attached: bool,
     /// The server it is on, or was last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub host_server_id: Option<ServerId>,
     /// Since when it has been attached, or away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub since_at_ms: Option<i64>,
     /// When it was ejected, where that is how it went away. Left out while
     /// attached, and when it disconnected without being ejected. Persists
     /// across hub restarts until the device is attached again; `sinceAtMs` may
     /// be absent or later after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub ejected_at_ms: Option<i64>,
     /// How it is connected, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub mode: Option<DeviceMode>,
     /// How fast its connection is, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub speed: Option<DeviceSpeed>,
     /// What keeps it from being reached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub problem: Option<DeviceProblem>,
 }
 
@@ -301,6 +296,7 @@ pub struct DeviceLastSync {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Device {
     /// The device.
     pub device_id: DeviceId,
@@ -322,19 +318,15 @@ pub struct Device {
     pub attention: DeviceAttention,
     /// What a sync would copy to it, where a plan says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub to_copy_bytes: Option<u64>,
     /// What a sync would do, where a plan says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub counts: Option<DeviceCounts>,
     /// Its last run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub last_sync: Option<DeviceLastSync>,
     /// When its plays must be read by to be sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub connect_by_at_ms: Option<i64>,
     /// Moves with anything said of the device, a run's progress included.
     pub device_revision: u64,
@@ -364,22 +356,19 @@ pub struct DeviceParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceFacts {
     /// Its model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub model: Option<String>,
     /// Its firmware.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub firmware: Option<String>,
     /// Its filesystem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub filesystem: Option<String>,
     /// Its size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub capacity_bytes: Option<u64>,
     /// How many tracks of Ritornel's are on it.
     pub tracks: u64,
@@ -388,7 +377,6 @@ pub struct DeviceFacts {
     /// Where a folder is on its own server: said by that server alone, to a
     /// session that holds `folders:manage`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub path: Option<String>,
     /// The folder Ritornel writes in, under the storage root.
     pub music_root: String,
@@ -512,12 +500,12 @@ pub struct DeviceSpace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceRoom {
     /// Its size.
     pub capacity_bytes: u64,
     /// The most an always-present folder may hold, where it is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub limit_bytes: Option<u64>,
     /// What is kept free.
     pub reserve_bytes: u64,
@@ -525,11 +513,9 @@ pub struct DeviceRoom {
     pub now: DeviceSpace,
     /// What they are after the plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub after: Option<DeviceSpace>,
     /// How far the plan is from fitting, when it does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub over_bytes: Option<u64>,
     /// Whether it was measured now.
     pub basis: DeviceBasis,
@@ -991,6 +977,7 @@ pub struct SyncRunError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct SyncRun {
     /// The run.
     pub sync_run_id: SyncRunId,
@@ -1002,11 +989,9 @@ pub struct SyncRun {
     pub steps: Vec<SyncStep>,
     /// How it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub outcome: Option<DeviceOutcome>,
     /// Why it failed, was cut off, or did not start, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub error: Option<SyncRunError>,
     /// How many actions are done.
     pub actions_done: u64,
@@ -1021,11 +1006,9 @@ pub struct SyncRun {
     pub bytes_total: u64,
     /// How fast it goes, once that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub rate_bytes_per_sec: Option<u64>,
     /// How long is left, once that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub eta_ms: Option<u64>,
     /// The rows being worked on.
     pub working: Vec<DeviceTrackRow>,
@@ -1104,6 +1087,7 @@ pub struct DevicePlayCounts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceDetail {
     /// The device as the list has it.
     #[serde(flatten)]
@@ -1114,11 +1098,9 @@ pub struct DeviceDetail {
     pub capabilities: DeviceCapabilities,
     /// What it said of itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub probe: Option<DeviceProbe>,
     /// How much room it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub room: Option<DeviceRoom>,
     /// Its settings.
     pub settings: DeviceSettings,
@@ -1131,15 +1113,12 @@ pub struct DeviceDetail {
     pub start: DeviceStart,
     /// What the next sync would do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub plan: Option<SyncPlan>,
     /// The run under way, or the last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub run: Option<SyncRun>,
     /// The plays read from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub plays: Option<DevicePlayCounts>,
 }
 
@@ -1160,12 +1139,12 @@ pub struct DeviceEncoder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceFormatOffer {
     /// The format.
     pub format: DeviceFormat,
     /// The encoder it needs, where it needs one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub encoder: Option<DeviceEncoder>,
     /// What the rules come to in it.
     pub estimated_bytes: u64,
@@ -1173,7 +1152,6 @@ pub struct DeviceFormatOffer {
     pub fits: bool,
     /// How far they are from fitting, when they do not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub over_bytes: Option<u64>,
     /// How long a sync in it takes.
     pub estimated_ms: u64,
@@ -1351,16 +1329,15 @@ pub enum DeviceChoice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceConflictSide {
     /// Its size.
     pub bytes: u64,
     /// Its format, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub format: Option<Format>,
     /// When it was last changed, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub at_ms: Option<i64>,
 }
 
@@ -1368,10 +1345,10 @@ pub struct DeviceConflictSide {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceConflict {
     /// The library's, where it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub library: Option<DeviceConflictSide>,
     /// The device's.
     pub device: DeviceConflictSide,
@@ -1380,7 +1357,6 @@ pub struct DeviceConflict {
     pub signature: String,
     /// The choice made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub choice: Option<DeviceChoice>,
 }
 
@@ -1512,26 +1488,23 @@ pub enum DeviceGroupBy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct SyncActionsParams {
     /// The device.
     pub device_id: DeviceId,
     /// The plan whose actions are read. One that is no longer the plan is
     /// refused as `plan_stale`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub plan_revision: Option<u64>,
     /// The run whose actions are read. One whose rows a later run has
     /// replaced is `not_found` with the reason `actions_expired`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub sync_run_id: Option<SyncRunId>,
     /// Only actions of this kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub kind: Option<SyncActionKind>,
     /// Only actions in this state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub state: Option<SyncActionState>,
     /// Leave out actions whose state is `done`. Combines with `state` by
     /// intersection (`state: "done"` with `excludeDone: true` yields no rows).
@@ -1545,15 +1518,12 @@ pub struct SyncActionsParams {
     pub exclude_done: bool,
     /// Only actions for this rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub sync_rule_id: Option<SyncRuleId>,
     /// What they are grouped by. Left out, each row is a track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub group_by: Option<DeviceGroupBy>,
     /// The group whose rows are read. Left out, the outermost are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub parent_key: Option<String>,
     /// The index of the first row.
     pub offset: u64,
@@ -1589,14 +1559,13 @@ pub struct SyncActions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DevicePendingChange {
     /// What it does, where every pending action in the row does the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub kind: Option<SyncActionKind>,
     /// Why, where every pending action in the row is for the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub reason: Option<SyncActionReason>,
     /// How many tracks have a pending action.
     pub tracks: u64,
@@ -1697,6 +1666,7 @@ pub enum DeviceMusicRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceMusicParams {
     /// The device.
     pub device_id: DeviceId,
@@ -1704,12 +1674,10 @@ pub struct DeviceMusicParams {
     /// `rule`, each track is placed in the first current rule that claims
     /// it, or in a group of its own when no current rule does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub group_by: Option<DeviceGroupBy>,
     /// The group whose track rows are read. Left out, the outermost rows are.
     /// Expanding a group always returns its tracks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub parent_key: Option<String>,
     /// The index of the first row.
     pub offset: u64,
@@ -1781,38 +1749,31 @@ pub struct DeviceUnmanaged {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DevicePlay {
     /// The track, where it matched one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub track_id: Option<TrackId>,
     /// The track's title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// The track's artist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub artist: Option<String>,
     /// The path the device logged, where it matched no track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub path: Option<String>,
     /// The cover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub image_id: Option<ImageId>,
     /// When it began, worked out from its end, where that can be trusted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub at_ms: Option<i64>,
     /// Earliest instant the play could have happened, where it is undated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub not_before_at_ms: Option<i64>,
     /// Latest instant the play could have happened, where it is undated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub not_after_at_ms: Option<i64>,
     /// What became of sending it.
     pub delivery: DeviceDelivery,
@@ -1838,6 +1799,7 @@ pub struct DevicePlays {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct SetDeviceParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -1845,7 +1807,6 @@ pub struct SetDeviceParams {
     pub device_id: DeviceId,
     /// Its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub name: Option<String>,
     /// Its picture, or `null` for the default.
     #[serde(default, skip_serializing_if = "Patch::is_omit")]
@@ -1853,7 +1814,6 @@ pub struct SetDeviceParams {
     pub icon_key: Patch<String>,
     /// Whether it is not wanted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub ignored: Option<bool>,
     /// What it holds: the whole list, in order.
     #[serde(
@@ -1861,21 +1821,17 @@ pub struct SetDeviceParams {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "strict_rules_opt"
     )]
-    #[cfg_attr(test, ts(optional))]
     pub rules: Option<Vec<SyncRuleSpec>>,
     /// Optimistic concurrency guard for `rules`: if given and `rules` is also
     /// given, the server refuses with `conflict` (`details.currentRevision`)
     /// when the device's `rulesRevision` moved since the client read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub expected_rules_revision: Option<u64>,
     /// Its format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub format: Option<DeviceFormat>,
     /// What a folder is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub folder_purpose: Option<DevicePurpose>,
     /// The longest side of an embedded picture, or `null` for none.
     #[serde(default, skip_serializing_if = "Patch::is_omit")]
@@ -1883,7 +1839,6 @@ pub struct SetDeviceParams {
     pub cover_px: Patch<u32>,
     /// Whether an MP3 also ends in an ID3v1 tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub id3v1: Option<bool>,
     /// What is kept free, or `null` for the larger of 1% and 256 MB.
     #[serde(default, skip_serializing_if = "Patch::is_omit")]
@@ -1895,27 +1850,21 @@ pub struct SetDeviceParams {
     pub limit_bytes: Patch<u64>,
     /// What happens when what is wanted does not fit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub when_full: Option<DeviceWhenFull>,
     /// What happens when it is attached. Removable devices only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub on_connect: Option<DeviceOnConnect>,
     /// What happens when the library changes. Always-present folders only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub on_library_change: Option<DeviceOnLibraryChange>,
     /// Whether its plays are read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub read_plays: Option<bool>,
     /// Whether the plays read are scrobbled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub scrobble_plays: Option<bool>,
     /// Which clock its play log is written in. Logging devices only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub log_clock: Option<DeviceLogClock>,
     /// After how many days away it is asked for, or `null` for never.
     #[serde(default, skip_serializing_if = "Patch::is_omit")]

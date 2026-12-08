@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use syn::ext::IdentExt;
 use syn::visit::Visit;
 
 fn rust_sources() -> Vec<PathBuf> {
@@ -77,36 +78,326 @@ fn derives_serde(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// Without `ts(optional)`, ts-rs lets a field that serde leaves out be
-/// `null`, which it never is on the wire. Nothing but the source says which
-/// fields serde leaves out, so this reads the source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TsOptional {
+    Required,
+    Optional,
+    Nullable,
+}
+
+#[derive(Default)]
+struct TsAttrs {
+    optional: Option<TsOptional>,
+    type_as: Option<syn::Type>,
+    type_override: bool,
+}
+
+impl TsAttrs {
+    fn read(&mut self, meta: &syn::Meta, flag: &str) {
+        let syn::Meta::List(list) = meta else { return };
+        if !list.path.is_ident("ts") {
+            return;
+        }
+        let mut next = Self::default();
+        list.parse_nested_meta(|m| {
+            if m.path.is_ident(flag) {
+                next.optional = Some(if m.input.peek(syn::Token![=]) {
+                    match m.value()?.call(syn::Ident::parse_any)?.to_string().as_str() {
+                        "nullable" => TsOptional::Nullable,
+                        "false" => TsOptional::Required,
+                        other => panic!("unknown ts({flag} = {other})"),
+                    }
+                } else {
+                    TsOptional::Optional
+                });
+            } else if m.path.is_ident("as") {
+                next.type_as = Some(m.value()?.parse::<syn::LitStr>()?.parse()?);
+            } else {
+                next.type_override |= m.path.is_ident("type");
+                skip_meta_value(&m)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // ts-rs keeps the first type override. Across optional flags, nullable
+        // survives a later bare flag, and an explicit false resets optionality.
+        self.type_as = self.type_as.take().or(next.type_as);
+        self.type_override |= next.type_override;
+        if let Some(value) = next.optional {
+            self.optional = Some(match (self.optional, value) {
+                (Some(TsOptional::Nullable), TsOptional::Optional) => TsOptional::Nullable,
+                (_, later) => later,
+            });
+        }
+    }
+
+    fn from_attrs(attrs: &[syn::Attribute], flag: &str) -> Self {
+        let mut ts = Self::default();
+        for attr in attrs {
+            if attr.path().is_ident("cfg_attr") {
+                let args = attr
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .unwrap();
+                let mut args = args.iter();
+                if args.next().is_some_and(|m| m.path().is_ident("test")) {
+                    for meta in args {
+                        ts.read(meta, flag);
+                    }
+                }
+            } else {
+                ts.read(&attr.meta, flag);
+            }
+        }
+        ts
+    }
+}
+
+const MIXED_OPTIONS: [&str; 5] = [
+    "DeviceSettings", // Unset limits are serialized as null.
+    // Both row kinds preserve null display metadata for actions and music.
+    "DeviceTrackRow",
+    "DeviceGroupRow",
+    "DeviceMusicTrackRow",
+    "DeviceMusicGroupRow",
+];
+// The handoff load request accepts an explicit null snapshot.
+const NULLABLE_INPUT: &str = "LinkHandoffParams::Load.snapshot";
+
+#[derive(Default)]
+struct OptionalFieldsAudit {
+    errors: Vec<String>,
+    mixed: BTreeSet<String>,
+}
+
+impl OptionalFieldsAudit {
+    fn check(&mut self, owner: &str, fields: &syn::Fields, container: TsOptional) {
+        let mut omitted = false;
+        let mut nullable = false;
+        for (index, field) in fields.iter().enumerate() {
+            if is_cfg_test(&field.attrs) {
+                continue;
+            }
+            let option = wrapped_inner(&field.ty, "Option").is_some();
+            let (default, skip) = serde_default_and_skip(&field.attrs);
+            let skips_none = skip.as_deref() == Some("Option::is_none");
+            omitted |= option && skips_none;
+            nullable |= option && !skips_none;
+
+            let ts = TsAttrs::from_attrs(&field.attrs, "optional");
+            let ty = match &ts.type_as {
+                None | Some(syn::Type::Infer(_)) => &field.ty,
+                Some(ty) => ty,
+            };
+            let inherited = if !ts.type_override && wrapped_inner(ty, "Option").is_some() {
+                container
+            } else {
+                TsOptional::Required
+            };
+            let optional = ts.optional.unwrap_or(inherited);
+            let name = field
+                .ident
+                .as_ref()
+                .map_or_else(|| index.to_string(), ToString::to_string);
+            let path = format!("{owner}.{name}");
+            let error = if container != TsOptional::Required && option && !skips_none {
+                "optional_fields requires skip_serializing_if = \"Option::is_none\""
+            } else if skip.is_some() && optional == TsOptional::Required {
+                "skipped field must be optional in TypeScript"
+            } else if skips_none && optional == TsOptional::Nullable && path != NULLABLE_INPUT {
+                "omitted Option must drop null from its TypeScript type"
+            } else if option && skip.is_none() && optional != TsOptional::Required {
+                "always-present Option must be required in TypeScript"
+            } else if !option && optional != TsOptional::Required && !default && skip.is_none() {
+                "optional TypeScript field needs a serde default or skip_serializing_if"
+            } else {
+                continue;
+            };
+            self.errors.push(format!("{path}: {error}"));
+        }
+        if omitted && nullable {
+            self.mixed.insert(owner.to_owned());
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for OptionalFieldsAudit {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !is_cfg_test(&item.attrs) {
+            syn::visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        if is_cfg_test(&item.attrs) {
+            return;
+        }
+        let optional = TsAttrs::from_attrs(&item.attrs, "optional_fields")
+            .optional
+            .unwrap_or(TsOptional::Required);
+        self.check(&item.ident.to_string(), &item.fields, optional);
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        if is_cfg_test(&item.attrs) {
+            return;
+        }
+        let optional = TsAttrs::from_attrs(&item.attrs, "optional_fields")
+            .optional
+            .unwrap_or(TsOptional::Required);
+        for variant in &item.variants {
+            if is_cfg_test(&variant.attrs) {
+                continue;
+            }
+            let owner = format!("{}::{}", item.ident, variant.ident);
+            let optional = TsAttrs::from_attrs(&variant.attrs, "optional_fields")
+                .optional
+                .unwrap_or(optional);
+            self.check(&owner, &variant.fields, optional);
+        }
+    }
+}
+
 #[test]
-fn a_field_serde_leaves_out_is_marked_optional_for_typescript() {
-    let mut skipped = 0;
+fn omitted_wire_fields_are_optional_in_typescript() {
+    let mut audit = OptionalFieldsAudit::default();
     for path in rust_sources() {
-        // `local.rs` defines local discovery files (`server.json`, `preparing.json`),
-        // and `src/tests/` holds test fixtures rather than exported wire types.
+        // Local discovery files and test fixtures are outside the wire contract.
         if path.file_name().is_some_and(|name| name == "local.rs")
             || path.components().any(|c| c.as_os_str() == "tests")
         {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        let mut lines = text.lines().map(str::trim);
-        while let Some(line) = lines.next() {
-            if line.starts_with("#[serde(") && line.contains("skip_serializing_if") {
-                skipped += 1;
-                assert_eq!(
-                    lines.next(),
-                    Some("#[cfg_attr(test, ts(optional))]"),
-                    "in {}, the line after `{line}`",
-                    path.display()
-                );
-            }
-        }
+        audit.visit_file(&syn::parse_file(&text).unwrap());
     }
-    // `FreeDisk::data_bytes`, at least: the test is reading the source.
-    assert!(skipped >= 1);
+    assert!(audit.errors.is_empty(), "{}", audit.errors.join("\n"));
+    assert_eq!(audit.mixed, MIXED_OPTIONS.map(str::to_owned).into());
+}
+
+#[test]
+fn optional_fields_rejects_always_present_options() {
+    let errors = optional_field_errors(syn::parse_quote! {
+        #[cfg_attr(test, ts(optional_fields))]
+        struct Row { title: Option<String> }
+
+        #[cfg_attr(test, ts(optional_fields))]
+        enum Event { Update { name: Option<String> } }
+
+        enum Reply {
+            #[cfg_attr(test, ts(optional_fields))]
+            Found { key: std::option::Option<u64> },
+            Missing { key: Option<u64> },
+        }
+    });
+    let reason = "optional_fields requires skip_serializing_if = \"Option::is_none\"";
+    assert_eq!(
+        errors,
+        ["Row.title", "Event::Update.name", "Reply::Found.key"].map(|f| format!("{f}: {reason}"))
+    );
+}
+
+fn optional_field_errors(file: syn::File) -> Vec<String> {
+    let mut audit = OptionalFieldsAudit::default();
+    audit.visit_file(&file);
+    audit.errors
+}
+
+#[test]
+fn field_type_overrides_change_optional_fields_inheritance() {
+    let errors = optional_field_errors(syn::parse_quote! {
+        #[ts(optional_fields)]
+        struct Row {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(type = "number")]
+            count: Option<u32>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[ts(type = "string", optional)]
+            name: Option<String>,
+
+            #[ts(as = "std::option::Option<bool>")]
+            flag: bool,
+            #[serde(default)]
+            #[ts(as = "Option<u64>")]
+            offset: u64,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            #[ts(as = "Option<bool>")]
+            fixed: bool,
+        }
+    });
+    assert_eq!(
+        errors,
+        [
+            "Row.count: skipped field must be optional in TypeScript",
+            "Row.flag: optional TypeScript field needs a serde default or skip_serializing_if",
+        ]
+    );
+}
+
+#[test]
+fn repeated_ts_attributes_merge_in_source_order() {
+    let errors = optional_field_errors(syn::parse_quote! {
+        struct Row {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[ts(optional)]
+            #[cfg_attr(test, ts(optional = false))]
+            disabled: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(test, ts(optional), ts(optional = nullable))]
+            nullable_last: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[ts(optional = nullable)]
+            #[ts(optional)]
+            nullable_first: Option<String>,
+        }
+    });
+    assert_eq!(
+        errors,
+        [
+            "Row.disabled: skipped field must be optional in TypeScript",
+            "Row.nullable_last: omitted Option must drop null from its TypeScript type",
+            "Row.nullable_first: omitted Option must drop null from its TypeScript type",
+        ]
+    );
+}
+
+#[test]
+fn field_presence_matches_serde_across_variant_overrides() {
+    let errors = optional_field_errors(syn::parse_quote! {
+        #[ts(optional_fields = nullable)]
+        enum Event {
+            Set {
+                #[serde(skip_serializing_if = "Option::is_none")]
+                name: Option<String>,
+                #[ts(optional = false)]
+                plain: Option<String>,
+            },
+            #[ts(optional_fields = false)]
+            Other {
+                plain: Option<String>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                skipped: Option<String>,
+                #[ts(optional)]
+                required: Option<String>,
+            },
+        }
+        #[cfg(test)]
+        mod fixtures {
+            struct Row { #[ts(optional)] value: Option<String> }
+        }
+        #[cfg(test)]
+        struct Fixture { #[ts(optional)] value: Option<String> }
+    });
+    assert_eq!(
+        errors,
+        [
+            "Event::Set.name: omitted Option must drop null from its TypeScript type",
+            "Event::Set.plain: optional_fields requires skip_serializing_if = \"Option::is_none\"",
+            "Event::Other.skipped: skipped field must be optional in TypeScript",
+            "Event::Other.required: always-present Option must be required in TypeScript",
+        ]
+    );
 }
 
 #[derive(Default)]
@@ -145,9 +436,9 @@ fn serde_has_flatten(attrs: &[syn::Attribute]) -> bool {
     found
 }
 
-fn serde_field_has_default_and_skip_omit(attrs: &[syn::Attribute]) -> bool {
+fn serde_default_and_skip(attrs: &[syn::Attribute]) -> (bool, Option<String>) {
     let mut has_default = false;
-    let mut has_skip = false;
+    let mut skip = None;
     for attr in attrs {
         if !attr.path().is_ident("serde") {
             continue;
@@ -158,9 +449,7 @@ fn serde_field_has_default_and_skip_omit(attrs: &[syn::Attribute]) -> bool {
                 skip_meta_value(&meta)?;
             } else if meta.path.is_ident("skip_serializing_if") {
                 let value: syn::LitStr = meta.value()?.parse()?;
-                if value.value() == "Patch::is_omit" {
-                    has_skip = true;
-                }
+                skip = Some(value.value());
             } else {
                 skip_meta_value(&meta)?;
             }
@@ -168,7 +457,7 @@ fn serde_field_has_default_and_skip_omit(attrs: &[syn::Attribute]) -> bool {
         })
         .unwrap();
     }
-    has_default && has_skip
+    (has_default, skip)
 }
 
 #[derive(Default)]
@@ -322,7 +611,8 @@ impl PatchAndSecretAudit {
                 let wire = to_camel_case(&name);
                 self.patch_paths
                     .insert(format!("/$defs/toServer/$defs/{owner}/properties/{wire}"));
-                if !serde_field_has_default_and_skip_omit(&field.attrs) {
+                let (default, skip) = serde_default_and_skip(&field.attrs);
+                if !default || skip.as_deref() != Some("Patch::is_omit") {
                     self.bad_patch_attrs.push(format!("{owner}::{name}"));
                 }
             }

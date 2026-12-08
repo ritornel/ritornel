@@ -20,6 +20,7 @@ use crate::{CommandId, LibraryId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Receipt {
     /// The command's ID, as it was sent.
     pub command_id: CommandId,
@@ -28,18 +29,15 @@ pub struct Receipt {
     /// The library revision the command was committed at. It is left out
     /// for a command that changes no library.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub library_revision: Option<u64>,
     /// The catalog revision the command's change is projected at, for a
     /// command that changes what the catalog shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub catalog_revision: Option<u64>,
     /// Whether the catalog shows the change yet, for a command that changes
     /// what it shows: `false` when the decision is kept but its projection
     /// is still to come.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub projected: Option<bool>,
 }
 

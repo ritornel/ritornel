@@ -406,22 +406,20 @@ impl Filter {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Query {
     /// A substring that the row's title, artist or album must contain,
     /// ignoring case and accents. A query of one or two characters matches
     /// the start of a word instead, since nearly every row contains a
     /// letter or two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub text: Option<String>,
     /// A condition every row must satisfy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub filter: Option<Filter>,
     /// The order. At most one key in this version: each key carries its
     /// own tiebreak. Left out, a list takes its kind's first order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub sort: Option<Vec<Sort>>,
 }
 
@@ -429,10 +427,10 @@ pub struct Query {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ListParams {
     /// A substring that the row's title, artist or album must contain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub text: Option<String>,
     /// A condition every row must satisfy.
     #[serde(
@@ -440,11 +438,9 @@ pub struct ListParams {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "strict_filter_opt"
     )]
-    #[cfg_attr(test, ts(optional))]
     pub filter: Option<Filter>,
     /// The order. Left out, the collection takes its default order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub sort: Option<SortKey>,
     /// The index of the first item to return.
     #[serde(default)]
@@ -452,16 +448,13 @@ pub struct ListParams {
     pub offset: u64,
     /// Maximum number of items to return, at most `limits.maxPageRows`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub limit: Option<u64>,
     /// Whether to include section jump indices in the response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub include_sections: Option<bool>,
     /// Optional reference clock timestamp (Unix milliseconds) for relative-time
     /// predicates so multi-page reads evaluate one instant across pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub as_of_at_ms: Option<i64>,
 }
 
@@ -534,10 +527,10 @@ pub enum ArtistLocateTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ArtistsLocateParams {
     /// A substring matching the list query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub text: Option<String>,
     /// Filter matching the list query.
     #[serde(
@@ -545,16 +538,13 @@ pub struct ArtistsLocateParams {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "strict_filter_opt"
     )]
-    #[cfg_attr(test, ts(optional))]
     pub filter: Option<Filter>,
     /// Sort order matching the list query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub sort: Option<SortKey>,
     /// Optional reference clock timestamp (Unix milliseconds) for relative-time
     /// predicates so a `.locate` after paginated reads uses the same instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub as_of_at_ms: Option<i64>,
     /// What to locate.
     pub target: ArtistLocateTarget,
@@ -588,10 +578,10 @@ pub enum AlbumLocateTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AlbumsLocateParams {
     /// A substring matching the list query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub text: Option<String>,
     /// Filter matching the list query.
     #[serde(
@@ -599,16 +589,13 @@ pub struct AlbumsLocateParams {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "strict_filter_opt"
     )]
-    #[cfg_attr(test, ts(optional))]
     pub filter: Option<Filter>,
     /// Sort order matching the list query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub sort: Option<SortKey>,
     /// Optional reference clock timestamp (Unix milliseconds) for relative-time
     /// predicates so a `.locate` after paginated reads uses the same instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub as_of_at_ms: Option<i64>,
     /// What to locate.
     pub target: AlbumLocateTarget,
@@ -641,10 +628,10 @@ pub enum TrackLocateTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct TracksLocateParams {
     /// A substring matching the list query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub text: Option<String>,
     /// Filter matching the list query.
     #[serde(
@@ -652,16 +639,13 @@ pub struct TracksLocateParams {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "strict_filter_opt"
     )]
-    #[cfg_attr(test, ts(optional))]
     pub filter: Option<Filter>,
     /// Sort order matching the list query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub sort: Option<SortKey>,
     /// Optional reference clock timestamp (Unix milliseconds) for relative-time
     /// predicates so a `.locate` after paginated reads uses the same instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub as_of_at_ms: Option<i64>,
     /// What to locate.
     pub target: TrackLocateTarget,
