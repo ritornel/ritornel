@@ -12,7 +12,7 @@ By default, the listener tries `127.0.0.1:4747` and falls back to an OS-assigned
 
 `ritornelctl` never launches a server. `ritornelctl server stop` stops a local server of any contract version via `SIGTERM` (`/bin/kill` on Unix) or polite `taskkill /PID` (Windows) and waits up to 15 seconds for `server.lock` to clear (`ritornelctl stop` stops playback only).
 
-An embedded host (such as iOS) passes channels from `Server::connect_in_memory(role)` to `ritornel_client::Client::over_memory` on a Tokio runtime, sharing the same dispatcher, permissions, and session bounds as WebSocket clients, and reads JPEG covers via `Server::cover(art_id, size)`. The server still binds its configured listener at startup. Feature gating (`portable-sync`, `mtp`, `extra-image-formats`, `audio-output`, `upnp`, `lastfm`, `musicbrainz`) controls optional subsystems; a satellite without `portable-sync` still forwards device calls to its hub.
+An embedded host (such as iOS) passes channels from `Server::connect_in_memory(role)` to `ritornel_client::Client::over_memory` on a Tokio runtime, sharing the same dispatcher, permissions, and session bounds as WebSocket clients, and reads JPEG covers via `Server::cover(art, size)`. The server still binds its configured listener at startup. Feature gating (`audio-output`, `media-session`, `transcode`, `portable-sync`, `mtp`, `extra-image-formats`, `upnp`, `lastfm`, `musicbrainz`) controls optional subsystems; a satellite without `portable-sync` still forwards device calls to its hub.
 
 ### Owned and detached launches
 
@@ -201,7 +201,7 @@ Logs (`apps/server/src/logs.rs`) write daily-rotated JSON lines (`server.YYYY-MM
 
 ## Build identity
 
-`ritornel-server`, `ritornelctl`, and `ritornel-gpui` run `crates/ritornel-build` from their build scripts to emit `RITORNEL_VERSION_DISPLAY`, `RITORNEL_VERSION_COMMIT`, and `RITORNEL_VERSION_DIRTY`. Clean release tags matching the package version format as `0.1.0`; development builds format as `0.1.0+dev.<distance>.<8-hex>[.dirty]` (omitting distance when unreachable or ambiguous). Sandboxed builds override Git discovery via `RITORNEL_BUILD_COMMIT`, `RITORNEL_BUILD_TAG`, `RITORNEL_BUILD_DISTANCE`, and `RITORNEL_BUILD_DIRTY`. `mise run build-version` verifies workspace/desktop package version parity and exact `v*` tags.
+`ritornel-server`, `ritornelctl`, and `ritornel-gpui` run `crates/ritornel-build` from their build scripts to emit `RITORNEL_VERSION_DISPLAY`, `RITORNEL_VERSION_COMMIT`, and `RITORNEL_VERSION_DIRTY`. Clean release tags matching the package version format as `0.2.0`; development builds format as `0.2.0+dev.<distance>.<8-hex>[.dirty]` (omitting distance when unreachable or ambiguous). Sandboxed builds override Git discovery via `RITORNEL_BUILD_COMMIT`, `RITORNEL_BUILD_TAG`, `RITORNEL_BUILD_DISTANCE`, and `RITORNEL_BUILD_DIRTY`. `mise run build-version` verifies workspace/desktop package version parity and exact `v*` tags.
 
 ## Workspace and tooling
 

@@ -75,4 +75,19 @@ patterns = [
     "apps/server/src/playback.rs",
     "apps/server/tests/integration/external_players.rs",
     "apps/server/tests/integration/external_players/**",
+    # Catalog projection, request dispatch and record writes, server and
+    # library startup, the data directory, the satellite uplink, and the
+    # media session that sends Now Playing to the system.
+    "crates/ritornel-domain/**",
+    "apps/server/src/dispatch.rs",
+    "apps/server/src/dispatch/record.rs",
+    "apps/server/src/server.rs",
+    "apps/server/src/library.rs",
+    "apps/server/src/data_dir.rs",
+    "apps/server/src/uplink.rs",
+    "apps/server/src/media_session.rs",
+    "apps/server/src/platform/linux_mpris.rs",
+    "apps/server/src/platform/mac_now_playing.rs",
+    "apps/server/src/platform/windows_media.rs",
+    "crates/ritornel-windows/src/media.rs",
 ]
