@@ -2219,7 +2219,9 @@ mod tests {
             competed_tx.send(result).unwrap();
         }));
         let kept = keep_session(&store, &library, &approved("someone"), None, this);
-        let competed = competed.recv().unwrap();
+        let competed = competed
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the account's write never committed, or its hook never kept the receipt");
         assert!(competed.is_ok(), "{competed:?}");
         // This call is refused, and keeps neither a session nor a receipt:
         // the account it wrote is left signed out.

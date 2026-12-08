@@ -227,8 +227,7 @@ pub struct NewTarget {
     pub name: String,
     /// Its format.
     pub format: DeviceFormat,
-    /// What a folder is for. Only a purpose other than the one kept brings
-    /// its format and picture size, where those are not given too.
+    /// What a folder is for.
     pub purpose: Option<DevicePurpose>,
     /// The longest side of an embedded picture.
     pub cover_px: Option<u32>,
@@ -257,7 +256,8 @@ pub struct TargetChanges {
     pub expected_rules_revision: Option<u64>,
     /// Its format.
     pub format: Option<DeviceFormat>,
-    /// What a folder is for.
+    /// What a folder is for. Only a purpose other than the one kept brings
+    /// its format and picture size, where those are not given too.
     pub purpose: Option<DevicePurpose>,
     /// The longest side of an embedded picture.
     pub cover_px: Option<Option<u32>>,
@@ -1000,15 +1000,15 @@ impl LibraryStore {
             let mut format = changes.format;
             let mut cover_px = changes.cover_px;
             if let Some(purpose) = changes.purpose {
-                let purpose = word(&purpose)?;
+                let named = word(&purpose)?;
                 let kept: Option<String> = connection.query_row(
                     "SELECT folder_purpose FROM device WHERE id = ?1",
                     [row],
                     ritornel_store::sql_row::scalar,
                 )?;
-                if kept.as_deref() != Some(purpose.as_str()) {
-                    set("folder_purpose", &purpose)?;
-                    let defaults = super::purpose_defaults(of_word(purpose)?);
+                if kept.as_deref() != Some(named.as_str()) {
+                    set("folder_purpose", &named)?;
+                    let defaults = super::purpose_defaults(purpose);
                     format.get_or_insert(defaults.format);
                     cover_px.get_or_insert(Some(defaults.cover_px));
                 }

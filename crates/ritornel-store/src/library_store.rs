@@ -1506,27 +1506,36 @@ impl Drop for CatalogWatch<'_> {
 
 /// Whether a statement would change what catalog projection writes, or the
 /// curation decisions it reads, which no [`WriteScope::NonCatalog`] write
-/// does. History keeps plays totals in `track` and `release` (`plays` and
-/// `rev`), and a file's ReplayGain in `source_item_facts`, without changing
-/// the catalog. Items history imports, such as scrobbled songs, are kept in
-/// `source_item` too, so items are not checked here.
+/// does. Two kinds of change leave the catalog as it is: history's plays
+/// totals (`plays` and `rev` of `track` and `release`), and a file's
+/// ReplayGain, kept in its `source_item_facts` (the gain columns, in a row of
+/// its own where none was read yet). Items history imports, such as
+/// scrobbled songs, are kept in `source_item` too, so items are not checked.
 fn changes_catalog(ctx: &AuthContext<'_>) -> bool {
-    let catalog = |table: &str| {
-        table == "curation_decision"
-            || (table != "source_item_facts" && is_catalog_projection_table(table))
-    };
+    let catalog = |table: &str| table == "curation_decision" || is_catalog_projection_table(table);
     ctx.database_name.is_none_or(|db| db == "main")
         && match ctx.action {
-            AuthAction::Insert { table_name } | AuthAction::Delete { table_name } => {
-                catalog(table_name)
+            AuthAction::Insert { table_name } => {
+                table_name != "source_item_facts" && catalog(table_name)
             }
+            AuthAction::Delete { table_name } => catalog(table_name),
             AuthAction::Update {
                 table_name,
                 column_name,
             } => {
                 catalog(table_name)
-                    && !(matches!(table_name, "track" | "release")
-                        && matches!(column_name, "plays" | "rev"))
+                    && !matches!(
+                        (table_name, column_name),
+                        ("track" | "release", "plays" | "rev")
+                            | (
+                                "source_item_facts",
+                                "gain_read"
+                                    | "track_gain_db"
+                                    | "track_peak"
+                                    | "album_gain_db"
+                                    | "album_peak"
+                            )
+                    )
             }
             _ => false,
         }
@@ -2298,6 +2307,10 @@ mod tests {
             (
                 4,
                 "UPDATE release SET display_title = 'Invented' WHERE id > 0",
+            ),
+            (
+                6,
+                "UPDATE source_item_facts SET claims_json = '[]' WHERE revision_id > 0",
             ),
         ] {
             let refused = store.write(setting_request(Some(command(at, "a"))), move |write| {
