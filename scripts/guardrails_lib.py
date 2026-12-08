@@ -118,22 +118,24 @@ def _manifest_members(root: pathlib.Path, manifest_path: pathlib.Path) -> set[st
     return found
 
 
+def crate_workspaces(root: pathlib.Path, use_cargo: bool = True) -> dict[str, str]:
+    """Map each crate directory to the manifest that supplies its inherited settings."""
+    root = root.resolve()
+    owners = {}
+    for manifest in ("Cargo.toml", "apps/desktop/Cargo.toml"):
+        if not (root / manifest).is_file():
+            continue
+        if use_cargo:
+            members = {pathlib.Path(m.dir).relative_to(root).as_posix() for m in workspace_members(root, manifest)}
+        else:
+            members = _manifest_members(root, root / manifest)
+        owners.update(dict.fromkeys(members, manifest))
+    return owners
+
+
 def discover_crates(root: pathlib.Path, use_cargo: bool = True) -> list[str]:
     """Return sorted repo-relative crate paths across root and apps/desktop workspaces."""
-    root = root.resolve()
-    crates: set[str] = set()
-    desktop_manifest = root / "apps" / "desktop" / "Cargo.toml"
-    if use_cargo:
-        for member in workspace_members(root):
-            crates.add(pathlib.Path(member.dir).relative_to(root).as_posix())
-        if desktop_manifest.exists():
-            for member in workspace_members(root, "apps/desktop/Cargo.toml"):
-                crates.add(pathlib.Path(member.dir).relative_to(root).as_posix())
-    else:
-        crates.update(_manifest_members(root, root / "Cargo.toml"))
-        if desktop_manifest.exists():
-            crates.update(_manifest_members(root, desktop_manifest))
-    return sorted(crates)
+    return sorted(crate_workspaces(root, use_cargo))
 
 
 def _match_char_literal(s: str, j: int) -> int | None:

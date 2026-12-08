@@ -6,6 +6,7 @@
 #   2. No Cargo.toml sets `disallowed_methods` or `disallowed_types` to `allow`.
 #   3. Every strict or newly added crate carries a clippy.toml containing every
 #      ban from clippy.template.toml plus its layer-specific bans.
+#   4. Each crate inherits or declares every lint from the root manifest.
 
 import argparse
 import pathlib
@@ -56,6 +57,14 @@ LAYER_TYPE_BANS: dict[str, set[str]] = {
 PROTECTED_CLIPPY_LINTS = ("disallowed_methods", "disallowed_types", "style", "all")
 
 
+LINT_LEVELS = ("allow", "warn", "deny", "forbid")
+UNSAFE_CODE_MINIMUM = {
+    "apps/desktop": "deny",
+    "crates/ritornel-playback-alloc-test": "deny",
+    "crates/ritornel-windows": "allow",
+}
+
+
 def extract_paths(entries: list[object]) -> set[str]:
     paths: set[str] = set()
     for item in entries:
@@ -66,21 +75,28 @@ def extract_paths(entries: list[object]) -> set[str]:
     return paths
 
 
-def check_manifest_disallowed_overrides(manifest_path: pathlib.Path, root: pathlib.Path, errors: list[str]) -> None:
-    if not manifest_path.exists():
-        return
-    data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-    for scope_name, clippy_tbl in (
-        ("lints.clippy", data.get("lints", {}).get("clippy", {})),
-        ("workspace.lints.clippy", data.get("workspace", {}).get("lints", {}).get("clippy", {})),
-    ):
-        if not isinstance(clippy_tbl, dict):
-            continue
-        for lint in PROTECTED_CLIPPY_LINTS:
-            val = clippy_tbl.get(lint)
-            if val == "allow" or (isinstance(val, dict) and val.get("level") == "allow"):
-                rel = manifest_path.relative_to(root).as_posix()
-                errors.append(f"{rel}: [{scope_name}] must not allow `{lint}`")
+def lint_level(value: str | dict | None) -> str | None:
+    return value["level"] if isinstance(value, dict) else value
+
+
+def check_crate_lints(crate: str, effective: dict, baseline: dict, errors: list[str]) -> None:
+    for tool, lints in baseline.items():
+        for name, required in lints.items():
+            minimum = lint_level(required)
+            actual = lint_level(effective.get(tool, {}).get(name))
+            if (tool, name) == ("rust", "unsafe_code") and crate in UNSAFE_CODE_MINIMUM:
+                minimum = UNSAFE_CODE_MINIMUM[crate]
+                # The Win32 bindings use rustc's default (allow).
+                if actual is None and minimum == "allow":
+                    continue
+            if actual not in LINT_LEVELS or LINT_LEVELS.index(actual) < LINT_LEVELS.index(minimum):
+                errors.append(f"{crate}/Cargo.toml: {tool}.{name} must be at least {minimum} (got {actual or 'missing'})")
+
+
+def check_disallowed_overrides(lints: dict, location: str, errors: list[str]) -> None:
+    for lint in PROTECTED_CLIPPY_LINTS:
+        if lint_level(lints.get("clippy", {}).get(lint)) == "allow":
+            errors.append(f"{location}: must not allow `{lint}`")
 
 
 def main() -> None:
@@ -109,14 +125,24 @@ def main() -> None:
             f"{dotfile.relative_to(root).as_posix()}: forbidden `.clippy.toml` dotfile shadows `clippy.toml`"
         )
 
-    check_manifest_disallowed_overrides(root / "Cargo.toml", root, errors)
+    crates = gl.crate_workspaces(root, use_cargo=not args.skip_cargo)
+    policies = {}
+    for rel in sorted(set(crates.values()) | {"Cargo.toml"}):
+        manifest = tomllib.loads((root / rel).read_text(encoding="utf-8"))
+        policies[rel] = manifest.get("workspace", {}).get("lints", {})
+        check_disallowed_overrides(policies[rel], f"{rel} [workspace.lints.clippy]", errors)
 
     checked = 0
-    crates = gl.discover_crates(root, use_cargo=not args.skip_cargo)
     for stale in sorted(gl.LEGACY_UNMIGRATED_CRATES.difference(crates)):
         errors.append(f"{stale}: remove missing crate from LEGACY_UNMIGRATED_CRATES")
-    for crate in crates:
-        check_manifest_disallowed_overrides(root / crate / "Cargo.toml", root, errors)
+    for crate, owner in sorted(crates.items()):
+        rel = f"{crate}/Cargo.toml"
+        manifest = tomllib.loads((root / rel).read_text(encoding="utf-8"))
+        effective = manifest.get("lints", {})
+        check_disallowed_overrides(effective, f"{rel} [lints.clippy]", errors)
+        if effective.get("workspace") is True:
+            effective = policies[owner]
+        check_crate_lints(crate, effective, policies["Cargo.toml"], errors)
 
         cfg_path = root / crate / "clippy.toml"
         if not cfg_path.exists():

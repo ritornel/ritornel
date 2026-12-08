@@ -28,7 +28,7 @@ The headless hub is the server built for Linux with `--no-default-features --fea
 
 A private-network hub built with the `upnp` feature (enabled by default, or opted into on headless Linux via `--features upnp`) discovers external renderers with mDNS and SSDP multicast. The browser and SOAP client use pure-Rust networking code on all platforms. A loopback-only listener leaves multicast discovery off and probes only the devices in its settings.
 
-The headless player is the server built for Linux with `--no-default-features --features audio-output`: sound through ALSA's `default` device, and no media session, Last.fm, portable sync, transcode (fresh local `transcode.run` commands return `unsupported` with reason `not_built`, and authorized cache requests with valid keys return 503), or GIF, BMP and WebP decoding. JPEG and PNG decoding remain available. It links `libasound` and libc. It is meant for a small board such as a Raspberry Pi, with `--name` saying what the speakers are called. `scripts/player-footprint.sh` reports its size and its memory at idle on the machine it runs on.
+The headless player is the server built for Linux with `--no-default-features --features audio-output`: sound through ALSA's `default` device, and no media session, Last.fm, portable sync, transcode (fresh local `transcode.run` commands return `unsupported` with reason `not_built`, and authorized cache requests with valid keys return 503), or GIF, BMP and WebP decoding. JPEG and PNG decoding remain available. It needs ALSA and the standard Linux runtime libraries. It is meant for a small board such as a Raspberry Pi, with `--name` saying what the speakers are called. `scripts/player-footprint.sh` reports its size and its memory at idle on the machine it runs on.
 
 Sound goes through `cpal` everywhere, and media keys go through `souvlaki` on macOS, `zbus` on Linux, and the `windows` crate's WinRT bindings in `ritornel-windows` on Windows.
 
@@ -130,11 +130,11 @@ What differs between systems sits in a `platform` module in each crate that need
 - The background service installs, runs with no console window at normal priority, starts the server again 10 seconds after it is killed, stops for `ritornelctl server stop`, is replaced while running, and uninstalls at once after an install with nothing left running. A real sign-out and sign-in has not been tried.
 - The media controls, driven through Windows' own session manager (`GlobalSystemMediaTransportControlsSessionManager`) on a server playing to `--output null`, show the track, its album, its cover and its length, and clear what the track before had. Play, pause, a position on the bar, and next reach the player, and the controls leave when the server stops. Hardware media keys and the flyout itself have not been tried by hand.
 
-**arm64 Linux** (the headless player in release, on GitHub's Ubuntu 24.04 arm64 runner, measured by `scripts/player-footprint.sh`):
+**arm64 Linux** (the headless player in release, on GitHub's Ubuntu 24.04 arm64 runner, measured by `scripts/player-footprint.sh` at [`a73f446d`](https://github.com/ritornel/ritornel/actions/runs/47984669677/job/147202082697)):
 
 - The engine's and the server's tests pass, the decoding ones bit for bit.
-- `ritornel-server` is 18 MiB as built and 13 MiB stripped, and links `libasound` and libc only.
-- The server holds 11 MB resident at idle with an empty data directory, 2 MB of it its own memory and the rest its mapped program.
+- `ritornel-server` measured 35.5 MiB as built and 25.4 MiB stripped. `ritornelctl` measured 11.6 MiB as built and 7.8 MiB stripped. The stripped size limits in `budgets.toml` are 27 MiB and 8 MiB, respectively.
+- With an empty data directory, the idle server held 13.6 MiB resident, including 1.8 MiB of anonymous memory.
 
 **Not yet verified on hardware:** hardware media keys or desktop media widgets, the systemd service across logout/login, real Bluetooth or HDMI output changes, headphone unplug/device loss on Windows, playback on Windows with every core busy, syncing and ejecting a real player or card on any system, the headless player on a Raspberry Pi, a USB output unplugged behind PipeWire, which the stall rule ("Audio pipeline" in `docs/internals/playback.md`) is there to catch, and a PipeWire restart while paused, which the stale-output rule there handles.
 
