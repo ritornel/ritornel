@@ -15,7 +15,6 @@ use std::sync::{Mutex, MutexGuard, atomic::AtomicBool};
 pub enum PinOwner {
     SyncBatch,
     HttpTransfer,
-    AbSession,
 }
 
 /// One run-scoped consumer can hold several files under the same id.
@@ -61,10 +60,6 @@ const SCRATCH: &str = "transfer-";
 
 /// The folder the encodes are in.
 const ENCODES: &str = "transcodes";
-
-/// The folder tagged copies were once kept in. Its index is gone, and it is
-/// removed when the cache opens, until it is.
-const RETIRED: &str = "packaged";
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Object {
@@ -154,12 +149,6 @@ impl TranscodeCache {
         ensure_directory(root)?;
         for name in ["tmp", ENCODES] {
             ensure_directory(&root.join(name))?;
-        }
-        // What is left of it holds nothing the library cannot make again,
-        // and a server that could not remove it all starts without it.
-        let retired = root.join(RETIRED);
-        if fs::symlink_metadata(&retired).is_ok_and(|found| found.is_dir()) {
-            let _ = fs::remove_dir_all(&retired);
         }
         for entry in fs::read_dir(root.join("tmp")).map_err(Error::Io)? {
             let entry = entry.map_err(Error::Io)?;

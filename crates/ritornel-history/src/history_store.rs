@@ -2772,58 +2772,6 @@ impl crate::History<'_> {
         })
     }
 
-    /// How often `listener` played each recording, and when last, in one
-    /// pass: what the Songs view and a wall read. Only plays that count
-    /// and are not excluded, dated or not, from every source. Read through
-    /// the partial index on counted plays; there is no rollup table
-    /// ("Queries" in docs/internals/history.md).
-    pub fn play_counts(&self, listener: Id) -> Result<Vec<(Id, i64, Option<i64>)>, Error> {
-        self.read(move |connection| {
-            let mut statement = connection.prepare_cached(
-                "SELECT r.public_uuid, counted.plays, counted.last FROM
-                   (SELECT recording_id, count(*) AS plays, max(event_at_ms) AS last
-                    FROM play_event
-                    WHERE listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
-                      AND counts = 1 AND excluded = 0 AND recording_id IS NOT NULL
-                    GROUP BY recording_id) counted
-                 JOIN recording r ON r.id = counted.recording_id",
-            )?;
-            let rows = statement.query_map([listener.as_bytes()], |row| {
-                Ok((Id::from_bytes(row.get(0)?), row.get(1)?, row.get(2)?))
-            })?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        })
-    }
-
-    /// How often `listener` played one artist's recordings in each year,
-    /// by the plays' local dates, oldest year first: the bars on an
-    /// artist's page. Only dated plays that count and are not excluded.
-    pub fn artist_plays_by_year(&self, listener: Id, artist: Id) -> Result<Vec<(i64, i64)>, Error> {
-        self.read(move |connection| {
-            let mut statement = connection.prepare_cached(
-                "SELECT pe.local_date_ymd / 10000 AS year, count(*) FROM play_event pe
-                 WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
-                   AND pe.counts = 1 AND pe.excluded = 0 AND pe.local_date_ymd IS NOT NULL
-                   AND pe.recording_id IN (
-                     SELECT r.id FROM artist a
-                     LEFT JOIN entity_successor sa ON sa.entity_id = a.id
-                     JOIN artist_credit_name acn ON acn.artist_id = a.id
-                     JOIN recording r ON r.display_artist_credit_id = acn.artist_credit_id
-                     WHERE coalesce(sa.successor_id, a.id) = (
-                       SELECT coalesce(sa2.successor_id, a2.id) FROM artist a2
-                       LEFT JOIN entity_successor sa2 ON sa2.entity_id = a2.id
-                       WHERE a2.public_uuid = ?2
-                     )
-                       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id))
-                 GROUP BY year ORDER BY year",
-            )?;
-            let rows = statement.query_map((listener.as_bytes(), artist.as_bytes()), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        })
-    }
-
     /// The plays of `listener` that count, are not excluded and fell on
     /// `month_day` (MMDD) of any year, newest first.
     pub fn plays_on_this_day(&self, listener: Id, month_day: i64) -> Result<Vec<PlayRow>, Error> {

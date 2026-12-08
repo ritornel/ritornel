@@ -59,21 +59,6 @@ type Shown = (
 /// The item kind of what a scrobble names.
 const SUBJECT: &str = "scrobble_subject";
 
-/// One account at a service, as the library has it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceAccount {
-    /// The account's ID.
-    pub account: Id,
-    /// The service: `lastfm`.
-    pub service: String,
-    /// The account's name, as the service spells it.
-    pub name: String,
-    /// Whose plays these are.
-    pub listener: Id,
-    /// The history endpoint its plays are observations of.
-    pub endpoint: Id,
-}
-
 /// The rows an account is made of.
 #[derive(Debug, Clone, Copy)]
 struct Rows {
@@ -1164,31 +1149,6 @@ impl crate::History<'_> {
             .result_json
             .parse()
             .map_err(|_| Error::Corrupt("an account's ID"))
-    }
-
-    /// The account with this ID.
-    pub fn service_account(&self, account: Id) -> Result<Option<ServiceAccount>, Error> {
-        self.read(move |connection| {
-            Ok(connection
-                .query_row(
-                    "SELECT sa.service, sa.account_name, l.public_uuid, e.public_uuid
-                     FROM service_account sa
-                     JOIN listener l ON l.id = sa.listener_id
-                     JOIN history_endpoint e ON e.id = sa.endpoint_id
-                     WHERE sa.public_uuid = ?1",
-                    [account.as_bytes()],
-                    |row| {
-                        Ok(ServiceAccount {
-                            account,
-                            service: row.get(0)?,
-                            name: row.get(1)?,
-                            listener: Id::from_bytes(row.get(2)?),
-                            endpoint: Id::from_bytes(row.get(3)?),
-                        })
-                    },
-                )
-                .optional()?)
-        })
     }
 
     /// How many import records the account's endpoint holds.
