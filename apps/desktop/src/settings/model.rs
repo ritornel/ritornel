@@ -1232,6 +1232,10 @@ pub(crate) fn new(link: Entity<Link>, quiet: bool, cx: &mut gpui::App) -> Entity
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::result_large_err,
+    reason = "a fake server answers with a whole `RpcError`, as the wire carries it"
+)]
 mod tests {
     use ritornel_contract::{CommandId, JobId, SourceId};
     use std::cell::{Cell, RefCell};
@@ -1253,10 +1257,10 @@ mod tests {
 
     fn refused(code: ErrorCode, reason: Option<&str>) -> Error {
         let error = RpcError::new(code, "refused");
-        Error::Call(match reason {
+        Error::Call(Box::new(match reason {
             Some(reason) => error.with_detail("reason", reason),
             None => error,
-        })
+        }))
     }
 
     fn no_library_yet() -> Error {
@@ -1355,13 +1359,13 @@ mod tests {
 
     #[test]
     fn only_a_library_another_client_made_meanwhile_will_do() {
-        let theirs = Error::Call(
+        let theirs = Error::Call(Box::new(
             RpcError::new(
                 ErrorCode::Conflict,
                 "there is a library on this server already",
             )
             .with_detail("libraryId", Id::from_bytes([0xc3; 16]).to_string()),
-        );
+        ));
         assert!(made_or_found(Err(theirs)).is_ok());
         // One in the data folder that another server holds is not this one's.
         assert!(made_or_found(Err(refused(ErrorCode::Conflict, None))).is_err());

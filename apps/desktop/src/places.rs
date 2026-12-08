@@ -1013,6 +1013,10 @@ struct Move {
     clippy::panic,
     reason = "a test fails by saying what it found"
 )]
+#[allow(
+    clippy::result_large_err,
+    reason = "a fake server answers with a whole `RpcError`, as the wire carries it"
+)]
 pub(crate) mod tests {
     use ritornel_contract::{PlayerId, QueueEntryId};
     use std::collections::VecDeque;

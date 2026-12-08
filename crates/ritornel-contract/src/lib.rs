@@ -27,6 +27,8 @@
 //!
 //! This crate does no I/O and depends on no other crate of the workspace.
 
+#[macro_use]
+mod open;
 mod command;
 mod corrections;
 mod device;

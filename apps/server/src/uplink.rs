@@ -727,7 +727,7 @@ impl Uplink {
             }
             Err(ritornel_client::Error::Call(error)) => {
                 let _ = self.answered(None, None);
-                Err(error)
+                Err(*error)
             }
             // Cut short by the stop: the hub was not given the time to
             // answer, so nothing is known of it.
@@ -1003,7 +1003,7 @@ impl Uplink {
         let Some(client) = lock(&self.sessions).get(&session.id()).cloned() else {
             return;
         };
-        let params = topics_params(player, topics.into_iter().copied());
+        let params = topics_params(player, topics.into_iter().cloned());
         if let (Err(error), _) = self.ask(&client, "events.unsubscribe", params) {
             warn!(%error, "the hub's events could not be unsubscribed from");
             if !matches!(error, ritornel_client::Error::Call(_)) {

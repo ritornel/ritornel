@@ -309,12 +309,12 @@ pub(crate) fn confirm(
 }
 
 fn no_matching_candidate(proposal: Id) -> ritornel_client::Error {
-    ritornel_client::Error::Call(RpcError::new(
+    ritornel_client::Error::Call(Box::new(RpcError::new(
         ErrorCode::Invalid,
         format!(
             "proposal {proposal} has no matching candidate; confirm it alone with --candidate <release group>"
         ),
-    ))
+    )))
 }
 
 /// Answer IDs, as typed.

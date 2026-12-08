@@ -2,6 +2,10 @@
     clippy::indexing_slicing,
     reason = "a JSON value's index answers null for what is not there"
 )]
+#![allow(
+    clippy::result_large_err,
+    reason = "a fake server answers with a whole `RpcError`, as the wire carries it"
+)]
 
 use ritornel_contract::{
     CommandId, DeviceId, JobId, PlayId, SyncActionId, SyncRuleId, SyncRunId, TrackId,
@@ -2938,7 +2942,7 @@ fn an_eject_that_is_refused_says_what_else_it_would_have_taken(cx: &mut TestAppC
     assert_eq!(
         words::eject_refusal(
             "Zune",
-            &ritornel_client::Error::Call(refusal(ErrorCode::Invalid, "not_ejectable")),
+            &ritornel_client::Error::Call(Box::new(refusal(ErrorCode::Invalid, "not_ejectable"))),
         ),
         "Zune doesn’t need ejecting. Unplug it once it’s idle."
     );
@@ -4107,7 +4111,7 @@ fn every_typed_code_in_the_contract_has_distinct_plain_text() {
         ErrorReason::NoDevices,
         ErrorReason::NotBuilt,
     ] {
-        assert!(words::refused(refusal).is_some(), "{refusal}");
+        assert!(words::refused(refusal.clone()).is_some(), "{refusal}");
     }
 }
 

@@ -68,7 +68,7 @@ pub enum Error {
     /// What answered is not speaking the contract.
     Protocol(String),
     /// The server answered a call with an error.
-    Call(RpcError),
+    Call(Box<RpcError>),
     /// The system gave no random numbers to make an idempotency key from.
     NoRandom(String),
     /// A server could not be started on the data directory: what it or
@@ -177,7 +177,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::File { source, .. } => Some(source),
-            Self::Call(error) => Some(error),
+            Self::Call(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -256,10 +256,10 @@ mod tests {
             "the server refused the connection (HTTP 403)"
         );
         assert_eq!(
-            Error::Call(RpcError::new(
+            Error::Call(Box::new(RpcError::new(
                 ErrorCode::Forbidden,
                 "server.status requires status:read"
-            ))
+            )))
             .to_string(),
             "the server answered with an error: forbidden: server.status requires status:read"
         );
@@ -279,5 +279,12 @@ mod tests {
             .to_string(),
             "playback.get timed out after 250ms"
         );
+    }
+
+    #[test]
+    fn call_error_source_is_the_rpc_error() {
+        let error = Error::Call(Box::new(RpcError::new(ErrorCode::Forbidden, "no")));
+        let source = std::error::Error::source(&error);
+        assert!(source.and_then(|s| s.downcast_ref::<RpcError>()).is_some());
     }
 }

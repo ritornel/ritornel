@@ -1683,7 +1683,7 @@ mod tests {
         ] {
             assert!(permanent(error.clone()), "should be quarantined: {error:?}");
         }
-        let mut later_code = RpcError::new(ErrorCode::Unrecognized, "a newer hub's code");
+        let mut later_code = RpcError::new(ErrorCode::parse("quota_spent"), "a newer hub's code");
         for retryable in [true, false] {
             later_code.data.retryable = retryable;
             assert!(!permanent(later_code.clone()), "{later_code:?}");

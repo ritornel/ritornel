@@ -596,22 +596,42 @@ fn tags(document: &Value) -> Found {
 /// A value no enum of the contract knows.
 const UNKNOWN: &str = "not_a_word_of_this_contract";
 
+/// A value of `T`'s wire shape that no enum of the contract knows: a word
+/// for an enum of words, or an object tagged as its variants are.
+fn unknown<T: schemars::JsonSchema>() -> Value {
+    let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap();
+    let variants = schema["oneOf"].as_array().or(schema["anyOf"].as_array());
+    let variants: Vec<_> = variants
+        .into_iter()
+        .flatten()
+        .filter_map(|variant| variant["properties"].as_object())
+        .collect();
+    match tag(&variants) {
+        _ if variants.is_empty() => json!(UNKNOWN),
+        "" => json!({ UNKNOWN: {} }),
+        tag => json!({ tag: UNKNOWN }),
+    }
+}
+
 /// Every enum and tagged union of the contract, by its name in the schema,
-/// and what its Rust reader does with a value it does not know (a word, or
-/// an object tagged by `type` or by `topic`): refuses it (`closed`), reads
-/// it as a value that cannot be written (`open`), or reads one it would
-/// write as its own.
+/// and what its Rust reader does with a value of its shape it does not know
+/// (see [`unknown`]): refuses it (`closed`), reads
+/// it and writes it back exactly as it came (`open`), reads it and cannot
+/// write it (`read only`), or reads it as another value of its own.
 macro_rules! readers {
     ($($kind:ty),* $(,)?) => {
         BTreeSet::from([$((
             <$kind as schemars::JsonSchema>::schema_name().into_owned(),
-            [json!(UNKNOWN), json!({ "type": UNKNOWN }), json!({ "topic": UNKNOWN })]
-                .into_iter()
-                .find_map(|value| serde_json::from_value::<$kind>(value).ok())
-                .map_or("closed", |read| match serde_json::to_value(read) {
-                    Ok(_) => "written as its own",
-                    Err(_) => "open",
-                }),
+            {
+                let value = unknown::<$kind>();
+                serde_json::from_value::<$kind>(value.clone()).map_or("closed", |read| {
+                    match serde_json::to_value(read) {
+                        Ok(written) if written == value => "open",
+                        Ok(_) => "written as another",
+                        Err(_) => "read only",
+                    }
+                })
+            },
         ),)*])
     };
 }
@@ -1043,6 +1063,9 @@ fn every_enums_class_is_what_its_rust_reader_does() {
     let unknown = json!({ "topics": [UNKNOWN] });
     assert!(serde_json::from_value::<TopicsParams>(unknown).is_err());
     rust.insert(("Topic".into(), "closed"));
+    // An event on a topic this side does not know is passed over, not relayed.
+    assert!(rust.remove(&("Event".into(), "read only")));
+    rust.insert(("Event".into(), "open"));
     let document = document(false);
     let read_open = open_in_to_server(&document);
     assert!(read_open.is_empty(), "open in toServer: {read_open:?}");

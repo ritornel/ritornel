@@ -2367,7 +2367,7 @@ mod tests {
             if let Some(why) = why {
                 error = error.with_detail("reason", why);
             }
-            said(&Error::Call(error)).map(|(mark, _)| mark)
+            said(&Error::Call(Box::new(error))).map(|(mark, _)| mark)
         };
         assert_eq!(
             call(ErrorCode::Unavailable, Some("player_unreachable")),
