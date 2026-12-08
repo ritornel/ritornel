@@ -29,7 +29,7 @@ fn transcode_inspects_the_hub_says_what_came_of_each_track_and_prunes() {
         &dir,
         &[
             ("RITORNEL_TRANSCODE_WORKERS", "2"),
-            ("RITORNEL_TRANSCODE_CACHE_SIZE", "8 MiB"),
+            ("RITORNEL_TRANSCODE_CACHE_BUDGET", "8 MiB"),
         ],
     );
     ok(&dir, &["library", "create"]);

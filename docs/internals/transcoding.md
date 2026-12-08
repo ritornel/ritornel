@@ -11,14 +11,14 @@ Each server reports its local cache budget. The budget limits occupied bytes and
 | Config key | Server flag | Environment variable | Default |
 |---|---|---|---|
 | `transcode_workers` | `--transcode-workers` | `RITORNEL_TRANSCODE_WORKERS` | Available cores minus one, minimum one |
-| `transcode_cache_size` | `--transcode-cache-size` | `RITORNEL_TRANSCODE_CACHE_SIZE` | 10 GiB |
+| `transcode_cache_budget` | `--transcode-cache-budget` | `RITORNEL_TRANSCODE_CACHE_BUDGET` | 10 GiB |
 | `transcode_profiles` | `--transcode-profiles` | `RITORNEL_TRANSCODE_PROFILES` | Built-in profiles |
 
 For example, this hub allows two workers and adds a profile named `travel`.
 
 ```toml
 transcode_workers = 2
-transcode_cache_size = "4 GiB"
+transcode_cache_budget = "4 GiB"
 
 [transcode_profiles.travel.target]
 codec = "opus"

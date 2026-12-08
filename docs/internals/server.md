@@ -174,7 +174,7 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 | Backup folder | `--backup-dir` | `RITORNEL_BACKUP_DIR` | None (backups disabled until set) |
 | Server name | `--name` | `RITORNEL_NAME` | None (stored name, or computer name over default) |
 | Transcode workers | `--transcode-workers` | `RITORNEL_TRANSCODE_WORKERS` | Available cores minus one, minimum one |
-| Transcode cache budget | `--transcode-cache-size` | `RITORNEL_TRANSCODE_CACHE_SIZE` | `10 GiB` |
+| Transcode cache budget | `--transcode-cache-budget` | `RITORNEL_TRANSCODE_CACHE_BUDGET` | `10 GiB` |
 | Named encoder profiles | `--transcode-profiles` | `RITORNEL_TRANSCODE_PROFILES` | Built-in profiles |
 | Satellite master cache budget | `--cache-budget` | `RITORNEL_CACHE_BUDGET` | `2 GiB` |
 | Player volume curve | `--volume-curve` | `RITORNEL_VOLUME_CURVE` | `cubic` (`cubic` or `log`) |
