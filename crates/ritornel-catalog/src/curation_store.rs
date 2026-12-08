@@ -1,5 +1,5 @@
 //! Durable curation decisions (`curation_decision`) and read-only identity
-//! diagnostics (a policy dry run and `ops.identityReview`).
+//! diagnostics (`ops.identityReview` and a test-only policy dry run).
 //!
 //! Every owner curation input—proposal confirmations, declines, stop-asking
 //! rules, keep-apart rules, metadata edits, recording exclusions, owner-taught
@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+#[cfg(any(test, feature = "test-helpers"))]
 use crate::dry_run::{
     Binding, DryRun, DryRunParams, ItemChange, ItemOutcome, PolicyOverrides, PolicyValues,
 };
@@ -18,20 +19,22 @@ use ritornel_contract::{
     AnsweredReply, AnswersParams, Confirmation, Count, DeclineParams, FileFacts, Id, LayoutMethod,
     Nearest, Penalties as WirePenalties, Review, ReviewCause, ReviewList,
 };
+use ritornel_domain::Policy;
 use ritornel_domain::key::{
     DecisionKey, EntityKey, Key, KeyTag, RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey,
     TrackKey,
 };
 use ritornel_domain::layout::LAYOUT_VERSION;
+#[cfg(any(test, feature = "test-helpers"))]
+use ritornel_domain::library::{Candidate, ItemOut};
 use ritornel_domain::library::{
-    Candidate, Decision, Evidence, ExistingRelease, Item, ItemOut, Join, Kind, Library,
-    MetadataEdit, Penalties, Ref, Resolution, WithheldCause, follow_merge,
+    Decision, Evidence, ExistingRelease, Item, Join, Kind, Library, MetadataEdit, Penalties, Ref,
+    Resolution, WithheldCause, follow_merge,
 };
 use ritornel_domain::normalize::{NORMALIZER_VERSION, normalize};
 use ritornel_domain::propose::PROPOSER_VERSION;
 use ritornel_domain::reply::READER_VERSION;
 use ritornel_domain::values::{self, Value};
-use ritornel_domain::{EXTRACTOR_VERSION, Policy};
 use ritornel_store::{ExcludeRecord, active_curation_rows};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
@@ -1596,9 +1599,11 @@ impl Catalog {
 
 struct DiagnosticRows {
     revision: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
     claims_stale: bool,
     items: HashMap<SourceItemKey, (Id, String)>,
     recordings: HashMap<RecordingKey, Id>,
+    #[cfg(any(test, feature = "test-helpers"))]
     releases: HashMap<ReleaseKey, (Id, Option<String>)>,
 }
 
@@ -1611,6 +1616,7 @@ fn diagnostic_rows_in(connection: &Connection) -> Result<DiagnosticRows, Error> 
         connection.query_row("SELECT rev FROM library_meta WHERE id = 1", [], |row| {
             row.get(0)
         })?;
+    #[cfg(any(test, feature = "test-helpers"))]
     let claims_stale = connection.query_row(
         "SELECT EXISTS (
            SELECT 1 FROM source_item si
@@ -1619,7 +1625,7 @@ fn diagnostic_rows_in(connection: &Connection) -> Result<DiagnosticRows, Error> 
            WHERE si.item_kind = 'file'
              AND (f.revision_id IS NULL OR f.extractor_version <> ?1)
          )",
-        [EXTRACTOR_VERSION],
+        [ritornel_domain::EXTRACTOR_VERSION],
         |row| row.get(0),
     )?;
     let items = rows(
@@ -1638,6 +1644,7 @@ fn diagnostic_rows_in(connection: &Connection) -> Result<DiagnosticRows, Error> 
             Id::from_bytes(row.get(1)?),
         ))
     })?;
+    #[cfg(any(test, feature = "test-helpers"))]
     let releases = rows(
         connection,
         "SELECT id, public_uuid, display_title FROM release",
@@ -1650,9 +1657,11 @@ fn diagnostic_rows_in(connection: &Connection) -> Result<DiagnosticRows, Error> 
     )?;
     Ok(DiagnosticRows {
         revision: diag_unsigned(revision).unwrap_or(0),
+        #[cfg(any(test, feature = "test-helpers"))]
         claims_stale,
         items: items.into_iter().collect(),
         recordings: recordings.into_iter().collect(),
+        #[cfg(any(test, feature = "test-helpers"))]
         releases: releases.into_iter().collect(),
     })
 }
@@ -1665,6 +1674,7 @@ fn read_diagnostic(connection: &Connection) -> Result<(Library, Shown, Diagnosti
     Ok((library, shown, rows))
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 fn policy_with(overrides: &PolicyOverrides) -> Policy {
     let base = overrides
         .version
@@ -1706,6 +1716,7 @@ fn policy_with(overrides: &PolicyOverrides) -> Policy {
     }
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 fn policy_values(policy: &Policy) -> PolicyValues {
     PolicyValues {
         resolver_version: diag_unsigned(policy.version).unwrap_or(0),
@@ -1784,6 +1795,7 @@ impl<'a> Lookup<'a> {
         )
     }
 
+    #[cfg(any(test, feature = "test-helpers"))]
     fn release_now(&self, item: &Item) -> Option<ReleaseKey> {
         let appearance = item.current?.appearance?;
         let release = self.library.appearances.get(&appearance)?.1?;
@@ -1861,6 +1873,7 @@ impl<'a> Lookup<'a> {
         }))
     }
 
+    #[cfg(any(test, feature = "test-helpers"))]
     fn now(&self, item: &Item) -> Result<Option<Binding>, Error> {
         let Some(current) = item.current else {
             return Ok(None);
@@ -1885,8 +1898,10 @@ impl<'a> Lookup<'a> {
     }
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 type Placed = HashMap<Ref<TrackKey>, (Option<Ref<ReleaseKey>>, Option<i64>)>;
 
+#[cfg(any(test, feature = "test-helpers"))]
 fn placed(resolution: &Resolution) -> Placed {
     resolution
         .appearances
@@ -1901,6 +1916,7 @@ fn placed(resolution: &Resolution) -> Placed {
         .collect()
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 fn release_after(lookup: &Lookup<'_>, placed: &Placed, out: &ItemOut) -> Option<Ref<ReleaseKey>> {
     let appearance = out.appearance?;
     match placed.get(&appearance) {
@@ -1915,6 +1931,7 @@ fn release_after(lookup: &Lookup<'_>, placed: &Placed, out: &ItemOut) -> Option<
     }
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 fn after_binding(
     lookup: &Lookup<'_>,
     resolution: &Resolution,
@@ -1988,6 +2005,7 @@ fn after_binding(
     }))
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 fn compare_dry_run(
     lookup: &Lookup<'_>,
     resolution: &Resolution,
@@ -2166,6 +2184,7 @@ fn review_list(lookup: &Lookup<'_>) -> Result<ReviewList, Error> {
 impl Catalog {
     /// A policy dry run: resolves the library again by the policy scans use,
     /// or by the policy and overrides `params` names, without writing.
+    #[cfg(any(test, feature = "test-helpers"))]
     pub fn dry_run(&self, params: &DryRunParams) -> Result<DryRun, Error> {
         let (library, shown, rows) = self.read(read_diagnostic)?;
         let lookup = Lookup::new(&library, &shown, &rows);

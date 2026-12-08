@@ -17,6 +17,7 @@ macro_rules! test_helper {
 pub mod artist_pictures;
 pub mod covers;
 pub mod curation_store;
+#[cfg(any(test, feature = "test-helpers"))]
 pub mod dry_run;
 pub mod list;
 pub mod lookup_store;
