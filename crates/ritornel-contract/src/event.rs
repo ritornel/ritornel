@@ -7,8 +7,7 @@
 //! with its revision, so missing one, or seeing two out of order, is
 //! harmless. There is no replay.
 
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::PlayerId;
 use crate::{
@@ -186,6 +185,7 @@ pub struct ServersEvent {
     pub capabilities: Vec<String>,
     /// On a satellite whose hub is reachable, the permissions its hub link holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "Array<Permission | (string & {})>"))]
     pub hub_permissions: Option<Vec<Permission>>,
     /// On a satellite whose hub is reachable, the contract version its hub speaks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,17 +218,8 @@ pub struct TopicsParams {
     pub player_id: Option<PlayerId>,
     /// The topics to add or to remove. Naming one twice, adding one the
     /// session has, or removing one it has not, changes nothing.
-    #[serde(deserialize_with = "known_topics")]
+    #[serde(deserialize_with = "crate::open::known")]
     pub topics: Vec<Topic>,
-}
-
-/// Topics as params name them: a server refuses one it does not know.
-fn known_topics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Topic>, D::Error> {
-    let topics = Vec::<Topic>::deserialize(deserializer)?;
-    if !topics.iter().all(Topic::is_known) {
-        return Err(D::Error::custom("unknown topic"));
-    }
-    Ok(topics)
 }
 
 /// The result of `events.subscribe` and `events.unsubscribe`.

@@ -10,11 +10,61 @@ pub trait OpenEnum: Sized {
     fn parse(word: &str) -> Self;
 }
 
+/// What params hold of an open enum: a word, or a list of them.
+pub(crate) trait Words {
+    /// Whether this side knows every word.
+    fn all_known(&self) -> bool;
+}
+
+impl<T: OpenEnum> Words for T {
+    fn all_known(&self) -> bool {
+        self.known_str().is_some()
+    }
+}
+
+impl<T: Words> Words for Option<T> {
+    fn all_known(&self) -> bool {
+        self.as_ref().is_none_or(Words::all_known)
+    }
+}
+
+impl<T: OpenEnum> Words for Vec<T> {
+    fn all_known(&self) -> bool {
+        self.iter().all(Words::all_known)
+    }
+}
+
+/// Reads an open enum's words as params do: a server refuses one it does
+/// not know.
+pub(crate) fn known<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Words + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let read = T::deserialize(deserializer)?;
+    if !read.all_known() {
+        return Err(serde::de::Error::custom("a word this server does not know"));
+    }
+    Ok(read)
+}
+
+/// Refuses a word of `T` in params' JSON that this side does not know.
+pub(crate) fn check_known<T: OpenEnum, E: serde::de::Error>(
+    word: Option<&serde_json::Value>,
+) -> Result<(), E> {
+    match word.and_then(serde_json::Value::as_str) {
+        Some(word) if T::parse(word).known_str().is_none() => {
+            Err(E::custom("a word this server does not know"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Declares an open enum from one line per word: its variant and how the
 /// wire spells it. A word this side does not know is read as
 /// `Unrecognized` holding it as it came, and written back as it came, so a
 /// value passed on, printed or relayed loses nothing. A server refuses it
-/// where it reads params, by its `is_known`.
+/// where it reads params, with [`known`] or [`check_known`].
 ///
 /// `in_params` keeps the type closed in `toServer` and in TypeScript, for a
 /// type params take as well as answers carry.

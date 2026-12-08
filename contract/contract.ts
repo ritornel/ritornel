@@ -1745,7 +1745,7 @@ export type Descriptor = {
   /**
    * The permissions this session holds.
    */
-  permissions: Array<Permission>,
+  permissions: Array<Permission | (string & {})>,
   /**
    * The named role this session's permissions match, when unchanged from it.
    */
@@ -1753,7 +1753,7 @@ export type Descriptor = {
   /**
    * On a satellite, the permissions its hub link holds when known.
    */
-  hubPermissions?: Array<Permission>,
+  hubPermissions?: Array<Permission | (string & {})>,
   /**
    * On a satellite, the contract version its hub speaks when known.
    */
@@ -6548,7 +6548,7 @@ export type LinkInviteParams = {
   role?: TokenRole,
   /**
    * Explicit permissions to grant the joining satellite. Every requested
-   * permission must be held by the caller.
+   * permission must be held by the caller, and be one the hub knows.
    */
   permissions?: Array<Permission>,
 };
@@ -6938,16 +6938,16 @@ export type ListSupport = {
   /**
    * The kind.
    */
-  kind: ListKind,
+  kind: ListKind | (string & {}),
   /**
    * The orders it can be read in, the first being the one it takes
    * when none is named.
    */
-  sorts: Array<SortKey>,
+  sorts: Array<SortKey | (string & {})>,
   /**
    * The predicates a filter on it may use.
    */
-  predicates: Array<PredicateName>,
+  predicates: Array<PredicateName | (string & {})>,
 };
 
 /**
@@ -7622,6 +7622,11 @@ export type Penalties = {
 
 /**
  * One capability a session token may hold.
+ *
+ * The set is open where a server writes it, so a client reads a
+ * permission a newer server adds. A word this side does not know grants
+ * nothing: no [`PermissionSet`] holds it, a server refuses it in params,
+ * and never keeps it.
  */
 export type Permission = "library:read" | "library:write" | "playback:control" | "status:read" | "folders:manage" | "server:manage" | "services:connect" | "access:manage";
 
@@ -9471,7 +9476,7 @@ export type SatelliteStatus = {
   /**
    * The permissions granted to this satellite's link session.
    */
-  permissions: Array<Permission>,
+  permissions: Array<Permission | (string & {})>,
   /**
    * The named role matching its permissions, if unchanged from it.
    */
@@ -9702,7 +9707,7 @@ export type SearchResults = {
    * records before tracks among equals. Return opens it. Omitted when
    * nothing matched.
    */
-  top?: ListKind,
+  top?: ListKind | (string & {}),
   /**
    * The library revision this was read at.
    */
@@ -9946,7 +9951,7 @@ export type ServersEvent = {
   /**
    * On a satellite whose hub is reachable, the permissions its hub link holds.
    */
-  hubPermissions?: Array<Permission>,
+  hubPermissions?: Array<Permission | (string & {})>,
   /**
    * On a satellite whose hub is reachable, the contract version its hub speaks.
    */

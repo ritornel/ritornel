@@ -531,7 +531,7 @@ async fn descriptor(State(core): State<Arc<Core>>, request: Request) -> Response
 }
 
 async fn health(auth: Authenticated) -> Response {
-    if !auth.has(Permission::StatusRead) {
+    if !auth.has(&Permission::StatusRead) {
         return (StatusCode::FORBIDDEN, "health requires status:read\n").into_response();
     }
     json(&Health {
@@ -594,7 +594,7 @@ async fn audio(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    if auth.peer().is_none() || !auth.has(Permission::LibraryRead) {
+    if auth.peer().is_none() || !auth.has(&Permission::LibraryRead) {
         return (
             StatusCode::FORBIDDEN,
             "only a satellite with library:read reads masters\n",
@@ -844,7 +844,7 @@ async fn image(
     auth: Authenticated,
     Path((image, size)): Path<(String, String)>,
 ) -> Response {
-    if !auth.has(Permission::LibraryRead) {
+    if !auth.has(&Permission::LibraryRead) {
         return (StatusCode::FORBIDDEN, "artwork requires library:read\n").into_response();
     }
     let (Ok(image), Ok(size)) = (image.parse::<ImageId>(), size.parse::<u32>()) else {

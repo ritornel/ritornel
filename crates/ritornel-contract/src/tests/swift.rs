@@ -749,8 +749,16 @@ fn render(doc: &Value) -> String {
         }
         out.push_str("}\n");
     }
-    let input = object(&doc["$defs"]["toServer"]["$defs"]);
     let output = object(&doc["$defs"]["fromServer"]["$defs"]);
+    // A word list open where a server writes it is one open type both ways:
+    // the server refuses a word it does not know in params.
+    let mut input = object(&doc["$defs"]["toServer"]["$defs"]).clone();
+    for (name, schema) in &mut input {
+        if output.get(name).is_some_and(open) {
+            schema["x-ritornel-enum-class"] = json!("open");
+        }
+    }
+    let input = &input;
     let layout = Layout::new(input, output);
     // Swift resolves an alias inside a namespace against its own name first.
     // Keep the generic model accessible even when clients choose a module name.
@@ -849,6 +857,18 @@ fn swift_annotations_select_the_id_kind_patch_and_enum_class() {
     assert!(swift.contains("public enum Weather: RawRepresentable, Codable"));
     let (_, weather) = swift.split_once("public enum Weather:").unwrap();
     assert!(weather.contains("case unrecognized(String)"));
+}
+
+#[test]
+fn swift_declares_a_list_open_in_answers_once() {
+    let mut doc = json_schema::document(false);
+    let season = json!({"enum":["spring"]});
+    doc["$defs"]["toServer"]["$defs"]["Season"] = season.clone();
+    doc["$defs"]["fromServer"]["$defs"]["Season"] = season;
+    doc["$defs"]["fromServer"]["$defs"]["Season"]["x-ritornel-enum-class"] = json!("open");
+    let swift = render(&doc);
+    assert_eq!(swift.matches("enum Season:").count(), 1);
+    assert!(swift.contains("\npublic enum Season: RawRepresentable, Codable"));
 }
 
 #[test]

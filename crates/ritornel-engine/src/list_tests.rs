@@ -108,7 +108,7 @@ fn albums_are_one_tile_a_record_in_each_order_with_sections() {
         SortKey::Year,
         SortKey::Added,
     ] {
-        let page = albums_page(&library, &params(Some(sort)));
+        let page = albums_page(&library, &params(Some(sort.clone())));
         let sections = page.sections.unwrap_or_default();
         assert_eq!(page.total as usize, library.invented.groups, "{sort:?}");
         assert!(!sections.is_empty(), "{sort:?}");
@@ -177,6 +177,24 @@ fn albums_are_one_tile_a_record_in_each_order_with_sections() {
             .iter()
             .any(|s| s.label.chars().all(|c| c.is_ascii_digit()))
     );
+}
+
+#[test]
+fn unknown_list_or_order_is_refused() {
+    let library = library(5);
+    let invalid = |refused| matches!(refused, Err(crate::list::ListError::Invalid(_)));
+    let tempo = Query {
+        sort: Some(vec![Sort {
+            key: SortKey::parse("tempo"),
+        }]),
+        ..Query::default()
+    };
+    let store = &library.store;
+    assert!(invalid(store.validate_query(ListKind::Albums, &tempo)));
+    let playlists = ListKind::parse("playlists");
+    assert!(invalid(store.validate_query(playlists, &Query::default())));
+    let by_tempo = params(Some(SortKey::parse("tempo")));
+    assert!(invalid(store.list_albums(&by_tempo).map(drop)));
 }
 
 #[test]
@@ -369,7 +387,7 @@ fn a_filter_by_artist_gives_their_records_and_songs() {
             &library,
             &ListParams {
                 filter: filter.clone(),
-                sort: Some(sort),
+                sort: Some(sort.clone()),
                 limit: Some(crate::MAX_PAGE_ROWS),
                 ..ListParams::default()
             },
@@ -385,7 +403,7 @@ fn a_filter_by_artist_gives_their_records_and_songs() {
             let page = library
                 .store
                 .list_tracks(&ListParams {
-                    sort: Some(sort),
+                    sort: Some(sort.clone()),
                     offset,
                     limit: Some(crate::MAX_PAGE_ROWS),
                     ..ListParams::default()
@@ -1373,7 +1391,7 @@ fn locate_track_respects_rating_filter() {
             .locate_track(&TracksLocateParams {
                 text: None,
                 filter: p.filter.clone(),
-                sort: p.sort,
+                sort: p.sort.clone(),
                 as_of_at_ms: None,
                 target: TrackLocateTarget::Track { track_id },
             })

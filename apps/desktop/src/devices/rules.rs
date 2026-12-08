@@ -179,15 +179,17 @@ fn spec(
     query: Query,
     limit: Option<u32>,
 ) -> Option<SyncRuleSpec> {
+    let unit = match list {
+        ListKind::Tracks => DeviceUnit::Tracks,
+        ListKind::Albums | ListKind::Artists => DeviceUnit::Albums,
+        ListKind::Unrecognized(_) => return None,
+    };
     Some(SyncRuleSpec {
         sync_rule_id: (idempotency_key().ok()?).into(),
         role,
         list,
         query,
-        unit: match list {
-            ListKind::Tracks => DeviceUnit::Tracks,
-            ListKind::Albums | ListKind::Artists => DeviceUnit::Albums,
-        },
+        unit,
         limit,
     })
 }
@@ -652,7 +654,12 @@ impl DevicesPage {
         if !self.is_open(id, cx) {
             return self.stop_typing(cx);
         }
-        let spec = spec(role, hit.list, query(Some(hit.is.clone()), None), None);
+        let spec = spec(
+            role,
+            hit.list.clone(),
+            query(Some(hit.is.clone()), None),
+            None,
+        );
         self.devices.update(cx, |devices, cx| {
             if let Some(spec) = &spec {
                 devices.named(spec.sync_rule_id.into(), hit.name.clone());

@@ -1596,7 +1596,7 @@ impl Core {
             let missing: Vec<&str> = row
                 .needs
                 .iter()
-                .filter(|perm| !session.has(**perm))
+                .filter(|perm| !session.has(perm))
                 .map(|perm| perm.as_str())
                 .collect();
             return Err(RpcError::new(
@@ -1753,7 +1753,7 @@ impl Core {
                 }
             }
         }
-        let show_paths = session.has(Permission::FoldersManage);
+        let show_paths = session.has(&Permission::FoldersManage);
         match method_id {
             // Calls handled natively async in `dispatch_request_async`.
             MethodId::CurationLookup
@@ -3598,6 +3598,38 @@ mod tests {
         let mut longest = hello();
         longest["name"] = json!("\u{e9}".repeat(MAX_CLIENT_TEXT));
         call(&core, &session, "server.hello", Some(longest)).unwrap();
+    }
+
+    #[test]
+    fn unknown_permission_grants_nothing_and_is_refused_in_params() {
+        let (core, _scratch) = core();
+        let unknown = Permission::parse("mixes:write");
+        let held = ritornel_contract::PermissionSet::from_slice(&[
+            Permission::StatusRead,
+            unknown.clone(),
+        ]);
+        let session = greeted(&core, SessionGrant::custom(None, held));
+        assert_eq!(session.permissions().to_vec(), [Permission::StatusRead]);
+        assert!(!session.has(&unknown));
+        assert!(!session.has_all(std::slice::from_ref(&unknown)));
+        assert!(!session.has_any(std::slice::from_ref(&unknown)));
+        assert_eq!(
+            call(&core, &session, "artists.list", None),
+            Err((ErrorCode::Forbidden, json!({})))
+        );
+        // An owner may not hand on a permission this server does not know.
+        let owner = greeted(&core, SessionGrant::for_role(TokenRole::Owner));
+        call(&core, &owner, "library.create", Some(key(0xc1))).unwrap();
+        let invite = |permissions: &[&str]| {
+            let params = json!({ "routes": ["10.0.0.7:7400"], "permissions": permissions });
+            call(&core, &owner, "link.invite", Some(params))
+        };
+        invite(&["library:read", "status:read"]).unwrap();
+        let refused = invite(&["library:read", "status:read", "mixes:write"]);
+        assert!(
+            matches!(refused, Err((ErrorCode::Invalid, _))),
+            "{refused:?}"
+        );
     }
 
     #[test]

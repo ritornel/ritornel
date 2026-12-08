@@ -93,11 +93,11 @@ fn keys(connection: &Connection, sql: &str, params: &[&dyn ToSql]) -> Result<Has
 
 pub(super) fn artist_members(
     connection: &Connection,
-    kind: ListKind,
+    kind: &ListKind,
     artist: i64,
     appears: bool,
 ) -> Result<HashSet<i64>, Error> {
-    if kind == ListKind::Albums {
+    if *kind == ListKind::Albums {
         return keys(
             connection,
             "SELECT tile_key FROM artist_tile_shelf WHERE artist_id = ?1 AND (?2 OR shelf < 4)",
@@ -139,11 +139,11 @@ fn history_members(
 
 pub(super) fn members(
     connection: &Connection,
-    kind: ListKind,
+    kind: &ListKind,
     predicate: &Predicate,
     now_ms: i64,
 ) -> Result<HashSet<i64>, Error> {
-    let albums = kind == ListKind::Albums;
+    let albums = *kind == ListKind::Albums;
     match predicate {
         Predicate::RatedAtLeast { rating } => {
             history_members(connection, albums, "rating >= ?1", &[&i64::from(*rating)])
@@ -234,10 +234,10 @@ pub(super) fn members(
 
 pub(super) fn text_members(
     connection: &Connection,
-    kind: ListKind,
+    kind: &ListKind,
     needle: &str,
 ) -> Result<HashSet<i64>, Error> {
-    if kind == ListKind::Tracks && needle.chars().count() >= 3 {
+    if *kind == ListKind::Tracks && needle.chars().count() >= 3 {
         let phrase = format!("\"{}\"", needle.replace('"', "\"\""));
         return keys(
             connection,
@@ -255,6 +255,8 @@ pub(super) fn text_members(
              WHERE r.listed = 1"
         }
         ListKind::Tracks => "SELECT rowid, title, artist, album FROM search_text",
+        // A plan is of a kind this server knows.
+        ListKind::Unrecognized(_) => return Ok(HashSet::new()),
     };
     let mut found = HashSet::new();
     let mut statement = connection.prepare_cached(sql)?;

@@ -2031,6 +2031,7 @@ fn strict_rules_opt<'de, D: serde::Deserializer<'de>>(
                 item,
                 &["syncRuleId", "role", "list", "query", "unit", "limit"],
             )?;
+            crate::open::check_known::<ListKind, _>(item.get("list"))?;
             if let Some(q) = item.get("query") {
                 crate::list::check_strict_query(q)?;
             }

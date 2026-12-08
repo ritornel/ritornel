@@ -1042,7 +1042,7 @@ impl Core {
                     &ListParams {
                         text: text.map(str::to_owned),
                         filter: filter.cloned(),
-                        sort,
+                        sort: sort.clone(),
                         as_of_at_ms: as_of_ms,
                         offset: offset as u64,
                         limit: Some(limit as u64),
@@ -1081,7 +1081,7 @@ impl Core {
                 &TracksLocateParams {
                     text: text.map(str::to_owned),
                     filter: filter.cloned(),
-                    sort,
+                    sort: sort.clone(),
                     as_of_at_ms: as_of_ms,
                     target: TrackLocateTarget::Track { track_id },
                 },
@@ -1357,7 +1357,7 @@ impl Core {
                     self.query_from_hub(
                         session,
                         *collection,
-                        *sort,
+                        sort.clone(),
                         filter.as_ref(),
                         text.as_deref(),
                         *start_track_id,
@@ -1370,7 +1370,7 @@ impl Core {
                     library
                         .resolve_playback_query(
                             *collection,
-                            *sort,
+                            sort.clone(),
                             filter.as_ref(),
                             text.as_deref(),
                             *start_track_id,

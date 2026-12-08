@@ -723,7 +723,7 @@ fn rules(connection: &Connection, target: i64) -> Result<Vec<SyncRuleSpec>, Erro
     let mut found = Vec::new();
     for row in rows {
         let (rule_id, role, unit, query, limit) = row?;
-        let saved: SavedQuery = serde_json::from_str(&query)?;
+        let saved = SavedQuery::read(&query)?;
         found.push(SyncRuleSpec {
             sync_rule_id: rule_id.into(),
             role: of_word(role)?,
@@ -757,10 +757,11 @@ fn put_rules(write: &Write<'_>, target: i64, rules: &[SyncRuleSpec]) -> Result<(
                 target,
                 word(&rule.role)?,
                 i64::try_from(position).unwrap_or(i64::MAX),
-                serde_json::to_string(&SavedQuery {
-                    list: rule.list,
+                SavedQuery {
+                    list: rule.list.clone(),
                     query: rule.query.clone(),
-                })?,
+                }
+                .json()?,
                 word(&rule.unit)?,
                 rule.limit,
                 write.rev(),
@@ -909,15 +910,30 @@ fn end_epoch(write: &Write<'_>, target: i64, reason: &str) -> Result<(), Error> 
     Ok(())
 }
 
+/// A target by its ID, and what reading it alone came to.
+pub type TargetRead = (Id, Result<SyncTarget, Error>);
+
 impl LibraryStore {
     /// Every target that is not forgotten, from the first seen.
     pub fn sync_targets(&self) -> Result<Vec<SyncTarget>, Error> {
+        self.sync_targets_each()?
+            .into_iter()
+            .map(|(_, target)| target)
+            .collect()
+    }
+
+    /// Every target by its ID, each read alone, so that a list of many can
+    /// leave out one whose stored words this server does not know.
+    pub fn sync_targets_each(&self) -> Result<Vec<TargetRead>, Error> {
         self.read_snapshot(|connection| {
             let mut statement = connection.prepare_cached(&format!("{TARGET} ORDER BY t.id"))?;
             let found: Vec<Bare> = statement
                 .query_map([], bare)?
                 .collect::<Result<_, rusqlite::Error>>()?;
-            found.into_iter().map(|one| one.whole(connection)).collect()
+            Ok(found
+                .into_iter()
+                .map(|one| (one.target.id, one.whole(connection)))
+                .collect())
         })
     }
 

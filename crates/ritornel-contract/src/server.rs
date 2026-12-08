@@ -307,12 +307,14 @@ pub struct Descriptor {
     #[serde(flatten)]
     pub server: PublicDescriptor,
     /// The permissions this session holds.
+    #[cfg_attr(test, ts(type = "Array<Permission | (string & {})>"))]
     pub permissions: Vec<Permission>,
     /// The named role this session's permissions match, when unchanged from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_role: Option<TokenRole>,
     /// On a satellite, the permissions its hub link holds when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "Array<Permission | (string & {})>"))]
     pub hub_permissions: Option<Vec<Permission>>,
     /// On a satellite, the contract version its hub speaks when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]

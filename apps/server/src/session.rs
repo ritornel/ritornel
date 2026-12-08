@@ -248,7 +248,7 @@ impl Session {
         self.caller.grant.permissions
     }
 
-    pub(crate) fn has(&self, permission: Permission) -> bool {
+    pub(crate) fn has(&self, permission: &Permission) -> bool {
         self.caller.grant.permissions.contains(permission)
     }
 

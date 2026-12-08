@@ -3009,6 +3009,8 @@ async fn name_of(client: &Client, spec: SyncRuleSpec) -> Result<Option<String>, 
             .items
             .pop()
             .and_then(|r| r.name),
+        // A list of a kind this app does not know names nothing it can show.
+        ListKind::Unrecognized(_) => None,
     })
 }
 

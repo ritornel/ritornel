@@ -9059,7 +9059,8 @@
               "description": "Tracks: one [`TrackRow`] each.",
               "type": "string"
             }
-          ]
+          ],
+          "x-ritornel-enum-class": "open"
         },
         "ListSupport": {
           "description": "What a list of each kind supports, as the descriptor says.",
@@ -9900,7 +9901,7 @@
           "type": "object"
         },
         "Permission": {
-          "description": "One capability a session token may hold.",
+          "description": "One capability a session token may hold.\n\nThe set is open where a server writes it, so a client reads a permission a newer server adds. A word this side does not know grants nothing: no [`PermissionSet`] holds it, a server refuses it in params, and never keeps it.",
           "oneOf": [
             {
               "const": "library:read",
@@ -9942,7 +9943,8 @@
               "description": "Manage access: invites, links and tokens.",
               "type": "string"
             }
-          ]
+          ],
+          "x-ritornel-enum-class": "open"
         },
         "Phrase": {
           "description": "A run of words in a sentence, set apart where it is `strong`: the facts a sentence turns on, a month or a count, are.",
@@ -11013,7 +11015,8 @@
               "description": "[`Predicate::All`].",
               "type": "string"
             }
-          ]
+          ],
+          "x-ritornel-enum-class": "open"
         },
         "PreviewShown": {
           "description": "The result of `curation.preview`: the albums the files are on now, with everything else on them, and the albums they would be on. Nothing is written.",
@@ -13130,7 +13133,8 @@
               "description": "Records and tracks: by plays that count, most first. A track has its recording's, and a record all its tracks'.",
               "type": "string"
             }
-          ]
+          ],
+          "x-ritornel-enum-class": "open"
         },
         "Source": {
           "description": "One place the library's items come from.",
@@ -17374,7 +17378,7 @@
           "description": "The params of `link.invite`.",
           "properties": {
             "permissions": {
-              "description": "Explicit permissions to grant the joining satellite. Every requested permission must be held by the caller.",
+              "description": "Explicit permissions to grant the joining satellite. Every requested permission must be held by the caller, and be one the hub knows.",
               "items": {
                 "$ref": "#/$defs/toServer/$defs/Permission"
               },
@@ -18611,7 +18615,7 @@
           ]
         },
         "Permission": {
-          "description": "One capability a session token may hold.",
+          "description": "One capability a session token may hold.\n\nThe set is open where a server writes it, so a client reads a permission a newer server adds. A word this side does not know grants nothing: no [`PermissionSet`] holds it, a server refuses it in params, and never keeps it.",
           "oneOf": [
             {
               "const": "library:read",

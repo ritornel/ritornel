@@ -61,7 +61,7 @@ impl Plan {
         let sorts = query.sort.as_deref().unwrap_or_default();
         let sort = match sorts {
             [] => None,
-            [one] => Some(one.key),
+            [one] => Some(one.key.clone()),
             _ => {
                 return Err(ListError::Invalid(
                     "a list takes one order in this version".to_owned(),
@@ -77,7 +77,10 @@ impl Plan {
         filter: Option<&Filter>,
         sort: Option<SortKey>,
     ) -> Result<Self, ListError> {
-        let sort = sort.unwrap_or_else(|| kind.sorts().first().copied().unwrap_or(SortKey::Title));
+        if !kind.is_known() {
+            return Err(ListError::Invalid(format!("this server lists no {kind}")));
+        }
+        let sort = sort.unwrap_or_else(|| kind.sorts().first().cloned().unwrap_or(SortKey::Title));
         if !kind.sorts().contains(&sort) {
             return Err(ListError::Invalid(format!(
                 "a list of {kind:?} cannot be ordered by {sort:?}"
@@ -100,7 +103,7 @@ impl Plan {
             }
             Some(filter) => plan.gather(&filter.predicate)?,
         }
-        if sort == SortKey::Discography && plan.artist.is_none() {
+        if plan.sort == SortKey::Discography && plan.artist.is_none() {
             return Err(ListError::Invalid(
                 "a discography is of one artist: its filter names them".to_owned(),
             ));
@@ -131,7 +134,7 @@ struct Ordered {
     params: Vec<Value>,
 }
 
-fn list_sql(kind: ListKind, sort: SortKey, appears: bool, filtered: bool) -> (String, String) {
+fn list_sql(kind: &ListKind, sort: &SortKey, appears: bool, filtered: bool) -> (String, String) {
     // Most rows are listed. Without statistics SQLite can otherwise scan the filing
     // index for a handful of member IDs instead of looking them up by key.
     let (key, source) = match (kind, sort) {
@@ -144,7 +147,10 @@ fn list_sql(kind: ListKind, sort: SortKey, appears: bool, filtered: bool) -> (St
             "artist_tile_shelf WHERE artist_id = ? AND shelf < 4",
         ),
         (ListKind::Albums, _) => ("tile_key", "release WHERE likely(listed = 1)"),
-        (ListKind::Tracks, _) => ("id", "track WHERE likely(listed = 1)"),
+        // A plan is of a kind this server knows.
+        (ListKind::Tracks | ListKind::Unrecognized(_), _) => {
+            ("id", "track WHERE likely(listed = 1)")
+        }
     };
     let (section, order) = match (kind, sort) {
         (ListKind::Artists, _) => ("filed_name", "filed_name, id"),
@@ -185,7 +191,7 @@ fn list_sql(kind: ListKind, sort: SortKey, appears: bool, filtered: bool) -> (St
              (CASE WHEN release_id IS NOT NULL THEN display_track_number END),
              (CASE WHEN release_id IS NULL THEN filed_title END), id",
         ),
-        (ListKind::Tracks, _) => ("filed_title", "filed_title, id"),
+        (ListKind::Tracks | ListKind::Unrecognized(_), _) => ("filed_title", "filed_title, id"),
     };
     let membership = if filtered {
         format!(" AND {key} IN (SELECT value FROM json_each(?))")
@@ -215,7 +221,7 @@ pub fn hot_list_queries() -> [(&'static str, String); 10] {
         ("track_album", Tracks, Album),
         ("track_plays", Tracks, Plays),
     ]
-    .map(|(index, kind, sort)| (index, list_sql(kind, sort, true, false).0))
+    .map(|(index, kind, sort)| (index, list_sql(&kind, &sort, true, false).0))
 }
 
 impl Ordered {
@@ -236,18 +242,18 @@ impl Ordered {
         {
             intersect(narrow::artist_members(
                 connection,
-                plan.kind,
+                &plan.kind,
                 artist,
                 plan.appears,
             )?);
         }
         for predicate in &plan.narrow {
-            intersect(narrow::members(connection, plan.kind, predicate, now_ms)?);
+            intersect(narrow::members(connection, &plan.kind, predicate, now_ms)?);
         }
         if let Some(needle) = &plan.text {
-            intersect(narrow::text_members(connection, plan.kind, needle)?);
+            intersect(narrow::text_members(connection, &plan.kind, needle)?);
         }
-        let (sql, count_sql) = list_sql(plan.kind, plan.sort, plan.appears, members.is_some());
+        let (sql, count_sql) = list_sql(&plan.kind, &plan.sort, plan.appears, members.is_some());
         let mut params = Vec::new();
         if plan.sort == SortKey::Discography {
             params.push(artist.into());
@@ -292,7 +298,11 @@ fn year_label(row: &Row<'_>) -> rusqlite::Result<String> {
         .map_or_else(|| "No year".into(), |y| y.to_string()))
 }
 
-fn section(row: &Row<'_>, sort: SortKey, now_ms: i64) -> rusqlite::Result<(String, Option<Shelf>)> {
+fn section(
+    row: &Row<'_>,
+    sort: &SortKey,
+    now_ms: i64,
+) -> rusqlite::Result<(String, Option<Shelf>)> {
     let label = match sort {
         SortKey::Discography => {
             let shelf = Shelf::ALL
@@ -340,7 +350,7 @@ pub(super) fn resolve(
     } else {
         ordered.visit(connection, |index, row| {
             if sections_needed {
-                let (label, shelf) = section(row, plan.sort, now_ms)?;
+                let (label, shelf) = section(row, &plan.sort, now_ms)?;
                 if sections.last().is_none_or(|last| last.label != label) {
                     sections.push(Section {
                         label,
@@ -421,7 +431,7 @@ fn year_month(at_ms: i64) -> (i64, i64) {
 
 pub(super) fn key_of(
     connection: &Connection,
-    kind: ListKind,
+    kind: &ListKind,
     id: Id,
     album_group: Option<bool>,
 ) -> Result<Option<i64>, Error> {
@@ -432,6 +442,7 @@ pub(super) fn key_of(
         }
         (ListKind::Albums, _) => super::canonical_id(connection, "release_group", id),
         (ListKind::Tracks, _) => super::canonical_id(connection, "track", id),
+        (ListKind::Unrecognized(_), _) => Ok(None),
     }
 }
 
@@ -454,7 +465,7 @@ pub(super) fn locate(
     }
     let target = match target {
         LocateTarget::Key { id, album_group } => {
-            key_of(connection, plan.kind, id, album_group)?.map(Target::Key)
+            key_of(connection, &plan.kind, id, album_group)?.map(Target::Key)
         }
         LocateTarget::Prefix(p) if !p.trim().is_empty() => match plan.sort {
             SortKey::Year => Some(Target::Prefix(p.trim().to_ascii_lowercase())),

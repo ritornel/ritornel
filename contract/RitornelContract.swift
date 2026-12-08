@@ -1734,10 +1734,27 @@ public struct LinkTracksParams: Codable, Hashable, Sendable {
     }
 }
 
-public enum ListKind: String, Codable, Hashable, Sendable {
-    case artists = "artists"
-    case albums = "albums"
-    case tracks = "tracks"
+public enum ListKind: RawRepresentable, Codable, Hashable, Sendable {
+    case artists
+    case albums
+    case tracks
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "artists": self = .artists
+        case "albums": self = .albums
+        case "tracks": self = .tracks
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .artists: return "artists"
+        case .albums: return "albums"
+        case .tracks: return "tracks"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct ListParams: Codable, Hashable, Sendable {
@@ -2005,15 +2022,42 @@ public enum OutputProblemReason: String, Codable, Hashable, Sendable {
     case unreachable = "unreachable"
 }
 
-public enum Permission: String, Codable, Hashable, Sendable {
-    case libraryRead = "library:read"
-    case libraryWrite = "library:write"
-    case playbackControl = "playback:control"
-    case statusRead = "status:read"
-    case foldersManage = "folders:manage"
-    case serverManage = "server:manage"
-    case servicesConnect = "services:connect"
-    case accessManage = "access:manage"
+public enum Permission: RawRepresentable, Codable, Hashable, Sendable {
+    case libraryRead
+    case libraryWrite
+    case playbackControl
+    case statusRead
+    case foldersManage
+    case serverManage
+    case servicesConnect
+    case accessManage
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "library:read": self = .libraryRead
+        case "library:write": self = .libraryWrite
+        case "playback:control": self = .playbackControl
+        case "status:read": self = .statusRead
+        case "folders:manage": self = .foldersManage
+        case "server:manage": self = .serverManage
+        case "services:connect": self = .servicesConnect
+        case "access:manage": self = .accessManage
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .libraryRead: return "library:read"
+        case .libraryWrite: return "library:write"
+        case .playbackControl: return "playback:control"
+        case .statusRead: return "status:read"
+        case .foldersManage: return "folders:manage"
+        case .serverManage: return "server:manage"
+        case .servicesConnect: return "services:connect"
+        case .accessManage: return "access:manage"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public enum Platform: String, Codable, Hashable, Sendable {
@@ -2878,15 +2922,42 @@ public struct Sort: Codable, Hashable, Sendable {
     }
 }
 
-public enum SortKey: String, Codable, Hashable, Sendable {
-    case name = "name"
-    case artist = "artist"
-    case title = "title"
-    case year = "year"
-    case added = "added"
-    case album = "album"
-    case discography = "discography"
-    case plays = "plays"
+public enum SortKey: RawRepresentable, Codable, Hashable, Sendable {
+    case name
+    case artist
+    case title
+    case year
+    case added
+    case album
+    case discography
+    case plays
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "name": self = .name
+        case "artist": self = .artist
+        case "title": self = .title
+        case "year": self = .year
+        case "added": self = .added
+        case "album": self = .album
+        case "discography": self = .discography
+        case "plays": self = .plays
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .name: return "name"
+        case .artist: return "artist"
+        case .title: return "title"
+        case .year: return "year"
+        case .added: return "added"
+        case .album: return "album"
+        case .discography: return "discography"
+        case .plays: return "plays"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct SourcesAddParams: Codable, Hashable, Sendable {
@@ -3056,10 +3127,48 @@ public enum TokenRole: String, Codable, Hashable, Sendable {
     case monitor = "monitor"
 }
 
+public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
+    case servers
+    case players
+    case jobs
+    case library
+    case playback
+    case progress
+    case queue
+    case devices
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "servers": self = .servers
+        case "players": self = .players
+        case "jobs": self = .jobs
+        case "library": self = .library
+        case "playback": self = .playback
+        case "progress": self = .progress
+        case "queue": self = .queue
+        case "devices": self = .devices
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .servers: return "servers"
+        case .players: return "players"
+        case .jobs: return "jobs"
+        case .library: return "library"
+        case .playback: return "playback"
+        case .progress: return "progress"
+        case .queue: return "queue"
+        case .devices: return "devices"
+        case let .unrecognized(s): return s
+        }
+    }
+}
+
 public struct TopicsParams: Codable, Hashable, Sendable {
     public var playerId: RitornelID<IDKinds.player>?
-    public var topics: [ToServer.Topic]
-    public init(playerId: RitornelID<IDKinds.player>? = nil, topics: [ToServer.Topic]) {
+    public var topics: [Topic]
+    public init(playerId: RitornelID<IDKinds.player>? = nil, topics: [Topic]) {
         self.playerId = playerId
         self.topics = topics
     }
@@ -3185,17 +3294,6 @@ public struct WatchingParams: Codable, Hashable, Sendable {
 public enum ToServer {
     public typealias PlaybackEvent = SharedPlaybackEvent<TrackSummary>
     public typealias PlaybackState = SharedPlaybackState<TrackSummary>
-    public enum Topic: String, Codable, Hashable, Sendable {
-        case servers = "servers"
-        case players = "players"
-        case jobs = "jobs"
-        case library = "library"
-        case playback = "playback"
-        case progress = "progress"
-        case queue = "queue"
-        case devices = "devices"
-    }
-
     public struct TrackSummary: Codable, Hashable, Sendable {
         public var album: String?
         public var artist: String?
@@ -7107,18 +7205,51 @@ public struct PlayersList: Codable, Hashable, Sendable {
     }
 }
 
-public enum PredicateName: String, Codable, Hashable, Sendable {
-    case byArtist = "by_artist"
-    case withArtist = "with_artist"
-    case noRecord = "no_record"
-    case ratedAtLeast = "rated_at_least"
-    case addedWithin = "added_within"
-    case playedWithin = "played_within"
-    case ofKind = "of_kind"
-    case artists = "artists"
-    case albums = "albums"
-    case tracks = "tracks"
-    case all = "all"
+public enum PredicateName: RawRepresentable, Codable, Hashable, Sendable {
+    case byArtist
+    case withArtist
+    case noRecord
+    case ratedAtLeast
+    case addedWithin
+    case playedWithin
+    case ofKind
+    case artists
+    case albums
+    case tracks
+    case all
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "by_artist": self = .byArtist
+        case "with_artist": self = .withArtist
+        case "no_record": self = .noRecord
+        case "rated_at_least": self = .ratedAtLeast
+        case "added_within": self = .addedWithin
+        case "played_within": self = .playedWithin
+        case "of_kind": self = .ofKind
+        case "artists": self = .artists
+        case "albums": self = .albums
+        case "tracks": self = .tracks
+        case "all": self = .all
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .byArtist: return "by_artist"
+        case .withArtist: return "with_artist"
+        case .noRecord: return "no_record"
+        case .ratedAtLeast: return "rated_at_least"
+        case .addedWithin: return "added_within"
+        case .playedWithin: return "played_within"
+        case .ofKind: return "of_kind"
+        case .artists: return "artists"
+        case .albums: return "albums"
+        case .tracks: return "tracks"
+        case .all: return "all"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct PreviewShown: Codable, Hashable, Sendable {
@@ -7872,8 +8003,8 @@ public enum StreamTier: RawRepresentable, Codable, Hashable, Sendable {
 public struct Subscriptions: Codable, Hashable, Sendable {
     public var playerId: RitornelID<IDKinds.player>?
     public var server: ServersEvent?
-    public var topics: [FromServer.Topic]
-    public init(playerId: RitornelID<IDKinds.player>? = nil, server: ServersEvent? = nil, topics: [FromServer.Topic]) {
+    public var topics: [Topic]
+    public init(playerId: RitornelID<IDKinds.player>? = nil, server: ServersEvent? = nil, topics: [Topic]) {
         self.playerId = playerId
         self.server = server
         self.topics = topics
@@ -8689,44 +8820,6 @@ public struct YearSpan: Codable, Hashable, Sendable {
 public enum FromServer {
     public typealias PlaybackEvent = SharedPlaybackEvent<TrackSummary>
     public typealias PlaybackState = SharedPlaybackState<TrackSummary>
-    public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
-        case servers
-        case players
-        case jobs
-        case library
-        case playback
-        case progress
-        case queue
-        case devices
-        case unrecognized(String)
-        public init(rawValue: String) {
-            switch rawValue {
-            case "servers": self = .servers
-            case "players": self = .players
-            case "jobs": self = .jobs
-            case "library": self = .library
-            case "playback": self = .playback
-            case "progress": self = .progress
-            case "queue": self = .queue
-            case "devices": self = .devices
-            default: self = .unrecognized(rawValue)
-            }
-        }
-        public var rawValue: String {
-            switch self {
-            case .servers: return "servers"
-            case .players: return "players"
-            case .jobs: return "jobs"
-            case .library: return "library"
-            case .playback: return "playback"
-            case .progress: return "progress"
-            case .queue: return "queue"
-            case .devices: return "devices"
-            case let .unrecognized(s): return s
-            }
-        }
-    }
-
     public struct TrackSummary: Codable, Hashable, Sendable {
         public var album: String?
         public var artist: String?

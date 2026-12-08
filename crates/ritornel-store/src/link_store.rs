@@ -629,6 +629,7 @@ mod tests {
     use super::*;
     use crate::testing::{CountingEntropy, FixedClock};
     use crate::{Fingerprint, Role, ServerStore};
+    use ritornel_contract::Permission;
 
     fn store() -> ServerStore {
         let store = ServerStore::open_in_memory(
@@ -1000,6 +1001,34 @@ mod tests {
         assert!(store.revoke_link_session(again).unwrap());
         assert!(!store.revoke_link_session(again).unwrap());
         assert_eq!(active(&store), [staying]);
+    }
+
+    #[test]
+    fn unknown_permission_is_never_stored_nor_read_back() {
+        let store = store();
+        let peer = Id::from_bytes([0x58; 16]);
+        let asked = PermissionSet::from_slice(&[
+            Permission::LibraryRead,
+            Permission::StatusRead,
+            Permission::parse("mixes:write"),
+        ]);
+        let (session, _) = store
+            .issue_link_session(peer, [7; 32], "desk", None, asked)
+            .unwrap();
+        let kept = store.read(move |connection| {
+            let sql = "SELECT permissions_json FROM session WHERE public_uuid = ?1";
+            let read = connection.query_row(sql, [session.as_bytes()], sql_row::scalar::<String>);
+            Ok(read?)
+        });
+        assert_eq!(kept.unwrap(), r#"["library:read","status:read"]"#);
+        store
+            .transact(move |transaction, _, _| {
+                let sql = r#"UPDATE session SET permissions_json = '["library:read","mixes:write"]'
+                             WHERE public_uuid = ?1"#;
+                Ok(transaction.execute(sql, [session.as_bytes()])?)
+            })
+            .unwrap();
+        assert!(matches!(store.link_sessions(), Err(Error::Corrupt(_))));
     }
 
     #[test]

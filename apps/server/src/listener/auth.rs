@@ -87,7 +87,7 @@ impl Authenticated {
         self.caller
     }
 
-    pub(super) const fn has(&self, permission: Permission) -> bool {
+    pub(super) const fn has(&self, permission: &Permission) -> bool {
         self.caller.grant.permissions.contains(permission)
     }
 

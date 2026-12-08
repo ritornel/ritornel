@@ -69,7 +69,7 @@ pub(crate) fn hits_of(results: &SearchResults) -> Vec<Hit> {
 pub(crate) fn top_of(hits: &[Hit], results: &SearchResults) -> usize {
     let found = hits.iter().position(|hit| {
         matches!(
-            (hit, results.top),
+            (hit, &results.top),
             (Hit::Artist(_), Some(ListKind::Artists))
                 | (Hit::Album(_), Some(ListKind::Albums))
                 | (Hit::Song(_), Some(ListKind::Tracks))
@@ -813,6 +813,28 @@ impl Render for SearchBox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_top_kind_lights_first_hit() {
+        let artist = ArtistRow {
+            artist_id: (Id::from_bytes([1; 16])).into(),
+            name: Some("Harbour".to_owned()),
+            sort_name: None,
+            album_count: 1,
+            track_count: 1,
+            image_id: None,
+            portrait: false,
+        };
+        let results = SearchResults {
+            albums: Vec::new(),
+            artists: vec![artist.clone()],
+            catalog_revision: 1,
+            library_revision: 1,
+            top: Some(ListKind::parse("playlists")),
+            tracks: Vec::new(),
+        };
+        assert_eq!(top_of(&[Hit::Artist(artist)], &results), 0);
+    }
 
     #[test]
     fn previous_hits_stay_visible_until_the_next_search_fails() {

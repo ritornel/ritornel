@@ -14,7 +14,7 @@ use ritornel_client::Client;
 use ritornel_client::contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
     DevicesList, DevicesMusic, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync,
-    DevicesUnmanaged, JobsCancel, JobsGet, LibraryCreate, LibraryScan, SourcesAdd,
+    DevicesUnmanaged, JobsCancel, JobsGet, LibraryCreate, LibraryScan, ServerStatus, SourcesAdd,
 };
 use ritornel_client::contract::{
     AddDeviceFolderParams, CONTRACT_VERSION, ClientKind, Device, DeviceActivity, DeviceAmount,
@@ -756,6 +756,40 @@ fn reasons(device: &Device) -> Vec<DeviceAttentionCode> {
 }
 
 // --------------------------------------------------------------- the folder
+
+/// A stored rule holding a word this server does not know, as a newer
+/// server on the same library may leave, fails the answer that holds the
+/// rule, and the list of devices leaves that device out rather than fail.
+#[tokio::test]
+async fn device_whose_stored_rule_holds_unknown_word_is_left_out_of_list() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (spoiled, _) = rig.folder("car").await;
+        let (kept, _) = rig.folder("bike").await;
+        rig.ready(spoiled).await;
+        rig.ready(kept).await;
+        rig.want_everything(spoiled).await;
+        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+        let spoil =
+            r#"UPDATE sync_rule SET query_json = replace(query_json, '"album"', '"tempo"')"#;
+        assert_eq!(db.execute(spoil, []).unwrap(), 1);
+        drop(db);
+        let listed: Vec<Id> = rig
+            .list()
+            .await
+            .iter()
+            .map(|d| d.device_id.into())
+            .collect();
+        assert_eq!(listed, [kept]);
+        let params = DeviceParams {
+            device_id: spoiled.into(),
+        };
+        assert!(rig.client.call::<DevicesGet>(&params).await.is_err());
+        rig.get(kept).await;
+        rig.client.call::<ServerStatus>(&NoParams {}).await.unwrap();
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn a_folder_is_set_up_synced_and_the_second_sync_has_nothing_to_do() {

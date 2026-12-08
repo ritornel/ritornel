@@ -1166,7 +1166,7 @@ impl Core {
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
         use super::DeviceMethod;
-        let show_paths = session.has(Permission::FoldersManage);
+        let show_paths = session.has(&Permission::FoldersManage);
         match method {
             DeviceMethod::List => {
                 self.on_the_hub::<DevicesList>(stores, params, |at, _| self.devices_list(at))
@@ -1227,14 +1227,19 @@ impl Core {
             .ok_or_else(no_device)
     }
 
+    /// Every device. One whose stored words this server does not know is
+    /// left out, and a warning logged, rather than fail the list.
     fn devices_list(&self, at: &Shown<'_>) -> Result<DeviceList, RpcError> {
-        let devices = at
-            .library
-            .sync_targets()
-            .map_err(in_library)?
-            .iter()
-            .map(|target| at.device(target.id))
-            .collect::<Result<_, _>>()?;
+        let mut devices = Vec::new();
+        for (id, target) in at.library.sync_targets_each().map_err(in_library)? {
+            match target {
+                Ok(_) => devices.push(at.device(id)?),
+                Err(error @ ritornel_engine::Error::Corrupt(_)) => {
+                    tracing::warn!(device = %id, %error, "leaving out a device it cannot read");
+                }
+                Err(error) => return Err(in_library(error)),
+            }
+        }
         Ok(DeviceList { devices })
     }
 
@@ -2577,7 +2582,7 @@ fn check_rules(library: &LibraryStore, rules: &[SyncRuleSpec]) -> Result<(), Rpc
             return Err(invalid("rules", "a limit is at least one row"));
         }
         library
-            .validate_query(rule.list, &rule.query)
+            .validate_query(rule.list.clone(), &rule.query)
             .map_err(|error| match error {
                 ritornel_engine::ListError::Invalid(why)
                 | ritornel_engine::ListError::NotFound(why)
