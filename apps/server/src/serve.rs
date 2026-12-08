@@ -245,6 +245,7 @@ struct TestHooks {
     fail_after_scan_step: Option<i64>,
     null_output_speed: Option<u32>,
     fail_at_position_ms: Option<i64>,
+    #[cfg(any(test, feature = "test-hooks"))]
     fail_saves_after_ms: Option<i64>,
     fail_after_ingest: bool,
     lastfm_url: Option<String>,
@@ -256,7 +257,7 @@ struct TestHooks {
 }
 
 impl TestHooks {
-    #[cfg(feature = "test-hooks")]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn read(env: Env<'_>) -> Self {
         let text = |name: &str| env(name).and_then(|value| value.into_string().ok());
         let number = |name: &str| text(name).and_then(|value| value.parse::<i64>().ok());
@@ -280,7 +281,7 @@ impl TestHooks {
         }
     }
 
-    #[cfg(not(feature = "test-hooks"))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     fn read(_: Env<'_>) -> Self {
         Self::default()
     }
@@ -312,6 +313,7 @@ fn playback(output: Option<&str>, settings: &Settings, hooks: &TestHooks) -> Pla
         volume_curve: settings.volume_curve,
         opener: None,
         fail_at_position_ms: hooks.fail_at_position_ms,
+        #[cfg(any(test, feature = "test-hooks"))]
         fail_saves_after_ms: hooks.fail_saves_after_ms,
         fail_after_ingest: hooks.fail_after_ingest,
         media_session: !settings.no_media_session,

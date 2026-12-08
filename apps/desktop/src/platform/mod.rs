@@ -44,10 +44,18 @@ use fallback as system;
 pub(crate) use system::{
     CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, KEYS, MONO_FONT, SERVER_APART, SHOW_FOLDER,
     THIS_COMPUTER, UI_FONT, accents, bring_forward_quietly, choose_folder, fit_window, footprint,
-    forget_main_window, give_back, hold_appearance, keep_out_of_the_dock, key_text, locale,
-    main_window, memory_line, pop_up_menu, scroll_details, settings_dir, start, start_server,
-    started_here, stop_server, swiped_back,
+    forget_main_window, give_back, hold_appearance, key_text, locale, main_window, memory_line,
+    pop_up_menu, scroll_details, settings_dir, start, start_server, started_here, stop_server,
+    swiped_back,
 };
+
+#[cfg(any(test, feature = "dev-tools"))]
+#[cfg(target_os = "macos")]
+pub(crate) use mac::keep_out_of_the_dock;
+
+#[cfg(any(test, feature = "dev-tools"))]
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn keep_out_of_the_dock() {}
 
 #[cfg(feature = "dev-tools")]
 pub(crate) use system::{dismiss_menu, screenshot};
@@ -418,10 +426,6 @@ mod fallback {
 
     /// The window in front without taking the keyboard from whoever is at the machine.
     pub(crate) fn bring_forward_quietly(_window: &gpui::Window) {}
-
-    /// The app runs without a place in the Dock or the menu bar, for a test
-    /// that must not be seen by whoever is at the machine.
-    pub(crate) fn keep_out_of_the_dock() {}
 
     /// The process's memory as the system's own monitor counts it, in bytes.
     pub(crate) fn footprint() -> Option<u64> {

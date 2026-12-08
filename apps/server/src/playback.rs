@@ -45,6 +45,7 @@ pub struct PlaybackRun {
     pub fail_at_position_ms: Option<i64>,
     /// For the record's tests alone: once the playing track passes this
     /// position, saving its listen fails, and playback goes on.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fail_saves_after_ms: Option<i64>,
     /// For the crash test alone: the server aborts once the library has
     /// taken a listen in and before `server.db` lets it go.
@@ -313,7 +314,6 @@ pub(crate) fn restore(
         checkpoint_every_ms: CHECKPOINT_EVERY_MS,
         close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
         fail_at_position_ms: run.fail_at_position_ms,
-        fail_saves_after_ms: run.fail_saves_after_ms,
     };
     let (player, _) = Player::restore(
         setup,
@@ -322,6 +322,8 @@ pub(crate) fn restore(
         library.map(|library| library.store() as &dyn ritornel_playback::Catalog),
     )
     .map_err(crate::Error::Store)?;
+    #[cfg(any(test, feature = "test-hooks"))]
+    let player = player.with_save_failure(run.fail_saves_after_ms);
     let state = player.state();
     // Every start of a server with an output says this, so it is not news.
     debug!(

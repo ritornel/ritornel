@@ -80,7 +80,9 @@ pub use data_dir::HeldDir;
 #[cfg(feature = "mtp")]
 pub use devices::SystemMtp;
 #[cfg(feature = "portable-sync")]
-pub use devices::{DevicesRun, MtpHost, RunHook, RunPoint, SystemVolumes, VolumeHost};
+pub use devices::{DevicesRun, MtpHost, SystemVolumes, VolumeHost};
+#[cfg(all(feature = "portable-sync", any(test, feature = "test-hooks")))]
+pub use devices::{RunHook, RunPoint};
 pub use dispatch::NoCover;
 pub use error::{EXIT_FAILED, EXIT_IN_USE, EXIT_USAGE, Error};
 pub use jobs::Run;

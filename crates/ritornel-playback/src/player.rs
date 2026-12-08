@@ -206,10 +206,6 @@ pub struct PlayerSetup {
     /// For the crash test alone: stop with [`Error::FailPoint`] once the
     /// track playing passes this position, without saving anything.
     pub fail_at_position_ms: Option<i64>,
-    /// For the record's tests alone: once the track playing passes this
-    /// position, every save fails as a full disk's would, and playback
-    /// goes on.
-    pub fail_saves_after_ms: Option<i64>,
 }
 
 /// The track in an entry, with the copy that was opened for it.
@@ -570,6 +566,8 @@ pub struct Player {
     /// Why saving fails, from the first save that failed until one works:
     /// what the record's sign says. The next save tries again.
     save_failing: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    fail_saves_after_ms: Option<i64>,
     /// What is wrong with the output, from when it first went or could
     /// not be opened until a track is opened on it.
     output_failing: Option<OutputFailing>,
@@ -716,6 +714,8 @@ impl Player {
             output_closed: false,
             span: 0,
             save_failing: None,
+            #[cfg(any(test, feature = "test-support"))]
+            fail_saves_after_ms: None,
             output_failing: None,
             resume_listen: session.resume_listen,
             taken_at: None,
@@ -1204,21 +1204,7 @@ impl Player {
         if !self.recorder.due(live, self.setup.checkpoint_every_ms) {
             return;
         }
-        let place = (self.entry_row(), self.position(), self.resume_listen);
-        let mono = self.setup.timekeeper.mono_ms();
-        let saved = match self.setup.fail_saves_after_ms {
-            Some(limit) if self.position() >= limit => Err(Error::Io(std::io::Error::other(
-                "a test asked for saves to fail",
-            ))),
-            _ => save_listens(
-                server,
-                self.setup.player_id,
-                self.recorder.unsaved(live),
-                place,
-                mono,
-            ),
-        };
-        match saved {
+        match self.save_checkpoint(server, live) {
             Ok(()) => {
                 self.save_failing = None;
                 if self.recorder.saved(live) {
@@ -1227,6 +1213,32 @@ impl Player {
             }
             Err(error) => self.save_failing = Some(error.to_string()),
         }
+    }
+
+    fn save_checkpoint(&self, server: &ServerStore, live: Played) -> Result<(), Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .fail_saves_after_ms
+            .is_some_and(|limit| self.position() >= limit)
+        {
+            return Err(Error::Io(std::io::Error::other(
+                "a test asked for saves to fail",
+            )));
+        }
+        save_listens(
+            server,
+            self.setup.player_id,
+            self.recorder.unsaved(live),
+            (self.entry_row(), self.position(), self.resume_listen),
+            self.setup.timekeeper.mono_ms(),
+        )
+    }
+
+    /// Makes listen saves fail once playback reaches this position.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_save_failure(mut self, after_ms: Option<i64>) -> Self {
+        self.fail_saves_after_ms = after_ms;
+        self
     }
 
     /// Why the player's saves are failing, while they are: from the first

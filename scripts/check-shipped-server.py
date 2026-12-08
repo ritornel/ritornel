@@ -2,7 +2,9 @@
 """Checks a `ritornel-server` built the way it ships, with neither the
 `test-hooks` nor the `invent` feature, and starts it once.
 
-    python scripts/check-shipped-server.py [<ritornel-server>]
+    python scripts/check-shipped-server.py [<ritornel-server>] [--desktop <desktop-binary>]
+
+With only --desktop, scans the desktop executable without starting a server.
 
 The default is ritornel-server in the debug folder of `CARGO_TARGET_DIR`, or
 of target, which `mise run shipped-server` builds with the default features
@@ -25,6 +27,7 @@ It checks that the binary:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import queue
@@ -107,9 +110,13 @@ def run(server: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def check_no_test_hooks(server: Path) -> None:
-    if b"RITORNEL_TEST_" in server.read_bytes():
-        fail(f"{server} holds RITORNEL_TEST_ names: it was built with test-hooks")
+def check_no_test_hooks(binary: Path) -> None:
+    if not binary.is_file():
+        fail(f"no executable at {binary}")
+    data = binary.read_bytes()
+    if b"RITORNEL_TEST_" in data or "RITORNEL_TEST_".encode("utf-16le") in data:
+        fail(f"{binary} contains RITORNEL_TEST_: built with test-hooks or dev-tools, "
+             "or a test-only read is not cfg-gated")
 
 
 def check_refused(server: Path, scratch: Path) -> None:
@@ -199,13 +206,21 @@ def check_serves(server: Path, scratch: Path) -> None:
         if child.poll() is None:
             stop(child)
 
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Check shipped server and desktop binaries")
+    parser.add_argument("server", type=Path, nargs="?")
+    parser.add_argument("--desktop", type=Path)
+    args = parser.parse_args()
+    if args.desktop is not None:
+        check_no_test_hooks(args.desktop)
+        print(f"check-shipped-server: {args.desktop} contains no test controls")
+        if args.server is None:
+            return
     default = Path(os.environ.get("CARGO_TARGET_DIR") or "target") / "debug" / "ritornel-server"
     if sys.platform == "win32":
         default = default.with_suffix(".exe")
-    server = Path(sys.argv[1]) if len(sys.argv) > 1 else default
-    if not server.is_file():
-        fail(f"no server at {server}")
+    server = args.server or default
     check_no_test_hooks(server)
     with tempfile.TemporaryDirectory(prefix="ritornel-shipped-server-") as scratch:
         check_refused(server, Path(scratch))

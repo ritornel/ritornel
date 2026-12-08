@@ -601,7 +601,6 @@ impl Core {
             checkpoint_every_ms: CHECKPOINT_EVERY_MS,
             close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
             fail_at_position_ms: None,
-            fail_saves_after_ms: None,
         };
         let library = stores.library_read();
         let open = Arc::new(OpenCancel::default());
@@ -1431,7 +1430,6 @@ mod tests {
                     checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
                     close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
                     fail_at_position_ms: None,
-                    fail_saves_after_ms: None,
                 };
                 Player::restore(setup, Box::new(renderer), stores.server(), None)
             })
@@ -1810,7 +1808,6 @@ mod tests {
                             checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
                             close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
                             fail_at_position_ms: None,
-                            fail_saves_after_ms: None,
                         };
                         Player::restore(setup, Box::new(renderer), stores.server(), None)
                     })
@@ -1941,7 +1938,6 @@ mod tests {
                     checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
                     close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
                     fail_at_position_ms: None,
-                    fail_saves_after_ms: None,
                 };
                 Player::restore(setup, Box::new(renderer), stores.server(), None)
             })
@@ -1990,7 +1986,6 @@ mod tests {
                     checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
                     close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
                     fail_at_position_ms: None,
-                    fail_saves_after_ms: None,
                 };
                 Player::restore(setup, Box::new(renderer), stores.server(), None)
             })
@@ -2044,7 +2039,6 @@ mod tests {
                             checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
                             close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
                             fail_at_position_ms: None,
-                            fail_saves_after_ms: None,
                         };
                         Player::restore(setup, Box::new(renderer), stores.server(), None)
                     })
@@ -2154,7 +2148,6 @@ mod tests {
                             checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
                             close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
                             fail_at_position_ms: None,
-                            fail_saves_after_ms: None,
                         };
                         Player::restore(setup, Box::new(renderer), stores.server(), None)
                     })
@@ -2328,7 +2321,6 @@ mod tests {
                             checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
                             close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
                             fail_at_position_ms: None,
-                            fail_saves_after_ms: None,
                         };
                         Player::restore(setup, Box::new(renderer), stores.server(), None)
                     })

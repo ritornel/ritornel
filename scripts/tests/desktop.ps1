@@ -7,7 +7,7 @@ if ($ast.ScriptRequirements.RequiredPSVersion -lt [version]'7.0') {
     throw 'The demo requires PowerShell 7 to pass each process argument separately.'
 }
 . $runner
-Build-Server
+$server = Build-Bin apps/server/Cargo.toml ritornel-server @('--release')
 $data = Join-Path ([IO.Path]::GetTempPath()) ("Ritornel demo " + [Guid]::NewGuid())
 try {
     $child = Start-Served $data

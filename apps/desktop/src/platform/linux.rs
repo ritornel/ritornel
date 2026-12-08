@@ -23,8 +23,8 @@ use ritornel_client::launch::Program;
 pub(crate) use super::fallback::{
     CHROME, CONTROL_ACCENT, FEEL, FITTING_SHOWS, KEYS, MONO_FONT, SHOW_FOLDER, THIS_COMPUTER,
     UI_FONT, bring_forward_quietly, choose_folder, fit_window, footprint, forget_main_window,
-    give_back, hold_appearance, keep_out_of_the_dock, key_text, locale, main_window, memory_line,
-    pop_up_menu, scroll_details, settings_dir, swiped_back,
+    give_back, hold_appearance, key_text, locale, main_window, memory_line, pop_up_menu,
+    scroll_details, settings_dir, swiped_back,
 };
 
 #[cfg(feature = "dev-tools")]

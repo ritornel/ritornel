@@ -39,8 +39,10 @@ use ritornel_transcode::{
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
+#[cfg(any(test, feature = "test-hooks"))]
+use super::RunPoint;
 use super::read::{self, ReadNow};
-use super::{Device, Live, Logs, Open, RunPoint, log_failed, plan};
+use super::{Device, Live, Logs, Open, log_failed, plan};
 use crate::dispatch::{Core, Transcodes, track_row};
 use crate::jobs::SAVE_EVERY;
 
@@ -103,6 +105,7 @@ enum Ended {
     /// It could not be done, for this reason, with what the system said.
     Failed(SyncRunErrorCode, Option<String>),
     /// A test ended it as a crash would.
+    #[cfg(any(test, feature = "test-hooks"))]
     Crashed,
 }
 
@@ -191,6 +194,7 @@ pub(crate) fn start_job(
         }
     };
     let run = run_of(job.public_id);
+    #[cfg(any(test, feature = "test-hooks"))]
     core.synced().at(RunPoint::Queued);
     device.state().run = Some(Live::new(run, job.public_id, params.begin_again));
     core.synced()
@@ -258,12 +262,17 @@ pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) 
     let device = serde_json::from_str::<RunParams>(&job.params_json)
         .ok()
         .and_then(|params| core.synced().get(params.device_id));
+    #[cfg(any(test, feature = "test-hooks"))]
     core.synced().at(RunPoint::Claimed);
     if let Some(device) = &device {
         // Whatever becomes of it here, it is the device's by then.
         drop(super::lock(&device.starting));
     }
-    let spawned = if core.synced().at(RunPoint::Spawning) {
+    let spawn = || {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if !core.synced().at(RunPoint::Spawning) {
+            return Err(std::io::Error::other("a test refuses the thread"));
+        }
         let (core_, device) = (Arc::clone(core), device.clone());
         let shutdown = Arc::clone(shutdown);
         core.synced().spawn("ritornel-device-sync", move || {
@@ -272,10 +281,8 @@ pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) 
                 let_go(&core_, &device, job_id);
             }
         })
-    } else {
-        Err(std::io::Error::other("a test refuses the thread"))
     };
-    if let Err(failed) = spawned {
+    if let Err(failed) = spawn() {
         error!(job_id = %job_id, error = %failed, "a sync could not begin");
         finish_job(core, row, JobState::Failed, Some(failed.to_string()));
         if let Some(device) = device {
@@ -289,7 +296,9 @@ pub(crate) fn start_run(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) 
 fn let_go(core: &Core, device: &Device, job: Id) {
     let mut state = device.state();
     let (was_frozen, last_step) = match state.run.as_ref() {
-        Some(live) if live.job == job && !live.crashed => (live.frozen, live.step),
+        #[cfg(any(test, feature = "test-hooks"))]
+        Some(live) if live.crashed => return,
+        Some(live) if live.job == job => (live.frozen, live.step),
         _ => return,
     };
     state.run = None;
@@ -417,6 +426,7 @@ fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
         }
         changed.extend([DeviceChange::Actions, DeviceChange::Music]);
         core.synced().changed(&device, &changed);
+        #[cfg(any(test, feature = "test-hooks"))]
         core.synced().at(RunPoint::AfterRun);
         read::read_and_plan(core, &device);
     } else {
@@ -494,6 +504,7 @@ impl<'a> Run<'a> {
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     fn at(&self, point: RunPoint) -> Result<(), Ended> {
         if self.core.synced().at(point) {
             Ok(())
@@ -554,6 +565,7 @@ impl<'a> Run<'a> {
             Err(Ended::Failed(code, detail)) => {
                 (DeviceOutcome::Failed, Some(SyncRunError { code, detail }))
             }
+            #[cfg(any(test, feature = "test-hooks"))]
             Err(Ended::Crashed) => {
                 if let Some(live) = &mut self.device.state().run {
                     live.crashed = true;
@@ -865,9 +877,9 @@ impl<'a> Run<'a> {
             .and_then(|identity| identity.root);
         // The epoch in the library and the folder bound by its root here are
         // written under one hold, so no backup holds one without the other.
-        let begun = self
+        let (root, epoch) = self
             .core
-            .writing_both(|server, library| -> Result<_, Error> {
+            .writing_both(|server, library| -> Result<_, Ended> {
                 let root = match held {
                     Some(root) if !library.sync_root_used(root)? => root,
                     _ => Token(*server.fresh_id()?.as_bytes()),
@@ -876,15 +888,14 @@ impl<'a> Run<'a> {
                     server.expect_sync_root(self.device.id, held, root)?;
                 }
                 let epoch = library.begin_sync_epoch(self.run, beyond, root)?;
-                if !self.core.synced().at(RunPoint::EpochBegun) {
-                    return Ok(None);
-                }
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.at(RunPoint::EpochBegun)?;
                 if let Some(volume) = here.as_ref().and_then(|here| here.volume()) {
                     server.bind_sync_root(root, &volume.root)?;
                 }
-                Ok(Some((root, epoch)))
-            });
-        let (root, epoch) = begun.ok_or(Ended::CutOff)??.ok_or(Ended::Crashed)?;
+                Ok((root, epoch))
+            })
+            .ok_or(Ended::CutOff)??;
         self.core
             .synced()
             .changed(self.device, &[DeviceChange::State, DeviceChange::Music]);
@@ -934,9 +945,11 @@ impl<'a> Run<'a> {
         }
         .to_text();
         self.library(|_, library| library.expect_sync_marker(self.run, &marker))?;
+        #[cfg(any(test, feature = "test-hooks"))]
         self.at(RunPoint::MarkerExpected)?;
         open.session
             .write_marker(authority, Marker::Root, &marker)?;
+        #[cfg(any(test, feature = "test-hooks"))]
         self.at(RunPoint::MarkerWritten)?;
         let outcome = if done.in_part {
             DeviceOutcome::FailedInPart
@@ -1184,6 +1197,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             }
         };
         self.stop_warming();
+        #[cfg(any(test, feature = "test-hooks"))]
         if matches!(copied, Err(Ended::Crashed)) {
             return copied;
         }
@@ -1822,6 +1836,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             transfer,
             metadata,
         } = asked;
+        #[cfg(any(test, feature = "test-hooks"))]
         self.run.at(RunPoint::BeforeAction(todo.ordinal))?;
         // A master may have gone since its window was made.
         if todo.action.kind == Kind::Remove
@@ -1849,6 +1864,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             _ => Err(PutError::PreCall(DeviceError::NotAuthorised)),
         };
         drop(transfer);
+        #[cfg(any(test, feature = "test-hooks"))]
         self.run.at(RunPoint::AfterAction(todo.ordinal))?;
         match done {
             Ok(written_key) => {

@@ -134,7 +134,7 @@ jobs:
               r"apps/server/(?:Cargo\.toml\Z|"
               r"src/(?:main|lib|serve|cli|config|data_dir|lock|server_json|credential|listener|transport|session|preparing|server)\.rs\Z|"
               r"src/(?:listener|platform)/)|"
-              r"scripts/(?:desktop\.|hidden-display\.sh|wait-for-server\.sh|install\.sh|tests/)|"
+              r"scripts/(?:build-bin\.py|check-shipped-server|desktop\.|hidden-display\.sh|wait-for-server\.sh|install\.sh|tests/)|"
               r"Cargo\.(?:toml|lock)\Z|rust-toolchain\.toml\Z|mise\.toml\Z|\.config/)",
               re.DOTALL,
           )
@@ -300,6 +300,7 @@ jobs:
       - run: mise run clippy-config
       - run: mise run schema-check
       - run: mise run pr-summary-tests
+      - run: python scripts/check-shipped-server-tests.py
       - run: |
           python scripts/check-docs-tests.py
           python scripts/check-docs.py

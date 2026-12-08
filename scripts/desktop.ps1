@@ -38,51 +38,20 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $app = Join-Path $root 'apps\desktop'
-$server = Join-Path $root 'target\release\ritornel-server.exe'
-$ctl = Join-Path $root 'target\release\ritornelctl.exe'
-$gpui = Join-Path $app 'target\release\ritornel-gpui.exe'
-
 # Stops the script when the program it just ran failed.
 function Assert-Exit {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-# With -Invent the server is built with `invent`, which no shipped build
-# has, for the invented library `run` serves. `app` builds it as it ships.
-function Build-Server([string[]]$Packages = @('ritornel-server'), [switch]$Invent) {
-    $chosen = $Packages | ForEach-Object { '--package', $_ }
-    $features = if ($Invent) { @('--features', 'ritornel-server/invent') } else { @() }
-    cargo build --locked --release --quiet --manifest-path "$root\Cargo.toml" @chosen @features
+function Build-Bin([string]$Manifest, [string]$Binary, [string[]]$Options = @()) {
+    python "$root\scripts\build-bin.py" $Manifest $Binary @Options
     Assert-Exit
-}
-
-# Builds the debug `ritornel-server` binary (default features, matching
-# `mise run test` and `app`) for desktop real-server tests and returns its path.
-function Build-TestServer {
-    $lines = cargo build --locked --manifest-path "$root\Cargo.toml" `
-        --package ritornel-server --bin ritornel-server `
-        --message-format=json-render-diagnostics
-    Assert-Exit
-    $bin = $lines |
-        ForEach-Object {
-            if ($_.StartsWith('{')) { $_ | ConvertFrom-Json }
-        } |
-        Where-Object {
-            $_.reason -eq 'compiler-artifact' -and
-            $_.target.name -eq 'ritornel-server' -and
-            $_.executable
-        } |
-        Select-Object -Last 1 -ExpandProperty executable
-    if (-not $bin -or -not (Test-Path $bin -PathType Leaf)) {
-        throw 'Could not locate built ritornel-server binary for desktop tests.'
-    }
-    $bin
 }
 
 function Build-App([switch]$DevTools) {
-    $features = if ($DevTools) { @('--features', 'dev-tools') } else { @() }
-    cargo build --locked --release --quiet --manifest-path "$app\Cargo.toml" @features
-    Assert-Exit
+    $options = @('--release')
+    if ($DevTools) { $options += '--features', 'dev-tools' }
+    Build-Bin apps/desktop/Cargo.toml ritornel-gpui $options
 }
 
 # Starts a silent server on $Data, with no media keys and a port of its
@@ -143,10 +112,14 @@ switch ($Command) {
         } finally {
             $env:RUSTDOCFLAGS = $prevRustdocFlags
         }
+        $gpui = Build-Bin apps/desktop/Cargo.toml ritornel-gpui
+        $testServer = Build-Bin apps/server/Cargo.toml ritornel-server
+        python "$root\scripts\check-shipped-server.py" $testServer --desktop $gpui
+        Assert-Exit
         $nextestProfile = if ($env:NEXTEST_PROFILE) { $env:NEXTEST_PROFILE } else { 'ci' }
         $prevTestServerBin = $env:RITORNEL_TEST_SERVER_BIN
         try {
-            $env:RITORNEL_TEST_SERVER_BIN = Build-TestServer
+            $env:RITORNEL_TEST_SERVER_BIN = $testServer
             cargo nextest run --locked --workspace --manifest-path "$app\Cargo.toml" --config-file "$root\.config\nextest.toml" --profile $nextestProfile
             Assert-Exit
         } finally {
@@ -162,12 +135,13 @@ switch ($Command) {
         }
     }
     'release' {
-        cargo build --locked --release --manifest-path "$app\Cargo.toml"
+        $gpui = Build-App
+        python "$root\scripts\check-shipped-server.py" --desktop $gpui
         Assert-Exit
     }
     'run' {
-        Build-App -DevTools:($Rest -contains '--script')
-        Build-Server -Invent
+        $gpui = Build-App -DevTools:(($Rest -contains '--script') -or $env:RITORNEL_TEST_DISPLAY)
+        $server = Build-Bin apps/server/Cargo.toml ritornel-server @('--release', '--features', 'invent')
         if (-not $DataDir) {
             $DataDir = Join-Path $app '.invented\data'
             if (-not (Test-Path (Join-Path $DataDir '.invented'))) {
@@ -203,10 +177,11 @@ switch ($Command) {
                 Pop-Location
             }
         }
-        Build-App -DevTools:($Rest -contains '--script')
-        Build-Server @('ritornel-server', 'ritornelctl')
+        $gpui = Build-App -DevTools:(($Rest -contains '--script') -or $env:RITORNEL_TEST_DISPLAY)
+        $server = Build-Bin apps/server/Cargo.toml ritornel-server @('--release')
         New-Item -ItemType Directory -Force $data | Out-Null
         if (-not (Test-Path (Join-Path $data '.scanned'))) {
+            $ctl = Build-Bin apps/ritornelctl/Cargo.toml ritornelctl @('--release')
             $served = Start-Served $data
             try {
                 & $ctl library create --data-dir $data | Out-Null
@@ -223,13 +198,27 @@ switch ($Command) {
     'app' {
         # The app and the server it starts, side by side, as the launcher
         # looks for them (`ritornel_client::launch`).
-        Build-Server
-        Build-App
-        $bundle = Join-Path $app 'target\release\bundle\Ritornel'
-        if (Test-Path $bundle) { Remove-Item -Recurse -Force $bundle }
-        New-Item -ItemType Directory -Force $bundle | Out-Null
-        Copy-Item $gpui (Join-Path $bundle 'Ritornel.exe')
-        Copy-Item $server (Join-Path $bundle 'ritornel-server.exe')
+        $bundles = Join-Path $app 'target\release\bundle'
+        $bundle = Join-Path $bundles 'Ritornel'
+        $stage = Join-Path $bundles ([Guid]::NewGuid())
+        $saved = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
+        try {
+            $server = Build-Bin apps/server/Cargo.toml ritornel-server @('--release')
+            Copy-Item -LiteralPath $server -Destination $saved
+            $gpui = Build-App
+            New-Item -ItemType Directory -Force $stage | Out-Null
+            $desktopPayload = Join-Path $stage 'Ritornel.exe'
+            $serverPayload = Join-Path $stage 'ritornel-server.exe'
+            Copy-Item -LiteralPath $gpui -Destination $desktopPayload
+            Move-Item -LiteralPath $saved -Destination $serverPayload
+            python "$root\scripts\check-shipped-server.py" $serverPayload --desktop $desktopPayload
+            Assert-Exit
+            if (Test-Path -LiteralPath $bundle) { Remove-Item -Recurse -Force -LiteralPath $bundle }
+            Move-Item -LiteralPath $stage -Destination $bundle
+        } finally {
+            if (Test-Path -LiteralPath $saved) { Remove-Item -LiteralPath $saved }
+            if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force -LiteralPath $stage }
+        }
         "built $bundle"
     }
 }

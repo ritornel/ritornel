@@ -168,7 +168,6 @@ fn setup(
         checkpoint_every_ms: super::CHECKPOINT_EVERY_MS,
         close_output_after_ms: super::CLOSE_OUTPUT_AFTER_MS,
         fail_at_position_ms: None,
-        fail_saves_after_ms: None,
     }
 }
 
@@ -3858,23 +3857,7 @@ fn an_add_to_an_empty_queue_can_play_it_and_one_to_a_queue_never_replaces_it() {
 #[test]
 fn a_tick_says_what_it_did_while_saves_fail() {
     let mut rig = Rig::new();
-    rig.player = Player::restore(
-        PlayerSetup {
-            fail_saves_after_ms: Some(10_000),
-            ..setup(
-                &rig.identity,
-                rig.run,
-                &rig.clock,
-                &rig.keeper,
-                &rig.entropy,
-            )
-        },
-        rig.fake.renderer(),
-        &rig.server,
-        Some(&rig.library),
-    )
-    .unwrap()
-    .0;
+    rig.player = rig.player.with_save_failure(Some(10_000));
     rig.play(2);
     // The 25 seconds of the interlude, and on into the next song.
     let mut moved = None;
@@ -5059,7 +5042,6 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
         checkpoint_every_ms: super::CHECKPOINT_EVERY_MS,
         close_output_after_ms: super::CLOSE_OUTPUT_AFTER_MS,
         fail_at_position_ms: None,
-        fail_saves_after_ms: None,
     };
     let (mut player, _) = super::Player::restore(
         setup,

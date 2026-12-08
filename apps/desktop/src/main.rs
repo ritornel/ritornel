@@ -217,6 +217,9 @@ fn main() {
         // A test that must not be seen opens on the display it names
         // (`scripts/desktop.sh` resolves one when `RITORNEL_OFFSCREEN=1`),
         // out of the Dock (developer-only).
+        #[cfg(not(any(test, feature = "dev-tools")))]
+        let display = None;
+        #[cfg(any(test, feature = "dev-tools"))]
         let display = match std::env::var("RITORNEL_TEST_DISPLAY") {
             Err(_) => None,
             Ok(wanted) => {
@@ -244,6 +247,7 @@ fn main() {
                 Some(found.id())
             }
         };
+        #[cfg(any(test, feature = "dev-tools"))]
         cx.set_global(TestDisplay(display));
         let first = Opening {
             display,
@@ -310,8 +314,10 @@ fn start_or_activate(script: Option<String>, window: gpui::AnyWindowHandle, cx: 
 
 /// The display no one sees that a test runs on (`RITORNEL_TEST_DISPLAY`),
 /// where every window of the app opens, or `None` outside a test.
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) struct TestDisplay(pub Option<gpui::DisplayId>);
 
+#[cfg(any(test, feature = "dev-tools"))]
 impl gpui::Global for TestDisplay {}
 
 /// How the main window opens.
