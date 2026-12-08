@@ -337,17 +337,14 @@ pub struct CounterRecord {
 }
 
 /// `raw` as `history_observation_raw.raw_zstd` keeps it. More than
-/// [`MAX_RAW_BYTES`], which [`unpack_raw`] would refuse, is refused.
+/// [`unpack_raw`] would unpack is refused.
 pub fn pack_raw(raw: &[u8]) -> Result<Vec<u8>, Error> {
     cold::encode(raw).map_err(Error::Io)
 }
 
-/// The most a raw reply unpacks to: far more than any service's reply of
-/// one play, and little enough that a damaged one cannot exhaust memory.
-pub const MAX_RAW_BYTES: u64 = cold::MAX_BYTES as u64;
-
-/// What [`pack_raw`] packed. Nothing packed, or more than [`MAX_RAW_BYTES`]
-/// unpacked, is refused.
+/// What [`pack_raw`] packed. Nothing packed is refused, and so is more
+/// than a raw reply may unpack to: far more than any service's reply of one
+/// play, and little enough that a damaged one cannot exhaust memory.
 pub fn unpack_raw(packed: &[u8]) -> Result<Vec<u8>, Error> {
     cold::decode(packed).map_err(Error::Io)
 }
@@ -591,7 +588,7 @@ mod tests {
 
     #[test]
     fn raw_reply_too_large_or_empty_is_refused() {
-        let huge = vec![b'a'; usize::try_from(MAX_RAW_BYTES).unwrap() + 1];
+        let huge = vec![b'a'; cold::MAX_BYTES + 1];
         assert!(pack_raw(&huge).is_err());
         let packed = zstd::bulk::compress(&huge, 3).unwrap();
         assert!(unpack_raw(&packed).is_err());

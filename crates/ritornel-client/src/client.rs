@@ -289,17 +289,10 @@ impl Client {
         Self::start(Transport::Memory { outgoing, incoming }, None)
     }
 
-    /// Opens a satellite presence connection to a verified hub. Incoming calls
-    /// wait on a bounded queue independent of responses to outgoing calls.
-    pub async fn connect_peer(
-        endpoint: SocketAddr,
-        credential: &Credential,
-    ) -> Result<Self, Error> {
-        Self::connect_peer_over(crate::http::connect(endpoint).await?, endpoint, credential).await
-    }
-
-    /// As [`connect_peer`](Self::connect_peer), over a connection that is
-    /// already made to `endpoint`. Nothing has been sent on it yet.
+    /// Opens a satellite presence connection to a verified hub over a
+    /// connection that is already made to `endpoint`. Nothing has been sent
+    /// on it yet. Incoming calls wait on a bounded queue independent of
+    /// responses to outgoing calls.
     pub async fn connect_peer_over(
         stream: impl Stream,
         endpoint: SocketAddr,

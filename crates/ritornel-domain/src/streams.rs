@@ -230,6 +230,7 @@ pub struct Matched {
     pub joins: Vec<Join>,
 }
 
+#[cfg(test)]
 impl Matched {
     /// The scrobble that is each event's own, by event: the first joined
     /// to it.

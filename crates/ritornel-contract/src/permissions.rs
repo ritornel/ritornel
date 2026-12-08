@@ -169,9 +169,6 @@ impl TokenRole {
 pub struct PermissionSet(u16);
 
 impl PermissionSet {
-    /// No permissions.
-    pub const EMPTY: Self = Self(0);
-
     /// Every permission.
     pub const ALL: Self = Self::from_slice(Permission::ALL);
 
