@@ -39,6 +39,10 @@ use tokio::sync::Notify;
 
 use super::support::{Scratch, bounded, key};
 
+/// The music root is the same after a scan, corrections, a backup, an export
+/// and a sync.
+mod hands_off;
+
 // ------------------------------------------------------------ what is synced
 
 /// An MP3 of one of the fixtures' audio under a tag of this test's.
@@ -430,7 +434,8 @@ impl Rig {
             .unwrap()
             .job
             .job_id;
-        self.ended(job.into()).await;
+        let (state, error) = self.ended(job.into()).await;
+        assert_eq!(state, JobState::Succeeded, "the scan ended: {error:?}");
     }
 
     async fn ended(&self, job: Id) -> (JobState, Option<String>) {
