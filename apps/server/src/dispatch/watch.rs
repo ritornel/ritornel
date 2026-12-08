@@ -307,9 +307,9 @@ impl Core {
     pub(crate) fn watch_status(&self, stores: &Stores) -> Result<WatchStatus, RpcError> {
         // The thread says what it last found, and the role or the setting
         // may have changed since.
-        let off = (self.watching().and_then(|watching| watching.shown().0))
-            .or_else(|| self.watch_off_in(stores));
-        let folders = self.watch_folders(stores)?;
+        let (off, shown) = self.watching().map(Watching::shown).unwrap_or_default();
+        let off = off.or_else(|| self.watch_off_in(stores));
+        let folders = self.watch_folders(stores, shown)?;
         Ok(WatchStatus {
             on: off.is_none(),
             enabled: stores.server().watching().unwrap_or(true),
@@ -320,11 +320,11 @@ impl Core {
 
     /// The watched folders as shown, with each music folder's last
     /// automatic rescan, which can fail to be read.
-    fn watch_folders(&self, stores: &Stores) -> Result<Vec<WatchedFolder>, RpcError> {
-        let shown = self
-            .watching()
-            .map(|watching| watching.shown().1)
-            .unwrap_or_default();
+    fn watch_folders(
+        &self,
+        stores: &Stores,
+        shown: Vec<crate::watch::Shown>,
+    ) -> Result<Vec<WatchedFolder>, RpcError> {
         shown
             .into_iter()
             .map(|shown| {
@@ -362,7 +362,11 @@ impl Core {
         };
         // The answer carries the folders, and reading them can fail: they
         // are read first, so a toggle that would be refused has not been kept.
-        let folders = self.watch_folders(stores)?;
+        let shown = self
+            .watching()
+            .map(|watching| watching.shown().1)
+            .unwrap_or_default();
+        let folders = self.watch_folders(stores, shown)?;
         let changed = stores
             .server()
             .change_once(
