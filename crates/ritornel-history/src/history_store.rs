@@ -38,7 +38,7 @@ use ritornel_store::{HistoryInputs, HistorySnapshotToken};
 
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
 /// names it: what the library's commit hook is told.
-pub const INGEST_METHOD: &str = "history.ingest";
+pub(crate) const INGEST_METHOD: &str = "history.ingest";
 
 /// What a write that names an external player is called.
 const ENDPOINT_METHOD: &str = "history.endpoint";
@@ -1255,7 +1255,14 @@ pub(crate) fn rederive_new(
     }
     write.touch(InvalidationSet::STATS);
     let around = around(write.connection(), observations)?;
-    rederive_around(write.connection(), write.rev(), &around, rule)
+    // A play that moves to another recording can take its love with it.
+    write.touch(rederive_around(
+        write.connection(),
+        write.rev(),
+        &around,
+        rule,
+    )?);
+    Ok(())
 }
 
 /// These observations, and every one chained to them or sharing a play
@@ -1295,13 +1302,14 @@ pub(crate) fn around(
 }
 
 /// Drops the plays of `around`, observations [`around`] returned, and
-/// derives theirs again by `rule`.
+/// derives theirs again by `rule`. It returns what the totals changed of what
+/// recordings show: their plays, and a love or rating a play moved.
 pub(crate) fn rederive_around(
     connection: &Connection,
     rev: i64,
     around: &BTreeSet<i64>,
     rule: PlayRule,
-) -> Result<(), Error> {
+) -> Result<InvalidationSet, Error> {
     rederive_around_sync(connection, rev, around, rule, true)
 }
 
@@ -1311,7 +1319,7 @@ pub(crate) fn rederive_around_sync(
     around: &BTreeSet<i64>,
     rule: PlayRule,
     sync_totals: bool,
-) -> Result<(), Error> {
+) -> Result<InvalidationSet, Error> {
     // One linker drops the plays' links and makes the new ones, so that a
     // row the old plays and the new share is never dropped and made again.
     let mut heard = crate::history_heard::Linker::new(connection, rev);
@@ -1347,10 +1355,10 @@ pub(crate) fn rederive_around_sync(
     });
     link_plays_conn(connection, rev, &plays, &mut heard)?;
     heard.finish()?;
-    if sync_totals {
-        crate::totals::sync_for_plays(connection, rev, &dropped_keys, &plays)?;
+    if !sync_totals {
+        return Ok(InvalidationSet::NONE);
     }
-    Ok(())
+    crate::totals::sync_for_plays(connection, rev, &dropped_keys, &plays)
 }
 
 /// Every play, derived from scratch, as the rows a rebuild would write.
@@ -1383,15 +1391,23 @@ pub(crate) fn derive_every_play(write: &Write<'_>) -> Result<(), Error> {
 pub(crate) fn derive_every_play_by(write: &Write<'_>, rule: PlayRule) -> Result<(), Error> {
     inputs_changed(write)?;
     write.touch(InvalidationSet::STATS);
-    derive_every_play_conn(write.connection(), write.rev(), rule, true)
+    write.touch(derive_every_play_conn(
+        write.connection(),
+        write.rev(),
+        rule,
+        true,
+    )?);
+    Ok(())
 }
 
+/// Drops every play and derives each again by `rule`, returning what the
+/// totals changed of what recordings show, or nothing without `sync_totals`.
 pub(crate) fn derive_every_play_conn(
     connection: &Connection,
     rev: i64,
     rule: PlayRule,
     sync_totals: bool,
-) -> Result<(), Error> {
+) -> Result<InvalidationSet, Error> {
     crate::history_heard::clear(connection)?;
     connection.execute("DELETE FROM play_event_observation", [])?;
     connection.execute("DELETE FROM play_event", [])?;
@@ -1399,10 +1415,10 @@ pub(crate) fn derive_every_play_conn(
     let mut heard = crate::history_heard::Linker::new(connection, rev);
     link_plays_conn(connection, rev, &plays, &mut heard)?;
     heard.finish()?;
-    if sync_totals {
-        crate::totals::sync_all(connection, rev)?;
+    if !sync_totals {
+        return Ok(InvalidationSet::NONE);
     }
-    Ok(())
+    crate::totals::sync_all(connection, rev)
 }
 
 /// The derived tables, one line per play with its observations and links,
@@ -1945,7 +1961,12 @@ pub fn catalog_changed(write: &Write<'_>, inputs: Option<&HistoryInputs>) -> Res
     if crate::history_heard::catalog_changed(write.connection(), write.rev(), scoped)? {
         write.touch(InvalidationSet::STATS);
     }
-    crate::totals::sync_for_catalog_change(write.connection(), write.rev(), scoped)?;
+    // A recording split or merged can take plays, a rating or a love with it.
+    write.touch(crate::totals::sync_for_catalog_change(
+        write.connection(),
+        write.rev(),
+        scoped,
+    )?);
     Ok(())
 }
 

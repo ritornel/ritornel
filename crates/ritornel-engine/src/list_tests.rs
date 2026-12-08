@@ -4120,6 +4120,49 @@ fn bumped(store: &ritornel_store::LibraryStore, since: u64) -> Bumped {
 }
 
 #[test]
+fn streams_tell_plays_alone() {
+    use crate::history_tests::import_store_tests::stream;
+    use ritornel_contract::LibraryChange::Stats;
+
+    let library = library(12);
+    let song = tracks_page(&library, &params(None))
+        .items
+        .into_iter()
+        .find(|s| s.release_id.is_some() && s.title.is_some() && s.artist_credit.is_some())
+        .expect("album track with title and artist");
+    let mut row = stream(1_700_000_000_000, 200_000, song.title.as_deref().unwrap());
+    row.artist = song.artist_credit.unwrap().text;
+    row.album = song.album_title;
+    let request = |method| WriteRequest {
+        method,
+        command: None,
+        client: None,
+    };
+    let history = library.store.history();
+    let told = crate::testing::told(&library.store);
+    let apply = |run: u8| {
+        let run = crate::Id::from_bytes([run; 16]);
+        let (rows, reader) = (vec![row.clone()], "test 1.0".to_owned());
+        history
+            .apply_streams(request(crate::APPLY_METHOD), run, rows, reader)
+            .unwrap();
+        told.since()
+    };
+    let undo = |run: u8| {
+        let run = crate::Id::from_bytes([run; 16]);
+        history
+            .undo_streams(request(crate::UNDO_METHOD), run)
+            .unwrap();
+        told.since()
+    };
+    assert_eq!(apply(0x55), [(crate::APPLY_METHOD, vec![Stats])]);
+    // A run whose streams are all in force already changes nothing shown.
+    assert_eq!(apply(0x56), [(crate::APPLY_METHOD, vec![])]);
+    assert_eq!(undo(0x55), [(crate::UNDO_METHOD, vec![])]);
+    assert_eq!(undo(0x56), [(crate::UNDO_METHOD, vec![Stats])]);
+}
+
+#[test]
 fn updated_at_revision_rises_on_undo() {
     use crate::history_tests::import_store_tests::stream;
 

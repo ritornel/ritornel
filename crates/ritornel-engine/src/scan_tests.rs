@@ -1636,6 +1636,28 @@ fn a_file_that_vanishes_is_marked_missing_and_reclaims_its_rows_when_it_returns(
 }
 
 #[test]
+fn a_file_that_goes_or_returns_tells_catalog_changes_at_once() {
+    use ritornel_contract::LibraryChange::{Membership, Metadata};
+
+    let mut rig = Rig::new();
+    album(&mut rig);
+    rig.scan();
+    let told = crate::testing::told(&rig.library);
+    let path = rig.root().join("Moss Arcade/Tin Weather/copy.mp3");
+    let kept = rig.scratch.path().join("kept.mp3");
+    for (from, to) in [(&path, &kept), (&kept, &path)] {
+        std::fs::rename(from, to).unwrap();
+        rig.scan();
+        let steps: Vec<_> = told
+            .since()
+            .into_iter()
+            .filter(|(method, changed)| *method == "scan.step" && !changed.is_empty())
+            .collect();
+        assert_eq!(steps, [("scan.step", vec![Membership, Metadata])]);
+    }
+}
+
+#[test]
 fn a_folder_that_cannot_be_read_is_passed_over_and_its_files_are_not_taken_for_gone() {
     use crate::platform::set_listable;
     let mut rig = Rig::new();

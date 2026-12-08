@@ -5,10 +5,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 
-use ritornel_contract::methods::{
-    self, CurationLookup, HistoryRebuild, LibrarySetRating, LibrarySetSettings, Method, SourcesAdd,
-};
-use ritornel_contract::{ErrorCode, Event, Id, LibraryChange, LibraryEvent, MediaToken, RpcError};
+use ritornel_contract::{ErrorCode, Event, Id, LibraryEvent, MediaToken, RpcError};
 use ritornel_engine::covers::{CoverError, Rendered};
 use ritornel_engine::{Committed, LibraryStore, ListError, MAX_PAGE_ROWS};
 use tracing::{debug, error};
@@ -74,16 +71,10 @@ impl Fanout {
     }
 
     /// Tells every subscribed session that the library changed, carrying both
-    /// `libraryRevision` and `catalogRevision` plus the kinds of changes.
+    /// `libraryRevision` and `catalogRevision` plus the kinds of changes the
+    /// write declared. A write that touched nothing shown sends nothing.
     pub(crate) fn changed(&self, committed: Committed) {
-        if committed.touched.is_empty() {
-            return;
-        }
-        let changed = if committed.method == ritornel_engine::CATALOG_PROJECT_METHOD {
-            committed.touched.library_changes()
-        } else {
-            changes(committed.method)
-        };
+        let changed = committed.touched.library_changes();
         if changed.is_empty() {
             return;
         }
@@ -99,61 +90,6 @@ impl Fanout {
                 changed: changed.clone(),
             }));
         }
-    }
-}
-
-/// Whether a write came from device counter ingestion, which can change both
-/// play counts and device loves.
-fn is_counter_ingest(method: &str) -> bool {
-    #[cfg(feature = "portable-sync")]
-    {
-        method == ritornel_engine::COUNTER_INGEST_METHOD
-    }
-    #[cfg(not(feature = "portable-sync"))]
-    {
-        let _ = method;
-        false
-    }
-}
-
-/// What kind of change a write made, by the method that made it: none, for
-/// a write that changes nothing shown, which sends no event. Adding a
-/// source adds a root and nothing in it. Taking in a listen and rebuilding
-/// history change plays and nothing else, and importing portraits changes
-/// what artists show. Any other write does not yet say, so it is taken as
-/// every kind; a write of the resolver that moves a play with its file is
-/// among those.
-fn changes(method: &str) -> Vec<LibraryChange> {
-    // Sidecars and lookups are evidence: nothing shown reads them.
-    let evidence = [
-        ritornel_engine::SIDECARS_METHOD,
-        LibrarySetSettings::NAME,
-        CurationLookup::NAME,
-        // What is synced to a device is no part of the library shown (except
-        // `devices.set` when changing `logClock` re-derives plays; otherwise
-        // the commit has no visible changes).
-        #[cfg(feature = "portable-sync")]
-        ritornel_engine::sync::SYNC_METHOD,
-        methods::DevicesAddFolder::NAME,
-        methods::DevicesForget::NAME,
-    ];
-    if evidence.contains(&method) {
-        Vec::new()
-    } else if method == SourcesAdd::NAME {
-        vec![LibraryChange::Membership]
-    } else if method == super::watch::IMPORT_PICTURES || method == super::watch::REFRESH_PICTURES {
-        vec![LibraryChange::Metadata]
-    } else if is_counter_ingest(method) {
-        vec![LibraryChange::Stats, LibraryChange::Ratings]
-    } else if method == ritornel_engine::INGEST_METHOD
-        || method == HistoryRebuild::NAME
-        || method == methods::DevicesSet::NAME
-    {
-        vec![LibraryChange::Stats]
-    } else if method == LibrarySetRating::NAME {
-        vec![LibraryChange::Ratings]
-    } else {
-        LibraryChange::ALL.to_vec()
     }
 }
 
@@ -366,68 +302,53 @@ mod tests {
         library
     }
 
-    #[test]
-    fn listen_and_rating_write_tell_library_subscribers_stats_or_ratings() {
-        let (session, fanout) = watching();
-        for (method, touched, expected) in [
-            (
-                ritornel_engine::INGEST_METHOD,
-                InvalidationSet::STATS,
-                LibraryChange::Stats,
-            ),
-            (
-                ritornel_contract::methods::LibrarySetRating::NAME,
-                InvalidationSet::RATINGS,
-                LibraryChange::Ratings,
-            ),
-            (
-                ritornel_contract::methods::HistoryRebuild::NAME,
-                InvalidationSet::STATS,
-                LibraryChange::Stats,
-            ),
-        ] {
-            fanout.changed(Committed {
-                revision: 9,
-                catalog_revision: 0,
-                projected_catalog_revision: 0,
-                method,
-                touched,
-            });
-            let library = told(&session);
-            assert_eq!(library.len(), 1);
-            assert_eq!(library[0].changed, [expected]);
+    fn commit(method: &'static str, touched: InvalidationSet) -> Committed {
+        Committed {
+            revision: 9,
+            catalog_revision: 8,
+            projected_catalog_revision: 7,
+            method,
+            touched,
         }
     }
 
     #[test]
-    fn evidence_written_for_corrections_tells_no_one() {
+    fn nothing_touched_tells_no_one() {
         let (session, fanout) = watching();
-        fanout.changed(Committed {
-            revision: 9,
-            catalog_revision: 0,
-            projected_catalog_revision: 0,
-            method: ritornel_engine::SIDECARS_METHOD,
-            touched: InvalidationSet::NONE,
-        });
+        // Whatever the writer: one that once told every kind, or none.
+        for method in ["library.create", "scan.sidecars", "image.color"] {
+            fanout.changed(commit(method, InvalidationSet::NONE));
+        }
         assert!(told(&session).is_empty());
     }
 
     #[test]
-    fn portrait_import_tells_library_subscribers_metadata_changed() {
+    fn what_is_touched_is_told_whatever_the_writer() {
+        use LibraryChange::{Membership, Metadata, Ratings, Stats};
+
         let (session, fanout) = watching();
-        use crate::dispatch::watch::{IMPORT_PICTURES, REFRESH_PICTURES};
-        for method in [IMPORT_PICTURES, REFRESH_PICTURES] {
-            fanout.changed(Committed {
-                revision: 11,
-                catalog_revision: 0,
-                projected_catalog_revision: 11,
-                method,
-                touched: InvalidationSet::PORTRAITS,
-            });
-            let library = told(&session);
-            assert_eq!(library.len(), 1);
-            assert_eq!(library[0].changed, [LibraryChange::Metadata]);
-            assert_eq!(library[0].catalog_revision, 11);
+        for (touched, changed) in [
+            (InvalidationSet::MEMBERSHIP, vec![Membership]),
+            (InvalidationSet::METADATA, vec![Metadata]),
+            (InvalidationSet::PORTRAITS, vec![Metadata]),
+            (InvalidationSet::STATS, vec![Stats]),
+            (InvalidationSet::RATINGS, vec![Ratings]),
+            (
+                InvalidationSet::STATS | InvalidationSet::RATINGS,
+                vec![Stats, Ratings],
+            ),
+            (InvalidationSet::ALL_VISIBLE, LibraryChange::ALL.to_vec()),
+        ] {
+            // A writer whose name once meant nothing shown.
+            fanout.changed(commit("scan.sidecars", touched));
+            assert_eq!(
+                told(&session),
+                [LibraryEvent {
+                    library_revision: 9,
+                    catalog_revision: 7,
+                    changed,
+                }]
+            );
         }
     }
 }

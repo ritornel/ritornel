@@ -472,7 +472,10 @@ fn sync_bound(write: &Write<'_>, items: Vec<i64>, recs: Vec<i64>) -> Result<(), 
         entities: recs,
         ..Default::default()
     };
-    crate::totals::sync_for_catalog_change(write.connection(), write.rev(), Some(&inputs))
+    let moved =
+        crate::totals::sync_for_catalog_change(write.connection(), write.rev(), Some(&inputs))?;
+    write.touch(moved);
+    Ok(())
 }
 
 fn bind_scope(
@@ -1522,10 +1525,9 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(
-                WriteScope::NonCatalog,
-                InvalidationSet::STATS | InvalidationSet::RATINGS,
-            ),
+            // Bindings moved mark what they move: a second matcher past the
+            // same read moves none.
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             cancel,
             move |write| Ok(serde_json::to_string(&match_in(write, scope)?)?),
         )?;

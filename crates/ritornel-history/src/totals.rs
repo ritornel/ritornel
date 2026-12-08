@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ritornel_domain::history::Play;
-use ritornel_store::HistoryInputs;
+use ritornel_store::{HistoryInputs, InvalidationSet};
 use rusqlite::Connection;
 
 use crate::Error;
@@ -15,16 +15,18 @@ type ExistingRec = (i64, Option<i64>, Option<i64>, Option<i64>, i64);
 type ExistingAlbum = (i64, Option<i64>, Option<i64>);
 
 /// Recomputes and diffs `listener_recording_state`, `album_play_totals`,
-/// `track.plays`, and `release.plays` from scratch for full rebuilds.
-pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<(), Error> {
+/// `track.plays`, and `release.plays` from scratch for full rebuilds,
+/// returning what changed of what recordings show.
+pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<InvalidationSet, Error> {
     let listeners = all_listeners(connection)?;
     let active = listeners.first().copied();
     let live_tiles: BTreeSet<i64> = connection
         .prepare_cached("SELECT DISTINCT tile_key FROM release WHERE tile_key IS NOT NULL")?
         .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<Result<_, _>>()?;
+    let mut changed = InvalidationSet::NONE;
     for listener in listeners {
-        sync_listener_with(
+        changed |= sync_listener_with(
             connection,
             rev,
             listener,
@@ -33,7 +35,7 @@ pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<(), Error> {
             &live_tiles,
         )?;
     }
-    if let Some(active_id) = active {
+    let reset = if let Some(active_id) = active {
         connection.execute(
             "UPDATE track SET plays = 0, rev = ?2
              WHERE plays > 0
@@ -48,14 +50,17 @@ pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<(), Error> {
                    AND lrs.plays > 0
                )",
             (active_id, rev),
-        )?;
+        )?
     } else {
         connection.execute(
             "UPDATE track SET plays = 0, rev = ?1 WHERE plays > 0",
             [rev],
-        )?;
+        )?
+    };
+    if reset > 0 {
+        changed |= InvalidationSet::STATS;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Updates `listener_recording_state`, `album_play_totals`, `track.plays`, and
@@ -66,7 +71,8 @@ pub(crate) fn sync_for_recordings(
     listener: i64,
     recordings: &[i64],
 ) -> Result<(), Error> {
-    sync_listener_scope(connection, rev, listener, recordings, &[])
+    sync_listener_scope(connection, rev, listener, recordings, &[])?;
+    Ok(())
 }
 
 fn source_items_recordings(connection: &Connection, items: &[i64]) -> Result<Vec<i64>, Error> {
@@ -97,13 +103,13 @@ pub(crate) fn sync_for_source_items(
 }
 
 /// Updates totals incrementally for plays dropped (`extra_keys`) and written
-/// (`plays`).
+/// (`plays`), returning what changed of what recordings show.
 pub(crate) fn sync_for_plays(
     connection: &Connection,
     rev: i64,
     extra_keys: &[(i64, i64)],
     plays: &[Play],
-) -> Result<(), Error> {
+) -> Result<InvalidationSet, Error> {
     let mut by_listener: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     for &(listener, rec) in extra_keys {
         by_listener.entry(listener).or_default().push(rec);
@@ -116,18 +122,20 @@ pub(crate) fn sync_for_plays(
                 .push(rec.raw());
         }
     }
+    let mut changed = InvalidationSet::NONE;
     for (listener, recs) in by_listener {
-        sync_listener_scope(connection, rev, listener, &recs, &[])?;
+        changed |= sync_listener_scope(connection, rev, listener, &recs, &[])?;
     }
-    Ok(())
+    Ok(changed)
 }
 
-/// Updates totals for catalog changes described by `inputs`.
+/// Updates totals for catalog changes described by `inputs`, returning what
+/// changed of what recordings show.
 pub(crate) fn sync_for_catalog_change(
     connection: &Connection,
     rev: i64,
     inputs: Option<&HistoryInputs>,
-) -> Result<(), Error> {
+) -> Result<InvalidationSet, Error> {
     let Some(inputs) = inputs.filter(|i| !i.everything) else {
         return sync_all(connection, rev);
     };
@@ -174,10 +182,11 @@ pub(crate) fn sync_for_catalog_change(
     }
     let shared_vec: Vec<i64> = shared_recs.into_iter().collect();
     let tile_vec: Vec<i64> = tiles.into_iter().collect();
+    let mut changed = InvalidationSet::NONE;
     for listener in all_listeners(connection)? {
-        sync_listener_scope(connection, rev, listener, &shared_vec, &tile_vec)?;
+        changed |= sync_listener_scope(connection, rev, listener, &shared_vec, &tile_vec)?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn sync_listener_scope(
@@ -186,10 +195,10 @@ fn sync_listener_scope(
     listener: i64,
     recordings: &[i64],
     extra_tiles: &[i64],
-) -> Result<(), Error> {
+) -> Result<InvalidationSet, Error> {
     let rec_set: BTreeSet<i64> = recordings.iter().copied().collect();
     if rec_set.is_empty() && extra_tiles.is_empty() {
-        return Ok(());
+        return Ok(InvalidationSet::NONE);
     }
     let rec_list: Vec<i64> = rec_set.into_iter().collect();
     let active: Option<i64> = connection
@@ -224,8 +233,9 @@ fn sync_listener_with(
     is_active: bool,
     scoped_recs: Option<&[i64]>,
     base_tiles: &BTreeSet<i64>,
-) -> Result<(), Error> {
+) -> Result<InvalidationSet, Error> {
     let mut tiles = base_tiles.clone();
+    let mut changed = InvalidationSet::NONE;
     if scoped_recs.is_none_or(|r| !r.is_empty()) {
         let rec_json = scoped_recs.map(serde_json::to_string).transpose()?;
         let ratings = ritornel_store::ratings::said_totals(connection, listener, scoped_recs)?;
@@ -254,7 +264,7 @@ fn sync_listener_with(
             .map(|r| r.iter().copied().collect())
             .unwrap_or_else(|| plays.keys().chain(ratings.keys()).copied().collect());
         rec_set.extend(existing.keys().copied());
-        apply_recording_rows(
+        changed = apply_recording_rows(
             connection,
             rev,
             (listener, is_active),
@@ -293,11 +303,11 @@ fn sync_listener_with(
         if scoped_recs.is_none() {
             tiles.extend(albums.keys().chain(existing.keys()).copied());
         }
-        apply_album_rows(
+        changed |= apply_album_rows(
             connection, rev, listener, is_active, &tiles, &albums, &existing,
         )?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn all_listeners(connection: &Connection) -> Result<Vec<i64>, Error> {
@@ -362,7 +372,8 @@ fn apply_recording_rows(
     plays: &HashMap<i64, PlayAgg>,
     ratings: &HashMap<i64, (Option<i64>, i64)>,
     existing: &HashMap<i64, ExistingRec>,
-) -> Result<(), Error> {
+) -> Result<InvalidationSet, Error> {
+    let mut changed = InvalidationSet::NONE;
     let mut upsert = connection.prepare_cached(
         "INSERT INTO listener_recording_state
            (listener_id, recording_id, plays, last_played_at_ms, last_played_date_ymd,
@@ -398,6 +409,15 @@ fn apply_recording_rows(
         if prev.is_none() && desired == (0, None, None, None, 0) {
             continue;
         }
+        let (was_played, was_said) = prev.map_or(((0, None, None), (None, 0)), |p| {
+            ((p.0, p.1, p.2), (p.3, p.4))
+        });
+        if was_played != (count, last_at, last_date) {
+            changed |= InvalidationSet::STATS;
+        }
+        if was_said != (rating, loved_sources) {
+            changed |= InvalidationSet::RATINGS;
+        }
         if prev != Some(desired) {
             upsert.execute((
                 listener,
@@ -410,11 +430,11 @@ fn apply_recording_rows(
                 rev,
             ))?;
         }
-        if is_active {
-            upd_track.execute((rec, count, rev))?;
+        if is_active && upd_track.execute((rec, count, rev))? > 0 {
+            changed |= InvalidationSet::STATS;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 pub(crate) fn album_plays_sql(scoped: bool) -> String {
@@ -485,7 +505,8 @@ fn apply_album_rows(
     tiles: &BTreeSet<i64>,
     albums: &HashMap<i64, PlayAgg>,
     existing: &HashMap<i64, ExistingAlbum>,
-) -> Result<(), Error> {
+) -> Result<InvalidationSet, Error> {
+    let mut changed = InvalidationSet::NONE;
     let mut upsert = connection.prepare_cached(
         "INSERT INTO album_play_totals
            (listener_id, tile_key, plays, last_played_at_ms, last_played_date_ymd,
@@ -503,8 +524,8 @@ fn apply_album_rows(
     )?;
     for &tk in tiles {
         let desired = albums.get(&tk).copied().unwrap_or((0, None, None));
-        if is_active {
-            upd_release.execute((tk, desired.0, rev))?;
+        if is_active && upd_release.execute((tk, desired.0, rev))? > 0 {
+            changed |= InvalidationSet::STATS;
         }
         let prev = existing.get(&tk).copied();
         if prev.is_none() && desired == (0, None, None) {
@@ -512,9 +533,10 @@ fn apply_album_rows(
         }
         if prev != Some(desired) {
             upsert.execute((listener, tk, desired.0, desired.1, desired.2, rev))?;
+            changed |= InvalidationSet::STATS;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -627,13 +649,15 @@ mod tests {
             [],
         )
         .unwrap();
-        sync_all(&conn, 3).unwrap();
+        // The recording keeps its plays; the track shown loses them.
+        assert_eq!(sync_all(&conn, 3).unwrap(), InvalidationSet::STATS);
         let after: (i64, i64) = conn
             .query_row("SELECT plays, rev FROM track WHERE id = 31", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
         assert_eq!(after, (0, 3));
+        assert_eq!(sync_all(&conn, 4).unwrap(), InvalidationSet::NONE);
     }
 
     #[test]

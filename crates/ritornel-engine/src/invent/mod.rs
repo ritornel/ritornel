@@ -1791,6 +1791,24 @@ mod tests {
     }
 
     #[test]
+    fn churn_tells_catalog_changes_alone() {
+        use ritornel_contract::LibraryChange::{Membership, Metadata};
+
+        let lib = testing::library(15);
+        let mut churn = Churn::start(&lib.store, &lib.servers, 9, testing::NOW).unwrap();
+        let told = crate::testing::told(&lib.store);
+        for (kind, changed) in [
+            (ChurnKind::Add, vec![Membership, Metadata]),
+            (ChurnKind::Change, vec![Metadata]),
+            (ChurnKind::Recover, vec![Metadata]),
+            (ChurnKind::Merge, vec![Membership, Metadata]),
+        ] {
+            churn.take(&lib.store, kind).unwrap();
+            assert_eq!(told.since(), [("invent.churn", changed)], "{kind:?}");
+        }
+    }
+
+    #[test]
     fn a_cover_is_a_jpeg_of_the_size_asked_for_and_the_same_for_the_same_seed() {
         let jpeg = art::cover(42, 640).unwrap();
         assert_eq!(jpeg.get(..3), Some(&[0xff, 0xd8, 0xff][..]));

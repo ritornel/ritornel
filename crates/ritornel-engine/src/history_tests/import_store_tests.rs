@@ -676,6 +676,51 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
 }
 
 #[test]
+fn loves_tell_ratings_alone() {
+    let rig = rig();
+    let loves = [Love {
+        artist: "Moss Arcade".to_owned(),
+        title: "Lanternfish".to_owned(),
+        loved_at_ms: T0 - HOUR,
+    }];
+    let told = crate::testing::told(&rig.library);
+    let replace = || {
+        rig.library
+            .history()
+            .replace_loves(rig.account, &loves)
+            .unwrap();
+        told.since()
+    };
+    let ratings = vec![ritornel_contract::LibraryChange::Ratings];
+    assert_eq!(replace(), [("history.loves", ratings)]);
+    // The same list writes nothing.
+    assert_eq!(replace(), []);
+}
+
+#[test]
+fn time_zones_tell_plays_alone() {
+    let rig = rig();
+    let listener = rig.library.history().default_listener().unwrap().unwrap();
+    let told = crate::testing::told(&rig.library);
+    let home = ZonePeriodRow {
+        zone: "America/New_York".to_owned(),
+        from_ms: None,
+        to_ms: None,
+    };
+    let request = WriteRequest {
+        method: "history.setTimeZones",
+        command: None,
+        client: None,
+    };
+    rig.library
+        .history()
+        .set_zone_periods(request, listener, None, vec![home], |_| String::new())
+        .unwrap();
+    let stats = vec![ritornel_contract::LibraryChange::Stats];
+    assert_eq!(told.since(), [("history.setTimeZones", stats)]);
+}
+
+#[test]
 fn the_loved_tracks_follow_the_list_and_show_on_the_track() {
     let rig = rig();
     let loves = vec![
@@ -880,6 +925,7 @@ fn a_bound_track_is_judged_again_at_each_sync() {
         ["Paper Kites -> Paper Kites", "Salt Road -> Lanternfish"]
     );
     // Judged again, the one is released and the other moved.
+    let told = crate::testing::told(&rig.library);
     assert_eq!(
         rig.library
             .history()
@@ -887,6 +933,8 @@ fn a_bound_track_is_judged_again_at_each_sync() {
             .unwrap(),
         2
     );
+    let stats = vec![ritornel_contract::LibraryChange::Stats];
+    assert_eq!(told.since(), [("identity.matchScrobbles", stats)]);
     assert_eq!(rig.bound(), ["Paper Kites -> -", "Salt Road -> Salt Road"]);
     assert_eq!(
         rig.one(
@@ -1025,10 +1073,7 @@ impl Rig {
                     command: None,
                     client: None,
                 }
-                .scoped(
-                    WriteScope::NonCatalog,
-                    InvalidationSet::STATS | InvalidationSet::RATINGS,
-                ),
+                .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
                 move |write| Ok(match_account_in_write(write, account)?.to_string()),
             )
             .unwrap()
@@ -1131,8 +1176,11 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
     );
     assert_eq!(rig.revision(), before);
     assert_eq!(rig.one(bound), "900 -");
-    // The write, given it, agrees.
+    // The write, given it, agrees, and says nothing changed shown: as a
+    // second matcher past the same read would.
+    let told = crate::testing::told(&rig.library);
     assert_eq!(rig.rematch(), "0");
+    assert_eq!(told.since(), [("test.match", vec![])]);
     assert_eq!(rig.one(bound), "900 -");
 
     // So too a binding to an appearance merged into another.

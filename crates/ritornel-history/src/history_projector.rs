@@ -330,7 +330,8 @@ fn finish(
     }
     // A row the History lists that no play's link mends.
     mend(connection, rev)?;
-    crate::totals::sync_all(connection, rev)?;
+    // Totals put right can mend a love or a rating as well as plays.
+    projection.touch(crate::totals::sync_all(connection, rev)?);
     Ok(count(&changed))
 }
 

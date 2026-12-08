@@ -124,17 +124,16 @@ pub use ritornel_domain::{
 pub use ritornel_history::{
     APPLY_METHOD, CorrectionTargets, DELIVERY_METHOD, Dismissal, Doubtful, Due,
     ELIGIBILITY_VERSION, EXPORT_FORMAT, EXPORT_VERSION, Exported, Failing, Held, History,
-    INGEST_METHOD, ImportReport, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, LOVES_METHOD,
-    ListenRecord, ListenRow, ListenerZones, LostScrobbles, LoveRow, MATCH_METHOD, Observations,
-    PlayCursor, PlayRow, Playing, RECHECK_AFTER_MS, Rebuilt, SEND_WITHIN_MS, SERVICES, Said,
-    SendStamps, ServiceAccount, Settled, StoredRun, Today, TrackDetail, UNDO_METHOD, ZonePeriodRow,
+    ImportReport, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, LOVES_METHOD, ListenRecord,
+    ListenRow, ListenerZones, LostScrobbles, LoveRow, MATCH_METHOD, Observations, PlayCursor,
+    PlayRow, Playing, RECHECK_AFTER_MS, Rebuilt, SEND_WITHIN_MS, SERVICES, Said, SendStamps,
+    ServiceAccount, Settled, StoredRun, Today, TrackDetail, UNDO_METHOD, ZonePeriodRow,
     dismiss_record, failing_deliveries, failing_jobs, record_dismissal, session_refused,
 };
 #[cfg(feature = "portable-sync")]
 pub use ritornel_history::{
-    COUNTER_INGEST_METHOD, CounterEntry, DeviceCounterIngested, DeviceCounterRead,
-    DeviceLogIngested, DeviceLogInventory, DeviceLogRead, LatestCounter, MAX_PLAUSIBLE_DELTA,
-    SendingTo,
+    CounterEntry, DeviceCounterIngested, DeviceCounterRead, DeviceLogIngested, DeviceLogInventory,
+    DeviceLogRead, LatestCounter, MAX_PLAUSIBLE_DELTA, SendingTo,
 };
 pub use ritornel_store::ops::unsigned;
 pub use ritornel_store::{
@@ -146,7 +145,7 @@ pub use ritornel_store::{
     step_command, verify_signature,
 };
 pub use scan::{ScanRun, ScanSettings, run_scan, scan_summary};
-pub use scan_store::{SIDECARS_METHOD, Source};
+pub use scan_store::Source;
 pub use store_bridge::{LibraryStore, ServerStore};
 
 /// The version of the play rule in force, which a dry run's report records.
