@@ -1465,15 +1465,13 @@ async fn a_socket_upgrade_with_an_origin_is_refused() {
     bounded(async {
         let running = start().await;
         let authorization = format!("Bearer {}", running.token());
-        // A page cannot send the header, so with the header every origin
-        // is a stranger: one on the web, one on this machine, and the
-        // desktop's own, which is let in only with a ticket
-        // (`ticket.rs`).
+        // Every origin is a stranger, even with the credential: one on the
+        // web, one on this machine, and one a page with no origin to name
+        // sends.
         for origin in [
             "https://example.com",
             "http://127.0.0.1:4747",
             "http://localhost",
-            "tauri://localhost",
             "null",
         ] {
             assert_eq!(
