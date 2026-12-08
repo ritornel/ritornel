@@ -477,6 +477,8 @@ mod tests {
         let release = Id::from_bytes([0x26; 16]);
         server
             .transact(move |tx, _, _| {
+                // The manual listen's ID is written past the CHECK that refuses it.
+                tx.execute_batch("PRAGMA ignore_check_constraints = ON")?;
                 for (id, kind) in [(manual_id, "manual"), (album_id, "album")] {
                     tx.execute(
                         "INSERT INTO observation_outbox (
@@ -494,6 +496,7 @@ mod tests {
                         (id.as_bytes(), T0, kind, release.as_bytes()),
                     )?;
                 }
+                tx.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
                 Ok(())
             })
             .unwrap();
@@ -535,7 +538,8 @@ mod tests {
         server
             .transact(move |tx, _, _| {
                 // Closed as a crash, its context kind names nothing yet it
-                // carries an ID, and the player would resume it.
+                // carries an ID (past the CHECK), and the player would resume it.
+                tx.execute_batch("PRAGMA ignore_check_constraints = ON")?;
                 tx.execute(
                     "INSERT INTO observation_outbox (
                        observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
@@ -551,6 +555,7 @@ mod tests {
                        500, 'crash', ?2, ?2, ?2)",
                     (listen.as_bytes(), T0),
                 )?;
+                tx.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
                 tx.execute(
                     "INSERT INTO playback_session (player_uuid, resume_observation_uuid,
                                                    updated_at_ms)

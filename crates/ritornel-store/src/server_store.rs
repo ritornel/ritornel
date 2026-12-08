@@ -1164,6 +1164,39 @@ mod tests {
     }
 
     #[test]
+    fn context_uuid_belongs_only_to_album_and_artist_contexts() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        let inserts = [
+            "INSERT INTO observation_outbox (
+               observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+               track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+               source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+               start_reason, start_position_ms, track_duration_ms, context_kind,
+               context_uuid, shuffle, checkpoint_position_ms, checkpoint_at_ms)
+             VALUES (randomblob(16), zeroblob(16), zeroblob(16), randomblob(16),
+               zeroblob(16), zeroblob(16), 'master', zeroblob(16), 1, 0, 0,
+               zeroblob(16), 'user_pick', 0, 1000, ?1, ?2, 0, 0, 0)",
+            "INSERT INTO queue_entry
+               (player_uuid, public_uuid, track_uuid, position, context_kind,
+                context_uuid, added_at_ms)
+             VALUES (randomblob(16), randomblob(16), zeroblob(16), 1, ?1, ?2, 0)",
+        ];
+        for sql in inserts {
+            for kind in ["manual", "album", "artist", "playlist", "query", "agent"] {
+                let insert = |uuid: Option<[u8; 16]>| {
+                    store.transact(move |transaction, _, _| {
+                        Ok(transaction.execute(sql, (kind, uuid))?)
+                    })
+                };
+                assert!(insert(None).is_ok(), "{kind} without a uuid: {sql}");
+                let with_uuid = insert(Some([7; 16]));
+                let takes_uuid = matches!(kind, "album" | "artist");
+                assert_eq!(with_uuid.is_ok(), takes_uuid, "{kind} with a uuid: {sql}");
+            }
+        }
+    }
+
+    #[test]
     fn the_identity_and_the_credential_survive_a_restart() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("server.db");
