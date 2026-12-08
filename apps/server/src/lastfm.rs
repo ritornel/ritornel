@@ -47,21 +47,25 @@ pub struct LastfmRun {
     pub credentials: Option<ritornel_lastfm::ApiCredentials>,
     /// For tests: a loopback address to send everything to, with no pause
     /// between requests.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub base_url: Option<String>,
     /// For tests: a span holds at most this many scrobbles.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub chunk: Option<u64>,
     /// For tests: rows to a page.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub page_size: Option<u32>,
     /// For the crash test: the server aborts straight after the library
     /// commits this many batches of a sync.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fail_after_batch: Option<u64>,
 }
 
 /// What every session shares of Last.fm.
 #[derive(Debug)]
 pub(crate) struct Lastfm {
-    #[cfg(feature = "lastfm")]
-    run: LastfmRun,
+    #[cfg(all(feature = "lastfm", any(test, feature = "test-hooks")))]
+    fail_after_batch: Option<u64>,
     /// What wakes the scrobbler task.
     wake: Notify,
     /// Set when a client opens, until the scrobbler task has looked at
@@ -116,24 +120,22 @@ impl Lastfm {
         #[cfg(feature = "lastfm")]
         {
             use tracing::{debug, info, warn};
-            let found = match run.credentials.clone() {
+            let found = match run.credentials {
                 Some(credentials) => Ok(Some(credentials)),
                 None => ritornel_lastfm::ApiCredentials::find(|_| None, data_dir),
             };
+            let settings = ritornel_lastfm::Settings::default();
+            #[cfg(any(test, feature = "test-hooks"))]
             let settings = ritornel_lastfm::Settings {
-                base_url: run.base_url.clone(),
                 min_interval: if run.base_url.is_some() {
                     Duration::ZERO
                 } else {
-                    ritornel_lastfm::Settings::default().min_interval
+                    settings.min_interval
                 },
-                chunk: run
-                    .chunk
-                    .unwrap_or(ritornel_lastfm::Settings::default().chunk),
-                page_size: run
-                    .page_size
-                    .unwrap_or(ritornel_lastfm::Settings::default().page_size),
-                ..ritornel_lastfm::Settings::default()
+                base_url: run.base_url,
+                chunk: run.chunk.unwrap_or(settings.chunk),
+                page_size: run.page_size.unwrap_or(settings.page_size),
+                ..settings
             };
             let (client, problem) = match found {
                 Ok(Some(credentials)) => {
@@ -163,7 +165,8 @@ impl Lastfm {
                 }
             };
             Self {
-                run,
+                #[cfg(any(test, feature = "test-hooks"))]
+                fail_after_batch: run.fail_after_batch,
                 wake: Notify::new(),
                 opened: AtomicBool::new(false),
                 client,
@@ -254,13 +257,6 @@ impl Lastfm {
     #[cfg(all(test, feature = "lastfm"))]
     pub(crate) fn state(&self) -> &ScrobbleState {
         &self.state
-    }
-
-    /// For the crash test: how many batches of a sync are committed before
-    /// the server aborts.
-    #[cfg(feature = "lastfm")]
-    pub(crate) fn fail_after_batch(&self) -> Option<u64> {
-        self.run.fail_after_batch
     }
 }
 
@@ -1128,7 +1124,8 @@ mod enabled {
     /// the job's counters saved as it goes.
     struct JobSink<'a> {
         core: &'a Core,
-        lastfm: &'a Lastfm,
+        #[cfg(any(test, feature = "test-hooks"))]
+        fail_after_batch: Option<u64>,
         account: Id,
         job: &'a Job,
         /// Whether the sync reads everything again, which sets aside what
@@ -1226,7 +1223,8 @@ mod enabled {
                     "a full sync set aside scrobbles an earlier import stored twice"
                 );
             }
-            if self.lastfm.fail_after_batch() == Some(self.batches) {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if self.fail_after_batch == Some(self.batches) {
                 // The crash test asked for the server to die here, after
                 // the library committed the batch and its cursor.
                 crate::fail_point();
@@ -1359,7 +1357,8 @@ mod enabled {
             }
             let mut sink = JobSink {
                 core,
-                lastfm,
+                #[cfg(any(test, feature = "test-hooks"))]
+                fail_after_batch: lastfm.fail_after_batch,
                 account: session.account,
                 job: &job,
                 full,
@@ -1947,8 +1946,7 @@ mod enabled {
         #[test]
         fn a_sync_observes_cancellation_between_progress_saves() {
             use ritornel_engine::{Command, Fingerprint, NewJob};
-            let (core, scratch) = crate::testing::core();
-            let lastfm = Lastfm::new(Default::default(), scratch.path());
+            let (core, _scratch) = crate::testing::core();
             let id = |n| Id::from_bytes([n; 16]);
             let command = |n, method| Command {
                 id: id(n),
@@ -1980,7 +1978,7 @@ mod enabled {
                 .unwrap();
             let sink = JobSink {
                 core: &core,
-                lastfm: &lastfm,
+                fail_after_batch: None,
                 account: id(2),
                 job: &job,
                 full: false,

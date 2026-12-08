@@ -167,7 +167,6 @@ fn setup(
         entropy: entropy.clone(),
         checkpoint_every_ms: super::CHECKPOINT_EVERY_MS,
         close_output_after_ms: super::CLOSE_OUTPUT_AFTER_MS,
-        fail_at_position_ms: None,
     }
 }
 
@@ -5107,7 +5106,6 @@ fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_pl
         entropy: rig.entropy.clone(),
         checkpoint_every_ms: super::CHECKPOINT_EVERY_MS,
         close_output_after_ms: super::CLOSE_OUTPUT_AFTER_MS,
-        fail_at_position_ms: None,
     };
     let (mut player, _) = super::Player::restore(
         setup,

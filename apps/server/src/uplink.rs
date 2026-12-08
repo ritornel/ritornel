@@ -302,6 +302,7 @@ impl Uplink {
         self.runtime.block_on(self.wait_async(wait, work))
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn renamed(&self, name: &str) {
         self.name.send_if_modified(|held| {
             if held == name {
@@ -2106,7 +2107,6 @@ mod relay_tests {
                         entropy: Arc::new(OsEntropy),
                         checkpoint_every_ms: CHECKPOINT_EVERY_MS,
                         close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
-                        fail_at_position_ms: None,
                     };
                     Player::restore(
                         setup,

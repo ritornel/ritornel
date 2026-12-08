@@ -5,8 +5,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+#[cfg(any(test, feature = "test-hooks"))]
+use ritornel_contract::PermissionSet;
 use ritornel_contract::local::Preparing;
-use ritornel_contract::{Id, PermissionSet, TokenRole};
+use ritornel_contract::{Id, TokenRole};
 use ritornel_engine::{Clock, Entropy, PlaceCheck, SQLITE_VERSION, ServerStore};
 #[cfg(feature = "transcode")]
 use ritornel_transcode::{
@@ -323,10 +325,9 @@ impl Server {
         )?;
         // Drain local staged/outbox listens into a restored library before
         // background workers start so Last.fm restore reconciliation sees them.
-        if restored_held
-            && !run.playback.fail_after_ingest
-            && let Some(library) = &library
-        {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let restored_held = restored_held && !run.playback.fail_after_ingest;
+        if restored_held && let Some(library) = &library {
             playback::deliver_startup_outbox(&store, library, &*clock, boot_id);
         }
 
@@ -346,6 +347,10 @@ impl Server {
                 origins: run.origins,
             })
         };
+        #[cfg(any(test, feature = "test-hooks"))]
+        let musicbrainz_url = run.musicbrainz_url.as_deref();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let musicbrainz_url = None;
         let stores = Stores::new(store, library);
         let core = Core::new(
             stores,
@@ -358,9 +363,12 @@ impl Server {
                 bounds,
                 private_port: listen.is_private().then_some(endpoint.port()),
                 audio_telemetry,
+                #[cfg(any(test, feature = "test-hooks"))]
+                fail_after_ingest: run.playback.fail_after_ingest,
+                #[cfg(any(test, feature = "test-hooks"))]
                 audio_pace: run.audio_pace,
                 lastfm: Some(crate::lastfm::Lastfm::new(run.lastfm, dir.root())),
-                catalogue: crate::dispatch::catalogue(run.musicbrainz_url.as_deref()),
+                catalogue: crate::dispatch::catalogue(musicbrainz_url),
                 watch: Some(crate::watch::Watching::new(run.watch)),
                 backups: Some(crate::backup::Backups::new(run.backup_dir)),
                 #[cfg(feature = "transcode")]
@@ -403,8 +411,7 @@ impl Server {
         let synced = crate::devices::Tending::start(Arc::clone(&core)).map_err(Error::Runtime)?;
         let worker = Worker::start(Arc::clone(&core), boot_id, run.scan).map_err(Error::Runtime)?;
         let playback =
-            playback::Workers::start(Arc::clone(&core), run.playback.fail_after_ingest, boot_id)
-                .map_err(Error::Runtime)?;
+            playback::Workers::start(Arc::clone(&core), boot_id).map_err(Error::Runtime)?;
         let scrobbler = crate::lastfm::Scrobbler::start(Arc::clone(&core));
         let watcher = crate::watch::Watcher::start(Arc::clone(&core));
         background.spawn(crate::uplink::follow(Arc::clone(&core)));
@@ -500,6 +507,7 @@ impl Server {
 
     /// Opens a session on the in-memory transport with an arbitrary set of
     /// permissions, for tests that exercise custom grants.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn connect_in_memory_with(
         &self,
         permissions: PermissionSet,
@@ -516,6 +524,7 @@ impl Server {
     /// As [`connect_in_memory_with`](Self::connect_in_memory_with), for the
     /// session `client` names rather than the local owner's, for tests of
     /// what a write is attributed to.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn connect_in_memory_as(
         &self,
         client: ritornel_engine::Client,
@@ -541,6 +550,7 @@ impl Server {
     ///
     /// No call of the contract does this yet; it is exposed so tests can
     /// change a server's status and exercise the `servers` topic.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn rename(&self, name: &str) -> Result<(), Error> {
         self.core.rename(name)
     }

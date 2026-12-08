@@ -525,7 +525,7 @@ impl Core {
         }
         match ticked {
             Ok(()) => {}
-            #[cfg(feature = "test-hooks")]
+            #[cfg(any(test, feature = "test-hooks"))]
             Err(ritornel_engine::Error::FailPoint) => crate::fail_point(),
             Err(failed) => error!(error = %failed, "the player's tick failed"),
         }
@@ -2150,7 +2150,6 @@ mod tests {
                     entropy: Arc::new(OsEntropy),
                     checkpoint_every_ms: CHECKPOINT_EVERY_MS,
                     close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
-                    fail_at_position_ms: None,
                 };
                 let player = Player::restore(
                     setup,
@@ -2288,7 +2287,6 @@ mod tests {
                 entropy: Arc::clone(&core.entropy),
                 checkpoint_every_ms: CHECKPOINT_EVERY_MS,
                 close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
-                fail_at_position_ms: None,
             };
             let player = Player::restore(
                 setup,
@@ -2347,7 +2345,6 @@ mod tests {
                 entropy: Arc::clone(&core.entropy),
                 checkpoint_every_ms: CHECKPOINT_EVERY_MS,
                 close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
-                fail_at_position_ms: None,
             };
             let player = Player::restore(
                 setup,

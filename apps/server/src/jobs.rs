@@ -44,6 +44,7 @@ pub struct Run {
     pub lastfm: crate::lastfm::LastfmRun,
     /// A loopback address to send every MusicBrainz request to, for the
     /// tests alone.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub musicbrainz_url: Option<String>,
     /// Whether and how this run watches the hub's folders.
     pub watch: crate::watch::WatchRun,
@@ -64,6 +65,7 @@ pub struct Run {
     /// For the tests alone: how long the audio route waits before each
     /// chunk of a master it sends, so that a satellite's pull can be held
     /// open.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub audio_pace: Option<std::time::Duration>,
     /// The level this run logs at, which `serve` has set up already. With
     /// none it is `info`. `server.settings` reports it.
@@ -392,7 +394,7 @@ fn scan_with(
             // A crash test asked for the server to die here, between a
             // step's commit and its checkpoint. Only a build with fail points
             // can be asked; in any other this is a failure like the rest.
-            #[cfg(feature = "test-hooks")]
+            #[cfg(any(test, feature = "test-hooks"))]
             Some(Err(ritornel_engine::Error::FailPoint)) => crate::fail_point(),
             Some(Err(failed)) => return finish(JobState::Failed, Some(failed.to_string())),
             None => return,

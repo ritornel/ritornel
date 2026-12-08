@@ -15,7 +15,7 @@ default = []
 # (macOS, iOS, Linux and Windows). Without it, a server can still play into the null
 # output, which discards what it is given.
 audio-output = ["dep:cpal"]
-# Exposes the deterministic stepped null output driver for external test crates.
+# Exposes the stepped null output, custom openers, and playback failure injection for tests.
 test-support = []
 # Exposes the invented album fixture for downstream engine and history tests.
 test-helpers = []

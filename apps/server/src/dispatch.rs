@@ -231,7 +231,10 @@ pub(crate) struct CoreServices {
     pub(crate) bounds: Bounds,
     pub(crate) private_port: Option<u16>,
     pub(crate) audio_telemetry: Arc<crate::playback::AudioTelemetry>,
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) audio_pace: Option<Duration>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fail_after_ingest: bool,
     pub(crate) lastfm: Option<crate::lastfm::Lastfm>,
     pub(crate) catalogue: Option<Arc<dyn ritornel_source::Catalogue>>,
     pub(crate) watch: Option<crate::watch::Watching>,
@@ -1305,6 +1308,7 @@ impl Core {
     ///
     /// No call of the contract reaches this yet; it is used by tests to
     /// change a server's status and exercise the `servers` topic.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn rename(&self, name: &str) -> Result<(), Error> {
         // The databases before the name, as a call takes them: the other
         // order could wait on a call while that call waits on this.

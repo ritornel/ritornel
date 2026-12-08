@@ -2423,6 +2423,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ritornel-client",
+ "ritornel-conformance-server",
  "ritornel-contract",
  "ritornel-server",
  "ritornel-store",
