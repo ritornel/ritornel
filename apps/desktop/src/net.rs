@@ -20,9 +20,9 @@ use ritornel_client::local::LocalServer;
 use ritornel_client::{Client, EventReceiver};
 use ritornel_contract::methods::{MediaTokenCall, ServerStatus as ServerStatusCall};
 use ritornel_contract::{
-    CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, HelloParams, Id, MEDIA_TOKEN_PARAM,
-    MIN_CONTRACT_VERSION, NoParams, Permission, ServerRole, ServerStatus, Topic, Versions,
-    capability, route,
+    CONTRACT_VERSION, ClientKind, Descriptor, ErrorCode, ErrorReason, HelloParams, Id,
+    MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NoParams, Permission, ServerRole, ServerStatus, Topic,
+    Versions, capability, route,
 };
 use tokio::net::TcpStream;
 use tokio::runtime::{Handle, Runtime};
@@ -294,8 +294,7 @@ pub(crate) fn no_library(error: &ritornel_client::Error) -> bool {
         error,
         ritornel_client::Error::Call(rpc)
             if rpc.data.code == ErrorCode::Unavailable
-                && rpc.data.details.get("reason").and_then(|reason| reason.as_str())
-                    == Some("no_library")
+                && rpc.reason() == Some(ErrorReason::NoLibrary)
     )
 }
 

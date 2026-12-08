@@ -19,6 +19,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, TouchPhase, Window, canvas, div, img, linear_color_stop,
     linear_gradient, point, prelude::FluentBuilder, px, size,
 };
+use ritornel_contract::ErrorReason;
 use ritornel_contract::methods::{
     AlbumsList, AlbumsLocate, ArtistsList, ArtistsLocate, LibraryStats, Method,
 };
@@ -2509,8 +2510,7 @@ fn hub_unreachable<T>(
     matches!(
         answer,
         Ok(Err(ritornel_client::Error::Call(error)))
-            if error.data.details.get("reason").and_then(|reason| reason.as_str())
-                == Some("hub_unreachable")
+            if error.reason() == Some(ErrorReason::HubUnreachable)
     )
 }
 
@@ -3215,7 +3215,7 @@ mod tests {
                             ritornel_contract::ErrorCode::Unavailable,
                             "Studio Mac does not answer",
                         )
-                        .with_detail("reason", "hub_unreachable"));
+                        .with_reason(ErrorReason::HubUnreachable));
                     }
                     let sections = flag("/includeSections").then(Vec::new);
                     let rev = self.catalog_revision.load(Ordering::SeqCst).max(1);

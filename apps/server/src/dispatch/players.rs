@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use ritornel_contract::LinkPlayerEvent;
 use ritornel_contract::{
-    ClientKind, ErrorCode, Event, HelloParams, Id, MediaTarget, PlaybackState, PlaybackStatus,
-    PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello, RpcError,
+    ClientKind, ErrorCode, ErrorReason, Event, HelloParams, Id, MediaTarget, PlaybackState,
+    PlaybackStatus, PlayerInfo, PlayerKind, PlayerSummary, PlayersList, PresenceHello, RpcError,
     SetMediaTargetParams,
 };
 use serde_json::Value;
@@ -144,14 +144,14 @@ fn row(
 
 pub(super) fn unreachable(name: &str, since: i64, problem: &str) -> RpcError {
     RpcError::new(ErrorCode::Unavailable, format!("{name} {problem}"))
-        .with_detail("reason", "player_unreachable")
+        .with_reason(ErrorReason::PlayerUnreachable)
         .with_detail("name", name.to_owned())
         .with_detail("sinceAtMs", since)
 }
 
 fn server_unreachable(name: &str, since: i64, problem: &str) -> RpcError {
     RpcError::new(ErrorCode::Unavailable, format!("{name} {problem}"))
-        .with_detail("reason", "server_unreachable")
+        .with_reason(ErrorReason::ServerUnreachable)
         .with_detail("name", name.to_owned())
         .with_detail("sinceAtMs", since)
 }
@@ -165,7 +165,7 @@ fn online_player(
             ErrorCode::Unsupported,
             "no such player is linked to this hub or found on its network",
         )
-        .with_detail("reason", "no_player")
+        .with_reason(ErrorReason::NoPlayer)
     })?;
     let session = peer
         .online
@@ -180,7 +180,7 @@ fn online_satellite(
 ) -> Result<(&str, &Arc<Session>), RpcError> {
     let peer = peers.get(&target).ok_or_else(|| {
         RpcError::new(ErrorCode::NotFound, "no such server is linked to this hub")
-            .with_detail("reason", "unknown_server")
+            .with_reason(ErrorReason::UnknownServer)
     })?;
     let session = peer
         .online

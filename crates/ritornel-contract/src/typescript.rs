@@ -231,6 +231,7 @@ fn generate_with(support: &str) -> String {
     declarations.visit::<Permission>();
     declarations.visit::<TokenRole>();
     declarations.visit::<RpcError>();
+    declarations.visit::<crate::ErrorReason>();
     declarations.visit::<PublicDescriptor>();
     declarations.visit::<route::Health>();
     declarations.visit::<SocketTicket>();

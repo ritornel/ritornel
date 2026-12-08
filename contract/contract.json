@@ -5495,7 +5495,12 @@
             },
             "details": {
               "additionalProperties": true,
-              "description": "What the client needs to act on the error, by code. It is an empty object when there is nothing to add.",
+              "description": "What the client needs to act on the error, by code, with its reason as `reason` when it has one. It is an empty object when there is nothing to add.",
+              "properties": {
+                "reason": {
+                  "$ref": "#/$defs/fromServer/$defs/ErrorReason"
+                }
+              },
               "type": "object"
             },
             "retryable": {
@@ -5509,6 +5514,337 @@
             "details"
           ],
           "type": "object"
+        },
+        "ErrorReason": {
+          "description": "Why a call was refused, finer than its code: what `details.reason` holds when an error has one.\n\nThe set is open, as the codes are: a reason a newer server adds is read as one this side does not know, which a client treats as an error with no reason it can act on.",
+          "oneOf": [
+            {
+              "const": "not_built",
+              "description": "The server was built without the feature the call needs.",
+              "type": "string"
+            },
+            {
+              "const": "hello_required",
+              "description": "The session has not said `server.hello` yet.",
+              "type": "string"
+            },
+            {
+              "const": "too_many_calls",
+              "description": "The session has as many slow calls running as it may.",
+              "type": "string"
+            },
+            {
+              "const": "on_the_hub",
+              "description": "A satellite leaves the call to its hub.",
+              "type": "string"
+            },
+            {
+              "const": "no_library",
+              "description": "The server holds no library yet.",
+              "type": "string"
+            },
+            {
+              "const": "no_player",
+              "description": "No player answers to the call.",
+              "type": "string"
+            },
+            {
+              "const": "player_busy",
+              "description": "The player is busy with another move.",
+              "type": "string"
+            },
+            {
+              "const": "player_unreachable",
+              "description": "The player is out of reach.",
+              "type": "string"
+            },
+            {
+              "const": "server_unreachable",
+              "description": "The server holding the player is out of reach.",
+              "type": "string"
+            },
+            {
+              "const": "unknown_server",
+              "description": "No such server is known.",
+              "type": "string"
+            },
+            {
+              "const": "hub_unreachable",
+              "description": "The satellite's hub does not answer.",
+              "type": "string"
+            },
+            {
+              "const": "query_session_closed",
+              "description": "The session a routed query was read through has closed.",
+              "type": "string"
+            },
+            {
+              "const": "fixed_volume",
+              "description": "The output's volume is fixed.",
+              "type": "string"
+            },
+            {
+              "const": "not_a_hub",
+              "description": "The server is not a library's hub.",
+              "type": "string"
+            },
+            {
+              "const": "not_linked",
+              "description": "The server is linked to no hub.",
+              "type": "string"
+            },
+            {
+              "const": "loopback_only",
+              "description": "The server listens on loopback only, so no other machine reaches it.",
+              "type": "string"
+            },
+            {
+              "const": "another_key",
+              "description": "The invite names this server's hub with another key.",
+              "type": "string"
+            },
+            {
+              "const": "another_hub",
+              "description": "The server is linked to another hub.",
+              "type": "string"
+            },
+            {
+              "const": "another_library",
+              "description": "The hub now holds another library.",
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "description": "The hub refused the link.",
+              "type": "string"
+            },
+            {
+              "const": "link_changed",
+              "description": "The link changed while the call was under way.",
+              "type": "string"
+            },
+            {
+              "const": "rotation_unconfirmed",
+              "description": "The hub has not yet confirmed a new token.",
+              "type": "string"
+            },
+            {
+              "const": "attempt_used",
+              "description": "The renewal attempt was answered before.",
+              "type": "string"
+            },
+            {
+              "const": "bad_send_stamps",
+              "description": "A listen's send timestamps are outside any clock's range; they are stamped again on the next try.",
+              "type": "string"
+            },
+            {
+              "const": "malformed_record",
+              "description": "A sent record is malformed or implausible, and sending it again will never succeed.",
+              "type": "string"
+            },
+            {
+              "const": "export_folder_inside",
+              "description": "The export folder is inside the data directory.",
+              "type": "string"
+            },
+            {
+              "const": "export_folder_missing",
+              "description": "The export folder does not exist.",
+              "type": "string"
+            },
+            {
+              "const": "export_failed",
+              "description": "Writing the export failed.",
+              "type": "string"
+            },
+            {
+              "const": "applied",
+              "description": "The import run is applied already.",
+              "type": "string"
+            },
+            {
+              "const": "dry_run",
+              "description": "The import run needs a fresh dry run first.",
+              "type": "string"
+            },
+            {
+              "const": "no_credentials",
+              "description": "Last.fm's credentials are not set.",
+              "type": "string"
+            },
+            {
+              "const": "not_signed_in",
+              "description": "No Last.fm account is signed in.",
+              "type": "string"
+            },
+            {
+              "const": "no_machine_id",
+              "description": "The machine has no ID to sign in with.",
+              "type": "string"
+            },
+            {
+              "const": "no_zones",
+              "description": "No time zones are set.",
+              "type": "string"
+            },
+            {
+              "const": "scan_running",
+              "description": "A scan is running.",
+              "type": "string"
+            },
+            {
+              "const": "lookups_off",
+              "description": "MusicBrainz lookups are turned off.",
+              "type": "string"
+            },
+            {
+              "const": "no_discs",
+              "description": "No disc is there to look up.",
+              "type": "string"
+            },
+            {
+              "const": "no_devices",
+              "description": "The server syncs no devices.",
+              "type": "string"
+            },
+            {
+              "const": "busy",
+              "description": "The device, or another on its disk, is busy.",
+              "type": "string"
+            },
+            {
+              "const": "not_attached",
+              "description": "The device is not attached.",
+              "type": "string"
+            },
+            {
+              "const": "rules_stale",
+              "description": "The device's rules changed elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "actions_expired",
+              "description": "The run's actions are no longer kept.",
+              "type": "string"
+            },
+            {
+              "const": "folder_taken",
+              "description": "Another device uses the folder.",
+              "type": "string"
+            },
+            {
+              "const": "signature",
+              "description": "The device's file is not the one that was shown.",
+              "type": "string"
+            },
+            {
+              "const": "ignored",
+              "description": "The device is ignored.",
+              "type": "string"
+            },
+            {
+              "const": "not_read",
+              "description": "The device has not been read yet.",
+              "type": "string"
+            },
+            {
+              "const": "never_read",
+              "description": "The device has never been read.",
+              "type": "string"
+            },
+            {
+              "const": "forgotten",
+              "description": "The device was forgotten.",
+              "type": "string"
+            },
+            {
+              "const": "unknown_family",
+              "description": "The device's family is not known.",
+              "type": "string"
+            },
+            {
+              "const": "syncing",
+              "description": "The device is syncing.",
+              "type": "string"
+            },
+            {
+              "const": "replay_gain_unread",
+              "description": "The library's volume levels are still being read.",
+              "type": "string"
+            },
+            {
+              "const": "log_too_long",
+              "description": "The device's play log is too long to read.",
+              "type": "string"
+            },
+            {
+              "const": "not_removable",
+              "description": "The device is not removable.",
+              "type": "string"
+            },
+            {
+              "const": "not_ejectable",
+              "description": "The device cannot be ejected.",
+              "type": "string"
+            },
+            {
+              "const": "disk_unknown",
+              "description": "What else is on the device's disk is not known.",
+              "type": "string"
+            },
+            {
+              "const": "attached_again",
+              "description": "The device may have been attached again since.",
+              "type": "string"
+            },
+            {
+              "const": "eject_failed",
+              "description": "Ejecting the device failed.",
+              "type": "string"
+            },
+            {
+              "const": "no_backup_place",
+              "description": "No backup folder is set.",
+              "type": "string"
+            },
+            {
+              "const": "backup_place_missing",
+              "description": "The backup folder is missing.",
+              "type": "string"
+            },
+            {
+              "const": "backup_place_inside",
+              "description": "The backup folder is inside the data directory.",
+              "type": "string"
+            },
+            {
+              "const": "backup_place_foreign",
+              "description": "The backup folder belongs to another data directory.",
+              "type": "string"
+            },
+            {
+              "const": "backup_place_unclear",
+              "description": "Whose the backup folder is cannot be told.",
+              "type": "string"
+            },
+            {
+              "const": "backup_running",
+              "description": "Another backup is running.",
+              "type": "string"
+            },
+            {
+              "const": "library_settling",
+              "description": "The library is still settling.",
+              "type": "string"
+            },
+            {
+              "const": "backup_failed",
+              "description": "Writing the backup failed.",
+              "type": "string"
+            }
+          ],
+          "x-ritornel-enum-class": "open"
         },
         "Event": {
           "description": "The params of an event notification: the topic, and what it carries.",

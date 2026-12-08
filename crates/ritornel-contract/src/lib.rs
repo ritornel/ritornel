@@ -98,7 +98,7 @@ pub use corrections::{
     ProposalGot, UndoParams,
 };
 pub use device::{HardwareKind, Platform, PlayedVia};
-pub use error::{ErrorCode, ErrorData, RpcError};
+pub use error::{ErrorCode, ErrorData, ErrorReason, RpcError};
 pub use event::{
     EVENT_METHOD, Event, JobsEvent, LibraryChange, LibraryEvent, ServersEvent, Subscriptions,
     Topic, TopicsParams,

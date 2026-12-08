@@ -2,6 +2,7 @@
 //! and text for every contract enum ("Devices" in docs/internals/contract.md).
 
 use ritornel_client::Error;
+use ritornel_contract::ErrorReason;
 use ritornel_contract::transcode::Mp3;
 use ritornel_contract::{
     Device, DeviceActivity, DeviceAmount, DeviceAttentionCode, DeviceAttentionLevel, DeviceCounts,
@@ -1152,32 +1153,32 @@ pub(crate) fn file_name(path: &str) -> &str {
 
 // ---------------------------------------------------------------- refusals
 
-/// The word a refusal carries for a client to go by, where it has one.
-pub(crate) fn refused_for(error: &Error) -> Option<&str> {
+/// The reason a refusal carries for a client to go by, where it has one.
+pub(crate) fn refused_for(error: &Error) -> Option<ErrorReason> {
     match error {
-        Error::Call(rpc) => rpc.data.details.get("reason")?.as_str(),
+        Error::Call(rpc) => rpc.reason(),
         _ => None,
     }
 }
 
-/// What is said of a refusal, by the word it carries.
-pub(crate) fn refused(word: &str) -> Option<&'static str> {
-    Some(match word {
-        "busy" => "It’s busy. Try again in a moment.",
-        "not_attached" => "It isn’t connected.",
-        "not_read" => "It hasn’t been read yet. Try again in a moment.",
-        "ignored" => "It’s ignored.",
-        "folder_taken" => "Another device already uses that folder.",
-        "log_too_long" => {
+/// What is said of a refusal, by the reason it carries.
+pub(crate) fn refused(reason: ErrorReason) -> Option<&'static str> {
+    Some(match reason {
+        ErrorReason::Busy => "It’s busy. Try again in a moment.",
+        ErrorReason::NotAttached => "It isn’t connected.",
+        ErrorReason::NotRead => "It hasn’t been read yet. Try again in a moment.",
+        ErrorReason::Ignored => "It’s ignored.",
+        ErrorReason::FolderTaken => "Another device already uses that folder.",
+        ErrorReason::LogTooLong => {
             "Its play log is too long to read. Move it off the device, or turn off Import plays."
         }
-        "signature" => "The file changed since it was shown.",
-        "rules_stale" => "Its rules were changed elsewhere. They’ve been refreshed.",
-        "actions_expired" => "That run’s details are no longer kept.",
-        "replay_gain_unread" => "The library’s volume levels are still being read.",
-        "hub_unreachable" => "The hub doesn’t answer.",
-        "no_devices" => "This server syncs no devices.",
-        "not_built" => "This server was built without device sync.",
+        ErrorReason::Signature => "The file changed since it was shown.",
+        ErrorReason::RulesStale => "Its rules were changed elsewhere. They’ve been refreshed.",
+        ErrorReason::ActionsExpired => "That run’s details are no longer kept.",
+        ErrorReason::ReplayGainUnread => "The library’s volume levels are still being read.",
+        ErrorReason::HubUnreachable => "The hub doesn’t answer.",
+        ErrorReason::NoDevices => "This server syncs no devices.",
+        ErrorReason::NotBuilt => "This server was built without device sync.",
         _ => return None,
     })
 }
@@ -1195,16 +1196,22 @@ pub(crate) fn refusal(error: &Error) -> String {
 /// disk, so what is busy may be another.
 pub(crate) fn eject_refusal(name: &str, error: &Error) -> String {
     let why = match refused_for(error) {
-        Some("eject_failed") => {
+        Some(ErrorReason::EjectFailed) => {
             return format!("{name} couldn’t be ejected, and isn’t safe to unplug.");
         }
-        Some("not_removable") => return format!("{name} can’t be ejected."),
-        Some("not_ejectable") => {
+        Some(ErrorReason::NotRemovable) => return format!("{name} can’t be ejected."),
+        Some(ErrorReason::NotEjectable) => {
             return format!("{name} doesn’t need ejecting. Unplug it once it’s idle.");
         }
-        Some("busy") => "It’s busy, or another device on its disk is. Try again in a moment.",
-        Some("disk_unknown") => "What else is on its disk can’t be told, and would go with it.",
-        Some("attached_again") => "It may have been connected again since. Press Eject again.",
+        Some(ErrorReason::Busy) => {
+            "It’s busy, or another device on its disk is. Try again in a moment."
+        }
+        Some(ErrorReason::DiskUnknown) => {
+            "What else is on its disk can’t be told, and would go with it."
+        }
+        Some(ErrorReason::AttachedAgain) => {
+            "It may have been connected again since. Press Eject again."
+        }
         _ => return format!("{name} wasn’t ejected. {}", refusal(error)),
     };
     format!("{name} wasn’t ejected. {why}")

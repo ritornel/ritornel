@@ -423,7 +423,10 @@ fn input_presence_errors(to_server: &Map<String, Value>, typescript: &str) -> Ve
     for (name, schema) in to_server {
         let declaration = typescript
             .split("export type ")
-            .find(|d| d.strip_prefix(name.as_str()).is_some_and(|r| r.starts_with([' ', '<'])))
+            .find(|d| {
+                d.strip_prefix(name.as_str())
+                    .is_some_and(|r| r.starts_with([' ', '<']))
+            })
             .unwrap_or_else(|| panic!("contract.ts declares no {name}"));
         // Leave out the comments, which may name a member.
         let code: String = declaration
@@ -446,12 +449,16 @@ fn input_presence_errors(to_server: &Map<String, Value>, typescript: &str) -> Ve
         }
         for property in omitted.difference(&needed) {
             if declares(&code, property, false) {
-                errors.push(format!("{name}.{property}: serde may omit it, so TypeScript must too"));
+                errors.push(format!(
+                    "{name}.{property}: serde may omit it, so TypeScript must too"
+                ));
             }
         }
         for property in needed.difference(&omitted) {
             if declares(&code, property, true) {
-                errors.push(format!("{name}.{property}: serde needs it, so TypeScript must too"));
+                errors.push(format!(
+                    "{name}.{property}: serde needs it, so TypeScript must too"
+                ));
             }
         }
     }

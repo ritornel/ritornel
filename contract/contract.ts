@@ -3898,11 +3898,22 @@ export type ErrorData = {
    */
   retryable: boolean,
   /**
-   * What the client needs to act on the error, by code. It is an empty
-   * object when there is nothing to add.
+   * What the client needs to act on the error, by code, with its reason
+   * as `reason` when it has one. It is an empty object when there is
+   * nothing to add.
    */
-  details: { [key in string]: JsonValue },
+  details: { reason?: ErrorReason, [key: string]: JsonValue | undefined },
 };
+
+/**
+ * Why a call was refused, finer than its code: what
+ * `details.reason` holds when an error has one.
+ *
+ * The set is open, as the codes are: a reason a newer server adds
+ * is read as one this side does not know, which a client treats as
+ * an error with no reason it can act on.
+ */
+export type ErrorReason = "not_built" | "hello_required" | "too_many_calls" | "on_the_hub" | "no_library" | "no_player" | "player_busy" | "player_unreachable" | "server_unreachable" | "unknown_server" | "hub_unreachable" | "query_session_closed" | "fixed_volume" | "not_a_hub" | "not_linked" | "loopback_only" | "another_key" | "another_hub" | "another_library" | "refused" | "link_changed" | "rotation_unconfirmed" | "attempt_used" | "bad_send_stamps" | "malformed_record" | "export_folder_inside" | "export_folder_missing" | "export_failed" | "applied" | "dry_run" | "no_credentials" | "not_signed_in" | "no_machine_id" | "no_zones" | "scan_running" | "lookups_off" | "no_discs" | "no_devices" | "busy" | "not_attached" | "rules_stale" | "actions_expired" | "folder_taken" | "signature" | "ignored" | "not_read" | "never_read" | "forgotten" | "unknown_family" | "syncing" | "replay_gain_unread" | "log_too_long" | "not_removable" | "not_ejectable" | "disk_unknown" | "attached_again" | "eject_failed" | "no_backup_place" | "backup_place_missing" | "backup_place_inside" | "backup_place_foreign" | "backup_place_unclear" | "backup_running" | "library_settling" | "backup_failed" | (string & {});
 
 /**
  * The params of an event notification: the topic, and what it carries.

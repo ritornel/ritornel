@@ -119,6 +119,208 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// Declares [`ErrorReason`] from one line per reason: its variant and how
+/// the wire spells it.
+macro_rules! reasons {
+    ($($(#[$doc:meta])* $reason:ident = $wire:literal,)*) => {
+        /// Why a call was refused, finer than its code: what
+        /// `details.reason` holds when an error has one.
+        ///
+        /// The set is open, as the codes are: a reason a newer server adds
+        /// is read as one this side does not know, which a client treats as
+        /// an error with no reason it can act on.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+        #[cfg_attr(test, schemars(extend("x-ritornel-enum-class" = "open")))]
+        #[serde(rename_all = "snake_case", from = "String")]
+        pub enum ErrorReason {
+            $($(#[$doc])* $reason,)*
+            /// A reason this side does not know, from a newer server. It is
+            /// read and never written.
+            #[serde(skip_serializing)]
+            #[cfg_attr(test, ts(untagged, type = "(string & {})"))]
+            Unrecognized,
+        }
+
+        impl ErrorReason {
+            /// Every reason this side knows.
+            pub const ALL: &[Self] = &[$(Self::$reason),*];
+
+            /// The reason as the wire spells it, and `unrecognized`, which it
+            /// never does, for one this side does not know.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$reason => $wire,)*
+                    Self::Unrecognized => "unrecognized",
+                }
+            }
+        }
+    };
+}
+
+reasons! {
+    /// The server was built without the feature the call needs.
+    NotBuilt = "not_built",
+    /// The session has not said `server.hello` yet.
+    HelloRequired = "hello_required",
+    /// The session has as many slow calls running as it may.
+    TooManyCalls = "too_many_calls",
+    /// A satellite leaves the call to its hub.
+    OnTheHub = "on_the_hub",
+    /// The server holds no library yet.
+    NoLibrary = "no_library",
+    /// No player answers to the call.
+    NoPlayer = "no_player",
+    /// The player is busy with another move.
+    PlayerBusy = "player_busy",
+    /// The player is out of reach.
+    PlayerUnreachable = "player_unreachable",
+    /// The server holding the player is out of reach.
+    ServerUnreachable = "server_unreachable",
+    /// No such server is known.
+    UnknownServer = "unknown_server",
+    /// The satellite's hub does not answer.
+    HubUnreachable = "hub_unreachable",
+    /// The session a routed query was read through has closed.
+    QuerySessionClosed = "query_session_closed",
+    /// The output's volume is fixed.
+    FixedVolume = "fixed_volume",
+    /// The server is not a library's hub.
+    NotAHub = "not_a_hub",
+    /// The server is linked to no hub.
+    NotLinked = "not_linked",
+    /// The server listens on loopback only, so no other machine reaches it.
+    LoopbackOnly = "loopback_only",
+    /// The invite names this server's hub with another key.
+    AnotherKey = "another_key",
+    /// The server is linked to another hub.
+    AnotherHub = "another_hub",
+    /// The hub now holds another library.
+    AnotherLibrary = "another_library",
+    /// The hub refused the link.
+    Refused = "refused",
+    /// The link changed while the call was under way.
+    LinkChanged = "link_changed",
+    /// The hub has not yet confirmed a new token.
+    RotationUnconfirmed = "rotation_unconfirmed",
+    /// The renewal attempt was answered before.
+    AttemptUsed = "attempt_used",
+    /// A listen's send timestamps are outside any clock's range; they are
+    /// stamped again on the next try.
+    BadSendStamps = "bad_send_stamps",
+    /// A sent record is malformed or implausible, and sending it again will
+    /// never succeed.
+    MalformedRecord = "malformed_record",
+    /// The export folder is inside the data directory.
+    ExportFolderInside = "export_folder_inside",
+    /// The export folder does not exist.
+    ExportFolderMissing = "export_folder_missing",
+    /// Writing the export failed.
+    ExportFailed = "export_failed",
+    /// The import run is applied already.
+    Applied = "applied",
+    /// The import run needs a fresh dry run first.
+    DryRun = "dry_run",
+    /// Last.fm's credentials are not set.
+    NoCredentials = "no_credentials",
+    /// No Last.fm account is signed in.
+    NotSignedIn = "not_signed_in",
+    /// The machine has no ID to sign in with.
+    NoMachineId = "no_machine_id",
+    /// No time zones are set.
+    NoZones = "no_zones",
+    /// A scan is running.
+    ScanRunning = "scan_running",
+    /// MusicBrainz lookups are turned off.
+    LookupsOff = "lookups_off",
+    /// No disc is there to look up.
+    NoDiscs = "no_discs",
+    /// The server syncs no devices.
+    NoDevices = "no_devices",
+    /// The device, or another on its disk, is busy.
+    Busy = "busy",
+    /// The device is not attached.
+    NotAttached = "not_attached",
+    /// The device's rules changed elsewhere.
+    RulesStale = "rules_stale",
+    /// The run's actions are no longer kept.
+    ActionsExpired = "actions_expired",
+    /// Another device uses the folder.
+    FolderTaken = "folder_taken",
+    /// The device's file is not the one that was shown.
+    Signature = "signature",
+    /// The device is ignored.
+    Ignored = "ignored",
+    /// The device has not been read yet.
+    NotRead = "not_read",
+    /// The device has never been read.
+    NeverRead = "never_read",
+    /// The device was forgotten.
+    Forgotten = "forgotten",
+    /// The device's family is not known.
+    UnknownFamily = "unknown_family",
+    /// The device is syncing.
+    Syncing = "syncing",
+    /// The library's volume levels are still being read.
+    ReplayGainUnread = "replay_gain_unread",
+    /// The device's play log is too long to read.
+    LogTooLong = "log_too_long",
+    /// The device is not removable.
+    NotRemovable = "not_removable",
+    /// The device cannot be ejected.
+    NotEjectable = "not_ejectable",
+    /// What else is on the device's disk is not known.
+    DiskUnknown = "disk_unknown",
+    /// The device may have been attached again since.
+    AttachedAgain = "attached_again",
+    /// Ejecting the device failed.
+    EjectFailed = "eject_failed",
+    /// No backup folder is set.
+    NoBackupPlace = "no_backup_place",
+    /// The backup folder is missing.
+    BackupPlaceMissing = "backup_place_missing",
+    /// The backup folder is inside the data directory.
+    BackupPlaceInside = "backup_place_inside",
+    /// The backup folder belongs to another data directory.
+    BackupPlaceForeign = "backup_place_foreign",
+    /// Whose the backup folder is cannot be told.
+    BackupPlaceUnclear = "backup_place_unclear",
+    /// Another backup is running.
+    BackupRunning = "backup_running",
+    /// The library is still settling.
+    LibrarySettling = "library_settling",
+    /// Writing the backup failed.
+    BackupFailed = "backup_failed",
+}
+
+impl From<String> for ErrorReason {
+    /// The reason a string names, and [`Unrecognized`](Self::Unrecognized)
+    /// for one this side does not know. Only a string is a reason.
+    fn from(reason: String) -> Self {
+        let known = Self::ALL
+            .iter()
+            .copied()
+            .find(|known| known.as_str() == reason);
+        known.unwrap_or(Self::Unrecognized)
+    }
+}
+
+impl fmt::Display for ErrorReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `details` as JSON Schema: any members, `reason` among them.
+#[cfg(test)]
+fn details_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "properties": { "reason": generator.subschema_for::<ErrorReason>() },
+        "additionalProperties": true,
+    })
+}
+
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
@@ -135,8 +337,14 @@ pub struct ErrorData {
     pub code: ErrorCode,
     /// Whether sending the same call again later may succeed.
     pub retryable: bool,
-    /// What the client needs to act on the error, by code. It is an empty
-    /// object when there is nothing to add.
+    /// What the client needs to act on the error, by code, with its reason
+    /// as `reason` when it has one. It is an empty object when there is
+    /// nothing to add.
+    #[cfg_attr(test, schemars(schema_with = "details_schema"))]
+    #[cfg_attr(
+        test,
+        ts(type = "{ reason?: ErrorReason, [key: string]: JsonValue | undefined }")
+    )]
     pub details: Map<String, Value>,
 }
 
@@ -189,14 +397,29 @@ impl RpcError {
             ErrorCode::Unsupported,
             format!("this server was built without {feature}"),
         )
-        .with_detail("reason", "not_built")
+        .with_reason(ErrorReason::NotBuilt)
     }
 
-    /// Adds one entry to `details`.
+    /// Adds one entry to `details`. A reason is added by [`with_reason`](Self::with_reason).
     #[must_use]
     pub fn with_detail(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.data.details.insert(key.to_owned(), value.into());
         self
+    }
+
+    /// Sets `details.reason`.
+    #[must_use]
+    pub fn with_reason(mut self, reason: ErrorReason) -> Self {
+        self.data
+            .details
+            .insert("reason".to_owned(), reason.as_str().into());
+        self
+    }
+
+    /// `details.reason`, if the error has one.
+    pub fn reason(&self) -> Option<ErrorReason> {
+        let reason = self.data.details.get("reason")?.as_str()?;
+        Some(ErrorReason::from(reason.to_owned()))
     }
 
     /// The contract's code: what a client acts on.
@@ -251,6 +474,25 @@ mod tests {
         assert_eq!(later, ErrorCode::Unrecognized);
         assert!(serde_json::to_value(later).is_err());
         assert!(serde_json::from_value::<ErrorCode>(json!({ "future": null })).is_err());
+    }
+
+    #[test]
+    fn reasons_are_snake_case_and_an_unknown_one_is_read_only() {
+        for reason in ErrorReason::ALL {
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                json!(reason.as_str())
+            );
+            let error = RpcError::new(ErrorCode::Invalid, "").with_reason(*reason);
+            assert_eq!(error.data.details["reason"], json!(reason.as_str()));
+            assert_eq!(error.reason(), Some(*reason));
+        }
+        let later = serde_json::from_value::<ErrorReason>(json!("quota_spent")).unwrap();
+        assert_eq!(later, ErrorReason::Unrecognized);
+        assert!(serde_json::to_value(later).is_err());
+        assert!(serde_json::from_value::<ErrorReason>(json!(3)).is_err());
+        let relayed = RpcError::new(ErrorCode::Invalid, "").with_detail("why", "quota_spent");
+        assert_eq!(relayed.reason(), None);
     }
 
     #[test]

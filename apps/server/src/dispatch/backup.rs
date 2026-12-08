@@ -3,7 +3,7 @@
 
 use ritornel_contract::{
     BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason, BackupStatus, ErrorCode,
-    Receipt, RpcError,
+    ErrorReason, Receipt, RpcError,
 };
 use ritornel_engine::{BackupFailed, BackupTaken, ServerStore};
 use tracing::{info, warn};
@@ -140,16 +140,18 @@ fn handle_backup_error(
 /// The error a client is given for a backup that could not be taken.
 fn refused(error: &BackupError) -> RpcError {
     let (code, reason) = match error {
-        BackupError::NoPlace => (ErrorCode::Invalid, "no_backup_place"),
-        BackupError::Missing(_) => (ErrorCode::Unavailable, "backup_place_missing"),
-        BackupError::Inside(_) => (ErrorCode::Unavailable, "backup_place_inside"),
-        BackupError::Foreign { .. } => (ErrorCode::Unavailable, "backup_place_foreign"),
-        BackupError::Unclear { .. } => (ErrorCode::Unavailable, "backup_place_unclear"),
-        BackupError::Busy => (ErrorCode::Unavailable, "backup_running"),
-        BackupError::Settling => (ErrorCode::Unavailable, "library_settling"),
-        BackupError::Io { .. } | BackupError::Copy(..) => (ErrorCode::Unavailable, "backup_failed"),
+        BackupError::NoPlace => (ErrorCode::Invalid, ErrorReason::NoBackupPlace),
+        BackupError::Missing(_) => (ErrorCode::Unavailable, ErrorReason::BackupPlaceMissing),
+        BackupError::Inside(_) => (ErrorCode::Unavailable, ErrorReason::BackupPlaceInside),
+        BackupError::Foreign { .. } => (ErrorCode::Unavailable, ErrorReason::BackupPlaceForeign),
+        BackupError::Unclear { .. } => (ErrorCode::Unavailable, ErrorReason::BackupPlaceUnclear),
+        BackupError::Busy => (ErrorCode::Unavailable, ErrorReason::BackupRunning),
+        BackupError::Settling => (ErrorCode::Unavailable, ErrorReason::LibrarySettling),
+        BackupError::Io { .. } | BackupError::Copy(..) => {
+            (ErrorCode::Unavailable, ErrorReason::BackupFailed)
+        }
     };
-    RpcError::new(code, error.to_string()).with_detail("reason", reason)
+    RpcError::new(code, error.to_string()).with_reason(reason)
 }
 
 #[cfg(test)]
@@ -173,13 +175,21 @@ mod tests {
             (
                 BackupError::Settling,
                 ErrorCode::Unavailable,
-                "library_settling",
+                ErrorReason::LibrarySettling,
             ),
-            (BackupError::Busy, ErrorCode::Unavailable, "backup_running"),
-            (BackupError::NoPlace, ErrorCode::Invalid, "no_backup_place"),
+            (
+                BackupError::Busy,
+                ErrorCode::Unavailable,
+                ErrorReason::BackupRunning,
+            ),
+            (
+                BackupError::NoPlace,
+                ErrorCode::Invalid,
+                ErrorReason::NoBackupPlace,
+            ),
         ] {
             let err = handle_backup_error(&store, 1_000, &error, true);
-            let expected = RpcError::new(code, "").with_detail("reason", reason);
+            let expected = RpcError::new(code, "").with_reason(reason);
             assert_eq!(err.code, expected.code);
             assert_eq!(err.data, expected.data);
             assert_eq!(store.backups().unwrap(), (None, None));

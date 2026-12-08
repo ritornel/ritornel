@@ -22,9 +22,10 @@ use ritornel_contract::{
     DeviceProblem, DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRoom, DeviceRow,
     DeviceSetup, DeviceSpeed, DeviceStart, DeviceStarted, DeviceSyncParams, DeviceTrackRow,
     DeviceUnmanaged, DeviceUnmanagedFile, DeviceUpdated, DeviceWhenFull, DevicesEvent, ErrorCode,
-    Event, Id, ListKind, MAX_SYNC_DEVICE_ROWS, Permission, Receipt, ResolveDeviceParams, RpcError,
-    SetDeviceParams, SyncActionError, SyncActionKind, SyncActionState, SyncActions,
-    SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunState,
+    ErrorReason, Event, Id, ListKind, MAX_SYNC_DEVICE_ROWS, Permission, Receipt,
+    ResolveDeviceParams, RpcError, SetDeviceParams, SyncActionError, SyncActionKind,
+    SyncActionState, SyncActions, SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun,
+    SyncRunError, SyncRunState,
 };
 use ritornel_engine::sync::{
     ChooseSyncError, Eject, FolderRefused, MarkerState, NewTarget, Overlaps, PlanRow, Policy,
@@ -67,7 +68,7 @@ fn busy() -> RpcError {
         ErrorCode::Conflict,
         "something is being done with the device",
     )
-    .with_detail("reason", "busy")
+    .with_reason(ErrorReason::Busy)
 }
 
 fn plan_stale() -> RpcError {
@@ -79,7 +80,7 @@ fn plan_stale() -> RpcError {
 
 fn not_attached() -> RpcError {
     RpcError::new(ErrorCode::Unavailable, "the device is not attached")
-        .with_detail("reason", "not_attached")
+        .with_reason(ErrorReason::NotAttached)
 }
 
 fn in_library(error: ritornel_engine::Error) -> RpcError {
@@ -89,7 +90,7 @@ fn in_library(error: ritornel_engine::Error) -> RpcError {
             ErrorCode::Conflict,
             "the device's rules have changed since that edit was decided: read them again",
         )
-        .with_detail("reason", "rules_stale")
+        .with_reason(ErrorReason::RulesStale)
         .with_detail("currentRevision", current),
         error => failed(Error::Library(error)),
     }
@@ -106,7 +107,7 @@ fn no_plan(failed: crate::devices::NoPlan) -> RpcError {
             ErrorCode::Unavailable,
             "what a sync would do cannot be worked out yet",
         )
-        .with_detail("reason", why),
+        .with_reason(why),
         NoPlan::Wrong(why) => RpcError::new(ErrorCode::Invalid, why),
         NoPlan::Engine(error) => in_library(error),
     }
@@ -1131,7 +1132,7 @@ impl Core {
                 ErrorCode::Unsupported,
                 "this server syncs no devices: it holds no library",
             )
-            .with_detail("reason", "no_devices"));
+            .with_reason(ErrorReason::NoDevices));
         }
         Ok(())
     }
@@ -1280,7 +1281,7 @@ impl Core {
                         ErrorCode::NotFound,
                         "a later run's rows have taken their place",
                     )
-                    .with_detail("reason", "actions_expired")
+                    .with_reason(ErrorReason::ActionsExpired)
                 };
                 at.library
                     .sync_run(target.id, run.into())
@@ -1873,7 +1874,7 @@ impl Core {
         if taken {
             return Err(
                 RpcError::new(ErrorCode::Conflict, "the folder is a device already")
-                    .with_detail("reason", "folder_taken"),
+                    .with_reason(ErrorReason::FolderTaken),
             );
         }
         let held = known.map(|known| self.synced().known(known.id));
@@ -2046,7 +2047,7 @@ impl Core {
                         ErrorCode::Conflict,
                         "the device's file is not the one that was shown",
                     )
-                    .with_detail("reason", "signature")
+                    .with_reason(ErrorReason::Signature)
                     .with_detail(
                         "syncActionId",
                         ritornel_contract::SyncActionId::from(action_id).to_string(),
@@ -2092,7 +2093,7 @@ impl Core {
                 ErrorCode::Invalid,
                 "the device is ignored: say that it is wanted first",
             )
-            .with_detail("reason", "ignored"));
+            .with_reason(ErrorReason::Ignored));
         }
         let device = self.synced().known(target.id);
         let boot = self.synced().boot().ok_or_else(not_attached)?;
@@ -2147,7 +2148,7 @@ impl Core {
         };
         let read = read.ok_or_else(|| {
             RpcError::new(ErrorCode::Unavailable, "the device has not been read")
-                .with_detail("reason", "not_read")
+                .with_reason(ErrorReason::NotRead)
         })?;
         let set_up = target.setup == DeviceSetup::Ready;
         let needs_logs = target.settings.read_plays || !set_up || read.state.needs_adopting();
@@ -2157,7 +2158,7 @@ impl Core {
                 "a log of the device is too long to be read, and its plays would be lost: move \
                  it away, or say that its plays are not read",
             )
-            .with_detail("reason", "log_too_long"));
+            .with_reason(ErrorReason::LogTooLong));
         }
         let plan = at
             .server
@@ -2239,7 +2240,7 @@ impl Core {
                 ErrorCode::Invalid,
                 "the device is always attached, and cannot be ejected",
             )
-            .with_detail("reason", "not_removable"));
+            .with_reason(ErrorReason::NotRemovable));
         }
         let description = description(self, &target);
         if !is_ejectable(&target, &description) {
@@ -2247,7 +2248,7 @@ impl Core {
                 ErrorCode::Invalid,
                 "the device does not use a mounted volume and cannot be ejected",
             )
-            .with_detail("reason", "not_ejectable"));
+            .with_reason(ErrorReason::NotEjectable));
         }
         let boot = self.synced().boot().ok_or_else(not_attached)?;
         let Some(claimed) = self.claim_device(&device, DeviceActivity::Ejecting) else {
@@ -2323,7 +2324,7 @@ impl Core {
                     ErrorCode::Unavailable,
                     "what else is on the device's disk is not known, and would go with it",
                 )
-                .with_detail("reason", "disk_unknown"));
+                .with_reason(ErrorReason::DiskUnknown));
             }
         };
         // It left or came again before its disk was held.
@@ -2536,7 +2537,7 @@ fn attached_again() -> RpcError {
         ErrorCode::Conflict,
         "the device may have come again since: eject it as it is now",
     )
-    .with_detail("reason", "attached_again")
+    .with_reason(ErrorReason::AttachedAgain)
 }
 
 /// Why a device was not ejected.
@@ -2552,7 +2553,7 @@ fn refused(failed: ritornel_sync::device::DeviceError) -> RpcError {
             ErrorCode::Conflict,
             "something else is using the device: close it and eject again",
         )
-        .with_detail("reason", "busy");
+        .with_reason(ErrorReason::Busy);
     }
     if matches!(failed, DeviceError::Detached | DeviceError::NotFound) {
         return not_attached();
@@ -2562,7 +2563,7 @@ fn refused(failed: ritornel_sync::device::DeviceError) -> RpcError {
         ErrorCode::Unavailable,
         "the system did not eject the device: it is not safe to unplug",
     )
-    .with_detail("reason", "eject_failed")
+    .with_reason(ErrorReason::EjectFailed)
 }
 
 /// Checks the rules of a device: each a list of albums or songs that the

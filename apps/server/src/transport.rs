@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ritornel_contract::{ErrorCode, Frame, Request, Response, RpcError};
+use ritornel_contract::{ErrorCode, ErrorReason, Frame, Request, Response, RpcError};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -285,7 +285,7 @@ async fn exchange_async<W, F, Fut>(
                                 ErrorCode::Unavailable,
                                 "too many slow calls are already under way",
                             )
-                            .with_detail("reason", "too_many_calls")),
+                            .with_reason(ErrorReason::TooManyCalls)),
                         }));
                         continue;
                     };

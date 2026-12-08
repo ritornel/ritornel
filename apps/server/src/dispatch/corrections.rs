@@ -12,7 +12,7 @@ use ritornel_contract::methods::{
 use ritornel_contract::{
     AnswerGot, AnswerList, AnswerParams, AnswerWritten, Answered, AnswersParams, CommandId,
     ConfirmParams, CurationApplyParams, CurationList, DeclineParams, DiscList, DiscLookup,
-    DiscsParams, EditMetadataParams, ErrorCode, Id, KeepApartParams, LibrarySettings,
+    DiscsParams, EditMetadataParams, ErrorCode, ErrorReason, Id, KeepApartParams, LibrarySettings,
     LibrarySettingsSet, LookupDone, LookupOutcome, LookupParams, MetadataTarget, PreviewParams,
     PreviewShown, ProposalGetParams, ProposalGot, Receipt, ReceiptStatus, RpcError, SetBy,
     SetLibrarySettingsParams, Setting, UndoParams,
@@ -126,7 +126,7 @@ fn no_scan_running(stores: &Stores) -> Result<(), RpcError> {
             ErrorCode::Unavailable,
             "a scan is running: answer once it has finished",
         )
-        .with_detail("reason", "scan_running"));
+        .with_reason(ErrorReason::ScanRunning));
     }
     Ok(())
 }
@@ -554,7 +554,7 @@ impl Core {
                 ErrorCode::Unavailable,
                 "asking MusicBrainz is off for this library: turn it on with library.setSettings",
             )
-            .with_detail("reason", "lookups_off")
+            .with_reason(ErrorReason::LookupsOff)
         };
         if !self
             .lookup_library_async(|library| library.lookups_enabled().map_err(refused))
@@ -579,7 +579,7 @@ impl Core {
                 ErrorCode::NotFound,
                 "that album has no disc layout to ask about",
             )
-            .with_detail("reason", "no_discs"));
+            .with_reason(ErrorReason::NoDiscs));
         };
         let question = catalogue.disc(first);
         let asked = Asked {

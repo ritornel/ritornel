@@ -704,6 +704,7 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         DeviceUnit,
         DeviceWhenFull,
         ErrorCode,
+        ErrorReason,
         Event,
         FactKind,
         HandoffResult,
@@ -797,6 +798,23 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         drift.is_empty(),
         "unlisted, or the schema and Rust disagree: {drift:?}"
     );
+}
+
+#[test]
+fn error_reason_is_open_in_every_emitter_and_typed_under_details() {
+    let document = document(false);
+    let errors = &document["$defs"][FROM_SERVER]["$defs"];
+    assert_eq!(errors["ErrorReason"]["x-ritornel-enum-class"], "open");
+    let details = &errors["ErrorData"]["properties"]["details"];
+    let reason = "#/$defs/fromServer/$defs/ErrorReason";
+    assert_eq!(details["properties"]["reason"]["$ref"], reason);
+    assert_eq!(details["additionalProperties"], true);
+    let typescript = crate::typescript::generate();
+    assert!(typescript.contains("details: { reason?: ErrorReason, [key: string]: JsonValue"));
+    assert!(typescript.contains("\"malformed_record\" | \"export_folder_inside\" |"));
+    let swift = crate::swift::generate(&document);
+    assert!(swift.contains("public enum ErrorReason: RawRepresentable"));
+    assert!(swift.contains("    case malformedRecord\n"));
 }
 
 #[test]

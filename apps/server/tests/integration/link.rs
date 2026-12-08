@@ -2,6 +2,7 @@
 //! test process, each on a data directory of its own and a port the system
 //! picks, joined over loopback as two machines are over their network.
 
+use ritornel_contract::ErrorReason;
 use ritornel_contract::{ArtistId, CommandId, PlayerId, RecordingId, ServerId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -4278,7 +4279,7 @@ async fn recover_lost_load(destination_kept_queue: bool) {
         } else {
             Err(
                 ritornel_contract::RpcError::new(ErrorCode::Unsupported, "the player was removed")
-                    .with_detail("reason", "no_player"),
+                    .with_reason(ErrorReason::NoPlayer),
             )
         };
         let answer = Response {

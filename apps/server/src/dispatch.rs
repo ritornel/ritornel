@@ -16,9 +16,9 @@ use ritornel_contract::methods::{
     LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime, PlaybackMove, ServerBackup,
 };
 use ritornel_contract::{
-    CONTRACT_VERSION, ContractRange, Descriptor, ErrorCode, Event, Frame, FreeDisk, HelloParams,
-    IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated, LibraryStatus, Limits, ListSupport,
-    MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, OnSatellite, Permission, PublicDescriptor,
+    CONTRACT_VERSION, ContractRange, Descriptor, ErrorCode, ErrorReason, Event, Frame, FreeDisk,
+    HelloParams, IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated, LibraryStatus, Limits,
+    ListSupport, MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, OnSatellite, Permission, PublicDescriptor,
     QueueEditParams, Receipt, Request, Response, RpcError, ServerInfo, ServerRole, ServersEvent,
     Topic, Versions, capability, descriptor_proof, hex, legacy_contract_version,
 };
@@ -1518,7 +1518,7 @@ impl Core {
                 OnSatellite::Refused(what) => {
                     return Err(
                         RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
-                            .with_detail("reason", "on_the_hub"),
+                            .with_reason(ErrorReason::OnTheHub),
                     );
                 }
             }
@@ -1580,7 +1580,7 @@ impl Core {
         if !session.greeted() && method_id != MethodId::ServerHello {
             return Err(
                 RpcError::new(ErrorCode::Invalid, "the first call is server.hello")
-                    .with_detail("reason", "hello_required"),
+                    .with_reason(ErrorReason::HelloRequired),
             );
         }
         if row.link_only && session.peer().is_none() {
@@ -1683,7 +1683,7 @@ impl Core {
                         ErrorCode::Unsupported,
                         "inspecting another server is available on the library hub",
                     )
-                    .with_detail("reason", "on_the_hub"));
+                    .with_reason(ErrorReason::OnTheHub));
                 }
                 let rt = self.runtime.as_ref().ok_or_else(|| {
                     RpcError::new(ErrorCode::Unavailable, "the server is stopping")
@@ -1745,7 +1745,7 @@ impl Core {
                 OnSatellite::Refused(what) => {
                     return Err(
                         RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
-                            .with_detail("reason", "on_the_hub"),
+                            .with_reason(ErrorReason::OnTheHub),
                     );
                 }
             }

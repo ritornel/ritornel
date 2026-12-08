@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use gpui::{Context, Entity, Subscription, Task};
 use ritornel_client::{Error, idempotency_key};
+use ritornel_contract::ErrorReason;
 use ritornel_contract::methods::{PlaybackMove, PlayersListCall};
 use ritornel_contract::{
     Id, NoParams, OutputProblem, OutputProblemReason, PlaybackMoveParams, PlaybackState,
@@ -481,7 +482,7 @@ pub(crate) fn volume_key(keystroke: &gpui::Keystroke) -> Option<f64> {
 /// place.
 fn move_failed(error: Option<&Error>, to: &str) -> (Mark, String) {
     match error {
-        Some(Error::Call(rpc)) if crate::player::reason(rpc) == Some("player_unreachable") => (
+        Some(Error::Call(rpc)) if rpc.reason() == Some(ErrorReason::PlayerUnreachable) => (
             Mark::away(Status::Need),
             format!("Can’t reach {to} right now"),
         ),
@@ -1922,7 +1923,7 @@ pub(crate) mod tests {
     fn a_move_that_fails_says_so_briefly_and_stays_where_it_was(cx: &mut TestAppContext) {
         let rig = rig(cx, None);
         let refusal = RpcError::new(ErrorCode::Unavailable, "Living Room is away")
-            .with_detail("reason", "player_unreachable");
+            .with_reason(ErrorReason::PlayerUnreachable);
         let answers: Answers = Arc::new(Mutex::new(VecDeque::from([(
             "playback.move".to_owned(),
             Err(refusal),
@@ -2321,7 +2322,7 @@ pub(crate) mod tests {
         {
             let busy = || {
                 Err(RpcError::new(ErrorCode::Unavailable, "busy")
-                    .with_detail("reason", "player_busy"))
+                    .with_reason(ErrorReason::PlayerBusy))
             };
             let mut planned = answers
                 .lock()

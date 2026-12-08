@@ -2,6 +2,7 @@
 //! and the report. On a server built without Last.fm, `lastfm.status` says
 //! so and every other call answers `unsupported` with the reason `not_built`.
 
+use ritornel_contract::ErrorReason;
 use ritornel_contract::{
     KeyParams, LastfmReport, LastfmReportParams, LastfmStatus, LastfmSyncParams, LastfmSyncStarted,
     RpcError, ScrobblingParams, ScrobblingSet, SignInFinishParams, SignInFinished, SignInStarted,
@@ -157,12 +158,12 @@ mod enabled {
             ErrorCode::Unavailable,
             "not signed in to Last.fm: sign in with `ritornelctl lastfm signin`",
         )
-        .with_detail("reason", "not_signed_in")
+        .with_reason(ErrorReason::NotSignedIn)
     }
 
     fn no_machine_id(error: &ritornel_engine::Error) -> RpcError {
         RpcError::new(ErrorCode::Unavailable, error.to_string())
-            .with_detail("reason", "no_machine_id")
+            .with_reason(ErrorReason::NoMachineId)
     }
 
     /// Whether the listener has a zone for any date, which a sync needs.
@@ -648,7 +649,7 @@ mod enabled {
                     "say where you were first, so that each imported play falls on the right \
                      day: `ritornelctl history zone add <zone>`",
                 )
-                .with_detail("reason", "no_zones"));
+                .with_reason(ErrorReason::NoZones));
             }
             let (started, _) = self.start_sync(stores, &session, caller.client(), params)?;
             Ok(LastfmSyncStarted {

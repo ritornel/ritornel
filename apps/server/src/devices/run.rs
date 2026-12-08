@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ritornel_contract::ErrorReason;
 use ritornel_contract::methods::{DevicesSync, Method};
 use ritornel_contract::{
     DeviceActivity, DeviceChange, DeviceKind, DeviceOutcome, DeviceSetup, DeviceWhenFull, Id,
@@ -684,17 +685,17 @@ impl<'a> Run<'a> {
             .with_library(|server, library| plan::for_run(self.core, server, library, self.device))
             .ok_or(Ended::CutOff)?
             .map_err(|failed| match failed {
-                plan::NoPlan::NotYet("replay_gain_unread") => {
+                plan::NoPlan::NotYet(ErrorReason::ReplayGainUnread) => {
                     Ended::NotStarted(SyncRunErrorCode::ReplayGainUnread, None)
                 }
-                plan::NoPlan::NotYet("never_read") => {
+                plan::NoPlan::NotYet(ErrorReason::NeverRead) => {
                     Ended::NotStarted(SyncRunErrorCode::NeverRead, None)
                 }
-                plan::NoPlan::NotYet("forgotten") => {
+                plan::NoPlan::NotYet(ErrorReason::Forgotten) => {
                     Ended::NotStarted(SyncRunErrorCode::Forgotten, None)
                 }
                 plan::NoPlan::NotYet(other) => {
-                    Ended::NotStarted(SyncRunErrorCode::PlanStale, Some(other.to_owned()))
+                    Ended::NotStarted(SyncRunErrorCode::PlanStale, Some(other.to_string()))
                 }
                 plan::NoPlan::Wrong(why) => Ended::NotStarted(SyncRunErrorCode::BadRule, Some(why)),
                 plan::NoPlan::Engine(error) => error.into(),

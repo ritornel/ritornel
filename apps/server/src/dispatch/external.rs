@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::Duration;
 
-use ritornel_contract::{ErrorCode, Id, PlaybackState, PlayerInfo, PlayerSummary, RpcError};
+use ritornel_contract::{
+    ErrorCode, ErrorReason, Id, PlaybackState, PlayerInfo, PlayerSummary, RpcError,
+};
 use ritornel_playback::{OpenCancel, OutputFailing, OutputRuntime, Player};
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -694,7 +696,7 @@ impl Core {
         let device = self.devices.borrow().get(&id).cloned();
         let seen = Seen::of(&device.ok_or_else(|| {
             RpcError::new(ErrorCode::Unsupported, "no such player is on the network")
-                .with_detail("reason", "no_player")
+                .with_reason(ErrorReason::NoPlayer)
         })?);
         Self::library(stores, |library| {
             library

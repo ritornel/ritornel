@@ -6,8 +6,8 @@ use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{ImagesImport, JobsCancel, LibraryScan, Method, SourcesAdd};
 use ritornel_contract::{
-    ErrorCode, Event, ImageFolder, ImageFolders, ImagesImported, ImportImagesParams, Job,
-    JobCancelParams, JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget,
+    ErrorCode, ErrorReason, Event, ImageFolder, ImageFolders, ImagesImported, ImportImagesParams,
+    Job, JobCancelParams, JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget,
     JobsEvent, JobsList, LibraryStats, Receipt, ReviewList, RpcError, ScanStartParams, ScanStarted,
     Source, SourceAdded, SourceId, SourceKind, SourcesAddParams, SourcesList,
 };
@@ -177,7 +177,7 @@ fn no_library() -> RpcError {
         ErrorCode::Unavailable,
         "this server holds no library: create one with library.create",
     )
-    .with_detail("reason", "no_library")
+    .with_reason(ErrorReason::NoLibrary)
 }
 
 /// What an import stored as its result, read back.
