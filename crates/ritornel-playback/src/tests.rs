@@ -5743,6 +5743,46 @@ fn repeat_all_wrap_failing_on_resume_pauses() {
 }
 
 #[test]
+fn skip_from_fetch_to_unreadable_track_info_pauses() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0]);
+    rig.play(0);
+    let wanted = rig.player.wanted().unwrap();
+    let (request, from) = (rig.request("playback.skip"), rig.entry());
+    // What the second is cannot be read as the player skips to it from
+    // the first's fetch: it pauses there, waiting on no fetch.
+    let skipped = {
+        let catalog = FailSecondTrack {
+            inner: &rig.library,
+            fail_appearance: rig.tracks[1],
+            fail: AtomicBool::new(true),
+            refused: AtomicUsize::new(0),
+        };
+        rig.player
+            .skip(request, from, Direction::Next, &rig.server, Some(&catalog))
+    };
+    assert!(skipped.is_err());
+    assert_eq!(rig.player.wanted(), None);
+    // The first's master handed back late changes nothing.
+    rig.fetched(wanted, Ok(()));
+    rig.tick();
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 1)
+    );
+
+    rig.resume();
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Playing, 1)
+    );
+}
+
+#[test]
 fn playing_handoff_starts_playing_when_lookahead_prepare_fails_once() {
     use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
 

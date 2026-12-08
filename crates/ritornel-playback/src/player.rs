@@ -1369,17 +1369,18 @@ impl Player {
             .inspect_err(|_| self.pause_if_stranded())
     }
 
-    /// Pauses a player left buffering on nothing, which no tick moves on
-    /// from, so that play opens its entry again. A handoff still to start
-    /// is left to the next tick.
+    /// Pauses a player left buffering on nothing it awaits, such as a fetch
+    /// for the entry it left, which no tick moves on from, so that play opens
+    /// its entry again. A handoff still to start is left to the next tick.
     fn pause_if_stranded(&mut self) {
         if let Phase::Buffering {
-            fetching: None,
+            fetching,
             start_handoff: false,
             ..
         } = self.phase
+            && fetching.is_none_or(|fetch| !self.awaits(fetch))
         {
-            self.phase.pause_playing();
+            self.phase = Phase::paused_buffering(None, false);
         }
     }
 
@@ -2735,10 +2736,10 @@ impl Player {
             .map(|loaded| loaded.listen.start_reason);
         let follows = self.following().and_then(|index| {
             let entry = self.queue.get(index)?.entry_id;
-            Some((entry, Some(self.follows_by(index))))
+            Some((entry, self.follows_by(index)))
         });
         if follows.is_some_and(|(entry, reason)| {
-            entry == prepared.entry_id && decided.is_none_or(|decided| Some(decided) == reason)
+            entry == prepared.entry_id && decided.is_none_or(|decided| decided == reason)
         }) {
             return;
         }
