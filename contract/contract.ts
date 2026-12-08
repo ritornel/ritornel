@@ -9190,8 +9190,9 @@ export type RatingSetParams = {
   recordingId: `recording_${string}`,
   /**
    * Its stars, 0 to 100, ten to the half star; `null` takes them away.
+   * It is never left out: a call that forgot it must not clear them.
    */
-  rating?: number | null,
+  rating: number | null,
 };
 
 /**

@@ -392,6 +392,50 @@ async fn a_retry_by_another_session_replays_the_receipt_and_leaves_the_first_one
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rating_left_out_is_refused_and_a_null_one_takes_the_stars_away() {
+    bounded(async {
+        let running = Running::start("ritornel-rating-").await;
+        let data_dir = running.data_dir();
+        let owner = running.greeted(Via::Socket).await;
+        scanned(&running.scratch, &owner).await;
+        let recording = row(&data_dir, "recording");
+        let params = |rating| {
+            let command_id = key().into();
+            let recording_id = recording.into();
+            let params = RatingSetParams {
+                command_id,
+                recording_id,
+                rating,
+            };
+            serde_json::to_value(params).unwrap()
+        };
+        let stars = || {
+            library(&data_dir)
+                .query_row(
+                    "SELECT value, cleared FROM listener_rating ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .unwrap()
+        };
+        let rate = |params| owner.call_raw(LibrarySetRating::NAME, params);
+        rate(params(Some(60))).await.unwrap();
+        assert_eq!(stars(), (Some(60), 0));
+        let mut forgot = params(None);
+        forgot.as_object_mut().unwrap().remove("rating");
+        let refused = rate(forgot).await.unwrap_err();
+        let invalid = matches!(&refused, ritornel_client::Error::Call(error)
+            if error.kind() == ErrorCode::Invalid);
+        assert!(invalid, "{refused}");
+        assert_eq!(stars(), (Some(60), 0));
+        rate(params(None)).await.unwrap();
+        assert_eq!(stars(), (None, 1));
+        running.server.stop().await.unwrap();
+    })
+    .await;
+}
+
 async fn start(data_dir: &Path) -> Server {
     Server::start(
         HeldDir::take(data_dir.to_owned()).unwrap(),

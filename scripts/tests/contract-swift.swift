@@ -66,6 +66,15 @@ struct ContractChecks {
         let (relayed, sent) = (try json(later), try read(JSONValue.self, data(#""quota_spent""#)))
         precondition(relayed == sent)
         precondition((try? read(ErrorData.self, data("3"))) == nil)
+        // Stars are never left out: null takes them away, a number sets them.
+        let rate = #"{"commandId":"command_\#(raw)","recordingId":"recording_\#(raw)""#
+        for (rating, text) in [(nil, "null"), (4, "4")] as [(Int64?, String)] {
+            let sent = rate + #","rating":"# + text + "}"
+            let params = try read(RatingSetParams.self, sent)
+            let (written, expected) = (try json(params), try read(JSONValue.self, sent))
+            precondition(params.rating == rating && written == expected)
+        }
+        precondition((try? read(RatingSetParams.self, rate + "}")) == nil)
         precondition((try? read(AlbumRef.self, #"{"type":"future","items":[3,true]}"#)) == nil)
         let text = #"{"type":"release_group","id":"releasegroup_\#(raw)"}"#
         let album = try read(AlbumRef.self, text)

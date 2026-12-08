@@ -162,8 +162,13 @@ const MIXED_OPTIONS: [&str; 5] = [
     "DeviceMusicTrackRow",
     "DeviceMusicGroupRow",
 ];
-// The handoff load request accepts an explicit null snapshot.
-const NULLABLE_INPUT: &str = "LinkHandoffParams::Load.snapshot";
+/// The fields that may be left out and may be `null` too, in TypeScript
+/// `ts(optional = nullable)`, each with why. Anywhere else a field is one or
+/// the other, so that leaving one out never stands for `null`.
+const NULLABLE_INPUT: &[&str] = &[
+    // A probe for a handoff's load names no snapshot, by `null` or not at all.
+    "LinkHandoffParams::Load.snapshot",
+];
 
 #[derive(Default)]
 struct OptionalFieldsAudit {
@@ -205,10 +210,10 @@ impl OptionalFieldsAudit {
                 "optional_fields requires skip_serializing_if = \"Option::is_none\""
             } else if skip.is_some() && optional == TsOptional::Required {
                 "skipped field must be optional in TypeScript"
-            } else if skips_none && optional == TsOptional::Nullable && path != NULLABLE_INPUT {
-                "omitted Option must drop null from its TypeScript type"
-            } else if option && skip.is_none() && optional == TsOptional::Optional {
-                "always-present Option must keep null in TypeScript"
+            } else if optional == TsOptional::Nullable && !NULLABLE_INPUT.contains(&&*path) {
+                "only a field NULLABLE_INPUT names may be both left out and null"
+            } else if option && skip.is_none() && optional != TsOptional::Required {
+                "always-present Option must be required in TypeScript"
             } else if !option && optional != TsOptional::Required && !default && skip.is_none() {
                 "optional TypeScript field needs a serde default or skip_serializing_if"
             } else {
@@ -336,6 +341,25 @@ fn field_type_overrides_change_optional_fields_inheritance() {
 }
 
 #[test]
+fn nullable_optional_is_refused_outside_its_list() {
+    let errors = optional_field_errors(syn::parse_quote! {
+        struct RatingSetParams {
+            #[cfg_attr(test, ts(optional = nullable))]
+            rating: Option<u32>,
+        }
+        enum LinkHandoffParams {
+            Load {
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                #[cfg_attr(test, ts(optional = nullable))]
+                snapshot: Option<HandoffSnapshot>,
+            },
+        }
+    });
+    let reason = "only a field NULLABLE_INPUT names may be both left out and null";
+    assert_eq!(errors, [format!("RatingSetParams.rating: {reason}")]);
+}
+
+#[test]
 fn repeated_ts_attributes_merge_in_source_order() {
     let errors = optional_field_errors(syn::parse_quote! {
         struct Row {
@@ -356,8 +380,8 @@ fn repeated_ts_attributes_merge_in_source_order() {
         errors,
         [
             "Row.disabled: skipped field must be optional in TypeScript",
-            "Row.nullable_last: omitted Option must drop null from its TypeScript type",
-            "Row.nullable_first: omitted Option must drop null from its TypeScript type",
+            "Row.nullable_last: only a field NULLABLE_INPUT names may be both left out and null",
+            "Row.nullable_first: only a field NULLABLE_INPUT names may be both left out and null",
         ]
     );
 }
@@ -392,10 +416,10 @@ fn field_presence_matches_serde_across_variant_overrides() {
     assert_eq!(
         errors,
         [
-            "Event::Set.name: omitted Option must drop null from its TypeScript type",
+            "Event::Set.name: only a field NULLABLE_INPUT names may be both left out and null",
             "Event::Set.plain: optional_fields requires skip_serializing_if = \"Option::is_none\"",
             "Event::Other.skipped: skipped field must be optional in TypeScript",
-            "Event::Other.required: always-present Option must keep null in TypeScript",
+            "Event::Other.required: always-present Option must be required in TypeScript",
         ]
     );
 }

@@ -2817,10 +2817,23 @@ public struct RatingSetParams: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
     public var rating: Int64?
     public var recordingId: RitornelID<IDKinds.recording>
-    public init(commandId: RitornelID<IDKinds.command>, rating: Int64? = nil, recordingId: RitornelID<IDKinds.recording>) {
+    public init(commandId: RitornelID<IDKinds.command>, rating: Int64?, recordingId: RitornelID<IDKinds.recording>) {
         self.commandId = commandId
         self.rating = rating
         self.recordingId = recordingId
+    }
+    private enum CodingKeys: String, CodingKey { case commandId, rating, recordingId }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.commandId = try c.decode(RitornelID<IDKinds.command>.self, forKey: .commandId)
+        self.rating = try c.decode(Int64?.self, forKey: .rating)
+        self.recordingId = try c.decode(RitornelID<IDKinds.recording>.self, forKey: .recordingId)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.commandId, forKey: .commandId)
+        try c.encode(self.rating, forKey: .rating)
+        try c.encode(self.recordingId, forKey: .recordingId)
     }
 }
 
