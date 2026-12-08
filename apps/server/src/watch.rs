@@ -1351,12 +1351,14 @@ pub(crate) fn auto_run(job: &ritornel_engine::Job) -> Result<AutoRun, ritornel_e
     struct Params {
         trigger: AutoTrigger,
     }
-    let params = serde_json::from_str::<Params>(&job.params_json)
-        .ok()
-        .filter(|params| params.trigger.is_known())
-        .ok_or(ritornel_engine::Error::Corrupt(
+    let params = serde_json::from_str::<Params>(&job.params_json).map_err(|_| {
+        ritornel_engine::Error::Corrupt("an automatic rescan's params are not a trigger's")
+    })?;
+    if !params.trigger.is_known() {
+        return Err(ritornel_engine::Error::Corrupt(
             "an automatic rescan's trigger is one this server does not know",
-        ))?;
+        ));
+    }
     Ok(AutoRun {
         trigger: params.trigger,
         started_at_ms: job.started_at_ms.unwrap_or(job.created_at_ms),

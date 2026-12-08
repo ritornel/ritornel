@@ -338,6 +338,9 @@ impl Core {
             id: params.command_id.into(),
             fingerprint: super::fingerprint::<SourcesSetWatching>(params)?,
         };
+        // The answer carries the status, and reading it can fail: it is
+        // read first, so a toggle it would refuse has not taken effect.
+        self.watch_status(stores)?;
         let changed = stores
             .server()
             .change_once(

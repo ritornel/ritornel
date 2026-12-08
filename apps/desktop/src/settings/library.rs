@@ -26,15 +26,21 @@ use crate::marks::{Mark, said};
 use crate::theme::{self, Status};
 use crate::words::thousands;
 
-/// How the server watches a folder, at the right of its row, while it watches.
+/// How the server watches a folder, at the right of its row, while it
+/// watches. Nothing when there is nothing to say, so no empty box adds a gap.
 fn watching(folder: Option<&WatchedFolder>, on: bool, clock: &Clock) -> Option<impl IntoElement> {
     let folder = folder.filter(|_| on)?;
+    let state = watch_state(folder);
+    let last = last_auto(folder, clock);
+    if state.is_none() && last.is_none() {
+        return None;
+    }
     Some(
         div()
             .flex_none()
             .text_color(theme::dim())
             .text_right()
-            .children(watch_state(folder).map(|state| {
+            .children(state.map(|state| {
                 if folder.state == WatchState::Offline {
                     // A disk that comes and goes: a ring while it is gone.
                     said(Mark::away(Status::Need), state).justify_end()
@@ -42,7 +48,7 @@ fn watching(folder: Option<&WatchedFolder>, on: bool, clock: &Clock) -> Option<i
                     div().child(state)
                 }
             }))
-            .children(last_auto(folder, clock).map(|said| {
+            .children(last.map(|said| {
                 let failed = folder
                     .last_auto
                     .as_ref()

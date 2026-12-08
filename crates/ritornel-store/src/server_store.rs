@@ -517,26 +517,31 @@ impl ServerStore {
         })
     }
 
-    /// The last backup this server wrote, and the last that failed if
-    /// none has been written since.
-    pub fn backups(&self) -> Result<(Option<BackupTaken>, Option<BackupFailed>), Error> {
-        self.reader.call(|connection| {
-            let read = |key: &str| -> Result<Option<String>, Error> {
-                Ok(connection
-                    .query_row(
-                        "SELECT value_json FROM server_setting WHERE key = ?1",
-                        [key],
-                        sql_row::scalar,
-                    )
-                    .optional()?)
-            };
-            let taken = read(BACKUP_TAKEN)?
-                .map(|json| serde_json::from_str(&json))
-                .transpose()?;
-            let failed = read(BACKUP_FAILED)?
-                .map(|json| serde_json::from_str(&json))
-                .transpose()?;
-            Ok((taken, failed))
+    /// The last backup this server wrote. Read apart from
+    /// [`Self::last_backup_failure`], so one that cannot be read hides
+    /// nothing of the other.
+    pub fn last_backup(&self) -> Result<Option<BackupTaken>, Error> {
+        self.backup_setting(BACKUP_TAKEN)
+    }
+
+    /// The last backup that failed, if none has been written since.
+    pub fn last_backup_failure(&self) -> Result<Option<BackupFailed>, Error> {
+        self.backup_setting(BACKUP_FAILED)
+    }
+
+    fn backup_setting<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        key: &'static str,
+    ) -> Result<Option<T>, Error> {
+        self.reader.call(move |connection| {
+            let json: Option<String> = connection
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [key],
+                    sql_row::scalar,
+                )
+                .optional()?;
+            Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
         })
     }
 
@@ -1312,6 +1317,7 @@ mod tests {
             store.backup_taken(&weekly),
             Err(Error::Corrupt(_))
         ));
-        assert_eq!(store.backups().unwrap(), (None, Some(failed)));
+        assert_eq!(store.last_backup().unwrap(), None);
+        assert_eq!(store.last_backup_failure().unwrap(), Some(failed));
     }
 }

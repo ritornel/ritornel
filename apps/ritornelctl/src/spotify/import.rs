@@ -264,12 +264,12 @@ pub(crate) fn runs(
     })
 }
 
-fn tier_name(tier: &StreamTier) -> &str {
+fn tier_name(tier: &StreamTier) -> String {
     match tier {
-        StreamTier::Start => "A, at the start",
-        StreamTier::During => "B, while playing",
-        StreamTier::Renamed => "C, renamed",
-        StreamTier::Unrecognized(word) => word,
+        StreamTier::Start => "A, at the start".to_owned(),
+        StreamTier::During => "B, while playing".to_owned(),
+        StreamTier::Renamed => "C, renamed".to_owned(),
+        StreamTier::Unrecognized(word) => server::safe_text(word),
     }
 }
 
@@ -325,12 +325,17 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
             ),
         ),
     ];
-    let tiers: Vec<(&str, String)> = report
+    let names: Vec<String> = report
         .tiers
         .iter()
-        .map(|tier| {
+        .map(|tier| tier_name(&tier.tier))
+        .collect();
+    let tiers: Vec<(&str, String)> = names
+        .iter()
+        .zip(&report.tiers)
+        .map(|(name, tier)| {
             (
-                tier_name(&tier.tier),
+                name.as_str(),
                 format!("{} joined, {} second reports", tier.joined, tier.second),
             )
         })
@@ -387,7 +392,7 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
                      would have no local date: say where you were then, with `ritornelctl \
                      history time-zones add`.\n"
                     .to_owned(),
-                ImportProblem::Unrecognized(word) => format!("  {word}\n"),
+                ImportProblem::Unrecognized(word) => format!("  {}\n", server::safe_text(word)),
             });
         }
     }
@@ -452,5 +457,25 @@ mod tests {
             assert!(serde_json::to_vec(piece).unwrap().len() <= PIECE_BYTES + 4096);
         }
         assert_eq!(cut.iter().map(Vec::len).sum::<usize>(), 1000);
+    }
+
+    #[test]
+    fn words_a_newer_server_sends_are_escaped_in_the_report() {
+        let report: ImportReport = serde_json::from_value(serde_json::json!({
+            "madeAtMs": 0, "grouperVersion": 1, "playRuleVersion": 1, "streams": 0,
+            "events": 0, "respelled": 0, "scrobbles": 0, "scrobblesExcluded": 0,
+            "scrobblesEchoes": 0, "years": [], "offline": 0, "offlineTimestamped": 0,
+            "offlineSeconds": 0, "offlineMilliseconds": 0, "paused": 0, "samples": [],
+            "tiers": [{ "tier": "d\u{1b}[2J", "joined": 1, "second": 0 }],
+            "problems": ["later\nline"],
+        }))
+        .unwrap();
+        let text = report_text(&report, "Dry run", false);
+        assert!(text.contains("d\\u{1b}[2J"), "{text}");
+        assert!(text.contains("  later\\nline\n"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        // `--json` passes the words on as they came.
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["problems"][0], "later\nline");
     }
 }

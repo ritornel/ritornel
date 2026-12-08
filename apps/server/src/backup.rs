@@ -1506,19 +1506,23 @@ mod tests {
         let first = take(AT);
         assert_eq!(take(AT + REUSE_MS), first);
         // A copy whose manifest names another reason, or one this server
-        // does not know, is not taken for one made before migrating.
-        let manifest = first.path.join("backup.json");
-        let kept = std::fs::read_to_string(&manifest).unwrap();
+        // does not know, is not taken for one made before migrating: each
+        // case edits the copy marked now, and a new one replaces it.
         let why = r#""reason": "before_migration""#;
-        assert!(kept.contains(why));
+        let mut marked = first;
         for reason in ["on_demand", "weekly"] {
+            let manifest = marked.path.join("backup.json");
+            let kept = std::fs::read_to_string(&manifest).unwrap();
+            assert!(kept.contains(why), "{reason}");
             let other = kept.replace(why, &format!(r#""reason": "{reason}""#));
             std::fs::write(&manifest, other).unwrap();
-            assert_ne!(take(AT), first, "{reason}");
-            std::fs::write(&manifest, &kept).unwrap();
+            let replaced = take(AT);
+            assert_ne!(replaced, marked, "{reason}");
+            marked = replaced;
         }
+        assert_eq!(take(AT), marked);
         let expired = take(AT + REUSE_MS + 1);
-        assert_ne!(expired, first);
+        assert_ne!(expired, marked);
         let earlier = take(AT);
         assert_ne!(earlier, expired);
         rusqlite::Connection::open(dir.library_db())

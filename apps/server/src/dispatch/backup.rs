@@ -39,9 +39,15 @@ pub(crate) fn record_backup(
 
 /// Backups, as `server.status` says them, kept in `store`.
 fn backup_status(store: &ServerStore, place: Option<String>, show_paths: bool) -> BackupStatus {
-    let (last, failed) = store.backups().unwrap_or_else(|error| {
-        warn!(%error, "what backups did could not be read from server.db");
-        (None, None)
+    // Each is read on its own: one that cannot be read hides nothing of
+    // the other.
+    let last = store.last_backup().unwrap_or_else(|error| {
+        warn!(%error, "the last backup could not be read from server.db");
+        None
+    });
+    let failed = store.last_backup_failure().unwrap_or_else(|error| {
+        warn!(%error, "the last failed backup could not be read from server.db");
+        None
     });
     // A last backup whose reason this server does not know, which it never
     // keeps, is not said, and hides no failure after it.
@@ -205,7 +211,8 @@ mod tests {
             let expected = RpcError::new(code, "").with_reason(reason);
             assert_eq!(err.code, expected.code);
             assert_eq!(err.data, expected.data);
-            assert_eq!(store.backups().unwrap(), (None, None));
+            assert_eq!(store.last_backup().unwrap(), None);
+            assert_eq!(store.last_backup_failure().unwrap(), None);
         }
 
         let err = handle_backup_error(
@@ -215,8 +222,7 @@ mod tests {
             false,
         );
         assert_eq!(err.data, RpcError::new(ErrorCode::Unavailable, "").data);
-        let (_, failed) = store.backups().unwrap();
-        assert!(failed.is_some());
+        assert!(store.last_backup_failure().unwrap().is_some());
     }
 
     #[test]
@@ -230,7 +236,8 @@ mod tests {
             reason: BackupReason::parse("weekly"),
         };
         record_backup(&store, 1_000, Some(&taken), None);
-        assert_eq!(store.backups().unwrap(), (None, None));
+        assert_eq!(store.last_backup().unwrap(), None);
+        assert_eq!(store.last_backup_failure().unwrap(), None);
         // One kept all the same is not said, and the failure after it is.
         let failed = BackupFailed {
             at_ms: 2_000,
@@ -245,7 +252,7 @@ mod tests {
                 [kept],
             )
             .unwrap();
-        assert_eq!(store.backups().unwrap().0.unwrap().reason, "weekly");
+        assert_eq!(store.last_backup().unwrap().unwrap().reason, "weekly");
         let status = backup_status(&store, None, true);
         assert_eq!(status.last, None);
         assert_eq!(
@@ -254,5 +261,35 @@ mod tests {
                 .map(|failed| (failed.failed_at_ms, failed.message)),
             Some((2_000, Some(failed.message)))
         );
+    }
+
+    #[test]
+    fn unreadable_last_backup_hides_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.db");
+        let store = ServerStore::open(&path, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+        let failed = BackupFailed {
+            at_ms: 2_000,
+            message: "the disk is full".to_owned(),
+        };
+        store.backup_failed(&failed).unwrap();
+        for kept in [r#"{"at_ms":1000,"path":"/srv/backups/a"}"#, r#"{"at_ms":"#] {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "INSERT INTO server_setting (key, value_json) VALUES ('backup.last', ?1)
+                     ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+                    [kept],
+                )
+                .unwrap();
+            assert!(store.last_backup().is_err(), "{kept}");
+            let status = backup_status(&store, None, true);
+            assert_eq!(status.last, None);
+            assert_eq!(
+                status.failed.map(|failed| failed.failed_at_ms),
+                Some(2_000),
+                "{kept}"
+            );
+        }
     }
 }

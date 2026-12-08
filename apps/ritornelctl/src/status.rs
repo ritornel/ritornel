@@ -184,8 +184,8 @@ fn watched(folder: &WatchedFolder) -> String {
     let mut line = format!(
         "{} ({}): {}",
         folder.name,
-        folder.kind.as_str(),
-        folder.state.as_str()
+        server::safe_text(folder.kind.as_str()),
+        server::safe_text(folder.state.as_str())
     );
     if let Some(detail) = &folder.detail {
         line.push_str(&format!(" ({detail})"));
@@ -205,7 +205,7 @@ fn watched(folder: &WatchedFolder) -> String {
         Some(last) => line.push_str(&format!(
             ", last {what} on its own {} after {}, {}",
             crate::lastfm::utc(last.started_at_ms),
-            last.trigger.as_str(),
+            server::safe_text(last.trigger.as_str()),
             last.state.as_str()
         )),
         None => line.push_str(&format!(", no {what} on its own yet")),
@@ -577,6 +577,30 @@ Watched folders   music (music): watching, changes waiting since 2025-11-16 12:0
         assert!(
             render(&status)
                 .ends_with("Watching          off: this server is not the library's hub\n")
+        );
+    }
+
+    #[test]
+    fn watch_words_a_newer_server_sends_are_escaped() {
+        use ritornel_client::contract::{AutoRun, AutoTrigger, JobState, WatchState};
+        let folder = WatchedFolder {
+            name: "music".to_owned(),
+            kind: WatchedKind::parse("tapes\u{1b}[2J"),
+            state: WatchState::parse("dozing\n"),
+            detail: None,
+            pending_since_at_ms: None,
+            last_auto: Some(AutoRun {
+                trigger: AutoTrigger::parse("tide\u{202e}"),
+                started_at_ms: 1_763_294_400_000,
+                finished_at_ms: None,
+                state: JobState::Running,
+                job_id: None,
+            }),
+        };
+        assert_eq!(
+            watched(&folder),
+            "music (tapes\\u{1b}[2J): dozing\\n, last run on its own 2025-11-16 12:00 UTC \
+             after tide\\u{202e}, running"
         );
     }
 

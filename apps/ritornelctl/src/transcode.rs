@@ -105,15 +105,7 @@ pub(crate) fn run(
             text.push('\n')
         }
         for item in &d.transcodes {
-            let outcome = match &item.outcome {
-                TranscodeOutcome::Encoded {
-                    key, size_bytes, ..
-                } => format!("encoded  {key}  {}", server::size(*size_bytes)),
-                TranscodeOutcome::PassedThrough => "passed through".to_owned(),
-                TranscodeOutcome::Blocked { reason } => format!("blocked: {}", reason.as_str()),
-                TranscodeOutcome::Failed { reason } => format!("failed: {reason}"),
-            };
-            text.push_str(&format!("{}  {outcome}\n", item.track_id));
+            text.push_str(&format!("{}  {}\n", item.track_id, outcome(&item.outcome)));
         }
         text
     })?;
@@ -134,4 +126,36 @@ pub(crate) fn run(
         return Err(Error::Transcodes(unsent));
     }
     Ok(())
+}
+
+/// What became of one track, as a person reads it.
+fn outcome(outcome: &TranscodeOutcome) -> String {
+    match outcome {
+        TranscodeOutcome::Encoded {
+            key, size_bytes, ..
+        } => format!("encoded  {key}  {}", server::size(*size_bytes)),
+        TranscodeOutcome::PassedThrough => "passed through".to_owned(),
+        TranscodeOutcome::Blocked { reason } => {
+            format!("blocked: {}", server::safe_text(reason.as_str()))
+        }
+        TranscodeOutcome::Failed { reason } => format!("failed: {}", server::safe_text(reason)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ritornel_client::contract::TranscodeBlocked;
+
+    use super::*;
+
+    #[test]
+    fn a_reason_a_newer_server_sends_is_escaped() {
+        let blocked = TranscodeOutcome::Blocked {
+            reason: TranscodeBlocked::parse("drm\u{1b}[2J"),
+        };
+        assert_eq!(outcome(&blocked), "blocked: drm\\u{1b}[2J");
+        // `--json` passes it on as it came.
+        let json = serde_json::to_value(&blocked).unwrap();
+        assert_eq!(json["reason"], "drm\u{1b}[2J");
+    }
 }
