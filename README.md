@@ -4,26 +4,30 @@ A music player for a collection you own.
 
 Ritornel reads the music files you have, plays them, and keeps a record of everything you listen to. That record stays on your machine, and the app uses it to show you your own history: when you found a record, the years you played it most, what you were listening to on this day.
 
-It is a server and its clients. `ritornel-server` owns the library, the player and the history. The desktop app and the command-line client, `ritornelctl`, talk to it over a local socket. All of it is written in Rust, and the desktop app is drawn with [GPUI](https://www.gpui.rs).
+It is a server and its clients. `ritornel-server` owns the library, the player and the history. The desktop app and the command-line client, `ritornelctl`, talk to it over a local socket, and other servers can link to it across a network. All of it is written in Rust, and the desktop app is drawn with [GPUI](https://www.gpui.rs).
 
 ## Where it stands
 
-Ritornel is early. Its author uses it every day and no one else does yet. There are no releases and nothing to download: to try it, you build it. Anything may change without notice, the database format included.
+Ritornel is early. Its author uses it every day and no one else does yet. There are no published builds and nothing to download: to try it, you build it. Anything may change without notice, the database format included.
 
 What works today:
 
 - **A library from your folders.** A scan reads FLAC, ALAC, AAC, MP3, Ogg Vorbis, Opus, WAV and AIFF files, works out which files are the same recording, and then watches the folders for changes.
-- **Playback.** Gapless, with ReplayGain, shuffle and repeat, a queue, the media keys and the system's Now Playing.
-- **A desktop app.** Walls of artists and albums, a page for each artist and album, search, a queue, a full-window view of what is playing, and a page for your listening history.
-- **A listening history.** Every play is kept locally. A Last.fm history can be imported, and plays can be scrobbled, with an API key of your own.
+- **Playback.** Gapless, with ReplayGain, shuffle and repeat, a queue, the media keys and the system's Now Playing. The server can also play to UPnP/DLNA renderers it finds on the network.
+- **A desktop app.** Walls of artists and albums, a page for each artist and album, search, a queue, a full-window view of what is playing, a page for your listening history, a page for synced players and folders, and a picker to move playback to another player.
+- **A listening history.** Every play is kept locally. A Last.fm history and a Spotify data archive can be imported, plays can be scrobbled with a Last.fm API key of your own, and the history can be exported to a folder.
+- **Hubs and satellites.** One server holds the library as its hub. Other servers link to it over TLS pinned to the hub's key, on the local network or a tailnet, play its music from a local cache, and send their listens back to it.
+- **Portable sync.** Saved selections of albums or songs sync to Rockbox players, Microsoft Zune players and plain folders, and the plays those players record are read back into the history.
+- **Corrections from MusicBrainz.** A scan keeps the CUE sheets and rip logs beside your files. Once you allow lookups, `ritornelctl corrections` asks MusicBrainz about the discs of a folder or album, one at a time, and lets you accept, refuse or undo the album and edition fixes it proposes.
 
-macOS is the furthest along, and the only platform where all of this works today. Linux and Windows are in progress.
+The server and the desktop app run on macOS, Linux and Windows, each with the system's own sound output, media keys and background service. `mise run install` installs them on macOS and Linux; Windows has no install yet. Linux also builds a headless hub with no sound, and a headless player for a small board such as a Raspberry Pi. For iOS, the server builds as a player an app runs in process. [`docs/internals/platforms.md`](docs/internals/platforms.md) says what runs where.
 
 Planned:
 
-- Syncing between machines, from a hub
-- Syncing to portable players
-- Tools for fixing tags and artwork
+- Correction lookups for the whole library at once
+- Today and Playlists views in the desktop app
+- An install for Windows
+- Moving the hub role to another server
 
 ## Building it
 
@@ -54,31 +58,7 @@ The server reads the file when it starts, so start it again: quit and reopen the
 
 ## What is where
 
-| Path | What it is |
-| --- | --- |
-| `apps/server` | `ritornel-server`: the socket, the jobs, the player and the media keys |
-| `apps/ritornelctl` | The command-line client |
-| `apps/desktop` | The desktop app, a Cargo workspace of its own |
-| `crates/ritornel-contract` | Every call, event and wire type, defined once |
-| `crates/ritornel-client` | How a client finds a server and talks to it |
-| `crates/ritornel-domain` | Reading tags, deciding which files are one recording, and deriving plays, with no I/O |
-| `crates/ritornel-catalog` | Scanning music, resolving the catalog, and browsing the library |
-| `crates/ritornel-engine` | Playback, backups, and portable sync |
-| `crates/ritornel-source`, `crates/ritornel-lastfm`, `crates/ritornel-musicbrainz` | The plugin traits, Last.fm, and MusicBrainz |
-| `crates/ritornel-device` | The traits a kind of portable player or synced folder implements |
-| `crates/ritornel-device-rockbox` | Players running Rockbox |
-| `contract/contract.ts` | The contract as TypeScript, generated from the Rust |
-| `contract/contract.json` | The contract as JSON Schema, generated from the Rust |
-| `schema/` | The databases' schemas, generated from the migrations |
-| `fixtures/` | Small synthetic audio files for the tests |
-
-[`ARCHITECTURE.md`](ARCHITECTURE.md) maps the crates, dependency rules, invariants and vocabulary. [`AGENTS.md`](AGENTS.md) has the commands and the few rules, for people and for coding agents.
-
-## Architecture docs and history
-
-Subsystem guides live under `docs/internals/` and are indexed in [`ARCHITECTURE.md`](ARCHITECTURE.md). Comments inside shipped migration SQL files (and the generated `schema/` dumps) remain frozen because migrations are checksummed and never edited, so a few early migrations still name older `docs/design/` paths.
-
-The history begins with a few large commits made before the repository was public. The server still allows the legacy `tauri://localhost` WebSocket origin for webview clients.
+The programs are in `apps/` (`ritornel-server`, `ritornelctl` and the desktop app, a Cargo workspace of its own) and the libraries they share are in `crates/`. [`ARCHITECTURE.md`](ARCHITECTURE.md) maps each crate, the dependency rules, the invariants and the vocabulary, and lists the subsystem guides in `docs/internals/`. `contract/` and `schema/` hold the wire contract and the database schemas, generated from the Rust and the migrations, and `fixtures/` holds small invented files for the tests. [`AGENTS.md`](AGENTS.md) has the commands and the rules, for people and for coding agents.
 
 ## Contributing
 
