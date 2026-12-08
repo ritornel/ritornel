@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use ritornel_contract::{
     Id, ImportReport, ImportRun, MAX_CLIENT_TEXT, MAX_STREAMS_PER_PIECE, SpotifyStream,
 };
-use ritornel_engine::{JobCancel, JobState, JobStop};
+use ritornel_engine::{JobCancel, JobState, JobStop, StoredStream};
 use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
@@ -247,8 +247,10 @@ impl Staging {
             }
         };
         let file = dir.join(format!("piece-{piece}.json"));
-        match read_json::<Vec<SpotifyStream>>(&file).map_err(Refused::Disk)? {
-            Some(held) if held != streams => return Err(Refused::Conflict),
+        match read_json::<Vec<StoredStream>>(&file).map_err(Refused::Disk)? {
+            Some(held) if held.iter().map(|row| &row.0).ne(streams) => {
+                return Err(Refused::Conflict);
+            }
             Some(_) => {}
             None => write_json(&file, &streams).map_err(Refused::Disk)?,
         }
@@ -332,8 +334,8 @@ impl Staging {
         let mut streams = Vec::new();
         for piece in 0..meta.pieces {
             let file = self.run_dir(run).join(format!("piece-{piece}.json"));
-            match read_json::<Vec<SpotifyStream>>(&file)? {
-                Some(held) => streams.extend(held),
+            match read_json::<Vec<StoredStream>>(&file)? {
+                Some(held) => streams.extend(held.into_iter().map(|row| row.0)),
                 None => return Ok(None),
             }
         }
@@ -815,6 +817,40 @@ mod tests {
         let dir = scratch.path().join("imports").join(run().to_string());
         assert_private_mode(&dir);
         assert_private_mode(&dir.join("piece-0.json"));
+    }
+
+    fn stage_future_piece(scratch: &Scratch) -> (Staging, PathBuf, [SpotifyStream; 1]) {
+        let staging = Staging::start(scratch.path().join("imports")).unwrap();
+        let mut piece = [stream("Low Tide")];
+        staging.stage(run(), 0, 1, READER, &piece, NOW).unwrap();
+        let path = staging.run_dir(run()).join("piece-0.json");
+        let mut raw: serde_json::Value = read_json(&path).unwrap().unwrap();
+        raw[0]["platform"] = "future-platform".into();
+        raw[0]["hardwareKind"] = "future-hardware".into();
+        raw[0]["via"] = "future-route".into();
+        raw[0]["futureKey"] = true.into();
+        write_json(&path, &raw).unwrap();
+
+        piece[0].platform = Some(ritornel_contract::Platform::Other);
+        piece[0].hardware_kind = Some(ritornel_contract::HardwareKind::Other);
+        piece[0].via = Some(ritornel_contract::PlayedVia::Other);
+        (staging, path, piece)
+    }
+
+    #[test]
+    fn staged_piece_reads_unknown_playback_words_as_other() {
+        let scratch = Scratch::new();
+        let (staging, _, expected) = stage_future_piece(&scratch);
+        assert_eq!(staging.streams(run(), NOW).unwrap().unwrap().0, expected);
+    }
+
+    #[test]
+    fn staged_piece_retry_preserves_original_bytes() {
+        let scratch = Scratch::new();
+        let (staging, path, piece) = stage_future_piece(&scratch);
+        let original = std::fs::read(&path).unwrap();
+        staging.stage(run(), 0, 1, READER, &piece, NOW).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 
     #[test]

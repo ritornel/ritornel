@@ -82,6 +82,16 @@ class Compatibility(unittest.TestCase):
         for value in ("open", "closed"):
             schemas.validate(typed({"enum": ["a"], "x-ritornel-enum-class": value}, "fromServer", "Model"))
 
+    def test_explicit_closed_is_the_default(self):
+        implicit = {"enum": ["a"]}
+        closed = {**implicit, "x-ritornel-enum-class": "closed"}
+        opened = {**implicit, **OPEN}
+        for side in ("fromServer", "toServer"):
+            self.assertEqual(schemas.wire(typed(implicit, side, "Model")),
+                             schemas.wire(typed(closed, side, "Model")))
+            self.check(closed, opened, side=side, ok=False)
+            self.check(opened, closed, side=side, ok=False)
+
     def test_enums_and_unions(self):
         a, b = {"const": "a", "type": "string"}, {"const": "b", "type": "string"}
         stamped = {**b, "x-ritornel-since": 13}

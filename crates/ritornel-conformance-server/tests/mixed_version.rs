@@ -305,7 +305,17 @@ fn below_floor_hub_hello_rejected_by_current_client() {
         assert_eq!(rpc.kind(), ErrorCode::Unsupported);
         assert_eq!(rpc.data.details["contractVersion"], below.version);
         assert_eq!(rpc.data.details["minContractVersion"], below.min);
-        assert_eq!(strict_hub.stats().await.rejected_hellos, 1);
+        // A disjoint range takes precedence over an unknown client kind.
+        let mut raw = serde_json::to_value(hello_params(
+            "current-client",
+            ClientKind::Cli,
+            ContractRange::CURRENT,
+        ))
+        .unwrap();
+        raw["kind"] = json!("future-client");
+        let err = client.call_raw("server.hello", raw).await.unwrap_err();
+        assert!(matches!(err, Error::Call(rpc) if rpc.kind() == ErrorCode::Unsupported));
+        assert_eq!(strict_hub.stats().await.rejected_hellos, 2);
         drop(client);
         strict_hub.stop().await;
     });

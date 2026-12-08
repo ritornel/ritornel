@@ -89,7 +89,7 @@ pub use record_health::{
     Dismissal, Failing, LostScrobbles, dismiss_record, failing_deliveries, failing_jobs,
     record_dismissal, session_refused,
 };
-pub use stream_import::{APPLY_METHOD, StoredRun, UNDO_METHOD};
+pub use stream_import::{APPLY_METHOD, StoredRun, StoredStream, UNDO_METHOD};
 
 /// Internal test hooks used by cross-crate tests.
 #[cfg(feature = "test-helpers")]

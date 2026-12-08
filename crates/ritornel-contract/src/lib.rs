@@ -224,6 +224,23 @@ impl ContractRange {
         Self { version, min }
     }
 
+    /// Reads just the advertised range, even when other fields are unknown.
+    /// Before peers advertised a floor, their version was their floor.
+    pub fn advertised(raw: &serde_json::Value) -> Option<Self> {
+        let number = |value: &serde_json::Value| u32::try_from(value.as_u64()?).ok();
+        let version = number(raw.get("contractVersion")?)?;
+        let min = match raw.get("minContractVersion") {
+            Some(min) => number(min)?,
+            None => version,
+        };
+        Some(Self::new(version, min)).filter(|range| range.is_valid())
+    }
+
+    /// Whether a raw hello advertises a valid range disjoint from this one.
+    pub fn rejects_hello(self, raw: &serde_json::Value) -> bool {
+        Self::advertised(raw).is_some_and(|peer| !self.overlaps(peer))
+    }
+
     /// Whether this range is well-formed (`1 <= min <= version`).
     pub const fn is_valid(self) -> bool {
         self.min > 0 && self.min <= self.version
@@ -241,23 +258,6 @@ impl ContractRange {
     pub const fn supports_since(self, since: u32) -> bool {
         Self::CURRENT.overlaps(self) && self.version >= since
     }
-}
-
-/// Extracts the contract version of a pre-v14 peer object that omits
-/// `minContractVersion` and advertises a `contractVersion` in
-/// `1..MIN_CONTRACT_VERSION`.
-pub fn legacy_contract_version(raw: &serde_json::Value) -> Option<u32> {
-    let fields = raw.as_object()?;
-    if fields.contains_key("minContractVersion") {
-        return None;
-    }
-    let version = fields
-        .get("contractVersion")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())?;
-    (1..MIN_CONTRACT_VERSION)
-        .contains(&version)
-        .then_some(version)
 }
 
 /// Typed capability flags advertised in a server descriptor.
@@ -422,6 +422,32 @@ mod tests {
         assert!(!overlaps(14, 14, 14, 0));
         assert!(!overlaps(14, 15, 14, 14));
         assert!(!overlaps(14, 14, 14, 15));
+    }
+
+    #[test]
+    fn raw_hello_rejects_only_valid_disjoint_ranges() {
+        use serde_json::json;
+
+        let own = ContractRange::new(18, 17);
+        let legacy = json!({ "contractVersion": 12 });
+        assert_eq!(
+            ContractRange::advertised(&legacy),
+            Some(ContractRange::new(12, 12))
+        );
+        assert!(own.rejects_hello(&legacy));
+        for min in [0, 19] {
+            let invalid = json!({ "contractVersion": 18, "minContractVersion": min });
+            assert_eq!(ContractRange::advertised(&invalid), None);
+            assert!(!own.rejects_hello(&invalid));
+        }
+        for (version, min, disjoint) in [(16, 15, true), (20, 19, true), (19, 18, false)] {
+            let raw = json!({ "contractVersion": version, "minContractVersion": min, "extra": 1 });
+            assert_eq!(
+                ContractRange::advertised(&raw),
+                Some(ContractRange::new(version, min))
+            );
+            assert_eq!(own.rejects_hello(&raw), disjoint);
+        }
     }
 
     #[test]

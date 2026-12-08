@@ -99,8 +99,9 @@ struct StoredStreamFields {
     via: Option<PlayedVia>,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct StoredStream(#[serde(with = "StoredStreamFields")] pub(crate) SpotifyStream);
+/// A stream decoded from storage, including words a newer writer may have used.
+#[derive(Debug, Deserialize)]
+pub struct StoredStream(#[serde(with = "StoredStreamFields")] pub SpotifyStream);
 
 /// A stored stream's record, at column `at`: as it was kept, with nothing of
 /// what it was played on, and the track as it spelled it.

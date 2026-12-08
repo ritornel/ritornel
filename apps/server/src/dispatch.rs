@@ -21,7 +21,6 @@ use ritornel_contract::{
     Limits, ListSupport, MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, OnSatellite, Permission,
     PublicDescriptor, QueueEditParams, Receipt, Request, Response, RpcError, ServerInfo,
     ServerRole, ServersEvent, Topic, Versions, capability, descriptor_proof, hex,
-    legacy_contract_version,
 };
 use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, MAX_PAGE_ROWS, Role, SQLITE_VERSION,
@@ -2346,11 +2345,9 @@ impl Core {
         // version this one does not speak may send fields it cannot read.
         // Both are told the versions differ, so they report "update this
         // server" instead of a generic parameter parse error.
-        let raw = params.as_ref();
-        if raw.and_then(legacy_contract_version).is_some()
-            || raw
-                .and_then(crate::link::range_in)
-                .is_some_and(|peer| !ContractRange::CURRENT.overlaps(peer))
+        if params
+            .as_ref()
+            .is_some_and(|raw| ContractRange::CURRENT.rejects_hello(raw))
         {
             return Err(RpcError::new(
                 ErrorCode::Unsupported,
@@ -3420,6 +3417,26 @@ mod tests {
                 json!({
                     "contractVersion": CONTRACT_VERSION,
                     "minContractVersion": MIN_CONTRACT_VERSION,
+                })
+            ))
+        );
+        assert!(!session.greeted());
+    }
+
+    #[test]
+    fn contract_12_hello_reports_the_supported_range() {
+        let (core, _scratch) = core();
+        let session = core.open_session(SessionGrant::OWNER).unwrap();
+        let params = json!({
+            "name": "legacy", "kind": "cli", "version": "0.1.0", "contractVersion": 12
+        });
+        assert_eq!(
+            call(&core, &session, "server.hello", Some(params)),
+            Err((
+                ErrorCode::Unsupported,
+                json!({
+                    "contractVersion": CONTRACT_VERSION,
+                    "minContractVersion": MIN_CONTRACT_VERSION
                 })
             ))
         );

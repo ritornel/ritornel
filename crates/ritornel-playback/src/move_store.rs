@@ -395,6 +395,41 @@ mod tests {
     }
 
     #[test]
+    fn pending_move_journal_round_trips() {
+        let fixture = serde_json::json!({
+            "movement": {
+                "commandId": "command_01010101010101010101010101010101",
+                "from": "player_14141414141414141414141414141414",
+                "to": "player_15151515151515151515151515151515",
+                "entryId": "queueentry_16161616161616161616161616161616"
+            },
+            "attempt": "0a0a0a0a-0a0a-0a0a-0a0a-0a0a0a0a0a0a",
+            "created_at_ms": 1763000000000_i64
+        });
+        let store = store(&Arc::new(FixedClock::at(T0)));
+        let pending: PendingMove = serde_json::from_value(fixture.clone()).unwrap();
+        expect_load(&store, pending).unwrap();
+        let raw: String = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [format!("move.{}", id(1))],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            fixture
+        );
+        let saved = pending_moves(&store).unwrap();
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::json!([fixture])
+        );
+    }
+
+    #[test]
     fn pending_moves_skips_unreadable_journal_row() {
         let clock = Arc::new(FixedClock::at(T0));
         let store = store(&clock);

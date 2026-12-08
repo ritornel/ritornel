@@ -11,6 +11,12 @@ See [`docs/internals/server.md`](server.md) for the data directory and backups, 
 - **What carries over.** The `v0.2` library is scanned again from the same music folders. Listening history comes back from Last.fm (`lastfm.sync`) and from Spotify's extended streaming history (`ritornelctl spotify import`), and loved tracks from Last.fm. Star ratings, time zones, portraits, satellite links and portable players are set up again. Anything only `v0.1` held, such as plays that were never scrobbled, stays in the `v0.1` export and the archived data directories.
 - **No duplicate scrobbles.** A new hub has no Last.fm session. Signing in leaves `service_session.scrobble_from_ms` unset, so scrobbling starts off, and `lastfm.setScrobbling` turning it on sets `scrobble_from_ms` to the current time (`coalesce(scrobble_from_ms, now)` in `crates/ritornel-store/src/service_session.rs`). Imported scrobbles and streams are `scrobble_import` and `stream_import` observations, whose derived `play_event` rows have `is_ours = 0` and are never delivered, and plays from before `scrobble_from_ms` are never eligible ("Last.fm" in `docs/internals/history.md`), so nothing already on Last.fm is sent again.
 
+## Pre-cutover rehearsal
+
+- Rebuild every binary you will deploy from the same release commit. Earlier v18 development builds are stale. On each server's target platform, run `python3 scripts/check-shipped-server.py <server-binary>`. It checks for test hooks and `invent` controls, verifies that help lists `--no-volumes` and `--no-media-session`, and starts the server on loopback to check that it answers `GET /v1/descriptor` and shuts down cleanly. On each desktop target, run `python3 scripts/check-shipped-server.py --desktop <desktop-binary>` to verify that the executable contains no test controls.
+- Rehearse with the verified release server in an empty scratch directory. Start it with `ritornel-server serve --data-dir <scratch> --no-volumes --no-media-session --listen 127.0.0.1:0 --output none`.
+- Run `ritornelctl inspect` with the CLI from the same release as the hub it inspects. Inspection commands are guaranteed only at the same contract version.
+
 ## Archiving v0.1
 
 On the running `v0.1` hub, before anything is stopped:
@@ -46,6 +52,7 @@ On the new hub, in this order:
 5. **Rate again.** Star ratings are set again from a client, such as the desktop app (`library.setRating`); `ritornelctl` has no rating command. The `v0.1` export's `ratings.jsonl` lists them.
 6. **Turn scrobbling on.** `ritornelctl lastfm scrobbling on` binds scrobbling to this machine and data directory and sends only plays from now on.
 7. **Take the first backup.** `ritornelctl backup`, into the new backup folder.
+8. **Check the first day.** After the first day on the new release, verify that `a write scoped to leave the catalog alone, changed it: rolled back` appears nowhere in the hub's log.
 
 ### Satellites
 
@@ -63,7 +70,7 @@ Clients are updated to contract v18 with the servers. A reverse proxy in front o
 
 A backup is restored by stopping the server, putting the backup's `server.db`, `library.db` and `config.toml` (when present) into an empty data directory, and starting the server on it, as each backup's `README.txt` says. Last.fm API credentials are never in a backup: set `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET`, or place `lastfm.env`, in the restored data directory. A backup copies `library.db` whole, derived tables included (`"includesDerivedTables": true` in its manifest), and copies `server.db` with the tables `schema/tables.toml` marks `backup = false` cleared and scrobbling unbound (`copy_durable_server` in `crates/ritornel-engine/src/backup.rs`, which calls `service_session::unbind_copy`; pre-migration snapshots use `unbind_scrobbling`). A restored server has scrobbling off and bound to no place, and each Last.fm account waits under `scrobbling.held_until_import.<account>` in `library_setting` until its next import ("Copied and restored data directories" and "Last.fm" in `docs/internals/history.md`).
 
-`ritornel-diff restore` (`crates/ritornel-diff`) checks a restore offline. It checks durable-only backups, whose `backup = false` tables are empty or left out. No shipped command produces such a backup today: an on-demand `ritornelctl backup` keeps `library.db` whole (`"includesDerivedTables": true`), so `ritornel-diff restore` cannot pass against it. Such a backup is checked instead by restoring it into a scratch data directory, starting a server on it with `--backup-dir` naming a scratch folder and Last.fm credentials unset, and comparing what that server reports with the source. The tool reads three folders of stopped databases with no `-wal`, `-shm` or `-journal` file beside them:
+`ritornel-diff restore` (`crates/ritornel-diff`) checks a restore offline. It checks durable-only backups, whose `backup = false` tables are empty or left out. No shipped command produces such a backup today: an on-demand `ritornelctl backup` keeps `library.db` whole (`"includesDerivedTables": true`), so `ritornel-diff restore` cannot pass against it. Such a backup is checked instead by restoring it into a scratch data directory, starting a server on it with `--backup-dir <scratch-folder> --no-volumes --no-media-session --listen 127.0.0.1:0 --output none` and Last.fm credentials unset, and comparing what that server reports with the source. The tool reads three folders of stopped databases with no `-wal`, `-shm` or `-journal` file beside them:
 
 ```text
 ritornel-diff restore --source <dir> --backup <dir> --restored <dir> [--expected <dir>] [--format json]
@@ -71,7 +78,7 @@ ritornel-diff restore --source <dir> --backup <dir> --restored <dir> [--expected
 
 - `--source` is a copy of the data directory's databases taken after the server stopped, with nothing written between the backup and the stop. An on-demand backup cannot meet this: the server records it in `server_setting` under `backup.last` after the copy is taken.
 - `--backup` is the backup folder.
-- `--restored` is a scratch data directory restored from the backup, started once with `--backup-dir` naming a scratch folder and Last.fm credentials unset, then stopped.
+- `--restored` is a scratch data directory restored from the backup, started once with `--backup-dir <scratch-folder> --no-volumes --no-media-session --listen 127.0.0.1:0 --output none` and Last.fm credentials unset, then stopped.
 - `--expected`, where given, holds the derived tables the restore should rebuild in place of the source's.
 
 For every table `schema/tables.toml` marks `backup = true`, it compares the source with the backup, after applying the backup's own changes (the per-account holds and the unbound scrobbling), and the backup with the restored copy. Tables marked `backup = false` must be empty in the backup or absent from it, and the restored copy's rebuilt derived tables must match the source or `--expected`. A restored data directory has no `credential` file, so its first start revokes the local owner's `session` and issues a new one (`apps/server/src/credential.rs`), and `session` differs from the backup by that rotation. It also checks every input's schema against the shipped migrations and, on Unix, that the backup's and the restored copy's databases are `0600`. It exits 0 only when every check passes, and prints up to twenty mismatched keys per table.
