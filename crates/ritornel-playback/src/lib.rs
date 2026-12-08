@@ -1,13 +1,3 @@
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        clippy::panic
-    )
-)]
-
 //! Playback: the player, its queue and session in `server.db`, the listen
 //! recorder, and the audio pipeline under them. See
 //! docs/internals/playback.md.

@@ -21,18 +21,6 @@
 //!
 //! See docs/internals/identity.md.
 
-// Tests may unwrap and index. Everything else is held to the workspace's
-// lints, which CI denies.
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
-
 pub mod catalog;
 mod discs;
 pub mod extract;

@@ -2,16 +2,6 @@
 //! ephemeral transfer packaging. See "Transcoding" in docs/internals/playback.md
 //! and docs/internals/transcoding.md.
 
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
-
 mod cache;
 mod cli;
 mod package;

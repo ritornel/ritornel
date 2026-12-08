@@ -1,8 +1,4 @@
 //! Audio packet hashes, raw tags and picture metadata from Symphonia.
-#![cfg_attr(
-    test,
-    allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
-)]
 
 pub mod cover;
 pub mod decode;

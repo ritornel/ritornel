@@ -32,18 +32,6 @@
 //! A family reached over USB MTP implements [`DeviceDriver::mtp_usb_ids`],
 //! [`DeviceDriver::recognises_mtp`], and [`DeviceDriver::open_mtp`].
 
-// Tests may unwrap and index. Everything else is held to the workspace's
-// lints, which CI denies.
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
-
 use std::fmt;
 use std::io::{self, Read};
 use std::num::NonZeroU16;

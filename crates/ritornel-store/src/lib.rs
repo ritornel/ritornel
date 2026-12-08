@@ -6,18 +6,6 @@
 //! stores take a [`Clock`] and an [`Entropy`], and tests run in memory with
 //! deterministic ones.
 
-// Tests may unwrap and index. Everything else is held to the workspace's
-// lints, which CI denies.
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
-
 mod clock;
 pub mod cold;
 pub mod curation;
