@@ -2,6 +2,7 @@
 //! test process, each on a data directory of its own and a port the system
 //! picks, joined over loopback as two machines are over their network.
 
+use ritornel_contract::ErrorReason;
 use ritornel_contract::{ArtistId, CommandId, PlayerId, RecordingId, ServerId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1915,6 +1916,34 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
             .await
             .unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::Invalid), "{refused}");
+        let reason = |error: &ritornel_client::Error| match error {
+            ritornel_client::Error::Call(error) => error.reason(),
+            _ => None,
+        };
+        assert_eq!(reason(&refused), Some(ErrorReason::MalformedRecord));
+        // A record of a later version, or one naming what this hub lacks,
+        // as after a restore, is refused but not called malformed.
+        let fresh = Id::from_bytes([0x5e; 16]);
+        let mut later = record.clone();
+        later["v"] = serde_json::json!(record["v"].as_u64().unwrap() + 1);
+        // A later version need not keep this one's shape.
+        let mut reshaped = later.clone();
+        reshaped
+            .as_object_mut()
+            .unwrap()
+            .remove("appearance")
+            .unwrap();
+        let mut elsewhere = record.clone();
+        elsewhere["sourceRevision"] = serde_json::json!(999_999);
+        for mut odd in [later, reshaped, elsewhere] {
+            odd["listenId"] = serde_json::json!(fresh.to_string());
+            let refused = linked
+                .call::<LinkObservation>(&send(odd, fresh.into()))
+                .await
+                .unwrap_err();
+            assert_eq!(code(&refused), Some(ErrorCode::Invalid), "{refused}");
+            assert_eq!(reason(&refused), None, "{refused}");
+        }
         let again = linked
             .call::<LinkObservation>(&send(record.clone(), listen_id.into()))
             .await
@@ -4278,7 +4307,7 @@ async fn recover_lost_load(destination_kept_queue: bool) {
         } else {
             Err(
                 ritornel_contract::RpcError::new(ErrorCode::Unsupported, "the player was removed")
-                    .with_detail("reason", "no_player"),
+                    .with_reason(ErrorReason::NoPlayer),
             )
         };
         let answer = Response {

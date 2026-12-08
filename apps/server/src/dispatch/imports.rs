@@ -4,7 +4,7 @@
 
 use ritornel_contract::methods::{ImportsRun, Method};
 use ritornel_contract::{
-    AppliedRun, ErrorCode, ImportAction, ImportRun, ImportRuns, ImportsGetParams,
+    AppliedRun, ErrorCode, ErrorReason, ImportAction, ImportRun, ImportRuns, ImportsGetParams,
     ImportsJobStarted, ImportsRunParams, ImportsStageParams, ImportsStaged, Receipt, RpcError,
 };
 use ritornel_engine::{Command, NewJob, StoredRun, unsigned};
@@ -189,7 +189,7 @@ impl Core {
                 ErrorCode::Invalid,
                 "that run is applied, and keeps the report it was applied with",
             )
-            .with_detail("reason", "applied"));
+            .with_reason(ErrorReason::Applied));
         }
         self.whole_run(params)?;
         self.start_run_job(stores, session, params, DRY_RUN_JOB, show_paths)
@@ -217,7 +217,7 @@ impl Core {
         if applied.is_none()
             && let Some(why) = stale(run.report.as_ref())
         {
-            return Err(RpcError::new(ErrorCode::Invalid, why).with_detail("reason", "dry_run"));
+            return Err(RpcError::new(ErrorCode::Invalid, why).with_reason(ErrorReason::DryRun));
         }
         self.start_run_job(stores, session, params, APPLY_JOB, show_paths)
     }

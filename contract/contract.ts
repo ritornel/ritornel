@@ -389,135 +389,6 @@ export type EventFrame = { jsonrpc: "2.0"; method: typeof EVENT_METHOD; params: 
 /** A frame a server sends a client. */
 export type ServerFrame = ResponseFrame | EventFrame;
 
-const MAX_CONTRACT_VERSION = 0xffff_ffff;
-
-function isValidContractVersion(value: number): boolean {
-  return Number.isInteger(value) && value >= 1 && value <= MAX_CONTRACT_VERSION;
-}
-
-/** Whether two peers share an overlapping supported contract version range. */
-export function contractsCompatible(
-  aVersion: number,
-  aMin: number,
-  bVersion: number,
-  bMin: number,
-): boolean {
-  return (
-    isValidContractVersion(aVersion) &&
-    isValidContractVersion(aMin) &&
-    isValidContractVersion(bVersion) &&
-    isValidContractVersion(bMin) &&
-    aMin <= aVersion &&
-    bMin <= bVersion &&
-    aVersion >= bMin &&
-    bVersion >= aMin
-  );
-}
-
-/**
- * Whether this client can call `method` against a server described by `descriptor`.
- *
- * For single-player `playback.*` and `queue.*` calls (`playerRouted: true`),
- * this checks local playback capability (`"playback"`); callers targeting a
- * remote player via `params.player` gate on `canFeature(descriptor, "players")`.
- */
-export function can(descriptor: Descriptor, method: MethodName, link = false): boolean {
-  const row = METHODS[method];
-  if (!row) return false;
-  if (row.linkOnly && !link) return false;
-  if (link) {
-    if (descriptor.role === "hub") {
-      if (row.linkAccess !== "satellite_to_hub" && row.linkAccess !== "bidirectional") return false;
-    } else if (descriptor.role === "satellite") {
-      if (row.linkAccess !== "hub_to_satellite" && row.linkAccess !== "bidirectional") return false;
-    } else {
-      return false;
-    }
-  }
-  if (row.requiresHub && descriptor.role !== "hub") return false;
-  const supports = (version: number, minVersion: number, permissions: readonly Permission[]) =>
-    contractsCompatible(CONTRACT_VERSION, MIN_CONTRACT_VERSION, version, minVersion) &&
-    version >= row.since &&
-    row.needs.every((need) => permissions.includes(need));
-  const requiredCapability =
-    link && descriptor.role === "hub" && row.playerRouted ? CAPABILITIES.players : row.requiresCapability;
-  const hasCapability = (capabilities: readonly string[]) =>
-    requiredCapability === null || capabilities.includes(requiredCapability);
-  if (!supports(descriptor.contractVersion, descriptor.minContractVersion, descriptor.permissions)) {
-    return false;
-  }
-  if (descriptor.role !== "satellite") return hasCapability(descriptor.capabilities);
-  if (row.onSatellite === "local") return hasCapability(descriptor.capabilities);
-  if (row.onSatellite === "refused") return false;
-  return (
-    descriptor.hubContractVersion !== undefined &&
-    descriptor.hubMinContractVersion !== undefined &&
-    descriptor.hubPermissions !== undefined &&
-    descriptor.hubCapabilities !== undefined &&
-    supports(descriptor.hubContractVersion, descriptor.hubMinContractVersion, descriptor.hubPermissions) &&
-    hasCapability(descriptor.hubCapabilities)
-  );
-}
-
-/** Whether a server described by `descriptor` (and its hub, when hub-served) supports `capability`. */
-export function canFeature(descriptor: Descriptor, capability: Capability): boolean {
-  const info = CAPABILITY_INFO[capability];
-  if (!info) return false;
-  if (
-    !contractsCompatible(
-      CONTRACT_VERSION,
-      MIN_CONTRACT_VERSION,
-      descriptor.contractVersion,
-      descriptor.minContractVersion,
-    ) ||
-    descriptor.contractVersion < info.since
-  ) {
-    return false;
-  }
-  if (descriptor.role !== "satellite" || !info.forwarded) {
-    return descriptor.capabilities.includes(capability);
-  }
-  return (
-    descriptor.hubContractVersion !== undefined &&
-    descriptor.hubMinContractVersion !== undefined &&
-    descriptor.hubCapabilities !== undefined &&
-    contractsCompatible(
-      CONTRACT_VERSION,
-      MIN_CONTRACT_VERSION,
-      descriptor.hubContractVersion,
-      descriptor.hubMinContractVersion,
-    ) &&
-    descriptor.hubContractVersion >= info.since &&
-    descriptor.hubCapabilities.includes(capability)
-  );
-}
-
-/** Applies a `servers` event for this server, returning an updated descriptor. */
-export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): Descriptor {
-  if (event.server.serverId !== descriptor.serverId || event.server.revision < descriptor.revision) {
-    return descriptor;
-  }
-  const next: Descriptor = {
-    ...descriptor,
-    revision: event.server.revision,
-    name: event.server.name,
-    role: event.server.role,
-    capabilities: [...event.capabilities],
-  };
-  if (event.hubPermissions !== undefined) next.hubPermissions = event.hubPermissions;
-  else delete next.hubPermissions;
-  if (event.hubContractVersion !== undefined) next.hubContractVersion = event.hubContractVersion;
-  else delete next.hubContractVersion;
-  if (event.hubMinContractVersion !== undefined) {
-    next.hubMinContractVersion = event.hubMinContractVersion;
-  } else {
-    delete next.hubMinContractVersion;
-  }
-  if (event.hubCapabilities !== undefined) next.hubCapabilities = event.hubCapabilities;
-  else delete next.hubCapabilities;
-  return next;
-}
-
 /**
  * The result of a call that answers with nothing but that it was done: an
  * empty object, to which a later contract may add fields.
@@ -1833,7 +1704,7 @@ export type DeclineParams = {
    * Ask no more about these files, by any proposal of this one's kind
    * (and, for an album, its editions), in place of naming a candidate.
    */
-  stopAsking: boolean,
+  stopAsking?: boolean,
 };
 
 /**
@@ -3898,11 +3769,22 @@ export type ErrorData = {
    */
   retryable: boolean,
   /**
-   * What the client needs to act on the error, by code. It is an empty
-   * object when there is nothing to add.
+   * What the client needs to act on the error, by code, with its reason
+   * as `reason` when it has one. It is an empty object when there is
+   * nothing to add.
    */
-  details: { [key in string]: JsonValue },
+  details: { reason?: ErrorReason, [key: string]: JsonValue | undefined },
 };
+
+/**
+ * Why a call was refused, finer than its code: what
+ * `details.reason` holds when an error has one.
+ *
+ * The set is open, as the codes are: a reason a newer server adds
+ * is read as one this side does not know, which a client treats as
+ * an error with no reason it can act on.
+ */
+export type ErrorReason = "not_built" | "hello_required" | "too_many_calls" | "on_the_hub" | "no_library" | "no_player" | "player_busy" | "player_unreachable" | "server_unreachable" | "unknown_server" | "hub_unreachable" | "query_session_closed" | "fixed_volume" | "not_a_hub" | "not_linked" | "loopback_only" | "another_key" | "another_hub" | "another_library" | "refused" | "link_changed" | "rotation_unconfirmed" | "attempt_used" | "bad_send_stamps" | "malformed_record" | "export_folder_inside" | "export_folder_missing" | "export_failed" | "applied" | "dry_run" | "no_credentials" | "not_signed_in" | "no_machine_id" | "no_zones" | "scan_running" | "lookups_off" | "no_discs" | "no_devices" | "busy" | "not_attached" | "rules_stale" | "actions_expired" | "folder_taken" | "signature" | "ignored" | "not_read" | "never_read" | "forgotten" | "unknown_family" | "syncing" | "replay_gain_unread" | "log_too_long" | "not_removable" | "not_ejectable" | "disk_unknown" | "attached_again" | "eject_failed" | "no_backup_place" | "backup_place_missing" | "backup_place_inside" | "backup_place_foreign" | "backup_place_unclear" | "backup_running" | "library_settling" | "backup_failed" | (string & {});
 
 /**
  * The params of an event notification: the topic, and what it carries.
@@ -4540,7 +4422,7 @@ export type HistoryRebuildParams = {
   /**
    * Say what would change, and change nothing.
    */
-  dryRun: boolean,
+  dryRun?: boolean,
 };
 
 /**
@@ -6329,7 +6211,7 @@ export type LastfmSyncParams = {
    * Read the whole history again rather than what is new. What is
    * stored already writes nothing.
    */
-  full: boolean,
+  full?: boolean,
 };
 
 /**
@@ -6751,7 +6633,7 @@ export type LinkInviteParams = {
    * satellite resolves at each dial. Left empty, the hub offers its
    * multicast DNS name and the addresses it finds it has.
    */
-  routes: Array<string>,
+  routes?: Array<string>,
   /**
    * The named role to grant the joining satellite. Defaults to `satellite`
    * when neither `role` nor `permissions` is set.
@@ -7094,7 +6976,7 @@ export type LinkTracksParams = {
   /**
    * Track appearances, each answered in its place.
    */
-  trackIds: Array<`track_${string}`>,
+  trackIds?: Array<`track_${string}`>,
   /**
    * A release, whose tracks are answered after them, in disc and track
    * order.
@@ -7330,7 +7212,7 @@ export type LookupParams = {
   /**
    * Ask again about a disc that has a reply already.
    */
-  again: boolean,
+  again?: boolean,
 };
 
 /**
@@ -7515,7 +7397,7 @@ export type OpsConflictsParams = {
   /**
    * Offset into each list (defaults to 0).
    */
-  offset: number,
+  offset?: number,
   /**
    * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
    */
@@ -7626,7 +7508,7 @@ export type OpsRevisionsParams = {
   /**
    * Offset from the newest revision (defaults to 0).
    */
-  offset: number,
+  offset?: number,
   /**
    * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
    */
@@ -7659,7 +7541,7 @@ export type OpsTableParams = {
   /**
    * Row offset (defaults to 0).
    */
-  offset: number,
+  offset?: number,
   /**
    * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
    */
@@ -8668,13 +8550,13 @@ export type PreviewParams = {
    * one. Choices whose values disagree for one field of one file are
    * refused.
    */
-  choices: Array<Choice>,
+  choices?: Array<Choice>,
   /**
    * Or answers, to preview their undo: what it would give back, and
    * which answers resting on them it would undo too. Not with
    * `choices`.
    */
-  undo: Array<`decision_${string}`>,
+  undo?: Array<`decision_${string}`>,
 };
 
 /**
@@ -9244,7 +9126,7 @@ export type QueueWindowParams = {
   /**
    * The first entry, from 0.
    */
-  offset: number,
+  offset?: number,
   /**
    * How many entries, at most 500. The default is 100.
    */
@@ -9308,6 +9190,7 @@ export type RatingSetParams = {
   recordingId: `recording_${string}`,
   /**
    * Its stars, 0 to 100, ten to the half star; `null` takes them away.
+   * It is never left out: a call that forgot it must not clear them.
    */
   rating: number | null,
 };
@@ -12004,3 +11887,134 @@ export type YearSpan = {
    */
   toYear: number,
 };
+
+// The helpers a client runs, on the wire above. They are not the wire.
+
+const MAX_CONTRACT_VERSION = 0xffff_ffff;
+
+function isValidContractVersion(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= MAX_CONTRACT_VERSION;
+}
+
+/** Whether two peers share an overlapping supported contract version range. */
+export function contractsCompatible(
+  aVersion: number,
+  aMin: number,
+  bVersion: number,
+  bMin: number,
+): boolean {
+  return (
+    isValidContractVersion(aVersion) &&
+    isValidContractVersion(aMin) &&
+    isValidContractVersion(bVersion) &&
+    isValidContractVersion(bMin) &&
+    aMin <= aVersion &&
+    bMin <= bVersion &&
+    aVersion >= bMin &&
+    bVersion >= aMin
+  );
+}
+
+/**
+ * Whether this client can call `method` against a server described by `descriptor`.
+ *
+ * For single-player `playback.*` and `queue.*` calls (`playerRouted: true`),
+ * this checks local playback capability (`"playback"`); callers targeting a
+ * remote player via `params.player` gate on `canFeature(descriptor, "players")`.
+ */
+export function can(descriptor: Descriptor, method: MethodName, link = false): boolean {
+  const row = METHODS[method];
+  if (!row) return false;
+  if (row.linkOnly && !link) return false;
+  if (link) {
+    if (descriptor.role === "hub") {
+      if (row.linkAccess !== "satellite_to_hub" && row.linkAccess !== "bidirectional") return false;
+    } else if (descriptor.role === "satellite") {
+      if (row.linkAccess !== "hub_to_satellite" && row.linkAccess !== "bidirectional") return false;
+    } else {
+      return false;
+    }
+  }
+  if (row.requiresHub && descriptor.role !== "hub") return false;
+  const supports = (version: number, minVersion: number, permissions: readonly Permission[]) =>
+    contractsCompatible(CONTRACT_VERSION, MIN_CONTRACT_VERSION, version, minVersion) &&
+    version >= row.since &&
+    row.needs.every((need) => permissions.includes(need));
+  const requiredCapability =
+    link && descriptor.role === "hub" && row.playerRouted ? CAPABILITIES.players : row.requiresCapability;
+  const hasCapability = (capabilities: readonly string[]) =>
+    requiredCapability === null || capabilities.includes(requiredCapability);
+  if (!supports(descriptor.contractVersion, descriptor.minContractVersion, descriptor.permissions)) {
+    return false;
+  }
+  if (descriptor.role !== "satellite") return hasCapability(descriptor.capabilities);
+  if (row.onSatellite === "local") return hasCapability(descriptor.capabilities);
+  if (row.onSatellite === "refused") return false;
+  return (
+    descriptor.hubContractVersion !== undefined &&
+    descriptor.hubMinContractVersion !== undefined &&
+    descriptor.hubPermissions !== undefined &&
+    descriptor.hubCapabilities !== undefined &&
+    supports(descriptor.hubContractVersion, descriptor.hubMinContractVersion, descriptor.hubPermissions) &&
+    hasCapability(descriptor.hubCapabilities)
+  );
+}
+
+/** Whether a server described by `descriptor` (and its hub, when hub-served) supports `capability`. */
+export function canFeature(descriptor: Descriptor, capability: Capability): boolean {
+  const info = CAPABILITY_INFO[capability];
+  if (!info) return false;
+  if (
+    !contractsCompatible(
+      CONTRACT_VERSION,
+      MIN_CONTRACT_VERSION,
+      descriptor.contractVersion,
+      descriptor.minContractVersion,
+    ) ||
+    descriptor.contractVersion < info.since
+  ) {
+    return false;
+  }
+  if (descriptor.role !== "satellite" || !info.forwarded) {
+    return descriptor.capabilities.includes(capability);
+  }
+  return (
+    descriptor.hubContractVersion !== undefined &&
+    descriptor.hubMinContractVersion !== undefined &&
+    descriptor.hubCapabilities !== undefined &&
+    contractsCompatible(
+      CONTRACT_VERSION,
+      MIN_CONTRACT_VERSION,
+      descriptor.hubContractVersion,
+      descriptor.hubMinContractVersion,
+    ) &&
+    descriptor.hubContractVersion >= info.since &&
+    descriptor.hubCapabilities.includes(capability)
+  );
+}
+
+/** Applies a `servers` event for this server, returning an updated descriptor. */
+export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): Descriptor {
+  if (event.server.serverId !== descriptor.serverId || event.server.revision < descriptor.revision) {
+    return descriptor;
+  }
+  const next: Descriptor = {
+    ...descriptor,
+    revision: event.server.revision,
+    name: event.server.name,
+    role: event.server.role,
+    capabilities: [...event.capabilities],
+  };
+  if (event.hubPermissions !== undefined) next.hubPermissions = event.hubPermissions;
+  else delete next.hubPermissions;
+  if (event.hubContractVersion !== undefined) next.hubContractVersion = event.hubContractVersion;
+  else delete next.hubContractVersion;
+  if (event.hubMinContractVersion !== undefined) {
+    next.hubMinContractVersion = event.hubMinContractVersion;
+  } else {
+    delete next.hubMinContractVersion;
+  }
+  if (event.hubCapabilities !== undefined) next.hubCapabilities = event.hubCapabilities;
+  else delete next.hubCapabilities;
+  return next;
+}

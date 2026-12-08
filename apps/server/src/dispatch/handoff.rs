@@ -6,8 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{
-    ErrorCode, HandoffResult, Id, LinkHandoffParams, PlaybackMoveParams, Receipt, ReceiptStatus,
-    RpcError, methods::PlaybackMove,
+    ErrorCode, ErrorReason, HandoffResult, Id, LinkHandoffParams, PlaybackMoveParams, Receipt,
+    ReceiptStatus, RpcError, methods::PlaybackMove,
 };
 use ritornel_engine::{Command, ServerStore};
 use ritornel_playback::{
@@ -107,7 +107,7 @@ impl Moves {
 }
 
 fn is_player_busy(error: &RpcError) -> bool {
-    error.data.details.get("reason").and_then(|v| v.as_str()) == Some("player_busy")
+    error.reason() == Some(ErrorReason::PlayerBusy)
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, RpcError> {

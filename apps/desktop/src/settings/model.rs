@@ -1232,7 +1232,7 @@ mod tests {
     use std::future::ready;
 
     use futures::executor::block_on;
-    use ritornel_contract::RpcError;
+    use ritornel_contract::{ErrorReason, RpcError};
     use serde_json::json;
 
     use super::*;
@@ -1643,7 +1643,7 @@ mod tests {
                 let mut event = None;
                 let no_lib = || {
                     RpcError::new(ErrorCode::Unavailable, "no library")
-                        .with_detail("reason", "no_library")
+                        .with_reason(ErrorReason::NoLibrary)
                 };
                 let ok = |value: Result<Value, serde_json::Error>| {
                     value.map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))

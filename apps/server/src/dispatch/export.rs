@@ -4,7 +4,9 @@
 
 use std::path::Path;
 
-use ritornel_contract::{ErrorCode, HistoryExportParams, HistoryExported, Receipt, RpcError};
+use ritornel_contract::{
+    ErrorCode, ErrorReason, HistoryExportParams, HistoryExported, Receipt, RpcError,
+};
 use ritornel_engine::EXPORT_VERSION;
 use tracing::{info, warn};
 
@@ -39,7 +41,7 @@ impl Core {
                 format!("{} is inside the data directory", folder.display()),
             )
             .with_detail("field", "folder")
-            .with_detail("reason", "export_folder_inside"));
+            .with_reason(ErrorReason::ExportFolderInside));
         }
         // It is never made: a folder on a disk that is not connected
         // would be made on another.
@@ -48,13 +50,13 @@ impl Core {
                 ErrorCode::Unavailable,
                 format!("{} is not a folder that is there", folder.display()),
             )
-            .with_detail("reason", "export_folder_missing"));
+            .with_reason(ErrorReason::ExportFolderMissing));
         }
         let at_ms = self.clock.now_ms();
         Self::library(stores, |library| {
             let unwritten = |error: String| {
                 warn!(%error, "an export failed");
-                RpcError::new(ErrorCode::Unavailable, error).with_detail("reason", "export_failed")
+                RpcError::new(ErrorCode::Unavailable, error).with_reason(ErrorReason::ExportFailed)
             };
             let (name, partial) =
                 reserve_named(folder, &format!("ritornel-record-{}", stamp(at_ms)))

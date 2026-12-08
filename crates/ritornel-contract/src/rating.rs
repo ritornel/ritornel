@@ -20,6 +20,9 @@ pub struct RatingSetParams {
     /// The recording.
     pub recording_id: RecordingId,
     /// Its stars, 0 to 100, ten to the half star; `null` takes them away.
+    /// It is never left out: a call that forgot it must not clear them.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[cfg_attr(test, schemars(required, extend("type" = ["integer", "null"])))]
     pub rating: Option<u32>,
 }
 
@@ -54,5 +57,13 @@ mod tests {
         let params: RatingSetParams = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(params.rating, None);
         assert_eq!(serde_json::to_value(params).unwrap(), wire);
+        let mut stars = wire.clone();
+        stars["rating"] = json!(40);
+        let params: RatingSetParams = serde_json::from_value(stars).unwrap();
+        assert_eq!(params.rating, Some(40));
+        // A call that forgot the stars never takes them away.
+        let mut forgot = wire;
+        forgot.as_object_mut().unwrap().remove("rating");
+        assert!(serde_json::from_value::<RatingSetParams>(forgot).is_err());
     }
 }

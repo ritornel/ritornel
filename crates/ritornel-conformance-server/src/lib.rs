@@ -41,12 +41,12 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use ritornel_client::{Client, Credential};
 use ritornel_contract::{
-    CONTRACT_VERSION, ClientKind, ContractRange, EVENT_METHOD, ErrorCode, Event, Frame,
-    HelloParams, IMAGE_SIZES, Id, InviteLink, LibraryStats, Limits, LinkGranted, LinkPingParams,
-    LinkPinged, LinkRequest, ListSupport, MIN_CONTRACT_VERSION, NONCE_PARAM, PublicDescriptor,
-    RpcError, SecretString, ServerInfo, ServerRole, ServersEvent, Subscriptions, TokenRole, Topic,
-    TopicsParams, capability, descriptor_proof, hex, legacy_contract_version, link_request_proof,
-    route,
+    CONTRACT_VERSION, ClientKind, ContractRange, EVENT_METHOD, ErrorCode, ErrorReason, Event,
+    Frame, HelloParams, IMAGE_SIZES, Id, InviteLink, LibraryStats, Limits, LinkGranted,
+    LinkPingParams, LinkPinged, LinkRequest, ListSupport, MIN_CONTRACT_VERSION, NONCE_PARAM,
+    PublicDescriptor, RpcError, SecretString, ServerInfo, ServerRole, ServersEvent, Subscriptions,
+    TokenRole, Topic, TopicsParams, capability, descriptor_proof, hex, legacy_contract_version,
+    link_request_proof, route,
 };
 use ritornel_server::test_support::{dial_hub, hub_tls};
 use ritornel_store::{Signer, verify_signature};
@@ -811,7 +811,7 @@ async fn dispatch_rpc(
 ) -> Result<Value, RpcError> {
     if !*greeted && method != "server.hello" {
         return Err(RpcError::new(ErrorCode::Invalid, "say server.hello first")
-            .with_detail("reason", "hello_required"));
+            .with_reason(ErrorReason::HelloRequired));
     }
     let raw = params.unwrap_or_else(|| json!({}));
     match method {

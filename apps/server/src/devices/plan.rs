@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ritornel_contract::ErrorReason;
 use ritornel_contract::transcode as wire;
 use ritornel_contract::{
     DeviceActivity, DeviceAmount, DeviceAttentionCode, DeviceAttentionLevel, DeviceAttentionReason,
@@ -77,8 +78,8 @@ impl Planned {
 /// Why there is no plan.
 #[derive(Debug)]
 pub(crate) enum NoPlan {
-    /// What is not known yet, as a word.
-    NotYet(&'static str),
+    /// What is not known yet.
+    NotYet(ErrorReason),
     /// A source or a format that cannot be.
     Wrong(String),
     /// The engine failed.
@@ -88,7 +89,7 @@ pub(crate) enum NoPlan {
 impl std::fmt::Display for NoPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotYet(why) => f.write_str(why),
+            Self::NotYet(why) => why.fmt(f),
             Self::Wrong(why) => f.write_str(why),
             Self::Engine(error) => error.fmt(f),
         }
@@ -211,7 +212,7 @@ fn inputs(
     format: Option<DeviceFormat>,
 ) -> Result<SyncInputs, NoPlan> {
     if description.metadata_mode != MetadataMode::OutOfBand && library.replay_gain_unread()? > 0 {
-        return Err(NoPlan::NotYet("replay_gain_unread"));
+        return Err(NoPlan::NotYet(ErrorReason::ReplayGainUnread));
     }
     let transcodes = core.transcodes();
     let known = lazy_known(server, &transcodes);
@@ -260,7 +261,7 @@ fn basis(
             basis: DeviceBasis::Live,
         });
     }
-    let storage = storage_seen(target).ok_or(NoPlan::NotYet("never_read"))?;
+    let storage = storage_seen(target).ok_or(NoPlan::NotYet(ErrorReason::NeverRead))?;
     let others = library.sync_unmanaged_objects(target.id, key_kind)?;
     Ok(Basis {
         seen: Seen::as_recorded(baselines, others),
@@ -368,7 +369,7 @@ fn live_read(device: &Device) -> Result<Option<Arc<ReadNow>>, NoPlan> {
             .read
             .clone()
             .map(Some)
-            .ok_or(NoPlan::NotYet("not_read"));
+            .ok_or(NoPlan::NotYet(ErrorReason::NotRead));
     }
     Ok(None)
 }
@@ -385,8 +386,9 @@ fn compute(
     let read = live_read(device)?;
     let target = library
         .sync_target(device.id)?
-        .ok_or(NoPlan::NotYet("forgotten"))?;
-    let description = known_description(core, &target).ok_or(NoPlan::NotYet("unknown_family"))?;
+        .ok_or(NoPlan::NotYet(ErrorReason::Forgotten))?;
+    let description =
+        known_description(core, &target).ok_or(NoPlan::NotYet(ErrorReason::UnknownFamily))?;
     let inputs = inputs(core, server, library, &target, &description, None)?;
     let basis = basis(
         library,
@@ -497,7 +499,7 @@ pub(crate) fn make_plan(
 ) -> Result<Planned, NoPlan> {
     let _planning = super::lock(&device.planning);
     if device.state().run.is_some() || library.has_open_sync_run(device.id)? {
-        return Err(NoPlan::NotYet("syncing"));
+        return Err(NoPlan::NotYet(ErrorReason::Syncing));
     }
     device.state().unplanned = false;
     let choice_generation = server.sync_choice_generation(device.id);
@@ -615,11 +617,13 @@ pub(crate) fn replan(
     device: &Device,
 ) -> Result<Planned, NoPlan> {
     let planned = make_plan(core, server, library, device);
-    if matches!(planned, Err(NoPlan::NotYet("syncing"))) {
+    if matches!(planned, Err(NoPlan::NotYet(ErrorReason::Syncing))) {
         return planned;
     }
     let trouble = match &planned {
-        Err(NoPlan::NotYet("replay_gain_unread")) => Some(DeviceAttentionCode::ReplayGainUnread),
+        Err(NoPlan::NotYet(ErrorReason::ReplayGainUnread)) => {
+            Some(DeviceAttentionCode::ReplayGainUnread)
+        }
         Err(NoPlan::Wrong(_)) => Some(DeviceAttentionCode::BadRule),
         _ => None,
     };
@@ -689,7 +693,7 @@ pub(super) fn library_changed(core: &Arc<Core>) {
         }
         let _ = core.with_library(|server, library| {
             if let Err(failed) = replan(core, server, library, &device)
-                && !matches!(failed, NoPlan::NotYet("not_read"))
+                && !matches!(failed, NoPlan::NotYet(ErrorReason::NotRead))
             {
                 log_failed(device.id, "a sync could not be planned again", &failed);
             }
@@ -745,8 +749,9 @@ pub(crate) fn format_offers(
     };
     let target = library
         .sync_target(device.id)?
-        .ok_or(NoPlan::NotYet("forgotten"))?;
-    let description = known_description(core, &target).ok_or(NoPlan::NotYet("unknown_family"))?;
+        .ok_or(NoPlan::NotYet(ErrorReason::Forgotten))?;
+    let description =
+        known_description(core, &target).ok_or(NoPlan::NotYet(ErrorReason::UnknownFamily))?;
     let transcodes = core.transcodes();
     let mut candidates = Vec::new();
     for format in offered(&description.plays) {
@@ -773,7 +778,7 @@ pub(crate) fn format_offers(
         return Ok(Vec::new());
     }
     if description.metadata_mode != MetadataMode::OutOfBand && library.replay_gain_unread()? > 0 {
-        return Err(NoPlan::NotYet("replay_gain_unread"));
+        return Err(NoPlan::NotYet(ErrorReason::ReplayGainUnread));
     }
     let snapshot =
         library.sync_snapshot(target.id, core.server_id(), &roots(server)?, &description)?;

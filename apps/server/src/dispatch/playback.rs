@@ -15,15 +15,15 @@ use ritornel_contract::methods::{
     PlaybackSkip, PlaybackStop, PlayerLoadTracks, QueueEdit, TracksList, TracksLocate,
 };
 use ritornel_contract::{
-    ContextKind, CopyInUse, ErrorCode, Filter, Id, LinkPlayerEvent, ListParams, LoadTracksAction,
-    Located, OutputInfo, OutputMode, OutputProblem, Page, PlayContext, PlaySource, PlaybackChanged,
-    PlaybackCommandParams, PlaybackEvent, PlaybackJumpParams, PlaybackPlayParams,
-    PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus,
-    PlayerLoadTracksParams, ProgressEvent, QueryCollection, QueueAddParams, QueueClearParams,
-    QueueEditParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder, QueuePlace,
-    QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, Repeat, RpcError, SkipDirection,
-    SongRow, SortKey, Source, SourceItems, SourcesItemsParams, TrackId, TrackLocateTarget,
-    TrackSummary, TracksLocateParams,
+    ContextKind, CopyInUse, ErrorCode, ErrorReason, Filter, Id, LinkPlayerEvent, ListParams,
+    LoadTracksAction, Located, OutputInfo, OutputMode, OutputProblem, Page, PlayContext,
+    PlaySource, PlaybackChanged, PlaybackCommandParams, PlaybackEvent, PlaybackJumpParams,
+    PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState,
+    PlaybackStatus, PlayerLoadTracksParams, ProgressEvent, QueryCollection, QueueAddParams,
+    QueueClearParams, QueueEditParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder,
+    QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, Repeat, RpcError,
+    SkipDirection, SongRow, SortKey, Source, SourceItems, SourcesItemsParams, TrackId,
+    TrackLocateTarget, TrackSummary, TracksLocateParams,
 };
 use ritornel_engine::{Command, Fingerprint, LibraryStore, MAX_PAGE_ROWS, ServerStore, unsigned};
 use ritornel_playback::{
@@ -56,10 +56,6 @@ fn local_catalog<'a>(
 
 /// The most tracks a query read from the hub to be played may have.
 pub(super) const MAX_QUERY_FROM_HUB: usize = 20_000;
-
-/// Explicit `Unavailable` detail reason returned when `query_from_hub` cannot
-/// reach an open direct session (e.g. closed concurrently, or a hub link fallback).
-pub(super) const PLAYBACK_QUERY_SESSION_CLOSED_REASON: &str = "query_session_closed";
 
 /// The most queue entries one `queue.window` returns.
 const MAX_WINDOW: u32 = 500;
@@ -163,7 +159,7 @@ pub(super) fn no_player() -> RpcError {
         ErrorCode::Unsupported,
         "this server has no audio output, so it has no player",
     )
-    .with_detail("reason", "no_player")
+    .with_reason(ErrorReason::NoPlayer)
 }
 
 /// A track as the contract shows it.
@@ -993,7 +989,7 @@ impl Core {
                 ErrorCode::Unavailable,
                 "the playback query session is closed",
             )
-            .with_detail("reason", PLAYBACK_QUERY_SESSION_CLOSED_REASON)
+            .with_reason(ErrorReason::QuerySessionClosed)
         })?;
         let check_lib =
             sort == Some(SortKey::Plays) || filter.is_some_and(Filter::reads_mutable_state);
@@ -1774,7 +1770,7 @@ impl Core {
             Self::answered_before::<PlaybackSet>(handles, params.command_id.into(), params)?;
         answer.map(Some).ok_or_else(|| {
             RpcError::new(ErrorCode::Invalid, "this player has fixed volume output")
-                .with_detail("reason", "fixed_volume")
+                .with_reason(ErrorReason::FixedVolume)
         })
     }
 

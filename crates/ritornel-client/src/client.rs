@@ -11,6 +11,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use crate::Stream;
+use ritornel_contract::ErrorReason;
 use ritornel_contract::methods::{
     EventsSubscribe, EventsUnsubscribe, Method, ServerHello, TracksList,
 };
@@ -164,7 +165,7 @@ impl PeerRequests {
                     ritornel_contract::ErrorCode::Unavailable,
                     "the player is busy",
                 )
-                .with_detail("reason", "player_busy");
+                .with_reason(ErrorReason::PlayerBusy);
                 let reply = Response {
                     id: Some(request.id),
                     outcome: Err(error),

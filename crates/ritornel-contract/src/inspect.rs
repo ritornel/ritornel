@@ -233,6 +233,7 @@ pub struct OpsTableParams {
     pub table: String,
     /// Row offset (defaults to 0).
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<u64>"))]
     pub offset: u64,
     /// Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -871,6 +872,7 @@ pub struct PlayProvenance {
 pub struct OpsConflictsParams {
     /// Offset into each list (defaults to 0).
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<u64>"))]
     pub offset: u64,
     /// Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -950,6 +952,7 @@ pub struct ConflictsReport {
 pub struct OpsRevisionsParams {
     /// Offset from the newest revision (defaults to 0).
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<u64>"))]
     pub offset: u64,
     /// Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
     #[serde(default, skip_serializing_if = "Option::is_none")]

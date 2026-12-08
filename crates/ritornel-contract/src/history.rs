@@ -255,6 +255,7 @@ pub struct HistoryRebuildParams {
     pub command_id: CommandId,
     /// Say what would change, and change nothing.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub dry_run: bool,
 }
 

@@ -349,6 +349,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::ErrorReason;
 
     fn value(frame: &Frame) -> Value {
         serde_json::from_str(&frame.encode()).unwrap()
@@ -457,6 +458,43 @@ mod tests {
                 json!({ "code": number, "message": "later", "data": data })
             );
         }
+    }
+
+    #[test]
+    fn an_error_frame_carries_a_reason_as_a_string_it_may_not_know() {
+        let frame = |details: Value| {
+            let data = json!({ "code": "invalid", "retryable": false, "details": details });
+            let error = json!({ "code": -32602, "message": "no", "data": data });
+            Frame::decode(&json!({ "jsonrpc": "2.0", "id": 1, "error": error }).to_string())
+        };
+        let refused = |frame: Result<Frame, Malformed>| match frame {
+            Ok(Frame::Response(Response {
+                outcome: Err(error),
+                ..
+            })) => error,
+            other => panic!("{other:?}"),
+        };
+        // A reason from a newer server is read, and written on unchanged.
+        let later = refused(frame(json!({ "reason": "quota_spent" })));
+        assert_eq!(later.reason(), Some(ErrorReason::Unrecognized));
+        let relayed = value(&Frame::Response(Response {
+            id: None,
+            outcome: Err(later),
+        }));
+        assert_eq!(
+            relayed["error"]["data"]["details"],
+            json!({ "reason": "quota_spent" })
+        );
+        // A reason that is not a string is no error of this contract.
+        assert!(frame(json!({ "reason": 3 })).is_err());
+        // A reason this side cannot name is never written.
+        let unnamed =
+            RpcError::new(ErrorCode::Invalid, "no").with_reason(ErrorReason::Unrecognized);
+        let written = value(&Frame::Response(Response {
+            id: None,
+            outcome: Err(unnamed),
+        }));
+        assert_eq!(written["error"]["data"]["details"], json!({}));
     }
 
     #[test]

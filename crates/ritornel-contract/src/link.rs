@@ -31,6 +31,7 @@ pub struct LinkInviteParams {
     /// satellite resolves at each dial. Left empty, the hub offers its
     /// multicast DNS name and the addresses it finds it has.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<String>>"))]
     pub routes: Vec<String>,
     /// The named role to grant the joining satellite. Defaults to `satellite`
     /// when neither `role` nor `permissions` is set.
@@ -263,6 +264,7 @@ pub struct SatelliteStatus {
 pub struct LinkTracksParams {
     /// Track appearances, each answered in its place.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<TrackId>>"))]
     pub track_ids: Vec<TrackId>,
     /// A release, whose tracks are answered after them, in disc and track
     /// order.

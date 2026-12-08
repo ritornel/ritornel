@@ -119,6 +119,7 @@ pub struct LookupParams {
     pub root: Option<String>,
     /// Ask again about a disc that has a reply already.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub again: bool,
 }
 
@@ -415,11 +416,13 @@ pub struct PreviewParams {
     /// one. Choices whose values disagree for one field of one file are
     /// refused.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<Choice>>"))]
     pub choices: Vec<Choice>,
     /// Or answers, to preview their undo: what it would give back, and
     /// which answers resting on them it would undo too. Not with
     /// `choices`.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<DecisionId>>"))]
     pub undo: Vec<DecisionId>,
 }
 
@@ -557,6 +560,7 @@ pub struct DeclineParams {
     /// Ask no more about these files, by any proposal of this one's kind
     /// (and, for an album, its editions), in place of naming a candidate.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub stop_asking: bool,
 }
 

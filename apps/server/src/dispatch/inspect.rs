@@ -7,7 +7,7 @@ use std::path::Path;
 
 use ritornel_contract::{
     ActiveOutputRuntime, CONTRACT_VERSION, ConflictsReport, DEFAULT_LOG_LIMIT, DbInspection,
-    EntityProvenance, ErrorCode, LibraryRevisionsPage, LinkRuntime, MAX_LOG_LIMIT,
+    EntityProvenance, ErrorCode, ErrorReason, LibraryRevisionsPage, LinkRuntime, MAX_LOG_LIMIT,
     OpsConflictsParams, OpsDb, OpsEntityParams, OpsLogs, OpsLogsParams, OpsPlayParams,
     OpsRevisionsParams, OpsTableParams, OutboxDepths, OutputProblem, PlayProvenance, QueueDepths,
     RpcError, RuntimeSnapshot, StorageStatus, TablePage,
@@ -113,7 +113,7 @@ fn map_inspect_error(error: InspectTableError) -> RpcError {
 
 fn no_library() -> RpcError {
     RpcError::new(ErrorCode::Invalid, "this server holds no library")
-        .with_detail("reason", "no_library")
+        .with_reason(ErrorReason::NoLibrary)
 }
 
 impl Core {
@@ -185,7 +185,7 @@ impl Core {
                             ErrorCode::Unsupported,
                             "the library database lives on the hub",
                         )
-                        .with_detail("reason", "on_the_hub"));
+                        .with_reason(ErrorReason::OnTheHub));
                     }
                     return Err(no_library());
                 };

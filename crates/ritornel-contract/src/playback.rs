@@ -660,6 +660,7 @@ pub struct QueueWindowParams {
     pub player_id: Option<PlayerId>,
     /// The first entry, from 0.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<u32>"))]
     pub offset: u32,
     /// How many entries, at most 500. The default is 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]

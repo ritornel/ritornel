@@ -25,12 +25,12 @@ use ritornel_contract::methods::{
     QueueWindow,
 };
 use ritornel_contract::{
-    AlbumGetParams, AlbumRef, ContextKind, ErrorCode, FILTER_VERSION, Filter, Id, PlayContext,
-    PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackJumpParams, PlaybackPlayParams,
-    PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState, PlaybackStatus,
-    Predicate, ProgressEvent, QueryCollection, QueueAddParams, QueueEditParams, QueueEntry,
-    QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindowParams, RatingSetParams,
-    Repeat, SetMediaTargetParams, SkipDirection, SortKey, Topic, TrackSummary,
+    AlbumGetParams, AlbumRef, ContextKind, ErrorCode, ErrorReason, FILTER_VERSION, Filter, Id,
+    PlayContext, PlaySource, PlaybackCommandParams, PlaybackGetParams, PlaybackJumpParams,
+    PlaybackPlayParams, PlaybackSeekParams, PlaybackSetParams, PlaybackSkipParams, PlaybackState,
+    PlaybackStatus, Predicate, ProgressEvent, QueryCollection, QueueAddParams, QueueEditParams,
+    QueueEntry, QueueMoveParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindowParams,
+    RatingSetParams, Repeat, SetMediaTargetParams, SkipDirection, SortKey, Topic, TrackSummary,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -185,10 +185,10 @@ fn said(error: &Error) -> Option<(Mark, &'static str)> {
     let failed = |words| (Mark::here(Status::Fail), words);
     Some(match error {
         // Another place's trouble is said briefly: the bar names the place.
-        Error::Call(rpc) if reason(rpc) == Some("player_unreachable") => {
+        Error::Call(rpc) if rpc.reason() == Some(ErrorReason::PlayerUnreachable) => {
             (Mark::away(Status::Need), "Out of reach right now")
         }
-        Error::Call(rpc) if reason(rpc) == Some("player_busy") => {
+        Error::Call(rpc) if rpc.reason() == Some(ErrorReason::PlayerBusy) => {
             (Mark::here(Status::Need), "Busy. Try again in a moment")
         }
         Error::Call(rpc) => failed(match rpc.data.code {
@@ -201,14 +201,6 @@ fn said(error: &Error) -> Option<(Mark, &'static str)> {
         Error::Transport(_) => failed("Not connected to the server"),
         _ => failed("That did not work"),
     })
-}
-
-/// The `reason` an error gives, if any.
-pub(crate) fn reason(rpc: &ritornel_contract::RpcError) -> Option<&str> {
-    rpc.data
-        .details
-        .get("reason")
-        .and_then(serde_json::Value::as_str)
 }
 
 /// How long a volume set here is shown over the place's own reports of

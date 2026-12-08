@@ -718,7 +718,7 @@ fn id_prefixes<'a>(node: &'a Value, prefixes: &mut BTreeSet<&'a str>) {
     }
 }
 
-fn generate(doc: &Value) -> String {
+pub(super) fn generate(doc: &Value) -> String {
     let mut out = include_str!("../swift-support.swift").replace("\r\n", "\n");
     constants(doc, &mut out);
     let mut prefixes = BTreeSet::new();

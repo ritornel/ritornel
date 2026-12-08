@@ -27,10 +27,10 @@ use ritornel_contract::{
     DeviceFormatOffer, DeviceGroupBy, DeviceIcon, DeviceKind, DeviceMusicParams, DeviceMusicRow,
     DeviceMusicTrackRow, DeviceOutcome, DevicePageParams, DeviceParams, DevicePlay, DevicePurpose,
     DeviceResolution, DeviceRow, DeviceSettings, DeviceSetup, DeviceSpace, DeviceSyncParams,
-    DeviceTrackRow, DeviceUnmanagedFile, DevicesEvent, ErrorCode, Event, Id, JobCancelParams,
-    ListKind, ListParams, NoParams, Patch, Predicate, ResolveDeviceParams, SetDeviceParams,
-    SyncActionKind, SyncActionState, SyncActionsParams, SyncPlan, SyncRule, SyncRuleSpec, SyncRun,
-    SyncRunState, SyncStepName, SyncStepState, Topic,
+    DeviceTrackRow, DeviceUnmanagedFile, DevicesEvent, ErrorCode, ErrorReason, Event, Id,
+    JobCancelParams, ListKind, ListParams, NoParams, Patch, Predicate, ResolveDeviceParams,
+    SetDeviceParams, SyncActionKind, SyncActionState, SyncActionsParams, SyncPlan, SyncRule,
+    SyncRuleSpec, SyncRun, SyncRunState, SyncStepName, SyncStepState, Topic,
 };
 
 use super::words;
@@ -1679,7 +1679,7 @@ impl Devices {
             }
             // A later run's rows took the place of this one's, or it has
             // none yet.
-            Ok(Err(error)) if words::refused_for(&error) == Some("actions_expired") => {
+            Ok(Err(error)) if words::refused_for(&error) == Some(ErrorReason::ActionsExpired) => {
                 open.rows.problem = None;
                 if matches!(open.shown, Shown::State(_)) {
                     open.shown = Shown::All;

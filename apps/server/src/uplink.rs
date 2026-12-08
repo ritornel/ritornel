@@ -21,6 +21,7 @@
 //! checks that the server there proves it holds the hub's pinned key
 //! before it presents its link session.
 
+use ritornel_contract::ErrorReason;
 use ritornel_contract::PlayerId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -438,7 +439,7 @@ impl Uplink {
                 self.link.hub_name
             ),
         )
-        .with_detail("reason", "hub_unreachable")
+        .with_reason(ErrorReason::HubUnreachable)
         .with_detail("hub", self.link.hub_name.clone());
         if let Some(since) = reach.since_ms {
             error = error.with_detail("sinceAtMs", since);

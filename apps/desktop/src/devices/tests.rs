@@ -25,10 +25,10 @@ use ritornel_contract::{
     DeviceFormat, DeviceFormatOffer, DeviceGroupBy, DeviceHiRes, DeviceKind, DeviceLogClock,
     DeviceLossyTarget, DeviceMusicTrackRow, DeviceNotSent, DeviceProbeNote, DeviceProblem,
     DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRow, DeviceSetup, DeviceTrackRow,
-    DeviceUnit, DeviceWhenFull, DevicesEvent, ErrorCode, Event, Filter, Frame, Id, ListKind, Patch,
-    Predicate, Query, RecordType, Request, Response, RpcError, ServerRole, Sort, SortKey,
-    SyncActionErrorCode, SyncActionKind, SyncActionReason, SyncActionState, SyncRule, SyncRuleSpec,
-    SyncRun, SyncRunError, SyncRunErrorCode, SyncRunState,
+    DeviceUnit, DeviceWhenFull, DevicesEvent, ErrorCode, ErrorReason, Event, Filter, Frame, Id,
+    ListKind, Patch, Predicate, Query, RecordType, Request, Response, RpcError, ServerRole, Sort,
+    SortKey, SyncActionErrorCode, SyncActionKind, SyncActionReason, SyncActionState, SyncRule,
+    SyncRuleSpec, SyncRun, SyncRunError, SyncRunErrorCode, SyncRunState,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -4093,19 +4093,19 @@ fn every_typed_code_in_the_contract_has_distinct_plain_text() {
 
     // Every refusal word has user-facing copy.
     for refusal in [
-        "busy",
-        "not_attached",
-        "not_read",
-        "ignored",
-        "folder_taken",
-        "log_too_long",
-        "signature",
-        "rules_stale",
-        "actions_expired",
-        "replay_gain_unread",
-        "hub_unreachable",
-        "no_devices",
-        "not_built",
+        ErrorReason::Busy,
+        ErrorReason::NotAttached,
+        ErrorReason::NotRead,
+        ErrorReason::Ignored,
+        ErrorReason::FolderTaken,
+        ErrorReason::LogTooLong,
+        ErrorReason::Signature,
+        ErrorReason::RulesStale,
+        ErrorReason::ActionsExpired,
+        ErrorReason::ReplayGainUnread,
+        ErrorReason::HubUnreachable,
+        ErrorReason::NoDevices,
+        ErrorReason::NotBuilt,
     ] {
         assert!(words::refused(refusal).is_some(), "{refusal}");
     }

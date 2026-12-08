@@ -127,8 +127,8 @@ mod enabled {
         LastfmSetScrobbling, LastfmSignInFinish, LastfmSignOut, LastfmSync, Method,
     };
     use ritornel_contract::{
-        DeliveryCount, DoubtfulTrack, ErrorCode, ImportSchedule, LastImport, NearlyMatched,
-        Receipt, ReceiptStatus,
+        DeliveryCount, DoubtfulTrack, ErrorCode, ErrorReason, ImportSchedule, LastImport,
+        NearlyMatched, Receipt, ReceiptStatus,
     };
     use ritornel_engine::{Command, LibraryStore, NewJob, ServiceSession, SettingChange, unsigned};
 
@@ -157,12 +157,12 @@ mod enabled {
             ErrorCode::Unavailable,
             "not signed in to Last.fm: sign in with `ritornelctl lastfm signin`",
         )
-        .with_detail("reason", "not_signed_in")
+        .with_reason(ErrorReason::NotSignedIn)
     }
 
     fn no_machine_id(error: &ritornel_engine::Error) -> RpcError {
         RpcError::new(ErrorCode::Unavailable, error.to_string())
-            .with_detail("reason", "no_machine_id")
+            .with_reason(ErrorReason::NoMachineId)
     }
 
     /// Whether the listener has a zone for any date, which a sync needs.
@@ -648,7 +648,7 @@ mod enabled {
                     "say where you were first, so that each imported play falls on the right \
                      day: `ritornelctl history zone add <zone>`",
                 )
-                .with_detail("reason", "no_zones"));
+                .with_reason(ErrorReason::NoZones));
             }
             let (started, _) = self.start_sync(stores, &session, caller.client(), params)?;
             Ok(LastfmSyncStarted {

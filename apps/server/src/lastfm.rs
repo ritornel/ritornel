@@ -275,7 +275,7 @@ mod enabled {
     use std::time::{Duration, Instant};
 
     use ritornel_contract::methods::{LastfmSignInFinish, Method};
-    use ritornel_contract::{ErrorCode, Id, RpcError, SyncSummary};
+    use ritornel_contract::{ErrorCode, ErrorReason, Id, RpcError, SyncSummary};
     use ritornel_engine::{
         Due, Job, JobCancel, JobState, JobStop, LibraryStore, Observations, Progress, ServerStore,
         ServiceKey, ServiceSession, Settled,
@@ -1002,7 +1002,7 @@ mod enabled {
                         ritornel_lastfm::CREDENTIALS_FILE
                     )
                 });
-                unavailable(&reason).with_detail("reason", "no_credentials")
+                unavailable(&reason).with_reason(ErrorReason::NoCredentials)
             })
         }
 

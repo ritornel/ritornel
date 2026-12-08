@@ -10,12 +10,13 @@ use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{LinkManage, LinkObservation, LinkRenew, Method};
 use ritornel_contract::{
-    CONTRACT_VERSION, ContractRange, ErrorCode, HubCopy, HubOnly, HubStatus, Id, InviteLink,
-    LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams, LinkManageParams,
-    LinkManaged, LinkObservationParams, LinkObserved, LinkPingParams, LinkPinged, LinkRenewParams,
-    LinkRenewed, LinkRequest, LinkStatus, LinkTracks, LinkTracksParams, MAX_CLIENT_TEXT,
-    MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken, Receipt, RpcError, SatelliteStatus,
-    SecretString, SecretUrl, ServerRole, hex, link_renew_proof, link_request_proof,
+    CONTRACT_VERSION, ContractRange, ErrorCode, ErrorReason, HubCopy, HubOnly, HubStatus, Id,
+    InviteLink, LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams,
+    LinkManageParams, LinkManaged, LinkObservationParams, LinkObserved, LinkPingParams, LinkPinged,
+    LinkRenewParams, LinkRenewed, LinkRequest, LinkStatus, LinkTracks, LinkTracksParams,
+    MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken, Receipt, RpcError,
+    SatelliteStatus, SecretString, SecretUrl, ServerRole, hex, link_renew_proof,
+    link_request_proof,
 };
 use ritornel_engine::{
     Clock, Command, Fingerprint, HubLink, Ingested, LISTEN_RECORD_VERSION, ListenRecord,
@@ -121,7 +122,7 @@ fn internal(error: impl std::fmt::Display) -> RpcError {
 const NOT_A_HUB_MESSAGE: &str = "this server is not a library's hub";
 
 fn not_a_hub() -> RpcError {
-    RpcError::new(ErrorCode::Invalid, NOT_A_HUB_MESSAGE).with_detail("reason", "not_a_hub")
+    RpcError::new(ErrorCode::Invalid, NOT_A_HUB_MESSAGE).with_reason(ErrorReason::NotAHub)
 }
 
 fn stamps_plausible(stamps: SendStamps) -> bool {
@@ -132,43 +133,35 @@ fn stamps_plausible(stamps: SendStamps) -> bool {
 
 /// Whether a `link.observation` error from the hub means this specific listen record
 /// is permanently unacceptable and retrying it will never succeed. Session or
-/// permission errors (`Forbidden`, `Unsupported`, `NotFound`), hub-role errors
-/// (`not_a_hub`), and regenerated send-stamp errors remain transient so
-/// re-linking or restoring the hub delivers queued listens.
+/// permission errors (`Forbidden`, `Unsupported`, `NotFound`), and `invalid`
+/// with any reason but `malformed_record` (`not_a_hub`, regenerated send
+/// stamps, or one from a newer hub), remain transient so re-linking or
+/// restoring the hub delivers queued listens.
 fn is_permanent_listen_rejection(error: &RpcError, stamps: SendStamps) -> bool {
     match error.kind() {
         ErrorCode::IdempotencyMismatch => true,
-        ErrorCode::Invalid => {
-            let reason = error
-                .data
-                .details
-                .get("reason")
-                .and_then(|value| value.as_str());
-            if matches!(
-                reason,
-                Some("not_a_hub" | "bad_send_stamps" | "hello_required")
-            ) {
-                return false;
-            }
-            if error.message == NOT_A_HUB_MESSAGE {
-                return false;
-            }
+        ErrorCode::Invalid => match error.reason() {
+            Some(ErrorReason::MalformedRecord) => true,
+            Some(_) => false,
             // Older hubs on the same contract version return an untagged
             // `Invalid` for both implausible listen records and implausible
-            // send timestamps. When the outgoing send stamps were out of range,
-            // keep the listen retriable because stamps are regenerated on retry.
-            if reason.is_none() && !stamps_plausible(stamps) {
-                return false;
-            }
-            true
-        }
+            // send timestamps. When the outgoing send stamps were out of
+            // range, keep the listen retriable because stamps are regenerated
+            // on retry.
+            None => error.message != NOT_A_HUB_MESSAGE && stamps_plausible(stamps),
+        },
         _ => false,
     }
 }
 
+/// A listen no hub of this contract will take, however often it is sent.
+fn malformed(why: impl Into<String>) -> RpcError {
+    RpcError::new(ErrorCode::Invalid, why).with_reason(ErrorReason::MalformedRecord)
+}
+
 fn not_linked() -> RpcError {
     RpcError::new(ErrorCode::Conflict, "this server is linked to no hub")
-        .with_detail("reason", "not_linked")
+        .with_reason(ErrorReason::NotLinked)
 }
 
 fn link_changed() -> RpcError {
@@ -180,17 +173,6 @@ fn link_changed() -> RpcError {
 
 fn revoked() -> RpcError {
     RpcError::new(ErrorCode::Forbidden, "this link session has been revoked")
-}
-
-/// Why an attempt to renew a link is refused when it was answered before.
-const ATTEMPT_USED: &str = "attempt_used";
-
-fn reason(error: &RpcError) -> Option<&str> {
-    error
-        .data
-        .details
-        .get("reason")
-        .and_then(|value| value.as_str())
 }
 
 /// Revokes the link sessions `unfinished` in `server`, and leaves in it those
@@ -350,7 +332,7 @@ impl Core {
                 "this server listens on loopback only, so no other machine can reach it: start \
                  it with --listen private:<port>",
             )
-            .with_detail("reason", "loopback_only"));
+            .with_reason(ErrorReason::LoopbackOnly));
         }
         let grant = match (&params.role, &params.permissions) {
             (None, None) => {
@@ -615,7 +597,7 @@ impl Core {
                     "that link names this server's hub with another key than the one it was \
                      linked with: if the hub is right, unlink this server first",
                 )
-                .with_detail("reason", "another_key"));
+                .with_reason(ErrorReason::AnotherKey));
             }
             Some(_) => {
                 return Err(RpcError::new(
@@ -623,7 +605,7 @@ impl Core {
                     "this server is linked to another hub: unlink it first, with `ritornelctl \
                      link unlink`",
                 )
-                .with_detail("reason", "another_hub"));
+                .with_reason(ErrorReason::AnotherHub));
             }
             None => {
                 return Err(RpcError::new(
@@ -653,7 +635,7 @@ impl Core {
                 })
             })
             .map_err(|why| {
-                RpcError::new(ErrorCode::Unavailable, why).with_detail("reason", "hub_unreachable")
+                RpcError::new(ErrorCode::Unavailable, why).with_reason(ErrorReason::HubUnreachable)
             })?;
         // The hub answered: if it now refuses, that is its answer, not
         // the network's.
@@ -666,7 +648,7 @@ impl Core {
                 &self.signer,
             ))
             .map_err(|why| {
-                RpcError::new(ErrorCode::Conflict, why).with_detail("reason", "refused")
+                RpcError::new(ErrorCode::Conflict, why).with_reason(ErrorReason::Refused)
             })?;
         let link = HubLink {
             hub: invite.hub.into(),
@@ -694,7 +676,7 @@ impl Core {
                     "this server's link changed while it was joining: join again if it is still \
                      to be",
                 )
-                .with_detail("reason", "link_changed"));
+                .with_reason(ErrorReason::LinkChanged));
             }
             let again = before.is_some();
             // Checked again as it is written: the library the hub holds is
@@ -712,7 +694,7 @@ impl Core {
                                 "this server is linked to another hub, or that hub now holds \
                                  another library: unlink it first, with `ritornelctl link unlink`",
                             )
-                            .with_detail("reason", "another_library"),
+                            .with_reason(ErrorReason::AnotherLibrary),
                             error => failed(Error::Store(error)),
                         })?
                 else {
@@ -1008,7 +990,7 @@ impl Core {
                     error.message
                 ),
             )
-            .with_detail("reason", "rotation_unconfirmed"));
+            .with_reason(ErrorReason::RotationUnconfirmed));
         }
         if !kept {
             info!(hub = %uplink.hub(), "the link's token was replaced");
@@ -1051,7 +1033,7 @@ impl Core {
         // A call whose connection is lost is sent again on another, and the
         // hub may have answered it: the token it gave went with the answer.
         let renewed = match ask() {
-            Err(error) if reason(&error) == Some(ATTEMPT_USED) => ask()?,
+            Err(error) if error.reason() == Some(ErrorReason::AttemptUsed) => ask()?,
             asked => asked?,
         };
         let new = SessionToken::new(renewed.token.into_inner());
@@ -1132,7 +1114,7 @@ impl Core {
                     ErrorCode::Conflict,
                     "this attempt to renew the link was answered before",
                 )
-                .with_detail("reason", ATTEMPT_USED),
+                .with_reason(ErrorReason::AttemptUsed),
                 error => internal(error),
             })?
             .ok_or_else(revoked)?;
@@ -1325,11 +1307,22 @@ impl Core {
             ));
         };
         // What another machine sends is checked before the record's
-        // arithmetic sees it: no time or count beyond what any clock or
-        // track reaches, and a record of the version this hub reads.
+        // arithmetic sees it: a record of the version this hub reads, and
+        // no time or count beyond what any clock or track reaches. A later
+        // version is refused first, whatever its shape, since this hub may
+        // read it once it is newer.
+        let version = |v| {
+            format!(
+                "that listen is of record version {v}, and this hub reads {LISTEN_RECORD_VERSION}"
+            )
+        };
+        if let Some(v) = params.record.get("v").and_then(serde_json::Value::as_u64)
+            && v > u64::from(LISTEN_RECORD_VERSION)
+        {
+            return Err(RpcError::new(ErrorCode::Invalid, version(v)));
+        }
         if !plausible(&params.record) {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
+            return Err(malformed(
                 "that listen holds a number no clock or track reaches",
             ));
         }
@@ -1342,19 +1335,12 @@ impl Core {
                 ErrorCode::Invalid,
                 "that listen's send timestamp is outside the range any clock reaches",
             )
-            .with_detail("reason", "bad_send_stamps"));
+            .with_reason(ErrorReason::BadSendStamps));
         }
-        let record: ListenRecord = serde_json::from_value(params.record).map_err(|error| {
-            RpcError::new(ErrorCode::Invalid, format!("that is not a listen: {error}"))
-        })?;
+        let record: ListenRecord = serde_json::from_value(params.record)
+            .map_err(|error| malformed(format!("that is not a listen: {error}")))?;
         if record.v != LISTEN_RECORD_VERSION {
-            return Err(RpcError::new(
-                ErrorCode::Invalid,
-                format!(
-                    "that listen is of record version {}, and this hub reads {LISTEN_RECORD_VERSION}",
-                    record.v
-                ),
-            ));
+            return Err(malformed(version(u64::from(record.v))));
         }
         if record.played_on_server != peer
             || record.played_by() != peer
@@ -1382,7 +1368,8 @@ impl Core {
                 session.client(),
             )
             .map_err(|error| match error {
-                // The satellite's to put right, not the hub's.
+                // The satellite's to put right, not the hub's, or this
+                // hub's once a restore brings back what the listen names.
                 ritornel_engine::Error::BadListen(why) => RpcError::new(ErrorCode::Invalid, why),
                 other => internal(other),
             })?;
@@ -1649,6 +1636,18 @@ mod tests {
             good_stamps,
         ));
 
+        // A tagged malformed record is final, whatever the stamps were.
+        assert!(is_permanent_listen_rejection(
+            &malformed("no clock reaches"),
+            bad_stamps
+        ));
+
+        // A reason from a newer hub is never taken as final.
+        assert!(!is_permanent_listen_rejection(
+            &RpcError::new(ErrorCode::Invalid, "later").with_detail("reason", "future_reason"),
+            good_stamps,
+        ));
+
         // Legacy untagged `Invalid` from an older hub when outgoing send stamps
         // were implausible stays retriable (regenerated on retry).
         assert!(!is_permanent_listen_rejection(
@@ -1663,10 +1662,9 @@ mod tests {
         for error in [
             not_a_hub(),
             RpcError::new(ErrorCode::Invalid, NOT_A_HUB_MESSAGE),
-            RpcError::new(ErrorCode::Invalid, "bad stamps")
-                .with_detail("reason", "bad_send_stamps"),
+            RpcError::new(ErrorCode::Invalid, "bad stamps").with_reason(ErrorReason::BadSendStamps),
             RpcError::new(ErrorCode::Invalid, "say hello first")
-                .with_detail("reason", "hello_required"),
+                .with_reason(ErrorReason::HelloRequired),
             RpcError::new(ErrorCode::Forbidden, "revoked or wrong role"),
             RpcError::new(ErrorCode::Unsupported, "contract mismatch"),
             RpcError::new(ErrorCode::NotFound, "method not found"),

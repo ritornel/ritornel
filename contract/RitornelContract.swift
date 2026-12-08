@@ -203,6 +203,30 @@ public func canFeature(_ feature: Capability, on endpoint: ContractEndpoint) -> 
     }
 }
 
+// An error's reason, where it has one, is a string: `details` with any
+// other `reason` is refused, as the server refuses it.
+extension ErrorData {
+    private enum Keys: String, CodingKey { case code, details, retryable }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        let details = try c.decode([String: JSONValue].self, forKey: .details)
+        if let reason = details["reason"] {
+            guard case .string = reason else {
+                throw DecodingError.dataCorruptedError(forKey: .details, in: c, debugDescription: "a reason is a string")
+            }
+        }
+        self.init(code: try c.decode(ErrorCode.self, forKey: .code), details: details,
+                  retryable: try c.decode(Bool.self, forKey: .retryable))
+    }
+
+    /// `details.reason`, where the error has one.
+    public var reason: ErrorReason? {
+        if case let .string(reason)? = details["reason"] { return ErrorReason(rawValue: reason) }
+        return nil
+    }
+}
+
 public let CONTRACT_VERSION = 18
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
@@ -2793,10 +2817,23 @@ public struct RatingSetParams: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
     public var rating: Int64?
     public var recordingId: RitornelID<IDKinds.recording>
-    public init(commandId: RitornelID<IDKinds.command>, rating: Int64? = nil, recordingId: RitornelID<IDKinds.recording>) {
+    public init(commandId: RitornelID<IDKinds.command>, rating: Int64?, recordingId: RitornelID<IDKinds.recording>) {
         self.commandId = commandId
         self.rating = rating
         self.recordingId = recordingId
+    }
+    private enum CodingKeys: String, CodingKey { case commandId, rating, recordingId }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.commandId = try c.decode(RitornelID<IDKinds.command>.self, forKey: .commandId)
+        self.rating = try c.decode(Int64?.self, forKey: .rating)
+        self.recordingId = try c.decode(RitornelID<IDKinds.recording>.self, forKey: .recordingId)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.commandId, forKey: .commandId)
+        try c.encode(self.rating, forKey: .rating)
+        try c.encode(self.recordingId, forKey: .recordingId)
     }
 }
 
@@ -5682,6 +5719,215 @@ public struct ErrorData: Codable, Hashable, Sendable {
         self.code = code
         self.details = details
         self.retryable = retryable
+    }
+}
+
+public enum ErrorReason: RawRepresentable, Codable, Hashable, Sendable {
+    case notBuilt
+    case helloRequired
+    case tooManyCalls
+    case onTheHub
+    case noLibrary
+    case noPlayer
+    case playerBusy
+    case playerUnreachable
+    case serverUnreachable
+    case unknownServer
+    case hubUnreachable
+    case querySessionClosed
+    case fixedVolume
+    case notAHub
+    case notLinked
+    case loopbackOnly
+    case anotherKey
+    case anotherHub
+    case anotherLibrary
+    case refused
+    case linkChanged
+    case rotationUnconfirmed
+    case attemptUsed
+    case badSendStamps
+    case malformedRecord
+    case exportFolderInside
+    case exportFolderMissing
+    case exportFailed
+    case applied
+    case dryRun
+    case noCredentials
+    case notSignedIn
+    case noMachineId
+    case noZones
+    case scanRunning
+    case lookupsOff
+    case noDiscs
+    case noDevices
+    case busy
+    case notAttached
+    case rulesStale
+    case actionsExpired
+    case folderTaken
+    case signature
+    case ignored
+    case notRead
+    case neverRead
+    case forgotten
+    case unknownFamily
+    case syncing
+    case replayGainUnread
+    case logTooLong
+    case notRemovable
+    case notEjectable
+    case diskUnknown
+    case attachedAgain
+    case ejectFailed
+    case noBackupPlace
+    case backupPlaceMissing
+    case backupPlaceInside
+    case backupPlaceForeign
+    case backupPlaceUnclear
+    case backupRunning
+    case librarySettling
+    case backupFailed
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "not_built": self = .notBuilt
+        case "hello_required": self = .helloRequired
+        case "too_many_calls": self = .tooManyCalls
+        case "on_the_hub": self = .onTheHub
+        case "no_library": self = .noLibrary
+        case "no_player": self = .noPlayer
+        case "player_busy": self = .playerBusy
+        case "player_unreachable": self = .playerUnreachable
+        case "server_unreachable": self = .serverUnreachable
+        case "unknown_server": self = .unknownServer
+        case "hub_unreachable": self = .hubUnreachable
+        case "query_session_closed": self = .querySessionClosed
+        case "fixed_volume": self = .fixedVolume
+        case "not_a_hub": self = .notAHub
+        case "not_linked": self = .notLinked
+        case "loopback_only": self = .loopbackOnly
+        case "another_key": self = .anotherKey
+        case "another_hub": self = .anotherHub
+        case "another_library": self = .anotherLibrary
+        case "refused": self = .refused
+        case "link_changed": self = .linkChanged
+        case "rotation_unconfirmed": self = .rotationUnconfirmed
+        case "attempt_used": self = .attemptUsed
+        case "bad_send_stamps": self = .badSendStamps
+        case "malformed_record": self = .malformedRecord
+        case "export_folder_inside": self = .exportFolderInside
+        case "export_folder_missing": self = .exportFolderMissing
+        case "export_failed": self = .exportFailed
+        case "applied": self = .applied
+        case "dry_run": self = .dryRun
+        case "no_credentials": self = .noCredentials
+        case "not_signed_in": self = .notSignedIn
+        case "no_machine_id": self = .noMachineId
+        case "no_zones": self = .noZones
+        case "scan_running": self = .scanRunning
+        case "lookups_off": self = .lookupsOff
+        case "no_discs": self = .noDiscs
+        case "no_devices": self = .noDevices
+        case "busy": self = .busy
+        case "not_attached": self = .notAttached
+        case "rules_stale": self = .rulesStale
+        case "actions_expired": self = .actionsExpired
+        case "folder_taken": self = .folderTaken
+        case "signature": self = .signature
+        case "ignored": self = .ignored
+        case "not_read": self = .notRead
+        case "never_read": self = .neverRead
+        case "forgotten": self = .forgotten
+        case "unknown_family": self = .unknownFamily
+        case "syncing": self = .syncing
+        case "replay_gain_unread": self = .replayGainUnread
+        case "log_too_long": self = .logTooLong
+        case "not_removable": self = .notRemovable
+        case "not_ejectable": self = .notEjectable
+        case "disk_unknown": self = .diskUnknown
+        case "attached_again": self = .attachedAgain
+        case "eject_failed": self = .ejectFailed
+        case "no_backup_place": self = .noBackupPlace
+        case "backup_place_missing": self = .backupPlaceMissing
+        case "backup_place_inside": self = .backupPlaceInside
+        case "backup_place_foreign": self = .backupPlaceForeign
+        case "backup_place_unclear": self = .backupPlaceUnclear
+        case "backup_running": self = .backupRunning
+        case "library_settling": self = .librarySettling
+        case "backup_failed": self = .backupFailed
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .notBuilt: return "not_built"
+        case .helloRequired: return "hello_required"
+        case .tooManyCalls: return "too_many_calls"
+        case .onTheHub: return "on_the_hub"
+        case .noLibrary: return "no_library"
+        case .noPlayer: return "no_player"
+        case .playerBusy: return "player_busy"
+        case .playerUnreachable: return "player_unreachable"
+        case .serverUnreachable: return "server_unreachable"
+        case .unknownServer: return "unknown_server"
+        case .hubUnreachable: return "hub_unreachable"
+        case .querySessionClosed: return "query_session_closed"
+        case .fixedVolume: return "fixed_volume"
+        case .notAHub: return "not_a_hub"
+        case .notLinked: return "not_linked"
+        case .loopbackOnly: return "loopback_only"
+        case .anotherKey: return "another_key"
+        case .anotherHub: return "another_hub"
+        case .anotherLibrary: return "another_library"
+        case .refused: return "refused"
+        case .linkChanged: return "link_changed"
+        case .rotationUnconfirmed: return "rotation_unconfirmed"
+        case .attemptUsed: return "attempt_used"
+        case .badSendStamps: return "bad_send_stamps"
+        case .malformedRecord: return "malformed_record"
+        case .exportFolderInside: return "export_folder_inside"
+        case .exportFolderMissing: return "export_folder_missing"
+        case .exportFailed: return "export_failed"
+        case .applied: return "applied"
+        case .dryRun: return "dry_run"
+        case .noCredentials: return "no_credentials"
+        case .notSignedIn: return "not_signed_in"
+        case .noMachineId: return "no_machine_id"
+        case .noZones: return "no_zones"
+        case .scanRunning: return "scan_running"
+        case .lookupsOff: return "lookups_off"
+        case .noDiscs: return "no_discs"
+        case .noDevices: return "no_devices"
+        case .busy: return "busy"
+        case .notAttached: return "not_attached"
+        case .rulesStale: return "rules_stale"
+        case .actionsExpired: return "actions_expired"
+        case .folderTaken: return "folder_taken"
+        case .signature: return "signature"
+        case .ignored: return "ignored"
+        case .notRead: return "not_read"
+        case .neverRead: return "never_read"
+        case .forgotten: return "forgotten"
+        case .unknownFamily: return "unknown_family"
+        case .syncing: return "syncing"
+        case .replayGainUnread: return "replay_gain_unread"
+        case .logTooLong: return "log_too_long"
+        case .notRemovable: return "not_removable"
+        case .notEjectable: return "not_ejectable"
+        case .diskUnknown: return "disk_unknown"
+        case .attachedAgain: return "attached_again"
+        case .ejectFailed: return "eject_failed"
+        case .noBackupPlace: return "no_backup_place"
+        case .backupPlaceMissing: return "backup_place_missing"
+        case .backupPlaceInside: return "backup_place_inside"
+        case .backupPlaceForeign: return "backup_place_foreign"
+        case .backupPlaceUnclear: return "backup_place_unclear"
+        case .backupRunning: return "backup_running"
+        case .librarySettling: return "library_settling"
+        case .backupFailed: return "backup_failed"
+        case let .unrecognized(s): return s
+        }
     }
 }
 
