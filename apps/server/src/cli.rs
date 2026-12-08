@@ -98,7 +98,7 @@ Options:
                         stored name is kept when none is given
   --transcode-workers <n>       Maximum simultaneous encodes or tagged copies (1 to 1024).
                         Defaults to available cores minus one, minimum one
-  --transcode-cache-size <size> Budget for cached transcodes, in MiB or GiB (default 10 GiB)
+  --transcode-cache-budget <size> Budget for cached transcodes, in MiB or GiB (default 10 GiB)
   --transcode-profiles <json>   JSON object adding to or overriding the built-in profiles
   --cache-budget <size> The most a satellite keeps of the music it pulls
                         from its hub, in MiB or GiB, such as 8 GiB. The
@@ -129,7 +129,7 @@ Environment:
   RITORNEL_BACKUP_DIR   The backup folder, when --backup-dir is not given
   RITORNEL_NAME         The server's name, when --name is not given
   RITORNEL_TRANSCODE_WORKERS     Worker count when --transcode-workers is not given
-  RITORNEL_TRANSCODE_CACHE_SIZE  Cache budget when --transcode-cache-size is not given
+  RITORNEL_TRANSCODE_CACHE_BUDGET  Cache budget when --transcode-cache-budget is not given
   RITORNEL_TRANSCODE_PROFILES    Named profiles when --transcode-profiles is not given
   RITORNEL_CACHE_BUDGET The cache budget, when --cache-budget is not given
   RITORNEL_VOLUME_CURVE The volume curve, when --volume-curve is not given
@@ -218,7 +218,7 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     pub(crate) transcode_workers: Option<String>,
     #[arg(long)]
-    pub(crate) transcode_cache_size: Option<String>,
+    pub(crate) transcode_cache_budget: Option<String>,
     #[arg(long)]
     pub(crate) transcode_profiles: Option<String>,
     #[arg(long)]
@@ -385,7 +385,7 @@ mod tests {
             cache_budget: Some("8 GiB".to_owned()),
             volume_curve: Some("log".to_owned()),
             transcode_workers: None,
-            transcode_cache_size: None,
+            transcode_cache_budget: None,
             transcode_profiles: None,
             no_volumes: true,
             no_media_session: true,
@@ -545,6 +545,16 @@ mod tests {
     #[test]
     fn old_cache_size_flag_is_refused() {
         let (code, _, err) = program(&["serve", "--cache-size", "8 GiB"], &[]);
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(
+            err,
+            "ritornel-server: unknown argument; try `ritornel-server --help`\n"
+        );
+    }
+
+    #[test]
+    fn old_transcode_cache_size_flag_is_refused() {
+        let (code, _, err) = program(&["serve", "--transcode-cache-size", "8 GiB"], &[]);
         assert_eq!(code, EXIT_USAGE);
         assert_eq!(
             err,

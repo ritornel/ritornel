@@ -267,7 +267,7 @@ pub(crate) struct Settings {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Origins {
     pub transcode_workers: Option<Origin>,
-    pub transcode_cache_size: Option<Origin>,
+    pub transcode_cache_budget: Option<Origin>,
     pub transcode_profiles: Option<Origin>,
     /// The log level.
     pub log_level: Option<Origin>,
@@ -285,7 +285,7 @@ pub struct Origins {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Flags {
     pub(crate) transcode_workers: Option<String>,
-    pub(crate) transcode_cache_size: Option<String>,
+    pub(crate) transcode_cache_budget: Option<String>,
     pub(crate) transcode_profiles: Option<String>,
     pub(crate) log_level: Option<String>,
     pub(crate) listen: Option<String>,
@@ -305,7 +305,7 @@ struct File {
     #[serde(default)]
     external_players: Vec<ManualPlayer>,
     transcode_workers: Option<u32>,
-    transcode_cache_size: Option<String>,
+    transcode_cache_budget: Option<String>,
     #[cfg(feature = "transcode")]
     transcode_profiles: Option<std::collections::BTreeMap<String, ritornel_transcode::Profile>>,
     #[cfg(not(feature = "transcode"))]
@@ -418,6 +418,9 @@ pub enum ConfigError {
     /// A switch's environment variable, named here, is not `1`, `true`,
     /// `0` or `false`.
     Switch(&'static str),
+    /// A `v0.1` environment variable, named first, is set; the second
+    /// replaced it.
+    Renamed(&'static str, &'static str),
 }
 
 impl fmt::Display for ConfigError {
@@ -465,6 +468,7 @@ impl fmt::Display for ConfigError {
                 origin.place("--volume-curve", VOLUME_CURVE_VAR, "volume_curve")
             ),
             Self::Switch(variable) => write!(f, "{variable} must be 1, true, 0 or false"),
+            Self::Renamed(old, new) => write!(f, "{old} is no longer read: set {new} instead"),
         }
     }
 }
@@ -482,7 +486,8 @@ impl std::error::Error for ConfigError {
             | Self::Name(_)
             | Self::CacheBudget(_)
             | Self::VolumeCurve(_)
-            | Self::Switch(_) => None,
+            | Self::Switch(_)
+            | Self::Renamed(..) => None,
         }
     }
 }
@@ -547,6 +552,17 @@ fn resolve(
         .map_err(ConfigError::File)?
         .unwrap_or_default();
 
+    for (old, new) in [
+        ("RITORNEL_CACHE_SIZE", CACHE_BUDGET_VAR),
+        (
+            "RITORNEL_TRANSCODE_CACHE_SIZE",
+            "RITORNEL_TRANSCODE_CACHE_BUDGET",
+        ),
+    ] {
+        if env(old).is_some() {
+            return Err(ConfigError::Renamed(old, new));
+        }
+    }
     let mut origins = Origins::default();
     let transcode = transcode_settings(flags, &mut file, &mut origins, env)?;
     let log_level = match chosen(
@@ -659,21 +675,21 @@ fn transcode_settings(
 ) -> Result<TranscodeConfig, ConfigError> {
     let mut transcode = TranscodeConfig::default();
     if let Some((text, origin)) = chosen(
-        flags.transcode_cache_size.as_deref(),
-        env("RITORNEL_TRANSCODE_CACHE_SIZE"),
-        file.transcode_cache_size.take(),
+        flags.transcode_cache_budget.as_deref(),
+        env("RITORNEL_TRANSCODE_CACHE_BUDGET"),
+        file.transcode_cache_budget.take(),
     ) {
         transcode.budget = text.as_deref().and_then(bytes).ok_or_else(|| {
             ConfigError::Transcode(format!(
-                "{}: cache size must be a positive whole number of MiB or GiB",
+                "{}: cache budget must be a positive whole number of MiB or GiB",
                 origin.place(
-                    "--transcode-cache-size",
-                    "RITORNEL_TRANSCODE_CACHE_SIZE",
-                    "transcode_cache_size"
+                    "--transcode-cache-budget",
+                    "RITORNEL_TRANSCODE_CACHE_BUDGET",
+                    "transcode_cache_budget"
                 )
             ))
         })?;
-        origins.transcode_cache_size = Some(origin);
+        origins.transcode_cache_budget = Some(origin);
     }
     if let Some((text, origin)) = chosen(
         flags.transcode_workers.as_deref(),
@@ -754,10 +770,10 @@ fn transcode_settings(
 ) -> Result<TranscodeConfig, ConfigError> {
     // Accept transcode flags and config.toml keys when transcoding is compiled out.
     let _ = (
-        &flags.transcode_cache_size,
+        &flags.transcode_cache_budget,
         &flags.transcode_workers,
         &flags.transcode_profiles,
-        &file.transcode_cache_size,
+        &file.transcode_cache_budget,
         &file.transcode_workers,
         &file.transcode_profiles,
     );
@@ -1244,6 +1260,32 @@ mod tests {
     }
 
     #[test]
+    fn old_transcode_cache_size_key_is_refused() {
+        let file = "transcode_cache_size = \"8 GiB\"\n";
+        let error = cache_bytes(None, None, Some(file)).unwrap_err();
+        assert!(
+            error.starts_with("config.toml: unknown field `transcode_cache_size`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn old_cache_size_variables_stop_the_start() {
+        for (old, new) in [
+            ("RITORNEL_CACHE_SIZE", "RITORNEL_CACHE_BUDGET"),
+            (
+                "RITORNEL_TRANSCODE_CACHE_SIZE",
+                "RITORNEL_TRANSCODE_CACHE_BUDGET",
+            ),
+        ] {
+            let error = resolve(Path::new(ROOT), &Flags::default(), &env(&[(old, "")]), None)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, format!("{old} is no longer read: set {new} instead"));
+        }
+    }
+
+    #[test]
     fn the_name_follows_the_same_order_and_is_unset_until_given() {
         const FILE: &str = "name = \"Workbench Speakers\"\n";
         let named = |name: &str| Ok(Some(name.to_owned()));
@@ -1372,7 +1414,7 @@ mod tests {
     fn transcode_configuration_reports_the_winning_source_for_each_setting() {
         let file = r#"
             transcode_workers = 2
-            transcode_cache_size = "3 MiB"
+            transcode_cache_budget = "3 MiB"
             [transcode_profiles.travel.target]
             codec = "mp3"
             mode = "v2"
@@ -1380,7 +1422,7 @@ mod tests {
         let defaults = Flags::default();
         let vars = [
             ("RITORNEL_TRANSCODE_WORKERS", "3"),
-            ("RITORNEL_TRANSCODE_CACHE_SIZE", "4 MiB"),
+            ("RITORNEL_TRANSCODE_CACHE_BUDGET", "4 MiB"),
             (
                 "RITORNEL_TRANSCODE_PROFILES",
                 r#"{"travel":{"target":{"codec":"mp3","mode":"v0"}}}"#,
@@ -1388,7 +1430,7 @@ mod tests {
         ];
         let flags = Flags {
             transcode_workers: Some("4".into()),
-            transcode_cache_size: Some("5 MiB".into()),
+            transcode_cache_budget: Some("5 MiB".into()),
             transcode_profiles: Some(r#"{"travel":{"target":{"codec":"flac"}}}"#.into()),
             ..Flags::default()
         };
@@ -1418,7 +1460,7 @@ mod tests {
             assert_eq!(s.transcode.profiles["travel"].target, target);
             assert!(s.transcode.profiles.contains_key("opus-160"));
             assert_eq!(s.origins.transcode_workers, Some(origin));
-            assert_eq!(s.origins.transcode_cache_size, Some(origin));
+            assert_eq!(s.origins.transcode_cache_budget, Some(origin));
             assert_eq!(s.origins.transcode_profiles, Some(origin));
         }
         let s = resolve(Path::new(ROOT), &defaults, &env(&[]), None).unwrap();
@@ -1430,7 +1472,7 @@ mod tests {
     #[test]
     fn invalid_transcode_settings_fail_before_listening() {
         for (var, value, expected) in [
-            ("RITORNEL_TRANSCODE_CACHE_SIZE", "0 MiB", "cache size"),
+            ("RITORNEL_TRANSCODE_CACHE_BUDGET", "0 MiB", "cache budget"),
             ("RITORNEL_TRANSCODE_WORKERS", "0", "worker"),
             ("RITORNEL_TRANSCODE_PROFILES", "[]", "profiles JSON"),
             (

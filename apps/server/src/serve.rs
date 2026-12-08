@@ -52,7 +52,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         cache_budget: args.cache_budget.clone(),
         volume_curve: args.volume_curve.clone(),
         transcode_workers: args.transcode_workers.clone(),
-        transcode_cache_size: args.transcode_cache_size.clone(),
+        transcode_cache_budget: args.transcode_cache_budget.clone(),
         transcode_profiles: args.transcode_profiles.clone(),
         no_volumes: args.no_volumes,
         no_media_session: args.no_media_session,

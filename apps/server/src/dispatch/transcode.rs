@@ -63,7 +63,7 @@ impl Core {
             derivatives,
             budget_bytes: Setting {
                 value: s.config.budget,
-                set_by: set_by(s.origins.transcode_cache_size),
+                set_by: set_by(s.origins.transcode_cache_budget),
             },
             workers: Setting {
                 value: u32::try_from(s.config.workers.get())
