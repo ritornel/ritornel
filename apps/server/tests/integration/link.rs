@@ -1957,20 +1957,23 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
                 "{kind} {context_id}: {refused}"
             );
         }
-        // A record of a later version is unsupported, and one naming what
-        // this hub lacks, as after a restore, is refused but not called
-        // malformed: the satellite keeps both to send again.
+        // A record of a later or an older version is unsupported, and one
+        // naming what this hub lacks, as after a restore, is refused but not
+        // called malformed: the satellite keeps each to send again.
         let fresh = Id::from_bytes([0x5e; 16]);
         let mut later = record.clone();
         later["recordVersion"] = serde_json::json!(record["recordVersion"].as_u64().unwrap() + 1);
         // A later version need not keep this one's shape.
         let mut reshaped = later.clone();
         reshaped.as_object_mut().unwrap().remove("trackId").unwrap();
+        let mut older = record.clone();
+        older["recordVersion"] = serde_json::json!(record["recordVersion"].as_u64().unwrap() - 1);
         let mut elsewhere = record.clone();
         elsewhere["sourceRevisionNumber"] = serde_json::json!(999_999);
         for (mut odd, refusal) in [
             (later, ErrorCode::Unsupported),
             (reshaped, ErrorCode::Unsupported),
+            (older, ErrorCode::Unsupported),
             (elsewhere, ErrorCode::Invalid),
         ] {
             odd["observationId"] = serde_json::json!(

@@ -61,8 +61,8 @@ impl Deref for History<'_> {
 }
 
 pub use delivery_store::{
-    DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, Playing, RECHECK_AFTER_MS, SEND_WITHIN_MS,
-    Settled, hold_sending,
+    DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, LONGEST_RETRY_MS, Playing, RECHECK_AFTER_MS,
+    SEND_WITHIN_MS, Settled, hold_sending,
 };
 #[cfg(feature = "portable-sync")]
 pub use device_counter::{

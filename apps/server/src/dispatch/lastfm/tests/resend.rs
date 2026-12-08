@@ -243,3 +243,57 @@ async fn a_scrobble_to_be_sent_again_is_not_once_the_session_is_refused() {
         u64::try_from(start / 1000).unwrap()
     );
 }
+
+#[tokio::test]
+async fn restore_hold_stays_while_import_lists_fewer_than_lastfm_counts() {
+    let hub = Hub::new();
+    hub.sign_in().await;
+    hub.switch(0x60, true).await;
+    set_zone(&hub.core, &hub.cli);
+    let start = T0 + MINUTE;
+    hub.clock.set(start + MINUTE);
+    listen(&hub, start);
+    // The backup was taken after Last.fm took the play, so the restored
+    // library still has it waiting.
+    assert!(
+        ritornel_engine::backup::hold_sending(&hub.dir.path().join("data/library.db"), start)
+            .unwrap()
+    );
+    let held = || {
+        hub.core
+            .with_library(|server, library| {
+                let account = server.service_session(SERVICE).unwrap().unwrap().account;
+                library
+                    .history()
+                    .held_for_import(account)
+                    .unwrap()
+                    .is_some()
+            })
+            .unwrap()
+    };
+    assert!(held());
+    // Last.fm counts the play's scrobble and lists it on no page.
+    let at_s = u64::try_from(start / 1000).unwrap();
+    hub.fake.add([FakeScrobble::new(
+        at_s,
+        hub.songs[0]["artistCredit"]["text"].as_str().unwrap(),
+        "Glasshouse",
+        hub.songs[0]["title"].as_str().unwrap(),
+    )]);
+    hub.fake.unlist_at(at_s);
+    import(&hub, 0x61).await;
+    scrobble(&hub).await;
+    assert!(held(), "a listing cut short released the hold");
+    assert!(
+        hub.fake.scrobbled().is_empty(),
+        "the play was counted twice"
+    );
+
+    // Once a listing is whole, the hold goes: here Last.fm has no scrobble
+    // of the play after all, so it is sent.
+    hub.fake.remove_at(at_s);
+    import(&hub, 0x62).await;
+    scrobble(&hub).await;
+    assert!(!held());
+    assert_eq!(hub.fake.scrobbled().len(), 1);
+}

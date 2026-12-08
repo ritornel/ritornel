@@ -466,6 +466,60 @@ mod tests {
         assert_eq!(depths.quarantined, 1);
     }
     #[test]
+    fn retry_put_off_while_clock_ran_ahead_is_due_once_it_is_back() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let ahead = Id::from_bytes([0x27; 16]);
+        let waiting = Id::from_bytes([0x28; 16]);
+        // One put off by a pass whose clock read ten days ahead, and one by
+        // the longest backoff from now.
+        for (listen, next_at_ms) in [
+            (ahead, T0 + 10 * 24 * 60 * 60 * 1000),
+            (waiting, T0 + MAX_BACKOFF_MS),
+        ] {
+            server
+                .transact(move |tx, _, _| {
+                    tx.execute(
+                        "INSERT INTO observation_outbox (
+                           observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                           track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                           source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+                           start_reason, start_position_ms, track_duration_ms, context_kind,
+                           shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                           end_position_ms, end_reason, ended_at_ms,
+                           next_attempt_at_ms, queued_at_ms)
+                         VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                           zeroblob(16), 'master', zeroblob(16), 1, ?2, 0, zeroblob(16),
+                           'user_pick', 0, 1000, 'manual', 0, 1000, ?2,
+                           1000, 'finished', ?2, ?3, ?2)",
+                        (listen.as_bytes(), T0, next_at_ms),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let delivered = deliver_listens_to(
+            &server,
+            &Destination {
+                library: Id::from_bytes([0x34; 16]),
+                ingest: &|_| Ok(DeliveryOutcome::Stored),
+            },
+            &*clock,
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(delivered.delivered, [ahead]);
+        assert_eq!(delivered.next_due_ms, Some(T0 + MAX_BACKOFF_MS));
+        let depths = outbox_depths(&server, T0).unwrap();
+        assert_eq!((depths.pending, depths.ready), (1, 0));
+    }
+
+    #[test]
     fn delivery_quarantines_context_id_its_kind_does_not_name() {
         const T0: i64 = 1_763_000_000_000;
         let clock = Arc::new(FixedClock::at(T0));

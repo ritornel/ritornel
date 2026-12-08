@@ -1617,6 +1617,50 @@ fn a_counted_listen_is_recorded_before_it_is_sent_once_and_its_echo_joins_its_pl
 }
 
 #[test]
+fn retry_put_off_while_clock_ran_ahead_is_due_once_it_is_back() {
+    use crate::{LONGEST_RETRY_MS, Settled};
+
+    let at = library();
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = T0 + 10 * MINUTE;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 1);
+    let take = || {
+        at.library
+            .history()
+            .take_due_deliveries(account, 0, 50)
+            .unwrap()
+    };
+    let put_off = |due: &[crate::Due], now: i64| {
+        at.library
+            .history()
+            .settle_deliveries(vec![(
+                due[0].delivery,
+                Settled::Later {
+                    detail: "daily limit".to_owned(),
+                    at_ms: now + LONGEST_RETRY_MS,
+                },
+            )])
+            .unwrap();
+    };
+    // Put off for the longest wait, it waits.
+    let now = start + 5 * MINUTE;
+    at.clock.set(now);
+    put_off(&take(), now);
+    assert!(take().is_empty());
+    // Put off by a clock three days ahead, it is due once the clock is back.
+    let ahead = now + 3 * 24 * 60 * MINUTE;
+    at.clock.set(ahead);
+    put_off(&take(), ahead);
+    at.clock.set(now + MINUTE);
+    assert_eq!(take().len(), 1);
+}
+
+#[test]
 fn a_delivery_a_run_left_sending_is_unknown_and_never_sent_again() {
     use crate::Settled;
 
@@ -2438,7 +2482,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
             "deliveries.jsonl": { "lines": 0 },
             "observations.jsonl": { "lines": 4 },
             "plays.csv": {
-                "grouperVersions": [6],
+                "grouperVersions": [7],
                 "playRuleVersions": [2],
                 "rows": 3,
             },

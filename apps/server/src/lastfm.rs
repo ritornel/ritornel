@@ -374,10 +374,12 @@ mod enabled {
     /// How long a play that could not be sent waits before it is sent
     /// again.
     const RETRY_MS: i64 = 5 * 60 * 1000;
+    const _: () = assert!(RETRY_MS <= ritornel_engine::LONGEST_RETRY_MS);
 
     /// How long plays that met the account's daily limit wait before they
-    /// are sent again. Last.fm does not say when the limit lifts.
-    pub(super) const DAILY_LIMIT_RETRY_MS: i64 = 60 * 60 * 1000;
+    /// are sent again, the longest a play waits. Last.fm does not say when
+    /// the limit lifts.
+    pub(super) const DAILY_LIMIT_RETRY_MS: i64 = ritornel_engine::LONGEST_RETRY_MS;
 
     /// How long the account sends nothing after the daily limit is met.
     pub(super) const DAILY_LIMIT_WAIT: std::time::Duration =
@@ -1405,12 +1407,28 @@ mod enabled {
                         Some(Ok((matched, stored))) => {
                             // What Last.fm has is known now: plays a restored
                             // library had waiting that it took are not sent.
+                            // A listing cut short may have left out the very
+                            // scrobble a held play is, so the hold stays.
                             let mut wake = false;
-                            match core.with_library(|_, library| {
-                                library
-                                    .history()
-                                    .release_hold_guarded(account, cancel.clone())
-                            }) {
+                            let released = if synced.as_counted {
+                                core.with_library(|_, library| {
+                                    library
+                                        .history()
+                                        .release_hold_guarded(account, cancel.clone())
+                                })
+                            } else {
+                                let held = core.with_library(|_, library| {
+                                    library.history().held_for_import(account)
+                                });
+                                if let Some(Ok(Some(_))) = held {
+                                    warn!(
+                                        "Last.fm listed fewer scrobbles than it counted: \
+                                         scrobbling stays held until an import lists them all"
+                                    );
+                                }
+                                None
+                            };
+                            match released {
                                 Some(Err(ritornel_engine::Error::JobStopped(
                                     JobStop::Cancelled,
                                 ))) => {

@@ -17,7 +17,7 @@ use crate::session::SessionGrant;
 
 pub(super) struct Hub {
     pub(super) core: Arc<Core>,
-    dir: Scratch,
+    pub(super) dir: Scratch,
     pub(super) clock: Arc<SetClock>,
     pub(super) cli: Arc<Session>,
     pub(super) fake: FakeLastfm,
