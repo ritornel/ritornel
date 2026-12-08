@@ -5010,6 +5010,39 @@ fn corrupt_destination_keeps_listen_retriable() {
 }
 
 #[test]
+fn failed_read_ends_pass_without_quarantine() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(60_000);
+    rig.stop();
+    // A read that fails for the store, not for the row, as a poisoned
+    // reader pool would.
+    rig.server
+        .transact(|tx, _, _| {
+            tx.execute_batch("ALTER TABLE observation_outbox DROP COLUMN output_name")?;
+            Ok(())
+        })
+        .unwrap();
+    let ended = super::deliver_listens_to(
+        &rig.server,
+        &Destination {
+            library: rig.library.library_id(),
+            ingest: &|_| panic!("nothing is sent"),
+        },
+        &*rig.clock,
+        &|| Ok(()),
+        super::MAX_BACKOFF_MS,
+        &|| false,
+    );
+    assert!(ended.is_err(), "{ended:?}");
+    let [kept] = outbox_listens(&rig.server, false)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(kept.status, super::OutboxStatus::Pending);
+}
+
+#[test]
 fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_plays_on() {
     use std::io::Write;
     use std::path::Path;

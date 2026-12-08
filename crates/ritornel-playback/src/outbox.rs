@@ -13,7 +13,7 @@
 use crate::listen::Ranges;
 use crate::store::{
     Staged, delivered, delivery_failed, delivery_quarantined, due_deliveries, forget_resume,
-    staged_listen, staged_record, staged_resumes,
+    staged_in, staged_record, staged_resumes,
 };
 use crate::{Clock, Error, ServerStore};
 use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
@@ -109,6 +109,25 @@ fn record_of(server: &ServerStore, staged: &Staged) -> Result<ListenRecord, Erro
     server.read(|db| staged_record(db, staged))
 }
 
+/// The record the staged listen `listen_id` is sent as, read in one
+/// snapshot. The inner error is the row's: [`Error::Corrupt`] where it can
+/// never be sent, because it cannot be read, is gone or is still open. The
+/// outer one is the read's own, such as the reader pool's, and says nothing
+/// of the row.
+fn record_to_send(
+    server: &ServerStore,
+    listen_id: crate::Id,
+) -> Result<Result<ListenRecord, Error>, Error> {
+    server.read(|db| match staged_in(db, listen_id) {
+        Ok(Some(staged)) => Ok(staged_record(db, &staged)),
+        Ok(None) => Ok(Err(Error::Corrupt(
+            "an outbox row for a listen that is not staged",
+        ))),
+        Err(error @ Error::Corrupt(_)) => Ok(Err(error)),
+        Err(error) => Err(error),
+    })
+}
+
 /// Forgets each listen a resume would continue for which `holds_another`
 /// reports the library already holds another record, and returns those. A
 /// `server.db` put back from a backup can have a listen open that ended and
@@ -200,23 +219,16 @@ pub fn deliver_listens_to(
             done.quarantined.push((None, reason));
             continue;
         };
-        let record = match staged_listen(server, listen_id) {
-            Ok(Some(staged)) => record_of(server, &staged),
-            Ok(None) => Err(Error::Corrupt(
-                "an outbox row for a listen that is not staged",
-            )),
-            Err(error @ Error::Corrupt(_)) => Err(error),
-            Err(error) => return Err(error),
-        };
-        // A staged listen that cannot be read here is never sent.
-        let sent = match record {
-            Err(error @ Error::Corrupt(_)) => {
-                let reason = error.to_string();
+        let sent = match record_to_send(server, listen_id)? {
+            Ok(record) => (to.ingest)(&record),
+            // A staged listen that cannot be read here is never sent.
+            Err(unreadable @ Error::Corrupt(_)) => {
+                let reason = unreadable.to_string();
                 delivery_quarantined(server, delivery.row, reason.clone())?;
                 done.quarantined.push((Some(listen_id), reason));
                 continue;
             }
-            record => record.and_then(|record| (to.ingest)(&record)),
+            Err(error) => Err(error),
         };
         match sent {
             Ok(outcome) => {

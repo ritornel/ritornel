@@ -1029,8 +1029,15 @@ pub(crate) fn forget_resume(server: &ServerStore, listen_id: Id) -> Result<(), E
     })
 }
 
+#[cfg(test)]
 pub(crate) fn staged_listen(server: &ServerStore, listen_id: Id) -> Result<Option<Staged>, Error> {
-    server.read(|connection| {
+    server.read(|connection| staged_in(connection, listen_id))
+}
+
+/// The staged listen `listen_id`, or [`Error::Corrupt`] where its row cannot
+/// be read.
+pub(crate) fn staged_in(connection: &Connection, listen_id: Id) -> Result<Option<Staged>, Error> {
+    {
         match connection
             .query_row(
                 &format!("SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE listen_uuid = ?1"),
@@ -1049,7 +1056,7 @@ pub(crate) fn staged_listen(server: &ServerStore, listen_id: Id) -> Result<Optio
             )),
             Err(other) => Err(Error::from(other)),
         }
-    })
+    }
 }
 
 pub(crate) fn due_deliveries(

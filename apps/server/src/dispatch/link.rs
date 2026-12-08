@@ -1444,7 +1444,8 @@ impl Core {
                     warn!(
                         %listen_id,
                         %reason,
-                        "a listen was permanently rejected by the hub and quarantined in the outbox; inspect or discard it with `ritornel-server outbox`"
+                        "a listen was permanently rejected and quarantined in the outbox; \
+                         inspect or discard it with `ritornel-server outbox`"
                     );
                 }
             }),
@@ -1661,18 +1662,14 @@ mod tests {
         clock.set(T0 + 200_000);
         // What a hub that reads only earlier records answers.
         let later = unread_version(u64::from(LISTEN_RECORD_VERSION) + 1);
-        let done = deliver_listens_to(
-            &store,
-            &Destination {
+        let pass = |ingest: &dyn Fn(&ListenRecord) -> _| {
+            let to = Destination {
                 library: Id::from_bytes([0x77; 16]),
-                ingest: &|_| Err(listen_refused(later.clone())),
-            },
-            &*clock,
-            &|| Ok(()),
-            HUB_BACKOFF_MS,
-            &|| false,
-        )
-        .unwrap();
+                ingest,
+            };
+            deliver_listens_to(&store, &to, &*clock, &|| Ok(()), HUB_BACKOFF_MS, &|| false).unwrap()
+        };
+        let done = pass(&|_| Err(listen_refused(later.clone())));
         assert!(done.quarantined.is_empty(), "{done:?}");
         assert_eq!(done.failed.len(), 1);
         let [kept] = ritornel_playback::outbox_listens(&store, false)
@@ -1681,5 +1678,17 @@ mod tests {
             .unwrap();
         assert_eq!(kept.listen_id, Some(listen));
         assert_eq!(kept.status, ritornel_playback::OutboxStatus::Retrying);
+        // Once the hub is updated, the same listen is sent and taken.
+        clock.set(done.next_due_ms.unwrap());
+        let done = pass(&|record| {
+            assert_eq!(record.listen_id, listen);
+            Ok(DeliveryOutcome::Stored)
+        });
+        assert_eq!(done.delivered, [listen]);
+        assert!(
+            ritornel_playback::outbox_listens(&store, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

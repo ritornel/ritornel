@@ -88,7 +88,7 @@ macro_rules! capture_words {
     };
 }
 
-// A word added to either raises `LISTEN_RECORD_VERSION`.
+// A word added to either, or to `Platform`, raises `LISTEN_RECORD_VERSION`.
 capture_words! {
     /// Hardware kind recorded on a staged listen and its durable history observation.
     CaptureHardwareKind => HardwareKind {
@@ -188,12 +188,12 @@ pub struct ScrobbleRecord {
     pub track_mbid: Option<String>,
 }
 
-/// The version of a listen record's shape. A hub reads a capture word it
-/// does not know, in [`CaptureHardwareKind`] or [`CapturePlayedVia`], as
+/// The version of a listen record's shape. A hub reads a word it does not
+/// know, in [`CaptureHardwareKind`], [`CapturePlayedVia`] or [`Platform`], as
 /// `other`, and stores the record as it read it, so the word would be lost
-/// for good: a new capture word raises this version, which an older hub
-/// refuses until it is updated. The test `capture_context_words` pins the
-/// words of each version.
+/// for good: a new word in any of them raises this version, which an older
+/// hub refuses until it is updated. The test `capture_context_words` pins
+/// the words of each version.
 pub const LISTEN_RECORD_VERSION: u32 = 1;
 
 /// One finished listen, as the playing server sends it to the hub: every
@@ -501,10 +501,10 @@ mod tests {
             assert_eq!(serde_json::from_value::<Vec<T>>(words).unwrap(), variants);
         }
 
-        // An older hub keeps a capture word it does not know as `other`, so
-        // the words are pinned to the listen record's version: a new word
-        // raises `LISTEN_RECORD_VERSION` and is pinned under the new one.
-        let (hardware, via) = match LISTEN_RECORD_VERSION {
+        // An older hub keeps a capture or platform word it does not know as
+        // `other`, so the words are pinned to the listen record's version: a
+        // new word raises `LISTEN_RECORD_VERSION` and is pinned under it.
+        let (hardware, via, platform) = match LISTEN_RECORD_VERSION {
             1 => (
                 json!([
                     "computer",
@@ -532,15 +532,13 @@ mod tests {
                     "bluetooth",
                     "carplay"
                 ]),
+                json!(["ios", "android", "mac", "windows", "linux", "other"]),
             ),
             v => panic!("pin the capture words of listen record version {v}"),
         };
         assert_words(CaptureHardwareKind::ALL, hardware);
         assert_words(CapturePlayedVia::ALL, via);
-        assert_words(
-            Platform::ALL,
-            json!(["ios", "android", "mac", "windows", "linux", "other"]),
-        );
+        assert_words(Platform::ALL, platform);
     }
 
     #[test]

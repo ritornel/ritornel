@@ -315,6 +315,7 @@ impl TryFrom<JobRow> for Job {
             target_kind: row.target_kind,
             target: row.target_uuid.map(Id::from_bytes),
             params_json: row.params_json,
+            // `state` is `JobRow`'s sixth column.
             state: JobState::parse(&row.state).ok_or_else(|| {
                 sql_row::unknown_word(5, format_args!("job {} state", row.id), &row.state)
             })?,
