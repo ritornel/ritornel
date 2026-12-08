@@ -227,6 +227,7 @@ pub(crate) fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
 /// that is covered.
 /// An accessory app: no icon in the Dock, and the menu bar stays the
 /// frontmost app's.
+#[cfg(any(test, feature = "dev-tools"))]
 pub(crate) fn keep_out_of_the_dock() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         objc2_app_kit::NSApplication::sharedApplication(mtm)

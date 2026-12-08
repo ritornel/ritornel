@@ -2084,7 +2084,6 @@ mod relay_tests {
                         checkpoint_every_ms: CHECKPOINT_EVERY_MS,
                         close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
                         fail_at_position_ms: None,
-                        fail_saves_after_ms: None,
                     };
                     Player::restore(
                         setup,

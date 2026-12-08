@@ -149,6 +149,7 @@ impl MtpHost for SystemMtp {
 }
 
 /// Where in a run a test is told it is.
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunPoint {
     /// After a run's job was queued, before it is its device's.
@@ -176,6 +177,7 @@ pub enum RunPoint {
 
 /// What a test does at a [`RunPoint`]: `false` ends the run there as a crash
 /// would, with nothing more written.
+#[cfg(any(test, feature = "test-hooks"))]
 pub type RunHook = Arc<dyn Fn(RunPoint) -> bool + Send + Sync>;
 
 /// How a server reaches devices.
@@ -193,6 +195,7 @@ pub struct DevicesRun {
     /// is worked out again. With none, two seconds.
     pub quiet: Option<Duration>,
     /// For the tests alone.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub hook: Option<RunHook>,
 }
 
@@ -335,6 +338,7 @@ pub(crate) struct Live {
     pub(crate) step: Option<SyncStepName>,
     pub(crate) stopping: bool,
     /// Whether a test ended it as a crash would: nothing lets go of it.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) crashed: bool,
     pub(crate) actions_done: u64,
     pub(crate) actions_total: u64,
@@ -359,6 +363,7 @@ impl Live {
             frozen: false,
             step: None,
             stopping: false,
+            #[cfg(any(test, feature = "test-hooks"))]
             crashed: false,
             actions_done: 0,
             actions_total: 0,
@@ -656,6 +661,7 @@ impl Devices {
     }
 
     /// What a test does at a point: `false` is told of it.
+    #[cfg(any(test, feature = "test-hooks"))]
     fn at(&self, point: RunPoint) -> bool {
         self.run.hook.as_ref().is_none_or(|hook| hook(point))
     }

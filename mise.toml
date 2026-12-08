@@ -23,11 +23,7 @@ run = ["cargo build --locked --workspace --all-targets", { task = "desktop:app" 
 
 [tasks.install]
 description = "Build in release and install it: the programs in ~/.local/bin, and the app with its own server, on a Mac Ritornel.app in /Applications and on Linux ~/.local/lib/ritornel with a launcher entry"
-run = [
-    "cargo build --locked --release --package ritornel-server --package ritornelctl",
-    { task = "desktop:app" },
-    "scripts/install.sh",
-]
+run = "scripts/install.sh"
 
 [tasks.check]
 description = "Run everything CI runs"

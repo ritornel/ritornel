@@ -44,7 +44,6 @@ pub(crate) fn with_player(core: &Core) {
                 checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
                 close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
                 fail_at_position_ms: None,
-                fail_saves_after_ms: None,
             };
             let renderer = Box::new(LocalAudioBackend::new(Output::Null { speed: 1 }));
             Player::restore(setup, renderer, stores.server(), None)

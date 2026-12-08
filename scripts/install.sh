@@ -5,7 +5,7 @@
 # ~/.local/lib, with a launcher entry and an icon in $XDG_DATA_HOME. The app
 # starts its own ritornel-server when none is running; the one in
 # ~/.local/bin is for the background service (`ritornel-server service
-# install`) and a headless hub. `mise run install` builds them first.
+# install`) and a headless hub.
 # RITORNEL_BIN_DIR and RITORNEL_APP_DIR choose other places.
 #
 # On Linux without the desktop app's libraries, `scripts/desktop.sh app`
@@ -99,26 +99,27 @@ main() {
     [[ $app_dir == /* ]] || app_dir=$PWD/$app_dir
     cd "$(dirname "$0")/.."
 
-    # Checked before anything is installed. The Linux app is installed only if
-    # `scripts/desktop.sh app` just built it: the server in its bundle is the
-    # one built now.
-    local bundle=apps/desktop/target/release/bundle/ritornel
-    local linux_app=false
-    local launch=""
+    local bundle server ctl launch=""
+    bundle=$(scripts/desktop.sh app)
     if [ "$system" = Darwin ]; then
         refuse_unless_app Ritornel.app Contents/MacOS/ritornel-desktop
-    elif [ "$system" = Linux ]; then
-        if cmp -s target/release/ritornel-server "$bundle/ritornel-server"; then
-            linux_app=true
-            refuse_unless_app ritornel ritornel-desktop
-            launch=$(exec_quoted "$app_dir/ritornel/ritornel-desktop")
-        else
-            echo "The desktop app was not built with this build: installing the programs alone"
-        fi
+    elif [ -n "$bundle" ]; then
+        refuse_unless_app ritornel ritornel-desktop
+        launch=$(exec_quoted "$app_dir/ritornel/ritornel-desktop")
     fi
 
+    server=$(python3 scripts/build-bin.py apps/server/Cargo.toml ritornel-server --release)
+    ctl=$(python3 scripts/build-bin.py apps/ritornelctl/Cargo.toml ritornelctl --release)
     mkdir -p "$bin_dir"
-    install -m 755 target/release/ritornel-server target/release/ritornelctl "$bin_dir/"
+    # Check the installed copy before either program replaces an existing installation.
+    (
+        stage=$(mktemp -d "$bin_dir/.ritornel.XXXXXX")
+        trap 'rm -rf "$stage"' EXIT
+        install -m 755 "$server" "$stage/ritornel-server"
+        install -m 755 "$ctl" "$stage/ritornelctl"
+        python3 scripts/check-shipped-server.py "$stage/ritornel-server"
+        mv -f "$stage/ritornel-server" "$stage/ritornelctl" "$bin_dir/"
+    )
     echo "Installed ritornel-server and ritornelctl in $bin_dir"
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
@@ -126,8 +127,8 @@ main() {
     esac
 
     if [ "$system" = Darwin ]; then
-        install_app apps/desktop/target/release/bundle/Ritornel.app Ritornel.app
-    elif $linux_app; then
+        install_app "$bundle" Ritornel.app
+    elif [ -n "$bundle" ]; then
         install_app "$bundle" ritornel
         # The entry and the icon are named for the window's app ID, which is
         # how a launcher, a Wayland compositor and MPRIS match them up. An

@@ -3,7 +3,7 @@
 //!
 //! The data directory comes from `--data-dir`, `RITORNEL_DATA_DIR`, or the
 //! system's default. A `ritornel-server` beside the program is started when
-//! none is running (with `--output` from `RITORNEL_TEST_OUTPUT`); with none
+//! none is running. Test builds can override its output. With none
 //! beside it, the app only finds one. Where the server outlives the app
 //! (`platform::SERVER_APART`), it is started apart from it, and Quit stops
 //! it, on this run or a later one; elsewhere the launcher holds it, and it
@@ -14,7 +14,6 @@
 //! that holds the directory says it is preparing (`preparing.json`), such
 //! as updating the library after an upgrade, so that the window can say so.
 
-use std::ffi::OsString;
 use std::path::Path;
 use std::process::Child;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -197,9 +196,6 @@ impl EventEmitter<LinkEvent> for Link {}
 /// last repeats.
 const BACKOFF_MS: [u64; 4] = [250, 500, 1000, 2000];
 
-/// The variable whose value is passed to the server it starts as `--output`.
-const OUTPUT_VAR: &str = "RITORNEL_TEST_OUTPUT";
-
 impl Link {
     fn empty(launcher: Option<Arc<Launcher>>, apart: Option<Arc<Program>>) -> Self {
         Self {
@@ -225,13 +221,14 @@ impl Link {
             .and_then(Path::parent)
             .map(|dir| dir.join(crate::platform::server_program()))
             .filter(|path| path.is_file())
-            .map(|path| {
-                let mut program = Program::new(path);
-                if let Some(output) = env(OUTPUT_VAR).filter(|output| !output.is_empty()) {
-                    program.args = vec![OsString::from("--output"), output];
-                }
-                program
-            });
+            .map(Program::new);
+        #[cfg(any(test, feature = "dev-tools"))]
+        let program = program.map(|mut program| {
+            if let Some(output) = env("RITORNEL_TEST_OUTPUT").filter(|output| !output.is_empty()) {
+                program.args = vec!["--output".into(), output];
+            }
+            program
+        });
         let (held, apart) = if crate::platform::SERVER_APART {
             (None, program.map(Arc::new))
         } else {

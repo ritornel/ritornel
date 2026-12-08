@@ -65,14 +65,14 @@ case $system in
         if ((${#missing[@]})); then
             needs="The GPUI desktop app needs the development files of ${missing[*]} (by pkg-config)"
             [[ -z ${CI:-} ]] || { echo "$needs, and CI must not skip it." >&2; exit 1; }
-            echo "$needs: skipped."
+            echo "$needs: skipped." >&2
             exit 0
         fi
         ;;
     *)
         needs="This script runs on macOS and Linux; on Windows, scripts/desktop.ps1 does what it does"
         [[ -z ${CI:-} ]] || { echo "$needs, and CI must not skip it." >&2; exit 1; }
-        echo "$needs: skipped."
+        echo "$needs: skipped." >&2
         exit 0
         ;;
 esac
@@ -82,55 +82,39 @@ gpui() {
     cargo "$1" --manifest-path "$app/Cargo.toml" "${@:2}"
 }
 
-# Builds the debug `ritornel-server` binary for desktop real-server tests and
-# prints its path. Uses default features (matching `mise run test` and `app`),
-# falling back to headless features on Linux only when ALSA dev files are absent.
+build_server() {
+    python3 "$root/scripts/build-bin.py" apps/server/Cargo.toml ritornel-server "$@"
+}
+
+build_desktop() {
+    python3 "$root/scripts/build-bin.py" apps/desktop/Cargo.toml ritornel-gpui "$@"
+}
+
+# On Linux the desktop tests can run a headless server without ALSA dev files.
 build_test_server() {
-    local out bin
-    local feature_args=()
     if [[ $system == Linux ]] && ! pkg-config --exists alsa 2>/dev/null; then
-        feature_args=(--no-default-features --features musicbrainz,portable-sync,extra-image-formats)
+        build_server --no-default-features --features musicbrainz,portable-sync,extra-image-formats
+    else
+        build_server
     fi
-    out=$(
-        cd "$root" && cargo build --locked --package ritornel-server --bin ritornel-server \
-            ${feature_args[@]+"${feature_args[@]}"} \
-            --message-format=json-render-diagnostics
-    ) || return 1
-    bin=$(
-        printf '%s\n' "$out" \
-            | grep '"reason":"compiler-artifact"' \
-            | grep '"name":"ritornel-server"' \
-            | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' \
-            | tail -1
-    )
-    if [[ -z $bin || ! -f $bin ]]; then
-        echo "Could not locate built ritornel-server binary for desktop tests." >&2
-        exit 1
-    fi
-    printf '%s\n' "$bin"
 }
 
-# Builds the release desktop app, enabling `dev-tools` only when `--script` is passed.
 build_run() {
-    local features=()
-    local arg
+    local arg dev_tools=${RITORNEL_TEST_DISPLAY:-}
     for arg in "$@"; do
-        if [[ $arg == --script ]]; then
-            features=(--features dev-tools)
-            break
-        fi
+        [[ $arg != --script ]] || dev_tools=1
     done
-    gpui build --locked --release --quiet ${features[@]+"${features[@]}"}
+    if [[ -n $dev_tools ]]; then
+        build_desktop --release --features dev-tools
+    else
+        build_desktop --release
+    fi
 }
 
-# serve: starts a silent server on the invented library, stopped when this
-# script ends, and waits until it can be found. The server is built with
-# `invent`, which no shipped build has, for the invented library and
-# `--invent-churn`.
+# Starts a silent server and waits until it can be found. Only `run` needs invent.
 serve() {
     data=${data:-$app/.invented/data}
-    (cd "$root" && cargo build --locked --release --quiet -p ritornel-server --features invent)
-    server=$root/target/release/ritornel-server
+    server=$(build_server --release "$@")
     if [[ $data == "$app/.invented/data" && ! -f $data/.invented ]]; then
         mkdir -p "$data" "$app/.invented/root"
         "$server" invent --data-dir "$data" --root "$app/.invented/root" --albums 8600 --showcase
@@ -155,6 +139,8 @@ case "${1:-}" in
         gpui clippy --locked --workspace --all-targets -- -D warnings
         gpui clippy --locked --package ritornel-desktop-gpui --features dev-tools --all-targets -- -D warnings
         RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" gpui doc --locked --workspace --no-deps --document-private-items
+        desktop=$(build_desktop)
+        python3 "$root/scripts/check-shipped-server.py" --desktop "$desktop"
         test_server=$(build_test_server)
         RITORNEL_TEST_SERVER_BIN="$test_server" cargo nextest run --locked --workspace --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}"
         cargo nextest run --locked --package ritornel-desktop-gpui --features dev-tools --manifest-path "$app/Cargo.toml" --config-file "$root/.config/nextest.toml" --profile "${NEXTEST_PROFILE:-ci}" -E 'test(parse_args_gates_script)'
@@ -169,13 +155,14 @@ case "${1:-}" in
         fi
         ;;
     release)
-        gpui build --locked --release
+        desktop=$(build_desktop --release)
+        python3 "$root/scripts/check-shipped-server.py" --desktop "$desktop"
         ;;
     run)
         hide
-        build_run "${@:2}"
-        serve
-        "$app/target/release/ritornel-gpui" --data-dir "$data" "${@:2}"
+        desktop=$(build_run "${@:2}")
+        serve --features invent
+        "$desktop" --data-dir "$data" "${@:2}"
         ;;
     tones)
         hide
@@ -194,43 +181,50 @@ case "${1:-}" in
                     "$folder/0$track Tone of $hz.flac")
             done
         fi
-        build_run "${@:2}"
+        desktop=$(build_run "${@:2}")
         serve
         if [[ ! -f $data/.scanned ]]; then
-            (cd "$root" && cargo build --locked --release --quiet -p ritornelctl)
-            "$root/target/release/ritornelctl" library create --data-dir "$data" >/dev/null
-            "$root/target/release/ritornelctl" scan "$app/.tones/root" --data-dir "$data" >/dev/null
+            ctl=$(python3 "$root/scripts/build-bin.py" apps/ritornelctl/Cargo.toml ritornelctl --release)
+            "$ctl" library create --data-dir "$data" >/dev/null
+            "$ctl" scan "$app/.tones/root" --data-dir "$data" >/dev/null
             touch "$data/.scanned"
         fi
-        "$app/target/release/ritornel-gpui" --data-dir "$data" "${@:2}"
+        "$desktop" --data-dir "$data" "${@:2}"
         ;;
     app)
         # The app and the server it starts, side by side in one bundle, as
         # the launcher looks for them (`ritornel_client::launch`).
-        (cd "$root" && cargo build --locked --release --quiet -p ritornel-server)
-        gpui build --locked --release
+        server=$(build_server --release)
+        desktop=$(build_desktop --release)
+        bundles=$app/target/release/bundle
+        mkdir -p "$bundles"
+        stage=$(mktemp -d "$bundles/.ritornel.XXXXXX")
+        trap 'rm -rf "$stage"' EXIT
         if [[ $system == Linux ]]; then
-            # A folder to put anywhere, the app and its server side by side.
-            folder=$app/target/release/bundle/ritornel
-            rm -rf "$folder"
-            mkdir -p "$folder"
-            cp "$app/target/release/ritornel-gpui" "$folder/ritornel-desktop"
-            cp "$root/target/release/ritornel-server" "$folder/ritornel-server"
-            cp "$app/bundle/icon.png" "$folder/icon.png"
-            echo "built $folder"
-            exit 0
+            bundle=$stage/ritornel
+            mkdir -p "$bundle"
+            cp "$app/bundle/icon.png" "$bundle/icon.png"
+            payload=$bundle
+        else
+            bundle=$stage/Ritornel.app
+            version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$app/Cargo.toml" | head -1)
+            mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+            sed "s/VERSION/$version/" "$app/bundle/Info.plist" >"$bundle/Contents/Info.plist"
+            cp "$app/bundle/icon.icns" "$bundle/Contents/Resources/icon.icns"
+            payload=$bundle/Contents/MacOS
         fi
-        bundle=$app/target/release/bundle/Ritornel.app
-        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$app/Cargo.toml" | head -1)
-        rm -rf "$bundle"
-        mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-        sed "s/VERSION/$version/" "$app/bundle/Info.plist" >"$bundle/Contents/Info.plist"
-        cp "$app/bundle/icon.icns" "$bundle/Contents/Resources/icon.icns"
-        cp "$app/target/release/ritornel-gpui" "$bundle/Contents/MacOS/ritornel-desktop"
-        cp "$root/target/release/ritornel-server" "$bundle/Contents/MacOS/ritornel-server"
-        codesign --force --sign - "$bundle/Contents/MacOS/ritornel-server"
-        codesign --force --sign - "$bundle"
-        echo "built $bundle"
+        cp "$desktop" "$payload/ritornel-desktop"
+        cp "$server" "$payload/ritornel-server"
+        if [[ $system == Darwin ]]; then
+            codesign --force --sign - "$payload/ritornel-server"
+            codesign --force --sign - "$bundle"
+        fi
+        python3 "$root/scripts/check-shipped-server.py" "$payload/ritornel-server" \
+            --desktop "$payload/ritornel-desktop" >&2
+        dest=$bundles/${bundle##*/}
+        rm -rf "$dest"
+        mv "$bundle" "$dest"
+        printf '%s\n' "$dest"
         ;;
     *)
         echo "usage: $0 check | release | app | run [args] | tones [args]" >&2

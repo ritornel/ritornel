@@ -2,6 +2,8 @@
 
 Ritornel was built on macOS first. Linux and Windows came early, while the code is still small, so that nothing comes to depend on macOS by accident. This guide covers what runs on each platform today, how OS-specific code is structured, and the decisions behind each port. How playback and the server work are covered in their own guides.
 
+The desktop packaging scripts copy the executables Cargo reports for each build. Before reporting a bundle, they scan its desktop executable for `RITORNEL_TEST_` and run `check-shipped-server.py` against its server. The installer also checks its staged standalone server before moving it into place.
+
 ## Platform support
 
 | | macOS | Linux | Windows | Headless hub |
