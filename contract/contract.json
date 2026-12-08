@@ -9281,7 +9281,7 @@
             },
             "state": {
               "$ref": "#/$defs/fromServer/$defs/JobState",
-              "description": "`succeeded`, `failed` or `cancelled`."
+              "description": "`succeeded`, `failed` or `canceled`."
             }
           },
           "required": [

@@ -820,6 +820,31 @@ fn capture_context_id_of_another_kind_is_refused() {
 }
 
 #[test]
+fn capture_sent_again_with_a_context_id_of_another_kind_is_refused_not_a_conflict() {
+    let at = library();
+    let listen = at.listen(1, 0, T0, 200_000);
+    assert!(matches!(
+        at.send(&listen, PlayRule::CURRENT),
+        Ingested::Stored(_)
+    ));
+    let mut malformed = listen.clone();
+    malformed.context_kind = "manual".to_owned();
+    malformed.context_id = Some(crate::ContextId::Release(Id::from_bytes([0x5c; 16]).into()));
+    let refused = at.library.history().ingest_listen(
+        &malformed,
+        SendStamps {
+            sent_at_ms: T0,
+            sent_mono_ms: 1,
+            sent_boot: BOOT,
+        },
+        None,
+    );
+    assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
+    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
+    assert_eq!(at.count("SELECT count(*) FROM history_observation"), 1);
+}
+
+#[test]
 fn listen_sent_again_is_duplicate_whatever_order_its_record_keeps() {
     let at = library();
     let listen = at.listen(1, 0, T0, 200_000);

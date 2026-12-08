@@ -73,6 +73,15 @@ pub(crate) fn record(
         .as_ref()
         .ok_or(Error::Corrupt("a listen to deliver that is still open"))?;
     let started = &staged.started;
+    let kind = started.context_kind.as_str();
+    // A context that names nothing never carries an ID: one that does is
+    // malformed, and is quarantined rather than sent without it.
+    let context_id = match started.context_uuid {
+        None => None,
+        Some(id) => Some(ContextId::named(kind, id).ok_or(Error::BadListen(
+            "its context kind names no entity, yet it carries a context ID",
+        ))?),
+    };
     Ok(ListenRecord {
         record_version: LISTEN_RECORD_VERSION,
         observation_id: started.listen_id.into(),
@@ -110,10 +119,8 @@ pub(crate) fn record(
         ended_at_ms: ended.ended_at_ms,
         ended_mono_ms: ended.ended_mono_ms,
         handoff_mono_ms,
-        context_kind: started.context_kind.as_str().to_owned(),
-        context_id: started
-            .context_uuid
-            .and_then(|id| ContextId::named(started.context_kind.as_str(), id)),
+        context_kind: kind.to_owned(),
+        context_id,
         shuffle: started.shuffle,
         output_name: started.output_name.clone(),
         platform: started.platform,
@@ -164,7 +171,13 @@ pub fn forget_superseded_resumes(
 ) -> Result<Vec<crate::Id>, Error> {
     let mut forgotten = Vec::new();
     for staged in staged_resumes(server)? {
-        if holds_another(&record_of(server, &staged)?)? {
+        // A listen no library would take cannot be held by this one: its
+        // delivery quarantines it, and the start goes on.
+        let record = match record_of(server, &staged) {
+            Err(Error::BadListen(_)) => continue,
+            other => other?,
+        };
+        if holds_another(&record)? {
             forget_resume(server, staged.started.listen_id)?;
             forgotten.push(staged.started.listen_id);
         }
@@ -446,5 +459,64 @@ mod tests {
         let depths = outbox_depths(&server, T0).unwrap();
         assert_eq!(depths.pending, 0);
         assert_eq!(depths.quarantined, 1);
+    }
+    #[test]
+    fn delivery_quarantines_context_id_its_kind_does_not_name() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let manual_id = Id::from_bytes([0x24; 16]);
+        let album_id = Id::from_bytes([0x25; 16]);
+        let release = Id::from_bytes([0x26; 16]);
+        server
+            .transact(move |tx, _, _| {
+                for (id, kind) in [(manual_id, "manual"), (album_id, "album")] {
+                    tx.execute(
+                        "INSERT INTO observation_outbox (
+                           observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                           track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                           source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+                           start_reason, start_position_ms, track_duration_ms, context_kind,
+                           context_uuid, shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                           end_position_ms, end_reason, ended_at_ms,
+                           next_attempt_at_ms, queued_at_ms)
+                         VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                           zeroblob(16), 'master', zeroblob(16), 1, ?2, 0, zeroblob(16),
+                           'user_pick', 0, 1000, ?3, ?4, 0, 1000, ?2,
+                           1000, 'finished', ?2, ?2, ?2)",
+                        (id.as_bytes(), T0, kind, release.as_bytes()),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let delivered = deliver_listens_to(
+            &server,
+            &Destination {
+                library: Id::from_bytes([0x35; 16]),
+                ingest: &|record| {
+                    // Only the album's listen is sent, naming its release.
+                    assert_eq!(Id::from(record.observation_id), album_id);
+                    assert_eq!(record.context_id, Some(ContextId::Release(release.into())));
+                    Ok(DeliveryOutcome::Stored)
+                },
+            },
+            &*clock,
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(delivered.delivered, vec![album_id]);
+        let [(quarantined, reason)] = delivered.quarantined.as_slice() else {
+            panic!("{:?}", delivered.quarantined);
+        };
+        assert_eq!(*quarantined, Some(manual_id));
+        assert!(reason.contains("context ID"), "{reason}");
+        assert!(delivered.failed.is_empty());
     }
 }

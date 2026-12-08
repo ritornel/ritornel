@@ -2071,6 +2071,13 @@ fn ingest(
     payload: &str,
     rule: PlayRule,
 ) -> Result<Ingested, Error> {
+    // A record no hub takes is refused before it is compared with what is
+    // held, so sending it again never writes a conflict.
+    if !record.context_is_named() {
+        return Err(Error::BadListen(
+            "its context ID is not of the entity its context kind names",
+        ));
+    }
     let connection = write.connection();
     let played_on = Id::from(record.played_on_server_id);
     let server = server_row(connection, played_on)?.ok_or(Error::BadListen(
@@ -2167,11 +2174,6 @@ fn ingest(
     {
         return Err(Error::BadListen(
             "a reason, a context or a kind of copy it names is not one there is",
-        ));
-    }
-    if !record.context_is_named() {
-        return Err(Error::BadListen(
-            "its context ID is not of the entity its context kind names",
         ));
     }
     let measures = [

@@ -6053,7 +6053,7 @@ export type LastImport = {
    */
   endedAtMs: number,
   /**
-   * `succeeded`, `failed` or `cancelled`.
+   * `succeeded`, `failed` or `canceled`.
    */
   state: JobState,
   /**

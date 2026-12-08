@@ -16,7 +16,7 @@ INSERT INTO history_observation (
   (21, randomblob(16), 1, X'AA', 'stream_import', 1, 15000, 17000, 'none', 12000, 2, 1,
    '{"title":"Blue Glass"}', 2),
   (34, randomblob(16), 2, X'BB', 'adjustment', 1, 18000, 18005, 'none', NULL, 3, 1,
-   '{"verb":"exclude"}', 3);
+   '{"type":"exclude"}', 3);
 
 INSERT INTO history_observation_raw (observation_id, raw_zstd, rev)
 VALUES (21, X'28B52FFD0458B100007B227469746C65223A22426C756520476C617373227DD7942CD4', 2);

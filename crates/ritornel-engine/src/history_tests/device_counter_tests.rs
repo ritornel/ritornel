@@ -1762,8 +1762,8 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
                 read_id,
                 obj1,
                 serde_json::json!({
-                    "readId": read_id,
-                    "snapshotId": snapshot_id,
+                    "deviceReadId": read_id,
+                    "deviceCounterSnapshotId": snapshot_id,
                     "objectKey": key1,
                 })
                 .to_string(),

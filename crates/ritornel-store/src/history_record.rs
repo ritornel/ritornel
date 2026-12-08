@@ -17,7 +17,7 @@ use crate::{Error, cold};
 /// Deterministic 16-byte `history_observation.public_uuid` of an imported or
 /// device observation, derived from its immutable `(endpoint_uuid,
 /// external_key)` identity. An observation Ritornel mints itself, a capture
-/// or a correction, keeps its own UUID, its `external_key`, as its
+/// or an adjustment, keeps its own UUID, its `external_key`, as its
 /// `public_uuid` instead.
 pub fn observation_uuid(endpoint_uuid: [u8; 16], external_key: &[u8]) -> [u8; 16] {
     let mut hash = Sha256::new();

@@ -93,7 +93,7 @@ pub struct ImportSchedule {
 pub struct LastImport {
     /// When it ended.
     pub ended_at_ms: i64,
-    /// `succeeded`, `failed` or `cancelled`.
+    /// `succeeded`, `failed` or `canceled`.
     pub state: JobState,
     /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
