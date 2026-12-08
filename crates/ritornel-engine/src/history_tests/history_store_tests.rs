@@ -669,7 +669,8 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
                         rev)
                      VALUES (randomblob(16),
                              (SELECT id FROM history_endpoint WHERE kind = 'manual'),
-                             x'0c', 'adjustment', 1, 0, 0, 'none', 1, '{}', ?1, ?1)",
+                             x'0c', 'adjustment', 1, 0, 0, 'none', 1, '{\"type\":\"exclude\"}',
+                             ?1, ?1)",
                     [write.rev()],
                 )?;
                 let correction = connection.last_insert_rowid();
@@ -1706,7 +1707,8 @@ fn exclude_listen(at: &Library, key: Id) {
                         rev)
                      VALUES (randomblob(16),
                              (SELECT id FROM history_endpoint WHERE kind = 'manual'),
-                             ?2, 'adjustment', 1, 0, 0, 'none', 1, '{}', ?1, ?1)",
+                             ?2, 'adjustment', 1, 0, 0, 'none', 1, '{\"type\":\"exclude\"}',
+                             ?1, ?1)",
                     (write.rev(), key.as_bytes()),
                 )?;
                 let correction = connection.last_insert_rowid();
@@ -2579,7 +2581,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
         "kind": "adjustment",
         "listenerId": "listener_01a1e10280807e5fa061626364656667",
         "receivedAtMs": 0,
-        "record": {},
+        "record": { "type": "exclude" },
         "recordVersion": 1,
         "zoneBasis": "none",
     });

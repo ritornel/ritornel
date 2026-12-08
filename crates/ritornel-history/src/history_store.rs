@@ -28,9 +28,7 @@ use sha2::{Digest, Sha256};
 use crate::library_store::{OWN_PLAYER, Write, add_player_endpoint};
 use crate::{Client, Error, Id, WriteRequest};
 use ritornel_domain::scrobble::same_track;
-use ritornel_store::history_record::{
-    AdjustmentRecord, CorrectionRecord, RECORD_VERSION, ScrobbleRecord,
-};
+use ritornel_store::history_record::{AdjustmentRecord, RECORD_VERSION, ScrobbleRecord};
 pub use ritornel_store::history_record::{ContextId, LISTEN_RECORD_VERSION, ListenRecord};
 pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
 use ritornel_store::{HistoryInputs, HistorySnapshotToken, SelectSpec, sql_row};
@@ -762,11 +760,15 @@ pub(crate) fn excluded_for(connection: &Connection, reason: &str) -> Result<BTre
     for row in statement.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
-            record_of::<CorrectionRecord>(row, 1)?,
+            record_of::<AdjustmentRecord>(row, 1)?,
         ))
     })? {
         let (id, record) = row?;
-        if record.reason.as_deref() == Some(reason) {
+        if let AdjustmentRecord::Exclude {
+            reason: Some(said), ..
+        } = record
+            && said == reason
+        {
             found.insert(id);
         }
     }

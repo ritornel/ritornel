@@ -157,14 +157,6 @@ capture_words! {
 /// row keeps its record's own version, [`ListenRecord::record_version`].
 pub const RECORD_VERSION: i64 = 1;
 
-/// What an adjustment's record says: why an exclusion was made, if it says.
-/// It reads what [`AdjustmentRecord`] writes.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct CorrectionRecord {
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
 /// An adjustment's record as it is written, by its `type`. What it does not
 /// say is left out rather than written as `null`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -923,9 +915,7 @@ mod tests {
             note: Some("a copy".into()),
         };
         let golden = json!({ "type": "exclude", "reason": "shifted_read", "note": "a copy" });
-        assert_stored_record(&exclude, golden.clone());
-        let read: CorrectionRecord = serde_json::from_value(golden).unwrap();
-        assert_eq!(read.reason.as_deref(), Some("shifted_read"));
+        assert_stored_record(&exclude, golden);
         assert_stored_record(
             &AdjustmentRecord::SetRecording {
                 recording_id: Some(id(2).into()),
