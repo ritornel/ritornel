@@ -888,7 +888,7 @@ pub(crate) fn tick(core: &Core, watch: &mut Watch, now: Now) {
             // folder is looked at when the hub starts whatever its age.
             None => {
                 let due = watched.imported.as_ref().is_none_or(|last| {
-                    now.wall_ms.saturating_sub(last.started_at_ms) >= ms(RESCAN_EVERY)
+                    !(0..ms(RESCAN_EVERY)).contains(&now.wall_ms.saturating_sub(last.started_at_ms))
                 });
                 if due {
                     due_imports.push((key.clone(), folder));

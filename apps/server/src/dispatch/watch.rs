@@ -176,8 +176,8 @@ impl Core {
     }
 
     /// Queues a rescan of a root whose last scan ended `after_ms` or more
-    /// ago, or that was never scanned. A failed scan counts, so a root that
-    /// is offline is not tried again until the timer says.
+    /// ago, was never scanned, or finished ahead of the current wall clock.
+    /// A failed scan counts toward the interval too.
     pub(crate) fn scan_if_stale(
         &self,
         root: &str,
@@ -196,7 +196,9 @@ impl Core {
             match last {
                 Ok(last) => {
                     let ended = last.and_then(|job| job.finished_at_ms);
-                    if ended.is_some_and(|ended| now_ms.saturating_sub(ended) < after_ms) {
+                    if ended
+                        .is_some_and(|ended| (0..after_ms).contains(&now_ms.saturating_sub(ended)))
+                    {
                         return Rescan::NotDue;
                     }
                 }

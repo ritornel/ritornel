@@ -655,7 +655,7 @@ impl Uplink {
         {
             let reach = lock(&self.reach);
             if let (Some(failed), Some(problem)) = (reach.failed_at_ms, &reach.problem)
-                && self.clock.now_ms().saturating_sub(failed) < RETRY_AFTER_MS
+                && (0..RETRY_AFTER_MS).contains(&self.clock.now_ms().saturating_sub(failed))
             {
                 return Err(problem.clone());
             }
@@ -1644,6 +1644,29 @@ pub(crate) mod wait_tests {
             std::sync::Arc::new(SystemClock),
             Duration::from_secs(8),
         )
+    }
+
+    #[tokio::test]
+    async fn backward_clock_step_does_not_extend_the_redial_delay() {
+        use crate::testing::SetClock;
+        use std::sync::Arc;
+
+        let clock = Arc::new(SetClock::at(60_000));
+        let mut uplink = uplink();
+        uplink.clock = clock.clone();
+        let failure = uplink.connect(None, true).await.unwrap_err();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        uplink
+            .link
+            .routes
+            .push(listener.local_addr().unwrap().to_string());
+        clock.set(61_999);
+        assert_eq!(uplink.connect(None, true).await.unwrap_err(), failure);
+        clock.set(59_999);
+        tokio::select! {
+            accepted = listener.accept() => { accepted.unwrap(); }
+            result = uplink.connect(None, true) => panic!("expected a redial, got {result:?}"),
+        }
     }
 
     #[tokio::test]

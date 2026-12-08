@@ -56,7 +56,7 @@ pub(crate) struct Activity {
     /// Each linked server's last call that is activity, in Unix
     /// milliseconds.
     called: HashMap<Id, i64>,
-    /// Until when each linked server that said it plays is taken to play.
+    /// When each linked server last said it plays, in Unix milliseconds.
     playing: HashMap<Id, i64>,
     /// The external players of this hub that play: it sends them audio.
     sounding: HashSet<Id>,
@@ -71,8 +71,7 @@ impl Activity {
     /// The linked server `server` said at `now_ms` whether it plays.
     pub(crate) fn pinged(&mut self, server: Id, playing: bool, now_ms: i64) {
         if playing {
-            self.playing
-                .insert(server, now_ms.saturating_add(PLAYING_HOLDS_MS));
+            self.playing.insert(server, now_ms);
         } else {
             self.playing.remove(&server);
         }
@@ -98,13 +97,17 @@ impl Activity {
     }
 
     fn plays(&self, now_ms: i64) -> bool {
-        !self.sounding.is_empty() || self.playing.values().any(|until| now_ms < *until)
+        !self.sounding.is_empty()
+            || self
+                .playing
+                .values()
+                .any(|at| (0..PLAYING_HOLDS_MS).contains(&now_ms.saturating_sub(*at)))
     }
 
     fn called_within(&self, window_ms: i64, now_ms: i64) -> bool {
         self.called
             .values()
-            .any(|at| now_ms.saturating_sub(*at) < window_ms)
+            .any(|at| (0..window_ms).contains(&now_ms.saturating_sub(*at)))
     }
 }
 
@@ -146,7 +149,7 @@ impl KeptAwake {
         let wanted = keeps_awake(self.setting, &self.activity, now_ms);
         let may_ask = self
             .refused_at_ms
-            .is_none_or(|at| now_ms.saturating_sub(at) >= ASK_AGAIN_MS);
+            .is_none_or(|at| !(0..ASK_AGAIN_MS).contains(&now_ms.saturating_sub(at)));
         if wanted && self.held.is_none() && may_ask && self.asks {
             match crate::platform::stay_awake(
                 "Ritornel keeps this hub awake for its linked servers and players",

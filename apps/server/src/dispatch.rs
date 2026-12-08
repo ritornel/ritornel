@@ -2865,6 +2865,30 @@ mod tests {
     }
 
     #[test]
+    fn linked_activity_expires_after_sleep_or_a_backward_clock_step() {
+        use crate::testing::{SetClock, core_with_clock};
+
+        let at = 3_600_000;
+        let clock = Arc::new(SetClock::at(at));
+        let (core, _scratch) = core_with_clock(Default::default(), clock.clone());
+        let peer = Id::from_bytes([1; 16]);
+        let active = || {
+            let awake = lock(&core.awake);
+            crate::awake::keeps_awake(awake.setting, &awake.activity, core.clock.now_ms())
+        };
+        core.linked_server_called(peer);
+        core.linked_server_pinged(peer, true);
+        assert!(active());
+        clock.set(at + 10 * 3_600_000);
+        assert!(
+            !active(),
+            "the hub was asleep longer than either activity window"
+        );
+        clock.set(at - 1);
+        assert!(!active(), "both activity timestamps are ahead of the clock");
+    }
+
+    #[test]
     fn playback_move_is_a_slow_call() {
         assert!(is_slow_call(PlaybackMove::NAME));
     }

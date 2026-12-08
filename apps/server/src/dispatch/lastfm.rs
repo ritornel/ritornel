@@ -372,11 +372,9 @@ mod enabled {
             // the thread starts one within a minute.
             let after = |interval| {
                 (off.is_none() && !running).then(|| {
-                    if waiting_restore {
-                        now
-                    } else {
-                        ended.map_or(now, |ended| (ended + ms(interval)).max(now))
-                    }
+                    ended
+                        .filter(|&at| !waiting_restore && at <= now)
+                        .map_or(now, |at| at.saturating_add(ms(interval)).max(now))
                 })
             };
             ImportSchedule {
@@ -1160,6 +1158,10 @@ mod tests {
                 "onOpenAfterAtMs": T0 + HOUR,
             })
         );
+        clock.set(T0 - MINUTE);
+        let due_now = schedule(&core, &cli);
+        assert_eq!(due_now["nextAtMs"], T0 - MINUTE);
+        assert_eq!(due_now["onOpenAfterAtMs"], T0 - MINUTE);
         clock.set(T0 + 6 * HOUR - MINUTE);
         assert_eq!(tick(&core, false), Auto::NotDue);
         clock.set(T0 + 6 * HOUR);

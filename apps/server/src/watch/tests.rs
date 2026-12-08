@@ -184,6 +184,18 @@ impl Rig {
         json!({ "commandId": CommandId::from(Id::from_bytes([self.keys; 16])) })
     }
 
+    fn watch_music_pictures(&mut self) {
+        std::fs::write(
+            self.music().join("index.json"),
+            r#"{"format": 1, "artists": []}"#,
+        )
+        .unwrap();
+        let mut import = self.key();
+        import["name"] = json!("music");
+        import["path"] = json!(self.music().to_str().unwrap());
+        self.call("images.import", import);
+    }
+
     fn music(&self) -> PathBuf {
         self.scratch.path().join("music")
     }
@@ -328,6 +340,34 @@ impl Rig {
     fn status(&self) -> Value {
         self.call("server.status", json!({}))["watch"].clone()
     }
+}
+
+#[test]
+fn backward_clock_step_triggers_one_picture_import() {
+    let mut rig = Rig::new();
+    rig.watch_music_pictures();
+    rig.look();
+    rig.at(T0 + 10 * SECOND);
+    rig.look_only();
+    assert_eq!(rig.import(), 1);
+
+    rig.set_back(HOUR);
+    rig.look_only();
+    assert_eq!(rig.import(), 1, "the previous import started in the future");
+    rig.look_only();
+    assert_eq!(rig.import(), 0, "the new import is still fresh");
+}
+
+#[test]
+fn backward_clock_step_triggers_one_timer_rescan() {
+    let mut rig = Rig::new();
+    rig.at(T0 + 10 * SECOND);
+    rig.set_back(HOUR);
+    rig.look();
+    assert_eq!(rig.jobs().len(), 2, "the previous scan ended in the future");
+    rig.run_jobs();
+    rig.look();
+    assert_eq!(rig.jobs().len(), 2, "the new scan is still fresh");
 }
 
 #[test]
@@ -744,15 +784,7 @@ fn a_change_in_a_folder_inside_another_is_a_change_to_both() {
 fn a_picture_folder_with_a_music_roots_name_is_watched_beside_it() {
     let mut rig = Rig::new();
     // One folder, both the music root and a picture folder, by one name.
-    std::fs::write(
-        rig.music().join("index.json"),
-        r#"{"format": 1, "artists": []}"#,
-    )
-    .unwrap();
-    let mut import = rig.key();
-    import["name"] = json!("music");
-    import["path"] = json!(rig.music().to_str().unwrap());
-    rig.call("images.import", import);
+    rig.watch_music_pictures();
     let mut imports = 0;
     for minute in 0..4 {
         rig.at(T0 + minute * 60 * SECOND);
