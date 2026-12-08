@@ -3906,6 +3906,66 @@ fn a_song_none_of_which_is_heard_is_marked_at_once_in_the_live_queue() {
     assert_eq!(rig.queue()[0].2.as_deref(), Some("unreadable"));
 }
 
+impl Rig {
+    /// Plays `tracks` with every mark of an entry as failed refused, and
+    /// ticks once `ms` in: what that tick said.
+    fn fail_unmarked(&mut self, tracks: &[usize], ms: u64) -> Vec<super::PlayerEvent> {
+        self.break_writes("BEFORE UPDATE OF failed_reason ON queue_entry");
+        self.play_tracks(tracks);
+        self.fake.advance(ms);
+        self.player.tick(&self.server, Some(&self.library)).unwrap()
+    }
+
+    fn failed(events: &[super::PlayerEvent]) -> usize {
+        let failed = |event: &&_| matches!(event, super::PlayerEvent::Failed { .. });
+        events.iter().filter(failed).count()
+    }
+}
+
+#[test]
+fn unmarkable_failed_song_pauses_instead_of_buffering() {
+    let mut rig = Rig::new();
+    rig.fake.cut(file(0), 0);
+    // The song fails unheard and cannot be marked: the player pauses on
+    // it rather than waiting on a fetch that never comes, and says so.
+    let events = rig.fail_unmarked(&[0, 1], 10);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 0)
+    );
+    assert!(events.contains(&super::PlayerEvent::State));
+    assert_eq!(Rig::failed(&events), 1);
+
+    // Play tries it again, marks it, and moves on to the next.
+    rig.heal();
+    rig.resume();
+    rig.pass(1_000);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Playing, 1)
+    );
+    assert_eq!(rig.queue()[0].2.as_deref(), Some("unreadable"));
+}
+
+#[test]
+fn unmarkable_next_song_pauses_keeping_closed_listen() {
+    let mut rig = Rig::new();
+    rig.fake.cut(file(0), 5_000);
+    rig.fake.broken(file(1), "unreadable");
+    // The first is heard before it fails, and the next cannot open nor be
+    // marked: the listen closed is still said, as both failures are.
+    let events = rig.fail_unmarked(&[0, 1, 2], 6_000);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 1)
+    );
+    assert!(events.contains(&super::PlayerEvent::ListenClosed));
+    assert_eq!(Rig::failed(&events), 2);
+}
+
 #[test]
 fn an_output_that_stops_answering_after_running_on_into_the_next_song_waits_in_that_song() {
     let mut rig = Rig::new();
@@ -5490,12 +5550,15 @@ struct FailSecondTrack<'a> {
     inner: &'a crate::LibraryStore,
     fail_appearance: Id,
     fail: std::sync::atomic::AtomicBool,
+    refused: std::sync::atomic::AtomicUsize,
 }
 
 impl super::Catalog for FailSecondTrack<'_> {
     fn track(&self, appearance: Id) -> Result<Option<super::TrackDisplay>, crate::Error> {
         if appearance == self.fail_appearance && self.fail.load(std::sync::atomic::Ordering::SeqCst)
         {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err(crate::Error::Playback(
                 "transient lookahead error".to_owned(),
             ));
@@ -5526,7 +5589,7 @@ impl super::Catalog for FailSecondTrack<'_> {
 }
 
 #[test]
-fn prepare_next_error_during_start_still_plays_commits_and_prepares_on_next_tick() {
+fn prepare_next_error_during_start_still_plays_and_commits() {
     let mut rig = Rig::new();
     let req = rig.request("playback.play");
     let what = super::PlayTracks {
@@ -5542,6 +5605,7 @@ fn prepare_next_error_during_start_still_plays_commits_and_prepares_on_next_tick
             inner: &rig.library,
             fail_appearance: rig.tracks[1],
             fail: std::sync::atomic::AtomicBool::new(true),
+            refused: std::sync::atomic::AtomicUsize::new(0),
         };
         rig.player
             .play(req, what, &rig.server, Some(&catalog))
@@ -5555,6 +5619,56 @@ fn prepare_next_error_during_start_still_plays_commits_and_prepares_on_next_tick
     assert!(rig.player.state().position_ms > 0);
     rig.tick();
     assert_eq!(rig.player.status(), Status::Playing);
+}
+
+#[test]
+fn unpreparable_next_song_is_tried_once_per_following_entry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let mut rig = Rig::new();
+    let [play, one, off] =
+        ["playback.play", "playback.set", "playback.set"].map(|m| rig.request(m));
+    let catalog = FailSecondTrack {
+        inner: &rig.library,
+        fail_appearance: rig.tracks[1],
+        fail: AtomicBool::new(true),
+        refused: AtomicUsize::new(0),
+    };
+    let what = super::PlayTracks {
+        tracks: vec![rig.tracks[0], rig.tracks[1]],
+        start: Some(0),
+        context: (ContextKind::Manual, None),
+        actor: None,
+        shuffle: None,
+        known: true,
+    };
+    rig.player
+        .play(play, what, &rig.server, Some(&catalog))
+        .unwrap();
+    let (server, fake) = (&rig.server, &rig.fake);
+    let ticks = |player: &mut Player| {
+        for _ in 0..5 {
+            fake.advance(1_000);
+            player.tick(server, Some(&catalog)).unwrap();
+        }
+        catalog.refused.load(Ordering::SeqCst)
+    };
+    assert_eq!(ticks(&mut rig.player), 1);
+
+    // Another entry follows, then the one that failed again: it is tried
+    // anew, once.
+    let repeat = |repeat| super::Settings {
+        repeat: Some(repeat),
+        ..super::Settings::default()
+    };
+    rig.player
+        .set(one, repeat(super::Repeat::One), server)
+        .unwrap();
+    assert_eq!(ticks(&mut rig.player), 1);
+    rig.player
+        .set(off, repeat(super::Repeat::Off), server)
+        .unwrap();
+    assert_eq!(ticks(&mut rig.player), 2);
 }
 
 #[test]
@@ -5602,6 +5716,7 @@ fn playing_handoff_starts_playing_when_lookahead_prepare_fails_once() {
             inner: &dst.library,
             fail_appearance: dst.tracks[1],
             fail: std::sync::atomic::AtomicBool::new(true),
+            refused: std::sync::atomic::AtomicUsize::new(0),
         };
         dst.player
             .tick(&dst.server, Some(&catalog))
