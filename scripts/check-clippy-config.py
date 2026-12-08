@@ -5,7 +5,7 @@
 #   1. No `.clippy.toml` dotfile exists anywhere (it silently shadows clippy.toml).
 #   2. No Cargo.toml allows Clippy groups, disallowed methods/types, or Rust warnings.
 #   3. Every strict or newly added crate carries a clippy.toml containing every
-#      ban from clippy.template.toml plus its layer-specific bans.
+#      ban and test allowance from clippy.template.toml plus its layer-specific bans.
 #   4. Per-crate lint levels and group priorities preserve the required floors.
 
 import argparse
@@ -69,6 +69,17 @@ UNSAFE_CODE_MINIMUM = {
     "crates/ritornel-playback-alloc-test": "deny",
     "crates/ritornel-windows": "allow",
 }
+
+
+def check_test_allowances(config: dict[str, object], name: str, errors: list[str]) -> None:
+    for key in (
+        "allow-unwrap-in-tests",
+        "allow-expect-in-tests",
+        "allow-panic-in-tests",
+        "allow-indexing-slicing-in-tests",
+    ):
+        if config.get(key) is not True:
+            errors.append(f"{name}: expected {key} = true")
 
 
 def extract_paths(entries: list[object]) -> set[str]:
@@ -154,6 +165,7 @@ def main() -> None:
     required_types = extract_paths(template.get("disallowed-types", []))
 
     errors: list[str] = []
+    check_test_allowances(template, "clippy.template.toml", errors)
 
     # Reject any `.clippy.toml` dotfile because Clippy prefers it over `clippy.toml`.
     for dotfile in sorted(root.rglob(".clippy.toml")):
@@ -194,6 +206,7 @@ def main() -> None:
             errors.append(f"{crate}: clippy.toml exists; remove crate from LEGACY_UNMIGRATED_CRATES")
         checked += 1
         cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        check_test_allowances(cfg, f"{crate}/clippy.toml", errors)
         methods = extract_paths(cfg.get("disallowed-methods", []))
         types = extract_paths(cfg.get("disallowed-types", []))
 

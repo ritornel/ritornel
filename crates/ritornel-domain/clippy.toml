@@ -1,6 +1,11 @@
 # Root bans from clippy.template.toml, plus pure-domain clock bans.
 # Checked by scripts/check-clippy-config.py.
 
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
 disallowed-methods = [
     { path = "tokio::runtime::Runtime::new", reason = "do not create nested Tokio runtimes; receive a Handle or stay async" },
     { path = "tokio::runtime::Builder::new_multi_thread", reason = "do not create nested Tokio runtimes; receive a Handle or stay async" },

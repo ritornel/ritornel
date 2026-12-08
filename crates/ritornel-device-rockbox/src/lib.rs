@@ -6,18 +6,6 @@
 //! with the probe and recognises nothing. Rockbox's settings and its log are
 //! read, and neither they nor its database are ever written.
 
-// Tests may unwrap and index. Everything else is held to the workspace's
-// lints, which CI denies.
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
-
 use std::sync::Arc;
 
 use ritornel_device::mounted::{Eject, Family, Files, MountedSession};

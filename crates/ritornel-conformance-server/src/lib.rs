@@ -14,16 +14,6 @@
 //! satellite upgrade pass land; until then `scripts/contract_replica.py` gates
 //! additive replica DDL rules in CI.
 
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
-
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::SocketAddr;

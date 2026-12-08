@@ -12,7 +12,13 @@ import guardrails_lib as gl
 script = pathlib.Path(__file__).resolve().parent / "check-clippy-config.py"
 failed = False
 
-TEMPLATE = """disallowed-methods = [
+TEST_ALLOWANCES = """allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+"""
+
+TEMPLATE = TEST_ALLOWANCES + """disallowed-methods = [
     { path = "tokio::runtime::Runtime::new", reason = "no nested runtime" },
     { path = "std::thread::spawn", reason = "use pool" },
 ]
@@ -75,6 +81,14 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
             failed = True
 
     expect(True, "when every strict crate carries root and layer bans")
+
+    for path in (root / "clippy.template.toml", root / "crates/ritornel-domain/clippy.toml"):
+        valid = path.read_text(encoding="utf-8")
+        for setting in TEST_ALLOWANCES.splitlines():
+            for replacement in ("", setting.replace("true", "false")):
+                write(path, valid.replace(setting, replacement))
+                expect(False, f"when {path.name} omits or disables {setting}", f"expected {setting}")
+        write(path, valid)
 
     if gl.LEGACY_UNMIGRATED_CRATES:
         legacy = root / sorted(gl.LEGACY_UNMIGRATED_CRATES)[0]
@@ -156,12 +170,12 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
     # Dropping a root ban in a crate clippy.toml fails.
     write(
         root / "crates/ritornel-store/clippy.toml",
-        'disallowed-methods = [\n'
+        TEST_ALLOWANCES + 'disallowed-methods = [\n'
         '    { path = "rusqlite::Row::get", reason = "use sql_row!" },\n'
         '    { path = "rusqlite::Row::get_ref", reason = "use sql_row!" },\n'
         ']\n',
     )
-    expect(False, "when a crate clippy.toml drops root bans")
+    expect(False, "when a crate clippy.toml drops root bans", "drops root disallowed-methods")
 
     # Dropping a layer ban fails.
     write(root / "crates/ritornel-store/clippy.toml", TEMPLATE)

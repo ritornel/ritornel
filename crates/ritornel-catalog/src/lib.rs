@@ -1,15 +1,5 @@
 //! Scanning, artwork, catalog queries, curation and resident catalog projection.
 
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
-
 // Rust visibility cannot be selected with cfg_attr. Keep one definition for
 // helpers used by both the catalog and the engine's cross-crate tests.
 macro_rules! test_helper {

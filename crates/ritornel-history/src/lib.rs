@@ -1,18 +1,6 @@
 //! Listening history, external imports, scrobble delivery, portable play logs
 //! and counters, ratings, export, and record health over [`ritornel_store`].
 
-// Tests may unwrap and index. Everything else is held to the workspace's
-// lints, which CI denies.
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::indexing_slicing
-    )
-)]
-
 use std::ops::Deref;
 
 // Rust visibility cannot be selected with cfg_attr. Keep one definition for
