@@ -15,7 +15,7 @@ use crate::store::{
     Staged, delivered, delivery_failed, delivery_quarantined, due_deliveries, forget_resume,
     staged_in, staged_record, staged_resumes,
 };
-use crate::{Clock, Error, ServerStore};
+use crate::{Clock, Error, QUARANTINED_AT_MS, ServerStore};
 use ritornel_store::history_record::{ContextId, LISTEN_RECORD_VERSION, ListenRecord};
 use ritornel_store::sqlite::snapshot;
 
@@ -291,7 +291,8 @@ pub fn deliver_listens_to(
             }
             Err(error) => {
                 let wait = (1000_i64 << delivery.attempts.clamp(0, 20)).min(max_backoff_ms);
-                let at = now.saturating_add(wait);
+                // Held short of quarantine, as the row is.
+                let at = now.saturating_add(wait).min(QUARANTINED_AT_MS - 1);
                 delivery_failed(server, delivery.row, error.to_string(), at)?;
                 next_due_ms = Some(next_due_ms.map_or(at, |next| next.min(at)));
                 done.failed.push((listen_id, error.to_string()));
@@ -465,6 +466,70 @@ mod tests {
         assert_eq!(depths.pending, 0);
         assert_eq!(depths.quarantined, 1);
     }
+
+    /// Queues a closed listen whose delivery is next tried at `next_at_ms`.
+    fn queue(server: &ServerStore, listen: Id, next_at_ms: i64) {
+        server
+            .transact(move |tx, _, _| {
+                tx.execute(
+                    "INSERT INTO observation_outbox (
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+                       start_reason, start_position_ms, track_duration_ms, context_kind,
+                       shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                       end_position_ms, end_reason, ended_at_ms,
+                       next_attempt_at_ms, queued_at_ms)
+                     VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                       zeroblob(16), 'master', zeroblob(16), 1, 1000, 0, zeroblob(16),
+                       'user_pick', 0, 1000, 'manual', 0, 1000, 1000,
+                       1000, 'finished', 1000, ?2, 1000)",
+                    (listen.as_bytes(), next_at_ms),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn quarantined_row_stays_put_at_clock_end() {
+        const NOW: i64 = i64::MAX - MAX_BACKOFF_MS;
+        let clock = Arc::new(FixedClock::at(NOW));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let library = Id::from_bytes([0x34; 16]);
+        queue(&server, Id::from_bytes([0x29; 16]), QUARANTINED_AT_MS);
+        let (due, next) = crate::store::due_deliveries(&server, library, NOW, PER_PASS).unwrap();
+        assert!(due.is_empty());
+        assert_eq!(next, None);
+        let depths = outbox_depths(&server, NOW).unwrap();
+        assert_eq!(
+            (depths.pending, depths.ready, depths.quarantined),
+            (0, 0, 1)
+        );
+
+        // A transient failure there is put off short of quarantine.
+        clock.set(i64::MAX - 1);
+        queue(&server, Id::from_bytes([0x2a; 16]), i64::MAX - 2);
+        let delivered = deliver_listens_to(
+            &server,
+            &Destination {
+                library,
+                ingest: &|_| Err(Error::Corrupt("the hub could not take it")),
+            },
+            &*clock,
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(delivered.failed.len(), 1);
+        assert_eq!(delivered.next_due_ms, Some(QUARANTINED_AT_MS - 1));
+        let depths = outbox_depths(&server, NOW).unwrap();
+        assert_eq!((depths.pending, depths.quarantined), (1, 1));
+    }
+
     #[test]
     fn retry_put_off_while_clock_ran_ahead_is_due_once_it_is_back() {
         const T0: i64 = 1_763_000_000_000;
@@ -474,33 +539,11 @@ mod tests {
                 .unwrap();
         let ahead = Id::from_bytes([0x27; 16]);
         let waiting = Id::from_bytes([0x28; 16]);
-        // One put off by a pass whose clock read ten days ahead, and one by
-        // the longest backoff from now.
-        for (listen, next_at_ms) in [
-            (ahead, T0 + 10 * 24 * 60 * 60 * 1000),
-            (waiting, T0 + MAX_BACKOFF_MS),
-        ] {
-            server
-                .transact(move |tx, _, _| {
-                    tx.execute(
-                        "INSERT INTO observation_outbox (
-                           observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                           track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
-                           source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
-                           start_reason, start_position_ms, track_duration_ms, context_kind,
-                           shuffle, checkpoint_position_ms, checkpoint_at_ms,
-                           end_position_ms, end_reason, ended_at_ms,
-                           next_attempt_at_ms, queued_at_ms)
-                         VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
-                           zeroblob(16), 'master', zeroblob(16), 1, ?2, 0, zeroblob(16),
-                           'user_pick', 0, 1000, 'manual', 0, 1000, ?2,
-                           1000, 'finished', ?2, ?3, ?2)",
-                        (listen.as_bytes(), T0, next_at_ms),
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
-        }
+        // One put off by a pass whose clock read ten days ahead, one by the
+        // longest backoff from now, and one quarantined.
+        queue(&server, ahead, T0 + 10 * 24 * 60 * 60 * 1000);
+        queue(&server, waiting, T0 + MAX_BACKOFF_MS);
+        queue(&server, Id::from_bytes([0x2b; 16]), QUARANTINED_AT_MS);
         let delivered = deliver_listens_to(
             &server,
             &Destination {
@@ -516,7 +559,10 @@ mod tests {
         assert_eq!(delivered.delivered, [ahead]);
         assert_eq!(delivered.next_due_ms, Some(T0 + MAX_BACKOFF_MS));
         let depths = outbox_depths(&server, T0).unwrap();
-        assert_eq!((depths.pending, depths.ready), (1, 0));
+        assert_eq!(
+            (depths.pending, depths.ready, depths.quarantined),
+            (1, 0, 1)
+        );
     }
 
     #[test]

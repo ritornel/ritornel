@@ -250,18 +250,25 @@ fn continuation_joins_only_listen_that_may_be_continued() {
             .collect::<Vec<_>>(),
         [(Some(240_000), true), (Some(230_000), true)]
     );
-    for end_reason in [
-        EndReason::Shutdown,
-        EndReason::Crash,
-        EndReason::OutputLost,
-        EndReason::Stopped,
-    ] {
+    for &end_reason in EndReason::ALL {
         let cut = Listen {
             end_reason,
             ..whole.clone()
         };
-        let [play] = plays(&[cut, again.clone()]).try_into().unwrap();
-        assert_eq!(play.played_ms, Some(470_000), "{end_reason:?}");
+        let played: Vec<_> = plays(&[cut, again.clone()])
+            .iter()
+            .map(|play| play.played_ms)
+            .collect();
+        let joins = matches!(
+            end_reason,
+            EndReason::Shutdown | EndReason::Crash | EndReason::OutputLost | EndReason::Stopped
+        );
+        let expected = if joins {
+            vec![Some(470_000)]
+        } else {
+            vec![Some(240_000), Some(230_000)]
+        };
+        assert_eq!(played, expected, "{end_reason:?}");
     }
 }
 

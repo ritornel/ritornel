@@ -1963,11 +1963,12 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
         let fresh = Id::from_bytes([0x5e; 16]);
         let mut later = record.clone();
         later["recordVersion"] = serde_json::json!(record["recordVersion"].as_u64().unwrap() + 1);
-        // A later version need not keep this one's shape.
+        // Another version need not keep this one's shape.
         let mut reshaped = later.clone();
         reshaped.as_object_mut().unwrap().remove("trackId").unwrap();
         let mut older = record.clone();
         older["recordVersion"] = serde_json::json!(record["recordVersion"].as_u64().unwrap() - 1);
+        older.as_object_mut().unwrap().remove("trackId").unwrap();
         let mut elsewhere = record.clone();
         elsewhere["sourceRevisionNumber"] = serde_json::json!(999_999);
         for (mut odd, refusal) in [

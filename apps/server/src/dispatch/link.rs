@@ -130,7 +130,7 @@ fn not_a_hub() -> RpcError {
 /// `invalid` with the reason `malformed_record`, or `idempotency_mismatch`.
 /// Anything else is tried again, since re-linking, a restore or an updated
 /// hub may take it: `invalid` with no reason or another, `unsupported` for
-/// a later record version, and a code from a newer hub.
+/// an unread record version, and a code from a newer hub.
 fn listen_refused(error: RpcError) -> ritornel_engine::Error {
     let permanent = match error.known_kind() {
         ErrorCode::IdempotencyMismatch => true,
@@ -1386,9 +1386,6 @@ impl Core {
         }
         let record: ListenRecord = serde_json::from_value(params.record)
             .map_err(|error| malformed(format!("that is not a listen: {error}")))?;
-        if record.record_version != LISTEN_RECORD_VERSION {
-            return Err(unread_version(u64::from(record.record_version)));
-        }
         if !record.context_is_named() {
             return Err(malformed(
                 "that listen's context ID is not of the entity its context kind names",

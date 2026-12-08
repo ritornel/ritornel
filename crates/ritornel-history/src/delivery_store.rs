@@ -1208,6 +1208,7 @@ impl crate::History<'_> {
         limit: usize,
     ) -> Result<Vec<Due>, Error> {
         let now = self.clock_now_ms();
+        let latest_due_ms = now.saturating_add(LONGEST_RETRY_MS);
         let due = move |connection: &Connection,
                         _: &HistorySnapshotToken|
               -> Result<Vec<(i64, bool)>, Error> {
@@ -1221,13 +1222,12 @@ impl crate::History<'_> {
                  WHERE endpoint_id = ?1
                    AND (state = 'pending' OR (state = 'unknown' AND detail = ?3))
                    AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?2
-                        OR next_attempt_at_ms > ?2 + ?4)
+                        OR next_attempt_at_ms > ?4)
                  ORDER BY sent_at_s, id",
             )?;
-            let rows = statement
-                .query_map((endpoint, now, SEND_AGAIN, LONGEST_RETRY_MS), |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?;
+            let rows = statement.query_map((endpoint, now, SEND_AGAIN, latest_due_ms), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
             Ok(rows.collect::<Result<_, _>>()?)
         };
         if self.read_snapshot(move |connection| {

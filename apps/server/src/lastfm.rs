@@ -1422,8 +1422,8 @@ mod enabled {
                                 });
                                 if let Some(Ok(Some(_))) = held {
                                     warn!(
-                                        "Last.fm listed fewer scrobbles than it counted: \
-                                         scrobbling stays held until an import lists them all"
+                                        "Last.fm's listing did not match its scrobble count: \
+                                         scrobbling stays held until an import matches it"
                                     );
                                 }
                                 None
@@ -1751,7 +1751,7 @@ mod enabled {
                                         limited = true;
                                         Settled::Later {
                                             detail: message,
-                                            at_ms: now + DAILY_LIMIT_RETRY_MS,
+                                            at_ms: now.saturating_add(DAILY_LIMIT_RETRY_MS),
                                         }
                                     }
                                     Outcome::Ignored { code, message } => Settled::Ignored {
@@ -1773,7 +1773,7 @@ mod enabled {
                         Unsent::Later(detail) => (
                             Settled::Later {
                                 detail,
-                                at_ms: now + RETRY_MS,
+                                at_ms: now.saturating_add(RETRY_MS),
                             },
                             None,
                         ),
@@ -1782,7 +1782,7 @@ mod enabled {
                             (
                                 Settled::Later {
                                     detail,
-                                    at_ms: now + RETRY_MS,
+                                    at_ms: now.saturating_add(RETRY_MS),
                                 },
                                 Some(
                                     "Last.fm refused the session: nothing is scrobbled until a \
@@ -2470,6 +2470,47 @@ mod enabled {
             tokio::time::advance(DAILY_LIMIT_WAIT).await;
             send_due(&state, &store, &client, || false).await;
             assert_eq!(client.sent_count(), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn retry_at_clock_end_saturates() {
+            // The daily limit, then a batch to send again, then the session
+            // refused.
+            for unsent in [
+                None,
+                Some(Unsent::Later("503 Service Unavailable".to_owned())),
+                Some(Unsent::SignInAgain("invalid session key".to_owned())),
+            ] {
+                let state = ScrobbleState::default();
+                let mut store = FakeStore::new(session("KEY_A", true)).max_batches(1);
+                store.now = i64::MAX - 1;
+                let client = FakeClient::new(move |_, plays: &[ToScrobble]| match &unsent {
+                    None => Ok(plays
+                        .iter()
+                        .map(|_| Outcome::Ignored {
+                            code: 5,
+                            message: "daily limit".to_owned(),
+                        })
+                        .collect()),
+                    Some(unsent) => Err(unsent.clone()),
+                });
+                send_due(&state, &store, &client, || false).await;
+                let settled = store.settled_batches.lock().unwrap();
+                assert_eq!(settled.len(), 1);
+                assert_eq!(settled[0].len(), 50);
+                for (_, later) in &settled[0] {
+                    assert!(
+                        matches!(
+                            later,
+                            Settled::Later {
+                                at_ms: i64::MAX,
+                                ..
+                            }
+                        ),
+                        "{later:?}"
+                    );
+                }
+            }
         }
 
         #[tokio::test(start_paused = true)]
