@@ -191,7 +191,7 @@ fn said(error: &Error) -> Option<(Mark, &'static str)> {
         Error::Call(rpc) if rpc.reason() == Some(ErrorReason::PlayerBusy) => {
             (Mark::here(Status::Need), "Busy. Try again in a moment")
         }
-        Error::Call(rpc) => failed(match rpc.data.code {
+        Error::Call(rpc) => failed(match rpc.known_kind() {
             ErrorCode::Unsupported => "There’s no player there",
             ErrorCode::Unavailable => "The server cannot play that now",
             ErrorCode::NotFound => "That is no longer in the library",

@@ -1456,6 +1456,91 @@ impl Drop for AuthorizerGuard<'_> {
     }
 }
 
+/// While a [`WriteScope::NonCatalog`] write's work runs, refuses every
+/// statement that would change the catalog, whether by its own SQL, a
+/// trigger, or an FTS5 table, and notes that it did. Only that scope is
+/// watched. The statement cache is flushed as it starts, so that no
+/// statement prepared before it slips past.
+struct CatalogWatch<'a> {
+    connection: &'a mut Connection,
+    refused: Option<Arc<AtomicBool>>,
+}
+
+impl<'a> CatalogWatch<'a> {
+    fn install(connection: &'a mut Connection, watched: bool) -> Result<Self, Error> {
+        let refused = watched.then(|| Arc::new(AtomicBool::new(false)));
+        if let Some(refused) = &refused {
+            let refused = Arc::clone(refused);
+            connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if changes_catalog(&ctx) {
+                    refused.store(true, Ordering::Relaxed);
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }))?;
+            connection.flush_prepared_statement_cache();
+        }
+        Ok(Self {
+            connection,
+            refused,
+        })
+    }
+
+    fn refused(&self) -> bool {
+        self.refused
+            .as_ref()
+            .is_some_and(|refused| refused.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for CatalogWatch<'_> {
+    fn drop(&mut self) {
+        if self.refused.is_some() {
+            let _ = self
+                .connection
+                .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        }
+    }
+}
+
+/// Whether a statement would change what catalog projection writes, or the
+/// curation decisions it reads, which no [`WriteScope::NonCatalog`] write
+/// does. Two kinds of change leave the catalog as it is: history's plays
+/// totals (`plays` and `rev` of `track` and `release`), and a file's
+/// ReplayGain, kept in its `source_item_facts` (the gain columns, in a row of
+/// its own where none was read yet). Items history imports, such as
+/// scrobbled songs, are kept in `source_item` too, so items are not checked.
+fn changes_catalog(ctx: &AuthContext<'_>) -> bool {
+    let catalog = |table: &str| table == "curation_decision" || is_catalog_projection_table(table);
+    ctx.database_name.is_none_or(|db| db == "main")
+        && match ctx.action {
+            AuthAction::Insert { table_name } => {
+                table_name != "source_item_facts" && catalog(table_name)
+            }
+            AuthAction::Delete { table_name } => catalog(table_name),
+            AuthAction::Update {
+                table_name,
+                column_name,
+            } => {
+                catalog(table_name)
+                    && !matches!(
+                        (table_name, column_name),
+                        ("track" | "release", "plays" | "rev")
+                            | (
+                                "source_item_facts",
+                                "gain_read"
+                                    | "track_gain_db"
+                                    | "track_peak"
+                                    | "album_gain_db"
+                                    | "album_peak"
+                            )
+                    )
+            }
+            _ => false,
+        }
+}
+
 type CatalogAuthorizerGuard<'a> = AuthorizerGuard<'a>;
 
 impl<'a> CatalogAuthorizerGuard<'a> {
@@ -1840,8 +1925,9 @@ fn write_in(
     let (rev, mut catalog_revision, mut projected_catalog_revision) =
         take_revision(connection, hub)?;
     let (result_json, touched, catalog_changed, projected_catalog_changed, changed) = {
+        let watch = CatalogWatch::install(connection, request.scope == WriteScope::NonCatalog)?;
         let write = Write {
-            connection,
+            connection: watch.connection,
             rev,
             now_ms,
             entropy,
@@ -1850,16 +1936,28 @@ fn write_in(
             projected_catalog_changed: Cell::new(false),
             history_input_changed: Cell::new(false),
         };
-        let result_json = work(&write)?;
+        let result = work(&write);
+        // A refused statement fails, and the write may have gone on past it.
+        if watch.refused() {
+            return Err(Error::CatalogInNonCatalogWrite {
+                method: request.origin.method,
+            });
+        }
         (
-            result_json,
+            result?,
             write.touched.get(),
             write.catalog_changed.get(),
             write.projected_catalog_changed.get(),
             write.history_input_changed.get(),
         )
     };
-    debug_assert!(request.scope != WriteScope::NonCatalog || !catalog_changed);
+    // Checked in every build: a non-catalog write that says it changed the
+    // catalog is rolled back rather than committed under the wrong scope.
+    if request.scope == WriteScope::NonCatalog && catalog_changed {
+        return Err(Error::CatalogInNonCatalogWrite {
+            method: request.origin.method,
+        });
+    }
     let was_synced = projected_catalog_revision == catalog_revision;
     if catalog_changed {
         connection.execute(
@@ -2151,6 +2249,108 @@ mod tests {
 
     fn settings(store: &LibraryStore) -> Vec<String> {
         rows(store, "SELECT key, rev FROM library_setting ORDER BY id")
+    }
+
+    #[test]
+    fn non_catalog_write_that_changes_catalog_is_rolled_back() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        let catalog = || rows(&store, "SELECT catalog_revision FROM library_meta");
+        let (before, catalog_before) = (bookkeeping(&store), catalog());
+        let refused = store.write(setting_request(Some(command(0x01, "a"))), |write| {
+            let result = set("volume")(write)?;
+            write.advance_catalog_revision();
+            Ok(result)
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(Error::CatalogInNonCatalogWrite {
+                    method: "test.write"
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(bookkeeping(&store), before);
+        assert_eq!(catalog(), catalog_before);
+        assert!(settings(&store).is_empty());
+    }
+
+    #[test]
+    fn non_catalog_write_that_changes_catalog_rows_unmarked_is_rolled_back() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        let catalog = || {
+            rows(
+                &store,
+                "SELECT (SELECT catalog_revision FROM library_meta),
+                        (SELECT count(*) FROM artist_credit),
+                        (SELECT count(*) FROM search_text)",
+            )
+        };
+        let (before, catalog_before) = (bookkeeping(&store), catalog());
+        // A catalog row changed by the write's own SQL, by a trigger, and by
+        // FTS5 into its shadow tables, none of them marked.
+        for (at, sql) in [
+            (
+                1,
+                "INSERT INTO artist_credit (display_text, rev) VALUES ('Invented', 1)",
+            ),
+            (
+                2,
+                "CREATE TEMP TRIGGER smuggle AFTER INSERT ON library_setting BEGIN
+                   INSERT INTO artist_credit (display_text, rev) VALUES ('Invented', 1);
+                 END",
+            ),
+            (
+                3,
+                "INSERT INTO search_text (title, artist, album) VALUES ('a', 'b', 'c')",
+            ),
+            (
+                4,
+                "UPDATE release SET display_title = 'Invented' WHERE id > 0",
+            ),
+            (
+                6,
+                "UPDATE source_item_facts SET claims_json = '[]' WHERE revision_id > 0",
+            ),
+        ] {
+            let refused = store.write(setting_request(Some(command(at, "a"))), move |write| {
+                write.connection().execute_batch(sql)?;
+                set("volume")(write)
+            });
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::CatalogInNonCatalogWrite {
+                        method: "test.write"
+                    })
+                ),
+                "{sql}: {refused:?}"
+            );
+            assert_eq!(bookkeeping(&store), before, "{sql}");
+            assert_eq!(catalog(), catalog_before, "{sql}");
+            assert!(settings(&store).is_empty(), "{sql}");
+        }
+        // History's plays totals are not the catalog.
+        store
+            .write(setting_request(Some(command(5, "a"))), |write| {
+                let plays = "UPDATE track SET plays = 0, rev = ?1 WHERE id > 0";
+                write.connection().execute(plays, [write.rev()])?;
+                set("volume")(write)
+            })
+            .unwrap();
+        // The watch ends with the write: a catalog write after it is let be.
+        let scoped =
+            request("test.catalog", None).scoped(WriteScope::Arbitrary, InvalidationSet::NONE);
+        store
+            .write(scoped, |write| {
+                write.connection().execute(
+                    "INSERT INTO artist_credit (display_text, rev) VALUES ('Invented', ?1)",
+                    [write.rev()],
+                )?;
+                write.advance_catalog_revision();
+                Ok(String::new())
+            })
+            .unwrap();
     }
 
     #[test]

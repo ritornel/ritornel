@@ -449,6 +449,19 @@ impl RpcError {
     pub fn kind(&self) -> ErrorCode {
         self.data.code
     }
+
+    /// [`kind`](Self::kind), with a code this side does not know, from a
+    /// newer peer, read as the known code its `retryable` makes it most
+    /// like: [`Unavailable`](ErrorCode::Unavailable) when it may pass later,
+    /// [`Internal`](ErrorCode::Internal) when it will not. Decide by this,
+    /// and relay by it, so a newer code is never mistaken for a refusal.
+    pub fn known_kind(&self) -> ErrorCode {
+        match self.data.code {
+            ErrorCode::Unrecognized if self.data.retryable => ErrorCode::Unavailable,
+            ErrorCode::Unrecognized => ErrorCode::Internal,
+            code => code,
+        }
+    }
 }
 
 impl fmt::Display for RpcError {
@@ -497,6 +510,18 @@ mod tests {
         assert_eq!(later, ErrorCode::Unrecognized);
         assert!(serde_json::to_value(later).is_err());
         assert!(serde_json::from_value::<ErrorCode>(json!({ "future": null })).is_err());
+    }
+
+    #[test]
+    fn known_kind_reads_an_unknown_code_by_retryable() {
+        for code in ErrorCode::ALL {
+            assert_eq!(RpcError::new(*code, "").known_kind(), *code);
+        }
+        let mut later = RpcError::new(ErrorCode::Unrecognized, "later");
+        later.data.retryable = true;
+        assert_eq!(later.known_kind(), ErrorCode::Unavailable);
+        later.data.retryable = false;
+        assert_eq!(later.known_kind(), ErrorCode::Internal);
     }
 
     #[test]

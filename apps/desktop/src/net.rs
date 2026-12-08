@@ -293,7 +293,7 @@ pub(crate) fn no_library(error: &ritornel_client::Error) -> bool {
     matches!(
         error,
         ritornel_client::Error::Call(rpc)
-            if rpc.data.code == ErrorCode::Unavailable
+            if rpc.known_kind() == ErrorCode::Unavailable
                 && rpc.reason() == Some(ErrorReason::NoLibrary)
     )
 }

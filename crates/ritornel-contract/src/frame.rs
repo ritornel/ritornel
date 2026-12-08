@@ -8,7 +8,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::{ErrorCode, RpcError};
+use crate::RpcError;
 
 /// The `jsonrpc` member of every frame.
 const VERSION: &str = "2.0";
@@ -324,12 +324,11 @@ fn error_value(error: &RpcError) -> Value {
     let mut data = Map::new();
     // A server never writes a code it cannot name. One a newer hub sent a
     // satellite goes on as the code its `retryable` makes it most like.
-    let (number, code) = match error.data.code {
-        ErrorCode::Unrecognized if error.data.retryable => {
-            (ErrorCode::Unavailable.rpc_code(), ErrorCode::Unavailable)
-        }
-        ErrorCode::Unrecognized => (ErrorCode::Internal.rpc_code(), ErrorCode::Internal),
-        code => (error.code, code),
+    let code = error.known_kind();
+    let number = if code == error.kind() {
+        error.code
+    } else {
+        code.rpc_code()
     };
     data.insert("code".to_owned(), Value::from(code.as_str()));
     data.insert("retryable".to_owned(), Value::from(error.data.retryable));
@@ -349,7 +348,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::ErrorReason;
+    use crate::{ErrorCode, ErrorReason};
 
     fn value(frame: &Frame) -> Value {
         serde_json::from_str(&frame.encode()).unwrap()

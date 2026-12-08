@@ -403,7 +403,7 @@ impl Core {
                     return Ok(true);
                 }
                 Err(error)
-                    if error.kind() == ErrorCode::Unavailable
+                    if error.known_kind() == ErrorCode::Unavailable
                         && !is_player_busy(&error)
                         && self.is_stale_unaccepted(&pending) =>
                 {

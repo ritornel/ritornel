@@ -244,7 +244,8 @@ impl Core {
 }
 
 pub(super) fn is_query_session_closed_fallback(err: &RpcError) -> bool {
-    err.data.code == ErrorCode::Unavailable && err.reason() == Some(ErrorReason::QuerySessionClosed)
+    err.known_kind() == ErrorCode::Unavailable
+        && err.reason() == Some(ErrorReason::QuerySessionClosed)
 }
 
 #[cfg(test)]

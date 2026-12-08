@@ -1472,7 +1472,7 @@ impl Core {
         outcome: Result<Value, RpcError>,
     ) -> Frame {
         if let Err(failed) = &outcome
-            && failed.kind() == ErrorCode::Internal
+            && failed.known_kind() == ErrorCode::Internal
         {
             error!(session = session.id(), error = %failed.message, "a call failed");
         }

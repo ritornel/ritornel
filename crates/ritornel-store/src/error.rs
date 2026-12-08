@@ -123,6 +123,12 @@ pub enum Error {
     /// The library changed between a resolution's plan and its write, so
     /// the plan was not written. It is made again.
     PlanStale,
+    /// A write scoped as [`crate::WriteScope::NonCatalog`] changed the
+    /// catalog, which is a bug in that write: it was rolled back.
+    CatalogInNonCatalogWrite {
+        /// The write's method.
+        method: &'static str,
+    },
     /// A request names something that is not there.
     NotFound(&'static str),
     /// A request cannot be carried out as it is.
@@ -266,6 +272,10 @@ impl fmt::Display for Error {
             }
             Self::FailPoint => f.write_str("stopped at a fail point"),
             Self::PlanStale => f.write_str("the library changed while a resolution was planned"),
+            Self::CatalogInNonCatalogWrite { method } => write!(
+                f,
+                "{method}, a write scoped to leave the catalog alone, changed it: rolled back"
+            ),
             Self::NotFound(what) | Self::Invalid(what) => f.write_str(what),
             Self::Playback(what) => write!(f, "the output: {what}"),
             Self::HubUnreachable(what) => write!(f, "the hub did not answer: {what}"),
