@@ -628,8 +628,8 @@ mod tests {
         );
     }
 
-    /// Every path under `root`, with each file's SHA-256 and each entry's
-    /// mode (on Windows, whether it is read-only).
+    /// Every path under `root`, with each file's SHA-256, where each link
+    /// points, and each entry's mode (on Windows, whether it is read-only).
     fn snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<String>, u32)> {
         let mut found = Vec::new();
         let mut folders = vec![root.to_owned()];
@@ -644,6 +644,8 @@ mod tests {
                 let digest = if meta.is_dir() {
                     folders.push(path.clone());
                     None
+                } else if meta.is_symlink() {
+                    Some(std::fs::read_link(&path).unwrap().display().to_string())
                 } else {
                     Some(ritornel_engine::backup::sha256_file(&path).unwrap())
                 };
@@ -791,6 +793,40 @@ mod tests {
                     .unwrap();
             },
             "server.db: the database is at schema version 40",
+        );
+    }
+
+    /// With a log beside the link and another beside the file it names,
+    /// which one is current is not guessed.
+    #[cfg(unix)]
+    #[test]
+    fn serve_refuses_a_log_beside_both_a_link_and_its_file() {
+        refuses_unchanged(
+            |data| {
+                let elsewhere = data.parent().unwrap().join("elsewhere");
+                std::fs::create_dir(&elsewhere).unwrap();
+                killed_writer(&elsewhere.join("server.db"), LATER_LEDGER);
+                std::os::unix::fs::symlink(elsewhere.join("server.db"), data.join("server.db"))
+                    .unwrap();
+                std::fs::write(data.join("server.db-wal"), "an older log").unwrap();
+            },
+            "server.db: there is a write-ahead log both beside the database and beside the link",
+        );
+    }
+
+    /// A log that cannot be looked at is not taken to be missing: here it
+    /// is a link that names itself.
+    #[cfg(unix)]
+    #[test]
+    fn serve_refuses_a_log_it_cannot_inspect() {
+        refuses_unchanged(
+            |data| {
+                killed_writer(&data.join("server.db"), LATER_LEDGER);
+                let wal = data.join("server.db-wal");
+                std::fs::remove_file(&wal).unwrap();
+                std::os::unix::fs::symlink(&wal, &wal).unwrap();
+            },
+            "server.db: ",
         );
     }
 }

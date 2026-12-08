@@ -8,7 +8,7 @@
 //! either, and it is one file with no write-ahead log beside it, so it can
 //! be carried anywhere and opened as it is.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -66,7 +66,8 @@ pub fn pending_migrations(path: &Path, database: Database) -> Result<Option<Pend
 /// Nothing on disk is made or changed, beside the database or beside the
 /// file a link names. A database with no write-ahead log to replay is read
 /// as immutable; one with a log, or with a path SQLite cannot be given as
-/// text, is read from a copy in a scratch folder.
+/// text, is read from a copy in a scratch folder that has the permissions
+/// of the folder the database is in.
 pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
     let file = match path.canonicalize() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -75,14 +76,30 @@ pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
     if std::fs::metadata(&file).map_err(Error::Io)?.len() == 0 {
         return Ok(());
     }
-    let wal = [path, file.as_path()]
-        .map(|db| {
-            let mut wal = db.as_os_str().to_owned();
-            wal.push("-wal");
-            PathBuf::from(wal)
-        })
-        .into_iter()
-        .find(|wal| std::fs::metadata(wal).is_ok_and(|meta| meta.len() > 0));
+    // SQLite keeps the log beside the database's name or beside the file
+    // it names, by system. With one beside each, which is current is not
+    // known, so neither is guessed.
+    let mut logs = Vec::new();
+    for db in [path, file.as_path()] {
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        match std::fs::metadata(&wal) {
+            Ok(meta) if meta.len() > 0 => {
+                logs.push(Path::new(&wal).canonicalize().map_err(Error::Io)?)
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Error::Io(error));
+            }
+            _ => {}
+        }
+    }
+    logs.dedup();
+    if logs.len() > 1 {
+        return Err(Error::Invalid(
+            "there is a write-ahead log both beside the database and beside the link to it",
+        ));
+    }
+    let wal = logs.pop();
     let read =
         |connection: Connection| migrate::check_compatible(&connection, database.migrations());
     let checked = match (path.to_str(), &wal) {
@@ -94,7 +111,13 @@ pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
                 .and_then(read)
         }
         _ => {
-            let scratch = tempfile::Builder::new()
+            // The copies are no easier to reach than the folder they came
+            // from: a data directory is `0700` on Unix.
+            let mut builder = tempfile::Builder::new();
+            if let Some(folder) = path.parent() {
+                builder.permissions(std::fs::metadata(folder).map_err(Error::Io)?.permissions());
+            }
+            let scratch = builder
                 .prefix("ritornel-ledger-")
                 .tempdir()
                 .map_err(Error::Io)?;
