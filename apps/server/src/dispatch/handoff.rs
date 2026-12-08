@@ -237,7 +237,11 @@ impl Core {
         }
         self.with_player(held, &handles, &slot, |player, server, _| {
             let mut events = Vec::new();
-            let result = player.handoff(p, server, &mut events).map_err(refused);
+            // Answered as a result, so it is settled here, as a failed call is.
+            let result = player.handoff(p, server, &mut events).map_err(|error| {
+                player.settle(&mut events);
+                refused(error)
+            });
             Ok((result, events))
         })?
     }

@@ -463,6 +463,13 @@ impl Core {
             &handles.server,
             local_catalog(handles.library.as_deref(), hub.as_ref()),
         );
+        // A call that failed is settled before anything reads the player,
+        // and what that changed is said now: a later call may fail too.
+        let worked = worked.map_err(|error| {
+            let mut events = Vec::new();
+            player.settle(&mut events);
+            (error, events)
+        });
         // Kept with the player held, whatever the call came to: a call that
         // failed may still have changed it.
         self.note_sounding(on, player);
@@ -474,7 +481,7 @@ impl Core {
         let wants = worked.is_ok() && (player.wanted().is_some() || hub.is_some());
         let (done, mut events) = match worked {
             Ok((done, events)) => (Ok(done), events),
-            Err(error) => (Err(refused(error)), Vec::new()),
+            Err((error, events)) => (Err(refused(error)), events),
         };
         if rating_changed && !events.contains(&PlayerEvent::State) {
             events.push(PlayerEvent::State);

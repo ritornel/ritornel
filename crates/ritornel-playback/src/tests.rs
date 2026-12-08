@@ -3907,6 +3907,14 @@ fn a_song_none_of_which_is_heard_is_marked_at_once_in_the_live_queue() {
 }
 
 impl Rig {
+    /// Settles the player after a call that failed, as the server does:
+    /// whether that said the state changed.
+    fn settle(&mut self) -> bool {
+        let mut events = Vec::new();
+        self.player.settle(&mut events);
+        events.contains(&super::PlayerEvent::State)
+    }
+
     /// Plays `tracks` with every mark of an entry as failed refused, and
     /// ticks once `ms` in: what that tick said.
     fn fail_unmarked(&mut self, tracks: &[usize], ms: u64) -> Vec<super::PlayerEvent> {
@@ -5728,8 +5736,7 @@ fn repeat_all_wrap_failing_on_resume_pauses() {
     };
     let resumed = rig.player.resume(request, &rig.server, Some(&catalog));
     assert!(resumed.is_err());
-    let events = rig.player.tick(&rig.server, Some(&catalog)).unwrap();
-    assert!(events.contains(&super::PlayerEvent::State));
+    assert!(rig.settle());
     let state = rig.player.state();
     assert_eq!(
         (state.status, state.current.unwrap().index),
@@ -5766,9 +5773,10 @@ fn skip_from_fetch_to_unreadable_track_info_pauses() {
             .skip(request, from, Direction::Next, &rig.server, Some(&catalog))
     };
     assert!(skipped.is_err());
+    assert_eq!(rig.player.wanted(), None);
+    assert!(rig.settle());
     // The first's master handed back late changes nothing.
     rig.fetched(wanted, Ok(()));
-    assert_eq!(rig.player.wanted(), None);
     let state = rig.player.state();
     assert_eq!(
         (state.status, state.current.unwrap().index),
@@ -5795,9 +5803,8 @@ fn unmarkable_file_changed_on_seek_pauses() {
         .player
         .seek(request, entry, 100_000, &rig.server, Some(&rig.library));
     assert!(sought.is_err());
-    // The tick after says it paused on the entry rather than buffering.
-    let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
-    assert!(events.contains(&super::PlayerEvent::State));
+    // Settled as the call returns, it pauses on the entry, and says so.
+    assert!(rig.settle());
     let state = rig.player.state();
     assert_eq!(
         (state.status, state.current.unwrap().index),

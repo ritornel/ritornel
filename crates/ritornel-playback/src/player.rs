@@ -1019,13 +1019,9 @@ impl Player {
         }
     }
 
-    /// Pauses a player a failed call left stranded, takes in what the output
-    /// did since it was last asked, then saves the listens if a save is due.
-    /// Every command and tick does this first.
+    /// Takes in what the output did since it was last asked, then saves the
+    /// listens if a save is due. Every command and tick does this first.
     pub(super) fn sync(&mut self, server: &ServerStore, events: &mut Vec<PlayerEvent>) {
-        if self.pause_if_stranded() {
-            self.changed(events);
-        }
         self.take_in(events);
         if self.went_on && forget_player_takes(server, self.setup.player_id).is_ok() {
             self.went_on = false;
@@ -1370,6 +1366,16 @@ impl Player {
         events: &mut Vec<PlayerEvent>,
     ) -> Result<(), Error> {
         self.start_entry(server, library, events, true)
+    }
+
+    /// After a call that failed: pauses a player it left buffering on
+    /// nothing it awaits, and says so. The server does this as every call
+    /// that fails returns, so that no call leaves the player stranded and the
+    /// pause is said at once, whatever comes after.
+    pub fn settle(&mut self, events: &mut Vec<PlayerEvent>) {
+        if self.pause_if_stranded() {
+            self.changed(events);
+        }
     }
 
     /// Pauses a player left buffering on nothing it awaits, such as a fetch
@@ -2947,7 +2953,7 @@ impl Player {
     /// the second's.
     pub fn wanted(&self) -> Option<Fetch> {
         match &self.phase {
-            Phase::Buffering { fetching, .. } => *fetching,
+            Phase::Buffering { fetching, .. } => fetching.filter(|fetch| self.awaits(*fetch)),
             Phase::Playing(a) if self.heard() => a.fetching_next,
             _ => None,
         }
