@@ -15,7 +15,7 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     Window, div, prelude::FluentBuilder, px,
 };
-use ritornel_contract::{Id, PlayContext, PlaySource, QueuePlace, SongRow};
+use ritornel_contract::{Id, PlayContext, PlaySource, QueuePlace, TrackRow};
 use ritornel_ui::{InteractiveExt as _, focus_ring};
 
 use crate::icons::icon;
@@ -30,7 +30,7 @@ const COLUMN_GAP: f32 = 56.;
 
 pub(crate) struct Tracks {
     player: Entity<Player>,
-    songs: Vec<SongRow>,
+    songs: Vec<TrackRow>,
     revision: u64,
     /// The record's own credit: a song credited otherwise names its artist.
     credit: Option<String>,
@@ -83,7 +83,7 @@ impl Tracks {
     /// The songs listed, the credit they are shown against, and why they play.
     pub(crate) fn set(
         &mut self,
-        songs: Vec<SongRow>,
+        songs: Vec<TrackRow>,
         revision: u64,
         credit: Option<String>,
         context: PlayContext,
@@ -242,7 +242,7 @@ impl Tracks {
     fn row(
         &self,
         at: usize,
-        song: &SongRow,
+        song: &TrackRow,
         playing_id: Option<Id>,
         stars: u32,
         cx: &mut Context<Self>,

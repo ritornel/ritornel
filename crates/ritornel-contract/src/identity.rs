@@ -2,8 +2,8 @@
 //! "Recording resolution" in docs/internals/identity.md.
 //!
 //! It names files by their path under their root, because what the owner
-//! judges is a file. That is the only path it carries, and it needs a
-//! `full` session.
+//! judges is a file. That is the only path it carries, and it needs
+//! `folders:manage`.
 
 use serde::{Deserialize, Serialize};
 

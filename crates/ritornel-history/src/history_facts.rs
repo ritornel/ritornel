@@ -194,7 +194,7 @@ pub(crate) fn facts(gathered: &Gathered, today: Today) -> Vec<Fact> {
             .map(|last| format!("{stars}{last}"))
             .or_else(|| song.five_stars.then(|| stars.trim_end().to_owned()));
         out.push(fact(
-            FactKind::SongPlays,
+            FactKind::RecordingPlays,
             Said::default()
                 .plain("You have played this song ")
                 .strong(&counted(song.plays, "time", "times"))

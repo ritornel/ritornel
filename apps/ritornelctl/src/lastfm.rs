@@ -100,7 +100,7 @@ fn render_status(status: &LastfmStatus) -> String {
                  Last.fm may have plays sent after it was taken. An import checks, and the plays \
                  waiting go once it has; {}",
                 utc(since),
-                if status.zones_set {
+                if status.time_zones_set {
                     "`ritornelctl lastfm sync` runs it now"
                 } else {
                     "add a zone with `ritornelctl history zone add`, then run \
@@ -112,7 +112,7 @@ fn render_status(status: &LastfmStatus) -> String {
     lines.push(("Imported", status.imported.to_string()));
     lines.push((
         "Zones",
-        if status.zones_set {
+        if status.time_zones_set {
             "set".to_owned()
         } else {
             "none: add one with `ritornelctl history zone add`".to_owned()

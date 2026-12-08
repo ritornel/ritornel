@@ -446,7 +446,7 @@ fn settings_say_what_gave_each_and_the_wake_setting_is_changed_from_a_terminal()
         json!({ "value": "Kitchen Speakers", "setBy": "environment" })
     );
     assert_eq!(
-        shown["cacheBytes"],
+        shown["cacheBudgetBytes"],
         json!({ "value": 512 << 20, "setBy": "file" })
     );
     assert_eq!(
@@ -499,7 +499,7 @@ fn settings_say_what_gave_each_and_the_wake_setting_is_changed_from_a_terminal()
         shown["name"],
         json!({ "value": "Kitchen Speakers", "setBy": "default" })
     );
-    assert_eq!(shown["cacheBytes"]["setBy"], "file");
+    assert_eq!(shown["cacheBudgetBytes"]["setBy"], "file");
     let stopped = server.end("TERM");
     assert_eq!(stopped.code, Some(0), "{stopped:?}");
 }

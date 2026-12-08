@@ -106,7 +106,7 @@ fn rules() -> Vec<(Option<&'static str>, Vec<Rule>)> {
         limit,
     };
     let albums = |text, is, sort, limit| make(ListKind::Albums, text, is, sort, limit);
-    let songs = |text, is, sort, limit| make(ListKind::Songs, text, is, sort, limit);
+    let songs = |text, is, sort, limit| make(ListKind::Tracks, text, is, sort, limit);
     vec![
         (None, vec![albums("Everything", None, None, None)]),
         (
@@ -185,7 +185,7 @@ fn spec(
         list,
         query,
         unit: match list {
-            ListKind::Songs => DeviceUnit::Tracks,
+            ListKind::Tracks => DeviceUnit::Tracks,
             ListKind::Albums | ListKind::Artists => DeviceUnit::Albums,
         },
         limit,
@@ -1172,22 +1172,22 @@ fn hits(results: SearchResults) -> Vec<Hit> {
         })
         .collect();
     let songs: Vec<Hit> = results
-        .songs
+        .tracks
         .into_iter()
         .filter_map(|found| {
             Some(Hit {
-                name: found.song.title?,
-                about: about("Track", found.song.artist_credit.map(|credit| credit.text)),
-                list: ListKind::Songs,
+                name: found.track.title?,
+                about: about("Track", found.track.artist_credit.map(|credit| credit.text)),
+                list: ListKind::Tracks,
                 is: Predicate::Tracks {
-                    track_ids: vec![found.song.track_id],
+                    track_ids: vec![found.track.track_id],
                 },
             })
         })
         .collect();
     match results.top {
         Some(ListKind::Albums) => [albums, artists, songs],
-        Some(ListKind::Songs) => [songs, artists, albums],
+        Some(ListKind::Tracks) => [songs, artists, albums],
         _ => [artists, albums, songs],
     }
     .into_iter()

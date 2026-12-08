@@ -4585,8 +4585,8 @@ fn a_delayed_handoff_release_closes_at_take_and_replaying_load_keeps_the_same_li
     let source_listen = src.player.open_listen().unwrap();
     let movement = PlaybackMoveParams {
         command_id: id(0xd0).into(),
-        from: id(0xa0).into(),
-        to: id(0xa2).into(),
+        from_player_id: id(0xa0).into(),
+        to_player_id: id(0xa2).into(),
         entry_id: src.entry().into(),
     };
     let take = LinkHandoffParams::Take { movement };
@@ -4690,8 +4690,8 @@ fn a_delayed_release_leaves_music_the_listener_resumed_in_place() {
     rig.play(1);
     let movement = PlaybackMoveParams {
         command_id: id(0xc0).into(),
-        from: id(1).into(),
-        to: id(2).into(),
+        from_player_id: id(1).into(),
+        to_player_id: id(2).into(),
         entry_id: rig.entry().into(),
     };
     rig.player
@@ -4723,8 +4723,8 @@ fn a_gapless_join_during_take_reports_the_next_track_and_leaves_it_playing() {
     rig.pass(ALBUM[2].length_ms - 1);
     let movement = PlaybackMoveParams {
         command_id: id(0xc3).into(),
-        from: id(1).into(),
-        to: id(2).into(),
+        from_player_id: id(1).into(),
+        to_player_id: id(2).into(),
         entry_id: rig.entry().into(),
     };
     rig.busy(2);
@@ -4764,8 +4764,8 @@ fn taking_an_entry_that_already_drained_leaves_its_successor_on_the_source() {
     rig.play(2);
     let movement = PlaybackMoveParams {
         command_id: id(0xc4).into(),
-        from: id(1).into(),
-        to: id(2).into(),
+        from_player_id: id(1).into(),
+        to_player_id: id(2).into(),
         entry_id: rig.entry().into(),
     };
     rig.fake.advance(ALBUM[2].length_ms.unsigned_abs());
@@ -4793,8 +4793,8 @@ fn a_shutdown_before_release_delivers_both_the_pause_and_the_actual_close() {
     let mono = rig.stamps().sent_mono_ms;
     let movement = PlaybackMoveParams {
         command_id: id(0xce).into(),
-        from: id(3).into(),
-        to: id(4).into(),
+        from_player_id: id(3).into(),
+        to_player_id: id(4).into(),
         entry_id: rig.entry().into(),
     };
     rig.player
@@ -5548,8 +5548,8 @@ fn transient_tick_error_keeps_loaded_handoff_retryable() {
     src.pass(2_000);
     let entry_id = src.player.state().current.unwrap().entry_id;
     let movement = PlaybackMoveParams {
-        from: src.player.player_id().into(),
-        to: dst.player.player_id().into(),
+        from_player_id: src.player.player_id().into(),
+        to_player_id: dst.player.player_id().into(),
         entry_id: entry_id.into(),
         command_id: id(0xd1).into(),
     };
@@ -5878,8 +5878,8 @@ fn handoff_start_failing_wrap_settles_paused() {
     src.set(None, Some(super::Repeat::All));
     src.play(last);
     let movement = PlaybackMoveParams {
-        from: src.player.player_id().into(),
-        to: dst.player.player_id().into(),
+        from_player_id: src.player.player_id().into(),
+        to_player_id: dst.player.player_id().into(),
         entry_id: src.entry().into(),
         command_id: id(0xd5).into(),
     };
@@ -5931,8 +5931,8 @@ fn playing_handoff_starts_playing_when_lookahead_prepare_fails_once() {
     src.pass(1_000);
     let entry_id = src.player.state().current.unwrap().entry_id;
     let movement = PlaybackMoveParams {
-        from: src.player.player_id().into(),
-        to: dst.player.player_id().into(),
+        from_player_id: src.player.player_id().into(),
+        to_player_id: dst.player.player_id().into(),
         entry_id: entry_id.into(),
         command_id: id(0xd3).into(),
     };
@@ -6096,8 +6096,8 @@ fn pausing_loaded_handoff_before_first_tick_still_reads_track_display() {
     src.pass(1_000);
     let entry_id = src.player.state().current.unwrap().entry_id;
     let movement = PlaybackMoveParams {
-        from: src.player.player_id().into(),
-        to: dst.player.player_id().into(),
+        from_player_id: src.player.player_id().into(),
+        to_player_id: dst.player.player_id().into(),
         entry_id: entry_id.into(),
         command_id: id(0xd7).into(),
     };

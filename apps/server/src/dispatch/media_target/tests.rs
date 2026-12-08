@@ -407,7 +407,8 @@ fn only_the_calls_that_play_take_the_keys_with_them() {
     }
     let add = json!({ "type": "add", "playerId": PlayerId::from(KITCHEN), "playIfEmpty": true });
     assert_eq!(plays_on("queue.edit", Some(&add)), Some(Some(KITCHEN)));
-    let moved = json!({ "from": PlayerId::from(id(1)), "to": PlayerId::from(KITCHEN) });
+    let moved =
+        json!({ "fromPlayerId": PlayerId::from(id(1)), "toPlayerId": PlayerId::from(KITCHEN) });
     assert_eq!(plays_on("playback.move", Some(&moved)), Some(Some(KITCHEN)));
 }
 
@@ -1092,8 +1093,8 @@ async fn a_move_takes_the_keys_with_the_music() {
                 .unwrap();
             json!({
                 "commandId": CommandId::from(key()),
-                "from": PlayerId::from(from),
-                "to": PlayerId::from(to),
+                "fromPlayerId": PlayerId::from(from),
+                "toPlayerId": PlayerId::from(to),
                 "entryId": state["entryId"],
             })
         };

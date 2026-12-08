@@ -1,13 +1,20 @@
 //! Corrections: the evidence a library keeps for correcting itself from
 //! MusicBrainz. See docs/internals/corrections.md.
 //!
-//! The calls name files and folders by their path under their root, so
-//! every one needs a `full` session.
+//! The calls name files and folders by their path under their root. What
+//! each needs is its row in the method table: `curation.discs`, which lists
+//! folders, needs `folders:manage`.
 
 use serde::{Deserialize, Serialize};
 
 use crate::Receipt;
 use crate::{CommandId, DecisionId, ProposalId, ReleaseId, SourceItemId};
+
+/// What a MusicBrainz ID is: a UUID in lower case. A field that holds one is
+/// named `mb…Id`, and is a string with this pattern, not an entity ID.
+#[cfg(test)]
+pub(crate) const MUSICBRAINZ_ID: &str =
+    "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
 /// The params of `curation.discs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +151,8 @@ pub enum LookupOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct CatalogAlbum {
     /// Its MusicBrainz release group ID.
-    pub release_group: String,
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_group_id: String,
     /// Its title.
     pub title: String,
     /// Who it is credited to, as written.
@@ -228,11 +236,13 @@ pub struct CurationSummary {
 #[cfg_attr(test, ts(optional_fields))]
 pub struct ProposalCandidate {
     /// Its MusicBrainz release group ID: the album.
-    pub release_group: String,
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_group_id: String,
     /// For an edition: the release's MusicBrainz ID. Its title and first
     /// year are then the release's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release: Option<String>,
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_id: Option<String>,
     /// For an edition: where the release came out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
@@ -398,13 +408,16 @@ pub struct ProposalGot {
 pub struct Choice {
     /// The proposal.
     pub proposal_id: ProposalId,
-    /// The candidate, by its release group ID. Left out, the likeliest.
+    /// The candidate, by its MusicBrainz release group ID. Left out, the
+    /// likeliest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release_group: Option<String>,
-    /// For an edition: the candidate release, by its ID. Left out, the
-    /// likeliest of the album's.
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_group_id: Option<String>,
+    /// For an edition: the candidate release, by its MusicBrainz ID. Left
+    /// out, the likeliest of the album's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release: Option<String>,
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_id: Option<String>,
 }
 
 /// The params of `curation.preview`.
@@ -423,7 +436,7 @@ pub struct PreviewParams {
     /// `choices`.
     #[serde(default)]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<DecisionId>>"))]
-    pub undo: Vec<DecisionId>,
+    pub undo_decision_ids: Vec<DecisionId>,
 }
 
 /// One album as a preview shows it.
@@ -448,8 +461,8 @@ pub struct AlbumShape {
     pub releases: u32,
     /// How many discs its fullest release has.
     pub discs: u32,
-    /// How many songs are on it.
-    pub songs: u32,
+    /// How many tracks are on it, on all its releases.
+    pub tracks: u32,
 }
 
 /// The result of `curation.preview`: the albums the files are on now,
@@ -467,13 +480,14 @@ pub struct PreviewShown {
     pub after: Vec<AlbumShape>,
     /// For an undo: every answer it would undo, those asked for and those
     /// resting on them, oldest first. Empty for choices.
-    pub undoes: Vec<DecisionId>,
-    /// How many songs would be joined into another: copies of one song,
-    /// such as two editions' of it, that are two songs now and would be one.
-    pub songs_joined: u32,
-    /// How many songs would be parted from one they are now: copies that
-    /// are one song now and would be two.
-    pub songs_parted: u32,
+    pub undoes_decision_ids: Vec<DecisionId>,
+    /// How many recordings would be joined into another: copies of one
+    /// recording, such as two editions' of it, that are two recordings now
+    /// and would be one.
+    pub recordings_joined: u32,
+    /// How many recordings would be parted from one they are now: copies
+    /// that are one recording now and would be two.
+    pub recordings_parted: u32,
     /// The values the choices would put on the files.
     pub values: Vec<FileValue>,
 }
@@ -485,12 +499,15 @@ pub struct PreviewShown {
 pub struct Confirmation {
     /// The proposal.
     pub proposal_id: ProposalId,
-    /// The candidate, by its release group ID: for an edition, the album's.
-    pub release_group: String,
-    /// For an edition: the candidate release, by its ID.
+    /// The candidate, by its MusicBrainz release group ID: for an
+    /// edition, the album's.
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_group_id: String,
+    /// For an edition: the candidate release, by its MusicBrainz ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub release: Option<String>,
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_id: Option<String>,
     /// The proposal's fingerprint as it was shown. A proposal that has
     /// changed since is refused, and nothing is written.
     pub fingerprint: String,
@@ -520,7 +537,7 @@ pub struct AnswerWritten {
     pub proposal_id: Option<ProposalId>,
     /// The answer an undo undid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undoes: Option<DecisionId>,
+    pub undoes_decision_id: Option<DecisionId>,
 }
 
 /// The result of `curation.apply`, whatever it does.
@@ -550,13 +567,15 @@ pub struct DeclineParams {
     /// Its fingerprint as it was shown. A proposal that has changed since
     /// is refused, and nothing is written.
     pub fingerprint: String,
-    /// The candidate not to offer these files again, by its release group
-    /// ID; with `stop_asking`, none.
+    /// The candidate not to offer these files again, by its MusicBrainz
+    /// release group ID; with `stop_asking`, none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release_group: Option<String>,
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_group_id: Option<String>,
     /// For an edition: the release not to offer them again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release: Option<String>,
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_id: Option<String>,
     /// Ask no more about these files, by any proposal of this one's kind
     /// (and, for an album, its editions), in place of naming a candidate.
     #[serde(default)]
@@ -617,26 +636,28 @@ pub struct Answer {
     /// For a yes or a no to a proposal: the proposal it answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_id: Option<ProposalId>,
-    /// For a yes, or a no to a candidate: the album, by its release group
-    /// ID.
+    /// For a yes, or a no to a candidate: the album, by its MusicBrainz
+    /// release group ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release_group: Option<String>,
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_group_id: Option<String>,
     /// What a yes or a no to a proposal was about: `album` or `edition`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// For a yes or a no to an edition: the release, by its ID.
+    /// For a yes or a no to an edition: the release, by its MusicBrainz ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release: Option<String>,
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_id: Option<String>,
     /// For a yes or a no to a candidate: the album's title, as it was
     /// shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// For an undo: the answer it undid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undoes: Option<DecisionId>,
+    pub undoes_decision_id: Option<DecisionId>,
     /// For an answer that was undone: the undo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undone_by: Option<DecisionId>,
+    pub undone_by_decision_id: Option<DecisionId>,
     /// How many files it is about: those it put values on, or a no's.
     pub files: u32,
     /// When it was given, as Unix milliseconds.
@@ -651,7 +672,7 @@ pub struct Answer {
 pub struct AnswersParams {
     /// The answers older than this one; from the newest when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before: Option<DecisionId>,
+    pub before_decision_id: Option<DecisionId>,
     /// How many at most: 50 when left out, and never more than 500.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -667,10 +688,10 @@ pub struct AnswerList {
     pub library_revision: u64,
     /// Each answer, newest first.
     pub answers: Vec<Answer>,
-    /// The `before` that reads the next page, while there is one.
+    /// The `beforeDecisionId` that reads the next page, while there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub next: Option<DecisionId>,
+    pub next_decision_id: Option<DecisionId>,
 }
 
 /// The params of `curation.answer`.
@@ -689,11 +710,13 @@ pub struct AnswerParams {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct AnsweredCandidate {
-    /// Its release group ID.
-    pub release_group: String,
-    /// For an edition: the release, by its ID.
+    /// Its MusicBrainz release group ID.
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_group_id: String,
+    /// For an edition: the release, by its MusicBrainz ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release: Option<String>,
+    #[cfg_attr(test, schemars(pattern(MUSICBRAINZ_ID)))]
+    pub mb_release_id: Option<String>,
     /// Its title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -758,7 +781,7 @@ pub struct AnswerEvidence {
     pub values: Vec<FileValue>,
     /// For an undo of an answer that rested on others: the answers it was
     /// undone with.
-    pub rests_on: Vec<DecisionId>,
+    pub rests_on_decision_ids: Vec<DecisionId>,
 }
 
 /// The result of `curation.answer`: one answer, and what it rested on.

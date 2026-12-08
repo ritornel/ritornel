@@ -1694,7 +1694,7 @@ mod tests {
                         sign_in_again: false,
                         scrobbling_since_at_ms: None,
                         waiting_for_import_since_at_ms: None,
-                        zones_set: !state.zones.is_empty(),
+                        time_zones_set: !state.zones.is_empty(),
                         imported: 0,
                         import: ImportSchedule::default(),
                         deliveries: Vec::new(),

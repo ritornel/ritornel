@@ -23,8 +23,8 @@ use ritornel_client::contract::{
     PlaybackCommandParams, PlaybackGetParams, PlaybackPlayParams, PlaybackSetParams,
     PlaybackSkipParams, PlaybackStatus, QueryCollection, QueueAddParams, QueueClearParams,
     QueueEditParams, QueueOrder, QueuePlace, QueueRemoveParams, QueueWindowParams, RatingSetParams,
-    Repeat, ScanStartParams, SkipDirection, SongRow, SourcesAddParams, SourcesItemsParams,
-    TokenRole, Topic, capability,
+    Repeat, ScanStartParams, SkipDirection, SourcesAddParams, SourcesItemsParams, TokenRole, Topic,
+    TrackRow, capability,
 };
 use ritornel_engine::{OsEntropy, SystemClock};
 use ritornel_playback::{AudioRenderer, OutputOpener, RenderError};
@@ -365,7 +365,7 @@ async fn an_album_plays_to_its_end_and_the_player_says_so_on_its_topics() {
         for play in &recent.plays {
             assert_eq!(play.played_ms, Some(500));
             assert!(!play.counts);
-            assert_eq!(play.listens.len(), 1);
+            assert_eq!(play.captures.len(), 1);
             assert_eq!(play.clock_basis, "hub_age");
         }
         // Read two at a time: a full page says where the next begins, and
@@ -855,7 +855,7 @@ async fn command_from_a_query_sent_again_is_answered_from_its_receipt() {
     .unwrap();
 }
 
-async fn songs(client: &Client) -> Vec<SongRow> {
+async fn songs(client: &Client) -> Vec<TrackRow> {
     client
         .call::<TracksList>(&ListParams {
             limit: Some(100),
@@ -867,7 +867,7 @@ async fn songs(client: &Client) -> Vec<SongRow> {
 }
 
 /// At normal speed this track stays playing past the test deadline.
-async fn scan_long_track(scratch: &Scratch, client: &mut Client) -> SongRow {
+async fn scan_long_track(scratch: &Scratch, client: &mut Client) -> TrackRow {
     let folder = scratch.0.join("music");
     std::fs::create_dir_all(&folder).unwrap();
     let seconds = u32::try_from(WAIT.as_secs()).unwrap() + 1;

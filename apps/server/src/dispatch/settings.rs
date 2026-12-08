@@ -80,7 +80,7 @@ impl Core {
                 set_by: set_by(origins.name),
             },
             awake,
-            cache_bytes: Setting {
+            cache_budget_bytes: Setting {
                 value: self.cache_bytes(),
                 set_by: set_by(origins.cache_size),
             },

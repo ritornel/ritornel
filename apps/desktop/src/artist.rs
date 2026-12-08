@@ -34,7 +34,7 @@ use ritornel_contract::methods::{AlbumsList, ArtistsGet, HistoryArtist, Method, 
 use ritornel_contract::{
     AlbumTile, ArtistGetParams, ArtistPage, ContextKind, Event, FILTER_VERSION, Filter,
     HistoryArtistParams, HistoryOf, Id, LibraryChange, ListParams, Page, PlayContext, Predicate,
-    RecordPlayed, Section, Shelf, SongRow, SortKey,
+    RecordPlayed, Section, Shelf, SortKey, TrackRow,
 };
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
@@ -130,7 +130,7 @@ fn shelve(albums: &[AlbumTile], sections: &[Section]) -> Vec<(Shelf, Vec<AlbumTi
 struct Read {
     artist: Option<ArtistPage>,
     shelves: Option<Vec<(Shelf, Vec<AlbumTile>)>>,
-    songs: Vec<SongRow>,
+    songs: Vec<TrackRow>,
     songs_revision: Option<u64>,
     catalog_revision: Option<u64>,
     history: Option<HistoryOf>,
@@ -461,7 +461,7 @@ impl Artist {
         let client = Arc::clone(&self.net.client);
         let artist_id: ritornel_contract::ArtistId = self.artist_id.into();
         let read = self.net.rt().spawn(async move {
-            let loose = read_whole::<TracksList, SongRow>(
+            let loose = read_whole::<TracksList, TrackRow>(
                 &client,
                 filter(Predicate::All {
                     of: vec![Predicate::ByArtist { artist_id }, Predicate::NoRecord],

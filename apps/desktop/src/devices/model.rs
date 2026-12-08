@@ -2997,7 +2997,7 @@ async fn name_of(client: &Client, spec: SyncRuleSpec) -> Result<Option<String>, 
             .items
             .pop()
             .and_then(|t| pick(t.artist_credit, t.title)),
-        ListKind::Songs => client
+        ListKind::Tracks => client
             .call::<TracksList>(&params)
             .await?
             .items

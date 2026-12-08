@@ -79,8 +79,8 @@ fn render_play(play: &Play) -> String {
         outcome,
         counts,
     );
-    if play.listens.len() > 1 {
-        for listen in &play.listens {
+    if play.captures.len() > 1 {
+        for listen in &play.captures {
             text.push_str(&format!(
                 "    {} from {} to {}, {}, ended by {}\n",
                 listen.start_reason,
@@ -605,7 +605,7 @@ mod tests {
                 "playedAtMs": at, "localDate": date, "clockBasis": basis,
                 "track": {"title": "Test track"}, "playedMs": played_ms,
                 "durationMs": duration, "outcome": "listened", "counts": true,
-                "excluded": false, "listens": [],
+                "excluded": false, "captures": [],
             }))
             .unwrap();
             assert_eq!(

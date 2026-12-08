@@ -262,7 +262,7 @@ pub struct SatelliteStatus {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkTracksParams {
-    /// Track appearances, each answered in its place.
+    /// Tracks, each answered in its place.
     #[serde(default)]
     #[cfg_attr(test, ts(optional, as = "Option<Vec<TrackId>>"))]
     pub track_ids: Vec<TrackId>,
@@ -297,7 +297,7 @@ pub struct LinkTracks {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkCopiesParams {
-    /// The track appearance.
+    /// The track.
     pub track_id: TrackId,
 }
 

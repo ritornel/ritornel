@@ -101,7 +101,7 @@ pub(crate) fn album_shape(shape: values::AlbumShape) -> AlbumShape {
         first_year: shape.first_year.and_then(|y| u32::try_from(y).ok()),
         releases: shape.releases,
         discs: shape.discs,
-        songs: shape.songs,
+        tracks: shape.tracks,
     }
 }
 
@@ -676,8 +676,8 @@ pub(crate) fn wire_proposal(
             .candidates
             .iter()
             .map(|c| ProposalCandidate {
-                release_group: c.release_group.clone(),
-                release: c.release.clone(),
+                mb_release_group_id: c.release_group.clone(),
+                mb_release_id: c.release.clone(),
                 country: c.country.clone(),
                 media: c.media,
                 title: c.title.clone(),
@@ -842,11 +842,11 @@ impl Catalog {
                         .iter()
                         .find(|c| {
                             choice
-                                .release_group
+                                .mb_release_group_id
                                 .as_deref()
                                 .is_none_or(|rg| c.release_group == rg)
                                 && choice
-                                    .release
+                                    .mb_release_id
                                     .as_deref()
                                     .is_none_or(|rel| c.release.as_deref() == Some(rel))
                         })
@@ -908,9 +908,9 @@ impl Catalog {
                     library_revision,
                     now: shown.now.into_iter().map(album_shape).collect(),
                     after: shown.after.into_iter().map(album_shape).collect(),
-                    songs_joined: shown.songs_joined,
-                    songs_parted: shown.songs_parted,
-                    undoes: Vec::new(),
+                    recordings_joined: shown.recordings_joined,
+                    recordings_parted: shown.recordings_parted,
+                    undoes_decision_ids: Vec::new(),
                     values,
                 })
             },
@@ -992,9 +992,9 @@ impl Catalog {
                     library_revision,
                     now: shown.now.into_iter().map(album_shape).collect(),
                     after: shown.after.into_iter().map(album_shape).collect(),
-                    songs_joined: shown.songs_joined,
-                    songs_parted: shown.songs_parted,
-                    undoes: undoes.into_iter().map(Into::into).collect(),
+                    recordings_joined: shown.recordings_joined,
+                    recordings_parted: shown.recordings_parted,
+                    undoes_decision_ids: undoes.into_iter().map(Into::into).collect(),
                     values,
                 })
             },

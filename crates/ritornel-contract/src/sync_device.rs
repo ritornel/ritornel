@@ -710,7 +710,7 @@ pub struct SyncRuleSpec {
     pub sync_rule_id: SyncRuleId,
     /// What it does.
     pub role: DeviceRole,
-    /// What its query is over: albums or songs.
+    /// What its query is over: albums or tracks.
     pub list: ListKind,
     /// What it names, in order: a query as catalog list calls take one.
     pub query: Query,

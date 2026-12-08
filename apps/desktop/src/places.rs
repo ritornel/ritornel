@@ -929,8 +929,8 @@ impl Places {
         let movement = Move {
             params: PlaybackMoveParams {
                 command_id: key.into(),
-                from,
-                to: to.into(),
+                from_player_id: from,
+                to_player_id: to.into(),
                 entry_id,
             },
             name: row.name,
@@ -943,7 +943,7 @@ impl Places {
     /// whose answer is lost with the session is sent again once, under the
     /// same key, on the next.
     fn send_move(&mut self, movement: Move, resent: bool, cx: &mut Context<Self>) {
-        self.moving = Some(movement.params.to.into());
+        self.moving = Some(movement.params.to_player_id.into());
         self.player.update(cx, |player, _| player.move_began());
         cx.notify();
         let Some(net) = self.net.clone() else {
@@ -1734,8 +1734,8 @@ pub(crate) mod tests {
         });
         let moved = asked.of("playback.move");
         assert_eq!(moved.len(), 1);
-        assert_eq!(moved[0]["from"], json!(PlayerId::from(HERE)));
-        assert_eq!(moved[0]["to"], json!(PlayerId::from(LIVING_ROOM)));
+        assert_eq!(moved[0]["fromPlayerId"], json!(PlayerId::from(HERE)));
+        assert_eq!(moved[0]["toPlayerId"], json!(PlayerId::from(LIVING_ROOM)));
         assert_eq!(moved[0]["entryId"], json!(QueueEntryId::from(ENTRY)));
         until(cx, "subscribed to the living room", |_| {
             asked
@@ -1808,8 +1808,8 @@ pub(crate) mod tests {
         );
         let back = asked.of("playback.move");
         assert_eq!(back.len(), 2);
-        assert_eq!(back[1]["from"], json!(PlayerId::from(LIVING_ROOM)));
-        assert_eq!(back[1]["to"], json!(PlayerId::from(HERE)));
+        assert_eq!(back[1]["fromPlayerId"], json!(PlayerId::from(LIVING_ROOM)));
+        assert_eq!(back[1]["toPlayerId"], json!(PlayerId::from(HERE)));
     }
 
     #[gpui::test]

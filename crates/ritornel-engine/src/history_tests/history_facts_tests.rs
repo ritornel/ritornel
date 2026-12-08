@@ -164,7 +164,7 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
             .track_history(listener, appearance, TODAY)
             .unwrap()
             .unwrap();
-        of(&history.facts, FactKind::SongPlays).unwrap().1
+        of(&history.facts, FactKind::RecordingPlays).unwrap().1
     };
     // Its two latest plays: at 00:30 on 16 November in Kiritimati (UTC+14),
     // and an hour and a half later at 01:59 on the 15th in Honolulu
@@ -219,7 +219,7 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
         .track_history(listener, appearance, TODAY)
         .unwrap()
         .unwrap();
-    let (head, more) = of(&history.facts, FactKind::SongPlays).unwrap();
+    let (head, more) = of(&history.facts, FactKind::RecordingPlays).unwrap();
     assert!(head.starts_with("You have played this song *") && more.is_empty());
     // With no instants, its plays are still counted, and when the last
     // was is not said.
@@ -236,6 +236,6 @@ fn a_songs_last_time_is_the_day_of_its_latest_play() {
         .track_history(listener, appearance, TODAY)
         .unwrap()
         .unwrap();
-    let (head, more) = of(&history.facts, FactKind::SongPlays).unwrap();
+    let (head, more) = of(&history.facts, FactKind::RecordingPlays).unwrap();
     assert!(head.starts_with("You have played this song *") && more.is_empty());
 }

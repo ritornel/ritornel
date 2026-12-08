@@ -218,7 +218,7 @@ fn the_bonus_disc_filed_apart_is_proposed_as_the_album_and_says_what_it_rests_on
         .collect();
     assert_eq!(rests_on, [(MAIN, 2), (BONUS, 1)]);
     let candidate = &whole.candidates[0];
-    assert_eq!(candidate.release_group, GROUP);
+    assert_eq!(candidate.mb_release_group_id, GROUP);
     assert_eq!(candidate.change, ProposalChange::Moves);
     let disc_numbers: Vec<&str> = candidate
         .values
@@ -244,15 +244,15 @@ fn the_preview_is_one_album_of_two_discs_and_writes_nothing() {
         .iter()
         .map(|proposal| Choice {
             proposal_id: proposal.proposal_id,
-            release_group: None,
-            release: None,
+            mb_release_group_id: None,
+            mb_release_id: None,
         })
         .collect();
     let shown = rig.library.preview(&choices).unwrap();
     let titles: Vec<(Option<&str>, u32, u32)> = shown
         .now
         .iter()
-        .map(|album| (album.title.as_deref(), album.discs, album.songs))
+        .map(|album| (album.title.as_deref(), album.discs, album.tracks))
         .collect();
     assert_eq!(
         titles,
@@ -265,7 +265,7 @@ fn the_preview_is_one_album_of_two_discs_and_writes_nothing() {
         panic!("{:?}", shown.after);
     };
     assert_eq!(
-        (after.title.as_deref(), after.discs, after.songs),
+        (after.title.as_deref(), after.discs, after.tracks),
         (Some("Tin Weather"), 2, 5)
     );
     assert_eq!(
@@ -281,15 +281,15 @@ fn the_preview_is_one_album_of_two_discs_and_writes_nothing() {
         .library
         .preview(&[Choice {
             proposal_id: bonus.proposal_id,
-            release_group: Some(GROUP.to_owned()),
-            release: None,
+            mb_release_group_id: Some(GROUP.to_owned()),
+            mb_release_id: None,
         }])
         .unwrap();
     assert_eq!(
         (
             alone.after.len(),
             alone.after[0].discs,
-            alone.after[0].songs
+            alone.after[0].tracks
         ),
         (1, 2, 5)
     );
@@ -395,13 +395,13 @@ fn a_preview_refuses_a_proposal_twice_or_choices_that_disagree() {
     let twice = [
         Choice {
             proposal_id: list[0].proposal_id,
-            release_group: None,
-            release: None,
+            mb_release_group_id: None,
+            mb_release_id: None,
         },
         Choice {
             proposal_id: list[0].proposal_id,
-            release_group: Some(GROUP.to_owned()),
-            release: None,
+            mb_release_group_id: Some(GROUP.to_owned()),
+            mb_release_id: None,
         },
     ];
     assert!(matches!(
@@ -412,8 +412,8 @@ fn a_preview_refuses_a_proposal_twice_or_choices_that_disagree() {
         .library
         .preview(&[Choice {
             proposal_id: list[1].proposal_id,
-            release_group: None,
-            release: None,
+            mb_release_group_id: None,
+            mb_release_id: None,
         }])
         .unwrap();
     // What the bonus disc's files say now, beside what they would say.

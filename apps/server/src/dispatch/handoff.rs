@@ -196,9 +196,9 @@ impl Core {
         decided: &AtomicBool,
     ) -> Result<HandoffResult, RpcError> {
         let target = match &p {
-            LinkHandoffParams::Load { movement, .. } => movement.to,
+            LinkHandoffParams::Load { movement, .. } => movement.to_player_id,
             LinkHandoffParams::Take { movement } | LinkHandoffParams::Release { movement } => {
-                movement.from
+                movement.from_player_id
             }
         };
         if target != on.into() {
@@ -286,7 +286,7 @@ impl Core {
     }
 
     pub(super) fn move_playback(&self, m: PlaybackMoveParams) -> Result<Receipt, RpcError> {
-        if m.from == m.to {
+        if m.from_player_id == m.to_player_id {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 "choose two different players",
@@ -306,7 +306,7 @@ impl Core {
         let claim = self
             .moves
             .claim(
-                [m.from.into(), m.to.into()],
+                [m.from_player_id.into(), m.to_player_id.into()],
                 m.command_id.into(),
                 deadline.saturating_duration_since(Instant::now()),
             )
@@ -315,7 +315,10 @@ impl Core {
         // overwrite another move on a destination whose answer was lost.
         for pending in self.move_store(|s| pending_moves(s))? {
             let prior = pending.movement;
-            if prior.from == m.from || prior.from == m.to || prior.to == m.from || prior.to == m.to
+            if prior.from_player_id == m.from_player_id
+                || prior.from_player_id == m.to_player_id
+                || prior.to_player_id == m.from_player_id
+                || prior.to_player_id == m.to_player_id
             {
                 let Some(status) = self.move_receipt(prior)? else {
                     tracing::warn!(
@@ -336,8 +339,8 @@ impl Core {
                     }
                     continue;
                 }
-                if prior.from == m.from
-                    || prior.from == m.to
+                if prior.from_player_id == m.from_player_id
+                    || prior.from_player_id == m.to_player_id
                     || status.status != ReceiptStatus::Done
                 {
                     if self.try_clear_prior(
@@ -430,7 +433,7 @@ impl Core {
             }
         }
         match self.handoff_step(
-            prior.from.into(),
+            prior.from_player_id.into(),
             LinkHandoffParams::Release { movement: prior },
             within,
         ) {
@@ -457,9 +460,9 @@ impl Core {
     }
 
     fn transfer(&self, m: PlaybackMoveParams, deadline: Instant) -> Result<Receipt, RpcError> {
-        self.check_place(m.to.into())?;
+        self.check_place(m.to_player_id.into())?;
         let HandoffResult::Taken { snapshot } = self.handoff_step(
-            m.from.into(),
+            m.from_player_id.into(),
             LinkHandoffParams::Take { movement: m },
             remaining(deadline)?,
         )?
@@ -487,7 +490,7 @@ impl Core {
             }
         };
         let reply = self.handoff_step(
-            m.to.into(),
+            m.to_player_id.into(),
             LinkHandoffParams::Load {
                 movement: m,
                 handoff_id: attempt.into(),
@@ -543,7 +546,7 @@ impl Core {
             handoff_id: journal.handoff_id,
             snapshot: None,
         };
-        match self.handoff_step(m.to.into(), check, within)? {
+        match self.handoff_step(m.to_player_id.into(), check, within)? {
             HandoffResult::Loaded => self.move_store(|s| accepted_load(s, m)).map(Some),
             HandoffResult::NotLoaded => {
                 self.forget_pending(journal)?;
@@ -578,7 +581,7 @@ impl Core {
                     let _claim = self
                         .moves
                         .claim(
-                            [m.from.into(), m.to.into()],
+                            [m.from_player_id.into(), m.to_player_id.into()],
                             m.command_id.into(),
                             Duration::ZERO,
                         )
@@ -595,10 +598,14 @@ impl Core {
                 }
                 let _source = self
                     .moves
-                    .claim([m.from.into()], m.command_id.into(), Duration::ZERO)
+                    .claim(
+                        [m.from_player_id.into()],
+                        m.command_id.into(),
+                        Duration::ZERO,
+                    )
                     .ok_or_else(busy)?;
                 if self.handoff_step(
-                    m.from.into(),
+                    m.from_player_id.into(),
                     LinkHandoffParams::Release { movement: m },
                     STEP_WAIT,
                 )? != HandoffResult::Released
@@ -659,8 +666,8 @@ mod tests {
         let entry = Id::from_bytes([0xe1; 16]);
         let movement = PlaybackMoveParams {
             command_id: Id::from_bytes([0xc1; 16]).into(),
-            from: Id::from_bytes([0xa1; 16]).into(),
-            to: here.into(),
+            from_player_id: Id::from_bytes([0xa1; 16]).into(),
+            to_player_id: here.into(),
             entry_id: entry.into(),
         };
         let load = LinkHandoffParams::Load {

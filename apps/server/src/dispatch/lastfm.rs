@@ -69,7 +69,7 @@ impl Core {
             waiting_for_import_since_at_ms: None,
             deliveries: Vec::new(),
             imported: 0,
-            zones_set: false,
+            time_zones_set: false,
             import: ritornel_contract::ImportSchedule::default(),
         })
     }
@@ -259,7 +259,7 @@ mod enabled {
                     .and_then(|held| held.since_ms),
                 deliveries,
                 imported,
-                zones_set,
+                time_zones_set: zones_set,
                 import: self.import_schedule(stores, session.as_ref()),
             })
         }
@@ -646,7 +646,7 @@ mod enabled {
                     "say where you were first, so that each imported play falls on the right \
                      day: `ritornelctl history zone add <zone>`",
                 )
-                .with_reason(ErrorReason::NoZones));
+                .with_reason(ErrorReason::NoTimeZones));
             }
             let (started, _) = self.start_sync(stores, &session, caller.client(), params)?;
             Ok(LastfmSyncStarted {
@@ -1346,8 +1346,8 @@ mod tests {
             .filter(|revision| revision["method"] == method)
             .map(|revision| {
                 Some((
-                    revision.get("clientSessionId")?.as_str()?.to_owned(),
-                    revision.get("clientKind")?.as_str()?.to_owned(),
+                    revision.get("actorSessionId")?.as_str()?.to_owned(),
+                    revision.get("actorKind")?.as_str()?.to_owned(),
                 ))
             })
             .collect()

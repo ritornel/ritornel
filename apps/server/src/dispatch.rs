@@ -1521,7 +1521,7 @@ impl Core {
                 OnSatellite::Refused(what) => {
                     return Err(
                         RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
-                            .with_reason(ErrorReason::OnTheHub),
+                            .with_reason(ErrorReason::HubOnly),
                     );
                 }
             }
@@ -1686,7 +1686,7 @@ impl Core {
                         ErrorCode::Unsupported,
                         "inspecting another server is available on the library hub",
                     )
-                    .with_reason(ErrorReason::OnTheHub));
+                    .with_reason(ErrorReason::HubOnly));
                 }
                 let rt = self.runtime.as_ref().ok_or_else(|| {
                     RpcError::new(ErrorCode::Unavailable, "the server is stopping")
@@ -1748,7 +1748,7 @@ impl Core {
                 OnSatellite::Refused(what) => {
                     return Err(
                         RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
-                            .with_reason(ErrorReason::OnTheHub),
+                            .with_reason(ErrorReason::HubOnly),
                     );
                 }
             }

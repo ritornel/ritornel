@@ -554,12 +554,11 @@ fn db_summary(
 /// Queue counts from `server.db`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ServerQueueDepths {
-    /// Closed listens queued for delivery in `observation_outbox`.
-    pub outbox: u64,
-    /// Open listens currently staged in `observation_outbox`.
-    pub listen_staging_open: u64,
-    /// Closed listens currently staged in `observation_outbox`.
-    pub listen_staging_closed: u64,
+    /// Every ended capture in `observation_outbox` not yet delivered,
+    /// quarantined ones included.
+    pub pending: u64,
+    /// Captures still being recorded in `observation_outbox`.
+    pub open: u64,
 }
 
 /// Paged outbox items from `server.db`.
@@ -588,25 +587,21 @@ impl ServerStore {
     pub fn queue_depths(&self) -> Result<ServerQueueDepths, Error> {
         let ops = OpsConnection::open(self.location())?;
         sqlite::snapshot(&ops.connection, |connection| {
-            let outbox: i64 = connection.query_row(
+            // An ended capture always has a next attempt and an open one none
+            // (a CHECK on the table), so the two split every row.
+            let pending: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM observation_outbox WHERE next_attempt_at_ms IS NOT NULL",
                 [],
                 scalar,
             )?;
-            let listen_staging_open: i64 = connection.query_row(
+            let open: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM observation_outbox WHERE ended_at_ms IS NULL",
                 [],
                 scalar,
             )?;
-            let listen_staging_closed: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM observation_outbox WHERE ended_at_ms IS NOT NULL",
-                [],
-                scalar,
-            )?;
             Ok(ServerQueueDepths {
-                outbox: unsigned(outbox),
-                listen_staging_open: unsigned(listen_staging_open),
-                listen_staging_closed: unsigned(listen_staging_closed),
+                pending: unsigned(pending),
+                open: unsigned(open),
             })
         })
     }

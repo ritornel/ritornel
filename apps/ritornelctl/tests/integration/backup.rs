@@ -130,7 +130,7 @@ fn a_backup_taken_while_the_server_plays_is_restored_elsewhere_with_its_history_
         .as_array()
         .unwrap()
         .iter()
-        .flat_map(|play| play["listens"].as_array().unwrap())
+        .flat_map(|play| play["captures"].as_array().unwrap())
         .map(|listen| listen["observationId"].clone())
         .collect();
     server.stop();
@@ -156,7 +156,7 @@ fn a_backup_taken_while_the_server_plays_is_restored_elsewhere_with_its_history_
     assert_eq!(plays.len(), played + 1, "{recent}");
     // Newest first: the long album's first track, which was playing, and
     // which the backup's server.db still held as a listen in progress.
-    let [listen] = plays[0]["listens"].as_array().unwrap().as_slice() else {
+    let [listen] = plays[0]["captures"].as_array().unwrap().as_slice() else {
         panic!("one listen: {recent}");
     };
     assert_eq!(plays[0]["durationMs"], 600_000);
@@ -285,7 +285,7 @@ fn while_a_listen_cannot_be_saved_playback_goes_on_and_the_status_says_so_and_si
         !status["record"]["problems"].as_array().unwrap().is_empty()
     });
     let problem = &status["record"]["problems"][0];
-    assert_eq!(problem["kind"], "listen_unsaved", "{status}");
+    assert_eq!(problem["kind"], "capture_unsaved", "{status}");
     assert_eq!(problem["dismissable"], false);
     assert!(problem["beganAtMs"].as_i64() > Some(0));
     // The music goes on.
@@ -302,7 +302,7 @@ fn while_a_listen_cannot_be_saved_playback_goes_on_and_the_status_says_so_and_si
     // Dismissing sets aside only scrobbles: this stays until put right.
     ok(&data_dir, &["status", "--dismiss"]);
     let status = json(&data_dir, &["status"]);
-    assert_eq!(status["record"]["problems"][0]["kind"], "listen_unsaved");
+    assert_eq!(status["record"]["problems"][0]["kind"], "capture_unsaved");
 
     // Stopped, the next track's first seconds save again, and the sign
     // goes.

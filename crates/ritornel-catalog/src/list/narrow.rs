@@ -237,7 +237,7 @@ pub(super) fn text_members(
     kind: ListKind,
     needle: &str,
 ) -> Result<HashSet<i64>, Error> {
-    if kind == ListKind::Songs && needle.chars().count() >= 3 {
+    if kind == ListKind::Tracks && needle.chars().count() >= 3 {
         let phrase = format!("\"{}\"", needle.replace('"', "\"\""));
         return keys(
             connection,
@@ -254,7 +254,7 @@ pub(super) fn text_members(
              FROM release r LEFT JOIN artist_credit ac ON ac.id = r.display_artist_credit_id
              WHERE r.listed = 1"
         }
-        ListKind::Songs => "SELECT rowid, title, artist, album FROM search_text",
+        ListKind::Tracks => "SELECT rowid, title, artist, album FROM search_text",
     };
     let mut found = HashSet::new();
     let mut statement = connection.prepare_cached(sql)?;

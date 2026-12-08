@@ -199,7 +199,10 @@ impl Core {
         stores: &Stores,
         params: &PreviewParams,
     ) -> Result<PreviewShown, RpcError> {
-        match (params.choices.is_empty(), params.undo.is_empty()) {
+        match (
+            params.choices.is_empty(),
+            params.undo_decision_ids.is_empty(),
+        ) {
             (true, true) => Err(RpcError::new(
                 ErrorCode::Invalid,
                 "name at least one proposal, or answers to undo",
@@ -213,7 +216,13 @@ impl Core {
             }),
             (true, false) => Self::library(stores, |library| {
                 library
-                    .preview_undo(&params.undo.iter().map(|&id| id.into()).collect::<Vec<_>>())
+                    .preview_undo(
+                        &params
+                            .undo_decision_ids
+                            .iter()
+                            .map(|&id| id.into())
+                            .collect::<Vec<_>>(),
+                    )
                     .map_err(answer_refused)
             }),
         }
@@ -242,7 +251,7 @@ impl Core {
                         answers.into_iter().map(|(answer, proposal)| AnswerWritten {
                             decision_id: answer.into(),
                             proposal_id: Some(proposal.into()),
-                            undoes: None,
+                            undoes_decision_id: None,
                         }),
                         moved,
                     )
@@ -279,7 +288,7 @@ impl Core {
                         undone.into_iter().map(|(answer, undoes)| AnswerWritten {
                             decision_id: answer.into(),
                             proposal_id: None,
-                            undoes: Some(undoes.into()),
+                            undoes_decision_id: Some(undoes.into()),
                         }),
                         moved,
                     )
@@ -310,7 +319,7 @@ impl Core {
                         said.into_iter().map(|(answer, proposal)| AnswerWritten {
                             decision_id: answer.into(),
                             proposal_id: Some(proposal.into()),
-                            undoes: None,
+                            undoes_decision_id: None,
                         }),
                         moved,
                     )
@@ -347,7 +356,7 @@ impl Core {
                         std::iter::once(AnswerWritten {
                             decision_id: answer.into(),
                             proposal_id: None,
-                            undoes: None,
+                            undoes_decision_id: None,
                         }),
                         moved,
                     )
@@ -1031,8 +1040,9 @@ mod tests {
         );
         assert_eq!(
             disc["albums"],
-            json!([{ "releaseGroup": "00000000-0000-4000-8000-0000000000b1", "title": "Tin Weather",
-                     "artist": "Moss Arcade", "firstYear": 2004, "releases": 2 }])
+            json!([{ "mbReleaseGroupId": "00000000-0000-4000-8000-0000000000b1",
+                     "title": "Tin Weather", "artist": "Moss Arcade", "firstYear": 2004,
+                     "releases": 2 }])
         );
         // Sent again with its key: the same answer, and nothing asked.
         assert_eq!(lookup(&core, &session, 3, false).await.unwrap(), done);
@@ -1044,6 +1054,35 @@ mod tests {
         // Unless asked to.
         lookup(&core, &session, 5, true).await.unwrap();
         assert_eq!(catalogue.asked.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reply_names_albums_only_by_lower_case_musicbrainz_ids() {
+        let group = "00000000-0000-4000-8000-0000000000b1";
+        for (id, albums) in [
+            ("not-a-uuid", json!([])),
+            (&group.to_ascii_uppercase()[..], json!([group])),
+        ] {
+            let catalogue = Arc::new(Recorded::default());
+            let reply = REPLY.replace(group, id);
+            catalogue
+                .replies
+                .lock()
+                .unwrap()
+                .insert(DISC.to_owned(), (200, reply));
+            let (core, _scratch, session) = hub(Some(catalogue));
+            switch(&core, &session, 2, true);
+            let done = lookup(&core, &session, 3, false).await.unwrap();
+            let disc = &done["discs"][0];
+            assert_eq!(disc["outcome"], "replied", "{id}");
+            let found: Vec<_> = disc["albums"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|album| album["mbReleaseGroupId"].clone())
+                .collect();
+            assert_eq!(json!(found), albums, "{id}");
+        }
     }
 
     #[tokio::test]
@@ -1107,7 +1146,7 @@ mod tests {
             json!({ "text": "A Song" }),
         )
         .unwrap();
-        let release = found["songs"][0]["releaseId"].clone();
+        let release = found["tracks"][0]["releaseId"].clone();
         assert!(release.is_string(), "{found}");
         let done = call_async(
             &core,
@@ -1468,7 +1507,7 @@ mod tests {
                 "curation.apply",
                 json!({ "type": "confirm", "commandId": CommandId::from(key(byte)), "answers": [{
                     "proposalId": proposal["proposalId"],
-                    "releaseGroup": proposal["candidates"][0]["releaseGroup"],
+                    "mbReleaseGroupId": proposal["candidates"][0]["mbReleaseGroupId"],
                     "fingerprint": fingerprint,
                 }] }),
             )
@@ -1498,7 +1537,7 @@ mod tests {
             json!({ "type": "undo", "commandId": CommandId::from(key(6)), "decisionIds": [id] }),
         )
         .unwrap();
-        assert_eq!(undone["answers"][0]["undoes"], id);
+        assert_eq!(undone["answers"][0]["undoesDecisionId"], id);
         let list = call(&core, &session, "curation.list", json!({})).unwrap();
         assert_eq!(list["proposals"][0]["proposalId"], proposal["proposalId"]);
         let declined = call(
@@ -1507,7 +1546,7 @@ mod tests {
             "curation.apply",
             json!({ "type": "decline", "commandId": CommandId::from(key(7)),
                 "proposalId": proposal["proposalId"], "fingerprint": proposal["fingerprint"],
-                "releaseGroup": proposal["candidates"][0]["releaseGroup"] }),
+                "mbReleaseGroupId": proposal["candidates"][0]["mbReleaseGroupId"] }),
         )
         .unwrap();
         let no = declined["answers"][0]["decisionId"].clone();
@@ -1541,7 +1580,7 @@ mod tests {
                 "curation.apply",
                 json!({ "type": "confirm", "commandId": CommandId::from(key(byte)), "answers": [{
                     "proposalId": proposal["proposalId"],
-                    "releaseGroup": proposal["candidates"][0]["releaseGroup"],
+                    "mbReleaseGroupId": proposal["candidates"][0]["mbReleaseGroupId"],
                     "fingerprint": proposal["fingerprint"],
                 }] }),
             )
@@ -1591,7 +1630,7 @@ mod tests {
             json!({ "text": "A Song" }),
         )
         .unwrap();
-        let track = found["songs"][0]["trackId"].clone();
+        let track = found["tracks"][0]["trackId"].clone();
         let title = |track: &serde_json::Value| {
             let got = call(&core, &session, "tracks.get", json!({ "trackId": track })).unwrap();
             got["title"].clone()

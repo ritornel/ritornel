@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use ritornel_contract::{
-    AlbumRef, AlbumTile, ArtistRow, CopyRole, Credit, Format, Id, Quality, SongRow, TrackCopy,
+    AlbumRef, AlbumTile, ArtistRow, CopyRole, Credit, Format, Id, Quality, TrackCopy, TrackRow,
 };
 use rusqlite::Connection;
 
@@ -467,7 +467,7 @@ struct Appearance {
     added_at: Option<i64>,
 }
 
-pub(super) fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Option<SongRow>>, Error> {
+pub(super) fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Option<TrackRow>>, Error> {
     let mut found: HashMap<i64, Appearance> = HashMap::new();
     for_each_in(
         connection,
@@ -553,7 +553,7 @@ pub(super) fn songs(connection: &Connection, keys: &[i64]) -> Result<Vec<Option<
             let (play_count, last_played_at) =
                 plays.get(&song.recording).copied().unwrap_or((0, None));
             let said = said.get(&song.recording).copied().unwrap_or_default();
-            Some(SongRow {
+            Some(TrackRow {
                 track_id: song.public_id.into(),
                 recording_id: song.recording_id.into(),
                 release_id: song.release_id.map(Into::into),

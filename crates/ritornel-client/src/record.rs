@@ -31,8 +31,8 @@ pub fn what(problem: &HealthProblem) -> String {
         }
     };
     match problem.kind {
-        HealthProblemKind::ListenUnsaved => "The listen playing can’t be saved".to_owned(),
-        HealthProblemKind::ListensUndelivered => {
+        HealthProblemKind::CaptureUnsaved => "The listen playing can’t be saved".to_owned(),
+        HealthProblemKind::CapturesUndelivered => {
             format!(
                 "{} reached your history",
                 many("listen hasn’t", "listens haven’t")
@@ -70,10 +70,10 @@ pub fn then(problem: &HealthProblem, words: Words<'_>) -> String {
     } = words;
     let one = problem.count == 1;
     match problem.kind {
-        HealthProblemKind::ListenUnsaved => "Check that the disk Ritornel’s data is on has free \
+        HealthProblemKind::CaptureUnsaved => "Check that the disk Ritornel’s data is on has free \
              space. Ritornel keeps trying, and saves the listen as soon as it can."
             .to_owned(),
-        HealthProblemKind::ListensUndelivered => "Ritornel keeps trying. If this lasts, check \
+        HealthProblemKind::CapturesUndelivered => "Ritornel keeps trying. If this lasts, check \
              that the disk Ritornel’s data is on has free space, and look in the server’s log."
             .to_owned(),
         HealthProblemKind::ScrobblesUnknown if one => format!(
@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn each_kind_says_what_is_wrong_in_plain_words() {
         assert_eq!(
-            what(&problem(HealthProblemKind::ListensUndelivered, 241_920)),
+            what(&problem(HealthProblemKind::CapturesUndelivered, 241_920)),
             "241,920 listens haven’t reached your history"
         );
         assert_eq!(

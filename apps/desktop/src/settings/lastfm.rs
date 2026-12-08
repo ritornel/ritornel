@@ -237,7 +237,7 @@ pub(super) fn render(
                 "Nothing has been sent since {}, when this library was restored from a backup: \
                  Last.fm may already have plays sent after it was taken. {}",
                 when(since, clock),
-                if status.zones_set {
+                if status.time_zones_set {
                     "The next import checks, and the plays waiting go once it has. Import Now \
                      runs it straight away."
                 } else {
@@ -287,7 +287,10 @@ pub(super) fn render(
                 .child(actions().child(push(
                     "import-now",
                     "Import Now",
-                    signed_in && status.zones_set && !status.import.running && !busy(Busy::Syncing),
+                    signed_in
+                        && status.time_zones_set
+                        && !status.import.running
+                        && !busy(Busy::Syncing),
                     act(entity, |model, _, cx| model.sync_now(cx)),
                 ))),
         ]))

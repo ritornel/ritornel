@@ -840,7 +840,7 @@ pub(crate) fn rule(spec: &SyncRuleSpec, name: Option<&str>) -> String {
             let one = match spec.list {
                 ListKind::Albums => "album",
                 ListKind::Artists => "artist",
-                ListKind::Songs => "track",
+                ListKind::Tracks => "track",
             };
             format!("{what}, the first {}", plural(u64::from(limit), one))
         }

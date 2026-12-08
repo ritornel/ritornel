@@ -105,7 +105,7 @@ pub(super) fn plays_on(method: &str, params: Option<&Value>) -> Option<Option<Id
         {
             "playerId"
         }
-        PlaybackMove::NAME => "to",
+        PlaybackMove::NAME => "toPlayerId",
         _ => return None,
     };
     Some(

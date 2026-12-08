@@ -66,7 +66,7 @@ pub const PREPARING_JSON: &str = "preparing.json";
 
 /// The file in the data directory that holds the local owner's session
 /// token, on one line. Only the OS user can read it, and a program that can
-/// holds a `full` session.
+/// holds an `owner` session, with every permission.
 pub const CREDENTIAL: &str = "credential";
 
 /// The first word of the one line `ritornel-server serve` prints on standard

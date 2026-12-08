@@ -1260,9 +1260,9 @@ mod tests {
         device.control.device.renderer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
         hub.finds(Some(device));
         let movement = json!({
-            "from": PlayerId::from(hub.core.server_id()),
-            "to": PlayerId::from(hub.device.player_id), "entryId": QueueEntryId::from(entry),
-            "commandId": CommandId::from(key(5))
+            "fromPlayerId": PlayerId::from(hub.core.server_id()),
+            "toPlayerId": PlayerId::from(hub.device.player_id),
+            "entryId": QueueEntryId::from(entry), "commandId": CommandId::from(key(5))
         });
         let (core, session) = (Arc::clone(&hub.core), Arc::clone(&hub.session));
         let refused = tokio::task::spawn_blocking(move || {

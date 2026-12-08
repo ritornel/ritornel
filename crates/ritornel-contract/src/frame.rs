@@ -408,15 +408,18 @@ mod tests {
         round_trip(
             &Frame::Response(Response {
                 id: None,
-                outcome: Err(RpcError::new(ErrorCode::Forbidden, "needs a full session")
-                    .with_detail("method", "server.status")),
+                outcome: Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "server.status requires status:read",
+                )
+                .with_detail("method", "server.status")),
             }),
             &json!({
                 "jsonrpc": "2.0",
                 "id": null,
                 "error": {
                     "code": -32000,
-                    "message": "needs a full session",
+                    "message": "server.status requires status:read",
                     "data": {
                         "code": "forbidden",
                         "retryable": false,

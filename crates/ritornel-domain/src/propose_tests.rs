@@ -228,7 +228,7 @@ fn the_preview_of_the_group_is_one_album_of_two_discs() {
         first_year: None,
         releases: 1,
         discs,
-        songs,
+        tracks: songs,
     };
     assert_eq!(
         shown.now,
@@ -245,7 +245,7 @@ fn the_preview_of_the_group_is_one_album_of_two_discs() {
             ..shape("Tin Weather", 2, 5)
         }]
     );
-    assert_eq!((shown.songs_joined, shown.songs_parted), (0, 0));
+    assert_eq!((shown.recordings_joined, shown.recordings_parted), (0, 0));
     // The bonus disc's proposal alone joins it too: its files take the
     // first disc's title and the second disc's number.
     let alone = preview(
@@ -255,7 +255,7 @@ fn the_preview_of_the_group_is_one_album_of_two_discs() {
         &crate::Policy::current(),
     );
     assert_eq!(alone.after.len(), 1);
-    assert_eq!((alone.after[0].discs, alone.after[0].songs), (2, 5));
+    assert_eq!((alone.after[0].discs, alone.after[0].tracks), (2, 5));
 }
 
 #[test]
@@ -614,7 +614,7 @@ fn the_preview_counts_the_songs_two_editions_would_hold_as_one() {
         })
         .collect();
     let shown = preview(&library, &values, &[], &crate::Policy::current());
-    assert_eq!((shown.songs_joined, shown.songs_parted), (3, 0));
+    assert_eq!((shown.recordings_joined, shown.recordings_parted), (3, 0));
     // And the other way round: the values gone, they are parted again.
     let mut joined = library.clone();
     crate::values::apply(&mut joined, &values);
@@ -629,7 +629,7 @@ fn the_preview_counts_the_songs_two_editions_would_hold_as_one() {
         })
         .collect();
     let parted = preview(&joined, &undone, &[], &crate::Policy::current());
-    assert_eq!((parted.songs_joined, parted.songs_parted), (0, 3));
+    assert_eq!((parted.recordings_joined, parted.recordings_parted), (0, 3));
 }
 
 #[test]
@@ -714,12 +714,12 @@ fn answering_the_second_disc_alone_keeps_the_release_the_disc_rules_joined() {
     let shape = |albums: &[AlbumShape]| -> Vec<(u32, u32, u32)> {
         albums
             .iter()
-            .map(|album| (album.releases, album.discs, album.songs))
+            .map(|album| (album.releases, album.discs, album.tracks))
             .collect()
     };
     assert_eq!(shape(&shown.now), [(1, 2, 5)]);
     assert_eq!(shape(&shown.after), [(1, 2, 5)], "still one release");
-    assert_eq!((shown.songs_joined, shown.songs_parted), (0, 0));
+    assert_eq!((shown.recordings_joined, shown.recordings_parted), (0, 0));
 }
 
 /// The edition proposals alone.
@@ -769,7 +769,7 @@ fn the_two_discs_are_proposed_as_the_one_release_that_holds_both() {
         (
             shown.after[0].releases,
             shown.after[0].discs,
-            shown.after[0].songs
+            shown.after[0].tracks
         ),
         (1, 2, 5)
     );

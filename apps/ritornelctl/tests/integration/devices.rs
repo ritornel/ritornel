@@ -44,7 +44,7 @@ fn a_folder_is_added_synced_and_forgotten_from_the_command_line() {
     std::fs::write(
         &rules,
         r#"[{"syncRuleId": "syncrule_0190d5a41c2b70008000000000000001", "role": "in_order",
-             "list": "songs", "query": {}, "unit": "tracks"}]"#,
+             "list": "tracks", "query": {}, "unit": "tracks"}]"#,
     )
     .unwrap();
     ok(

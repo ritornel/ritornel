@@ -118,7 +118,7 @@ See [`docs/internals/transcoding.md`](transcoding.md) for profiles, verification
 
 `TranscodeCache` (`ritornel-transcode`) stores content-addressed audio encodes in `cache/transcodes/<2-hex>/`, keyed by audio hash, encoder build, profile, and DSP inputs; tagged copies are built ephemerally in `cache/tmp/` per transfer and deleted when leases drop. Producers sync into a private `transcode-*.part` folder before publishing under the cache's publication lock and recording byte size and full/sampled BLAKE3 digests in `server.db` (`transcode_entry`, `present = 1`). In-flight pins live in memory (`PinTable`); startup sweeps abandoned staging/transfer folders, unknown codecs, and unindexed files.
 
-LRU eviction runs before publication and on pin release to stay within the byte budget (default 10 GiB, independent of satellite `cacheBytes`), marking evicted rows `present = 0` to keep size hints for up to 65,536 keys. Each server owns one `TranscodePool` (up to cores - 1 worker threads, min 1) plus a dedicated cache lookup/unpin thread; concurrent waiters share one flight and pin, cancelling and reaping the encoder child only when the last waiter leaves. All file I/O, encoding, tagging, and hashing run outside the publication lock and outside SQLite transactions.
+LRU eviction runs before publication and on pin release to stay within the byte budget (default 10 GiB, independent of satellite `cacheBudgetBytes`), marking evicted rows `present = 0` to keep size hints for up to 65,536 keys. Each server owns one `TranscodePool` (up to cores - 1 worker threads, min 1) plus a dedicated cache lookup/unpin thread; concurrent waiters share one flight and pin, cancelling and reaping the encoder child only when the last waiter leaves. All file I/O, encoding, tagging, and hashing run outside the publication lock and outside SQLite transactions.
 
 ## Storage split
 
@@ -192,7 +192,7 @@ Logs (`apps/server/src/logs.rs`) write daily-rotated JSON lines (`server.YYYY-MM
 
 ### Settings
 
-`server.settings` (`ritornelctl settings`) returns typed server settings (`name`, `awake`, `cacheBytes`, `listen`, `logLevel`, `backupDir`) with their `SetBy` provenance (`default`, `file`, `environment`, `flag`, `call`). Only `awake` is mutable via `server.setSettings` (committed with its receipt via `ServerStore::change_once`). Satellites answer `server.settings`/`server.setSettings` locally and both are blocked from link sessions. `library.settings` / `library.setSettings` follow the same shape for hub-owned library settings (currently `lookups`; forwarded by satellites).
+`server.settings` (`ritornelctl settings`) returns typed server settings (`name`, `awake`, `cacheBudgetBytes`, `listen`, `logLevel`, `backupDir`) with their `SetBy` provenance (`default`, `file`, `environment`, `flag`, `call`). Only `awake` is mutable via `server.setSettings` (committed with its receipt via `ServerStore::change_once`). Satellites answer `server.settings`/`server.setSettings` locally and both are blocked from link sessions. `library.settings` / `library.setSettings` follow the same shape for hub-owned library settings (currently `lookups`; forwarded by satellites).
 
 ### Runtime and log diagnostics
 

@@ -35,7 +35,7 @@ pub enum PlaybackStatus {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct TrackSummary {
-    /// The track appearance.
+    /// The track.
     pub track_id: TrackId,
     /// Its recording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,7 +357,7 @@ pub enum QueryCollection {
 )]
 #[cfg_attr(test, ts(optional_fields))]
 pub enum PlaySource {
-    /// These track appearances, in this order.
+    /// These tracks, in this order.
     Tracks {
         /// The tracks.
         track_ids: Vec<TrackId>,
@@ -384,7 +384,7 @@ pub enum PlaySource {
         /// Text search query within the collection.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
-        /// Track appearance in the resolved list to start playback from.
+        /// Track in the resolved list to start playback from.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_track_id: Option<TrackId>,
     },
@@ -433,7 +433,7 @@ pub enum LoadTracksAction {
 pub struct PlayerLoadTracksParams {
     /// The command's ID, made by the originating controller.
     pub command_id: CommandId,
-    /// The resolved track appearances in order.
+    /// The resolved tracks in order.
     pub track_ids: Vec<TrackId>,
     /// Why they are played or queued, resolved by the hub.
     #[serde(deserialize_with = "strict_play_context")]
@@ -495,7 +495,8 @@ pub struct PlaybackPlayParams {
     /// What to play. It replaces the queue.
     pub source: PlaySource,
     /// The track to start at, from 0. The default is the first, or with
-    /// shuffle on, any.
+    /// shuffle on, any. Refused as `invalid` together with a query's
+    /// `startTrackId`, which names the track to start at instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<u32>,
     /// Why it is played. With none, a release is played as an album and

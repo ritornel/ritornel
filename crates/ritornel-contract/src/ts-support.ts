@@ -28,7 +28,7 @@ export function contractsCompatible(
  *
  * For single-player `playback.*` and `queue.*` calls (`playerRouted: true`),
  * this checks local playback capability (`"playback"`); callers targeting a
- * remote player via `params.player` gate on `canFeature(descriptor, "players")`.
+ * remote player via `params.playerId` gate on `canFeature(descriptor, "players")`.
  */
 export function can(descriptor: Descriptor, method: MethodName, link = false): boolean {
   const row = METHODS[method];

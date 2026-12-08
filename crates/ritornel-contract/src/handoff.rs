@@ -12,9 +12,9 @@ pub struct PlaybackMoveParams {
     /// Retry this move using the same key.
     pub command_id: CommandId,
     /// Player currently holding the queue.
-    pub from: PlayerId,
+    pub from_player_id: PlayerId,
     /// Player that should receive the queue.
-    pub to: PlayerId,
+    pub to_player_id: PlayerId,
     /// Stable ID of the current entry.
     pub entry_id: QueueEntryId,
 }
@@ -26,7 +26,7 @@ pub struct PlaybackMoveParams {
 pub struct HandoffEntry {
     /// Stable ID of the current entry.
     pub entry_id: QueueEntryId,
-    /// Track appearance to play.
+    /// Track to play.
     pub track_id: TrackId,
     /// How this track was queued.
     pub context: PlayContext,
@@ -179,8 +179,8 @@ mod tests {
             "type": "load",
             "movement": {
                 "commandId": CommandId::from(id(1)),
-                "from": PlayerId::from(id(2)),
-                "to": PlayerId::from(id(3)),
+                "fromPlayerId": PlayerId::from(id(2)),
+                "toPlayerId": PlayerId::from(id(3)),
                 "entryId": QueueEntryId::from(id(4)),
             },
             "handoffId": HandoffId::from(id(5)),
@@ -213,8 +213,8 @@ mod tests {
         let id = |b: u8| Id::from_bytes([b; 16]);
         let movement = json!({
             "commandId": CommandId::from(id(1)),
-            "from": PlayerId::from(id(2)),
-            "to": PlayerId::from(id(3)),
+            "fromPlayerId": PlayerId::from(id(2)),
+            "toPlayerId": PlayerId::from(id(3)),
             "entryId": QueueEntryId::from(id(4)),
         });
         for wire in [

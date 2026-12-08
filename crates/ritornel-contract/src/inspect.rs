@@ -5,11 +5,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::Id;
 use crate::{
     AudioAssetId, CommandId, ListenerId, PlayId, RecordingId, ReleaseId, ServerId, SessionId,
     SourceItemId, TrackId,
 };
+use crate::{Id, PlayOutcome};
 
 /// The most rows a single `ops.table`, `ops.conflicts`, or
 /// `ops.revisions` call may return.
@@ -187,12 +187,14 @@ pub struct DbSummary {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct QueueDepths {
-    /// Rows waiting in `server.db`'s `outbox`.
-    pub outbox: u64,
-    /// Open listens currently staged in `server.db`'s `listen_staging`.
-    pub listen_staging_open: u64,
-    /// Closed listens still staged in `server.db`'s `listen_staging`.
-    pub listen_staging_closed: u64,
+    /// Every ended capture in `server.db`'s `observation_outbox` not yet
+    /// delivered to history, quarantined ones included: this equals
+    /// `ops.runtime`'s `outbox.pending + outbox.quarantined` (`ready` is a
+    /// subset of `pending`).
+    pub observation_outbox_pending: u64,
+    /// Captures still being recorded in `server.db`'s `observation_outbox`,
+    /// at most one for each player.
+    pub observation_outbox_open: u64,
     /// Pending rows in `library.db`'s `history_delivery`.
     pub history_delivery_pending: u64,
     /// Refused rows in `library.db`'s `history_delivery`.
@@ -280,15 +282,15 @@ pub struct TablePage {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum OpsEntityKind {
-    /// A canonical or redirected recording (`recording.public_id`).
+    /// A canonical or redirected recording (`recording.public_uuid`).
     Recording,
-    /// A track on a release (`track_appearance.public_id`).
+    /// A track on a release (`track.public_uuid`).
     Track,
-    /// A release (`release.public_id`).
+    /// A release (`release.public_uuid`).
     Release,
-    /// A scanned file or external source item (`source_item.public_id`).
+    /// A scanned file or external source item (`source_item.public_uuid`).
     SourceItem,
-    /// A hashed audio stream (`audio_asset.public_id`).
+    /// A hashed audio stream (`audio_asset.public_uuid`).
     AudioAsset,
 }
 
@@ -429,7 +431,7 @@ impl From<OpsEntityParams> for InspectedEntity {
 #[serde(rename_all = "camelCase")]
 pub struct InspectedSourceRevision {
     /// Monotonic revision number within the source item.
-    pub revision_no: u32,
+    pub revision_number: u32,
     /// Unix timestamp in milliseconds when the revision was observed.
     pub observed_at_ms: i64,
     /// Lowercase hex digest of `payload_hash`.
@@ -503,64 +505,30 @@ pub struct InspectedMetadataClaim {
     pub source: String,
 }
 
-/// One insert-only binding row from `assignment`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What holds the session a change was made through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(test, ts(optional_fields))]
-pub struct InspectedAssignment {
-    /// Internal assignment row ID.
-    pub row_id: i64,
-    /// Bound recording's public ID.
-    pub recording_id: RecordingId,
-    /// Bound track appearance's public ID, when present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub track_id: Option<TrackId>,
-    /// `identity_decision.id` that created this assignment.
-    pub decision_row_id: i64,
-    /// When this assignment took effect.
-    pub effective_from_at_ms: i64,
-    /// When a later assignment superseded this row, if superseded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub superseded_at_ms: Option<i64>,
-    /// Whether this row is the active assignment.
-    pub current: bool,
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    /// A person's client.
+    Person,
+    /// An agent.
+    Agent,
+    /// Another server.
+    Server,
 }
 
-/// One immutable audit row from `identity_decision`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What made a curation decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(test, ts(optional_fields))]
-pub struct InspectedIdentityDecision {
-    /// Internal decision row ID.
-    pub row_id: i64,
-    /// Decision action (`bind`, `unbind`, `merge`, `unmerge`).
-    pub action: String,
-    /// Resolution method (`same_audio`, `identifier`, `tags_duration`, `new`, `user`, ...).
-    pub method: String,
-    /// Resolver version that made this decision.
-    pub resolver_version: u32,
-    /// Distance score in `0..=1`, when applicable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub score: Option<f64>,
-    /// Gap to runner-up candidate, when applicable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runner_up_gap: Option<f64>,
-    /// Whether the decision was flagged for review.
-    pub needs_review: bool,
-    /// Who made the decision (`resolver`, `person`, `agent`, `server`).
-    pub actor_kind: String,
-    /// Public ID of the session it was made through, when made through one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor_session_id: Option<SessionId>,
-    /// Optional human/resolver rationale.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rationale: Option<String>,
-    /// Unix timestamp in milliseconds when decided.
-    pub decided_at_ms: i64,
-    /// Parsed structured evidence payload.
-    pub evidence: Value,
+#[serde(rename_all = "snake_case")]
+pub enum DecisionOrigin {
+    /// Someone, through a session: its actor kind says who.
+    Actor,
+    /// The resolver.
+    Resolver,
+    /// A rule.
+    Rule,
 }
 
 /// One exclusion preventing a source item from binding to a recording.
@@ -573,8 +541,11 @@ pub struct InspectedIdentityExclusion {
     pub row_id: i64,
     /// Excluded recording's public ID.
     pub recording_id: RecordingId,
-    /// Who recorded the exclusion (`person`, `agent`, `server`).
-    pub actor_kind: String,
+    /// What made the exclusion.
+    pub decision_origin: DecisionOrigin,
+    /// Who recorded it, for one an actor made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<ActorKind>,
     /// Public ID of the session it was recorded through, when recorded
     /// through one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -638,10 +609,6 @@ pub struct InspectedSourceItem {
     pub identifier_claims: Vec<InspectedIdentifierClaim>,
     /// Metadata claims from the current revision.
     pub metadata_claims: Vec<InspectedMetadataClaim>,
-    /// Insert-only assignment history, newest first.
-    pub assignments: Vec<InspectedAssignment>,
-    /// Identity decisions naming this source item, newest first.
-    pub decisions: Vec<InspectedIdentityDecision>,
     /// Identity exclusions on this source item.
     pub exclusions: Vec<InspectedIdentityExclusion>,
 }
@@ -665,9 +632,6 @@ pub struct EntityProvenance {
     pub artist: Option<String>,
     /// Underlying source items and their provenance chains.
     pub source_items: Vec<InspectedSourceItem>,
-    /// Entity-level merge/unmerge `identity_decision` rows naming this entity or
-    /// its canonical target, newest first.
-    pub entity_decisions: Vec<InspectedIdentityDecision>,
 }
 
 /// The params of `ops.play`.
@@ -691,7 +655,8 @@ pub struct InspectedObservation {
     pub endpoint_name: String,
     /// Reporting endpoint kind (`player`, `service`, `import`, ...).
     pub endpoint_kind: String,
-    /// Observation kind (`listen`, `import`, `stream_import`, `device_log`, `device_counter`,
+    /// Observation kind, as `history_observation.kind` holds it (`capture`,
+    /// `scrobble_import`, `stream_import`, `device_log`, `device_counter`,
     /// `adjustment`).
     pub kind: String,
     /// Role in the play event (`primary` or `corroborating`).
@@ -699,8 +664,9 @@ pub struct InspectedObservation {
     /// Join/dedupe reason (`chain`, `echo`, `repeat`, `start`, `during`, `renamed`, `pin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined_by: Option<String>,
-    /// Source key (UUID string when 16 bytes, otherwise lowercase hex).
-    pub source_key: String,
+    /// The key its reporter gave it (UUID string when 16 bytes, otherwise
+    /// lowercase hex).
+    pub external_key: String,
     /// Reporter wall clock timestamp in milliseconds.
     pub captured_at_ms: i64,
     /// Hub ingest timestamp in milliseconds.
@@ -711,7 +677,7 @@ pub struct InspectedObservation {
     /// Rendered/reported milliseconds played, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub played_ms: Option<u64>,
-    /// End reason (`finished`, `next`, `crash`, ...), for listens.
+    /// End reason (`finished`, `next`, `crash`, ...), for captures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_reason: Option<String>,
     /// Reported artist spelling, for imports.
@@ -771,17 +737,18 @@ pub struct InspectedDelivery {
     pub updated_at_ms: i64,
 }
 
-/// One correction targeting an observation of a play.
+/// One adjustment targeting an observation of a play.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
-pub struct InspectedPlayCorrection {
-    /// Correction's `history_observation.id`.
+pub struct InspectedPlayAdjustment {
+    /// The adjustment's `history_observation.id`.
     pub observation_row_id: i64,
-    /// Correction verb (`exclude`, `set_listener`, `split`, `join`, `set_clock_offset`, `set_recording`, `revoke`).
+    /// Adjustment verb (`exclude`, `set_listener`, `split`, `join`,
+    /// `set_clock_offset`, `set_recording`, `revoke`).
     pub verb: String,
-    /// Optional note attached to the correction.
+    /// Optional note attached to the adjustment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Specific target observation ID, when targeted directly.
@@ -793,7 +760,7 @@ pub struct InspectedPlayCorrection {
     /// Public ID of the session it was made through, when made through one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_session_id: Option<SessionId>,
-    /// When the correction observation was recorded.
+    /// When the adjustment was recorded.
     pub created_at_ms: i64,
 }
 
@@ -812,7 +779,7 @@ pub struct PlayProvenance {
     /// Bound canonical recording public ID, if bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_id: Option<RecordingId>,
-    /// Bound track appearance public ID, if any.
+    /// Bound track public ID, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_id: Option<TrackId>,
     /// Source item public ID, if any.
@@ -846,8 +813,8 @@ pub struct PlayProvenance {
     /// Track duration in milliseconds, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_duration_ms: Option<u64>,
-    /// Derived outcome (`listened`, `skipped`, `partial`, `unknown`).
-    pub outcome: String,
+    /// Derived outcome.
+    pub outcome: PlayOutcome,
     /// Whether this play counts toward play totals.
     pub counts: bool,
     /// How `counts` was decided (`play_rule`, `source_verdict`, `device_position`).
@@ -856,14 +823,14 @@ pub struct PlayProvenance {
     pub play_rule_version: u32,
     /// Grouper version used to derive this row.
     pub grouper_version: u32,
-    /// Whether an active `exclude` correction hides this play.
+    /// Whether an active `exclude` adjustment hides this play.
     pub excluded: bool,
     /// Raw observations that produced or corroborated this play.
     pub observations: Vec<InspectedObservation>,
     /// Outbound scrobble delivery rows for these observations.
     pub deliveries: Vec<InspectedDelivery>,
-    /// Corrections targeting any of this play's observations.
-    pub corrections: Vec<InspectedPlayCorrection>,
+    /// Adjustments targeting any of this play's observations.
+    pub adjustments: Vec<InspectedPlayAdjustment>,
 }
 
 /// The params of `ops.conflicts`.
@@ -892,9 +859,9 @@ pub struct InspectedIngestConflict {
     pub endpoint_name: String,
     /// Endpoint kind.
     pub endpoint_kind: String,
-    /// Conflicting source key (UUID string when 16 bytes, otherwise hex).
-    pub source_key: String,
-    /// Existing observation row ID that already claimed `(endpoint, source_key)`.
+    /// Conflicting external key (UUID string when 16 bytes, otherwise hex).
+    pub external_key: String,
+    /// Existing observation row ID that already claimed `(endpoint, external_key)`.
     pub existing_observation_row_id: i64,
     /// Received conflicting payload.
     pub payload: Value,
@@ -974,12 +941,13 @@ pub struct LibraryRevisionEntry {
     pub command_id: Option<CommandId>,
     /// Contract method or internal writer name (`scan.step`, `library.setRating`, ...).
     pub method: String,
-    /// Handling session's public ID, when initiated by a session.
+    /// Public ID of the session the write was made through, when made
+    /// through one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_session_id: Option<SessionId>,
-    /// Handling session's subject kind (`person`, `agent`, `server`).
+    pub actor_session_id: Option<SessionId>,
+    /// What holds that session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_kind: Option<String>,
+    pub actor_kind: Option<ActorKind>,
     /// Unix timestamp in milliseconds when committed.
     pub committed_at_ms: i64,
 }
@@ -1057,7 +1025,7 @@ pub struct StorageStatus {
     /// Bytes used by `server.db` (including `-wal` and `-shm`).
     pub server_db_bytes: u64,
     /// Bytes used under `<data-dir>/cache/`.
-    pub cache_bytes: u64,
+    pub cache_used_bytes: u64,
     /// Bytes used under `<data-dir>/backups/` (local pre-migration fallback
     /// backups only; does not inspect an external `backup_dir`).
     pub local_backups_bytes: u64,

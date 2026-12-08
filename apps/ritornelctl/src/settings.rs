@@ -116,8 +116,8 @@ fn render(settings: &ServerSettings) -> String {
         (
             "Cache",
             given(
-                size(settings.cache_bytes.value),
-                settings.cache_bytes.set_by,
+                size(settings.cache_budget_bytes.value),
+                settings.cache_budget_bytes.set_by,
             ),
         ),
         (
@@ -192,7 +192,7 @@ mod tests {
                 value: Awake::Never,
                 set_by: SetBy::Call,
             },
-            cache_bytes: Setting {
+            cache_budget_bytes: Setting {
                 value: 512 << 20,
                 set_by: SetBy::File,
             },

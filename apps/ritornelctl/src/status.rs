@@ -417,12 +417,12 @@ Backup failed     2025-11-22 17:01 UTC: the backup folder /Volumes/Backups/Ritor
             tail(HealthReport {
                 problems: vec![
                     problem(
-                        HealthProblemKind::ListenUnsaved,
+                        HealthProblemKind::CaptureUnsaved,
                         1,
                         Some("disk I/O error"),
                         false
                     ),
-                    problem(HealthProblemKind::ListensUndelivered, 3, None, false),
+                    problem(HealthProblemKind::CapturesUndelivered, 3, None, false),
                     problem(
                         HealthProblemKind::ScrobblesRefused,
                         4,

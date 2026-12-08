@@ -9,7 +9,7 @@ use ritornel_contract::methods::{HistoryRebuild, HistorySetTimeZones, Method};
 use ritornel_contract::{
     ErrorCode, HeardAlbums, HeardArtists, HeardListParams, HistoryAlbumParams, HistoryArtistParams,
     HistoryOf, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams, HistoryStream, OnThisDay,
-    OnThisDayParams, Play, PlayCursor, PlayOutcome, PlayedListen, PlayedTrack, Receipt,
+    OnThisDayParams, Play, PlayCursor, PlayOutcome, PlayedCapture, PlayedTrack, Receipt,
     RecentPlays, RecordingHistory, RecordingHistoryParams, RpcError, SetTimeZonesParams,
     TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail, TrackGetParams, TrackLove,
 };
@@ -62,10 +62,10 @@ fn play(row: PlayRow) -> Play {
         },
         counts: row.counts,
         excluded: row.excluded,
-        listens: row
+        captures: row
             .listens
             .into_iter()
-            .map(|listen| PlayedListen {
+            .map(|listen| PlayedCapture {
                 observation_id: listen.listen_id.into(),
                 started_at_ms: listen.started_at_ms,
                 ended_at_ms: listen.ended_at_ms,
@@ -74,7 +74,7 @@ fn play(row: PlayRow) -> Play {
                 start_position_ms: unsigned(listen.start_position_ms),
                 end_position_ms: unsigned(listen.end_position_ms),
                 played_ms: unsigned(listen.played_ms),
-                continues: listen.continues.map(Into::into),
+                continues_observation_id: listen.continues.map(Into::into),
                 zone: listen.zone,
             })
             .collect(),

@@ -310,18 +310,22 @@ fn after_slash(value: &str) -> Option<u32> {
 fn mbids(value: &str) -> Vec<String> {
     value
         .split(|c: char| c == '/' || c == ';' || c == ',' || c.is_whitespace())
-        .filter(|part| {
-            part.len() == 36
-                && part.chars().enumerate().all(|(index, c)| {
-                    if matches!(index, 8 | 13 | 18 | 23) {
-                        c == '-'
-                    } else {
-                        c.is_ascii_hexdigit()
-                    }
-                })
-        })
-        .map(str::to_ascii_lowercase)
+        .filter_map(mbid)
         .collect()
+}
+
+/// A MusicBrainz ID as Ritornel keeps it, lower-case hex in the 8-4-4-4-12
+/// form, from one in either case. `None` for text not shaped like a UUID.
+pub(crate) fn mbid(text: &str) -> Option<String> {
+    let shaped = text.len() == 36
+        && text.chars().enumerate().all(|(index, c)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    shaped.then(|| text.to_ascii_lowercase())
 }
 
 /// The bytes of a `UFID` frame, which the payload holds as hex, as text.

@@ -20,7 +20,7 @@ use ritornel_client::contract::{
     AlbumGetParams, AlbumRef, AlbumTile, ArtistGetParams, ArtistPage, ArtistRow, ErrorCode,
     FILTER_VERSION, Filter, Id, ImageFolder, ImportImagesParams, ListKind, ListParams,
     MAX_SEARCH_RESULTS, NoParams, Page, Predicate, RecordType, RecordingHistoryParams,
-    SearchParams, SearchResults, Shelf, SongRow, SortKey,
+    SearchParams, SearchResults, Shelf, SortKey, TrackRow,
 };
 use ritornel_server::Bounds;
 
@@ -382,7 +382,7 @@ async fn a_list_that_cannot_be_asked_for_is_refused(via: Via) {
     );
 }
 
-fn numbers(tracks: &[SongRow]) -> Vec<(i64, i64)> {
+fn numbers(tracks: &[TrackRow]) -> Vec<(i64, i64)> {
     tracks
         .iter()
         .map(|track| (track.disc.unwrap(), track.track.unwrap()))
@@ -811,9 +811,9 @@ async fn search_finds_names_as_they_are_typed_best_first(via: Via) {
     let found = search(&client, track.title.as_deref().unwrap()).await;
     assert!(
         found
-            .songs
+            .tracks
             .iter()
-            .any(|found| found.song.recording_id == track.recording_id),
+            .any(|found| found.track.recording_id == track.recording_id),
         "{:?}",
         track.title
     );
@@ -826,10 +826,10 @@ async fn search_finds_names_as_they_are_typed_best_first(via: Via) {
         })
         .await
         .unwrap();
-    assert!(found.artists.len() <= 2 && found.albums.len() <= 2 && found.songs.len() <= 2);
+    assert!(found.artists.len() <= 2 && found.albums.len() <= 2 && found.tracks.len() <= 2);
     assert!(!found.albums.is_empty());
     let found = search(&client, "  ").await;
-    assert!(found.artists.is_empty() && found.albums.is_empty() && found.songs.is_empty());
+    assert!(found.artists.is_empty() && found.albums.is_empty() && found.tracks.is_empty());
     assert_eq!(
         refused(
             client

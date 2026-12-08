@@ -593,8 +593,8 @@ async fn a_move_to_the_speaker_and_back_carries_the_queue_and_one_chain_of_liste
         let entry = before.entry_id.unwrap();
         let moves = |from: Id, to: Id| {
             json!({
-                "from": PlayerId::from(from),
-                "to": PlayerId::from(to),
+                "fromPlayerId": PlayerId::from(from),
+                "toPlayerId": PlayerId::from(to),
                 "entryId": QueueEntryId::from(entry),
             })
         };
@@ -649,7 +649,7 @@ async fn a_move_to_the_speaker_and_back_carries_the_queue_and_one_chain_of_liste
         hub.play(own).await;
         let playing = hub.heard(own).await;
         let gone = json!({
-            "from": PlayerId::from(own), "to": PlayerId::from(key()),
+            "fromPlayerId": PlayerId::from(own), "toPlayerId": PlayerId::from(key()),
             "entryId": playing.entry_id,
             "commandId": CommandId::from(key()),
         });
@@ -759,8 +759,8 @@ async fn a_satellite_lists_plays_and_moves_to_the_speakers_of_its_hub() {
         .await;
         let entry = state(&d, own).await.entry_id;
         let to = json!({
-            "from": PlayerId::from(own),
-            "to": PlayerId::from(PLAYER),
+            "fromPlayerId": PlayerId::from(own),
+            "toPlayerId": PlayerId::from(PLAYER),
             "entryId": entry,
         });
         call(&d, "playback.move", to).await;
@@ -1067,8 +1067,8 @@ async fn tick_driven_handoff_stalled_open_does_not_block_reads_or_ratings() {
     hub.client
         .call::<PlaybackMove>(&PlaybackMoveParams {
             command_id: key().into(),
-            from: PLAYER.into(),
-            to: hub.server.server_id().into(),
+            from_player_id: PLAYER.into(),
+            to_player_id: hub.server.server_id().into(),
             entry_id,
         })
         .await

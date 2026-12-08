@@ -6,7 +6,7 @@
 //!   what kind of call it is, which permissions it needs, and where it is
 //!   answered on a satellite.
 //! - [`Receipt`] is what a command returns: a call that changes something
-//!   lasting, and carries an idempotency key.
+//!   lasting, and carries a `commandId`.
 //! - [`Event`] is what the server pushes, by [`Topic`].
 //! - [`RpcError`] is the error model: a code from the open set
 //!   [`ErrorCode`], `retryable`, and `details`.
@@ -97,8 +97,8 @@ pub use history::{
     HeardListParams, HeardOrder, HistoryAlbumParams, HistoryArtistParams, HistoryExportParams,
     HistoryExported, HistoryOf, HistoryRebuildParams, HistoryRebuilt, HistoryRecentParams,
     HistoryStream, MAX_HEARD, OnThisDay, OnThisDayParams, Phrase, Play, PlayCursor, PlayOutcome,
-    PlayedListen, PlayedTrack, RecentPlays, RecordPlayed, RecordingHistory, RecordingHistoryParams,
-    StreamLayer, YearPlays, YearSpan,
+    PlayedCapture, PlayedTrack, RecentPlays, RecordPlayed, RecordingHistory,
+    RecordingHistoryParams, StreamLayer, YearPlays, YearSpan,
 };
 pub use id::{
     ArtistId, AudioAssetId, BootId, CommandId, DecisionId, DeviceId, EndpointId, EntityId,
@@ -115,16 +115,16 @@ pub use imports::{
     StreamTier, TierJoins, is_track_uri,
 };
 pub use inspect::{
-    ActiveOutputRuntime, AudioRuntime, ColumnSchema, ConflictsReport, DbInspection, DbSummary,
-    EntityProvenance, IndexSchema, InspectedAssignment, InspectedAudioAsset, InspectedDelivery,
-    InspectedEntity, InspectedIdentifierClaim, InspectedIdentityDecision,
-    InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
-    InspectedObservation, InspectedOutboxItem, InspectedPlayCorrection, InspectedSourceItem,
-    InspectedSourceRevision, LibraryRevisionEntry, LibraryRevisionsPage, LinkRuntime,
-    MAX_INSPECT_ROWS, MasterPullSample, MigrationSummary, OpsConflictsParams, OpsDb, OpsEntityKind,
-    OpsEntityParams, OpsOrder, OpsPlayParams, OpsRevisionsParams, OpsRuntimeParams, OpsTableParams,
-    OutboxDepths, PlayProvenance, QueueDepths, RuntimeCounter, RuntimeSnapshot, StorageStatus,
-    TableLayer, TableObjectKind, TablePage, TableSchema,
+    ActiveOutputRuntime, ActorKind, AudioRuntime, ColumnSchema, ConflictsReport, DbInspection,
+    DbSummary, DecisionOrigin, EntityProvenance, IndexSchema, InspectedAudioAsset,
+    InspectedDelivery, InspectedEntity, InspectedIdentifierClaim, InspectedIdentityExclusion,
+    InspectedIngestConflict, InspectedMetadataClaim, InspectedObservation, InspectedOutboxItem,
+    InspectedPlayAdjustment, InspectedSourceItem, InspectedSourceRevision, LibraryRevisionEntry,
+    LibraryRevisionsPage, LinkRuntime, MAX_INSPECT_ROWS, MasterPullSample, MigrationSummary,
+    OpsConflictsParams, OpsDb, OpsEntityKind, OpsEntityParams, OpsOrder, OpsPlayParams,
+    OpsRevisionsParams, OpsRuntimeParams, OpsTableParams, OutboxDepths, PlayProvenance,
+    QueueDepths, RuntimeCounter, RuntimeSnapshot, StorageStatus, TableLayer, TableObjectKind,
+    TablePage, TableSchema,
 };
 pub use lastfm::{
     DeliveryCount, DoubtfulTrack, ImportSchedule, KeyParams, LastImport, LastfmReport,
@@ -150,7 +150,7 @@ pub use list::{
     AlbumLocateTarget, AlbumRef, AlbumTile, AlbumsLocateParams, ArtistLocateTarget, ArtistRow,
     ArtistsLocateParams, CopyRole, Credit, FILTER_VERSION, Filter, Format, ListKind, ListParams,
     ListSupport, Located, MAX_FILTER_IDS, Page, Predicate, PredicateName, Quality, Query, Section,
-    Shelf, SongRow, Sort, SortKey, TrackCopy, TrackLocateTarget, TracksLocateParams,
+    Shelf, Sort, SortKey, TrackCopy, TrackLocateTarget, TrackRow, TracksLocateParams,
 };
 pub use media::{IMAGE_SIZES, MEDIA_TOKEN_PARAM, MediaToken};
 pub use methods::{
@@ -173,7 +173,7 @@ pub use playback::{
     SourcesItemsParams, TrackSummary,
 };
 pub use rating::{MAX_RATING, RatingSet, RatingSetParams};
-pub use search::{MAX_SEARCH_RESULTS, SearchParams, SearchResults, SongFound};
+pub use search::{MAX_SEARCH_RESULTS, SearchParams, SearchResults, TrackFound};
 pub use secret::{SecretString, SecretUrl};
 pub use server::{
     Acknowledged, AutoRun, AutoTrigger, BackedUp, BackupFailure, BackupMade, BackupParams,

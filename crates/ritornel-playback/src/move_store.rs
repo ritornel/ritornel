@@ -288,8 +288,8 @@ mod tests {
         let store = store(&clock);
         let movement = ritornel_contract::PlaybackMoveParams {
             command_id: id(1).into(),
-            from: id(20).into(),
-            to: id(21).into(),
+            from_player_id: id(20).into(),
+            to_player_id: id(21).into(),
             entry_id: id(22).into(),
         };
         let pending = PendingMove {
@@ -360,8 +360,8 @@ mod tests {
         let store = store(&clock);
         let movement = ritornel_contract::PlaybackMoveParams {
             command_id: id(1).into(),
-            from: id(20).into(),
-            to: id(21).into(),
+            from_player_id: id(20).into(),
+            to_player_id: id(21).into(),
             entry_id: id(22).into(),
         };
         let pending = PendingMove {
@@ -403,8 +403,8 @@ mod tests {
         let fixture = serde_json::json!({
             "movement": {
                 "commandId": "command_01010101010101010101010101010101",
-                "from": "player_14141414141414141414141414141414",
-                "to": "player_15151515151515151515151515151515",
+                "fromPlayerId": "player_14141414141414141414141414141414",
+                "toPlayerId": "player_15151515151515151515151515151515",
                 "entryId": "queueentry_16161616161616161616161616161616"
             },
             "handoffId": "handoff_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
@@ -440,8 +440,8 @@ mod tests {
         let pending = PendingMove {
             movement: PlaybackMoveParams {
                 command_id: id(1).into(),
-                from: id(20).into(),
-                to: id(21).into(),
+                from_player_id: id(20).into(),
+                to_player_id: id(21).into(),
                 entry_id: id(22).into(),
             },
             handoff_id: id(10).into(),
