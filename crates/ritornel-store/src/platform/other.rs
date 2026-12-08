@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::Error;
 
-/// None to ask for: a new folder inherits per-user directory ACLs.
+/// None to ask for: a new folder takes the ACL of the folder it is made in.
 pub fn private_folder() -> Option<std::fs::Permissions> {
     None
 }
