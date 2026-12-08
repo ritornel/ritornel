@@ -56,7 +56,9 @@ use crate::key::{EndpointKey, ListenerKey, ObservationKey, RecordingKey, SourceI
 /// delivered listens.
 /// Version 5 joins explicit continuations between players.
 /// Version 6 evaluates bounded recording windows on undated counter intervals.
-pub const GROUPER_VERSION: i64 = 6;
+/// Version 7 joins a continuation only to a listen that ended so that it may
+/// be continued, never to one played to its end.
+pub const GROUPER_VERSION: i64 = 7;
 
 /// How long after the end of a listen one that continues it may start and
 /// still be joined to it.
@@ -225,6 +227,18 @@ impl EndReason {
         matches!(
             self,
             Self::Next | Self::Previous | Self::Jump | Self::Replaced | Self::Removed
+        )
+    }
+
+    /// Whether a listen that ended this way is one a later listen may
+    /// continue: one cut off by a shutdown, a crash or the output going
+    /// away, which playing the entry again carries on, or stopped, as a move
+    /// leaves the player it moves from. One played to its end, or left for
+    /// another track, is never continued.
+    pub const fn continuable(self) -> bool {
+        matches!(
+            self,
+            Self::Shutdown | Self::Crash | Self::OutputLost | Self::Stopped
         )
     }
 }
@@ -1755,7 +1769,9 @@ fn order(listen: &Listen) -> (i64, &[u8]) {
 /// observation.
 ///
 /// A listen joins the one it continues on the same endpoint, or on a different
-/// endpoint for the same listener, when the earlier listen ended no later than it began and at most
+/// endpoint for the same listener, when the earlier listen ended so that it
+/// may be continued ([`EndReason::continuable`]), no later than it began and
+/// at most
 /// [`CHAIN_WINDOW_MS`] before: by the monotonic clock when both were heard
 /// in one boot, and otherwise by their dates, within what those dates can
 /// be out. The sender's wall clock decides none of it, so a clock set back
@@ -1794,7 +1810,10 @@ pub fn chains(listens: &[Listen]) -> Vec<Vec<usize>> {
                 .or_else(|| across.get(&(listen.listener, key)).copied().flatten())?;
             let earlier = listens.get(previous)?;
             let (after, slack) = gap(earlier, listen);
-            let joins = previous != index && after >= -slack && after <= CHAIN_WINDOW_MS;
+            let joins = previous != index
+                && earlier.end_reason.continuable()
+                && after >= -slack
+                && after <= CHAIN_WINDOW_MS;
             joins.then_some((previous, index))
         })
         .collect();

@@ -1957,20 +1957,24 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
                 "{kind} {context_id}: {refused}"
             );
         }
-        // A record of a later version is unsupported, and one naming what
-        // this hub lacks, as after a restore, is refused but not called
-        // malformed: the satellite keeps both to send again.
+        // A record of a later or an older version is unsupported, and one
+        // naming what this hub lacks, as after a restore, is refused but not
+        // called malformed: the satellite keeps each to send again.
         let fresh = Id::from_bytes([0x5e; 16]);
         let mut later = record.clone();
         later["recordVersion"] = serde_json::json!(record["recordVersion"].as_u64().unwrap() + 1);
-        // A later version need not keep this one's shape.
+        // Another version need not keep this one's shape.
         let mut reshaped = later.clone();
         reshaped.as_object_mut().unwrap().remove("trackId").unwrap();
+        let mut older = record.clone();
+        older["recordVersion"] = serde_json::json!(record["recordVersion"].as_u64().unwrap() - 1);
+        older.as_object_mut().unwrap().remove("trackId").unwrap();
         let mut elsewhere = record.clone();
         elsewhere["sourceRevisionNumber"] = serde_json::json!(999_999);
         for (mut odd, refusal) in [
             (later, ErrorCode::Unsupported),
             (reshaped, ErrorCode::Unsupported),
+            (older, ErrorCode::Unsupported),
             (elsewhere, ErrorCode::Invalid),
         ] {
             odd["observationId"] = serde_json::json!(
@@ -1982,6 +1986,69 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
                 .unwrap_err();
             assert_eq!(code(&refused), Some(refusal), "{refused}");
             assert_eq!(reason(&refused), None, "{refused}");
+        }
+        // Serde also reads a record as a positional array, in field order,
+        // which no `recordVersion` key names: its version is still checked.
+        let fields = [
+            "recordVersion",
+            "observationId",
+            "listenerId",
+            "actorSessionId",
+            "playedOnServerId",
+            "playerId",
+            "trackId",
+            "audioAssetId",
+            "copyKind",
+            "hardwareKind",
+            "via",
+            "sourceItemId",
+            "sourceRevisionNumber",
+            "startedAtMs",
+            "zoneName",
+            "startedMonoMs",
+            "bootId",
+            "startReason",
+            "continuesObservationId",
+            "startPositionMs",
+            "trackDurationMs",
+            "playedMs",
+            "heardRanges",
+            "heardRangesApproximate",
+            "maxPositionMs",
+            "seekCount",
+            "pauseCount",
+            "endPositionMs",
+            "endReason",
+            "endedAtMs",
+            "endedMonoMs",
+            "handoffMonoMs",
+            "contextKind",
+            "contextId",
+            "shuffle",
+            "outputName",
+            "platform",
+        ];
+        let mut positional = record.clone();
+        positional["observationId"] =
+            serde_json::json!(ritornel_client::contract::ObservationId::from(fresh).to_string());
+        let positional = |version: u64| {
+            let values: Vec<_> = fields
+                .iter()
+                .map(|field| match (*field, positional.get(field)) {
+                    ("recordVersion", _) => serde_json::json!(version),
+                    ("heardRangesApproximate" | "shuffle", None) => serde_json::json!(false),
+                    (_, value) => value.cloned().unwrap_or_default(),
+                })
+                .collect();
+            serde_json::Value::Array(values)
+        };
+        let current = record["recordVersion"].as_u64().unwrap();
+        for version in [current - 1, current + 1] {
+            let refused = linked
+                .call::<LinkObservation>(&send(positional(version), fresh.into()))
+                .await
+                .unwrap_err();
+            assert_eq!(code(&refused), Some(ErrorCode::Unsupported), "{refused}");
         }
         let again = linked
             .call::<LinkObservation>(&send(record.clone(), listen_id.into()))

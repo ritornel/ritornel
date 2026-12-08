@@ -14,8 +14,8 @@ use ritornel_contract::{
     InviteLink, LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams,
     LinkManageParams, LinkManaged, LinkObservationParams, LinkObserved, LinkPingParams, LinkPinged,
     LinkRenewParams, LinkRenewed, LinkRequest, LinkStatus, LinkTracks, LinkTracksParams,
-    MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken, Receipt, RpcError,
-    SatelliteStatus, SecretString, SecretUrl, ServerRole, hex, link_renew_proof,
+    MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken, Receipt, ReceiptStatus,
+    RpcError, SatelliteStatus, SecretString, SecretUrl, ServerRole, hex, link_renew_proof,
     link_request_proof,
 };
 use ritornel_engine::{
@@ -130,7 +130,7 @@ fn not_a_hub() -> RpcError {
 /// `invalid` with the reason `malformed_record`, or `idempotency_mismatch`.
 /// Anything else is tried again, since re-linking, a restore or an updated
 /// hub may take it: `invalid` with no reason or another, `unsupported` for
-/// a later record version, and a code from a newer hub.
+/// an unread record version, and a code from a newer hub.
 fn listen_refused(error: RpcError) -> ritornel_engine::Error {
     let permanent = match error.known_kind() {
         ErrorCode::IdempotencyMismatch => true,
@@ -164,17 +164,44 @@ fn ingest_refused(error: ritornel_engine::Error) -> RpcError {
     }
 }
 
-/// The refusal of a listen record of version `v`, which this hub does not
-/// read: `unsupported` when later, since this hub reads it once updated, and
-/// malformed when older.
-fn unread_version(v: u64) -> RpcError {
-    let why =
-        format!("that listen is of record version {v}, and this hub reads {LISTEN_RECORD_VERSION}");
-    if v > u64::from(LISTEN_RECORD_VERSION) {
-        RpcError::new(ErrorCode::Unsupported, why)
-    } else {
-        malformed(why)
+/// What became of `record` at the hub, from its answer to `link.observation`.
+/// Only a receipt for this listen's own command, and done, says the hub holds
+/// it: any other answer leaves the listen in the outbox, to be sent again.
+fn taken_by_hub(
+    record: &ListenRecord,
+    listened: LinkObserved,
+) -> Result<DeliveryOutcome, ritornel_engine::Error> {
+    let receipt = listened.receipt;
+    if Id::from(receipt.command_id) != Id::from(record.observation_id)
+        || receipt.status != ReceiptStatus::Done
+    {
+        warn!(
+            listen_id = %record.observation_id,
+            answered = %receipt.command_id,
+            status = ?receipt.status,
+            "the hub's receipt is not for this listen, or not done: it is kept and sent again"
+        );
+        return Err(ritornel_engine::Error::Playback(
+            "the hub's receipt does not show it took this listen".to_owned(),
+        ));
     }
+    // The hub's revision is the hub's: nothing here reads it.
+    Ok(match listened.taken {
+        ObservationTaken::Stored => DeliveryOutcome::Stored,
+        ObservationTaken::Duplicate => DeliveryOutcome::Duplicate,
+        ObservationTaken::Conflict => DeliveryOutcome::Conflict,
+    })
+}
+
+/// The refusal of a listen record of version `v`, which this hub does not
+/// read: `unsupported`, later or older, since the satellite keeps the listen
+/// and sends it again once this hub, or the satellite itself, is updated and
+/// they share a record version.
+fn unread_version(v: u64) -> RpcError {
+    RpcError::new(
+        ErrorCode::Unsupported,
+        format!("that listen is of record version {v}, and this hub reads {LISTEN_RECORD_VERSION}"),
+    )
 }
 
 /// A listen no hub of this contract will take, however often it is sent.
@@ -1331,13 +1358,13 @@ impl Core {
         };
         // What another machine sends is checked before the record's
         // arithmetic sees it: a record of the version this hub reads, and
-        // no time or count beyond what any clock or track reaches. A later
+        // no time or count beyond what any clock or track reaches. Another
         // version is refused first, whatever its shape.
         if let Some(v) = params
             .record
             .get("recordVersion")
             .and_then(serde_json::Value::as_u64)
-            && v > u64::from(LISTEN_RECORD_VERSION)
+            && v != u64::from(LISTEN_RECORD_VERSION)
         {
             return Err(unread_version(v));
         }
@@ -1359,8 +1386,9 @@ impl Core {
         }
         let record: ListenRecord = serde_json::from_value(params.record)
             .map_err(|error| malformed(format!("that is not a listen: {error}")))?;
+        // Not dead: Serde also reads a positional array, which `get` skips.
         if record.record_version != LISTEN_RECORD_VERSION {
-            return Err(unread_version(u64::from(record.record_version)));
+            return Err(unread_version(record.record_version.into()));
         }
         if !record.context_is_named() {
             return Err(malformed(
@@ -1440,13 +1468,7 @@ impl Core {
             let answer = uplink
                 .call(LinkObservation::NAME, serde_json::to_value(params)?)
                 .map_err(listen_refused)?;
-            let listened: LinkObserved = serde_json::from_value(answer)?;
-            Ok(match listened.taken {
-                // The hub's revision is the hub's: nothing here reads it.
-                ObservationTaken::Stored => DeliveryOutcome::Stored,
-                ObservationTaken::Duplicate => DeliveryOutcome::Duplicate,
-                ObservationTaken::Conflict => DeliveryOutcome::Conflict,
-            })
+            taken_by_hub(record, serde_json::from_value(answer)?)
         };
         Some(
             deliver_listens_to(
@@ -1658,7 +1680,6 @@ mod tests {
         for error in [
             RpcError::new(ErrorCode::IdempotencyMismatch, "idempotency mismatch"),
             malformed("no clock reaches"),
-            unread_version(0),
         ] {
             assert!(permanent(error.clone()), "should be quarantined: {error:?}");
         }
@@ -1674,6 +1695,7 @@ mod tests {
             RpcError::new(ErrorCode::Invalid, "bad stamps").with_reason(ErrorReason::BadSendStamps),
             RpcError::new(ErrorCode::Invalid, "say hello first")
                 .with_reason(ErrorReason::HelloRequired),
+            unread_version(0),
             unread_version(u64::from(LISTEN_RECORD_VERSION) + 1),
             RpcError::new(ErrorCode::Forbidden, "revoked or wrong role"),
             RpcError::new(ErrorCode::NotFound, "method not found"),
@@ -1689,7 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn later_listen_record_version_stays_in_outbox_for_retry() {
+    fn hub_receipt_for_another_command_or_not_done_keeps_listen_in_outbox() {
         use crate::testing::{Scratch, SetClock, stage_closed};
 
         const T0: i64 = 1_794_776_400_000;
@@ -1705,35 +1727,100 @@ mod tests {
         let listen = Id::from_bytes([0x11; 16]);
         stage_closed(&db_path, listen, T0);
         clock.set(T0 + 200_000);
-        // What a hub that reads only earlier records answers.
-        let later = unread_version(u64::from(LISTEN_RECORD_VERSION) + 1);
-        let pass = |ingest: &dyn Fn(&ListenRecord) -> _| {
+        // A receipt for `command`, or for the listen's own when `None`.
+        let pass = |command: Option<Id>, status| {
+            let ingest = |record: &ListenRecord| {
+                let command = command.unwrap_or(record.observation_id.into());
+                let answer = LinkObserved {
+                    receipt: Receipt {
+                        status,
+                        ..Receipt::done(command.into(), None)
+                    },
+                    taken: ObservationTaken::Stored,
+                };
+                taken_by_hub(record, answer)
+            };
             let to = Destination {
                 library: Id::from_bytes([0x77; 16]),
-                ingest,
+                ingest: &ingest,
             };
             deliver_listens_to(&store, &to, &*clock, &|| Ok(()), HUB_BACKOFF_MS, &|| false).unwrap()
         };
-        let done = pass(&|_| Err(listen_refused(later.clone())));
-        assert!(done.quarantined.is_empty(), "{done:?}");
-        assert_eq!(done.failed.len(), 1);
-        let [kept] = ritornel_playback::outbox_listens(&store, false)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        assert_eq!(kept.listen_id, Some(listen));
-        assert_eq!(kept.status, ritornel_playback::OutboxStatus::Retrying);
-        // Once the hub is updated, the same listen is sent and taken.
-        clock.set(done.next_due_ms.unwrap());
-        let done = pass(&|record| {
-            assert_eq!(Id::from(record.observation_id), listen);
-            Ok(DeliveryOutcome::Stored)
-        });
+        let another = Id::from_bytes([0x12; 16]);
+        for (command, status) in [
+            (Some(another), ReceiptStatus::Done),
+            (None, ReceiptStatus::Accepted),
+        ] {
+            let done = pass(command, status);
+            assert!(done.delivered.is_empty(), "{done:?}");
+            assert!(done.quarantined.is_empty(), "{done:?}");
+            let [kept] = ritornel_playback::outbox_listens(&store, false)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(kept.listen_id, Some(listen));
+            assert_eq!(kept.status, ritornel_playback::OutboxStatus::Retrying);
+            clock.set(done.next_due_ms.unwrap());
+        }
+        let done = pass(None, ReceiptStatus::Done);
         assert_eq!(done.delivered, [listen]);
         assert!(
             ritornel_playback::outbox_listens(&store, false)
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn unread_listen_record_version_stays_in_outbox_for_retry() {
+        use crate::testing::{Scratch, SetClock, stage_closed};
+
+        const T0: i64 = 1_794_776_400_000;
+        // What a hub that reads only later records answers, and one that
+        // reads only earlier ones.
+        for v in [0, u64::from(LISTEN_RECORD_VERSION) + 1] {
+            let scratch = Scratch::new();
+            let db_path = scratch.path().join("server.db");
+            let clock = Arc::new(SetClock::at(T0));
+            let store = ritornel_engine::ServerStore::open(
+                &db_path,
+                clock.clone(),
+                Arc::new(ritornel_engine::OsEntropy),
+            )
+            .unwrap();
+            let listen = Id::from_bytes([0x11; 16]);
+            stage_closed(&db_path, listen, T0);
+            clock.set(T0 + 200_000);
+            let unread = unread_version(v);
+            let pass = |ingest: &dyn Fn(&ListenRecord) -> _| {
+                let to = Destination {
+                    library: Id::from_bytes([0x77; 16]),
+                    ingest,
+                };
+                deliver_listens_to(&store, &to, &*clock, &|| Ok(()), HUB_BACKOFF_MS, &|| false)
+                    .unwrap()
+            };
+            let done = pass(&|_| Err(listen_refused(unread.clone())));
+            assert!(done.quarantined.is_empty(), "version {v}: {done:?}");
+            assert_eq!(done.failed.len(), 1);
+            let [kept] = ritornel_playback::outbox_listens(&store, false)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(kept.listen_id, Some(listen));
+            assert_eq!(kept.status, ritornel_playback::OutboxStatus::Retrying);
+            // Once the two are updated, the same listen is sent and taken.
+            clock.set(done.next_due_ms.unwrap());
+            let done = pass(&|record| {
+                assert_eq!(Id::from(record.observation_id), listen);
+                Ok(DeliveryOutcome::Stored)
+            });
+            assert_eq!(done.delivered, [listen]);
+            assert!(
+                ritornel_playback::outbox_listens(&store, false)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 }

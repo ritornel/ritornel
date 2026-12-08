@@ -236,6 +236,43 @@ fn later(listen: &Listen, by_ms: i64) -> Listen {
 }
 
 #[test]
+fn continuation_joins_only_listen_that_may_be_continued() {
+    // A 240-second track played whole, then 230 seconds of a listen that
+    // names it as the one it continues: 470 seconds in all.
+    let whole = listen(1, 1, 240_000);
+    let mut again = listen(2, 2, 230_000);
+    again.continues = Some(whole.source_key.clone());
+    let derived = plays(&[whole.clone(), again.clone()]);
+    assert_eq!(
+        derived
+            .iter()
+            .map(|play| (play.played_ms, play.counts))
+            .collect::<Vec<_>>(),
+        [(Some(240_000), true), (Some(230_000), true)]
+    );
+    for &end_reason in EndReason::ALL {
+        let cut = Listen {
+            end_reason,
+            ..whole.clone()
+        };
+        let played: Vec<_> = plays(&[cut, again.clone()])
+            .iter()
+            .map(|play| play.played_ms)
+            .collect();
+        let joins = matches!(
+            end_reason,
+            EndReason::Shutdown | EndReason::Crash | EndReason::OutputLost | EndReason::Stopped
+        );
+        let expected = if joins {
+            vec![Some(470_000)]
+        } else {
+            vec![Some(240_000), Some(230_000)]
+        };
+        assert_eq!(played, expected, "{end_reason:?}");
+    }
+}
+
+#[test]
 fn a_continuation_more_than_a_day_later_is_a_play_of_its_own() {
     let mut first = listen(1, 1, 100_000);
     first.end_reason = EndReason::Crash;
@@ -261,9 +298,11 @@ fn listens_that_continue_one_another_round_a_loop_are_cut_before_the_earliest() 
     // as the one it continues: only bad keys make that, and neither may be
     // lost.
     let mut first = listen(1, 1, 500);
+    first.end_reason = EndReason::Crash;
     first.boot = [0xc1; 16];
     first.received.sent_boot = Some([0xc1; 16]);
     let mut second = later(&listen(2, 2, 500), -(10 * MINUTE) + 1_000);
+    second.end_reason = EndReason::Crash;
     second.boot = [0xc2; 16];
     second.received.sent_boot = Some([0xc2; 16]);
     first.continues = Some(second.source_key.clone());
@@ -310,7 +349,8 @@ fn a_resume_stays_in_the_window_when_its_senders_wall_clock_jumped_two_days_ahea
 
 #[test]
 fn a_move_joins_across_endpoints_and_a_missing_predecessor_stands_alone() {
-    let first = listen(1, 1, 100_000);
+    let mut first = listen(1, 1, 100_000);
+    first.end_reason = EndReason::Shutdown;
     let mut elsewhere = listen(2, 2, 100_000);
     elsewhere.endpoint = ep(2);
     elsewhere.continues = Some(first.source_key.clone());
@@ -321,7 +361,8 @@ fn a_move_joins_across_endpoints_and_a_missing_predecessor_stands_alone() {
 
 #[test]
 fn a_move_uses_dates_across_players_and_requires_an_unambiguous_predecessor() {
-    let source = listen(1, 1, 100_000);
+    let mut source = listen(1, 1, 100_000);
+    source.end_reason = EndReason::Shutdown;
     let mut dest = listen(2, 2, 100_000);
     dest.endpoint = ep(2);
     dest.continues = Some(source.source_key.clone());
@@ -798,6 +839,7 @@ fn wall_clock_dating_applies_the_largest_negative_skew() {
 fn played_time_stays_within_the_range_of_a_play() {
     let mut first = listen(1, 1, 100);
     first.played_ms = i64::MAX;
+    first.end_reason = EndReason::Crash;
     let mut second = listen(2, 2, 100);
     second.continues = Some(first.source_key.clone());
     let [play] = plays(&[first, second]).try_into().unwrap();

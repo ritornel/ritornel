@@ -374,10 +374,12 @@ mod enabled {
     /// How long a play that could not be sent waits before it is sent
     /// again.
     const RETRY_MS: i64 = 5 * 60 * 1000;
+    const _: () = assert!(RETRY_MS <= ritornel_engine::LONGEST_RETRY_MS);
 
     /// How long plays that met the account's daily limit wait before they
-    /// are sent again. Last.fm does not say when the limit lifts.
-    pub(super) const DAILY_LIMIT_RETRY_MS: i64 = 60 * 60 * 1000;
+    /// are sent again, the longest a play waits. Last.fm does not say when
+    /// the limit lifts.
+    pub(super) const DAILY_LIMIT_RETRY_MS: i64 = ritornel_engine::LONGEST_RETRY_MS;
 
     /// How long the account sends nothing after the daily limit is met.
     pub(super) const DAILY_LIMIT_WAIT: std::time::Duration =
@@ -1405,12 +1407,28 @@ mod enabled {
                         Some(Ok((matched, stored))) => {
                             // What Last.fm has is known now: plays a restored
                             // library had waiting that it took are not sent.
+                            // A listing cut short may have left out the very
+                            // scrobble a held play is, so the hold stays.
                             let mut wake = false;
-                            match core.with_library(|_, library| {
-                                library
-                                    .history()
-                                    .release_hold_guarded(account, cancel.clone())
-                            }) {
+                            let released = if synced.as_counted {
+                                core.with_library(|_, library| {
+                                    library
+                                        .history()
+                                        .release_hold_guarded(account, cancel.clone())
+                                })
+                            } else {
+                                let held = core.with_library(|_, library| {
+                                    library.history().held_for_import(account)
+                                });
+                                if let Some(Ok(Some(_))) = held {
+                                    warn!(
+                                        "Last.fm's listing did not match its scrobble count: \
+                                         scrobbling stays held until an import matches it"
+                                    );
+                                }
+                                None
+                            };
+                            match released {
                                 Some(Err(ritornel_engine::Error::JobStopped(
                                     JobStop::Cancelled,
                                 ))) => {
@@ -1733,7 +1751,7 @@ mod enabled {
                                         limited = true;
                                         Settled::Later {
                                             detail: message,
-                                            at_ms: now + DAILY_LIMIT_RETRY_MS,
+                                            at_ms: now.saturating_add(DAILY_LIMIT_RETRY_MS),
                                         }
                                     }
                                     Outcome::Ignored { code, message } => Settled::Ignored {
@@ -1755,7 +1773,7 @@ mod enabled {
                         Unsent::Later(detail) => (
                             Settled::Later {
                                 detail,
-                                at_ms: now + RETRY_MS,
+                                at_ms: now.saturating_add(RETRY_MS),
                             },
                             None,
                         ),
@@ -1764,7 +1782,7 @@ mod enabled {
                             (
                                 Settled::Later {
                                     detail,
-                                    at_ms: now + RETRY_MS,
+                                    at_ms: now.saturating_add(RETRY_MS),
                                 },
                                 Some(
                                     "Last.fm refused the session: nothing is scrobbled until a \
@@ -2452,6 +2470,47 @@ mod enabled {
             tokio::time::advance(DAILY_LIMIT_WAIT).await;
             send_due(&state, &store, &client, || false).await;
             assert_eq!(client.sent_count(), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn retry_at_clock_end_saturates() {
+            // The daily limit, then a batch to send again, then the session
+            // refused.
+            for unsent in [
+                None,
+                Some(Unsent::Later("503 Service Unavailable".to_owned())),
+                Some(Unsent::SignInAgain("invalid session key".to_owned())),
+            ] {
+                let state = ScrobbleState::default();
+                let mut store = FakeStore::new(session("KEY_A", true)).max_batches(1);
+                store.now = i64::MAX - 1;
+                let client = FakeClient::new(move |_, plays: &[ToScrobble]| match &unsent {
+                    None => Ok(plays
+                        .iter()
+                        .map(|_| Outcome::Ignored {
+                            code: 5,
+                            message: "daily limit".to_owned(),
+                        })
+                        .collect()),
+                    Some(unsent) => Err(unsent.clone()),
+                });
+                send_due(&state, &store, &client, || false).await;
+                let settled = store.settled_batches.lock().unwrap();
+                assert_eq!(settled.len(), 1);
+                assert_eq!(settled[0].len(), 50);
+                for (_, later) in &settled[0] {
+                    assert!(
+                        matches!(
+                            later,
+                            Settled::Later {
+                                at_ms: i64::MAX,
+                                ..
+                            }
+                        ),
+                        "{later:?}"
+                    );
+                }
+            }
         }
 
         #[tokio::test(start_paused = true)]

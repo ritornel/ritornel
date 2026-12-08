@@ -58,6 +58,12 @@ pub const SEND_WITHIN_MS: i64 = 13 * 24 * 60 * 60 * 1000;
 /// without answering may take a while to be listed.
 pub const RECHECK_AFTER_MS: i64 = 60 * 60 * 1000;
 
+/// The longest a delivery settled [`Settled::Later`] waits to be sent again:
+/// the wait after the service's daily limit, the longest of the sender's.
+/// A due time further than this from now was written while the clock ran
+/// ahead, and is due.
+pub const LONGEST_RETRY_MS: i64 = 60 * 60 * 1000;
+
 /// One delivery whose turn has come, as it is to be sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
@@ -100,7 +106,7 @@ pub enum Settled {
     Later {
         /// Why.
         detail: String,
-        /// When it is next due.
+        /// When it is next due, at most [`LONGEST_RETRY_MS`] from now.
         at_ms: i64,
     },
     /// The service refused it, and would again.
@@ -1202,6 +1208,7 @@ impl crate::History<'_> {
         limit: usize,
     ) -> Result<Vec<Due>, Error> {
         let now = self.clock_now_ms();
+        let latest_due_ms = now.saturating_add(LONGEST_RETRY_MS);
         let due = move |connection: &Connection,
                         _: &HistorySnapshotToken|
               -> Result<Vec<(i64, bool)>, Error> {
@@ -1214,10 +1221,11 @@ impl crate::History<'_> {
                  FROM history_delivery
                  WHERE endpoint_id = ?1
                    AND (state = 'pending' OR (state = 'unknown' AND detail = ?3))
-                   AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?2)
+                   AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?2
+                        OR next_attempt_at_ms > ?4)
                  ORDER BY sent_at_s, id",
             )?;
-            let rows = statement.query_map((endpoint, now, SEND_AGAIN), |row| {
+            let rows = statement.query_map((endpoint, now, SEND_AGAIN, latest_due_ms), |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?;
             Ok(rows.collect::<Result<_, _>>()?)

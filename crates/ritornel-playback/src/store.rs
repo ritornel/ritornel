@@ -13,6 +13,7 @@ use ritornel_store::jobs::receipt;
 use ritornel_store::link_store::{LISTEN_LIBRARY, mark_listen};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
+use crate::outbox::MAX_BACKOFF_MS;
 use crate::queue::{QueueWrite, Repeat};
 use crate::{Error, Id, ServerStore};
 
@@ -699,19 +700,20 @@ pub fn undelivered_listens(server: &ServerStore) -> Result<i64, Error> {
 
 /// Outbox depths at `now_ms` across all queued listens.
 pub fn outbox_depths(server: &ServerStore, now_ms: i64) -> Result<OutboxDepths, Error> {
+    let latest_due_ms = now_ms.saturating_add(MAX_BACKOFF_MS);
     server.read(move |connection| {
         let (pending, ready, quarantined): (i64, i64, i64) = connection.query_row(
             "SELECT
                  coalesce(sum(CASE WHEN next_attempt_at_ms < ?2 THEN 1 ELSE 0 END), 0),
                  coalesce(
-                     sum(CASE WHEN next_attempt_at_ms <= ?1 AND next_attempt_at_ms < ?2
-                         THEN 1 ELSE 0 END),
+                     sum(CASE WHEN (next_attempt_at_ms <= ?1 OR next_attempt_at_ms > ?3)
+                         AND next_attempt_at_ms < ?2 THEN 1 ELSE 0 END),
                      0
                  ),
                  coalesce(sum(CASE WHEN next_attempt_at_ms >= ?2 THEN 1 ELSE 0 END), 0)
              FROM observation_outbox
              WHERE next_attempt_at_ms IS NOT NULL",
-            (now_ms, QUARANTINED_AT_MS),
+            (now_ms, QUARANTINED_AT_MS, latest_due_ms),
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         Ok(OutboxDepths {
@@ -1068,18 +1070,29 @@ pub(crate) fn due_deliveries(
         SELECT 1 FROM server_setting
         WHERE key = ?3 || hex(observation_outbox.observation_uuid)
           AND value_json != json_quote(?4))";
+    // No backoff waits longer than `MAX_BACKOFF_MS`: a delivery due further
+    // out than that was put off while the clock ran ahead, and is due.
+    let latest_due_ms = now_ms.saturating_add(MAX_BACKOFF_MS);
     let library = library.to_string();
     server.read(|connection| {
         let mut statement = connection.prepare(&format!(
             "SELECT id, observation_uuid, attempts FROM observation_outbox
              WHERE next_attempt_at_ms IS NOT NULL
-               AND next_attempt_at_ms <= ?1 AND next_attempt_at_ms < ?2
+               AND (next_attempt_at_ms <= ?1 OR next_attempt_at_ms > ?6)
+               AND next_attempt_at_ms < ?2
                AND {FOR_IT}
              ORDER BY id LIMIT ?5"
         ))?;
         let due = statement
             .query_map(
-                (now_ms, QUARANTINED_AT_MS, LISTEN_LIBRARY, &library, limit),
+                (
+                    now_ms,
+                    QUARANTINED_AT_MS,
+                    LISTEN_LIBRARY,
+                    &library,
+                    limit,
+                    latest_due_ms,
+                ),
                 |row| {
                     Ok(Delivery {
                         row: row.get(0)?,
@@ -1093,10 +1106,17 @@ pub(crate) fn due_deliveries(
             &format!(
                 "SELECT min(next_attempt_at_ms) FROM observation_outbox
                  WHERE next_attempt_at_ms IS NOT NULL
-                   AND next_attempt_at_ms > ?1 AND next_attempt_at_ms < ?2
+                   AND next_attempt_at_ms > ?1 AND next_attempt_at_ms <= ?5
+                   AND next_attempt_at_ms < ?2
                    AND {FOR_IT}"
             ),
-            (now_ms, QUARANTINED_AT_MS, LISTEN_LIBRARY, &library),
+            (
+                now_ms,
+                QUARANTINED_AT_MS,
+                LISTEN_LIBRARY,
+                &library,
+                latest_due_ms,
+            ),
             |row| row.get(0),
         )?;
         Ok((due, next))
