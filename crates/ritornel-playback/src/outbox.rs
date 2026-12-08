@@ -13,10 +13,11 @@
 use crate::listen::Ranges;
 use crate::store::{
     Staged, delivered, delivery_failed, delivery_quarantined, due_deliveries, forget_resume,
-    staged_listen, staged_record, staged_resumes,
+    staged_in, staged_record, staged_resumes,
 };
 use crate::{Clock, Error, ServerStore};
 use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
+use ritornel_store::sqlite::snapshot;
 
 /// The most deliveries one pass makes.
 const PER_PASS: u32 = 100;
@@ -33,20 +34,20 @@ pub struct Delivered {
     pub duplicates: usize,
     /// Deliveries that failed transiently, each with why, to be tried again.
     pub failed: Vec<(crate::Id, String)>,
-    /// Deliveries permanently rejected by the hub and quarantined until
-    /// retried or discarded by an operator (`None` when the row's `listen_uuid`
-    /// itself is malformed on disk).
+    /// Deliveries permanently rejected by the hub, or whose staged listen
+    /// cannot be read here, quarantined until retried or discarded by an
+    /// operator (`None` when the row's `listen_uuid` itself is malformed on
+    /// disk).
     pub quarantined: Vec<(Option<crate::Id>, String)>,
     /// When the next delivery that is not due yet is due.
     pub next_due_ms: Option<i64>,
 }
 
-/// Whether `error` is a permanent rejection that retrying will never fix.
+/// Whether `error`, from the destination, is a permanent rejection of the
+/// listen that retrying will never fix. The destination's own corruption is
+/// not the listen's, and is tried again.
 fn is_permanent(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::BadListen(_) | Error::RejectedListen(_) | Error::Corrupt(_)
-    )
+    matches!(error, Error::BadListen(_) | Error::RejectedListen(_))
 }
 
 /// The record a staged listen is sent as.
@@ -107,6 +108,28 @@ pub(crate) fn record(
 /// elsewhere.
 fn record_of(server: &ServerStore, staged: &Staged) -> Result<ListenRecord, Error> {
     server.read(|db| staged_record(db, staged))
+}
+
+/// The record the staged listen `listen_id` is sent as, read in one
+/// snapshot. The inner error is the row's: [`Error::Corrupt`] where it can
+/// never be sent, because it cannot be read, is gone or is still open, and
+/// any other from reading what it names, which is tried again with the row
+/// alone. The outer one is the read's own, such as the reader pool's, and
+/// says nothing of the row.
+fn record_to_send(
+    server: &ServerStore,
+    listen_id: crate::Id,
+) -> Result<Result<ListenRecord, Error>, Error> {
+    server.read(|db| {
+        snapshot(db, |db| match staged_in(db, listen_id) {
+            Ok(Some(staged)) => Ok(staged_record(db, &staged)),
+            Ok(None) => Ok(Err(Error::Corrupt(
+                "an outbox row for a listen that is not staged",
+            ))),
+            Err(error @ Error::Corrupt(_)) => Ok(Err(error)),
+            Err(error) => Err(error),
+        })
+    })
 }
 
 /// Forgets each listen a resume would continue for which `holds_another`
@@ -200,13 +223,16 @@ pub fn deliver_listens_to(
             done.quarantined.push((None, reason));
             continue;
         };
-        let sent = match staged_listen(server, listen_id) {
-            Ok(Some(staged)) => record_of(server, &staged).and_then(|record| (to.ingest)(&record)),
-            Ok(None) => Err(Error::Corrupt(
-                "an outbox row for a listen that is not staged",
-            )),
-            Err(error) if is_permanent(&error) => Err(error),
-            Err(error) => return Err(error),
+        let sent = match record_to_send(server, listen_id)? {
+            Ok(record) => (to.ingest)(&record),
+            // A staged listen that cannot be read here is never sent.
+            Err(unreadable @ Error::Corrupt(_)) => {
+                let reason = unreadable.to_string();
+                delivery_quarantined(server, delivery.row, reason.clone())?;
+                done.quarantined.push((Some(listen_id), reason));
+                continue;
+            }
+            Err(error) => Err(error),
         };
         match sent {
             Ok(outcome) => {

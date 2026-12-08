@@ -315,7 +315,10 @@ impl TryFrom<JobRow> for Job {
             target_kind: row.target_kind,
             target: row.target_uuid.map(Id::from_bytes),
             params_json: row.params_json,
-            state: JobState::parse(&row.state).ok_or(rusqlite::Error::InvalidQuery)?,
+            // `state` is `JobRow`'s sixth column.
+            state: JobState::parse(&row.state).ok_or_else(|| {
+                sql_row::unknown_word(5, format_args!("job {} state", row.id), &row.state)
+            })?,
             step: row.step,
             checkpoint_json: row.checkpoint_json,
             cancel_requested: row.cancel_requested,
@@ -1344,6 +1347,27 @@ mod tests {
         // Sent again, it finds the one it started.
         let (again, created) = own(13).unwrap();
         assert_eq!((again.id, created), (its_own.id, false));
+    }
+
+    #[test]
+    fn unknown_stored_state_names_job_and_word() {
+        let store = store(&Arc::new(FixedClock::at(T0)));
+        let (job, _) = store
+            .start_job(command(1, "{}"), "scan.start", scan("main"))
+            .unwrap();
+        store
+            .transact(|tx, _, _| {
+                tx.execute_batch(
+                    "PRAGMA ignore_check_constraints = ON;
+                     UPDATE job SET state = 'later';
+                     PRAGMA ignore_check_constraints = OFF;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let refused = store.job(job.public_id).unwrap_err().to_string();
+        let named = format!("job {} state holds `later`", job.id);
+        assert!(refused.contains(&named), "{refused}");
     }
 
     #[test]

@@ -310,8 +310,29 @@ fn decode_id_lossy(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Id>>
         .map(Id::from_bytes))
 }
 
-fn parsed<T>(text: String, parse: impl FnOnce(&str) -> Option<T>) -> rusqlite::Result<T> {
-    parse(&text).ok_or(rusqlite::Error::InvalidQuery)
+/// The word in column `col`, parsed.
+fn parsed<T>(row: &Row<'_>, col: usize, parse: fn(&str) -> Option<T>) -> rusqlite::Result<T> {
+    let word: String = row.get(col)?;
+    parse(&word).ok_or_else(|| unknown_word(row, col, &word))
+}
+
+/// The word in column `col`, parsed, where there is one.
+fn opt_parsed<T>(
+    row: &Row<'_>,
+    col: usize,
+    parse: fn(&str) -> Option<T>,
+) -> rusqlite::Result<Option<T>> {
+    let Some(word) = row.get::<_, Option<String>>(col)? else {
+        return Ok(None);
+    };
+    parse(&word)
+        .map(Some)
+        .ok_or_else(|| unknown_word(row, col, &word))
+}
+
+fn unknown_word(row: &Row<'_>, col: usize, word: &str) -> rusqlite::Error {
+    let column = row.as_ref().column_name(col).unwrap_or("?");
+    ritornel_store::sql_row::unknown_word(col, column, word)
 }
 
 const ENTRY_COLUMNS: &str = "id, public_uuid, appearance_uuid, context_kind, context_uuid,
@@ -324,7 +345,7 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
         appearance: id(row, 2)?,
         position: row.get(7)?,
         shuffle_position: row.get(8)?,
-        context_kind: parsed(row.get(3)?, ContextKind::parse)?,
+        context_kind: parsed(row, 3, ContextKind::parse)?,
         context_ref: optional_id(row, 4)?,
         added_by: row.get(5)?,
         failed_reason: row.get(6)?,
@@ -347,7 +368,7 @@ fn session(connection: &Connection, player: Id) -> Result<Session, Error> {
                     resume_listen: optional_id(row, 4)?,
                     listener: optional_id(row, 5)?,
                     shuffle: row.get(6)?,
-                    repeat: parsed(row.get(7)?, Repeat::parse)?,
+                    repeat: parsed(row, 7, Repeat::parse)?,
                     volume: row.get(8)?,
                     muted: row.get(9)?,
                 })
@@ -375,22 +396,11 @@ const STAGED_COLUMNS: &str = "listen_uuid, listener_uuid, actor_session_id, play
     checkpoint_at_ms, queue_entry_uuid, ended_mono_ms, checkpoint_position_ms, checkpoint_mono_ms,
     heard_ranges_approximate, player_uuid, copy_kind, hardware_kind, via, output_name, platform";
 
-fn opt_parsed<T>(
-    row: &Row<'_>,
-    col: usize,
-    parse: fn(&str) -> Option<T>,
-) -> rusqlite::Result<Option<T>> {
-    row.get::<_, Option<String>>(col)?
-        .map(|word| parsed(word, parse))
-        .transpose()
-}
-
 fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
-    let end_reason: Option<String> = row.get(25)?;
-    let ended = match end_reason {
-        Some(reason) => Some(Ended {
+    let ended = match opt_parsed(row, 25, EndReason::parse)? {
+        Some(end_reason) => Some(Ended {
             end_position_ms: row.get(24)?,
-            end_reason: parsed(reason, EndReason::parse)?,
+            end_reason,
             ended_at_ms: row.get(26)?,
             ended_mono_ms: row.get(29)?,
         }),
@@ -406,7 +416,7 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
             player: id(row, 33)?,
             appearance: id(row, 4)?,
             asset: id(row, 5)?,
-            copy_kind: parsed(row.get(34)?, CopyKind::parse)?,
+            copy_kind: parsed(row, 34, CopyKind::parse)?,
             device_kind: opt_parsed(row, 35, CaptureHardwareKind::parse)?,
             via: opt_parsed(row, 36, CapturePlayedVia::parse)?,
             output_name: row.get(37)?,
@@ -417,11 +427,11 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
             zone: row.get(9)?,
             started_mono_ms: row.get(10)?,
             boot: id(row, 11)?,
-            start_reason: parsed(row.get(12)?, StartReason::parse)?,
+            start_reason: parsed(row, 12, StartReason::parse)?,
             continues: optional_id(row, 13)?,
             start_position_ms: row.get(14)?,
             track_duration_ms: row.get(15)?,
-            context_kind: parsed(row.get(21)?, ContextKind::parse)?,
+            context_kind: parsed(row, 21, ContextKind::parse)?,
             context_ref: optional_id(row, 22)?,
             shuffle: row.get(23)?,
             library: None,
@@ -1019,28 +1029,32 @@ pub(crate) fn forget_resume(server: &ServerStore, listen_id: Id) -> Result<(), E
     })
 }
 
+#[cfg(test)]
 pub(crate) fn staged_listen(server: &ServerStore, listen_id: Id) -> Result<Option<Staged>, Error> {
-    server.read(|connection| {
-        match connection
-            .query_row(
-                &format!("SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE listen_uuid = ?1"),
-                [listen_id.as_bytes()],
-                staged,
-            )
-            .optional()
-        {
-            Ok(found) => Ok(found),
-            Err(
-                rusqlite::Error::InvalidQuery
-                | rusqlite::Error::FromSqlConversionFailure(..)
-                | rusqlite::Error::InvalidColumnType(..)
-                | rusqlite::Error::Utf8Error(..),
-            ) => Err(Error::Corrupt(
-                "corrupt staged listen in observation_outbox",
-            )),
-            Err(other) => Err(Error::from(other)),
-        }
-    })
+    server.read(|connection| staged_in(connection, listen_id))
+}
+
+/// The staged listen `listen_id`, or [`Error::Corrupt`] where its row cannot
+/// be read.
+pub(crate) fn staged_in(connection: &Connection, listen_id: Id) -> Result<Option<Staged>, Error> {
+    match connection
+        .query_row(
+            &format!("SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE listen_uuid = ?1"),
+            [listen_id.as_bytes()],
+            staged,
+        )
+        .optional()
+    {
+        Ok(found) => Ok(found),
+        Err(
+            rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..),
+        ) => Err(Error::Corrupt(
+            "corrupt staged listen in observation_outbox",
+        )),
+        Err(other) => Err(Error::from(other)),
+    }
 }
 
 pub(crate) fn due_deliveries(
@@ -1728,6 +1742,28 @@ mod tests {
         assert_eq!(closed.ended.unwrap().end_position_ms, 5_000);
         let session = playback_session(&store, PLAYER).unwrap();
         assert_eq!((session.resume_listen, session.position_ms), (None, 42_000));
+    }
+
+    #[test]
+    fn unknown_stored_word_names_column_and_word() {
+        let store = ServerStore::open_in_memory(
+            Arc::new(FixedClock::at(T0)),
+            Arc::new(crate::testing::CountingEntropy::default()),
+        )
+        .unwrap();
+        save_player_place(&store, PLAYER, (None, 0, None)).unwrap();
+        store
+            .transact(|tx, _, _| {
+                tx.execute_batch(
+                    "PRAGMA ignore_check_constraints = ON;
+                     UPDATE playback_session SET repeat = 'later';
+                     PRAGMA ignore_check_constraints = OFF;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let refused = playback_session(&store, PLAYER).unwrap_err().to_string();
+        assert!(refused.contains("repeat holds `later`"), "{refused}");
     }
 
     #[test]

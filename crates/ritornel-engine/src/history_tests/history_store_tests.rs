@@ -902,6 +902,56 @@ fn listen_sent_again_is_duplicate_whatever_order_its_record_keeps() {
 }
 
 #[test]
+fn unknown_stored_end_reason_fails_rebuild_naming_row_and_field() {
+    let at = library();
+    let listen = at.listen(1, 0, T0, 200_000);
+    at.send(&listen, PlayRule::CURRENT);
+    // As a newer server might have kept it.
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.later_word",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
+            |write| {
+                let connection = write.connection();
+                let record: String =
+                    connection.query_row("SELECT record FROM history_observation", [], |row| {
+                        row.get(0)
+                    })?;
+                let mut later = serde_json::from_str::<serde_json::Value>(&record)?;
+                later["endReason"] = "later_reason".into();
+                connection.execute_batch("DROP TRIGGER history_observation_no_update")?;
+                connection.execute(
+                    "UPDATE history_observation SET record = ?1",
+                    [later.to_string()],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let observation = at.count("SELECT id FROM history_observation");
+    let refused = at
+        .library
+        .history()
+        .rebuild_history(
+            WriteRequest {
+                method: "history.rebuild",
+                command: None,
+                client: None,
+            },
+            false,
+            |rebuilt| rebuilt.changed.to_string(),
+        )
+        .unwrap_err()
+        .to_string();
+    let named = format!("history_observation {observation} record.endReason holds `later_reason`");
+    assert!(refused.contains(&named), "{refused}");
+}
+
+#[test]
 fn what_the_sender_knew_of_its_own_date_is_kept_on_the_observation() {
     let at = library();
     let mut fast = at.listen(1, 0, T0 + 4 * 60 * MINUTE, 200_000);

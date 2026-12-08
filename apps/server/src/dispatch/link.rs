@@ -119,38 +119,41 @@ fn internal(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
 }
 
-const NOT_A_HUB_MESSAGE: &str = "this server is not a library's hub";
-
 fn not_a_hub() -> RpcError {
-    RpcError::new(ErrorCode::Invalid, NOT_A_HUB_MESSAGE).with_reason(ErrorReason::NotAHub)
+    RpcError::new(ErrorCode::Invalid, "this server is not a library's hub")
+        .with_reason(ErrorReason::NotAHub)
 }
 
-fn stamps_plausible(stamps: SendStamps) -> bool {
-    [stamps.sent_at_ms, stamps.sent_mono_ms]
-        .iter()
-        .all(|stamp| stamp.unsigned_abs() <= MAX_PLAUSIBLE)
-}
-
-/// Whether a `link.observation` error from the hub means this specific listen record
-/// is permanently unacceptable and retrying it will never succeed. Session or
-/// permission errors (`Forbidden`, `Unsupported`, `NotFound`), and `invalid`
-/// with any reason but `malformed_record` (`not_a_hub`, regenerated send
-/// stamps, or one from a newer hub), remain transient so re-linking or
-/// restoring the hub delivers queued listens.
-fn is_permanent_listen_rejection(error: &RpcError, stamps: SendStamps) -> bool {
-    match error.kind() {
+/// What a listen's delivery failed with, from the hub's answer to
+/// `link.observation`. Only an answer that the hub will never take this
+/// listen, however often it is sent, rejects it, and it is quarantined:
+/// `invalid` with the reason `malformed_record`, or `idempotency_mismatch`.
+/// Anything else is tried again, since re-linking, a restore or an updated
+/// hub may take it: `invalid` with no reason or another, `unsupported` for
+/// a later record version, and a code from a newer hub.
+fn listen_refused(error: RpcError) -> ritornel_engine::Error {
+    let permanent = match error.known_kind() {
         ErrorCode::IdempotencyMismatch => true,
-        ErrorCode::Invalid => match error.reason() {
-            Some(ErrorReason::MalformedRecord) => true,
-            Some(_) => false,
-            // Older hubs on the same contract version return an untagged
-            // `Invalid` for both implausible listen records and implausible
-            // send timestamps. When the outgoing send stamps were out of
-            // range, keep the listen retriable because stamps are regenerated
-            // on retry.
-            None => error.message != NOT_A_HUB_MESSAGE && stamps_plausible(stamps),
-        },
+        ErrorCode::Invalid => error.reason() == Some(ErrorReason::MalformedRecord),
         _ => false,
+    };
+    if permanent {
+        ritornel_engine::Error::RejectedListen(error.message)
+    } else {
+        ritornel_engine::Error::Playback(error.message)
+    }
+}
+
+/// The refusal of a listen record of version `v`, which this hub does not
+/// read: `unsupported` when later, since this hub reads it once updated, and
+/// malformed when older.
+fn unread_version(v: u64) -> RpcError {
+    let why =
+        format!("that listen is of record version {v}, and this hub reads {LISTEN_RECORD_VERSION}");
+    if v > u64::from(LISTEN_RECORD_VERSION) {
+        RpcError::new(ErrorCode::Unsupported, why)
+    } else {
+        malformed(why)
     }
 }
 
@@ -1309,17 +1312,11 @@ impl Core {
         // What another machine sends is checked before the record's
         // arithmetic sees it: a record of the version this hub reads, and
         // no time or count beyond what any clock or track reaches. A later
-        // version is refused first, whatever its shape, since this hub may
-        // read it once it is newer.
-        let version = |v| {
-            format!(
-                "that listen is of record version {v}, and this hub reads {LISTEN_RECORD_VERSION}"
-            )
-        };
+        // version is refused first, whatever its shape.
         if let Some(v) = params.record.get("v").and_then(serde_json::Value::as_u64)
             && v > u64::from(LISTEN_RECORD_VERSION)
         {
-            return Err(RpcError::new(ErrorCode::Invalid, version(v)));
+            return Err(unread_version(v));
         }
         if !plausible(&params.record) {
             return Err(malformed(
@@ -1340,7 +1337,7 @@ impl Core {
         let record: ListenRecord = serde_json::from_value(params.record)
             .map_err(|error| malformed(format!("that is not a listen: {error}")))?;
         if record.v != LISTEN_RECORD_VERSION {
-            return Err(malformed(version(u64::from(record.v))));
+            return Err(unread_version(u64::from(record.v)));
         }
         if record.played_on_server != peer
             || record.played_by() != peer
@@ -1419,13 +1416,7 @@ impl Core {
             };
             let answer = uplink
                 .call(LinkObservation::NAME, serde_json::to_value(params)?)
-                .map_err(|error| {
-                    if is_permanent_listen_rejection(&error, stamps) {
-                        ritornel_engine::Error::RejectedListen(error.message)
-                    } else {
-                        ritornel_engine::Error::Playback(error.message)
-                    }
-                })?;
+                .map_err(listen_refused)?;
             let listened: LinkObserved = serde_json::from_value(answer)?;
             Ok(match listened.taken {
                 // The hub's revision is the hub's: nothing here reads it.
@@ -1453,7 +1444,8 @@ impl Core {
                     warn!(
                         %listen_id,
                         %reason,
-                        "a listen was permanently rejected by the hub and quarantined in the outbox; inspect or discard it with `ritornel-server outbox`"
+                        "a listen was permanently rejected and quarantined in the outbox; \
+                         inspect or discard it with `ritornel-server outbox`"
                     );
                 }
             }),
@@ -1612,70 +1604,91 @@ mod tests {
 
     #[test]
     fn permanent_listen_rejection_only_quarantines_listen_specific_errors() {
-        let good_stamps = SendStamps {
-            sent_at_ms: 1_794_776_400_000,
-            sent_mono_ms: 5_000,
-            sent_boot: Id::from_bytes([1; 16]),
+        let permanent = |error| {
+            matches!(
+                listen_refused(error),
+                ritornel_engine::Error::RejectedListen(_)
+            )
         };
-        let bad_stamps = SendStamps {
-            sent_at_ms: i64::try_from(MAX_PLAUSIBLE).unwrap() + 1,
-            sent_mono_ms: 5_000,
-            sent_boot: Id::from_bytes([1; 16]),
-        };
-        // Permanent listen rejections:
-        assert!(is_permanent_listen_rejection(
-            &RpcError::new(ErrorCode::IdempotencyMismatch, "idempotency mismatch"),
-            good_stamps,
-        ));
-        assert!(is_permanent_listen_rejection(
-            &RpcError::new(ErrorCode::Invalid, "unknown listener"),
-            good_stamps,
-        ));
-        assert!(is_permanent_listen_rejection(
-            &RpcError::new(ErrorCode::Invalid, "that is not a listen: missing field"),
-            good_stamps,
-        ));
-
-        // A tagged malformed record is final, whatever the stamps were.
-        assert!(is_permanent_listen_rejection(
-            &malformed("no clock reaches"),
-            bad_stamps
-        ));
-
-        // A reason from a newer hub is never taken as final.
-        assert!(!is_permanent_listen_rejection(
-            &RpcError::new(ErrorCode::Invalid, "later").with_detail("reason", "future_reason"),
-            good_stamps,
-        ));
-
-        // Legacy untagged `Invalid` from an older hub when outgoing send stamps
-        // were implausible stays retriable (regenerated on retry).
-        assert!(!is_permanent_listen_rejection(
-            &RpcError::new(
-                ErrorCode::Invalid,
-                "that listen holds a number no clock or track reaches",
-            ),
-            bad_stamps,
-        ));
-
-        // Transient / non-listen errors must stay retriable:
+        for error in [
+            RpcError::new(ErrorCode::IdempotencyMismatch, "idempotency mismatch"),
+            malformed("no clock reaches"),
+            unread_version(0),
+        ] {
+            assert!(permanent(error.clone()), "should be quarantined: {error:?}");
+        }
+        let mut later_code = RpcError::new(ErrorCode::Unrecognized, "a newer hub's code");
+        for retryable in [true, false] {
+            later_code.data.retryable = retryable;
+            assert!(!permanent(later_code.clone()), "{later_code:?}");
+        }
         for error in [
             not_a_hub(),
-            RpcError::new(ErrorCode::Invalid, NOT_A_HUB_MESSAGE),
+            RpcError::new(ErrorCode::Invalid, "its listener is not in this library"),
+            RpcError::new(ErrorCode::Invalid, "later").with_detail("reason", "future_reason"),
             RpcError::new(ErrorCode::Invalid, "bad stamps").with_reason(ErrorReason::BadSendStamps),
             RpcError::new(ErrorCode::Invalid, "say hello first")
                 .with_reason(ErrorReason::HelloRequired),
+            unread_version(u64::from(LISTEN_RECORD_VERSION) + 1),
             RpcError::new(ErrorCode::Forbidden, "revoked or wrong role"),
-            RpcError::new(ErrorCode::Unsupported, "contract mismatch"),
             RpcError::new(ErrorCode::NotFound, "method not found"),
             RpcError::new(ErrorCode::Unavailable, "hub unreachable"),
             RpcError::new(ErrorCode::Conflict, "database busy"),
             RpcError::new(ErrorCode::Internal, "transient failure"),
         ] {
             assert!(
-                !is_permanent_listen_rejection(&error, good_stamps),
+                !permanent(error.clone()),
                 "should stay transient: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn later_listen_record_version_stays_in_outbox_for_retry() {
+        use crate::testing::{Scratch, SetClock, stage_closed};
+
+        const T0: i64 = 1_794_776_400_000;
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("server.db");
+        let clock = Arc::new(SetClock::at(T0));
+        let store = ritornel_engine::ServerStore::open(
+            &db_path,
+            clock.clone(),
+            Arc::new(ritornel_engine::OsEntropy),
+        )
+        .unwrap();
+        let listen = Id::from_bytes([0x11; 16]);
+        stage_closed(&db_path, listen, T0);
+        clock.set(T0 + 200_000);
+        // What a hub that reads only earlier records answers.
+        let later = unread_version(u64::from(LISTEN_RECORD_VERSION) + 1);
+        let pass = |ingest: &dyn Fn(&ListenRecord) -> _| {
+            let to = Destination {
+                library: Id::from_bytes([0x77; 16]),
+                ingest,
+            };
+            deliver_listens_to(&store, &to, &*clock, &|| Ok(()), HUB_BACKOFF_MS, &|| false).unwrap()
+        };
+        let done = pass(&|_| Err(listen_refused(later.clone())));
+        assert!(done.quarantined.is_empty(), "{done:?}");
+        assert_eq!(done.failed.len(), 1);
+        let [kept] = ritornel_playback::outbox_listens(&store, false)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(kept.listen_id, Some(listen));
+        assert_eq!(kept.status, ritornel_playback::OutboxStatus::Retrying);
+        // Once the hub is updated, the same listen is sent and taken.
+        clock.set(done.next_due_ms.unwrap());
+        let done = pass(&|record| {
+            assert_eq!(record.listen_id, listen);
+            Ok(DeliveryOutcome::Stored)
+        });
+        assert_eq!(done.delivered, [listen]);
+        assert!(
+            ritornel_playback::outbox_listens(&store, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
