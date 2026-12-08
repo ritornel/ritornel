@@ -1,6 +1,5 @@
 //! Satellite `catalog.db` replica snapshot builder (`ATTACH` + `VACUUM INTO`).
 
-use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -134,7 +133,7 @@ impl LibraryStore {
                 let source = path.to_str().ok_or(Error::Invalid(
                     "the library path must be text that SQLite can be given",
                 ))?;
-                let uri = readonly_file_uri(source);
+                let uri = crate::sqlite::read_only_uri(source);
                 replica.execute("ATTACH DATABASE ?1 AS hub", [uri])?;
                 let tx = replica.unchecked_transaction()?;
                 ensure_replica_ready(&tx, "hub")?;
@@ -195,23 +194,6 @@ fn ensure_replica_ready(conn: &Connection, schema: &str) -> Result<(), Error> {
         return Err(Error::HistoryRebuilding);
     }
     Ok(())
-}
-
-fn readonly_file_uri(path: &str) -> String {
-    let mut uri = String::with_capacity(path.len() + 16);
-    uri.push_str("file:");
-    for byte in path.bytes() {
-        if matches!(
-            byte,
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/'
-        ) {
-            uri.push(byte as char);
-        } else {
-            let _ = write!(uri, "%{byte:02X}");
-        }
-    }
-    uri.push_str("?mode=ro");
-    uri
 }
 
 fn copy_from_connection(src: &Connection, dst: &Connection) -> Result<(), Error> {

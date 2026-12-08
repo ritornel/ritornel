@@ -627,4 +627,199 @@ mod tests {
             "ritornel-server: no data directory: give --data-dir or set RITORNEL_DATA_DIR\n"
         );
     }
+
+    /// Every path under `root`, with each file's SHA-256, where each link
+    /// points, and each entry's mode (on Windows, whether it is read-only).
+    fn snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<String>, u32)> {
+        let mut found = Vec::new();
+        let mut folders = vec![root.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                #[cfg(unix)]
+                let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+                #[cfg(not(unix))]
+                let mode = u32::from(meta.permissions().readonly());
+                let digest = if meta.is_dir() {
+                    folders.push(path.clone());
+                    None
+                } else if meta.is_symlink() {
+                    Some(std::fs::read_link(&path).unwrap().display().to_string())
+                } else {
+                    Some(ritornel_engine::backup::sha256_file(&path).unwrap())
+                };
+                found.push((path, digest, mode));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Makes `data` hold what a stopped server leaves, has `make` put its
+    /// databases there, and starts `serve` on it: it must refuse with an
+    /// error that contains `says`, and leave every file it found, in the
+    /// data directory and in the backup folder beside it, as it was. Only
+    /// the lock file, and the `-shm` index beside a database with a
+    /// non-empty `-wal`, may be new or changed.
+    fn refuses_unchanged(make: impl FnOnce(&std::path::Path), says: &str) {
+        let scratch = tempfile::Builder::new()
+            .prefix("ritornel-server-refused-")
+            .tempdir()
+            .unwrap();
+        let (data, backups) = (scratch.path().join("data"), scratch.path().join("backups"));
+        for folder in [data.join("backups/old"), data.join("logs"), backups.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for (name, text) in [
+            ("server.json", "left behind"),
+            ("preparing.json", "left behind"),
+            ("config.toml", "name = \"Den\"\n"),
+            ("backups/old/server.db", "an old copy"),
+            ("logs/2026-01-01.jsonl", "{}\n"),
+        ] {
+            std::fs::write(data.join(name), text).unwrap();
+        }
+        std::fs::write(backups.join("kept"), "an old backup").unwrap();
+        make(&data);
+        let mut allowed = vec![data.join(ritornel_contract::local::SERVER_LOCK)];
+        for (path, ..) in snapshot(scratch.path()) {
+            let logged = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 0);
+            if let Some(db) = path.to_str().and_then(|path| path.strip_suffix("-wal"))
+                && logged
+            {
+                allowed.push(format!("{db}-shm").into());
+            }
+        }
+        let kept = |found: Vec<(std::path::PathBuf, Option<String>, u32)>| -> Vec<_> {
+            found
+                .into_iter()
+                .filter(|(path, ..)| !allowed.contains(path))
+                .collect()
+        };
+        let before = kept(snapshot(scratch.path()));
+
+        let (code, out, err) = program(
+            &[
+                "serve",
+                "--data-dir",
+                data.to_str().unwrap(),
+                "--backup-dir",
+                backups.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1:0",
+                "--output",
+                "null",
+            ],
+            &[],
+        );
+        assert_eq!((code, out.as_str()), (EXIT_FAILED, ""), "{err}");
+        assert!(err.contains(says), "{err}");
+        assert_eq!(kept(snapshot(scratch.path())), before);
+    }
+
+    /// Writes a database at `path` with `sql` committed to its write-ahead
+    /// log, and copies it there with its `-wal` and `-shm` while the writer
+    /// still holds them, as a server that was killed leaves them.
+    fn killed_writer(path: &std::path::Path, sql: &str) {
+        let staging = tempfile::Builder::new()
+            .prefix("ritornel-server-wal-")
+            .tempdir()
+            .unwrap();
+        let db = rusqlite::Connection::open(staging.path().join("db")).unwrap();
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        db.execute_batch(sql).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let to = format!("{}{suffix}", path.display());
+            std::fs::copy(staging.path().join(format!("db{suffix}")), to).unwrap();
+        }
+    }
+
+    /// A ledger with migrations this build never shipped, as another
+    /// release writes.
+    const LATER_LEDGER: &str = "
+        CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+          checksum BLOB NOT NULL, applied_at_ms INTEGER NOT NULL);
+        INSERT INTO schema_migration VALUES
+          (1, 'first', zeroblob(32), 1), (2, 'second', zeroblob(32), 2),
+          (40, 'later', zeroblob(32), 3);";
+
+    #[test]
+    fn serve_refuses_an_unknown_ledger_before_changing_the_data_directory() {
+        refuses_unchanged(
+            |data| killed_writer(&data.join("server.db"), LATER_LEDGER),
+            "server.db: the database is at schema version 40",
+        );
+    }
+
+    #[test]
+    fn serve_refuses_an_unknown_library_ledger_beside_a_current_server_db() {
+        refuses_unchanged(
+            |data| {
+                drop(
+                    ritornel_engine::ServerStore::open(
+                        &data.join("server.db"),
+                        std::sync::Arc::new(ritornel_engine::SystemClock),
+                        std::sync::Arc::new(ritornel_engine::OsEntropy),
+                    )
+                    .unwrap(),
+                );
+                killed_writer(&data.join("library.db"), LATER_LEDGER);
+            },
+            "library.db: the database is at schema version 40",
+        );
+    }
+
+    #[test]
+    fn serve_refuses_an_unreadable_ledger_before_changing_the_data_directory() {
+        refuses_unchanged(
+            |data| {
+                let db = rusqlite::Connection::open(data.join("server.db")).unwrap();
+                db.execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, name TEXT);
+                     INSERT INTO schema_migration VALUES (1, 'first');",
+                )
+                .unwrap();
+            },
+            "server.db: ",
+        );
+    }
+
+    /// SQLite puts a database's `-wal` and `-shm` beside the file a link
+    /// names, so what is there is left alone too.
+    #[cfg(unix)]
+    #[test]
+    fn serve_refuses_an_unknown_ledger_behind_a_link() {
+        refuses_unchanged(
+            |data| {
+                let elsewhere = data.parent().unwrap().join("elsewhere");
+                std::fs::create_dir(&elsewhere).unwrap();
+                let db = rusqlite::Connection::open(elsewhere.join("server.db")).unwrap();
+                db.execute_batch(&format!("PRAGMA journal_mode = WAL; {LATER_LEDGER}"))
+                    .unwrap();
+                drop(db);
+                std::os::unix::fs::symlink(elsewhere.join("server.db"), data.join("server.db"))
+                    .unwrap();
+            },
+            "server.db: the database is at schema version 40",
+        );
+    }
+
+    /// A log that cannot be looked at is not taken to be missing: here it
+    /// is a link that names itself.
+    #[cfg(unix)]
+    #[test]
+    fn serve_refuses_a_log_it_cannot_inspect() {
+        refuses_unchanged(
+            |data| {
+                killed_writer(&data.join("server.db"), LATER_LEDGER);
+                let wal = data.join("server.db-wal");
+                std::fs::remove_file(&wal).unwrap();
+                std::os::unix::fs::symlink(&wal, &wal).unwrap();
+            },
+            "server.db: ",
+        );
+    }
 }

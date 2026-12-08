@@ -58,6 +58,55 @@ pub fn pending_migrations(path: &Path, database: Database) -> Result<Option<Pend
     pending_in(&connection, database.migrations())
 }
 
+/// Refuses the database at `path` when its migration ledger is not one
+/// this program can open, such as one from another release, or cannot be
+/// read. A file that is missing or empty is accepted, and one that is not a
+/// SQLite database is left for opening it to report.
+///
+/// A database with no write-ahead log to replay is read as immutable, and
+/// nothing on disk is made or changed. One with a non-empty `-wal` beside
+/// it or beside the file a link names, or with a path SQLite cannot be
+/// given as text, is read in place, read-only: SQLite reads through the log
+/// and cannot checkpoint it, so the database and its log stay as they were,
+/// and only the `-shm` index beside them may be made or updated.
+pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
+    let file = match path.canonicalize() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        found => found.map_err(Error::Io)?,
+    };
+    if std::fs::metadata(&file).map_err(Error::Io)?.len() == 0 {
+        return Ok(());
+    }
+    let mut logged = false;
+    for db in [path, file.as_path()] {
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        match std::fs::metadata(&wal) {
+            Ok(meta) => logged |= meta.len() > 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
+    let connection = match path.to_str().filter(|_| !logged) {
+        Some(text) => Connection::open_with_flags(
+            format!("{}&immutable=1", crate::sqlite::read_only_uri(text)),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(Error::from),
+        None => Location::File(path.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY),
+    };
+    let checked = connection
+        .and_then(|connection| migrate::check_compatible(&connection, database.migrations()));
+    match checked {
+        Err(Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _)))
+            if failure.code == rusqlite::ErrorCode::NotADatabase =>
+        {
+            Ok(())
+        }
+        checked => checked.map(drop),
+    }
+}
+
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, Error> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
@@ -574,6 +623,33 @@ mod tests {
 
     fn open(path: &Path) -> ServerStore {
         ServerStore::open(path, Arc::new(FixedClock::at(NOW_MS)), Arc::new(OsEntropy)).unwrap()
+    }
+
+    #[test]
+    fn check_schema_reads_a_current_database_through_its_log_in_place() {
+        let (writer, killed) = (tempdir("check-writer"), tempdir("check-killed"));
+        let store = open(&writer.path().join("server.db"));
+        // As a server that was killed leaves it: the log is still there.
+        for suffix in ["", "-wal", "-shm"] {
+            let name = format!("server.db{suffix}");
+            std::fs::copy(writer.path().join(&name), killed.path().join(&name)).unwrap();
+        }
+        drop(store);
+        let path = killed.path().join("server.db");
+        let read = |suffix: &str| std::fs::read(killed.path().join(format!("server.db{suffix}")));
+        let (db, wal) = (read("").unwrap(), read("-wal").unwrap());
+        assert!(!wal.is_empty());
+
+        check_schema(&path, Database::Server).unwrap();
+        assert_eq!((read("").unwrap(), read("-wal").unwrap()), (db, wal));
+        assert_eq!(open(&path).schema_version(), crate::SERVER_SCHEMA_VERSION);
+    }
+
+    fn tempdir(what: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("ritornel-engine-{what}-"))
+            .tempdir()
+            .unwrap()
     }
 
     #[test]

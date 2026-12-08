@@ -9,10 +9,12 @@
 //! Elsewhere the launcher holds it, and it
 //! stops when the app ends. While there is no server it keeps looking, a
 //! little less often each time up to every two seconds, and explains why;
-//! "Look again" looks at once. A session that ends is "lost", and looked
-//! for again. Until there is a session it also watches for what a server
-//! that holds the directory says it is preparing (`preparing.json`), such
-//! as updating the library after an upgrade, so that the window can say so.
+//! "Look again" looks at once. A server that fails to start is not started
+//! again until "Look again": until then the app only finds one, such as one
+//! started by hand. A session that ends is "lost", and looked for again.
+//! Until there is a session it also watches for what a server that holds
+//! the directory says it is preparing (`preparing.json`), such as updating
+//! the library after an upgrade, so that the window can say so.
 
 use std::path::Path;
 use std::process::Child;
@@ -175,6 +177,9 @@ pub(crate) struct Link {
     pending: Arc<Mutex<Pending>>,
     /// Whether a look is under way, for "Looking…".
     pub(crate) looking: bool,
+    /// Why the last start failed. While it is said, looking only finds,
+    /// until "Look again" or a session.
+    start_failed: Option<String>,
     attempt: Option<Task<()>>,
     /// Counts the reads of what the server says of itself, so that only
     /// the latest is kept.
@@ -204,6 +209,7 @@ impl Link {
             apart,
             pending: Arc::default(),
             looking: false,
+            start_failed: None,
             attempt: None,
             restating: 0,
             connected_before: false,
@@ -254,6 +260,7 @@ impl Link {
         if matches!(self.state, State::Connected(_)) {
             return;
         }
+        self.start_failed = None;
         self.look(cx);
     }
 
@@ -369,11 +376,20 @@ impl Link {
             let mut tries = 0usize;
             let mut last_failure = None;
             loop {
+                // After a start fails, looking only finds: a server that
+                // fails once would fail again every two seconds.
+                let Ok(launch) = link.update(cx, |link, _| link.start_failed.is_none()) else {
+                    return;
+                };
                 let (launched, apart) = (Arc::clone(&launcher), apart.clone());
                 let pending = Arc::clone(&pending);
                 let found = rt()
                     .spawn(async move {
-                        let server = find_or_start(&launched, apart.as_deref(), &pending).await?;
+                        let server = if launch {
+                            find_or_start(&launched, apart.as_deref(), &pending).await?
+                        } else {
+                            local::find(launched.data_dir()).await?
+                        };
                         let (net, events) = Net::open(&server).await?;
                         let pid = server.pid();
                         let stops_on_quit =
@@ -395,12 +411,19 @@ impl Link {
                 let data_dir = launcher.data_dir().display().to_string();
                 let away = link.update(cx, |link, cx| {
                     link.looking = false;
-                    let why = Why::of(&failed);
-                    link.state = State::Away {
-                        why,
+                    if matches!(failed, Error::Start(_)) {
+                        link.start_failed = Some(failed.to_string());
+                    }
+                    // Why the start failed stays said while no server is found.
+                    let (why, message) = match (Why::of(&failed), &link.start_failed) {
+                        (Why::NotRunning, Some(said)) => (Why::Failed, Some(said.clone())),
                         // Show the error detail only when it is none of the
                         // known reasons; otherwise show where we looked.
-                        message: (why == Why::Failed).then(|| failed.to_string()),
+                        (why, _) => (why, (why == Why::Failed).then(|| failed.to_string())),
+                    };
+                    link.state = State::Away {
+                        why,
+                        message,
                         data_dir: Some(data_dir),
                     };
                     cx.emit(LinkEvent::Away);
@@ -499,6 +522,7 @@ impl Link {
             "WebSocket connected"
         };
         self.connected_before = true;
+        self.start_failed = None;
         self.stops_on_quit = stops_on_quit;
         logs::event("info", message, json!({}));
         self.looking = false;
