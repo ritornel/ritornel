@@ -660,7 +660,8 @@ mod tests {
     /// databases there, and starts `serve` on it: it must refuse with an
     /// error that contains `says`, and leave every file it found, in the
     /// data directory and in the backup folder beside it, as it was. Only
-    /// the lock file may be new.
+    /// the lock file, and the `-shm` index beside a database with a
+    /// non-empty `-wal`, may be new or changed.
     fn refuses_unchanged(make: impl FnOnce(&std::path::Path), says: &str) {
         let scratch = tempfile::Builder::new()
             .prefix("ritornel-server-refused-")
@@ -681,8 +682,22 @@ mod tests {
         }
         std::fs::write(backups.join("kept"), "an old backup").unwrap();
         make(&data);
-        let lock = data.join(ritornel_contract::local::SERVER_LOCK);
-        let before = snapshot(scratch.path());
+        let mut allowed = vec![data.join(ritornel_contract::local::SERVER_LOCK)];
+        for (path, ..) in snapshot(scratch.path()) {
+            let logged = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 0);
+            if let Some(db) = path.to_str().and_then(|path| path.strip_suffix("-wal"))
+                && logged
+            {
+                allowed.push(format!("{db}-shm").into());
+            }
+        }
+        let kept = |found: Vec<(std::path::PathBuf, Option<String>, u32)>| -> Vec<_> {
+            found
+                .into_iter()
+                .filter(|(path, ..)| !allowed.contains(path))
+                .collect()
+        };
+        let before = kept(snapshot(scratch.path()));
 
         let (code, out, err) = program(
             &[
@@ -700,11 +715,7 @@ mod tests {
         );
         assert_eq!((code, out.as_str()), (EXIT_FAILED, ""), "{err}");
         assert!(err.contains(says), "{err}");
-        let after: Vec<_> = snapshot(scratch.path())
-            .into_iter()
-            .filter(|(path, ..)| *path != lock)
-            .collect();
-        assert_eq!(after, before);
+        assert_eq!(kept(snapshot(scratch.path())), before);
     }
 
     /// Writes a database at `path` with `sql` committed to its write-ahead
@@ -793,24 +804,6 @@ mod tests {
                     .unwrap();
             },
             "server.db: the database is at schema version 40",
-        );
-    }
-
-    /// With a log beside the link and another beside the file it names,
-    /// which one is current is not guessed.
-    #[cfg(unix)]
-    #[test]
-    fn serve_refuses_a_log_beside_both_a_link_and_its_file() {
-        refuses_unchanged(
-            |data| {
-                let elsewhere = data.parent().unwrap().join("elsewhere");
-                std::fs::create_dir(&elsewhere).unwrap();
-                killed_writer(&elsewhere.join("server.db"), LATER_LEDGER);
-                std::os::unix::fs::symlink(elsewhere.join("server.db"), data.join("server.db"))
-                    .unwrap();
-                std::fs::write(data.join("server.db-wal"), "an older log").unwrap();
-            },
-            "server.db: there is a write-ahead log both beside the database and beside the link",
         );
     }
 

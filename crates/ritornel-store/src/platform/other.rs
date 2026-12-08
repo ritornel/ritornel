@@ -2,11 +2,6 @@ use std::path::Path;
 
 use crate::Error;
 
-/// None to ask for: a new folder takes the ACL of the folder it is made in.
-pub fn private_folder() -> Option<std::fs::Permissions> {
-    None
-}
-
 /// Non-Unix platforms inherit per-user directory ACLs rather than POSIX modes.
 pub(crate) fn ensure_owner_only(_path: &Path, _create: bool) -> Result<(), Error> {
     Ok(())

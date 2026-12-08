@@ -36,8 +36,6 @@ sha2 = "0.11.1"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"], optional = true }
 # Normalizes portable filenames using the same Unicode tables as the catalog.
 unicode-normalization = "=0.1.25"
-# A scratch copy, for reading a database without touching what is beside it.
-tempfile = "3.27.0"
 # What log lines are written through: the server collects them.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
@@ -56,6 +54,7 @@ invent = ["dep:image"]
 [dev-dependencies]
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 lofty = "=0.25.5"
+tempfile = "3.27.0"
 rusqlite = { version = "=0.42.0", default-features = false, features = ["trace"] }
 ritornel-audio = { workspace = true, features = ["confinement", "test-helpers"] }
 ritornel-catalog = { workspace = true, features = ["test-helpers"] }

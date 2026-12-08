@@ -63,12 +63,12 @@ pub fn pending_migrations(path: &Path, database: Database) -> Result<Option<Pend
 /// read. A file that is missing or empty is accepted, and one that is not a
 /// SQLite database is left for opening it to report.
 ///
-/// Nothing on disk is made or changed, beside the database or beside the
-/// file a link names. A database with no write-ahead log to replay is read
-/// as immutable; one with a log, or with a path SQLite cannot be given as
-/// text, is read from a copy in a scratch folder, which asks for mode
-/// `0700` on Unix and on Windows takes the ACL of the temporary folder it
-/// is made in.
+/// A database with no write-ahead log to replay is read as immutable, and
+/// nothing on disk is made or changed. One with a non-empty `-wal` beside
+/// it or beside the file a link names, or with a path SQLite cannot be
+/// given as text, is read in place, read-only: SQLite reads through the log
+/// and cannot checkpoint it, so the database and its log stay as they were,
+/// and only the `-shm` index beside them may be made or updated.
 pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
     let file = match path.canonicalize() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -77,60 +77,26 @@ pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
     if std::fs::metadata(&file).map_err(Error::Io)?.len() == 0 {
         return Ok(());
     }
-    // SQLite keeps the log beside the database's name or beside the file
-    // it names, by system. With one beside each, which is current is not
-    // known, so neither is guessed.
-    let mut logs = Vec::new();
+    let mut logged = false;
     for db in [path, file.as_path()] {
         let mut wal = db.as_os_str().to_owned();
         wal.push("-wal");
         match std::fs::metadata(&wal) {
-            Ok(meta) if meta.len() > 0 => {
-                logs.push(Path::new(&wal).canonicalize().map_err(Error::Io)?)
-            }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(Error::Io(error));
-            }
-            _ => {}
+            Ok(meta) => logged |= meta.len() > 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
         }
     }
-    logs.dedup();
-    if logs.len() > 1 {
-        return Err(Error::Invalid(
-            "there is a write-ahead log both beside the database and beside the link to it",
-        ));
-    }
-    let wal = logs.pop();
-    let read =
-        |connection: Connection| migrate::check_compatible(&connection, database.migrations());
-    let checked = match (path.to_str(), &wal) {
-        (Some(text), None) => {
-            let uri = format!("{}&immutable=1", crate::sqlite::read_only_uri(text));
-            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-            Connection::open_with_flags(uri, flags)
-                .map_err(Error::from)
-                .and_then(read)
-        }
-        _ => {
-            // `0700` on Unix; on Windows the temporary folder's ACL.
-            let mut builder = tempfile::Builder::new();
-            if let Some(private) = ritornel_store::platform::private_folder() {
-                builder.permissions(private);
-            }
-            let scratch = builder
-                .prefix("ritornel-ledger-")
-                .tempdir()
-                .map_err(Error::Io)?;
-            let copy = scratch.path().join("db");
-            std::fs::copy(&file, &copy).map_err(Error::Io)?;
-            if let Some(wal) = &wal {
-                std::fs::copy(wal, scratch.path().join("db-wal")).map_err(Error::Io)?;
-            }
-            Location::File(copy)
-                .open(OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .and_then(read)
-        }
+    let connection = match path.to_str().filter(|_| !logged) {
+        Some(text) => Connection::open_with_flags(
+            format!("{}&immutable=1", crate::sqlite::read_only_uri(text)),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(Error::from),
+        None => Location::File(path.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY),
     };
+    let checked = connection
+        .and_then(|connection| migrate::check_compatible(&connection, database.migrations()));
     match checked {
         Err(Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _)))
             if failure.code == rusqlite::ErrorCode::NotADatabase =>
@@ -657,6 +623,33 @@ mod tests {
 
     fn open(path: &Path) -> ServerStore {
         ServerStore::open(path, Arc::new(FixedClock::at(NOW_MS)), Arc::new(OsEntropy)).unwrap()
+    }
+
+    #[test]
+    fn check_schema_reads_a_current_database_through_its_log_in_place() {
+        let (writer, killed) = (tempdir("check-writer"), tempdir("check-killed"));
+        let store = open(&writer.path().join("server.db"));
+        // As a server that was killed leaves it: the log is still there.
+        for suffix in ["", "-wal", "-shm"] {
+            let name = format!("server.db{suffix}");
+            std::fs::copy(writer.path().join(&name), killed.path().join(&name)).unwrap();
+        }
+        drop(store);
+        let path = killed.path().join("server.db");
+        let read = |suffix: &str| std::fs::read(killed.path().join(format!("server.db{suffix}")));
+        let (db, wal) = (read("").unwrap(), read("-wal").unwrap());
+        assert!(!wal.is_empty());
+
+        check_schema(&path, Database::Server).unwrap();
+        assert_eq!((read("").unwrap(), read("-wal").unwrap()), (db, wal));
+        assert_eq!(open(&path).schema_version(), crate::SERVER_SCHEMA_VERSION);
+    }
+
+    fn tempdir(what: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("ritornel-engine-{what}-"))
+            .tempdir()
+            .unwrap()
     }
 
     #[test]

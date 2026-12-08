@@ -3,11 +3,6 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 
-/// The permissions of a folder only the OS user can enter: `0700`.
-pub fn private_folder() -> Option<std::fs::Permissions> {
-    Some(std::fs::Permissions::from_mode(0o700))
-}
-
 /// Ensures a file-backed database (and any `-wal`/`-shm` sidecars) is
 /// owner-only (`0600`) before and after opening.
 pub(crate) fn ensure_owner_only(path: &Path, create: bool) -> Result<(), Error> {

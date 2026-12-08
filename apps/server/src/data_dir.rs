@@ -228,7 +228,8 @@ impl HeldDir {
     /// [`Error::InUse`] if another server has it, and refuses a database
     /// whose migration ledger this program does not know or cannot read,
     /// such as one from another release, leaving the directory as it was
-    /// but for the lock file.
+    /// but for the lock file and the `-shm` index beside a database left
+    /// with a non-empty `-wal`.
     pub fn take(root: PathBuf) -> Result<Self, Error> {
         Self::take_if(root, |dir| {
             check_schema(&dir.server_db(), Database::Server).map_err(Error::Store)?;
