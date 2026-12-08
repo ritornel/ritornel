@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -219,12 +220,31 @@ class Compatibility(unittest.TestCase):
             new["methods"]["demo"]["onSatellite"] = placement
             self.assertTrue(problems(old, new))
 
+    def test_swift_models_match_the_compatibility_floor(self):
+        contract = pathlib.Path(__file__).resolve().parents[1] / "contract"
+        doc = json.loads((contract / "contract.json").read_text(encoding="utf-8"))
+        swift = (contract / "RitornelContract.swift").read_text(encoding="utf-8")
+        ops_only = schemas.ops_only_refs(doc)
+        definitions = {schemas.definition_ref(side, name): name
+                       for side, group in doc["$defs"].items() for name in group["$defs"]}
+        kept = {name for ref, name in definitions.items() if ref not in ops_only}
+
+        # Models are top-level or directly inside a direction namespace. Enum payloads
+        # nested inside models can have the same names as unrelated wire types.
+        declaration = r"public (?:enum|struct|typealias) `?(\w+)"
+        declared = set(re.findall("^" + declaration, swift, re.MULTILINE))
+        for body in re.findall(r"^public enum (?:ToServer|FromServer) \{\n(.*?)^\}",
+                               swift, re.MULTILINE | re.DOTALL):
+            declared.update(re.findall("^    " + declaration, body, re.MULTILINE))
+        self.assertEqual(declared.intersection(definitions.values()), kept)
+
     def test_inspection_types_shared_with_other_roots_keep_the_floor(self):
         nested = {"$ref": "#/$defs/fromServer/$defs/Nested"}
         outer = {"$ref": "#/$defs/fromServer/$defs/Outer"}
         old = fixture()
         defs = old["$defs"]["fromServer"]["$defs"]
-        defs.update(Outer=fieldset(items={"type": "array", "items": nested}), Nested={"type": "string"})
+        defs["Outer"] = fieldset(items={"type": "array", "items": nested})
+        defs["Nested"] = {"type": "string"}
         row = {"kind": "query", "params": {}, "result": outer, "needs": []}
         old["methods"]["ops.table"] = row
         for root in ("ops only", "methods", "event", "error", "PublicDescriptor"):
@@ -237,7 +257,8 @@ class Compatibility(unittest.TestCase):
                 elif root == "PublicDescriptor":
                     # The HTTP body itself can also be referenced by inspection.
                     doc["$defs"]["fromServer"]["$defs"][root] = fieldset(value=nested)
-                    doc["methods"]["ops.db"] = {**row, "result": {"$ref": "#/$defs/fromServer/$defs/" + root}}
+                    ref = schemas.definition_ref("fromServer", root)
+                    doc["methods"]["ops.db"] = {**row, "result": {"$ref": ref}}
                 new = copy.deepcopy(doc)
                 new["$defs"]["fromServer"]["$defs"]["Nested"] = {"type": "integer"}
                 self.assertEqual(bool(problems(doc, new)), root != "ops only")
@@ -341,8 +362,8 @@ class GitChecks(unittest.TestCase):
     def test_inspection_changes_require_a_version_bump_only(self):
         defs = fixture()["$defs"]
         defs["toServer"]["$defs"]["Inspect"] = {"type": "string"}
-        method = {"kind": "query", "needs": [], "params": {"$ref": "#/$defs/toServer/$defs/Inspect"},
-                  "result": {}, "since": 12}
+        params = {"$ref": "#/$defs/toServer/$defs/Inspect"}
+        method = {"kind": "query", "needs": [], "params": params, "result": {}, "since": 12}
         self.commit("inspection", 12, 12, methods={"ops.table": method}, **{"$defs": defs})
         changed = copy.deepcopy(defs)
         changed["toServer"]["$defs"]["Inspect"] = {"type": "integer"}

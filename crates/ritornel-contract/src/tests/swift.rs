@@ -5,9 +5,12 @@ use serde_json::{Map, Value, json};
 
 use crate::{json_schema, typescript::committed_is};
 
-pub(super) fn generate(backwards: bool) -> String {
-    let doc = json_schema::document_for(backwards, |name| !name.starts_with("ops."));
-    render(&doc)
+fn listener(name: &str) -> bool {
+    !name.starts_with("ops.")
+}
+
+pub(super) fn generate() -> String {
+    render(&json_schema::document_for(false, listener))
 }
 
 fn object(value: &Value) -> &Map<String, Value> {
@@ -854,53 +857,21 @@ fn swift_rejects_colliding_case_names() {
 
 #[test]
 fn swift_excludes_operator_inspection() {
-    let full = json_schema::document(false);
-    let swift = generate(false);
-    let ts = crate::typescript::generate();
-    for method in crate::methods::METHODS {
-        let name = method.name;
-        if !name.starts_with("ops.") {
-            continue;
-        }
+    let swift = generate();
+    assert!(!swift.contains("\"ops."));
+    for name in ["OpsEntityParams", "InspectedEntity"] {
         assert!(!swift.contains(name), "{name}");
-        let row = &full["methods"][name];
-        assert!(
-            row["params"]["$ref"].is_string() && row["result"]["$ref"].is_string(),
-            "{name}"
-        );
-        let (params, result) = (method.params, method.result);
-        assert!(ts.contains(&format!(
-            "\"{name}\": {{ params: {params}; result: {result} }}"
-        )));
-    }
-    for (side, name) in [
-        ("toServer", "OpsEntityParams"),
-        ("fromServer", "InspectedEntity"),
-    ] {
-        assert!(!swift.contains(name), "{name}");
-        assert!(full["$defs"][side]["$defs"][name].is_object());
-        assert!(ts.contains(&format!("export type {name} =")));
     }
     // ops.runtime shares OutputProblem with playback and ops.db shares NoParams.
-    for name in [
-        "OutputProblem",
-        "NoParams",
-        "PublicDescriptor",
-        "RpcError",
-        "Event",
-    ] {
-        assert!(
-            swift.contains(&format!("public struct {name}:"))
-                || swift.contains(&format!("public enum {name}:")),
-            "{name}"
-        );
+    for name in ["OutputProblem", "NoParams"] {
+        assert!(swift.contains(&format!("public struct {name}:")), "{name}");
     }
 }
 
 #[test]
 fn swift_contract_matches_in_both_orders() {
-    let swift = generate(false);
-    assert_eq!(swift, generate(true));
+    let swift = generate();
+    assert_eq!(swift, render(&json_schema::document_for(true, listener)));
     let (_, body) = swift.split_once("public struct SetDeviceParams:").unwrap();
     let (fields, _) = body.split_once("    public init(").unwrap();
     for (name, ty) in [

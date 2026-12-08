@@ -234,6 +234,7 @@ pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> V
     // the receipt, which each command's result holds as fields of its own.
     let event = sides.from_server.subschema_for::<Event>();
     let error = sides.from_server.subschema_for::<RpcError>();
+    // Keep these standalone roots in sync with `support` in scripts/contract_schema.py.
     sides.from_server.subschema_for::<Receipt>();
     sides.from_server.subschema_for::<Topic>();
     sides.from_server.subschema_for::<Permission>();

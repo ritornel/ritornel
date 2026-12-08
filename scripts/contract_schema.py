@@ -132,6 +132,10 @@ def definition_ref(side, name):
     return f"#/$defs/{side}/$defs/{token}"
 
 
+def is_ops(name):
+    return name.startswith("ops.")
+
+
 def ops_only_refs(doc):
     """Find the definitions an inspection call alone can put on the wire."""
     def reachable(roots):
@@ -146,11 +150,9 @@ def ops_only_refs(doc):
 
     ops, listener = [], [doc.get("event"), doc.get("error")]
     for name, row in doc["methods"].items():
-        roots = ops if name.startswith("ops.") else listener
+        roots = ops if is_ops(name) else listener
         roots.extend((row["params"], row["result"]))
     inspection = reachable(ops)
-    if not inspection:
-        return set()
     # json_schema.rs also registers these support and HTTP bodies independently
     # of any RPC. A reference from ops cannot make one inspection-only.
     support = {
@@ -308,7 +310,7 @@ class Comparison:
                         yield issue
         for key in ("methods", "topics", "routes", "capabilities", "capabilityInfo", "tokenRoles"):
             for name, row in a.get(key, {}).items():
-                if key == "methods" and name.startswith("ops."):
+                if key == "methods" and is_ops(name):
                     continue
                 path = f"{key}.{name}"
                 if name not in b.get(key, {}):
