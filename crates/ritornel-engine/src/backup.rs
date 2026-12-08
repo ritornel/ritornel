@@ -59,37 +59,62 @@ pub fn pending_migrations(path: &Path, database: Database) -> Result<Option<Pend
 }
 
 /// Refuses the database at `path` when its migration ledger is not one
-/// this program can open, such as one from another release, as opening it
-/// would. A file that is missing or empty is accepted, and one that cannot
-/// be read is left for opening it to report.
+/// this program can open, such as one from another release, or cannot be
+/// read. A file that is missing or empty is accepted, and one that is not a
+/// SQLite database is left for opening it to report.
 ///
-/// The file is only read. Reading a database in WAL mode makes the `-wal`
-/// and `-shm` files beside it, and those this call made are removed again.
+/// Nothing on disk is made or changed, beside the database or beside the
+/// file a link names. A database with no write-ahead log to replay is read
+/// as immutable; one with a log, or with a path SQLite cannot be given as
+/// text, is read from a copy in a scratch folder.
 pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
-    let made: Vec<PathBuf> = ["-wal", "-shm"]
-        .map(|suffix| {
-            let mut file = path.as_os_str().to_owned();
-            file.push(suffix);
-            PathBuf::from(file)
+    let file = match path.canonicalize() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        found => found.map_err(Error::Io)?,
+    };
+    if std::fs::metadata(&file).map_err(Error::Io)?.len() == 0 {
+        return Ok(());
+    }
+    let wal = [path, file.as_path()]
+        .map(|db| {
+            let mut wal = db.as_os_str().to_owned();
+            wal.push("-wal");
+            PathBuf::from(wal)
         })
         .into_iter()
-        .filter(|file| file.symlink_metadata().is_err())
-        .collect();
-    let checked = open_existing(path).and_then(|connection| match connection {
-        Some(connection) => migrate::check_compatible(&connection, database.migrations()).map(drop),
-        None => Ok(()),
-    });
-    for file in made {
-        let _ = std::fs::remove_file(file);
-    }
+        .find(|wal| std::fs::metadata(wal).is_ok_and(|meta| meta.len() > 0));
+    let read =
+        |connection: Connection| migrate::check_compatible(&connection, database.migrations());
+    let checked = match (path.to_str(), &wal) {
+        (Some(text), None) => {
+            let uri = format!("{}&immutable=1", crate::sqlite::read_only_uri(text));
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+            Connection::open_with_flags(uri, flags)
+                .map_err(Error::from)
+                .and_then(read)
+        }
+        _ => {
+            let scratch = tempfile::Builder::new()
+                .prefix("ritornel-ledger-")
+                .tempdir()
+                .map_err(Error::Io)?;
+            let copy = scratch.path().join("db");
+            std::fs::copy(&file, &copy).map_err(Error::Io)?;
+            if let Some(wal) = &wal {
+                std::fs::copy(wal, scratch.path().join("db-wal")).map_err(Error::Io)?;
+            }
+            Location::File(copy)
+                .open(OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(read)
+        }
+    };
     match checked {
-        Err(
-            refused @ (Error::NewerSchema { .. }
-            | Error::ChangedMigration { .. }
-            | Error::MigrationGap { .. }
-            | Error::ForeignDatabase),
-        ) => Err(refused),
-        _ => Ok(()),
+        Err(Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _)))
+            if failure.code == rusqlite::ErrorCode::NotADatabase =>
+        {
+            Ok(())
+        }
+        checked => checked.map(drop),
     }
 }
 

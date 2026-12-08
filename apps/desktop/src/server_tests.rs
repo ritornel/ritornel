@@ -503,6 +503,38 @@ fn failed_launch_waits_for_look_again_while_finding_continues(cx: &mut gpui::Tes
     };
     assert!(link.read_with(cx, |link, _| says_why(link)));
 
+    // A server started by hand takes the lock, says it is preparing, and
+    // ends before it listens: the failure is said again, with "Look
+    // again", and the end of preparing starts nothing.
+    let data = owner.data_dir();
+    must(std::fs::create_dir_all(&data), "make the data directory");
+    let lock = data.join(ritornel_contract::local::SERVER_LOCK);
+    must(std::fs::write(&lock, "4313\n"), "write the lock");
+    let held = must(std::fs::File::open(&lock), "open the lock");
+    must(held.try_lock(), "hold the lock");
+    let preparing = data.join(ritornel_contract::local::PREPARING_JSON);
+    let step = r#"{"pid":4313,"step":"backup"}"#;
+    must(std::fs::write(&preparing, step), "say it is preparing");
+    wait_until(cx, "the link saw the server start", |cx| {
+        cx.executor().advance_clock(Duration::from_secs(2));
+        link.read_with(cx, |link, _| {
+            link.preparing.is_some()
+                && matches!(
+                    link.state,
+                    State::Away {
+                        why: Why::Starting,
+                        ..
+                    }
+                )
+        })
+    });
+    must(std::fs::remove_file(&preparing), "stop preparing");
+    drop(held);
+    let seen = away.get();
+    looks_after(cx, seen);
+    assert!(link.read_with(cx, |link, _| link.preparing.is_none() && says_why(link)));
+    assert_eq!(started(), 1);
+
     let seen = away.get();
     link.update(cx, |link, cx| link.look_again(cx));
     looks_after(cx, seen);

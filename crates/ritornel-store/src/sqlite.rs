@@ -3,6 +3,7 @@
 //! See "SQLite" in docs/internals/server.md.
 
 use std::any::Any;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, mpsc};
@@ -125,6 +126,25 @@ impl Location {
         connection.pragma_update(None, "synchronous", "FULL")?;
         Ok(connection)
     }
+}
+
+/// A `file:` URI that opens the database at `path` read-only, every byte
+/// but the unreserved ones percent-encoded.
+pub fn read_only_uri(path: &str) -> String {
+    let mut uri = String::with_capacity(path.len() + 16);
+    uri.push_str("file:");
+    for byte in path.bytes() {
+        if matches!(
+            byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/'
+        ) {
+            uri.push(byte as char);
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri.push_str("?mode=ro");
+    uri
 }
 
 /// Policy used if rolling back an active transaction after a writer panic fails.

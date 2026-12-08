@@ -226,9 +226,9 @@ pub struct HeldDir {
 impl HeldDir {
     /// Makes sure the directory exists and takes its lock. It fails with
     /// [`Error::InUse`] if another server has it, and refuses a database
-    /// whose migration ledger this program does not know, such as one from
-    /// another release, leaving the directory as it was but for the lock
-    /// file.
+    /// whose migration ledger this program does not know or cannot read,
+    /// such as one from another release, leaving the directory as it was
+    /// but for the lock file.
     pub fn take(root: PathBuf) -> Result<Self, Error> {
         Self::take_if(root, |dir| {
             check_schema(&dir.server_db(), Database::Server).map_err(Error::Store)?;
@@ -236,10 +236,10 @@ impl HeldDir {
         })
     }
 
-    /// As [`HeldDir::take`], but runs `check` once the lock is held and
-    /// before anything else in the directory is removed, created or closed
-    /// to others. A directory `check` refuses is left as it was, but for
-    /// the lock file.
+    /// Takes the lock as [`HeldDir::take`] does, and runs `check` in place
+    /// of its schema check before anything else in the directory is
+    /// removed, created or closed to others. A directory `check` refuses is
+    /// left as it was, but for the lock file.
     pub(crate) fn take_if(
         root: PathBuf,
         check: impl FnOnce(&DataDir) -> Result<(), Error>,
