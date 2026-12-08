@@ -195,12 +195,16 @@ case "${1:-}" in
     app)
         # The app and the server it starts, side by side in one bundle, as
         # the launcher looks for them (`ritornel_client::launch`).
+        # A build cache can reclaim the server target while Cargo builds the desktop.
+        saved=$(mktemp -d)
+        trap 'rm -rf "$saved"' EXIT
         server=$(build_server --release)
+        cp "$server" "$saved/ritornel-server"
         desktop=$(build_desktop --release)
         bundles=$app/target/release/bundle
         mkdir -p "$bundles"
         stage=$(mktemp -d "$bundles/.ritornel.XXXXXX")
-        trap 'rm -rf "$stage"' EXIT
+        trap 'rm -rf "$saved" "$stage"' EXIT
         if [[ $system == Linux ]]; then
             bundle=$stage/ritornel
             mkdir -p "$bundle"
@@ -215,7 +219,7 @@ case "${1:-}" in
             payload=$bundle/Contents/MacOS
         fi
         cp "$desktop" "$payload/ritornel-desktop"
-        cp "$server" "$payload/ritornel-server"
+        mv "$saved/ritornel-server" "$payload/ritornel-server"
         if [[ $system == Darwin ]]; then
             codesign --force --sign - "$payload/ritornel-server"
             codesign --force --sign - "$bundle"

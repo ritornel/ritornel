@@ -87,7 +87,7 @@ server_running() {
     fi
 }
 
-main() {
+main() (
     bin_dir="${RITORNEL_BIN_DIR:-$HOME/.local/bin}"
     system=$(uname -s)
     case $system in
@@ -99,28 +99,25 @@ main() {
     [[ $app_dir == /* ]] || app_dir=$PWD/$app_dir
     cd "$(dirname "$0")/.."
 
-    local bundle server ctl launch=""
+    local bundle server ctl stage launch=""
     if [ "$system" = Darwin ]; then
         refuse_unless_app Ritornel.app Contents/MacOS/ritornel-desktop
     fi
+    mkdir -p "$bin_dir"
+    stage=$(mktemp -d "$bin_dir/.ritornel.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    server=$(python3 scripts/build-bin.py apps/server/Cargo.toml ritornel-server --release)
+    install -m 755 "$server" "$stage/ritornel-server"
+    ctl=$(python3 scripts/build-bin.py apps/ritornelctl/Cargo.toml ritornelctl --release)
+    install -m 755 "$ctl" "$stage/ritornelctl"
+    python3 scripts/check-shipped-server.py "$stage/ritornel-server"
+
     bundle=$(scripts/desktop.sh app)
     if [ "$system" = Linux ] && [ -n "$bundle" ]; then
         refuse_unless_app ritornel ritornel-desktop
         launch=$(exec_quoted "$app_dir/ritornel/ritornel-desktop")
     fi
-
-    server=$(python3 scripts/build-bin.py apps/server/Cargo.toml ritornel-server --release)
-    ctl=$(python3 scripts/build-bin.py apps/ritornelctl/Cargo.toml ritornelctl --release)
-    mkdir -p "$bin_dir"
-    # Check the installed copy before either program replaces an existing installation.
-    (
-        stage=$(mktemp -d "$bin_dir/.ritornel.XXXXXX")
-        trap 'rm -rf "$stage"' EXIT
-        install -m 755 "$server" "$stage/ritornel-server"
-        install -m 755 "$ctl" "$stage/ritornelctl"
-        python3 scripts/check-shipped-server.py "$stage/ritornel-server"
-        mv -f "$stage/ritornel-server" "$stage/ritornelctl" "$bin_dir/"
-    )
+    mv -f "$stage/ritornel-server" "$stage/ritornelctl" "$bin_dir/"
     echo "Installed ritornel-server and ritornelctl in $bin_dir"
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
@@ -161,7 +158,7 @@ main() {
     if server_running; then
         echo "Warning: ritornel-server is running. Restart it to use the installed build. Quit and reopen Ritornel if it started the server, reinstall the background service with ritornel-server service install, or restart a server started by hand." >&2
     fi
-}
+)
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     main "$@"

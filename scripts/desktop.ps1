@@ -198,22 +198,25 @@ switch ($Command) {
     'app' {
         # The app and the server it starts, side by side, as the launcher
         # looks for them (`ritornel_client::launch`).
-        $server = Build-Bin apps/server/Cargo.toml ritornel-server @('--release')
-        $gpui = Build-App
         $bundles = Join-Path $app 'target\release\bundle'
         $bundle = Join-Path $bundles 'Ritornel'
         $stage = Join-Path $bundles ([Guid]::NewGuid())
-        New-Item -ItemType Directory -Force $stage | Out-Null
+        $saved = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
         try {
+            $server = Build-Bin apps/server/Cargo.toml ritornel-server @('--release')
+            Copy-Item -LiteralPath $server -Destination $saved
+            $gpui = Build-App
+            New-Item -ItemType Directory -Force $stage | Out-Null
             $desktopPayload = Join-Path $stage 'Ritornel.exe'
             $serverPayload = Join-Path $stage 'ritornel-server.exe'
             Copy-Item -LiteralPath $gpui -Destination $desktopPayload
-            Copy-Item -LiteralPath $server -Destination $serverPayload
+            Move-Item -LiteralPath $saved -Destination $serverPayload
             python "$root\scripts\check-shipped-server.py" $serverPayload --desktop $desktopPayload
             Assert-Exit
             if (Test-Path -LiteralPath $bundle) { Remove-Item -Recurse -Force -LiteralPath $bundle }
             Move-Item -LiteralPath $stage -Destination $bundle
         } finally {
+            if (Test-Path -LiteralPath $saved) { Remove-Item -LiteralPath $saved }
             if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force -LiteralPath $stage }
         }
         "built $bundle"

@@ -43,9 +43,12 @@ class Publication(unittest.TestCase):
             "wait-for-server.sh", "hidden-display.sh",
         ):
             shutil.copy2(SCRIPTS / name, scripts)
-        # Only the build is a stand-in. The scripts must check the copies they stage.
+        # A subsequent build can evict the first artifact. Check the staged copies.
         (scripts / "build-bin.py").write_text(
-            "import sys\nfrom pathlib import Path\nprint(Path.cwd() / sys.argv[2])\n"
+            "import sys\nfrom pathlib import Path\n"
+            "if sys.argv[2] != 'ritornel-server':\n"
+            "    Path('ritornel-server').unlink(missing_ok=True)\n"
+            "print(Path.cwd() / sys.argv[2])\n"
         )
         for binary in ("ritornel-server", "ritornel-gpui", "ritornelctl"):
             (self.root / binary).write_bytes(b"release artifact")
