@@ -782,7 +782,7 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         let outbox = || -> (Vec<u8>, i64, Option<String>) {
             server_db(&scratch, "desk")
                 .query_row(
-                    "SELECT listen_uuid, attempts, last_error FROM observation_outbox
+                    "SELECT observation_uuid, attempts, last_error FROM observation_outbox
                      WHERE next_attempt_at_ms IS NOT NULL",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),

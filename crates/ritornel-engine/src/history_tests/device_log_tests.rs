@@ -109,7 +109,8 @@ impl Rig {
             "INSERT INTO device
                (id, public_uuid, kind, family, removable, name, setup, format_json, id3v1, layout,
                 music_root, when_full, on_connect, read_plays, scrobble_plays, created_at_ms, rev)
-             VALUES ({row}, X'{pid}', 'player', 'rockbox', 1, 'Invented player', 'ready', '{{}}', 0,
+             VALUES ({row}, X'{pid}', 'portable', 'rockbox', 1, 'Invented player', 'ready',
+             '{{}}', 0,
                      'artist_album', 'Music', 'ask', 'nothing', 1, 1, 1, 1);
              INSERT INTO device_identity
                (device_id, transport, volume_serial, volume_bytes, first_seen_at_ms,
@@ -308,7 +309,7 @@ fn a_log_read_again_adds_nothing_one_that_grew_adds_its_new_lines_and_only_whole
     let held = || {
         at.rows(
             "SELECT byte_offset, length(bytes) FROM device_read
-             WHERE kind = 'log' AND bytes IS NOT NULL ORDER BY id",
+             WHERE kind = 'device_log' AND bytes IS NOT NULL ORDER BY id",
         )
     };
     assert_eq!(held(), [format!("0 {}", first.len())]);
@@ -320,7 +321,7 @@ fn a_log_read_again_adds_nothing_one_that_grew_adds_its_new_lines_and_only_whole
     let newest = || {
         at.rows(
             "SELECT file_bytes, hex(file_hash) FROM device_read
-             WHERE kind = 'log' ORDER BY id DESC LIMIT 1",
+             WHERE kind = 'device_log' ORDER BY id DESC LIMIT 1",
         )
     };
     assert_eq!(newest(), [told(&log)]);
@@ -341,7 +342,7 @@ fn a_log_read_again_adds_nothing_one_that_grew_adds_its_new_lines_and_only_whole
     assert_eq!(
         at.rows(
             "SELECT generation, read_at_ms, host_zone FROM device_read
-             WHERE kind = 'log' ORDER BY id",
+             WHERE kind = 'device_log' ORDER BY id",
         ),
         [
             format!("1 {T0} Etc/UTC"),
@@ -455,7 +456,7 @@ fn a_line_is_of_its_file_however_the_players_music_folder_was_spelled() {
         assert_eq!(
             at.rows(
                 "SELECT CAST(bytes AS TEXT) FROM device_read
-                 WHERE kind = 'log' AND bytes IS NOT NULL",
+                 WHERE kind = 'device_log' AND bytes IS NOT NULL",
             ),
             [line(T0 - HOUR, 240_000, &logged)]
         );
@@ -503,7 +504,7 @@ fn a_log_that_starts_over_is_a_new_generation_whose_dated_copies_count_once() {
     assert_eq!(
         at.rows(
             "SELECT generation, byte_offset FROM device_read
-             WHERE kind = 'log' AND byte_offset IS NOT NULL ORDER BY id",
+             WHERE kind = 'device_log' AND byte_offset IS NOT NULL ORDER BY id",
         ),
         ["1 0", "2 0"]
     );
@@ -524,7 +525,7 @@ fn a_log_that_starts_over_is_a_new_generation_whose_dated_copies_count_once() {
     let done = at.read(&format!("# restarted\n{dated}"));
     assert_eq!((done.lines, done.copies), (0, 1));
     assert_eq!(
-        at.rows("SELECT max(generation) FROM device_read WHERE kind = 'log'"),
+        at.rows("SELECT max(generation) FROM device_read WHERE kind = 'device_log'"),
         ["3"]
     );
     // A possible repeat is neither counted nor sent.
@@ -597,7 +598,8 @@ fn a_log_found_emptied_is_a_new_generation_though_it_next_holds_the_same() {
         assert_eq!(at.read(emptied), DeviceLogIngested::default());
         assert_eq!(
             at.rows(
-                "SELECT generation, file_bytes FROM device_read WHERE kind = 'log' ORDER BY id"
+                "SELECT generation, file_bytes FROM device_read
+                 WHERE kind = 'device_log' ORDER BY id"
             ),
             [format!("1 {}", log.len()), format!("2 {}", emptied.len())]
         );
@@ -613,7 +615,7 @@ fn a_log_found_emptied_is_a_new_generation_though_it_next_holds_the_same() {
         assert_eq!(
             at.rows(
                 "SELECT generation, byte_offset FROM device_read
-             WHERE kind = 'log' AND byte_offset IS NOT NULL ORDER BY id",
+             WHERE kind = 'device_log' AND byte_offset IS NOT NULL ORDER BY id",
             ),
             ["1 0", "2 0"]
         );
@@ -624,7 +626,7 @@ fn a_log_found_emptied_is_a_new_generation_though_it_next_holds_the_same() {
     let at = rig();
     assert_eq!(at.read(""), DeviceLogIngested::default());
     assert_eq!(
-        at.rows("SELECT count(*) FROM device_read WHERE kind = 'log'"),
+        at.rows("SELECT count(*) FROM device_read WHERE kind = 'device_log'"),
         ["0"]
     );
 }
@@ -755,7 +757,7 @@ fn a_log_is_not_ingested_until_its_player_is_set_up_and_its_plays_are_read() {
         device_ms: T0,
         host_ms: T0,
     });
-    let written = "SELECT (SELECT count(*) FROM device_read WHERE kind = 'log')
+    let written = "SELECT (SELECT count(*) FROM device_read WHERE kind = 'device_log')
          + (SELECT count(*) FROM history_endpoint WHERE kind = 'device_log')
          + (SELECT count(*) FROM history_observation)
          + (SELECT count(*) FROM device WHERE last_read_at_ms IS NOT NULL
@@ -1514,16 +1516,82 @@ fn an_export_gives_a_line_with_what_its_play_is_derived_from() {
         panic!("{lines:?}");
     };
     let log = &matched["deviceLog"];
-    assert_eq!(log["endedAtWall"], "2026-11-15T20:00:00");
+    // The device's wall clock, in seconds, read under the log's clock.
+    assert_eq!(log["deviceEndedAtS"], (T0 - HOUR) / 1000);
     assert_eq!(log["logClock"], "local");
-    assert_eq!(log["readAt"], "2026-11-15T21:00:00Z");
+    assert_eq!(log["readAtMs"], T0);
     assert_eq!(log["clock"]["agreed"], true);
     assert_eq!(log["clock"]["hostZone"], "Etc/UTC");
     assert_eq!(log["file"]["path"], KITES);
-    assert_eq!(log["file"]["writtenAt"], "2026-11-14T21:00:00Z");
+    assert_eq!(log["file"]["writtenAtMs"], T0 - 24 * HOUR);
     assert_eq!(matched["record"]["path"], KITES);
-    assert_eq!(theirs["deviceLog"]["file"], serde_json::Value::Null);
+    assert_eq!(theirs["deviceLog"].get("file"), None);
     assert_eq!(theirs["deviceLog"]["path"], "Music/theirs.mp3");
+    assert_eq!(
+        *matched,
+        serde_json::json!({
+            "capturedAtMs": 1_794_776_400_000_i64,
+            "deviceLog": {
+                "byteOffset": 0,
+                "clock": {
+                    "agreed": true,
+                    "deviceClockAtMs": 1_794_776_402_000_i64,
+                    "hostClockAtMs": 1_794_776_400_000_i64,
+                    "hostZone": "Etc/UTC",
+                },
+                "deviceEndedAtS": 1_794_772_800,
+                "file": {
+                    "path": "Music/Moss Arcade/Tin Weather/01 Paper Kites.flac",
+                    "trackId": "track_01a1e10280807eafb0b1b2b3b4b5b6b7",
+                    "writtenAtMs": 1_794_690_000_000_i64,
+                },
+                "generation": 1,
+                "hostServerId": "server_01a1e10280807021a223242526272829",
+                "logClock": "local",
+                "logName": "playback.log",
+                "path": "Music/Moss Arcade/Tin Weather/01 Paper Kites.flac",
+                "positionMs": 240_000,
+                "possibleRepeat": false,
+                "readAtMs": 1_794_776_400_000_i64,
+                "trackDurationMs": 240_000,
+            },
+            "endpointId": "endpoint_01a1e102808072b3b4b5b6b7b8b9babb",
+            "externalKey": "706c61796261636b2e6c6f670000000000000000010000000000000000",
+            "item": {
+                "itemKind": "file",
+                "providerKey": "Moss Arcade/Tin Weather/01.flac",
+                "sourceId": "source_01a1e1028080768788898a8b8c8d8e8f",
+                "sourceItemId": "sourceitem_01a1e10280807ccd8ecfd0d1d2d3d4d5",
+            },
+            "kind": "device_log",
+            "listenerId": "listener_01a1e10280807e5fa061626364656667",
+            "localDate": "2026-11-15",
+            "localHour": 20,
+            "now": {
+                "artist": "Moss Arcade",
+                "recordingId": "recording_01a1e102808074a5a6a7a8a9aaabacad",
+                "title": "Paper Kites",
+            },
+            "receivedAtMs": 1_794_776_400_000_i64,
+            "record": {
+                "byteOffset": 0,
+                "deviceEndedAtS": 1_794_772_800,
+                "generation": 1,
+                "line": concat!(
+                    "1794772800:240000:240000:",
+                    "/<HDD0>/Music/Moss Arcade/Tin Weather/01 Paper Kites.flac"
+                ),
+                "logName": "playback.log",
+                "order": 0,
+                "path": "Music/Moss Arcade/Tin Weather/01 Paper Kites.flac",
+                "positionMs": 240_000,
+                "possibleRepeat": false,
+                "trackDurationMs": 240_000,
+            },
+            "recordVersion": 1,
+            "zoneBasis": "none",
+        })
+    );
 }
 
 #[test]
@@ -1848,7 +1916,7 @@ fn baseline_archives_raw_bytes_including_partial_line_even_with_read_plays_off()
     let same = at.read_by(at.target, &baseline, None);
     assert_eq!(same, DeviceLogIngested::default());
     assert_eq!(
-        at.rows("SELECT max(generation) FROM device_read WHERE kind = 'log'"),
+        at.rows("SELECT max(generation) FROM device_read WHERE kind = 'device_log'"),
         ["1"]
     );
 
@@ -2072,7 +2140,7 @@ fn a_log_found_with_nothing_in_it_holds_what_is_new_next() {
                 assert_eq!(attach(empty), (1, 0, 0));
                 assert_eq!(attach(empty), (0, 0, 0));
                 assert_eq!(
-                    at.rows("SELECT count(*) FROM device_read WHERE kind = 'log'"),
+                    at.rows("SELECT count(*) FROM device_read WHERE kind = 'device_log'"),
                     ["2"],
                     "it is recorded once"
                 );
@@ -2090,7 +2158,7 @@ fn a_log_found_with_nothing_in_it_holds_what_is_new_next() {
     let at = rig();
     assert_eq!(at.attach(&[(ROCKBOX, ""), (PODBOX, "")]), (0, 0, 0));
     assert_eq!(
-        at.rows("SELECT count(*) FROM device_read WHERE kind = 'log'"),
+        at.rows("SELECT count(*) FROM device_read WHERE kind = 'device_log'"),
         ["0"]
     );
     at.clock.set(T0 + HOUR);
@@ -2216,40 +2284,40 @@ fn sql_vs_domain_scrobble_eligibility_parity() {
     let make_listen = |n: u8, started_mono_ms: i64, sent_boot: Id| {
         with_stamps(
             ritornel_store::history_record::ListenRecord {
-                v: ritornel_store::history_record::LISTEN_RECORD_VERSION,
-                listen_id: Id::from_bytes([n; 16]),
-                played_on_server: at.server,
-                actor_session: None,
-                listener,
-                source_item: server_item,
-                source_revision,
-                appearance: Id::from_bytes([0x01; 16]),
-                asset: Id::from_bytes([0x02; 16]),
+                record_version: ritornel_store::history_record::LISTEN_RECORD_VERSION,
+                observation_id: Id::from_bytes([n; 16]).into(),
+                played_on_server_id: at.server.into(),
+                actor_session_id: None,
+                listener_id: listener.into(),
+                source_item_id: server_item.into(),
+                source_revision_number: source_revision,
+                track_id: Id::from_bytes([0x01; 16]).into(),
+                audio_asset_id: Id::from_bytes([0x02; 16]).into(),
                 copy_kind: "master".to_owned(),
                 started_at_ms: T0 - 20 * MINUTE,
-                zone: None,
+                zone_name: None,
                 ended_at_ms: T0 - 20 * MINUTE + 240_000,
                 started_mono_ms,
                 ended_mono_ms: Some(started_mono_ms + 240_000),
                 handoff_mono_ms: None,
-                boot: Id::from_bytes([0xb1; 16]),
+                boot_id: Id::from_bytes([0xb1; 16]).into(),
                 start_reason: "user_pick".to_owned(),
-                continues: None,
+                continues_observation_id: None,
                 start_position_ms: 0,
                 end_position_ms: 240_000,
                 max_position_ms: 240_000,
                 track_duration_ms: track_ms,
-                ms_played: 240_000,
+                played_ms: 240_000,
                 heard_ranges: vec![[0, 240_000]],
                 heard_ranges_approximate: false,
                 seek_count: 0,
                 pause_count: 0,
                 end_reason: "finished".to_owned(),
                 context_kind: "manual".to_owned(),
-                context_ref: None,
+                context_id: None,
                 shuffle: false,
-                player: None,
-                device_kind: None,
+                player_id: None,
+                hardware_kind: None,
                 via: None,
                 output_name: None,
                 platform: None,
@@ -2294,7 +2362,7 @@ fn sql_vs_domain_scrobble_eligibility_parity() {
                         coalesce(t.setup = 'ready' AND t.read_plays = 1
                                  AND t.scrobble_plays = 1, 0),
                         t.setup IS NOT NULL,
-                        dr.device_clock_ms, dr.host_clock_ms,
+                        dr.device_clock_at_ms, dr.host_clock_at_ms,
                         coalesce(dr.host_zone, o.host_zone), t.log_clock,
                         EXISTS (SELECT 1 FROM history_delivery d
                                 WHERE d.observation_id = peo.observation_id)
@@ -2302,7 +2370,7 @@ fn sql_vs_domain_scrobble_eligibility_parity() {
                  JOIN play_event_observation peo
                    ON peo.play_event_id = pe.id AND peo.role = 'primary'
                  JOIN history_observation o ON o.id = peo.observation_id
-                 LEFT JOIN device_read dr ON dr.id = o.device_read_id AND dr.kind = 'log'
+                 LEFT JOIN device_read dr ON dr.id = o.device_read_id AND dr.kind = 'device_log'
                  LEFT JOIN device t ON t.endpoint_id = o.endpoint_id AND t.setup = 'ready'
                  LEFT JOIN recording r ON r.id = pe.recording_id
                  LEFT JOIN track ta ON ta.id = pe.track_id

@@ -814,7 +814,7 @@ async fn a_job_can_be_asked_to_stop_and_one_there_is_not_is_not_found(via: Via) 
     assert_eq!(asked.receipt.command_id, cancel.into());
     let (job, _) = ended(&mut client, started.job.job_id.into()).await;
     assert!(
-        matches!(job.state, JobState::Cancelled | JobState::Succeeded),
+        matches!(job.state, JobState::Canceled | JobState::Succeeded),
         "{:?}",
         job.state
     );

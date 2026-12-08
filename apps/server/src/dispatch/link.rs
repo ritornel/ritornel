@@ -1333,7 +1333,10 @@ impl Core {
         // arithmetic sees it: a record of the version this hub reads, and
         // no time or count beyond what any clock or track reaches. A later
         // version is refused first, whatever its shape.
-        if let Some(v) = params.record.get("v").and_then(serde_json::Value::as_u64)
+        if let Some(v) = params
+            .record
+            .get("recordVersion")
+            .and_then(serde_json::Value::as_u64)
             && v > u64::from(LISTEN_RECORD_VERSION)
         {
             return Err(unread_version(v));
@@ -1356,12 +1359,17 @@ impl Core {
         }
         let record: ListenRecord = serde_json::from_value(params.record)
             .map_err(|error| malformed(format!("that is not a listen: {error}")))?;
-        if record.v != LISTEN_RECORD_VERSION {
-            return Err(unread_version(u64::from(record.v)));
+        if record.record_version != LISTEN_RECORD_VERSION {
+            return Err(unread_version(u64::from(record.record_version)));
         }
-        if record.played_on_server != peer
+        if !record.context_is_named() {
+            return Err(malformed(
+                "that listen's context ID is not of the entity its context kind names",
+            ));
+        }
+        if Id::from(record.played_on_server_id) != peer
             || record.played_by() != peer
-            || record.listen_id != params.command_id.into()
+            || Id::from(record.observation_id) != Id::from(params.command_id)
         {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
@@ -1394,7 +1402,7 @@ impl Core {
             Ingested::Duplicate => ObservationTaken::Duplicate,
             Ingested::Conflict => {
                 warn!(
-                    listen_id = %record.listen_id,
+                    observation_id = %record.observation_id,
                     satellite = %peer,
                     "a satellite sent a listen the record holds otherwise"
                 );
@@ -1423,7 +1431,7 @@ impl Core {
         let send = |record: &ListenRecord| {
             let stamps = stamps();
             let params = LinkObservationParams {
-                command_id: record.listen_id.into(),
+                command_id: Id::from(record.observation_id).into(),
                 record: serde_json::to_value(record)?,
                 sent_at_ms: stamps.sent_at_ms,
                 sent_mono_ms: stamps.sent_mono_ms,
@@ -1718,7 +1726,7 @@ mod tests {
         // Once the hub is updated, the same listen is sent and taken.
         clock.set(done.next_due_ms.unwrap());
         let done = pass(&|record| {
-            assert_eq!(record.listen_id, listen);
+            assert_eq!(Id::from(record.observation_id), listen);
             Ok(DeliveryOutcome::Stored)
         });
         assert_eq!(done.delivered, [listen]);

@@ -2432,9 +2432,9 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
                 )?;
                 conn.execute(
                     "INSERT INTO source_item
-                       (id, public_uuid, source_instance_id, item_kind, provider_key,
+                       (id, public_uuid, source_id, item_kind, provider_key,
                         first_seen_at_ms, current_recording_id, rev)
-                     SELECT ?1, ?2, source_instance_id, 'file', 'unplayed/01.flac',
+                     SELECT ?1, ?2, source_id, 'file', 'unplayed/01.flac',
                             1000, ?3, ?4
                      FROM source_item WHERE id = ?5",
                     (si_unplayed, si_pid.as_bytes(), rec2, rev, si2),
@@ -3013,7 +3013,7 @@ fn seed_track_items(
                     );
                     conn.execute(
                         "INSERT INTO source_item
-                           (id, public_uuid, source_instance_id, item_kind, provider_key,
+                           (id, public_uuid, source_id, item_kind, provider_key,
                             size_bytes, mtime_ms, first_seen_at_ms, rev)
                          VALUES (?1, ?2, ?3, 'file', ?4, 1024, ?5, ?5, ?6)",
                         (si_id, si_pid.as_bytes(), src_instance, &path, item.ts, rev),

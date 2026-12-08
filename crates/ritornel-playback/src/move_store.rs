@@ -1,6 +1,6 @@
 //! Durable move intent and the source releases still owed by the hub.
 
-use ritornel_contract::{HandoffResult, Id, PlaybackMoveParams, Receipt};
+use ritornel_contract::{HandoffId, HandoffResult, Id, PlaybackMoveParams, Receipt};
 use ritornel_store::Command;
 use ritornel_store::jobs::{receipt, record_receipt};
 use rusqlite::OptionalExtension;
@@ -8,11 +8,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, ServerStore};
 
-/// A load that may have reached the destination and whose source still needs release.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+/// A load that may have reached the destination and whose source still
+/// needs release, as its journal row in `server_setting` keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PendingMove {
     pub movement: PlaybackMoveParams,
-    pub attempt: Id,
+    /// The handoff this attempt loads the destination with, by which the
+    /// destination answers whether it loaded: a new one for each attempt.
+    pub handoff_id: HandoffId,
     /// When the load attempt was journaled, as Unix milliseconds.
     pub created_at_ms: i64,
 }
@@ -117,7 +121,7 @@ pub fn forget_move(server: &ServerStore, pending: PendingMove) -> Result<(), Err
             return Ok(());
         };
         let stored: PendingMove = serde_json::from_str(&raw)?;
-        if stored.attempt == pending.attempt {
+        if stored.handoff_id == pending.handoff_id {
             tx.execute("DELETE FROM server_setting WHERE key = ?1", [&key])?;
         }
         Ok(())
@@ -290,7 +294,7 @@ mod tests {
         };
         let pending = PendingMove {
             movement,
-            attempt: id(10),
+            handoff_id: id(10).into(),
             created_at_ms: T0,
         };
         begin_move(&store, command(1, "move")).unwrap();
@@ -362,7 +366,7 @@ mod tests {
         };
         let pending = PendingMove {
             movement,
-            attempt: id(10),
+            handoff_id: id(10).into(),
             created_at_ms: T0,
         };
         let key = format!("move.{}", id(1));
@@ -403,8 +407,8 @@ mod tests {
                 "to": "player_15151515151515151515151515151515",
                 "entryId": "queueentry_16161616161616161616161616161616"
             },
-            "attempt": "0a0a0a0a-0a0a-0a0a-0a0a-0a0a0a0a0a0a",
-            "created_at_ms": 1763000000000_i64
+            "handoffId": "handoff_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            "createdAtMs": 1763000000000_i64
         });
         let store = store(&Arc::new(FixedClock::at(T0)));
         let pending: PendingMove = serde_json::from_value(fixture.clone()).unwrap();
@@ -440,7 +444,7 @@ mod tests {
                 to: id(21).into(),
                 entry_id: id(22).into(),
             },
-            attempt: id(10),
+            handoff_id: id(10).into(),
             created_at_ms: T0,
         };
         expect_load(&store, pending).unwrap();
@@ -456,7 +460,7 @@ mod tests {
         let moves = pending_moves(&store).unwrap();
         assert_eq!(moves.len(), 1, "the row that does not read is skipped");
         assert_eq!(Id::from(moves[0].movement.command_id), id(1));
-        assert_eq!((moves[0].attempt, moves[0].created_at_ms), (id(10), T0));
+        assert_eq!(moves[0], pending);
     }
 
     #[test]

@@ -199,7 +199,7 @@ fn ensure_endpoint(write: &Write<'_>, target: &mut Target) -> Result<i64, Error>
 fn held(connection: &Connection, endpoint: i64, log: &str) -> Result<(i64, Vec<u8>), Error> {
     let newest: Option<i64> = connection.query_row(
         "SELECT max(generation) FROM device_read
-         WHERE endpoint_id = ?1 AND kind = 'log' AND log_name = ?2",
+         WHERE endpoint_id = ?1 AND kind = 'device_log' AND log_name = ?2",
         (endpoint, log),
         |row| row.get(0),
     )?;
@@ -220,7 +220,7 @@ fn generation_bytes(
 ) -> Result<Vec<u8>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT bytes FROM device_read
-         WHERE endpoint_id = ?1 AND kind = 'log' AND log_name = ?2 AND generation = ?3
+         WHERE endpoint_id = ?1 AND kind = 'device_log' AND log_name = ?2 AND generation = ?3
            AND bytes IS NOT NULL
          ORDER BY byte_offset",
     )?;
@@ -237,7 +237,7 @@ fn generation_bytes(
 fn generations(connection: &Connection, endpoint: i64) -> Result<Vec<(String, i64)>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT log_name, generation FROM device_read
-         WHERE endpoint_id = ?1 AND kind = 'log'
+         WHERE endpoint_id = ?1 AND kind = 'device_log'
          GROUP BY log_name, generation ORDER BY min(id)",
     )?;
     let rows = statement.query_map([endpoint], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -504,7 +504,8 @@ fn held_before(connection: &Connection, target: &Target) -> Result<Before, Error
     let read_ms = connection.query_row(
         "SELECT max(at) FROM (
            SELECT last_read_at_ms AS at FROM device WHERE id = ?1
-           UNION ALL SELECT read_at_ms FROM device_read WHERE endpoint_id = ?2 AND kind = 'log')",
+           UNION ALL
+           SELECT read_at_ms FROM device_read WHERE endpoint_id = ?2 AND kind = 'device_log')",
         (target.row, target.endpoint),
         |row| row.get(0),
     )?;
@@ -665,8 +666,8 @@ impl ToIngest {
             "INSERT INTO device_read
                (kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
                 file_hash, file_bytes, byte_offset, bytes, read_at_ms, host_server_id,
-                device_clock_ms, host_clock_ms, host_zone, rev)
-             VALUES ('log', ?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                device_clock_at_ms, host_clock_at_ms, host_zone, rev)
+             VALUES ('device_log', ?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             rusqlite::params![
                 endpoint,
                 group_uuid.as_bytes(),
@@ -703,7 +704,7 @@ impl ToIngest {
         Ok(())
     }
 
-    /// Stores one ordinary raw-byte baseline `device_read` (`kind = 'log'`)
+    /// Stores one ordinary raw-byte baseline `device_read` (`kind = 'device_log'`)
     /// with zero observations, regardless of `read_plays`, so pre-existing log
     /// bytes (including an unterminated trailing line) cannot leak into a new
     /// storage epoch as plays.
@@ -816,14 +817,14 @@ impl ToIngest {
     ) -> Result<i64, Error> {
         let connection = write.connection();
         let record = crate::history_store::LineRecord {
-            log: stored.log.to_owned(),
+            log_name: stored.log.to_owned(),
             generation: stored.generation,
-            offset: sql_int(line.offset),
+            byte_offset: sql_int(line.offset),
             line: line.text.clone(),
             order: sql_int(stored.order),
-            ended_at: line.ended_wall_s,
+            device_ended_at_s: line.ended_wall_s,
             position_ms: line.position_ms,
-            track_length_ms: line.length_ms,
+            track_duration_ms: line.length_ms,
             path: line.path.clone(),
             possible_repeat: stored.possible_repeat,
         };
@@ -914,14 +915,14 @@ fn sql_int(number: u64) -> i64 {
 const PLAYS: &str = "FROM device t
     JOIN history_observation o
       ON o.endpoint_id = t.endpoint_id AND o.kind IN ('device_log', 'device_counter')
-    LEFT JOIN device_read r ON r.id = o.device_read_id AND r.kind = 'log'
+    LEFT JOIN device_read r ON r.id = o.device_read_id AND r.kind = 'device_log'
     LEFT JOIN device_object held ON held.id = o.device_object_id
     LEFT JOIN play_event_observation peo ON peo.observation_id = o.id
     LEFT JOIN play_event pe ON pe.id = peo.play_event_id
     LEFT JOIN play_event_observation ppeo
       ON ppeo.play_event_id = pe.id AND ppeo.role = 'primary'
     LEFT JOIN history_observation po ON po.id = ppeo.observation_id
-    LEFT JOIN device_read pr ON pr.id = po.device_read_id AND pr.kind = 'log'
+    LEFT JOIN device_read pr ON pr.id = po.device_read_id AND pr.kind = 'device_log'
     LEFT JOIN device pt
       ON pt.endpoint_id = po.endpoint_id AND pt.setup <> 'forgotten'
     LEFT JOIN entity_successor s_heard
@@ -965,8 +966,8 @@ struct Sent {
 const SENT: &str = concat!(
     "o.device_object_id IS NOT NULL AND pe.recording_id IS NOT NULL,
     CASE WHEN pe.clock_basis = 'device_wall' THEN pe.event_at_ms END,
-    CASE WHEN pe.id IS NOT NULL THEN pr.device_clock_ms ELSE r.device_clock_ms END,
-    CASE WHEN pe.id IS NOT NULL THEN pr.host_clock_ms ELSE r.host_clock_ms END,
+    CASE WHEN pe.id IS NOT NULL THEN pr.device_clock_at_ms ELSE r.device_clock_at_ms END,
+    CASE WHEN pe.id IS NOT NULL THEN pr.host_clock_at_ms ELSE r.host_clock_at_ms END,
     CASE WHEN pe.id IS NOT NULL
          THEN coalesce(pr.host_zone, po.host_zone)
          ELSE coalesce(r.host_zone, o.host_zone) END,
@@ -1009,7 +1010,7 @@ fn sent(row: &rusqlite::Row<'_>, at: usize, periods: &[TimeZonePeriod]) -> rusql
         (line.possible_repeat, line.path, None)
     } else {
         let counter: crate::history_store::CounterRecord = record_of(row, at + 11)?;
-        let bounds = (counter.not_before_ms, counter.not_after_ms);
+        let bounds = (counter.not_before_at_ms, counter.not_after_at_ms);
         (false, counter.object_key, Some(bounds))
     };
     Ok(Sent {

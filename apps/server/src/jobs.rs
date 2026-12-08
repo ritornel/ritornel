@@ -325,7 +325,7 @@ fn scan_with(
         None => return,
     };
     match cancel.stopped() {
-        Some(JobStop::Cancelled) => return finish(JobState::Cancelled, None),
+        Some(JobStop::Cancelled) => return finish(JobState::Canceled, None),
         Some(JobStop::Shutdown) => return,
         None => {}
     }
@@ -340,7 +340,7 @@ fn scan_with(
     let mut saved = Instant::now();
     loop {
         match cancel.stopped() {
-            Some(JobStop::Cancelled) => return finish(JobState::Cancelled, None),
+            Some(JobStop::Cancelled) => return finish(JobState::Canceled, None),
             Some(JobStop::Shutdown) => {
                 // The job stays claimed by this run, and the next run takes it
                 // back from what it has committed.
@@ -365,13 +365,13 @@ fn scan_with(
             Ok(true) => {}
             Ok(false) => {
                 if cancel.stopped() == Some(JobStop::Cancelled) {
-                    finish(JobState::Cancelled, None);
+                    finish(JobState::Canceled, None);
                 }
                 return;
             }
             Err(failed) => {
                 return match cancel.stopped() {
-                    Some(JobStop::Cancelled) => finish(JobState::Cancelled, None),
+                    Some(JobStop::Cancelled) => finish(JobState::Canceled, None),
                     Some(JobStop::Shutdown) => {}
                     None => finish(JobState::Failed, Some(failed.to_string())),
                 };
@@ -388,7 +388,7 @@ fn scan_with(
         let (finished, job) = match step {
             Some(Ok(step)) => step,
             Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
-                return finish(JobState::Cancelled, None);
+                return finish(JobState::Canceled, None);
             }
             Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => return,
             // A crash test asked for the server to die here, between a
@@ -403,7 +403,7 @@ fn scan_with(
         saved = Instant::now();
         if job.cancel_requested || cancel.stopped() == Some(JobStop::Cancelled) {
             // Committed steps stay.
-            return finish(JobState::Cancelled, None);
+            return finish(JobState::Canceled, None);
         }
         if finished.is_some() {
             return finish(JobState::Succeeded, None);
@@ -540,13 +540,13 @@ mod tests {
                         "jobs.cancel",
                         json!({ "commandId": CommandId::from(id(4)), "jobId": job_id }),
                     );
-                    assert_eq!(cancelled["job"]["state"], "cancelling");
+                    assert_eq!(cancelled["job"]["state"], "canceling");
                 }
             },
         );
         assert!(cancelled_once);
         let ended = call(&core, &session, "jobs.get", json!({ "jobId": job_id }));
-        assert_eq!(ended["job"]["state"], "cancelled");
+        assert_eq!(ended["job"]["state"], "canceled");
         // Neither the walk (read-only) nor the cancelled recording batch bumped the revision.
         assert_eq!(
             core.with_library(|_, library| library.meta().unwrap().revision)
@@ -567,7 +567,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(stored.state, JobState::Cancelled);
+        assert_eq!(stored.state, JobState::Canceled);
     }
 
     #[test]

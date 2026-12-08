@@ -561,7 +561,7 @@ impl Catalog {
                  JOIN revision_image rp ON rp.image_id = p.id
                  JOIN source_item_revision sr ON sr.id = rp.revision_id
                  JOIN source_item si ON si.current_revision_id = sr.id AND si.id = sr.source_item_id
-                 JOIN source src ON src.id = si.source_instance_id
+                 JOIN source src ON src.id = si.source_id
                  JOIN source lr ON lr.id = src.root_id
                  WHERE p.public_uuid = ?1
                    AND si.retired_at_ms IS NULL

@@ -234,7 +234,7 @@ export type MethodMap = {
   "transcode.run": { params: TranscodeRunParams; result: JobStarted };
   "jobs.list": { params: NoParams; result: JobsList };
   "jobs.get": { params: JobGetParams; result: JobDetail };
-  "jobs.cancel": { params: JobCancelParams; result: JobCancelled };
+  "jobs.cancel": { params: JobCancelParams; result: JobCanceled };
   "library.stats": { params: NoParams; result: LibraryStats };
   "ops.identityReview": { params: NoParams; result: ReviewList };
   "artists.list": { params: ListParams; result: Page<ArtistRow> };
@@ -5499,7 +5499,8 @@ export type InspectedObservation = {
    */
   endpointKind: string,
   /**
-   * Observation kind (`listen`, `import`, `device_log`, `correction`).
+   * Observation kind (`listen`, `import`, `stream_import`, `device_log`, `device_counter`,
+   * `adjustment`).
    */
   kind: string,
   /**
@@ -5823,7 +5824,7 @@ export type JobCancelParams = {
  * The result of `jobs.cancel`: the receipt, and the job as it then is.
  * Cancel is a request: a running job stops after the step in flight.
  */
-export type JobCancelled = {
+export type JobCanceled = {
   /**
    * The job.
    */
@@ -5933,7 +5934,7 @@ export type JobStarted = {
 /**
  * Where a job is in its life.
  */
-export type JobState = "queued" | "running" | "cancelling" | "succeeded" | "failed" | "cancelled";
+export type JobState = "queued" | "running" | "canceling" | "succeeded" | "failed" | "canceled";
 
 /**
  * What a job works on, and so what its events invalidate.
@@ -10808,7 +10809,7 @@ export type SyncActionError = {
 /**
  * Why an action failed or was skipped during a run.
  */
-export type SyncActionErrorCode = "undecided" | "blocked" | "skip_retags" | "no_space" | "path_taken" | "changed_on_device" | "master_gone" | "master_unavailable" | "no_encoder" | "cover_unavailable" | "prepare_failed" | "read_failed" | "write_failed" | "digest_mismatch" | "stopped" | "cut_off" | "not_authorised" | "no_track" | "epoch_ended";
+export type SyncActionErrorCode = "undecided" | "blocked" | "skip_retags" | "no_space" | "path_taken" | "changed_on_device" | "master_gone" | "master_unavailable" | "no_encoder" | "cover_unavailable" | "prepare_failed" | "read_failed" | "write_failed" | "digest_mismatch" | "stopped" | "cut_off" | "not_authorized" | "no_track" | "epoch_ended";
 
 /**
  * What an action does.
@@ -11110,7 +11111,7 @@ export type SyncRunError = {
 /**
  * Why a run failed, was cut off, or did not start.
  */
-export type SyncRunErrorCode = "cut_off" | "plan_stale" | "log_too_long" | "begin_again" | "does_not_fit" | "bad_rule" | "replay_gain_unread" | "never_read" | "forgotten" | "read_failed" | "device" | "not_authorised" | "write_failed" | "engine";
+export type SyncRunErrorCode = "cut_off" | "plan_stale" | "log_too_long" | "begin_again" | "does_not_fit" | "bad_rule" | "replay_gain_unread" | "never_read" | "forgotten" | "read_failed" | "device" | "not_authorized" | "write_failed" | "engine";
 
 /**
  * Whether a run goes on.

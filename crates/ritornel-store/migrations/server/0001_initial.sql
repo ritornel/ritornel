@@ -145,7 +145,7 @@ CREATE TABLE job (
   target_uuid            BLOB CHECK (target_uuid IS NULL OR length(target_uuid) = 16),
   params_json            TEXT NOT NULL,
   state                  TEXT NOT NULL DEFAULT 'queued'
-                         CHECK (state IN ('queued', 'running', 'cancelling', 'succeeded', 'failed', 'cancelled')),
+                         CHECK (state IN ('queued', 'running', 'canceling', 'succeeded', 'failed', 'canceled')),
   claimed_boot_uuid      BLOB CHECK (claimed_boot_uuid IS NULL OR length(claimed_boot_uuid) = 16),
   heartbeat_at_ms        INTEGER,
   step                   INTEGER NOT NULL DEFAULT 0,
@@ -166,7 +166,7 @@ CREATE TABLE job (
 
 CREATE UNIQUE INDEX job_active_dedupe
   ON job (kind, dedupe_key)
-  WHERE dedupe_key IS NOT NULL AND state IN ('queued', 'running', 'cancelling');
+  WHERE dedupe_key IS NOT NULL AND state IN ('queued', 'running', 'canceling');
 
 CREATE INDEX job_state_id ON job (state, id);
 
@@ -184,14 +184,14 @@ CREATE INDEX job_item_job ON job_item (job_id);
 -- 11. Unified open listen staging and closed-listen delivery outbox.
 CREATE TABLE observation_outbox (
   id                       INTEGER PRIMARY KEY,
-  listen_uuid              BLOB NOT NULL UNIQUE CHECK (length(listen_uuid) = 16),
+  observation_uuid         BLOB NOT NULL UNIQUE CHECK (length(observation_uuid) = 16),
   queue_entry_uuid         BLOB CHECK (queue_entry_uuid IS NULL OR length(queue_entry_uuid) = 16),
   listener_uuid            BLOB NOT NULL CHECK (length(listener_uuid) = 16),
   actor_session_id         INTEGER REFERENCES session(id),
   played_on_server_uuid    BLOB NOT NULL CHECK (length(played_on_server_uuid) = 16),
   player_uuid              BLOB NOT NULL CHECK (length(player_uuid) = 16),
-  appearance_uuid          BLOB NOT NULL CHECK (length(appearance_uuid) = 16),
-  asset_uuid               BLOB NOT NULL CHECK (length(asset_uuid) = 16),
+  track_uuid               BLOB NOT NULL CHECK (length(track_uuid) = 16),
+  audio_asset_uuid         BLOB NOT NULL CHECK (length(audio_asset_uuid) = 16),
   copy_kind                TEXT NOT NULL
                            CHECK (copy_kind IN ('master', 'derived', 'stream_master', 'stream_transcode')),
   output_name              TEXT,
@@ -209,19 +209,19 @@ CREATE TABLE observation_outbox (
     )
   ),
   source_item_uuid         BLOB NOT NULL CHECK (length(source_item_uuid) = 16),
-  source_revision_no       INTEGER NOT NULL CHECK (source_revision_no > 0),
+  source_revision_number   INTEGER NOT NULL CHECK (source_revision_number > 0),
   started_at_ms            INTEGER NOT NULL,
   zone_name                TEXT,
   started_mono_ms          INTEGER NOT NULL,
   boot_uuid                BLOB NOT NULL CHECK (length(boot_uuid) = 16),
   start_reason             TEXT NOT NULL
                            CHECK (start_reason IN ('user_pick', 'auto_advance', 'repeat', 'resume')),
-  continues_listen_uuid    BLOB CHECK (
-    continues_listen_uuid IS NULL OR length(continues_listen_uuid) = 16
+  continues_observation_uuid BLOB CHECK (
+    continues_observation_uuid IS NULL OR length(continues_observation_uuid) = 16
   ),
   start_position_ms        INTEGER NOT NULL CHECK (start_position_ms >= 0),
   track_duration_ms        INTEGER NOT NULL CHECK (track_duration_ms >= 0),
-  ms_played                INTEGER NOT NULL DEFAULT 0 CHECK (ms_played >= 0),
+  played_ms                INTEGER NOT NULL DEFAULT 0 CHECK (played_ms >= 0),
   heard_ranges_json        TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(heard_ranges_json)),
   heard_ranges_approximate INTEGER NOT NULL DEFAULT 0 CHECK (heard_ranges_approximate IN (0, 1)),
   max_position_ms          INTEGER NOT NULL DEFAULT 0 CHECK (max_position_ms >= 0),
@@ -267,7 +267,7 @@ CREATE TABLE queue_entry (
   id                  INTEGER PRIMARY KEY,
   player_uuid         BLOB NOT NULL CHECK (length(player_uuid) = 16),
   public_uuid         BLOB NOT NULL CHECK (length(public_uuid) = 16),
-  appearance_uuid     BLOB NOT NULL CHECK (length(appearance_uuid) = 16),
+  track_uuid          BLOB NOT NULL CHECK (length(track_uuid) = 16),
   position            INTEGER NOT NULL,
   shuffle_position    INTEGER,
   context_kind        TEXT NOT NULL
@@ -290,7 +290,7 @@ CREATE TABLE playback_session (
   state_revision     INTEGER NOT NULL DEFAULT 0,
   current_entry_id   INTEGER,
   position_ms        INTEGER NOT NULL DEFAULT 0,
-  resume_listen_uuid BLOB CHECK (resume_listen_uuid IS NULL OR length(resume_listen_uuid) = 16),
+  resume_observation_uuid BLOB CHECK (resume_observation_uuid IS NULL OR length(resume_observation_uuid) = 16),
   volume             REAL NOT NULL DEFAULT 1.0 CHECK (volume BETWEEN 0 AND 1),
   muted              INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
   shuffle            INTEGER NOT NULL DEFAULT 0 CHECK (shuffle IN (0, 1)),

@@ -108,7 +108,7 @@ fn stopping_a_mounted_inventory_interrupts_its_first_page() {
     ));
     assert!(matches!(
         session.inventory(&scope, Some(0), &|| false),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
     assert_eq!(inventory(&mut session, INVENTORY).len(), 10);
 }
@@ -205,7 +205,7 @@ fn a_file_is_written_whole_seen_again_and_deleted_as_it_was() {
 #[test]
 fn a_write_stands_on_this_sessions_inventory_and_the_markers_root_and_epoch() {
     let dir = scratch();
-    let refused = |done: Result<Object>| matches!(done, Err(DeviceError::NotAuthorised));
+    let refused = |done: Result<Object>| matches!(done, Err(DeviceError::NotAuthorized));
     let mut session = session(dir.path());
     let text = marker().to_text();
     // No inventory yet, not even for the marker.
@@ -576,7 +576,7 @@ fn a_marker_is_removed_with_its_folder_only_by_its_own_root_and_epoch() {
         },
     ] {
         let done = session.remove_marker(&authority, Marker::Root);
-        assert!(matches!(done, Err(DeviceError::NotAuthorised)));
+        assert!(matches!(done, Err(DeviceError::NotAuthorized)));
         assert!(session.read_marker(Marker::Root).unwrap().is_some());
     }
     session.remove_marker(&ALLOWED, Marker::Root).unwrap();
@@ -834,7 +834,7 @@ fn without_a_music_root_a_sidecar_goes_beside_every_folder_above_a_file_written(
     let own = [keyed(".ritornel/tmp/1.part")];
     assert!(matches!(
         session.clear_sidecars(&ALLOWED, &own),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
 }
 

@@ -27,7 +27,7 @@ impl Core {
 
     pub(crate) fn run_transcode(&self, job: ritornel_engine::Job, _shutdown: &AtomicBool) {
         let (state, error) = match job.state {
-            ritornel_engine::JobState::Cancelling => (ritornel_engine::JobState::Cancelled, None),
+            ritornel_engine::JobState::Canceling => (ritornel_engine::JobState::Canceled, None),
             _ => (
                 ritornel_engine::JobState::Failed,
                 Some(DISABLED_TRANSCODE_REASON.to_owned()),

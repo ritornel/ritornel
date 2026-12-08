@@ -42,8 +42,8 @@ pub fn reads_as_disc_reply(disc_id: &str, status: u16, body: &str) -> bool {
 /// Which catalogue was asked what kind of question, with what inclusions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Asked<'a> {
-    /// The catalogue's name: `musicbrainz`.
-    pub catalogue: &'a str,
+    /// The catalog's name: `musicbrainz`.
+    pub catalog: &'a str,
     /// The kind of question: `disc`.
     pub kind: &'a str,
     /// What it asked to be included.
@@ -53,7 +53,7 @@ pub struct Asked<'a> {
 /// The same, owned, for a closure that outlives the call.
 #[derive(Debug, Clone)]
 struct AskedOwned {
-    catalogue: String,
+    catalog: String,
     kind: String,
     includes: String,
 }
@@ -61,7 +61,7 @@ struct AskedOwned {
 impl AskedOwned {
     fn of(asked: Asked<'_>) -> Self {
         Self {
-            catalogue: asked.catalogue.to_owned(),
+            catalog: asked.catalog.to_owned(),
             kind: asked.kind.to_owned(),
             includes: asked.includes.to_owned(),
         }
@@ -69,7 +69,7 @@ impl AskedOwned {
 
     fn borrow(&self) -> Asked<'_> {
         Asked {
-            catalogue: &self.catalogue,
+            catalog: &self.catalog,
             kind: &self.kind,
             includes: &self.includes,
         }
@@ -97,10 +97,10 @@ fn current(
     Ok(connection
         .prepare_cached(
             "SELECT id, status, body_hash FROM lookup_response
-             WHERE catalogue = ?1 AND request_kind = ?2 AND request_key = ?3 AND includes = ?4
+             WHERE catalog = ?1 AND request_kind = ?2 AND request_key = ?3 AND includes = ?4
              ORDER BY id DESC LIMIT 1",
         )?
-        .query_row((asked.catalogue, asked.kind, key, asked.includes), |row| {
+        .query_row((asked.catalog, asked.kind, key, asked.includes), |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .optional()?)
@@ -293,7 +293,7 @@ impl Catalog {
                     .optional()?;
                 let release = release.ok_or(Error::NotFound("no such release"))?;
                 let mut statement = connection.prepare(
-                    "SELECT DISTINCT si.source_instance_id, si.provider_key
+                    "SELECT DISTINCT si.source_id, si.provider_key
                      FROM track ta
                      LEFT JOIN entity_successor srel ON srel.entity_id = ta.release_id
                      JOIN placement a ON a.track_id = ta.id
@@ -395,12 +395,12 @@ impl Catalog {
                 connection
                     .prepare_cached(
                         "INSERT INTO lookup_response
-                           (catalogue, request_kind, request_key, includes, status, body_zstd,
+                           (catalog, request_kind, request_key, includes, status, body_zstd,
                             body_hash, received_at_ms, rev)
                          VALUES (?1, ?2, ?3, ?4, ?5, zstd_compress(?6), ?7, ?8, ?9)",
                     )?
                     .execute((
-                        asked.catalogue,
+                        asked.catalog,
                         asked.kind,
                         &reply.key,
                         asked.includes,

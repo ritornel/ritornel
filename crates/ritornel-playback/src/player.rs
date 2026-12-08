@@ -1272,7 +1272,7 @@ impl Player {
                 OutputMode::Shared => CopyKind::Master,
                 OutputMode::Direct => CopyKind::StreamMaster,
             },
-            device_kind: self.setup.device.map(|(kind, _)| kind),
+            hardware_kind: self.setup.device.map(|(kind, _)| kind),
             via: self.setup.device.map(|(_, via)| via),
             output_name: None,
             platform: self.setup.platform,
@@ -1287,7 +1287,7 @@ impl Player {
             start_position_ms: 0,
             track_duration_ms: copy.duration_ms,
             context_kind: entry.context_kind,
-            context_ref: entry.context_ref,
+            context_uuid: entry.context_uuid,
             shuffle: self.queue.shuffled(),
             library: None,
         })

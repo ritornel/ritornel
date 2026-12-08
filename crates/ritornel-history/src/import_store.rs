@@ -70,7 +70,7 @@ struct Rows {
 fn rows_of(connection: &Connection, account: Id) -> Result<Rows, Error> {
     connection
         .query_row(
-            "SELECT endpoint_id, source_instance_id, listener_id FROM service_account
+            "SELECT endpoint_id, source_id, listener_id FROM service_account
              WHERE public_uuid = ?1",
             [account.as_bytes()],
             |row| {
@@ -110,7 +110,7 @@ fn subject(
     let key = provider_key(artist, album, title);
     let found: Option<i64> = connection
         .prepare_cached(
-            "SELECT id FROM source_item WHERE source_instance_id = ?1 AND item_kind = ?2
+            "SELECT id FROM source_item WHERE source_id = ?1 AND item_kind = ?2
                AND provider_key = ?3 AND retired_at_ms IS NULL",
         )?
         .query_row((instance, SUBJECT, &key), |row| row.get(0))
@@ -121,7 +121,7 @@ fn subject(
     connection
         .prepare_cached(
             "INSERT INTO source_item
-               (public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+               (public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?
         .execute((
@@ -397,7 +397,7 @@ fn changes(connection: &Connection, scope: Scope) -> Result<Vec<Change>, Error> 
     };
     let instances: Vec<i64> = match scope {
         Scope::Library => connection
-            .prepare("SELECT source_instance_id FROM service_account ORDER BY id")?
+            .prepare("SELECT source_id FROM service_account ORDER BY id")?
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()?,
         Scope::Spotify => Vec::new(),
@@ -914,9 +914,9 @@ pub(crate) fn ingest_imports(
             artist: track.artist.clone(),
             album: track.album.clone(),
             title: track.title.clone(),
-            artist_mbid: record.ids.artist_mbid.clone(),
-            album_mbid: record.ids.album_mbid.clone(),
-            track_mbid: record.ids.track_mbid.clone(),
+            mb_artist_id: record.ids.artist_mbid.clone(),
+            mb_release_id: record.ids.album_mbid.clone(),
+            mb_recording_id: record.ids.track_mbid.clone(),
         };
         let obs_id = crate::history_store::obs_uuid(connection, rows.endpoint, &record.source_key)?;
         connection
@@ -1129,7 +1129,7 @@ impl crate::History<'_> {
                 connection.execute(
                     "INSERT INTO service_account
                        (public_uuid, service, account_name, listener_id, endpoint_id,
-                        source_instance_id, created_at_ms, rev)
+                        source_id, created_at_ms, rev)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     rusqlite::params![
                         account.as_bytes(),
@@ -1583,7 +1583,7 @@ fn judged_subjects(
          LEFT JOIN placement a ON a.source_item_id = si.id
          LEFT JOIN entity_successor sr ON sr.entity_id = a.recording_id
          LEFT JOIN entity_successor sta ON sta.entity_id = a.track_id
-         WHERE si.source_instance_id = ?1 AND si.item_kind = ?2 AND si.retired_at_ms IS NULL
+         WHERE si.source_id = ?1 AND si.item_kind = ?2 AND si.retired_at_ms IS NULL
            AND (a.source_item_id IS NULL OR a.by_user = 0)",
     )?;
     let rows = statement.query_map((instance, SUBJECT), |row| {
@@ -1636,7 +1636,7 @@ fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bo
     }
     drop(rows);
     let mut judged = connection.prepare_cached(
-        "SELECT si.source_instance_id,
+        "SELECT si.source_id,
                 CASE WHEN a.recording_id IS NOT NULL
                      THEN coalesce(sr.successor_id, a.recording_id) END,
                 coalesce(sta.successor_id, a.track_id)
@@ -1670,7 +1670,7 @@ fn judged_tracks(connection: &Connection) -> Result<Vec<(i64, Subject, Option<Bo
 /// instance and the binding the matcher gave it, if any.
 fn unnamed_tracks(connection: &Connection) -> Result<Vec<(i64, i64, Option<Bound>)>, Error> {
     let mut statement = connection.prepare(&format!(
-        "SELECT si.source_instance_id, si.id,
+        "SELECT si.source_id, si.id,
                 coalesce(sr.successor_id, a.recording_id),
                 coalesce(sta.successor_id, a.track_id)
            FROM source_item si
@@ -1696,7 +1696,7 @@ fn unnamed_tracks(connection: &Connection) -> Result<Vec<(i64, i64, Option<Bound
 fn unbound_subjects(connection: &Connection, instance: i64) -> Result<Vec<Subject>, Error> {
     let mut statement = connection.prepare(
         "SELECT si.id, si.provider_key FROM source_item si
-         WHERE si.source_instance_id = ?1 AND si.item_kind = ?2 AND si.retired_at_ms IS NULL
+         WHERE si.source_id = ?1 AND si.item_kind = ?2 AND si.retired_at_ms IS NULL
            AND NOT EXISTS (SELECT 1 FROM placement a
                            WHERE a.source_item_id = si.id)",
     )?;
@@ -1759,7 +1759,7 @@ fn report(connection: &Connection, account: Id, limit: usize) -> Result<ImportRe
         let mut statement = connection.prepare(
             "SELECT si.id FROM source_item si JOIN placement a
                ON a.source_item_id = si.id
-             WHERE si.source_instance_id = ?1 AND si.item_kind = ?2",
+             WHERE si.source_id = ?1 AND si.item_kind = ?2",
         )?;
         statement
             .query_map((rows.instance, SUBJECT), |row| row.get(0))?
@@ -2021,7 +2021,7 @@ mod tests {
                        (id, role, public_uuid, server_id, name, kind, created_at_ms, rev)
                      VALUES (1, 'root', randomblob(16), 1, 'lib', 'master', 1, 2);
                      INSERT INTO source_item
-                       (id, public_uuid, source_instance_id, item_kind, provider_key,
+                       (id, public_uuid, source_id, item_kind, provider_key,
                         first_seen_at_ms, current_recording_id, rev)
                      VALUES (10, randomblob(16), 1, 'file', 'a.flac', 1, 104, 2);
                      INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
@@ -2097,7 +2097,7 @@ mod tests {
                      VALUES (108, randomblob(16), 107, 110, 'Paper Kites', 101, 1,
                              'paper kites', 0, 4);
                      INSERT INTO source_item
-                       (id, public_uuid, source_instance_id, item_kind, provider_key,
+                       (id, public_uuid, source_id, item_kind, provider_key,
                         first_seen_at_ms, current_recording_id, rev)
                      VALUES (50, randomblob(16), 1, 'file', 'b.flac', 1, 107, 4);
                      INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)

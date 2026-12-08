@@ -350,7 +350,7 @@ impl Catalog {
                 "SELECT f.name, s.public_uuid,
                         (SELECT count(*) FROM artist_image p WHERE p.folder_id = f.id)
                  FROM source f JOIN server s ON s.id = f.server_id
-                 WHERE f.role = 'pictures' ORDER BY f.id",
+                 WHERE f.role = 'images' ORDER BY f.id",
             )?;
             let folders = statement
                 .query_map([], |row| {
@@ -404,7 +404,7 @@ impl Catalog {
         self.read(move |connection| {
             let mut statement = connection.prepare(
                 "SELECT f.name FROM source f JOIN server s ON s.id = f.server_id
-                 WHERE f.role = 'pictures' AND s.public_uuid = ?1 ORDER BY f.id",
+                 WHERE f.role = 'images' AND s.public_uuid = ?1 ORDER BY f.id",
             )?;
             let rows = statement.query_map([hub.as_bytes()], |row| row.get(0))?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -549,7 +549,7 @@ impl Catalog {
                 .query_row(
                     "SELECT f.id FROM source f
                      JOIN server s ON s.id = f.server_id
-                     WHERE f.role = 'pictures' AND s.public_uuid = ?1 AND f.name = ?2",
+                     WHERE f.role = 'images' AND s.public_uuid = ?1 AND f.name = ?2",
                     (hub.as_bytes(), &name),
                     |row| row.get(0),
                 )
@@ -561,8 +561,8 @@ impl Catalog {
                     connection.query_row(
                         "INSERT INTO source
                            (role, public_uuid, server_id, name, kind, created_at_ms, rev)
-                         VALUES ('pictures', ?1, (SELECT id FROM server WHERE public_uuid = ?2),
-                                 ?3, 'pictures', ?4, ?5) RETURNING id",
+                         VALUES ('images', ?1, (SELECT id FROM server WHERE public_uuid = ?2),
+                                 ?3, 'images', ?4, ?5) RETURNING id",
                         (
                             write.new_id()?.as_bytes(),
                             hub.as_bytes(),

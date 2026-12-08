@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  3f2639d06a440b8590352969138ac2293c913ff585e31e4c798afb158b9f83f1
+--   0001_initial  bcf91dd79c5cfa91479e8362dd20a0aa9e5e1eeb651ecba237aa10d948870ed2
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -112,8 +112,9 @@ CREATE TABLE source (
   role              TEXT NOT NULL,
   UNIQUE (role, public_uuid),
   UNIQUE (role, server_id, name),
+  -- 'cache' already says what such a root holds, copies derived from the masters, so it keeps its word.
   CHECK (role = CASE WHEN kind IN ('master', 'cache') THEN 'root'
-                     WHEN kind = 'pictures' THEN 'pictures' ELSE 'items' END),
+                     WHEN kind = 'images' THEN 'images' ELSE 'items' END),
   CHECK ((role = 'items') = (server_id IS NULL)),
   CHECK ((role = 'items' AND kind = 'folder') = (root_id IS NOT NULL)),
   CHECK ((role = 'root' AND kind = 'master') OR (manage_tags = 0 AND manage_layout = 0))
@@ -138,7 +139,7 @@ CREATE INDEX artist_image_image ON artist_image (image_id);
 CREATE TABLE source_item (
   id                    INTEGER PRIMARY KEY,
   public_uuid           BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
-  source_instance_id    INTEGER NOT NULL REFERENCES source(id),   -- for a file, the folder, which names the root
+  source_id    INTEGER NOT NULL REFERENCES source(id),   -- for a file, the folder, which names the root
   item_kind             TEXT NOT NULL,                              -- for example, 'file', 'scrobble_subject' or 'spotify_track'
   provider_key          TEXT NOT NULL,                              -- for a file, the path relative to the root; re-keyed when the file moves
   current_revision_id   INTEGER,                                    -- one of this item's own revisions, by the composite key below
@@ -154,7 +155,7 @@ CREATE TABLE source_item (
 ) STRICT;
 
 CREATE UNIQUE INDEX source_item_live_key
-  ON source_item (source_instance_id, item_kind, provider_key)
+  ON source_item (source_id, item_kind, provider_key)
   WHERE retired_at_ms IS NULL;
 
 CREATE TABLE source_item_revision (
@@ -303,7 +304,7 @@ CREATE TABLE service_account (
   account_name        TEXT NOT NULL,                                          -- as the service spells it; untrusted display text
   listener_id         INTEGER NOT NULL REFERENCES listener(id),               -- whose plays and loves these are
   endpoint_id         INTEGER NOT NULL UNIQUE REFERENCES history_endpoint(id),   -- of kind 'service': the account's plays are its observations
-  source_instance_id  INTEGER NOT NULL UNIQUE REFERENCES source(id),    -- of the service's kind: what a play was of is one of its items
+  source_id  INTEGER NOT NULL UNIQUE REFERENCES source(id),    -- of the service's kind: what a play was of is one of its items
   created_at_ms       INTEGER NOT NULL,
   rev                 INTEGER NOT NULL,
   UNIQUE (service, account_name COLLATE NOCASE)
@@ -314,16 +315,16 @@ CREATE TABLE history_observation (
   public_uuid           BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),
   endpoint_id           INTEGER NOT NULL REFERENCES history_endpoint(id),
   external_key            BLOB NOT NULL,                        -- made by the reporter and never from a clock of ours; a listen's is its 16-byte ID
-  kind                  TEXT NOT NULL CHECK (kind IN ('capture', 'scrobble_import', 'stream_import', 'device_log', 'device_counter', 'correction')),
-  source_item_id        INTEGER REFERENCES source_item(id),   -- the master behind the copy played, or the device file; NULL on a correction
-  listener_id           INTEGER NOT NULL REFERENCES listener(id),   -- as claimed at ingest; on a correction, who made it
+  kind                  TEXT NOT NULL CHECK (kind IN ('capture', 'scrobble_import', 'stream_import', 'device_log', 'device_counter', 'adjustment')),
+  source_item_id        INTEGER REFERENCES source_item(id),   -- the master behind the copy played, or the device file; NULL on an adjustment
+  listener_id           INTEGER NOT NULL REFERENCES listener(id),   -- as claimed at ingest; on an adjustment, who made it
 
   -- Clocks. history.md decision 20.
   captured_at_ms        INTEGER NOT NULL,                     -- the reporter's wall clock when it made or read the record
   received_at_ms        INTEGER NOT NULL,                     -- the hub's clock at ingest
   sent_at_ms            INTEGER,                              -- the sender's wall clock at this send; every send, retries included, is stamped afresh
   sent_mono_ms          INTEGER,                              -- the sender's monotonic clock at this send: one that keeps counting while the machine sleeps
-  sent_boot_id          BLOB CHECK (length(sent_boot_id) = 16),   -- the sender's boot at this send; equal to a listen's own boot ID means its age is exact
+  sent_boot_uuid          BLOB CHECK (length(sent_boot_uuid) = 16),   -- the sender's boot at this send; equal to a listen's own boot ID means its age is exact
   clock_skew_ms         INTEGER,                              -- sender minus hub, measured by the hub at the send
 
   -- Zone and local date, only what the source knew. Frozen. Assumed zones are worked out at derive time. history.md decisions 18 and 19.
@@ -334,8 +335,8 @@ CREATE TABLE history_observation (
   local_hour            INTEGER,
 
   -- What observations are looked up by. Everything else is in the record.
-  played_at_ms          INTEGER,                              -- when the source says it played: a listen's start, an import's time, a log line's end by the device's wall clock; NULL for a counter play or a correction
-  continues_external_key  BLOB CHECK (length(continues_external_key) = 16),   -- a listen's: the earlier listen it resumes
+  played_at_ms          INTEGER,                              -- when the source says it played: a listen's start, an import's time, a log line's end by the device's wall clock; NULL for a counter play or an adjustment
+  continues_observation_uuid  BLOB CHECK (length(continues_observation_uuid) = 16),   -- a listen's: the earlier listen it resumes
   device_read_id        INTEGER REFERENCES device_read(id),   -- a device observation's: the read that brought it in
   device_object_id        INTEGER REFERENCES device_object(id),       -- a device play's: the lifetime that held its file; NULL: matched to none
   device_ended_at_ms    INTEGER,                              -- a log line's: end timestamp by the device's wall clock, where given
@@ -347,23 +348,23 @@ CREATE TABLE history_observation (
   rev                   INTEGER NOT NULL,
   UNIQUE (endpoint_id, external_key),
   CHECK (kind <> 'capture' OR source_item_id IS NOT NULL),
-  CHECK (kind <> 'correction' OR source_item_id IS NULL),
-  CHECK (kind = 'capture' OR continues_external_key IS NULL),
+  CHECK (kind <> 'adjustment' OR source_item_id IS NULL),
+  CHECK (kind = 'capture' OR continues_observation_uuid IS NULL),
   CHECK ((kind IN ('device_log', 'device_counter')) = (device_read_id IS NOT NULL)),
   CHECK (kind = 'device_log' OR (device_ended_at_ms IS NULL AND host_zone IS NULL)),
   CHECK (kind <> 'device_counter' OR device_object_id IS NOT NULL),
   CHECK (kind <> 'device_log' OR device_object_id IS NULL OR source_item_id IS NOT NULL),
   CHECK (kind IN ('device_log', 'device_counter') OR device_object_id IS NULL),
   CHECK (kind NOT IN ('capture', 'scrobble_import', 'stream_import') OR played_at_ms IS NOT NULL),
-  CHECK (kind NOT IN ('device_counter', 'correction') OR played_at_ms IS NULL),
+  CHECK (kind NOT IN ('device_counter', 'adjustment') OR played_at_ms IS NULL),
   CHECK ((zone_basis = 'captured') = (zone_name IS NOT NULL)),
   CHECK (zone_basis <> 'offset_only' OR utc_offset_minutes IS NOT NULL)
 ) STRICT;
 
 CREATE INDEX observation_time ON history_observation (kind, endpoint_id, played_at_ms);
 
-CREATE INDEX observation_continuation ON history_observation (continues_external_key)
-  WHERE continues_external_key IS NOT NULL;
+CREATE INDEX observation_continuation ON history_observation (continues_observation_uuid)
+  WHERE continues_observation_uuid IS NOT NULL;
 
 CREATE INDEX observation_device_object ON history_observation (device_object_id)
   WHERE device_object_id IS NOT NULL;
@@ -391,7 +392,7 @@ CREATE INDEX history_observation_source_item ON history_observation (source_item
 CREATE TRIGGER history_observation_no_update
 BEFORE UPDATE ON history_observation
 BEGIN
-  SELECT RAISE(ABORT, 'history_observation is immutable: record a correction instead');
+  SELECT RAISE(ABORT, 'history_observation is immutable: record an adjustment instead');
 END;
 
 CREATE TRIGGER history_observation_no_delete
@@ -415,7 +416,7 @@ CREATE TABLE history_delivery (
   observation_id      INTEGER NOT NULL REFERENCES history_observation(id),   -- the play's primary observation: a listen
   endpoint_id         INTEGER NOT NULL REFERENCES history_endpoint(id),      -- the destination, a service account's endpoint
   state               TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'accepted', 'ignored', 'refused', 'unknown', 'withdrawn')),   -- 'sending' is written before the request leaves; 'accepted' and 'ignored' are the service's answers, final and apart; 'withdrawn' was never sent, because its play was no longer eligible when its turn came
-  sent_timestamp_s    INTEGER NOT NULL,   -- the time it is sent with, in seconds: what its echo is matched on
+  sent_at_s    INTEGER NOT NULL,   -- the time it is sent with, in seconds: what its echo is matched on
   artist              TEXT NOT NULL,      -- what it is sent as
   title               TEXT NOT NULL,
   album               TEXT,
@@ -439,7 +440,7 @@ CREATE TABLE history_delivery (
 
 CREATE INDEX history_delivery_endpoint_state ON history_delivery (endpoint_id, state);
 
-CREATE INDEX history_delivery_echo ON history_delivery (endpoint_id, sent_timestamp_s);
+CREATE INDEX history_delivery_echo ON history_delivery (endpoint_id, sent_at_s);
 
 CREATE INDEX history_delivery_due ON history_delivery (endpoint_id, next_attempt_at_ms)
   WHERE state = 'pending';
@@ -471,7 +472,7 @@ CREATE TABLE play_event (
   not_after_ms        INTEGER,
 
   evidence_class      TEXT NOT NULL CHECK (evidence_class IN ('observed', 'manual')),
-  ms_played           INTEGER,
+  played_ms           INTEGER,
   track_duration_ms   INTEGER,
   outcome             TEXT NOT NULL CHECK (outcome IN ('listened', 'skipped', 'partial', 'unknown')),
   counts              INTEGER NOT NULL CHECK (counts IN (0, 1)),
@@ -480,7 +481,7 @@ CREATE TABLE play_event (
   grouper_version     INTEGER NOT NULL,
   excluded            INTEGER NOT NULL DEFAULT 0 CHECK (excluded IN (0, 1)),   -- an active 'exclude' targets one of its observations
   context_kind        TEXT CHECK (context_kind IN ('manual', 'album', 'artist', 'playlist', 'query', 'agent')),
-  context_ref         BLOB CHECK (length(context_ref) = 16),
+  context_uuid         BLOB CHECK (length(context_uuid) = 16),
   shuffle             INTEGER CHECK (shuffle IN (0, 1)),
   is_ours             INTEGER NOT NULL CHECK (is_ours IN (0, 1)),
   rev                 INTEGER NOT NULL
@@ -520,26 +521,26 @@ CREATE INDEX play_event_observation_observation ON play_event_observation (obser
 CREATE INDEX play_members ON play_event_observation (play_event_id, role, observation_id);
 
 CREATE TABLE history_adjustment (
-  observation_id      INTEGER PRIMARY KEY REFERENCES history_observation(id),   -- the correction's own observation
+  observation_id      INTEGER PRIMARY KEY REFERENCES history_observation(id),   -- the adjustment's own observation
   verb                TEXT NOT NULL CHECK (verb IN ('exclude', 'set_listener', 'split', 'join', 'set_clock_offset', 'set_recording', 'revoke')),
   set_listener_id     INTEGER REFERENCES listener(id),           -- set_listener: who the plays move to
   target_endpoint_id  INTEGER REFERENCES history_endpoint(id),   -- a target by window: this endpoint's observations in the range. NULL when the targets are listed
-  target_from_ms      INTEGER,                                   -- NULL is open
-  target_to_ms        INTEGER,
+  target_from_at_ms      INTEGER,                                   -- NULL is open
+  target_to_at_ms        INTEGER,
   clock_offset_ms     INTEGER,                                   -- set_clock_offset: added to times dated by that endpoint's wall clock
   recording_id        INTEGER REFERENCES recording(id),          -- set_recording: stored as named; read through entity_successor. NULL means unbound
   track_id       INTEGER,                                   -- set_recording: an optional track on recording_id
   source_item_id      INTEGER REFERENCES source_item(id),        -- set_recording by window: only observations of this source item
   note                TEXT,
-  actor_session_uuid   BLOB CHECK (length(actor_session_uuid) = 16),   -- the client session that made the correction
+  actor_session_uuid   BLOB CHECK (length(actor_session_uuid) = 16),   -- the client session that made the adjustment
   rev                 INTEGER NOT NULL,
   FOREIGN KEY (track_id, recording_id) REFERENCES track (id, recording_id),
   CHECK ((verb = 'set_listener') = (set_listener_id IS NOT NULL)),
   CHECK ((verb = 'set_clock_offset') = (clock_offset_ms IS NOT NULL)),
   CHECK (verb <> 'set_clock_offset' OR target_endpoint_id IS NOT NULL),
   CHECK (verb NOT IN ('split', 'join', 'revoke') OR target_endpoint_id IS NULL),
-  CHECK (target_endpoint_id IS NOT NULL OR (target_from_ms IS NULL AND target_to_ms IS NULL)),
-  CHECK (verb <> 'set_recording' OR target_from_ms IS NULL OR target_to_ms IS NULL OR target_from_ms < target_to_ms),
+  CHECK (target_endpoint_id IS NOT NULL OR (target_from_at_ms IS NULL AND target_to_at_ms IS NULL)),
+  CHECK (verb <> 'set_recording' OR target_from_at_ms IS NULL OR target_to_at_ms IS NULL OR target_from_at_ms < target_to_at_ms),
   CHECK (verb = 'set_recording' OR (recording_id IS NULL AND track_id IS NULL AND source_item_id IS NULL)),
   CHECK (track_id IS NULL OR recording_id IS NOT NULL),
   CHECK (source_item_id IS NULL OR target_endpoint_id IS NOT NULL)
@@ -547,9 +548,9 @@ CREATE TABLE history_adjustment (
 
 CREATE TRIGGER history_adjustment_kind
 BEFORE INSERT ON history_adjustment
-WHEN (SELECT kind FROM history_observation WHERE id = NEW.observation_id) IS NOT 'correction'
+WHEN (SELECT kind FROM history_observation WHERE id = NEW.observation_id) IS NOT 'adjustment'
 BEGIN
-  SELECT RAISE(ABORT, 'history_adjustment holds the detail of a correction and of nothing else');
+  SELECT RAISE(ABORT, 'history_adjustment holds the detail of an adjustment and of nothing else');
 END;
 
 CREATE TRIGGER history_adjustment_no_update
@@ -567,7 +568,7 @@ END;
 CREATE TABLE history_adjustment_target (
   id                     INTEGER PRIMARY KEY,
   adjustment_id          INTEGER NOT NULL REFERENCES history_adjustment(observation_id),
-  target_observation_id  INTEGER NOT NULL REFERENCES history_observation(id),   -- for 'revoke', the correction being undone
+  target_observation_id  INTEGER NOT NULL REFERENCES history_observation(id),   -- for 'revoke', the adjustment being undone
   rev                    INTEGER NOT NULL
 ) STRICT;
 
@@ -578,7 +579,7 @@ CREATE INDEX adjustment_reverse ON history_adjustment_target (target_observation
 CREATE TRIGGER history_adjustment_target_no_update
 BEFORE UPDATE ON history_adjustment_target
 BEGIN
-  SELECT RAISE(ABORT, 'history_adjustment_target is immutable: revoke the correction instead');
+  SELECT RAISE(ABORT, 'history_adjustment_target is immutable: revoke the adjustment instead');
 END;
 
 CREATE TRIGGER history_adjustment_target_no_delete
@@ -648,7 +649,7 @@ CREATE TABLE import_run_stream (
   run_id          INTEGER NOT NULL REFERENCES import_run(id),
   observation_id  INTEGER NOT NULL REFERENCES history_observation(id),   -- every stream the run's archive held, new or stored before
   platform        TEXT CHECK (platform IN ('ios', 'android', 'mac', 'windows', 'linux', 'other')),   -- what the run's reader says it was played on: the operating system only
-  device_kind     TEXT CHECK (device_kind IN ('computer', 'phone', 'tablet', 'watch', 'speaker', 'tv', 'car', 'console', 'group', 'other')),   -- the hardware the sound came out of
+  hardware_kind   TEXT CHECK (hardware_kind IN ('computer', 'phone', 'tablet', 'watch', 'speaker', 'tv', 'car', 'console', 'group', 'other')),   -- the hardware the sound came out of
   via             TEXT CHECK (via IN ('app', 'web', 'cast', 'connect', 'airplay', 'other')),   -- how that device played it
   rev             INTEGER NOT NULL,
   PRIMARY KEY (run_id, observation_id)
@@ -725,7 +726,7 @@ CREATE INDEX play_event_artist_listed ON play_event_artist (listener_id, counted
 
 CREATE TABLE sidecar (
   id                 INTEGER PRIMARY KEY, -- the evidence revision ID
-  source_instance_id INTEGER NOT NULL REFERENCES source(id),
+  source_id INTEGER NOT NULL REFERENCES source(id),
   rel_path           TEXT NOT NULL,
   current            INTEGER NOT NULL CHECK (current IN (0, 1)),
   content_hash       BLOB NOT NULL CHECK (length(content_hash) = 32),
@@ -737,13 +738,13 @@ CREATE TABLE sidecar (
   missing_since_ms   INTEGER,
   first_seen_at_ms   INTEGER NOT NULL,
   rev                INTEGER NOT NULL,
-  UNIQUE (source_instance_id, rel_path, content_hash)
+  UNIQUE (source_id, rel_path, content_hash)
 ) STRICT;
 
-CREATE UNIQUE INDEX sidecar_current_path ON sidecar (source_instance_id, rel_path) WHERE current = 1;
+CREATE UNIQUE INDEX sidecar_current_path ON sidecar (source_id, rel_path) WHERE current = 1;
 
 CREATE TRIGGER sidecar_content_no_update
-BEFORE UPDATE OF id, source_instance_id, rel_path, content_hash, content_zstd,
+BEFORE UPDATE OF id, source_id, rel_path, content_hash, content_zstd,
                  observed_at_ms, content_rev, first_seen_at_ms ON sidecar
 BEGIN
   SELECT RAISE(ABORT, 'sidecar evidence is immutable');
@@ -759,7 +760,7 @@ CREATE TRIGGER sidecar_no_replace
 BEFORE INSERT ON sidecar
 WHEN EXISTS (SELECT 1 FROM sidecar WHERE id = NEW.id)
   OR EXISTS (SELECT 1 FROM sidecar
-             WHERE source_instance_id = NEW.source_instance_id AND rel_path = NEW.rel_path
+             WHERE source_id = NEW.source_id AND rel_path = NEW.rel_path
                AND (content_hash = NEW.content_hash OR first_seen_at_ms <> NEW.first_seen_at_ms
                     OR (current AND NEW.current)))
 BEGIN
@@ -768,7 +769,7 @@ END;
 
 CREATE TABLE lookup_response (
   id                INTEGER PRIMARY KEY,
-  catalogue         TEXT NOT NULL,                  -- 'musicbrainz'
+  catalog         TEXT NOT NULL,                  -- 'musicbrainz'
   request_kind      TEXT NOT NULL,                  -- 'disc'
   request_key       TEXT NOT NULL,                  -- the disc ID
   includes          TEXT NOT NULL,                  -- what the request asked to be included
@@ -780,7 +781,7 @@ CREATE TABLE lookup_response (
 ) STRICT;
 
 CREATE INDEX lookup_response_request
-  ON lookup_response (catalogue, request_kind, request_key, includes, id);
+  ON lookup_response (catalog, request_kind, request_key, includes, id);
 
 CREATE TRIGGER lookup_response_no_update
 BEFORE UPDATE ON lookup_response
@@ -850,7 +851,7 @@ END;
 CREATE TABLE device (
   id                 INTEGER PRIMARY KEY,
   public_uuid        BLOB NOT NULL UNIQUE CHECK (length(public_uuid) = 16),   -- the contract's deviceId
-  kind               TEXT NOT NULL CHECK (length(kind) > 0),
+  kind               TEXT NOT NULL CHECK (kind IN ('portable', 'folder')),
   family             TEXT NOT NULL CHECK (length(family) > 0),              -- 'folder', 'rockbox'
   removable          INTEGER NOT NULL CHECK (removable IN (0, 1)),          -- a player or a folder on a removable volume, not an always-present folder
   name               TEXT NOT NULL CHECK (length(name) > 0),
@@ -887,7 +888,7 @@ CREATE TABLE device (
   forgotten_at_ms    INTEGER,
   rev                INTEGER NOT NULL,
   ejected_at_ms      INTEGER,
-  CHECK (kind <> 'player' OR (removable = 1 AND folder_purpose IS NULL)),
+  CHECK (kind <> 'portable' OR (removable = 1 AND folder_purpose IS NULL)),
   CHECK (removable = 0 OR limit_bytes IS NULL),
   CHECK ((removable = 1) = (on_connect IS NOT NULL)),
   CHECK ((removable = 0) = (on_library_change IS NOT NULL)),
@@ -1071,7 +1072,7 @@ CREATE TABLE sync_action (
   ended_at_ms           INTEGER,
   rev                   INTEGER NOT NULL,
   carry_play_count      INTEGER CHECK (carry_play_count >= 0),
-  carry_rating          INTEGER CHECK (carry_rating BETWEEN 0 AND 65535),
+  carry_raw_device_rating          INTEGER CHECK (carry_raw_device_rating BETWEEN 0 AND 65535),
   FOREIGN KEY (run_id, device_id) REFERENCES sync_run (id, device_id),
   FOREIGN KEY (object_id, device_id) REFERENCES device_object (id, device_id),
   FOREIGN KEY (source_item_id, source_revision_id) REFERENCES source_item_revision (source_item_id, id),
@@ -1097,7 +1098,7 @@ CREATE INDEX sync_action_state ON sync_action (run_id, state, ordinal);
 
 CREATE TABLE device_read (
   id               INTEGER PRIMARY KEY,
-  kind             TEXT NOT NULL CHECK (kind IN ('log', 'counter')),
+  kind             TEXT NOT NULL CHECK (kind IN ('device_log', 'device_counter')),
   endpoint_id      INTEGER NOT NULL REFERENCES history_endpoint(id),
   read_group_uuid  BLOB CHECK (read_group_uuid IS NULL OR length(read_group_uuid) = 16),
   segment_ordinal  INTEGER CHECK (segment_ordinal IS NULL OR segment_ordinal >= 0),
@@ -1109,18 +1110,18 @@ CREATE TABLE device_read (
   bytes            BLOB CHECK (bytes IS NULL OR length(bytes) > 0),
   read_at_ms       INTEGER NOT NULL,                               -- the hub's clock
   host_server_id   INTEGER NOT NULL REFERENCES server(id),
-  device_clock_ms  INTEGER,                                        -- as the device showed it, where it showed one
-  host_clock_ms    INTEGER,                                        -- the host's at that moment
+  device_clock_at_ms  INTEGER,                                        -- as the device showed it, where it showed one
+  host_clock_at_ms    INTEGER,                                        -- the host's at that moment
   host_zone        TEXT CHECK (host_zone IS NULL OR length(host_zone) > 0), -- the host's IANA time zone when read; NULL when unknown
   rev              INTEGER NOT NULL,
-  CHECK ((device_clock_ms IS NULL) = (host_clock_ms IS NULL)),
+  CHECK ((device_clock_at_ms IS NULL) = (host_clock_at_ms IS NULL)),
   CHECK ((byte_offset IS NULL) = (bytes IS NULL)),
-  CHECK (kind = 'log' OR (read_group_uuid IS NULL AND segment_ordinal IS NULL
+  CHECK (kind = 'device_log' OR (read_group_uuid IS NULL AND segment_ordinal IS NULL
                           AND log_name IS NULL AND generation IS NULL
                           AND file_hash IS NULL AND file_bytes IS NULL
-                          AND byte_offset IS NULL AND device_clock_ms IS NULL
+                          AND byte_offset IS NULL AND device_clock_at_ms IS NULL
                           AND host_zone IS NULL)),
-  CHECK (kind = 'counter' OR (read_group_uuid IS NOT NULL AND segment_ordinal IS NOT NULL
+  CHECK (kind = 'device_counter' OR (read_group_uuid IS NOT NULL AND segment_ordinal IS NOT NULL
                               AND log_name IS NOT NULL AND generation IS NOT NULL
                               AND file_hash IS NOT NULL AND file_bytes IS NOT NULL)),
   UNIQUE (read_group_uuid, segment_ordinal),
@@ -1130,7 +1131,7 @@ CREATE TABLE device_read (
 CREATE INDEX device_read_endpoint ON device_read (endpoint_id, read_at_ms);
 
 CREATE INDEX device_read_log ON device_read (endpoint_id, log_name, generation)
-  WHERE kind = 'log';
+  WHERE kind = 'device_log';
 
 CREATE TRIGGER device_endpoint_kind
 BEFORE INSERT ON device
@@ -1208,14 +1209,14 @@ END;
 CREATE TRIGGER device_read_endpoint_kind
 BEFORE INSERT ON device_read
 WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id)
-  IS NOT CASE NEW.kind WHEN 'log' THEN 'device_log' ELSE 'device_counter' END
+  IS NOT NEW.kind
 BEGIN
   SELECT RAISE(ABORT, 'a log read requires a device_log endpoint, and a counter read a device_counter endpoint');
 END;
 
 CREATE TRIGGER device_read_group_consistent
 BEFORE INSERT ON device_read
-WHEN NEW.kind = 'log' AND EXISTS (
+WHEN NEW.kind = 'device_log' AND EXISTS (
   SELECT 1 FROM device_read other
   WHERE other.read_group_uuid = NEW.read_group_uuid
     AND (other.endpoint_id <> NEW.endpoint_id
@@ -1260,7 +1261,7 @@ WHEN (NEW.kind = 'retag' AND NEW.state IN ('issued', 'done') AND (
      OR NEW.source_item_id IS NULL
      OR NEW.projection_key IS NULL
      OR NEW.object_id IS NULL))
-  OR ((NEW.carry_play_count IS NULL) <> (NEW.carry_rating IS NULL))
+  OR ((NEW.carry_play_count IS NULL) <> (NEW.carry_raw_device_rating IS NULL))
   OR (NEW.carry_play_count IS NOT NULL AND NEW.kind NOT IN ('add', 'replace'))
 BEGIN
   SELECT RAISE(ABORT, 'invalid retag or carried-usage columns on sync_action');
@@ -1274,7 +1275,7 @@ WHEN (NEW.kind = 'retag' AND NEW.state IN ('issued', 'done') AND (
      OR NEW.source_item_id IS NULL
      OR NEW.projection_key IS NULL
      OR NEW.object_id IS NULL))
-  OR ((NEW.carry_play_count IS NULL) <> (NEW.carry_rating IS NULL))
+  OR ((NEW.carry_play_count IS NULL) <> (NEW.carry_raw_device_rating IS NULL))
   OR (NEW.carry_play_count IS NOT NULL AND NEW.kind NOT IN ('add', 'replace'))
 BEGIN
   SELECT RAISE(ABORT, 'invalid retag or carried-usage columns on sync_action');
@@ -1287,9 +1288,9 @@ CREATE TABLE device_counter_snapshot (
   device_object_id  INTEGER NOT NULL REFERENCES device_object(id),
   object_key      TEXT NOT NULL CHECK (length(object_key) > 0),
   kind            TEXT NOT NULL CHECK (kind IN ('written', 'read')),
-  at_ms           INTEGER NOT NULL,
-  play_count      INTEGER NOT NULL CHECK (play_count >= 0),
-  rating          INTEGER NOT NULL CHECK (rating BETWEEN 0 AND 65535),
+  taken_at_ms       INTEGER NOT NULL,
+  play_count        INTEGER NOT NULL CHECK (play_count >= 0),
+  raw_device_rating INTEGER NOT NULL CHECK (raw_device_rating BETWEEN 0 AND 65535),
   rev             INTEGER NOT NULL,
   CHECK ((kind = 'read') = (read_id IS NOT NULL))
 ) STRICT;
@@ -1312,7 +1313,7 @@ CREATE TRIGGER device_counter_snapshot_of_its_read
 BEFORE INSERT ON device_counter_snapshot
 WHEN NEW.read_id IS NOT NULL AND NOT EXISTS (
   SELECT 1 FROM device_read r
-  WHERE r.id = NEW.read_id AND r.kind = 'counter' AND r.endpoint_id = NEW.endpoint_id
+  WHERE r.id = NEW.read_id AND r.kind = 'device_counter' AND r.endpoint_id = NEW.endpoint_id
 )
 BEGIN
   SELECT RAISE(ABORT, 'a device counter snapshot must share its read''s endpoint');
@@ -1336,7 +1337,7 @@ BEFORE INSERT ON history_observation
 WHEN NEW.kind IN ('device_log', 'device_counter') AND NOT EXISTS (
   SELECT 1 FROM device_read r
   WHERE r.id = NEW.device_read_id
-    AND r.kind = CASE NEW.kind WHEN 'device_log' THEN 'log' ELSE 'counter' END
+    AND r.kind = NEW.kind
     AND r.endpoint_id = NEW.endpoint_id
 )
 BEGIN

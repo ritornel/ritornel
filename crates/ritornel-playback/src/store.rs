@@ -48,10 +48,10 @@ impl OutboxStatus {
 /// record or why reconstruction failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxListen {
-    /// Integer row ID in `observation_outbox` (present even when `listen_uuid`
+    /// Integer row ID in `observation_outbox` (present even when `observation_uuid`
     /// is malformed on disk).
     pub row_id: i64,
-    /// Decoded listen UUID, or `None` if `listen_uuid` is malformed on disk.
+    /// Decoded listen UUID, or `None` if `observation_uuid` is malformed on disk.
     pub listen_id: Option<Id>,
     pub status: OutboxStatus,
     pub attempts: i64,
@@ -99,7 +99,7 @@ pub(crate) struct Entry {
     /// Why it was queued.
     pub(crate) context_kind: ContextKind,
     /// What it was queued from.
-    pub(crate) context_ref: Option<Id>,
+    pub(crate) context_uuid: Option<Id>,
     /// The session that queued it, by its row in `session`.
     pub(crate) added_by: Option<i64>,
     /// Why it could not be played, once it could not.
@@ -163,7 +163,7 @@ pub(crate) struct Started {
     pub(crate) asset: Id,
     pub(crate) copy_kind: CopyKind,
     /// The hardware the sound comes out of, where the player says.
-    pub(crate) device_kind: Option<CaptureHardwareKind>,
+    pub(crate) hardware_kind: Option<CaptureHardwareKind>,
     /// How that hardware plays it, where the player says.
     pub(crate) via: Option<CapturePlayedVia>,
     /// The output it played through, as the player names it.
@@ -181,7 +181,7 @@ pub(crate) struct Started {
     pub(crate) start_position_ms: i64,
     pub(crate) track_duration_ms: i64,
     pub(crate) context_kind: ContextKind,
-    pub(crate) context_ref: Option<Id>,
+    pub(crate) context_uuid: Option<Id>,
     pub(crate) shuffle: bool,
     /// The library it is marked as heard from, once the player has left it
     /// (`link_store::LISTEN_LIBRARY`), and not yet when it was staged.
@@ -191,7 +191,7 @@ pub(crate) struct Started {
 /// What a listen has heard so far: what each checkpoint saves.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Heard {
-    pub(crate) ms_played: i64,
+    pub(crate) played_ms: i64,
     /// The merged ranges, as JSON: `[[from, to], ...]`.
     pub(crate) ranges_json: String,
     /// Whether neighbours among them were joined to keep under the cap.
@@ -287,7 +287,7 @@ pub(crate) struct Change {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Delivery {
     pub(crate) row: i64,
-    /// `None` when `listen_uuid` is malformed on disk so the delivery loop
+    /// `None` when `observation_uuid` is malformed on disk so the delivery loop
     /// can quarantine the row by integer `row` ID without blocking later rows.
     pub(crate) listen_id: Option<Id>,
     pub(crate) attempts: i64,
@@ -335,7 +335,7 @@ fn unknown_word(row: &Row<'_>, col: usize, word: &str) -> rusqlite::Error {
     ritornel_store::sql_row::unknown_word(col, column, word)
 }
 
-const ENTRY_COLUMNS: &str = "id, public_uuid, appearance_uuid, context_kind, context_uuid,
+const ENTRY_COLUMNS: &str = "id, public_uuid, track_uuid, context_kind, context_uuid,
     added_by_session_id, failed_reason, position, shuffle_position";
 
 fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
@@ -346,7 +346,7 @@ fn entry(row: &Row<'_>) -> rusqlite::Result<Entry> {
         position: row.get(7)?,
         shuffle_position: row.get(8)?,
         context_kind: parsed(row, 3, ContextKind::parse)?,
-        context_ref: optional_id(row, 4)?,
+        context_uuid: optional_id(row, 4)?,
         added_by: row.get(5)?,
         failed_reason: row.get(6)?,
     })
@@ -356,7 +356,7 @@ fn session(connection: &Connection, player: Id) -> Result<Session, Error> {
     Ok(connection
         .query_row(
             "SELECT queue_revision, state_revision, current_entry_id, position_ms,
-                    resume_listen_uuid, listener_uuid, shuffle, repeat, volume, muted
+                    resume_observation_uuid, listener_uuid, shuffle, repeat, volume, muted
              FROM playback_session WHERE player_uuid = ?1",
             [player.as_bytes()],
             |row| {
@@ -388,10 +388,11 @@ fn ensure_session(transaction: &Transaction<'_>, player: Id, now_ms: i64) -> Res
     Ok(())
 }
 
-const STAGED_COLUMNS: &str = "listen_uuid, listener_uuid, actor_session_id, played_on_server_uuid,
-    appearance_uuid, asset_uuid, source_item_uuid, source_revision_no, started_at_ms, zone_name,
-    started_mono_ms, boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
-    track_duration_ms, ms_played, heard_ranges_json, max_position_ms, seek_count, pause_count,
+const STAGED_COLUMNS: &str = "observation_uuid, listener_uuid, actor_session_id,
+    played_on_server_uuid, track_uuid, audio_asset_uuid, source_item_uuid, source_revision_number,
+    started_at_ms, zone_name, started_mono_ms, boot_uuid, start_reason, continues_observation_uuid,
+    start_position_ms, track_duration_ms, played_ms, heard_ranges_json, max_position_ms, seek_count,
+    pause_count,
     context_kind, context_uuid, shuffle, end_position_ms, end_reason, ended_at_ms,
     checkpoint_at_ms, queue_entry_uuid, ended_mono_ms, checkpoint_position_ms, checkpoint_mono_ms,
     heard_ranges_approximate, player_uuid, copy_kind, hardware_kind, via, output_name, platform";
@@ -417,7 +418,7 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
             appearance: id(row, 4)?,
             asset: id(row, 5)?,
             copy_kind: parsed(row, 34, CopyKind::parse)?,
-            device_kind: opt_parsed(row, 35, CaptureHardwareKind::parse)?,
+            hardware_kind: opt_parsed(row, 35, CaptureHardwareKind::parse)?,
             via: opt_parsed(row, 36, CapturePlayedVia::parse)?,
             output_name: row.get(37)?,
             platform: opt_parsed(row, 38, |word| Some(Platform::from(word)))?,
@@ -432,12 +433,12 @@ fn staged(row: &Row<'_>) -> rusqlite::Result<Staged> {
             start_position_ms: row.get(14)?,
             track_duration_ms: row.get(15)?,
             context_kind: parsed(row, 21, ContextKind::parse)?,
-            context_ref: optional_id(row, 22)?,
+            context_uuid: optional_id(row, 22)?,
             shuffle: row.get(23)?,
             library: None,
         },
         heard: Heard {
-            ms_played: row.get(16)?,
+            played_ms: row.get(16)?,
             ranges_json: row.get(17)?,
             ranges_approximate: row.get(32)?,
             max_position_ms: row.get(18)?,
@@ -462,7 +463,7 @@ fn save_place(
     ensure_session(transaction, player, now_ms)?;
     transaction.execute(
         "UPDATE playback_session
-         SET current_entry_id = ?1, position_ms = ?2, resume_listen_uuid = ?3,
+         SET current_entry_id = ?1, position_ms = ?2, resume_observation_uuid = ?3,
              state_revision = state_revision + 1, updated_at_ms = ?4
          WHERE player_uuid = ?5",
         (
@@ -491,7 +492,7 @@ fn insert_entries(
         let rows = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; batch.len()].join(", ");
         let mut insert = transaction.prepare_cached(&format!(
             "INSERT INTO queue_entry
-               (id, public_uuid, appearance_uuid, position, shuffle_position, context_kind,
+               (id, public_uuid, track_uuid, position, shuffle_position, context_kind,
                 context_uuid, added_by_session_id, added_at_ms, player_uuid)
              VALUES {rows}"
         ))?;
@@ -504,7 +505,7 @@ fn insert_entries(
                 entry.position.into(),
                 entry.shuffle_position.into(),
                 entry.context_kind.as_str().to_owned().into(),
-                entry.context_ref.map(|id| id.as_bytes().to_vec()).into(),
+                entry.context_uuid.map(|id| id.as_bytes().to_vec()).into(),
                 entry.added_by.into(),
                 now_ms.into(),
                 player.as_bytes().to_vec().into(),
@@ -525,16 +526,16 @@ fn close(
 ) -> Result<(), Error> {
     let closed = transaction.execute(
         "UPDATE observation_outbox
-         SET ms_played = ?2, heard_ranges_json = ?3, max_position_ms = ?4, seek_count = ?5,
+         SET played_ms = ?2, heard_ranges_json = ?3, max_position_ms = ?4, seek_count = ?5,
              pause_count = ?6, end_position_ms = ?7, end_reason = ?8, ended_at_ms = ?9,
              ended_mono_ms = ?10, checkpoint_at_ms = ?11, checkpoint_position_ms = ?7,
              checkpoint_mono_ms = coalesce(?10, checkpoint_mono_ms),
              heard_ranges_approximate = max(heard_ranges_approximate, ?12),
              next_attempt_at_ms = ?11, queued_at_ms = ?11
-         WHERE listen_uuid = ?1 AND ended_at_ms IS NULL",
+         WHERE observation_uuid = ?1 AND ended_at_ms IS NULL",
         rusqlite::params![
             listen_id.as_bytes(),
-            heard.ms_played,
+            heard.played_ms,
             &heard.ranges_json,
             heard.max_position_ms,
             heard.seek_count,
@@ -566,11 +567,11 @@ fn upsert(
     let written = transaction
         .prepare_cached(
             "INSERT INTO observation_outbox
-               (listen_uuid, listener_uuid, actor_session_id, played_on_server_uuid,
-                appearance_uuid, asset_uuid, copy_kind, source_item_uuid, source_revision_no,
+               (observation_uuid, listener_uuid, actor_session_id, played_on_server_uuid,
+                track_uuid, audio_asset_uuid, copy_kind, source_item_uuid, source_revision_number,
                 started_at_ms, zone_name, started_mono_ms, boot_uuid, start_reason,
-                continues_listen_uuid, start_position_ms, track_duration_ms, context_kind,
-                context_uuid, shuffle, queue_entry_uuid, ms_played, heard_ranges_json,
+                continues_observation_uuid, start_position_ms, track_duration_ms, context_kind,
+                context_uuid, shuffle, queue_entry_uuid, played_ms, heard_ranges_json,
                 heard_ranges_approximate, max_position_ms, seek_count, pause_count,
                 checkpoint_at_ms, checkpoint_position_ms, checkpoint_mono_ms, end_position_ms,
                 end_reason, ended_at_ms, ended_mono_ms, player_uuid, hardware_kind, via,
@@ -578,8 +579,8 @@ fn upsert(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                      ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
                      ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41)
-             ON CONFLICT (listen_uuid) DO UPDATE SET
-               ms_played = excluded.ms_played, heard_ranges_json = excluded.heard_ranges_json,
+             ON CONFLICT (observation_uuid) DO UPDATE SET
+               played_ms = excluded.played_ms, heard_ranges_json = excluded.heard_ranges_json,
                heard_ranges_approximate =
                  max(heard_ranges_approximate, excluded.heard_ranges_approximate),
                max_position_ms = excluded.max_position_ms, seek_count = excluded.seek_count,
@@ -611,10 +612,10 @@ fn upsert(
             started.start_position_ms,
             started.track_duration_ms,
             started.context_kind.as_str(),
-            started.context_ref.as_ref().map(Id::as_bytes),
+            started.context_uuid.as_ref().map(Id::as_bytes),
             started.shuffle,
             started.entry.as_ref().map(Id::as_bytes),
-            heard.ms_played,
+            heard.played_ms,
             &heard.ranges_json,
             heard.ranges_approximate,
             heard.max_position_ms,
@@ -630,7 +631,7 @@ fn upsert(
             ended.map(|ended| ended.ended_at_ms),
             ended.and_then(|ended| ended.ended_mono_ms),
             started.player.as_bytes(),
-            started.device_kind.map(CaptureHardwareKind::as_str),
+            started.hardware_kind.map(CaptureHardwareKind::as_str),
             started.via.map(CapturePlayedVia::as_str),
             started.output_name.as_deref(),
             started.platform.map(Platform::as_str),
@@ -906,10 +907,10 @@ pub(crate) fn save_player_place(
     server.transact(move |transaction, now_ms, _| save_place(transaction, player, place, now_ms))
 }
 
-// Key on listen_uuid rather than observation_outbox.id because SQLite reuses deleted rowids.
+// Key on observation_uuid rather than observation_outbox.id because SQLite reuses deleted rowids.
 fn mark_cleared(tx: &Transaction<'_>, player: Id) -> Result<(), Error> {
     let mut statement = tx.prepare(
-        "SELECT listen_uuid FROM observation_outbox
+        "SELECT observation_uuid FROM observation_outbox
          WHERE player_uuid = ?1 AND ended_at_ms IS NULL",
     )?;
     let open = statement
@@ -946,7 +947,7 @@ pub fn clear_listener(server: &ServerStore, player: Id) -> Result<(), Error> {
     server.transact(move |tx, now_ms, _| {
         tx.execute(
             "UPDATE playback_session SET listener_uuid = NULL, position_ms = 0,
-             resume_listen_uuid = NULL, state_revision = state_revision + 1, updated_at_ms = ?2
+             resume_observation_uuid = NULL, state_revision = state_revision + 1, updated_at_ms = ?2
              WHERE player_uuid = ?1",
             (player.as_bytes(), now_ms),
         )?;
@@ -1011,7 +1012,7 @@ pub(crate) fn staged_resumes(server: &ServerStore) -> Result<Vec<Staged>, Error>
         let mut statement = connection.prepare(&format!(
             "SELECT {STAGED_COLUMNS} FROM observation_outbox
              WHERE ended_at_ms IS NOT NULL
-               AND listen_uuid IN (SELECT resume_listen_uuid FROM playback_session)
+               AND observation_uuid IN (SELECT resume_observation_uuid FROM playback_session)
              ORDER BY id"
         ))?;
         Ok(statement.query_map([], staged)?.collect::<Result<_, _>>()?)
@@ -1021,8 +1022,8 @@ pub(crate) fn staged_resumes(server: &ServerStore) -> Result<Vec<Staged>, Error>
 pub(crate) fn forget_resume(server: &ServerStore, listen_id: Id) -> Result<(), Error> {
     server.transact(move |transaction, now_ms, _| {
         transaction.execute(
-            "UPDATE playback_session SET resume_listen_uuid = NULL, updated_at_ms = ?2
-             WHERE resume_listen_uuid = ?1",
+            "UPDATE playback_session SET resume_observation_uuid = NULL, updated_at_ms = ?2
+             WHERE resume_observation_uuid = ?1",
             (listen_id.as_bytes(), now_ms),
         )?;
         Ok(())
@@ -1039,7 +1040,7 @@ pub(crate) fn staged_listen(server: &ServerStore, listen_id: Id) -> Result<Optio
 pub(crate) fn staged_in(connection: &Connection, listen_id: Id) -> Result<Option<Staged>, Error> {
     match connection
         .query_row(
-            &format!("SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE listen_uuid = ?1"),
+            &format!("SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE observation_uuid = ?1"),
             [listen_id.as_bytes()],
             staged,
         )
@@ -1065,12 +1066,12 @@ pub(crate) fn due_deliveries(
 ) -> Result<(Vec<Delivery>, Option<i64>), Error> {
     const FOR_IT: &str = "NOT EXISTS (
         SELECT 1 FROM server_setting
-        WHERE key = ?3 || hex(observation_outbox.listen_uuid)
+        WHERE key = ?3 || hex(observation_outbox.observation_uuid)
           AND value_json != json_quote(?4))";
     let library = library.to_string();
     server.read(|connection| {
         let mut statement = connection.prepare(&format!(
-            "SELECT id, listen_uuid, attempts FROM observation_outbox
+            "SELECT id, observation_uuid, attempts FROM observation_outbox
              WHERE next_attempt_at_ms IS NOT NULL
                AND next_attempt_at_ms <= ?1 AND next_attempt_at_ms < ?2
                AND {FOR_IT}
@@ -1106,7 +1107,8 @@ pub(crate) fn due_deliveries(
 pub(crate) fn delivered(server: &ServerStore, listen_id: Id) -> Result<(), Error> {
     server.transact(move |transaction, _, _| {
         transaction.execute(
-            "DELETE FROM observation_outbox WHERE listen_uuid = ?1 AND ended_at_ms IS NOT NULL",
+            "DELETE FROM observation_outbox
+             WHERE observation_uuid = ?1 AND ended_at_ms IS NOT NULL",
             [listen_id.as_bytes()],
         )?;
         forget_settings(transaction, listen_id)?;
@@ -1216,7 +1218,7 @@ fn close_crashed(server: &ServerStore, player: Option<Id>) -> Result<Vec<Id>, Er
             // back whose own listen was not saved stands.
             transaction.execute(
                 "UPDATE playback_session
-                 SET resume_listen_uuid = ?1, position_ms = min(position_ms, ?2),
+                 SET resume_observation_uuid = ?1, position_ms = min(position_ms, ?2),
                      updated_at_ms = ?3
                  WHERE player_uuid = ?4
                    AND (listener_uuid = ?6 OR listener_uuid IS NULL)
@@ -1270,7 +1272,7 @@ pub fn outbox_listens(
         };
         let rows: Vec<RawOutboxRow> = connection
             .prepare(
-                "SELECT id, listen_uuid, attempts, queued_at_ms, next_attempt_at_ms, last_error
+                "SELECT id, observation_uuid, attempts, queued_at_ms, next_attempt_at_ms, last_error
                  FROM observation_outbox
                  WHERE next_attempt_at_ms IS NOT NULL AND next_attempt_at_ms >= ?1
                  ORDER BY id",
@@ -1288,7 +1290,7 @@ pub fn outbox_listens(
                 OutboxStatus::Pending
             };
             let record = match row.listen_id {
-                None => Err("corrupt listen_uuid in observation_outbox".to_owned()),
+                None => Err("corrupt observation_uuid in observation_outbox".to_owned()),
                 Some(_) => connection
                     .query_row(
                         &format!("SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE id = ?1"),
@@ -1385,7 +1387,7 @@ fn select_outbox_rows(
             let mut found = Vec::new();
             let mut check = transaction.prepare(
                 "SELECT id FROM observation_outbox
-                 WHERE listen_uuid = ?1 AND next_attempt_at_ms IS NOT NULL",
+                 WHERE observation_uuid = ?1 AND next_attempt_at_ms IS NOT NULL",
             )?;
             for listen_id in ids {
                 if let Some(row_id) = check
@@ -1405,7 +1407,7 @@ fn select_outbox_rows(
             };
             Ok(transaction
                 .prepare(
-                    "SELECT id, listen_uuid FROM observation_outbox
+                    "SELECT id, observation_uuid FROM observation_outbox
                      WHERE next_attempt_at_ms IS NOT NULL AND next_attempt_at_ms >= ?1
                      ORDER BY id",
                 )?
@@ -1449,7 +1451,7 @@ mod tests {
             position: 0,
             shuffle_position: None,
             context_kind: kind,
-            context_ref: None,
+            context_uuid: None,
             added_by,
             failed_reason: None,
         };
@@ -1508,7 +1510,7 @@ mod tests {
                 played_on_server: PLAYER,
                 player: PLAYER,
                 copy_kind: CopyKind::Master,
-                device_kind: None,
+                hardware_kind: None,
                 via: None,
                 output_name: None,
                 platform: None,
@@ -1525,7 +1527,7 @@ mod tests {
                 start_position_ms: 0,
                 track_duration_ms: 200_000,
                 context_kind: ContextKind::Artist,
-                context_ref: None,
+                context_uuid: None,
                 shuffle: false,
                 library: None,
             },
@@ -1568,10 +1570,10 @@ mod tests {
         store
             .transact(move |transaction, _, _| {
                 let stage = "INSERT INTO observation_outbox (
-                       listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid,
-                       player_uuid, appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, zone_name, started_mono_ms,
-                       boot_uuid, start_reason, start_position_ms, track_duration_ms, ms_played,
+                       observation_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid,
+                       player_uuid, track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, zone_name, started_mono_ms,
+                       boot_uuid, start_reason, start_position_ms, track_duration_ms, played_ms,
                        heard_ranges_json, max_position_ms, context_kind, shuffle,
                        checkpoint_position_ms, checkpoint_at_ms, checkpoint_mono_ms,
                        end_position_ms, end_reason, ended_at_ms, ended_mono_ms,
@@ -1638,7 +1640,7 @@ mod tests {
         );
         assert_eq!(
             (
-                before.heard.ms_played,
+                before.heard.played_ms,
                 before.checkpoint_position_ms,
                 before.checkpoint_mono_ms
             ),
@@ -1695,7 +1697,7 @@ mod tests {
             played_on_server: PLAYER,
             player: PLAYER,
             copy_kind: CopyKind::Master,
-            device_kind: None,
+            hardware_kind: None,
             via: None,
             output_name: None,
             platform: None,
@@ -1712,7 +1714,7 @@ mod tests {
             start_position_ms: 0,
             track_duration_ms: 200_000,
             context_kind: ContextKind::Album,
-            context_ref: None,
+            context_uuid: None,
             shuffle: false,
             library: None,
         };
@@ -1722,7 +1724,7 @@ mod tests {
             let saved = Saved {
                 started: started.clone(),
                 heard: Heard {
-                    ms_played: ms,
+                    played_ms: ms,
                     ranges_json: ranges.to_owned(),
                     max_position_ms: ms,
                     ..Heard::default()
@@ -1738,7 +1740,7 @@ mod tests {
         save_player_place(&store, PLAYER, (Some(queue[1].row), 42_000, None)).unwrap();
         assert_eq!(close_crashed_listens(&store).unwrap(), [started.listen_id]);
         let closed = staged_listen(&store, started.listen_id).unwrap().unwrap();
-        assert_eq!(closed.heard.ms_played, 5_000);
+        assert_eq!(closed.heard.played_ms, 5_000);
         assert_eq!(closed.ended.unwrap().end_position_ms, 5_000);
         let session = playback_session(&store, PLAYER).unwrap();
         assert_eq!((session.resume_listen, session.position_ms), (None, 42_000));
@@ -1785,9 +1787,9 @@ mod tests {
                 ] {
                     tx.execute(
                         "INSERT INTO observation_outbox (
-                           listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                           appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                           source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                           observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                           track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                           source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                            start_reason, start_position_ms, track_duration_ms, context_kind,
                            shuffle, checkpoint_position_ms, checkpoint_at_ms,
                            end_position_ms, end_reason, ended_at_ms,
@@ -1836,7 +1838,7 @@ mod tests {
                     played_on_server: PLAYER,
                     player: PLAYER,
                     copy_kind: CopyKind::Master,
-                    device_kind: Some(kind),
+                    hardware_kind: Some(kind),
                     via: Some(via),
                     output_name: Some(output_name.to_owned()),
                     platform: Some(platform),
@@ -1853,12 +1855,12 @@ mod tests {
                     start_position_ms: 0,
                     track_duration_ms: 200_000,
                     context_kind: ContextKind::Album,
-                    context_ref: None,
+                    context_uuid: None,
                     shuffle: false,
                     library: None,
                 },
                 heard: Heard {
-                    ms_played: 5_000,
+                    played_ms: 5_000,
                     ranges_json: "[[0,5000]]".to_owned(),
                     max_position_ms: 5_000,
                     ..Heard::default()
@@ -1879,7 +1881,7 @@ mod tests {
             let listen_id = Id::from_bytes([0xa0 + i as u8; 16]);
             save_route(listen_id, kind, via, "USB DAC", Platform::Mac);
             let staged_row = staged_listen(&store, listen_id).unwrap().unwrap();
-            assert_eq!(staged_row.started.device_kind, Some(kind));
+            assert_eq!(staged_row.started.hardware_kind, Some(kind));
             assert_eq!(staged_row.started.via, Some(via));
         }
 
@@ -1902,22 +1904,22 @@ mod tests {
         for (i, kind) in CaptureHardwareKind::ALL.iter().copied().enumerate() {
             let expected_via = CapturePlayedVia::ALL[i % CapturePlayedVia::ALL.len()];
             let rec = listed[i].record.as_ref().unwrap();
-            assert_eq!(rec.device_kind, Some(kind));
+            assert_eq!(rec.hardware_kind, Some(kind));
             assert_eq!(rec.via, Some(expected_via));
             let json = serde_json::to_string(rec).unwrap();
             let round_tripped: ListenRecord = serde_json::from_str(&json).unwrap();
-            assert_eq!(round_tripped.device_kind, Some(kind));
+            assert_eq!(round_tripped.hardware_kind, Some(kind));
             assert_eq!(round_tripped.via, Some(expected_via));
         }
         let offset = CaptureHardwareKind::ALL.len();
         for (i, via) in CapturePlayedVia::ALL.iter().copied().enumerate() {
             let rec = listed[offset + i].record.as_ref().unwrap();
-            assert_eq!(rec.device_kind, Some(CaptureHardwareKind::Headphones));
+            assert_eq!(rec.hardware_kind, Some(CaptureHardwareKind::Headphones));
             assert_eq!(rec.via, Some(via));
             let json = serde_json::to_string(rec).unwrap();
             let round_tripped: ListenRecord = serde_json::from_str(&json).unwrap();
             assert_eq!(
-                round_tripped.device_kind,
+                round_tripped.hardware_kind,
                 Some(CaptureHardwareKind::Headphones)
             );
             assert_eq!(round_tripped.via, Some(via));
@@ -1942,7 +1944,7 @@ mod tests {
                 appearance: Id::from_bytes([0xa0; 16]),
                 asset: Id::from_bytes([0xa5; 16]),
                 copy_kind: CopyKind::Master,
-                device_kind: None,
+                hardware_kind: None,
                 via: None,
                 output_name: None,
                 platform: None,
@@ -1957,12 +1959,12 @@ mod tests {
                 start_position_ms: 0,
                 track_duration_ms: 200_000,
                 context_kind: ContextKind::Album,
-                context_ref: None,
+                context_uuid: None,
                 shuffle: false,
                 library: None,
             },
             heard: Heard {
-                ms_played: checkpoint_ms,
+                played_ms: checkpoint_ms,
                 ranges_json: format!("[[0,{checkpoint_ms}]]"),
                 max_position_ms: checkpoint_ms,
                 ..Heard::default()
@@ -2048,7 +2050,7 @@ mod tests {
         let row_id: i64 = store
             .read(|db| {
                 Ok(db.query_row(
-                    "SELECT id FROM observation_outbox WHERE listen_uuid = ?1",
+                    "SELECT id FROM observation_outbox WHERE observation_uuid = ?1",
                     [reused_row_listen.as_bytes()],
                     |r| r.get(0),
                 )?)

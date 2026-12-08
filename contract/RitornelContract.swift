@@ -6382,7 +6382,7 @@ public struct Job: Codable, Hashable, Sendable {
     }
 }
 
-public struct JobCancelled: Codable, Hashable, Sendable {
+public struct JobCanceled: Codable, Hashable, Sendable {
     public var catalogRevision: Int64?
     public var commandId: RitornelID<IDKinds.command>
     public var job: Job
@@ -6439,10 +6439,10 @@ public struct JobStarted: Codable, Hashable, Sendable {
 public enum JobState: String, Codable, Hashable, Sendable {
     case queued = "queued"
     case running = "running"
-    case cancelling = "cancelling"
+    case canceling = "canceling"
     case succeeded = "succeeded"
     case failed = "failed"
-    case cancelled = "cancelled"
+    case canceled = "canceled"
 }
 
 public enum JobTarget: Codable, Hashable, Sendable {
@@ -8202,7 +8202,7 @@ public enum SyncActionErrorCode: String, Codable, Hashable, Sendable {
     case digestMismatch = "digest_mismatch"
     case stopped = "stopped"
     case cutOff = "cut_off"
-    case notAuthorised = "not_authorised"
+    case notAuthorized = "not_authorized"
     case noTrack = "no_track"
     case epochEnded = "epoch_ended"
 }
@@ -8339,7 +8339,7 @@ public enum SyncRunErrorCode: String, Codable, Hashable, Sendable {
     case forgotten = "forgotten"
     case readFailed = "read_failed"
     case device = "device"
-    case notAuthorised = "not_authorised"
+    case notAuthorized = "not_authorized"
     case writeFailed = "write_failed"
     case engine = "engine"
 }

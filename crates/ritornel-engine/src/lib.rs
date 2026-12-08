@@ -122,7 +122,7 @@ pub use ritornel_domain::{
     CATALOG_VERSION, EXTRACTOR_VERSION, NORMALIZER_VERSION, RESOLVER_VERSION,
 };
 pub use ritornel_history::{
-    APPLY_METHOD, CorrectionTargets, DELIVERY_METHOD, Dismissal, Doubtful, Due,
+    APPLY_METHOD, ContextId, CorrectionTargets, DELIVERY_METHOD, Dismissal, Doubtful, Due,
     ELIGIBILITY_VERSION, EXPORT_FORMAT, EXPORT_VERSION, Exported, Failing, Held, History,
     ImportReport, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, LOVES_METHOD, ListenRecord,
     ListenRow, ListenerZones, LostScrobbles, LoveRow, MATCH_METHOD, Observations, PlayCursor,

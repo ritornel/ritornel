@@ -178,7 +178,7 @@ pub(crate) fn album_with(main: &[(&str, &str)]) -> Rig {
         client: None,
     };
     let asked = Asked {
-        catalogue: "musicbrainz",
+        catalog: "musicbrainz",
         kind: "disc",
         includes: "artist-credits+release-groups+recordings",
     };

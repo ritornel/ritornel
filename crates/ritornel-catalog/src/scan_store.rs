@@ -323,7 +323,7 @@ impl<'a> Recorder<'a> {
         connection
             .prepare_cached(
                 "INSERT INTO source_item
-                   (public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+                   (public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
                  VALUES (?1, ?2, 'file', ?3, ?4, ?5)",
             )?
             .execute((
@@ -458,7 +458,7 @@ impl Catalog {
                  FROM source_item si
                  LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-                 WHERE si.source_instance_id = ?1 AND si.item_kind = 'file' AND si.retired_at_ms IS NULL",
+                 WHERE si.source_id = ?1 AND si.item_kind = 'file' AND si.retired_at_ms IS NULL",
             )?;
             let rows = statement.query_map([source], |row| {
                 #[derive(serde::Deserialize)]
@@ -633,7 +633,7 @@ impl Catalog {
         self.read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT rel_path, id, size_bytes, mtime_ms, missing_since_ms IS NOT NULL
-                 FROM sidecar WHERE current = 1 AND source_instance_id = ?1",
+                 FROM sidecar WHERE current = 1 AND source_id = ?1",
             )?;
             let known = statement.query_map([source], |row| {
                 Ok((
@@ -683,7 +683,7 @@ impl Catalog {
                         connection
                             .prepare_cached(
                                 "UPDATE sidecar SET current = 0, rev = ?4
-                             WHERE source_instance_id = ?1 AND rel_path = ?2 AND current = 1
+                             WHERE source_id = ?1 AND rel_path = ?2 AND current = 1
                                AND content_hash <> ?3",
                             )?
                             .execute((source, path, hash.as_bytes(), rev))?;
@@ -691,7 +691,7 @@ impl Catalog {
                             .prepare_cached(
                                 "UPDATE sidecar SET current = 1, size_bytes = ?4, mtime_ms = ?5,
                                     missing_since_ms = NULL, rev = ?6
-                             WHERE source_instance_id = ?1 AND rel_path = ?2 AND content_hash = ?3",
+                             WHERE source_id = ?1 AND rel_path = ?2 AND content_hash = ?3",
                             )?
                             .execute((
                                 source,
@@ -705,12 +705,12 @@ impl Catalog {
                             connection
                                 .prepare_cached(
                                     "INSERT INTO sidecar
-                                   (source_instance_id, rel_path, content_hash, content_zstd,
+                                   (source_id, rel_path, content_hash, content_zstd,
                                     size_bytes, mtime_ms, observed_at_ms, content_rev, rev, current,
                                     first_seen_at_ms)
                                  SELECT ?1, ?2, ?3, zstd_compress(?4), ?5, ?6, ?7, ?8, ?8, 1,
                                     coalesce(min(first_seen_at_ms), ?7)
-                                 FROM sidecar WHERE source_instance_id = ?1 AND rel_path = ?2",
+                                 FROM sidecar WHERE source_id = ?1 AND rel_path = ?2",
                                 )?
                                 .execute((
                                     source,

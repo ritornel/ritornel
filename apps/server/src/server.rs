@@ -1742,7 +1742,7 @@ mod tests {
             );
         }
         let cancelled = store.job(cancelling_encode.public_id).unwrap().unwrap();
-        assert_eq!(cancelled.state, ritornel_engine::JobState::Cancelled);
+        assert_eq!(cancelled.state, ritornel_engine::JobState::Canceled);
         assert_eq!(cancelled.error, None);
         for id in [queued_prune.public_id, startup_prune.public_id] {
             let prune = store.job(id).unwrap().unwrap();

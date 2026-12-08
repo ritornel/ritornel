@@ -188,13 +188,13 @@ pub enum JobState {
     /// Under way.
     Running,
     /// Asked to stop, and stopping after the item in flight.
-    Cancelling,
+    Canceling,
     /// It ended and did what it was for.
     Succeeded,
     /// It ended on an error.
     Failed,
     /// It ended because it was asked to.
-    Cancelled,
+    Canceled,
 }
 
 impl JobState {
@@ -203,16 +203,16 @@ impl JobState {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
-            Self::Cancelling => "cancelling",
+            Self::Canceling => "canceling",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
+            Self::Canceled => "canceled",
         }
     }
 
     /// Whether the job has ended.
     pub const fn ended(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+        matches!(self, Self::Succeeded | Self::Failed | Self::Canceled)
     }
 }
 
@@ -485,7 +485,7 @@ pub struct JobCancelParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct JobCancelled {
+pub struct JobCanceled {
     /// The receipt.
     #[serde(flatten)]
     pub receipt: Receipt,
@@ -638,12 +638,12 @@ mod tests {
                 "kind": "folder",
             })
         );
-        for state in [JobState::Queued, JobState::Running, JobState::Cancelling] {
+        for state in [JobState::Queued, JobState::Running, JobState::Canceling] {
             assert!(!state.ended());
             assert_eq!(serde_json::to_value(state).unwrap(), state.as_str());
         }
         assert!(
-            JobState::Cancelled.ended() && JobState::Failed.ended() && JobState::Succeeded.ended()
+            JobState::Canceled.ended() && JobState::Failed.ended() && JobState::Succeeded.ended()
         );
     }
 

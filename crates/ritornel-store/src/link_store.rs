@@ -562,7 +562,7 @@ pub const LISTEN_LIBRARY: &str = "outbox.library.";
 fn mark_listens_of(transaction: &Transaction<'_>, library: Id) -> Result<(), Error> {
     transaction.execute(
         "INSERT INTO server_setting (key, value_json)
-         SELECT ?1 || hex(listen_uuid), json_quote(?2) FROM observation_outbox WHERE true
+         SELECT ?1 || hex(observation_uuid), json_quote(?2) FROM observation_outbox WHERE true
          ON CONFLICT (key) DO NOTHING",
         (LISTEN_LIBRARY, library.to_string()),
     )?;

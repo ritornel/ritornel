@@ -263,7 +263,7 @@ struct HistoryStart {
     receipt: i64,
 }
 
-const ACTIVE_JOB: &str = "state IN ('queued','running','cancelling')";
+const ACTIVE_JOB: &str = "state IN ('queued','running','canceling')";
 const OPEN_MOVE: &str =
     "method = 'playback.move' AND json_extract(result_json, '$.status') = 'accepted'";
 
@@ -662,9 +662,9 @@ mod tests {
             .execute_batch(
                 "PRAGMA journal_mode=DELETE;
                  INSERT INTO observation_outbox (
-                   listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                   source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                   observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                   track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                    start_reason, start_position_ms, track_duration_ms, context_kind,
                    shuffle, checkpoint_position_ms, checkpoint_at_ms,
                    end_position_ms, end_reason, ended_at_ms,
@@ -735,15 +735,16 @@ mod tests {
             .unwrap();
             db.execute(
                 "INSERT INTO queue_entry
-                   (player_uuid, public_uuid, appearance_uuid, position, context_kind, added_at_ms)
+                   (player_uuid, public_uuid, track_uuid, position, context_kind, added_at_ms)
                  VALUES (?1, zeroblob(16), zeroblob(16), 1, 'manual', 0)",
                 [[player; 16]],
             )
             .unwrap();
             db.execute(
                 "INSERT INTO observation_outbox
-                   (listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid,
-                    asset_uuid, copy_kind, source_item_uuid, source_revision_no, started_at_ms,
+                   (observation_uuid, listener_uuid, played_on_server_uuid, player_uuid, track_uuid,
+                    audio_asset_uuid, copy_kind, source_item_uuid, source_revision_number,
+                    started_at_ms,
                     started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
                     context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms)
                  VALUES (?1, zeroblob(16), zeroblob(16), ?1, zeroblob(16), zeroblob(16), 'master',
@@ -756,7 +757,7 @@ mod tests {
             for (table, change) in [
                 ("playback_session", "queue_revision = queue_revision + 1"),
                 ("queue_entry", "failed_reason = 'missing'"),
-                ("observation_outbox", "ms_played = ms_played + 5000"),
+                ("observation_outbox", "played_ms = played_ms + 5000"),
                 (
                     "observation_outbox",
                     "end_position_ms = 0, end_reason = 'crash', ended_at_ms = 0, next_attempt_at_ms = 0, queued_at_ms = 0",

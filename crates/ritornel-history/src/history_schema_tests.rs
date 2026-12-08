@@ -43,13 +43,16 @@ fn library() -> Connection {
              INSERT INTO device_read
                (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
                 file_hash, file_bytes, read_at_ms, host_server_id, rev)
-             VALUES (1, 'log', 4, randomblob(16), 0, 'playback.log', 1, zeroblob(32), 1, 0, 1, 1),
-                    (2, 'log', 5, randomblob(16), 0, 'playback.log', 1, zeroblob(32), 1, 0, 1, 1);
+             VALUES (1, 'device_log', 4, randomblob(16), 0, 'playback.log', 1, zeroblob(32),
+                     1, 0, 1, 1),
+                    (2, 'device_log', 5, randomblob(16), 0, 'playback.log', 1, zeroblob(32),
+                     1, 0, 1, 1);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {EACH})
              INSERT INTO history_observation
                (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
-                captured_at_ms, received_at_ms, zone_basis, played_at_ms, continues_external_key,
-                device_read_id, ingested_at_revision, record_version, record, rev)
+                captured_at_ms, received_at_ms, zone_basis, played_at_ms,
+                continues_observation_uuid, device_read_id, ingested_at_revision, record_version,
+                record, rev)
              SELECT randomblob(16), 1, CAST(printf('%016d', i) AS BLOB), 'capture', 1, 1, 0, 0,
                     'none', i * 60000,
                     iif(i % 10 = 0, CAST(printf('%016d', i - 1) AS BLOB), NULL),
@@ -64,11 +67,11 @@ fn library() -> Connection {
              SELECT randomblob(16), 4 + i % 2, CAST(i AS BLOB), 'device_log', 1, 1, 0, 0, 'none',
                     i * 60000, NULL, 1 + i % 2, 1, 1, '{{}}', 1 FROM n
              UNION ALL
-             SELECT randomblob(16), 6, CAST(i AS BLOB), 'correction', NULL, 1, 0, 0, 'none',
+             SELECT randomblob(16), 6, CAST(i AS BLOB), 'adjustment', NULL, 1, 0, 0, 'none',
                     NULL, NULL, NULL, 1, 1, '{{}}', 1 FROM n;
              INSERT INTO history_adjustment (observation_id, verb, rev)
              SELECT id, iif(id % 2 = 0, 'join', 'exclude'), 1
-             FROM history_observation WHERE kind = 'correction';
+             FROM history_observation WHERE kind = 'adjustment';
              INSERT INTO history_adjustment_target (adjustment_id, target_observation_id, rev)
              SELECT a.observation_id, a.observation_id - {EACH} * 4 + k.k, 1
              FROM history_adjustment a, (SELECT 0 AS k UNION ALL SELECT 1) k;"

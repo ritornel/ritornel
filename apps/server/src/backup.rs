@@ -2100,7 +2100,7 @@ mod tests {
                        (public_uuid, kind, family, removable, name, setup, format_json, id3v1,
                         layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
                         created_at_ms, rev)
-                     VALUES (?1, 'player', 'rockbox', 1, 'Player', 'ready', '{}', 0,
+                     VALUES (?1, 'portable', 'rockbox', 1, 'Player', 'ready', '{}', 0,
                              'artist_album', 'Music', 'ask', 'nothing', 0, 0, 1, ?2)",
                     rusqlite::params![target_id.as_bytes(), write.rev()],
                 )?;

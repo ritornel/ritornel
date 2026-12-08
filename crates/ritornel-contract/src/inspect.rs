@@ -691,7 +691,8 @@ pub struct InspectedObservation {
     pub endpoint_name: String,
     /// Reporting endpoint kind (`player`, `service`, `import`, ...).
     pub endpoint_kind: String,
-    /// Observation kind (`listen`, `import`, `device_log`, `correction`).
+    /// Observation kind (`listen`, `import`, `stream_import`, `device_log`, `device_counter`,
+    /// `adjustment`).
     pub kind: String,
     /// Role in the play event (`primary` or `corroborating`).
     pub role: String,

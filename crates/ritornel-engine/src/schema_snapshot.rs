@@ -304,13 +304,13 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
          INSERT INTO source (id, role, public_uuid, server_id, name, kind, created_at_ms, rev)
            VALUES (1, 'root', randomblob(16), 1, 'root', 'master', 100, 1);
          INSERT INTO source_item
-           (id, public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+           (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
            VALUES (1, randomblob(16), 1, 'file', 'a.flac', 100, 1);
          INSERT INTO source_item_revision
            (id, source_item_id, revision_no, observed_at_ms, payload_hash, payload_zstd, rev)
            VALUES (1, 1, 1, 100, zeroblob(32), X'28B52FFD', 1);
          INSERT INTO lookup_response
-           (id, catalogue, request_kind, request_key, includes, status, body_zstd, body_hash,
+           (id, catalog, request_kind, request_key, includes, status, body_zstd, body_hash,
             received_at_ms, rev)
            VALUES (1, 'musicbrainz', 'release', 'k', '', 200, X'28B52FFD', zeroblob(32), 100, 1);
          INSERT INTO entity (id, kind, public_uuid, rev) VALUES (1, 'recording', randomblob(16), 1);
@@ -336,7 +336,7 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
            (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
             captured_at_ms, received_at_ms, zone_basis, played_at_ms, record_version, record,
             ingested_at_revision, rev)
-           VALUES (2, randomblob(16), 1, X'02', 'correction', NULL, 1, 100, 100, 'none', NULL, 1,
+           VALUES (2, randomblob(16), 1, X'02', 'adjustment', NULL, 1, 100, 100, 'none', NULL, 1,
                    '{}', 1, 1);
          INSERT INTO history_observation
            (id, public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
@@ -367,9 +367,9 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
            (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
             id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
             log_clock, created_at_ms, rev)
-           VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'ipod', 'new', 2, '{}',
+           VALUES (1, randomblob(16), 'portable', 'rockbox', 1, 'ipod', 'new', 2, '{}',
                    0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 1),
-                  (2, randomblob(16), 'player', 'zune', 1, 'zune', 'new', 3, '{}',
+                  (2, randomblob(16), 'portable', 'zune', 1, 'zune', 'new', 3, '{}',
                    0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, NULL, 100, 1);
          INSERT INTO device_epoch
            (id, device_id, number, root_uuid, started_at_ms, rev)
@@ -377,7 +377,7 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
          INSERT INTO device_read
            (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
             file_hash, file_bytes, read_at_ms, host_server_id, rev)
-           VALUES (1, 'log', 2, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
+           VALUES (1, 'device_log', 2, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
                    100, 1, 1);
          INSERT INTO device_object
            (id, device_id, epoch_id, track_id, source_item_id, source_revision_id,
@@ -388,8 +388,8 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
                   (2, 2, 2, 2, 1, 1, 'a.wma', zeroblob(32), 100, zeroblob(32), zeroblob(32),
                    100, 1);
          INSERT INTO device_counter_snapshot
-           (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
-            play_count, rating, rev)
+           (id, endpoint_id, read_id, device_object_id, object_key, kind, taken_at_ms,
+            play_count, raw_device_rating, rev)
            VALUES (1, 3, NULL, 2, 'a.wma', 'written', 100, 1, 0, 1);",
     )
     .unwrap();
@@ -422,7 +422,7 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             "UPDATE lookup_response SET rev = 99 WHERE id = 1",
             "DELETE FROM lookup_response WHERE id = 1",
             "INSERT OR REPLACE INTO lookup_response
-               (id, catalogue, request_kind, request_key, includes, status, body_zstd, body_hash,
+               (id, catalog, request_kind, request_key, includes, status, body_zstd, body_hash,
                 received_at_ms, rev)
              VALUES (1, 'musicbrainz', 'release', 'k', '', 200, X'28B52FFD',
                      zeroblob(32), 200, 99)",
@@ -504,7 +504,7 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             "INSERT OR REPLACE INTO device_read
                (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
                 file_hash, file_bytes, read_at_ms, host_server_id, rev)
-             VALUES (1, 'log', 2, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
+             VALUES (1, 'device_log', 2, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
                      200, 1, 99)",
         ),
         (
@@ -512,8 +512,8 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             "UPDATE device_counter_snapshot SET rev = 99 WHERE id = 1",
             "DELETE FROM device_counter_snapshot WHERE id = 1",
             "INSERT OR REPLACE INTO device_counter_snapshot
-               (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
-                play_count, rating, rev)
+               (id, endpoint_id, read_id, device_object_id, object_key, kind, taken_at_ms,
+                play_count, raw_device_rating, rev)
              VALUES (1, 3, NULL, 2, 'a.wma', 'written', 200, 2, 0, 99)",
         ),
     ];
@@ -553,7 +553,7 @@ fn seed_device_fixture(lib: &rusqlite::Connection) {
          INSERT INTO source (id, role, public_uuid, server_id, name, kind, created_at_ms, rev)
            VALUES (1, 'root', randomblob(16), 1, 'root', 'master', 100, 1);
          INSERT INTO source_item
-           (id, public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+           (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
            VALUES (1, randomblob(16), 1, 'file', 'a.flac', 100, 1),
                   (2, randomblob(16), 1, 'file', 'b.flac', 100, 1);
          INSERT INTO source_item_revision
@@ -575,7 +575,7 @@ fn seed_device_fixture(lib: &rusqlite::Connection) {
            (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
             id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
             log_clock, created_at_ms, rev)
-           VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'ipod', 'new', 1, '{}',
+           VALUES (1, randomblob(16), 'portable', 'rockbox', 1, 'ipod', 'new', 1, '{}',
                    0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 1);
          INSERT INTO device_epoch
            (id, device_id, number, root_uuid, started_at_ms, rev)
@@ -583,7 +583,7 @@ fn seed_device_fixture(lib: &rusqlite::Connection) {
          INSERT INTO device_read
            (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
             file_hash, file_bytes, read_at_ms, host_server_id, rev)
-           VALUES (1, 'log', 1, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
+           VALUES (1, 'device_log', 1, randomblob(16), 0, 'scrobble.log', 1, zeroblob(32), 10,
                    100, 1, 1);
          INSERT INTO device_object
            (id, device_id, epoch_id, track_id, source_item_id, source_revision_id,
@@ -691,7 +691,7 @@ fn device_endpoint_triggers_hold() {
                (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
                 id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
                 log_clock, created_at_ms, rev)
-             VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'ipod', 'new', 3, '{}',
+             VALUES (1, randomblob(16), 'portable', 'rockbox', 1, 'ipod', 'new', 3, '{}',
                      0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, 'utc', 100, 2)",
             [],
         )
@@ -709,7 +709,7 @@ fn device_endpoint_triggers_hold() {
            (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
             id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
             log_clock, created_at_ms, rev)
-           VALUES (2, randomblob(16), 'player', 'zune', 1, 'zune2', 'new', 4, '{}',
+           VALUES (2, randomblob(16), 'portable', 'zune', 1, 'zune2', 'new', 4, '{}',
                    0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, NULL, 100, 1);
          INSERT INTO device_epoch
            (id, device_id, number, root_uuid, started_at_ms, rev)
@@ -721,8 +721,8 @@ fn device_endpoint_triggers_hold() {
            VALUES (2, 2, 2, 2, 1, 1, 'b.flac', zeroblob(32), 100, zeroblob(32), zeroblob(32),
                    100, 1);
          INSERT INTO device_counter_snapshot
-           (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
-            play_count, rating, rev)
+           (id, endpoint_id, read_id, device_object_id, object_key, kind, taken_at_ms,
+            play_count, raw_device_rating, rev)
            VALUES (1, 4, NULL, 2, 'b.flac', 'written', 100, 0, 0, 1);
          INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
            VALUES (5, randomblob(16), 'device_counter', 'zune5', 1);",
@@ -754,7 +754,7 @@ fn device_log_clock_matches_its_endpoint_kind() {
                (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json,
                 id3v1, layout, music_root, when_full, on_connect, read_plays, scrobble_plays,
                 log_clock, created_at_ms, rev)
-             VALUES (?1, randomblob(16), 'player', 'zune', 1, 'zune', 'new', ?2, '{}',
+             VALUES (?1, randomblob(16), 'portable', 'zune', 1, 'zune', 'new', ?2, '{}',
                      0, 'by_album', 'Music', 'ask', 'nothing', 0, 0, ?3, 100, 1)",
             rusqlite::params![id, endpoint, clock],
         )
@@ -772,7 +772,7 @@ fn device_log_clock_matches_its_endpoint_kind() {
 
     // A read is of its endpoint's kind.
     let read = |id: i64, kind: &str, endpoint: i64| {
-        let log = kind == "log";
+        let log = kind == "device_log";
         lib.execute(
             "INSERT INTO device_read
                (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
@@ -783,11 +783,11 @@ fn device_log_clock_matches_its_endpoint_kind() {
             rusqlite::params![id, kind, endpoint, log],
         )
     };
-    for (kind, endpoint) in [("log", 3), ("counter", 1)] {
+    for (kind, endpoint) in [("device_log", 3), ("device_counter", 1)] {
         let err = read(2, kind, endpoint).unwrap_err().to_string();
         assert!(err.contains("a log read requires"), "{err}");
     }
-    read(2, "counter", 3).unwrap();
+    read(2, "device_counter", 3).unwrap();
 
     // A counter endpoint a device is read from stays one.
     for change in [
@@ -860,7 +860,7 @@ fn placement_release_link_check_constraints_hold() {
            VALUES (3, 'release_group', randomblob(16), 1),
                   (4, 'release', randomblob(16), 1);
          INSERT INTO source_item
-           (id, public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
+           (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
            VALUES (3, randomblob(16), 1, 'file', 'c.flac', 100, 1);",
     )
     .unwrap();

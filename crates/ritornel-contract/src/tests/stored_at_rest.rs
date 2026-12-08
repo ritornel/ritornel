@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// The digest [`digest`] makes of [`STORED_AT_REST`].
-const EXPECTED_DIGEST: &str = "0eef1535542188fd7fa5474640ef03ffee05ea6323ea3464432aedceb16d34da";
+const EXPECTED_DIGEST: &str = "66bde8b2fad421c223b09283aa330331c092866f657f0420a5b8e2b60398d819";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
@@ -165,19 +165,19 @@ fn job_state_is_kept_as_it_is_spelled() {
     for (state, kept) in [
         (JobState::Queued, "queued"),
         (JobState::Running, "running"),
-        (JobState::Cancelling, "cancelling"),
+        (JobState::Canceling, "canceling"),
         (JobState::Succeeded, "succeeded"),
         (JobState::Failed, "failed"),
-        (JobState::Cancelled, "cancelled"),
+        (JobState::Canceled, "canceled"),
     ] {
         // A new state fails to build here until it is spelled above.
         match state {
             JobState::Queued
             | JobState::Running
-            | JobState::Cancelling
+            | JobState::Canceling
             | JobState::Succeeded
             | JobState::Failed
-            | JobState::Cancelled => {}
+            | JobState::Canceled => {}
         }
         assert_eq!(state.as_str(), kept);
         assert_eq!(serde_json::to_value(state).unwrap(), json!(kept));

@@ -102,7 +102,7 @@ layer = "evidence"
 backup = true
 replica = false
 secret_columns = []
-ops_public_columns = ["id", "listen_uuid", "queue_entry_uuid", "listener_uuid", "actor_session_id", "played_on_server_uuid", "player_uuid", "appearance_uuid", "asset_uuid", "copy_kind", "output_name", "platform", "hardware_kind", "via", "source_item_uuid", "source_revision_no", "started_at_ms", "zone_name", "started_mono_ms", "boot_uuid", "start_reason", "continues_listen_uuid", "start_position_ms", "track_duration_ms", "ms_played", "heard_ranges_json", "heard_ranges_approximate", "max_position_ms", "seek_count", "pause_count", "context_kind", "context_uuid", "shuffle", "checkpoint_position_ms", "checkpoint_at_ms", "checkpoint_mono_ms", "end_position_ms", "end_reason", "ended_at_ms", "ended_mono_ms", "attempts", "next_attempt_at_ms", "last_error", "queued_at_ms"]
+ops_public_columns = ["id", "observation_uuid", "queue_entry_uuid", "listener_uuid", "actor_session_id", "played_on_server_uuid", "player_uuid", "track_uuid", "audio_asset_uuid", "copy_kind", "output_name", "platform", "hardware_kind", "via", "source_item_uuid", "source_revision_number", "started_at_ms", "zone_name", "started_mono_ms", "boot_uuid", "start_reason", "continues_observation_uuid", "start_position_ms", "track_duration_ms", "played_ms", "heard_ranges_json", "heard_ranges_approximate", "max_position_ms", "seek_count", "pause_count", "context_kind", "context_uuid", "shuffle", "checkpoint_position_ms", "checkpoint_at_ms", "checkpoint_mono_ms", "end_position_ms", "end_reason", "ended_at_ms", "ended_mono_ms", "attempts", "next_attempt_at_ms", "last_error", "queued_at_ms"]
 path_redacted_columns = ["last_error"]
 
 [server.queue_entry]
@@ -111,7 +111,7 @@ layer = "bookkeeping"
 backup = true
 replica = false
 secret_columns = []
-ops_public_columns = ["id", "player_uuid", "public_uuid", "appearance_uuid", "position", "shuffle_position", "context_kind", "context_uuid", "added_by_session_id", "failed_reason", "added_at_ms"]
+ops_public_columns = ["id", "player_uuid", "public_uuid", "track_uuid", "position", "shuffle_position", "context_kind", "context_uuid", "added_by_session_id", "failed_reason", "added_at_ms"]
 path_redacted_columns = []
 
 [server.playback_session]
@@ -120,7 +120,7 @@ layer = "bookkeeping"
 backup = true
 replica = false
 secret_columns = []
-ops_public_columns = ["id", "player_uuid", "queue_revision", "state_revision", "current_entry_id", "position_ms", "resume_listen_uuid", "volume", "muted", "shuffle", "repeat", "listener_uuid", "updated_at_ms"]
+ops_public_columns = ["id", "player_uuid", "queue_revision", "state_revision", "current_entry_id", "position_ms", "resume_observation_uuid", "volume", "muted", "shuffle", "repeat", "listener_uuid", "updated_at_ms"]
 path_redacted_columns = []
 
 [server.transcode_entry]

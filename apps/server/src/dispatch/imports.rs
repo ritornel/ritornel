@@ -593,11 +593,11 @@ mod tests {
                     json!({ "commandId": CommandId::from(id(5)), "jobId": job_id }),
                 )
                 .unwrap();
-                assert_eq!(cancelled["job"]["state"], "cancelling");
+                assert_eq!(cancelled["job"]["state"], "canceling");
             },
         );
         let ended = call(&core, &session, "jobs.get", json!({ "jobId": job_id })).unwrap();
-        assert_eq!(ended["job"]["state"], "cancelled");
+        assert_eq!(ended["job"]["state"], "canceled");
         assert_eq!(
             observations(&core, &session, &scratch, "export-after", 81),
             before_observations
@@ -649,7 +649,7 @@ mod tests {
                             json!({ "commandId": CommandId::from(id(5)), "jobId": job_id_hook }),
                         )
                         .unwrap();
-                        assert_eq!(cancelled["job"]["state"], "cancelling");
+                        assert_eq!(cancelled["job"]["state"], "canceling");
                     }
                 }));
             });
@@ -660,7 +660,7 @@ mod tests {
             &Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         let ended = call(&core, &session, "jobs.get", json!({ "jobId": job_id })).unwrap();
-        assert_eq!(ended["job"]["state"], "cancelled");
+        assert_eq!(ended["job"]["state"], "canceled");
         // The commit had already begun and committed atomically.
         assert_eq!(
             observations(&core, &session, &scratch, "export-after", 82),
@@ -696,7 +696,7 @@ mod tests {
             json!({ "commandId": CommandId::from(id(5)), "jobId": job_id }),
         )
         .unwrap();
-        assert_eq!(cancelled["job"]["state"], "cancelling");
+        assert_eq!(cancelled["job"]["state"], "canceling");
         core.staging().sweep(T0 + KEEP_MS + 1);
         crate::imports::run_apply(
             &core,
@@ -704,7 +704,7 @@ mod tests {
             &Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         let ended = call(&core, &session, "jobs.get", json!({ "jobId": job_id })).unwrap();
-        assert_eq!(ended["job"]["state"], "cancelled");
+        assert_eq!(ended["job"]["state"], "canceled");
     }
 
     #[test]
@@ -784,11 +784,11 @@ mod tests {
                     json!({ "commandId": CommandId::from(id(5)), "jobId": job_id }),
                 )
                 .unwrap();
-                assert_eq!(cancelled["job"]["state"], "cancelling");
+                assert_eq!(cancelled["job"]["state"], "canceling");
             },
         );
         let ended = call(&core, &session, "jobs.get", json!({ "jobId": job_id })).unwrap();
-        assert_eq!(ended["job"]["state"], "cancelled");
+        assert_eq!(ended["job"]["state"], "canceled");
         assert_eq!(
             core.with_library(|_, library| library.meta().unwrap().revision)
                 .unwrap(),
@@ -824,11 +824,11 @@ mod tests {
                     json!({ "commandId": CommandId::from(id(5)), "jobId": job_id }),
                 )
                 .unwrap();
-                assert_eq!(cancelled["job"]["state"], "cancelling");
+                assert_eq!(cancelled["job"]["state"], "canceling");
             },
         );
         let ended = call(&core, &session, "jobs.get", json!({ "jobId": job_id })).unwrap();
-        assert_eq!(ended["job"]["state"], "cancelled");
+        assert_eq!(ended["job"]["state"], "canceled");
         assert!(
             core.staging()
                 .run(Id::from_bytes([9; 16]), T0)

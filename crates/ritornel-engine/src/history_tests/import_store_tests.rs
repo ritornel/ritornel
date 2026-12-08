@@ -1144,9 +1144,9 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
            SELECT 901, X'09010901090109010901090109010901', 900, release_id, 'Paper Kites', ?1
            FROM track WHERE display_title = 'Paper Kites' AND id <> 901;
          INSERT INTO source_item
-           (id, public_uuid, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
+           (id, public_uuid, source_id, item_kind, provider_key, size_bytes, mtime_ms,
             first_seen_at_ms, rev)
-           SELECT 900, randomblob(16), source_instance_id, 'file', 'Moss Arcade/copy.flac', 1, 0, 0, ?1
+           SELECT 900, randomblob(16), source_id, 'file', 'Moss Arcade/copy.flac', 1, 0, 0, ?1
            FROM source_item WHERE item_kind = 'file' LIMIT 1;
          INSERT INTO placement
            (source_item_id, recording_id, track_id, release_id, release_group_id, method, rev)
@@ -1290,9 +1290,9 @@ fn a_song_whose_own_recording_was_merged_keeps_its_binding() {
            (id, public_uuid, recording_id, release_id, display_title, rev)
            VALUES (973, X'09730973097309730973097309730973', 970, 972, 'Paper Kites', ?1);
          INSERT INTO source_item
-           (id, public_uuid, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
+           (id, public_uuid, source_id, item_kind, provider_key, size_bytes, mtime_ms,
             first_seen_at_ms, rev)
-           SELECT 970, randomblob(16), source_instance_id, 'file', 'Night Drives/07.flac', 1, 0, 0, ?1
+           SELECT 970, randomblob(16), source_id, 'file', 'Night Drives/07.flac', 1, 0, 0, ?1
            FROM source_item WHERE item_kind = 'file' LIMIT 1;
          INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
            VALUES (970, 970, 973, 'new', ?1);",
@@ -1465,9 +1465,9 @@ fn unmatched_scrobble_loses_placement() {
                 display_artist_credit_id, ?1
          FROM track WHERE display_title = 'Paper Kites' AND id <> 991;
          INSERT INTO source_item
-           (id, public_uuid, source_instance_id, provider_key, item_kind, current_recording_id,
+           (id, public_uuid, source_id, provider_key, item_kind, current_recording_id,
             first_seen_at_ms, rev)
-         SELECT 990, randomblob(16), source_instance_id, 'extra/paper-kites-2.flac', 'file', 990, 1, ?1
+         SELECT 990, randomblob(16), source_id, 'extra/paper-kites-2.flac', 'file', 990, 1, ?1
          FROM source_item WHERE item_kind = 'file' LIMIT 1;
          INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
            VALUES (990, 990, 991, 'tags_duration', ?1);",
@@ -1850,8 +1850,8 @@ fn a_run_is_stored_once_in_one_write_and_undone_by_a_row_of_its_ledger() {
         [3, 2, 1].map(|run| Id::from_bytes([run; 16]))
     );
 
-    // The export carries each stream's own fields, the runs with their
-    // ledgers, and what each held.
+    // The export carries each stream's own fields, the runs with when each
+    // was applied and undone, and what each held.
     let scratch = crate::testing::Scratch::new();
     let exported = rig
         .library
@@ -1863,15 +1863,100 @@ fn a_run_is_stored_once_in_one_write_and_undone_by_a_row_of_its_ledger() {
     let streams: Vec<serde_json::Value> = observations
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .filter(|line| line["import"]["stream"].is_object())
+        .filter(|line| line["streamImport"]["stream"].is_object())
         .collect();
     assert_eq!(streams.len(), 5);
-    assert_eq!(streams[0]["import"]["stream"]["platform"], "mac");
-    assert_eq!(streams[0]["import"]["stream"]["deviceKind"], "computer");
+    assert_eq!(streams[0]["streamImport"]["stream"]["platform"], "mac");
+    assert_eq!(
+        streams[0]["streamImport"]["stream"]["hardwareKind"],
+        "computer"
+    );
     let runs = std::fs::read_to_string(scratch.path().join("runs.jsonl")).unwrap();
     let first_run: serde_json::Value = serde_json::from_str(runs.lines().next().unwrap()).unwrap();
-    assert_eq!(first_run["ledger"][0]["state"], "applied");
-    assert_eq!(first_run["ledger"][1]["state"], "undone");
+    assert!(first_run["appliedAtMs"].is_i64(), "{first_run}");
+    assert!(first_run["undoneAtMs"].is_i64(), "{first_run}");
+    let run_streams = std::fs::read_to_string(scratch.path().join("run_streams.jsonl")).unwrap();
+    assert_eq!(
+        streams[0],
+        serde_json::json!({
+            "capturedAtMs": 1_794_765_802_000_i64,
+            "endpointId": "endpoint_01a1e10280807adb9cdddedfe0e1e2e3",
+            "externalKey": concat!(
+                "7370313a313739343736353830323030303a",
+                "3230303030303a50617065724b697465733a30"
+            ),
+            "item": {
+                "itemKind": "spotify_track",
+                "providerKey": "spotify:track:PaperKites",
+                "sourceId": "source_01a1e102808074e5a6e7e8e9eaebeced",
+                "sourceItemId": "sourceitem_01a1e10280807eefb0f1f2f3f4f5f6f7",
+            },
+            "kind": "stream_import",
+            "listenerId": "listener_01a1e10280807e5fa061626364656667",
+            "receivedAtMs": 1_794_776_400_000_i64,
+            "record": {
+                "album": "Tin Weather",
+                "artist": "Moss Arcade",
+                "endedAtMs": 1_794_765_802_000_i64,
+                "incognito": false,
+                "offline": false,
+                "playedMs": 200_000,
+                "reasonEnd": "trackdone",
+                "reasonStart": "trackdone",
+                "shuffle": false,
+                "skipped": false,
+                "title": "Paper Kites",
+                "trackUri": "spotify:track:PaperKites",
+            },
+            "recordVersion": 1,
+            "streamImport": {
+                "album": "Tin Weather",
+                "artist": "Moss Arcade",
+                "playedAtMs": 1_794_765_602_000_i64,
+                "stream": {
+                    "endedAtMs": 1_794_765_802_000_i64,
+                    "hardwareKind": "computer",
+                    "incognito": false,
+                    "offline": false,
+                    "platform": "mac",
+                    "playedMs": 200_000,
+                    "reasonEnd": "trackdone",
+                    "reasonStart": "trackdone",
+                    "shuffle": false,
+                    "skipped": false,
+                    "via": "app",
+                },
+                "title": "Paper Kites",
+            },
+            "zoneBasis": "none",
+        })
+    );
+    assert_eq!(
+        first_run,
+        serde_json::json!({
+            "appliedAtMs": 1_794_776_400_000_i64,
+            "appliedByServerId": "server_01a1e10280807021a223242526272829",
+            "createdAtMs": 1_794_776_400_000_i64,
+            "endpointId": "endpoint_01a1e10280807adb9cdddedfe0e1e2e3",
+            "importRunId": "importrun_01010101010101010101010101010101",
+            "newStreams": 3,
+            "reader": "ritornelctl 0.1.0",
+            "recordsHash": "b9ab8ea9a6e4ff53d673d85f066fd7f107de680495db68a589ab888c26470bd4",
+            "streams": 3,
+            "undoneAtMs": 1_794_776_400_000_i64,
+        })
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(run_streams.lines().next().unwrap()).unwrap(),
+        serde_json::json!({
+            "endpointId": "endpoint_01a1e10280807adb9cdddedfe0e1e2e3",
+            "externalKey": concat!(
+                "7370313a313739343736353830323030303a",
+                "3230303030303a50617065724b697465733a30"
+            ),
+            "importRunId": "importrun_01010101010101010101010101010101",
+        })
+    );
     let manifest: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(scratch.path().join("manifest.json")).unwrap(),
     )
@@ -1909,7 +1994,7 @@ fn a_later_reader_says_again_what_a_stream_played_on_and_stores_no_row() {
     let rig = rig();
     let first = stream(T0 - 3 * HOUR, 200_000, "Paper Kites");
     apply(&rig, 1, vec![first.clone()]);
-    let device = "SELECT coalesce(platform, '-') || ' ' || coalesce(device_kind, '-') || ' ' || \
+    let device = "SELECT coalesce(platform, '-') || ' ' || coalesce(hardware_kind, '-') || ' ' || \
                   coalesce(via, '-') || ' ' || run_id FROM import_run_stream \
                   ORDER BY run_id DESC LIMIT 1";
     assert_eq!(rig.one(device), "mac computer app 1");
@@ -2178,7 +2263,7 @@ fn scrobbles_that_arrive_after_their_streams_join_them_as_a_rebuild_would() {
     // scrobble's verdict.
     assert_eq!(
         rig.one(
-            "SELECT pe.time_anchor || ':' || pe.count_basis || ':' || pe.ms_played
+            "SELECT pe.time_anchor || ':' || pe.count_basis || ':' || pe.played_ms
              FROM play_event pe JOIN play_event_observation peo ON peo.play_event_id = pe.id
              WHERE peo.joined_by = 'start' ORDER BY pe.event_at_ms LIMIT 1"
         ),
@@ -2392,7 +2477,7 @@ fn cancel_while_queued<T: Send + 'static>(
             )
             .unwrap()
             .unwrap();
-        assert_eq!(cancelled.state, crate::JobState::Cancelling);
+        assert_eq!(cancelled.state, crate::JobState::Canceling);
         drop(release);
         holder.join().unwrap();
         writer.join().unwrap()
@@ -2798,7 +2883,7 @@ fn streams_of_one_track_keep_each_its_own_spelling() {
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .map(|line| {
-            let import = &line["import"];
+            let import = &line["streamImport"];
             format!(
                 "{} / {} / {}",
                 import["title"], import["artist"], import["album"]
@@ -2827,7 +2912,7 @@ fn streams_of_one_track_keep_each_its_own_spelling() {
         "conn_country",
         "connCountry",
         "platform",
-        "deviceKind",
+        "hardwareKind",
         "\"via\"",
     ] {
         assert!(!records.contains(private), "{private} in {records}");

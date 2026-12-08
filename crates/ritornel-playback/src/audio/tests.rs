@@ -1791,8 +1791,8 @@ impl Pipeline {
         let ids = self
             .server
             .read(|connection| {
-                let mut statement =
-                    connection.prepare("SELECT listen_uuid FROM observation_outbox ORDER BY id")?;
+                let mut statement = connection
+                    .prepare("SELECT observation_uuid FROM observation_outbox ORDER BY id")?;
                 let rows = statement.query_map([], |row| row.get::<_, [u8; 16]>(0))?;
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
             })
@@ -1839,7 +1839,7 @@ fn an_album_played_through_the_real_pipeline_is_its_samples_and_each_listen_begi
     for (listen, track) in staged.iter().zip(&rig.album) {
         let ended = listen.ended.as_ref().unwrap();
         assert_eq!(
-            (listen.heard.ms_played, ended.end_reason.as_str()),
+            (listen.heard.played_ms, ended.end_reason.as_str()),
             (track.length_ms, "finished")
         );
     }
@@ -1901,11 +1901,11 @@ fn a_song_taken_out_of_up_next_in_the_last_half_second_is_never_heard_through_th
     assert_eq!(*tap.lock().unwrap(), expected);
     let [one, three] = rig.staged().try_into().unwrap();
     assert_eq!(
-        (one.ended.unwrap().end_reason.as_str(), one.heard.ms_played),
+        (one.ended.unwrap().end_reason.as_str(), one.heard.played_ms),
         ("finished", 1_000)
     );
     assert_eq!(three.started.start_reason.as_str(), "auto_advance");
-    assert_eq!(three.heard.ms_played, 1_000);
+    assert_eq!(three.heard.played_ms, 1_000);
 }
 
 #[test]
@@ -1942,7 +1942,7 @@ fn an_output_that_goes_away_mid_track_saves_where_it_was_heard_and_play_goes_on_
     let ended = lost.ended.clone().unwrap();
     assert_eq!(ended.end_reason.as_str(), "output_lost");
     assert_eq!(
-        (ended.end_position_ms, lost.heard.ms_played),
+        (ended.end_position_ms, lost.heard.played_ms),
         (saved, saved)
     );
     assert!((500..1_500).contains(&saved), "saved at {saved} of 2000");
@@ -1956,7 +1956,7 @@ fn an_output_that_goes_away_mid_track_saves_where_it_was_heard_and_play_goes_on_
     assert_eq!(resumed.started.continues, Some(lost.started.listen_id));
     assert_eq!(resumed.started.start_position_ms, saved);
     assert!(
-        (saved + resumed.heard.ms_played - 2_000).abs() <= 1,
+        (saved + resumed.heard.played_ms - 2_000).abs() <= 1,
         "{resumed:?}"
     );
 }
@@ -2023,7 +2023,7 @@ fn an_output_that_stops_taking_sound_while_playing_is_lost_where_it_stopped_and_
     let ended = lost.ended.clone().unwrap();
     assert_eq!(ended.end_reason.as_str(), "output_lost");
     assert_eq!(
-        (lost.heard.ms_played, ended.end_position_ms),
+        (lost.heard.played_ms, ended.end_position_ms),
         (heard, heard)
     );
     assert_eq!(
@@ -2093,7 +2093,7 @@ fn an_output_that_stops_taking_sound_while_playing_is_lost_where_it_stopped_and_
     assert_eq!(resumed.started.continues, Some(lost.started.listen_id));
     assert_eq!(resumed.started.start_position_ms, heard);
     assert!(
-        (heard + resumed.heard.ms_played - 2_000).abs() <= 1,
+        (heard + resumed.heard.played_ms - 2_000).abs() <= 1,
         "{resumed:?}"
     );
 }
@@ -2131,7 +2131,7 @@ fn an_output_that_asks_for_nothing_while_paused_is_closed_and_the_first_resume_p
     let [listen] = rig.staged().try_into().unwrap();
     let ended = listen.ended.as_ref().unwrap();
     assert_eq!(ended.end_reason.as_str(), "finished");
-    assert!((listen.heard.ms_played - 1_000).abs() <= 1, "{listen:?}");
+    assert!((listen.heard.played_ms - 1_000).abs() <= 1, "{listen:?}");
 }
 
 #[test]
@@ -2180,7 +2180,7 @@ fn an_output_closed_while_paused_is_let_go_and_play_carries_the_listen_on_throug
         (ended.end_reason.as_str(), listen.heard.pause_count),
         ("finished", 1)
     );
-    assert!((listen.heard.ms_played - 2_000).abs() <= 1, "{listen:?}");
+    assert!((listen.heard.played_ms - 2_000).abs() <= 1, "{listen:?}");
     assert_eq!(listen.heard.ranges_json, "[[0,2000]]");
 }
 
@@ -2276,7 +2276,7 @@ fn an_output_that_stops_asking_just_before_a_resume_is_opened_afresh_and_plays_o
         listen.ended.as_ref().unwrap().end_reason.as_str(),
         "finished"
     );
-    assert!((listen.heard.ms_played - 1_000).abs() <= 1, "{listen:?}");
+    assert!((listen.heard.played_ms - 1_000).abs() <= 1, "{listen:?}");
 }
 
 #[test]

@@ -953,7 +953,7 @@ pub enum SyncRunErrorCode {
     /// The device transport or driver returned an error.
     Device,
     /// The device session rejected the write authority.
-    NotAuthorised,
+    NotAuthorized,
     /// Repeated write failures stopped the run.
     WriteFailed,
     /// An internal library or storage error stopped the run.
@@ -1292,7 +1292,7 @@ pub enum SyncActionErrorCode {
     /// The run was cut off when the device or server went away.
     CutOff,
     /// The device session rejected the write authority.
-    NotAuthorised,
+    NotAuthorized,
     /// The action referenced no track or file recipe.
     NoTrack,
     /// The storage epoch ended before an in-doubt action could be settled.

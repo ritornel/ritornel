@@ -307,7 +307,7 @@ fn finish(
         let since: BTreeSet<i64> = connection
             .prepare(
                 "SELECT id FROM history_observation
-                 WHERE id > ?1 AND kind <> 'correction'",
+                 WHERE id > ?1 AND kind <> 'adjustment'",
             )?
             .query_map([last], |row| row.get(0))?
             .collect::<Result<_, _>>()?;

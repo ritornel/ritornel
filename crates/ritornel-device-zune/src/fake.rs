@@ -1216,10 +1216,10 @@ fn marker_write_is_atomic_prefers_highest_epoch_and_protects_unreadable_or_misma
         Some(higher_epoch)
     );
 
-    // Removing with an outdated epoch returns NotAuthorised and leaves markers intact.
+    // Removing with an outdated epoch returns NotAuthorized and leaves markers intact.
     assert!(matches!(
         session.remove_marker(&auth2, Marker::Root),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
     assert!(session.read_marker(Marker::Root).unwrap().is_some());
 
@@ -1229,7 +1229,7 @@ fn marker_write_is_atomic_prefers_highest_epoch_and_protects_unreadable_or_misma
     assert_eq!(session.read_marker(Marker::Root).unwrap(), None);
 
     // Unreadable markers (non-UTF-8, newer format, oversized) read as Some(unparseable),
-    // never None, and remove_marker refuses with NotAuthorised rather than deleting them!
+    // never None, and remove_marker refuses with NotAuthorized rather than deleting them!
     for bad_bytes in [
         vec![0xff, 0xfe, 0xfd],
         b"{\"format\":99,\"target\":\"00000000000000000000000000000000\"}".to_vec(),
@@ -1257,7 +1257,7 @@ fn marker_write_is_atomic_prefers_highest_epoch_and_protects_unreadable_or_misma
         assert!(RootMarker::parse(read.as_deref().unwrap()).is_err());
         assert!(matches!(
             session.remove_marker(&auth3, Marker::Root),
-            Err(DeviceError::NotAuthorised)
+            Err(DeviceError::NotAuthorized)
         ));
         // Overwriting via write_marker cleans up the stale/oversized handle.
         let fresh = RootMarker {
@@ -1441,7 +1441,7 @@ fn put_rejects_preflight_errors_and_rolls_back_both_mp3_and_orphan_album() {
             },
             &TestProgress::none(),
         ),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
 
     // 2. Insufficient room including cover + album cluster fails preflight with NoSpace.
@@ -1849,7 +1849,7 @@ fn failed_reinventory_invalidates_authority_and_stat_refreshes_cache_miss() {
     );
     assert!(matches!(
         session.clear_partial(&auth),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
     assert!(matches!(
         session.retag(
@@ -1861,7 +1861,7 @@ fn failed_reinventory_invalidates_authority_and_stat_refreshes_cache_miss() {
             },
             &TrackMetadata::default()
         ),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
     assert!(matches!(
         session.delete(
@@ -1872,11 +1872,11 @@ fn failed_reinventory_invalidates_authority_and_stat_refreshes_cache_miss() {
                 sampled: Digest([0; 32])
             },
         ),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
     assert!(matches!(
         session.write_marker(&auth, Marker::Root, "{}"),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
 
     // Track appears on device after cache was populated: stat refreshes once and finds it!
@@ -2899,14 +2899,14 @@ fn cancelled_inventory_returns_cancelled_and_clears_authority() {
     ));
     assert!(matches!(
         session.clear_partial(&auth),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
     assert!(matches!(
         session.clear_partial(&Authority {
             inventory: scope.inventory,
             ..auth
         }),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
 
     // Late cancellation (after `get_object_handles` returns empty) must also
@@ -2929,7 +2929,7 @@ fn cancelled_inventory_returns_cancelled_and_clears_authority() {
             inventory: late_scope.inventory,
             ..auth
         }),
-        Err(DeviceError::NotAuthorised)
+        Err(DeviceError::NotAuthorized)
     ));
 }
 

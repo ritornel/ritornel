@@ -203,7 +203,7 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
     assert_eq!(
         (
             here.started.player,
-            (here.started.device_kind, here.started.via),
+            (here.started.hardware_kind, here.started.via),
             here.started.platform,
             here.started.output_name.as_deref(),
             here.started.copy_kind
@@ -220,7 +220,7 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
         (
             there.started.player,
             there.started.played_on_server,
-            (there.started.device_kind, there.started.via),
+            (there.started.hardware_kind, there.started.via),
             there.started.platform,
             there.started.output_name.as_deref(),
             there.started.copy_kind,
@@ -341,19 +341,14 @@ fn two_players_of_one_server_keep_their_own_queues_listens_and_places() {
         .read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT DISTINCT e.name || ' ' || json_extract(o.record, '$.copyKind') || ' '
-                        || coalesce(json_extract(o.record, '$.deviceKind'), '-') || ' '
+                        || coalesce(json_extract(o.record, '$.hardwareKind'), '-') || ' '
                         || coalesce(json_extract(o.record, '$.via'), '-')
                  FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
                  JOIN server s ON s.id = e.server_id
                  WHERE o.kind = 'capture'
-                   AND json_extract(o.record, '$.playedOnServer') = (
-                       SELECT lower(substr(hex(s.public_uuid), 1, 8)
-                              || '-' || substr(hex(s.public_uuid), 9, 4)
-                              || '-' || substr(hex(s.public_uuid), 13, 4)
-                              || '-' || substr(hex(s.public_uuid), 17, 4)
-                              || '-' || substr(hex(s.public_uuid), 21))
-                   )
+                   AND json_extract(o.record, '$.playedOnServerId')
+                       = 'server_' || lower(hex(s.public_uuid))
                  ORDER BY 1",
             )?;
             let rows = statement.query_map([], |row| row.get(0))?;
@@ -480,7 +475,7 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    assert_eq!((play.listens.len(), play.ms_played), (3, Some(140_000)));
+    assert_eq!((play.listens.len(), play.played_ms), (3, Some(140_000)));
     let endpoints: i64 = rig
         .library
         .read(|connection| {
@@ -633,7 +628,7 @@ fn remote_seeks_move_the_playhead_and_preserve_only_the_heard_ranges() {
         .unwrap()
         .unwrap()
         .heard;
-    assert_eq!((heard.ms_played, heard.seek_count), (10000, 2));
+    assert_eq!((heard.played_ms, heard.seek_count), (10000, 2));
     assert_eq!(device.player.state().seeks, 2);
     assert_eq!(heard.ranges_json, "[[0,5000],[50000,52000]]");
 }

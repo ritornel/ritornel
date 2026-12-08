@@ -16,7 +16,7 @@ use crate::store::{
     staged_in, staged_record, staged_resumes,
 };
 use crate::{Clock, Error, ServerStore};
-use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
+use ritornel_store::history_record::{ContextId, LISTEN_RECORD_VERSION, ListenRecord};
 use ritornel_store::sqlite::snapshot;
 
 /// The most deliveries one pass makes.
@@ -36,7 +36,7 @@ pub struct Delivered {
     pub failed: Vec<(crate::Id, String)>,
     /// Deliveries permanently rejected by the hub, or whose staged listen
     /// cannot be read here, quarantined until retried or discarded by an
-    /// operator (`None` when the row's `listen_uuid` itself is malformed on
+    /// operator (`None` when the row's `observation_uuid` itself is malformed on
     /// disk).
     pub quarantined: Vec<(Option<crate::Id>, String)>,
     /// When the next delivery that is not due yet is due.
@@ -74,30 +74,32 @@ pub(crate) fn record(
         .ok_or(Error::Corrupt("a listen to deliver that is still open"))?;
     let started = &staged.started;
     Ok(ListenRecord {
-        v: LISTEN_RECORD_VERSION,
-        listen_id: started.listen_id,
-        listener: started.listener,
-        actor_session: actor,
-        played_on_server: started.played_on_server,
+        record_version: LISTEN_RECORD_VERSION,
+        observation_id: started.listen_id.into(),
+        listener_id: started.listener.into(),
+        actor_session_id: actor.map(Into::into),
+        played_on_server_id: started.played_on_server.into(),
         // A server's own player is the server: left out, as it was before
         // there were others, so a listen sent again is the same record.
-        player: Some(started.player).filter(|player| *player != started.played_on_server),
-        appearance: started.appearance,
-        asset: started.asset,
+        player_id: Some(started.player)
+            .filter(|player| *player != started.played_on_server)
+            .map(Into::into),
+        track_id: started.appearance.into(),
+        audio_asset_id: started.asset.into(),
         copy_kind: started.copy_kind.as_str().to_owned(),
-        device_kind: started.device_kind,
+        hardware_kind: started.hardware_kind,
         via: started.via,
-        source_item: started.source_item,
-        source_revision: started.source_revision,
+        source_item_id: started.source_item.into(),
+        source_revision_number: started.source_revision,
         started_at_ms: started.started_at_ms,
-        zone: started.zone.clone(),
+        zone_name: started.zone.clone(),
         started_mono_ms: started.started_mono_ms,
-        boot: started.boot,
+        boot_id: started.boot.into(),
         start_reason: started.start_reason.as_str().to_owned(),
-        continues: started.continues,
+        continues_observation_id: started.continues.map(Into::into),
         start_position_ms: started.start_position_ms,
         track_duration_ms: started.track_duration_ms,
-        ms_played: staged.heard.ms_played,
+        played_ms: staged.heard.played_ms,
         heard_ranges: Ranges::parse(&staged.heard.ranges_json),
         heard_ranges_approximate: staged.heard.ranges_approximate,
         max_position_ms: staged.heard.max_position_ms,
@@ -109,7 +111,9 @@ pub(crate) fn record(
         ended_mono_ms: ended.ended_mono_ms,
         handoff_mono_ms,
         context_kind: started.context_kind.as_str().to_owned(),
-        context_ref: started.context_ref,
+        context_id: started
+            .context_uuid
+            .and_then(|id| ContextId::named(started.context_kind.as_str(), id)),
         shuffle: started.shuffle,
         output_name: started.output_name.clone(),
         platform: started.platform,
@@ -230,7 +234,8 @@ pub fn deliver_listens_to(
             break;
         }
         let Some(listen_id) = delivery.listen_id else {
-            let reason = Error::Corrupt("corrupt listen_uuid in observation_outbox").to_string();
+            let reason =
+                Error::Corrupt("corrupt observation_uuid in observation_outbox").to_string();
             delivery_quarantined(server, delivery.row, reason.clone())?;
             done.quarantined.push((None, reason));
             continue;
@@ -307,9 +312,9 @@ mod tests {
                 tx.execute_batch("PRAGMA ignore_check_constraints = ON")?;
                 tx.execute(
                     "INSERT INTO observation_outbox (
-                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                        start_reason, start_position_ms, track_duration_ms, context_kind,
                        shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        end_position_ms, end_reason, ended_at_ms,
@@ -324,9 +329,9 @@ mod tests {
                 // Row 2: valid closed listen queued right after the corrupt row.
                 tx.execute(
                     "INSERT INTO observation_outbox (
-                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                        start_reason, start_position_ms, track_duration_ms, context_kind,
                        shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        end_position_ms, end_reason, ended_at_ms,
@@ -346,7 +351,7 @@ mod tests {
             &Destination {
                 library: library_id,
                 ingest: &|record| {
-                    assert_eq!(record.listen_id, good_id);
+                    assert_eq!(Id::from(record.observation_id), good_id);
                     Ok(DeliveryOutcome::Stored)
                 },
             },
@@ -379,13 +384,13 @@ mod tests {
 
         server
             .transact(move |tx, _, _| {
-                // Row 1: 15-byte listen_uuid written past CHECK constraints.
+                // Row 1: 15-byte observation_uuid written past CHECK constraints.
                 tx.execute_batch("PRAGMA ignore_check_constraints = ON")?;
                 tx.execute(
                     "INSERT INTO observation_outbox (
-                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                        start_reason, start_position_ms, track_duration_ms, context_kind,
                        shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        end_position_ms, end_reason, ended_at_ms,
@@ -400,9 +405,9 @@ mod tests {
                 // Row 2: valid closed listen queued right after the malformed UUID row.
                 tx.execute(
                     "INSERT INTO observation_outbox (
-                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                        start_reason, start_position_ms, track_duration_ms, context_kind,
                        shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        end_position_ms, end_reason, ended_at_ms,
@@ -422,7 +427,7 @@ mod tests {
             &Destination {
                 library: library_id,
                 ingest: &|record| {
-                    assert_eq!(record.listen_id, good_id);
+                    assert_eq!(Id::from(record.observation_id), good_id);
                     Ok(DeliveryOutcome::Stored)
                 },
             },

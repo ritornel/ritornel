@@ -1117,7 +1117,7 @@ mod tests {
                     "INSERT INTO playback_session (id, player_uuid, updated_at_ms)
                      VALUES (1, randomblob(16), 0), (2, randomblob(16), 0);
                      INSERT INTO queue_entry
-                       (id, player_uuid, public_uuid, appearance_uuid, position, context_kind,
+                       (id, player_uuid, public_uuid, track_uuid, position, context_kind,
                         added_at_ms)
                      SELECT id, player_uuid, zeroblob(16), zeroblob(16), 1, 'manual', 0
                      FROM playback_session;",

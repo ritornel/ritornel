@@ -278,7 +278,7 @@ impl Core {
             Ok(()) => (JobState::Succeeded, None),
             Err(e) => match e.as_ref() {
                 Error::JobStopped(JobStop::Shutdown) => return,
-                Error::JobStopped(JobStop::Cancelled) => (JobState::Cancelled, None),
+                Error::JobStopped(JobStop::Cancelled) => (JobState::Canceled, None),
                 e => (JobState::Failed, Some(e.to_string())),
             },
         };

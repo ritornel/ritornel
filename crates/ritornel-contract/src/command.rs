@@ -109,7 +109,7 @@ impl_command_result!(
     HistoryRebuilt,
     ImportsJobStarted,
     ImportsStaged,
-    JobCancelled,
+    JobCanceled,
     JobStarted,
     LastfmSyncStarted,
     LibraryCreated,

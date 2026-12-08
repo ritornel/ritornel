@@ -203,7 +203,7 @@ pub(crate) fn start_job(
     core.jobs().wake();
     // Cancelled as soon as it was there, before it was this device's.
     if let Ok(Some(now)) = stores.server().job(job.public_id)
-        && now.state == JobState::Cancelled
+        && now.state == JobState::Canceled
     {
         cancelled_unclaimed(core, &now);
     }
@@ -407,7 +407,7 @@ fn carry(core: &Arc<Core>, job: Job, shutdown: &Arc<AtomicBool>) {
         Some((DeviceOutcome::Complete | DeviceOutcome::FailedInPart, _)) => {
             (JobState::Succeeded, None)
         }
-        Some((DeviceOutcome::Stopped, _)) => (JobState::Cancelled, None),
+        Some((DeviceOutcome::Stopped, _)) => (JobState::Canceled, None),
         Some((_, why)) => (JobState::Failed, why),
     };
     // What is on the device now is read before the device is let go, so that
@@ -1859,9 +1859,9 @@ impl<'r, 'a> Copying<'r, 'a> {
                 Some(transfer) => self
                     .put(&todo, transfer, metadata.as_ref())
                     .map(|object| Some(object.key)),
-                None => Err(PutError::PreCall(DeviceError::NotAuthorised)),
+                None => Err(PutError::PreCall(DeviceError::NotAuthorized)),
             },
-            _ => Err(PutError::PreCall(DeviceError::NotAuthorised)),
+            _ => Err(PutError::PreCall(DeviceError::NotAuthorized)),
         };
         drop(transfer);
         #[cfg(any(test, feature = "test-hooks"))]
@@ -1887,10 +1887,10 @@ impl<'r, 'a> Copying<'r, 'a> {
 
     fn remove(&mut self, action: &Action) -> Result<(), DeviceError> {
         let Some(old) = action.expect_old else {
-            return Err(DeviceError::NotAuthorised);
+            return Err(DeviceError::NotAuthorized);
         };
         let Some((_, key)) = action.old.as_ref() else {
-            return Err(DeviceError::NotAuthorised);
+            return Err(DeviceError::NotAuthorized);
         };
         self.open.session.delete(&self.authority, key, old)
     }
@@ -1901,13 +1901,13 @@ impl<'r, 'a> Copying<'r, 'a> {
         metadata: Option<&TrackMetadata>,
     ) -> Result<ObjectKey, PutError> {
         let Some(old) = action.expect_old else {
-            return Err(PutError::PreCall(DeviceError::NotAuthorised));
+            return Err(PutError::PreCall(DeviceError::NotAuthorized));
         };
         let Some((_, key)) = action.old.as_ref() else {
-            return Err(PutError::PreCall(DeviceError::NotAuthorised));
+            return Err(PutError::PreCall(DeviceError::NotAuthorized));
         };
         let Some(metadata) = metadata else {
-            return Err(PutError::PreCall(DeviceError::NotAuthorised));
+            return Err(PutError::PreCall(DeviceError::NotAuthorized));
         };
         let Some(db) = self.open.session.object_db() else {
             return Err(PutError::PreCall(DeviceError::Unsupported));
@@ -1929,7 +1929,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             .as_ref()
             .and_then(Destination::upload_path)
         else {
-            return Err(PutError::PreCall(DeviceError::NotAuthorised));
+            return Err(PutError::PreCall(DeviceError::NotAuthorized));
         };
         let expected = expected_of(transfer);
         let storage = self.open.session.storage().map_err(PutError::PreCall)?;
@@ -2071,7 +2071,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             && !pre_call
             && !matches!(
                 failed,
-                DeviceError::NotAuthorised | DeviceError::NoSpace | DeviceError::Unsupported
+                DeviceError::NotAuthorized | DeviceError::NoSpace | DeviceError::Unsupported
             )
         {
             if matches!(failed, DeviceError::Cancelled) {
@@ -2122,7 +2122,7 @@ impl<'r, 'a> Copying<'r, 'a> {
                     };
                     self.look(old_key, None).map(|old| (None, old, true))
                 } else if device_assigned {
-                    // `NotAuthorised`, `NoSpace`, and `Unsupported` are
+                    // `NotAuthorized`, `NoSpace`, and `Unsupported` are
                     // guaranteed strictly pre-publish by `DeviceSession::put`.
                     let old = match &action.old {
                         Some((_, old_key)) => self.look(old_key, None),
@@ -2183,7 +2183,7 @@ impl<'r, 'a> Copying<'r, 'a> {
             DeviceError::Conflict(_) => SyncActionErrorCode::ChangedOnDevice,
             DeviceError::DigestMismatch => SyncActionErrorCode::DigestMismatch,
             DeviceError::Cancelled => SyncActionErrorCode::Stopped,
-            DeviceError::NotAuthorised => SyncActionErrorCode::NotAuthorised,
+            DeviceError::NotAuthorized => SyncActionErrorCode::NotAuthorized,
             _ => SyncActionErrorCode::WriteFailed,
         };
         let state = match (&failed, how) {
@@ -2214,8 +2214,8 @@ impl<'r, 'a> Copying<'r, 'a> {
         self.settle_live(todo, live_failed_state(state), Some((code, said.clone())));
         warn!(run = %self.run.run, ?code, error = %failed, "an action was not done");
         match failed {
-            DeviceError::NotAuthorised => {
-                return Err(Ended::Failed(SyncRunErrorCode::NotAuthorised, None));
+            DeviceError::NotAuthorized => {
+                return Err(Ended::Failed(SyncRunErrorCode::NotAuthorized, None));
             }
             // What is left is left whole, so that the last of what is wanted
             // is what goes without: what is of this window too.

@@ -18,7 +18,8 @@ fn library() -> (Scratch, Connection) {
            (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json, id3v1,
             layout, music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock,
             created_at_ms, rev)
-         VALUES (1, randomblob(16), 'player', 'rockbox', 1, 'Invented player', 'ready', 90, '{}', 0,
+         VALUES (1, randomblob(16), 'portable', 'rockbox', 1, 'Invented player', 'ready', 90,
+         '{}', 0,
                  'artist_album', 'Music', 'ask', 'nothing', 1, 0, 'local', 1, 8);
          INSERT INTO device_epoch (id, device_id, number, root_uuid, started_at_ms, rev)
          VALUES (1, 1, 1, randomblob(16), 1, 8);
@@ -222,7 +223,8 @@ fn a_policy_fits_the_kind_of_target_it_is_of() {
            (public_uuid, kind, family, removable, name, setup, endpoint_id, format_json, id3v1,
             layout, music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock,
             created_at_ms, rev)
-         VALUES (randomblob(16), 'player', 'rockbox', 1, 'Another', 'new', 1, '{}', 0, 'artist_album',
+         VALUES (randomblob(16), 'portable', 'rockbox', 1, 'Another', 'new', 1, '{}', 0,
+         'artist_album',
                  'Music', 'ask', 'nothing', 1, 0, 'local', 1, 8)",
     );
     db.execute_batch("UPDATE device SET endpoint_id = NULL, log_clock = NULL")
@@ -322,12 +324,9 @@ fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
          FROM (SELECT ? AS transport)",
         &["folder", "mass_storage", "mtp"],
     );
-    open_vocabulary(
-        &db,
-        "UPDATE device SET kind = ? WHERE id = 1",
-        &["player", "folder"],
-    );
-    // The target is of a kind that may have a purpose now, or none.
+    // A device's kind is closed, but a folder's purpose may be a word yet to come.
+    db.execute_batch("UPDATE device SET kind = 'folder' WHERE id = 1")
+        .unwrap();
     open_vocabulary(
         &db,
         "UPDATE device SET folder_purpose = ? WHERE id = 1",
@@ -340,19 +339,23 @@ fn a_vocabulary_that_grows_takes_any_word_but_an_empty_one() {
 #[test]
 fn a_word_yet_to_come_leaves_what_is_held_of_the_others_in_force() {
     let (_scratch, db) = library();
-    let later = "UPDATE device SET kind = 'later', removable = 0, on_connect = NULL,
-                        on_library_change = 'sync', folder_purpose = 'phone', limit_bytes = 1000";
-    db.execute_batch(later).unwrap();
+    let folder = "UPDATE device SET kind = 'folder', removable = 0, on_connect = NULL,
+                         on_library_change = 'sync', folder_purpose = 'phone', limit_bytes = 1000";
+    db.execute_batch(folder).unwrap();
     for sql in [
         // Whatever its kind.
         "UPDATE device SET on_connect = 'ask'",
         "UPDATE device SET on_library_change = NULL",
         "UPDATE device SET removable = 1, on_connect = 'ask', on_library_change = NULL",
-        // A player is removable, and has no purpose.
-        "UPDATE device SET kind = 'player'",
-        "UPDATE device SET kind = 'player', folder_purpose = NULL",
-        "UPDATE device SET kind = 'player', removable = 1, limit_bytes = NULL,
+        // A portable player is removable, and has no purpose.
+        "UPDATE device SET kind = 'portable'",
+        "UPDATE device SET kind = 'portable', folder_purpose = NULL",
+        "UPDATE device SET kind = 'portable', removable = 1, limit_bytes = NULL,
                 on_connect = 'ask', on_library_change = NULL",
+        // A kind is one of the two words.
+        "UPDATE device SET kind = 'later'",
+        "UPDATE device SET kind = 'player', removable = 1, folder_purpose = NULL,
+                limit_bytes = NULL, on_connect = 'ask', on_library_change = NULL",
     ] {
         refused(&db, sql);
     }
@@ -393,7 +396,8 @@ fn an_endpoint_stays_a_device_logs_while_a_target_or_a_read_names_it() {
         "INSERT INTO device_read
            (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
             file_hash, file_bytes, read_at_ms, host_server_id, rev)
-         VALUES (1, 'log', 90, randomblob(16), 0, 'playback.log', 1, zeroblob(32), 20, 5, 1, 8);
+         VALUES (1, 'device_log', 90, randomblob(16), 0, 'playback.log', 1, zeroblob(32), 20, 5,
+         1, 8);
          UPDATE device SET endpoint_id = NULL;",
     )
     .unwrap();
@@ -417,8 +421,9 @@ fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind(
             "INSERT INTO device_read
                (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
                 file_hash, file_bytes, byte_offset, bytes, read_at_ms, host_server_id,
-                device_clock_ms, host_clock_ms, host_zone, rev)
-             VALUES ({id}, 'log', {endpoint}, {group}, {ord}, 'playback.log', 1, zeroblob(32), 20,
+                device_clock_at_ms, host_clock_at_ms, host_zone, rev)
+             VALUES ({id}, 'device_log', {endpoint}, {group}, {ord}, 'playback.log', 1,
+             zeroblob(32), 20,
                      {off}, 5, 1, {clock}, 8)"
         )
     };
@@ -447,9 +452,9 @@ fn a_log_is_kept_as_it_was_read_and_a_line_is_of_an_observation_of_its_own_kind(
     db.execute_batch(
         "INSERT INTO device_read
            (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation,
-            file_hash, file_bytes, read_at_ms, host_server_id, device_clock_ms, host_clock_ms,
+            file_hash, file_bytes, read_at_ms, host_server_id, device_clock_at_ms, host_clock_at_ms,
             host_zone, rev)
-         VALUES (2, 'log', 90, randomblob(16), 0, 'playback.log', 2, zeroblob(32), 20, 6, 1,
+         VALUES (2, 'device_log', 90, randomblob(16), 0, 'playback.log', 2, zeroblob(32), 20, 6, 1,
                  NULL, NULL, 'America/New_York', 8)",
     )
     .unwrap();
@@ -510,7 +515,7 @@ fn library_device_skip_choice_and_last_observed_enforce_schema_invariants() {
         "INSERT INTO device
            (id, public_uuid, kind, family, removable, name, setup, format_json, id3v1, layout,
             music_root, when_full, on_connect, read_plays, scrobble_plays, created_at_ms, rev)
-         VALUES (2, randomblob(16), 'player', 'rockbox', 1, 'Other player', 'ready', '{}', 0,
+         VALUES (2, randomblob(16), 'portable', 'rockbox', 1, 'Other player', 'ready', '{}', 0,
                  'artist_album', 'Music', 'ask', 'nothing', 0, 0, 1, 8);",
     )
     .unwrap();
@@ -631,20 +636,20 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
         &db,
         "INSERT INTO sync_action
            (public_uuid, run_id, device_id, ordinal, kind, reason, bytes, carry_play_count,
-            carry_rating, state, detail_json, rev)
+            carry_raw_device_rating, state, detail_json, rev)
          VALUES (randomblob(16), 1, 1, 11, 'remove', 'not_wanted', 9, 2, 8, 'planned', '{}', 9)",
     );
     refused(
         &db,
         "INSERT INTO sync_action
            (public_uuid, run_id, device_id, ordinal, kind, reason, bytes, carry_play_count,
-            carry_rating, state, detail_json, rev)
+            carry_raw_device_rating, state, detail_json, rev)
          VALUES (randomblob(16), 1, 1, 12, 'replace', 'audio', 9, 2, NULL, 'planned', '{}', 9)",
     );
     db.execute_batch(
         "INSERT INTO sync_action
            (public_uuid, run_id, device_id, ordinal, kind, reason, bytes, carry_play_count,
-            carry_rating, state, detail_json, rev)
+            carry_raw_device_rating, state, detail_json, rev)
          VALUES (randomblob(16), 1, 1, 11, 'add', 'source', 9, 2, 8, 'planned', '{}', 9);
          INSERT INTO sync_action
            (public_uuid, run_id, device_id, ordinal, kind, reason, track_id, source_item_id,
@@ -660,12 +665,12 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
     refused(
         &db,
         "INSERT INTO device_read (kind, endpoint_id, read_at_ms, host_server_id, rev)
-         VALUES ('counter', 1, 100, 1, 9)",
+         VALUES ('device_counter', 1, 100, 1, 9)",
     );
     refused(
         &db,
         "INSERT INTO device_read (kind, endpoint_id, read_at_ms, host_server_id, rev)
-         VALUES ('counter', 90, 100, 1, 9)",
+         VALUES ('device_counter', 90, 100, 1, 9)",
     );
     // A player read by its counters, at a device_counter endpoint and with no log clock.
     db.execute_batch(
@@ -675,7 +680,7 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
            (id, public_uuid, kind, family, removable, name, setup, endpoint_id, format_json, id3v1,
             layout, music_root, when_full, on_connect, read_plays, scrobble_plays, log_clock,
             created_at_ms, rev)
-         VALUES (2, randomblob(16), 'player', 'zune', 1, 'Invented counter', 'ready', 91, '{}', 0,
+         VALUES (2, randomblob(16), 'portable', 'zune', 1, 'Invented counter', 'ready', 91, '{}', 0,
                  'artist_album', 'Music', 'ask', 'nothing', 1, 0, NULL, 1, 9);
          INSERT INTO device_epoch (id, device_id, number, root_uuid, started_at_ms, rev)
          VALUES (2, 2, 1, randomblob(16), 1, 9);
@@ -686,10 +691,10 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
                  '0000000000000002', zeroblob(32), 1000, zeroblob(32),
                  zeroblob(32), 2, 9);
          INSERT INTO device_read (id, kind, endpoint_id, read_at_ms, host_server_id, rev)
-         VALUES (10, 'counter', 91, 100, 1, 9);
+         VALUES (10, 'device_counter', 91, 100, 1, 9);
          INSERT INTO device_counter_snapshot
-           (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms, play_count,
-             rating, rev)
+           (id, endpoint_id, read_id, device_object_id, object_key, kind, taken_at_ms, play_count,
+             raw_device_rating, rev)
          VALUES (1, 91, 10, 2, '0000000000000002', 'read', 100, 2, 8, 9);",
     )
     .unwrap();
@@ -697,8 +702,8 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
     refused(
         &db,
         "INSERT INTO device_counter_snapshot
-           (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms, play_count,
-             rating, rev)
+           (id, endpoint_id, read_id, device_object_id, object_key, kind, taken_at_ms, play_count,
+             raw_device_rating, rev)
          VALUES (2, 91, 10, 1, '0000000000000001', 'read', 100, 2, 8, 9)",
     );
     // A counter play references a matching counter read and its file's source item.
@@ -713,7 +718,8 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
         )
     };
     // Cross-kind rejections: counter snapshot or counter observation cannot point
-    // at a 'log' device_read, nor can a device_log observation point at a 'counter' read.
+    // at a 'device_log' device_read, nor can a device_log observation point at a 'device_counter'
+    // read.
     db.execute_batch(
         "INSERT INTO history_endpoint (id, public_uuid, kind, name, rev)
          VALUES (99, randomblob(16), 'device_log', 'other.log', 9);
@@ -721,7 +727,7 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
            (id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name,
             generation, file_hash, file_bytes, read_at_ms, host_server_id, rev)
          VALUES
-           (11, 'log', 90, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 0, 'playback.log',
+           (11, 'device_log', 90, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 0, 'playback.log',
             1, randomblob(32), 10, 100, 1, 9);",
     )
     .unwrap();
@@ -732,7 +738,7 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
             generation, file_hash, file_bytes, byte_offset, bytes, read_at_ms,
             host_server_id, rev)
          VALUES
-           (12, 'log', 99, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'playback.log',
+           (12, 'device_log', 99, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'playback.log',
             1, randomblob(32), 10, 0, X'01', 100, 1, 9)",
     );
     refused(
@@ -742,7 +748,7 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
             generation, file_hash, file_bytes, byte_offset, bytes, read_at_ms,
             host_server_id, rev)
          VALUES
-           (12, 'log', 90, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'rotated.log',
+           (12, 'device_log', 90, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'rotated.log',
             1, randomblob(32), 10, 0, X'01', 100, 1, 9)",
     );
     refused(
@@ -752,14 +758,14 @@ fn mtp_identities_carries_and_counters_hold_their_rules() {
             generation, file_hash, file_bytes, byte_offset, bytes, read_at_ms,
             host_server_id, rev)
          VALUES
-           (12, 'log', 90, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'playback.log',
+           (12, 'device_log', 90, X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'playback.log',
             2, randomblob(32), 10, 0, X'01', 100, 1, 9)",
     );
     refused(
         &db,
         "INSERT INTO device_counter_snapshot
-           (id, endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
-            play_count, rating, rev)
+           (id, endpoint_id, read_id, device_object_id, object_key, kind, taken_at_ms,
+            play_count, raw_device_rating, rev)
          VALUES (2, 91, 11, 2, '0000000000000002', 'read', 100, 2, 8, 9)",
     );
     refused(&db, &play(1, "2", "11"));

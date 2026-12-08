@@ -90,11 +90,11 @@ fn normalized_artist_name(raw: Option<&str>) -> &str {
 }
 
 /// Maps any error that arises AFTER the first device mutation in `put()` so the
-/// three pre-publish-guaranteed error variants (`NotAuthorised`, `NoSpace`,
+/// three pre-publish-guaranteed error variants (`NotAuthorized`, `NoSpace`,
 /// `Unsupported`) can never escape after `delete_first` or `SendObjectPropList`.
 fn post_mutation_error(err: DeviceError) -> DeviceError {
     match err {
-        DeviceError::NotAuthorised | DeviceError::NoSpace | DeviceError::Unsupported => {
+        DeviceError::NotAuthorized | DeviceError::NoSpace | DeviceError::Unsupported => {
             DeviceError::Io(io::Error::other(format!(
                 "device error after mutation began: {err}"
             )))
@@ -284,7 +284,7 @@ impl ZuneSession {
         if self.inventory == Some(authority.inventory) {
             Ok(())
         } else {
-            Err(DeviceError::NotAuthorised)
+            Err(DeviceError::NotAuthorized)
         }
     }
 
@@ -295,9 +295,9 @@ impl ZuneSession {
         let marker = self
             .read_marker(Marker::Root)?
             .and_then(|text| RootMarker::parse(&text).ok())
-            .ok_or(DeviceError::NotAuthorised)?;
+            .ok_or(DeviceError::NotAuthorized)?;
         if marker.root != authority.root || marker.epoch != authority.epoch {
-            return Err(DeviceError::NotAuthorised);
+            return Err(DeviceError::NotAuthorized);
         }
         Ok(())
     }
@@ -1838,7 +1838,7 @@ impl DeviceSession for ZuneSession {
         put: Put<'_>,
         progress: &dyn Progress,
     ) -> Result<Object> {
-        // Strictly pre-publish checks: NotAuthorised, NoSpace, Unsupported,
+        // Strictly pre-publish checks: NotAuthorized, NoSpace, Unsupported,
         // Conflict (on old target), pre-transfer Cancelled, and 0-byte
         // DigestMismatch leave the device completely untouched.
         self.authorised(authority)?;
@@ -1908,7 +1908,7 @@ impl DeviceSession for ZuneSession {
         }
 
         // From this point on, device mutation begins. Never return the three
-        // pre-publish-guaranteed variants (`NotAuthorised`, `NoSpace`,
+        // pre-publish-guaranteed variants (`NotAuthorized`, `NoSpace`,
         // `Unsupported`) so crash recovery always inspects the device.
         let mutate = (|| -> Result<Object> {
             // If space requires deleting the replaced object first, delete it
@@ -2069,9 +2069,9 @@ impl DeviceSession for ZuneSession {
 
     fn write_marker(&mut self, authority: &Authority, marker: Marker, text: &str) -> Result<()> {
         self.stands_on(authority)?;
-        let parsed = RootMarker::parse(text).map_err(|_| DeviceError::NotAuthorised)?;
+        let parsed = RootMarker::parse(text).map_err(|_| DeviceError::NotAuthorized)?;
         if parsed.root != authority.root || parsed.epoch != authority.epoch {
-            return Err(DeviceError::NotAuthorised);
+            return Err(DeviceError::NotAuthorized);
         }
         match marker {
             Marker::Root => {
@@ -2157,10 +2157,10 @@ impl DeviceSession for ZuneSession {
                     }
                 }
                 let Some((_, current)) = best_valid else {
-                    return Err(DeviceError::NotAuthorised);
+                    return Err(DeviceError::NotAuthorized);
                 };
                 if current.root != authority.root || current.epoch != authority.epoch {
-                    return Err(DeviceError::NotAuthorised);
+                    return Err(DeviceError::NotAuthorized);
                 }
                 for handle in owned_handles {
                     match self.delete_object_checked(handle) {

@@ -285,14 +285,14 @@ struct Listen1 {
     endpoint: String,
     title: String,
     copy_kind: String,
-    device_kind: Option<String>,
+    hardware_kind: Option<String>,
     via: Option<String>,
     output_name: Option<String>,
     platform: Option<String>,
     start_reason: String,
     end_reason: String,
     continues: Option<Vec<u8>>,
-    ms_played: i64,
+    played_ms: i64,
     end_position_ms: i64,
 }
 
@@ -301,7 +301,8 @@ async fn listens(data_dir: &Path, count: usize) -> Vec<Listen1> {
     let found = until(&format!("history has {count} listens"), || async {
         let mut statement = db
             .prepare(
-                "SELECT o.external_key, e.player_uuid, e.name, o.record, o.continues_external_key
+                "SELECT o.external_key, e.player_uuid, e.name, o.record,
+                o.continues_observation_uuid
                  FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
                  WHERE o.kind = 'capture'
@@ -312,26 +313,26 @@ async fn listens(data_dir: &Path, count: usize) -> Vec<Listen1> {
             .query_map([], |row| {
                 let record: Value = serde_json::from_str(&row.get::<_, String>(3)?).unwrap();
                 let text = |key: &str| record[key].as_str().map(str::to_owned);
-                let appearance: ritornel_client::contract::Id =
-                    text("appearance").unwrap().parse().unwrap();
+                let track: ritornel_client::contract::TrackId =
+                    text("trackId").unwrap().parse().unwrap();
                 Ok(Listen1 {
                     id: row.get(0)?,
                     player: row.get(1)?,
                     endpoint: row.get(2)?,
                     title: db.query_row(
                         "SELECT display_title FROM track WHERE public_uuid = ?1",
-                        [appearance.as_bytes()],
+                        [track.as_bytes()],
                         |row| row.get(0),
                     )?,
                     copy_kind: text("copyKind").unwrap(),
-                    device_kind: text("deviceKind"),
+                    hardware_kind: text("hardwareKind"),
                     via: text("via"),
                     output_name: text("outputName"),
                     platform: text("platform"),
                     start_reason: text("startReason").unwrap(),
                     end_reason: text("endReason").unwrap(),
                     continues: row.get(4)?,
-                    ms_played: record["msPlayed"].as_i64().unwrap(),
+                    played_ms: record["playedMs"].as_i64().unwrap(),
                     end_position_ms: record["endPositionMs"].as_i64().unwrap(),
                 })
             })
@@ -350,7 +351,7 @@ impl Listen1 {
         assert_eq!(self.player, PLAYER.as_bytes(), "{self:?}");
         assert_eq!(self.endpoint, NAME);
         assert_eq!(self.copy_kind, "stream_master");
-        assert_eq!(self.device_kind.as_deref(), Some("speaker"));
+        assert_eq!(self.hardware_kind.as_deref(), Some("speaker"));
         assert_eq!(self.via.as_deref(), Some("upnp"));
         assert_eq!(self.output_name.as_deref(), Some(NAME));
         assert_eq!(self.platform, None);
@@ -507,7 +508,7 @@ async fn the_speaker_fetches_each_track_and_runs_on_into_the_next() {
             (first.title.as_str(), first.end_reason.as_str()),
             (FIRST, "finished")
         );
-        assert!(first.ms_played >= 1000, "{first:?}");
+        assert!(first.played_ms >= 1000, "{first:?}");
 
         // A stop tells the speaker to, and what was heard is kept.
         hub.heard(PLAYER).await;
@@ -614,7 +615,7 @@ async fn a_move_to_the_speaker_and_back_carries_the_queue_and_one_chain_of_liste
         let first = hub.listens(1).await.remove(0);
         assert_eq!(first.player, own.as_bytes());
         assert_eq!((&*first.copy_kind, first.via.as_deref()), ("master", None),);
-        assert!(first.device_kind.is_none());
+        assert!(first.hardware_kind.is_none());
         assert!(first.platform.is_some());
         assert!(first.output_name.is_some());
 
@@ -631,7 +632,7 @@ async fn a_move_to_the_speaker_and_back_carries_the_queue_and_one_chain_of_liste
         let second = hub.listens(2).await.remove(1);
         second.was_on_the_speaker();
         assert_eq!(second.continues.as_ref(), Some(&first.id));
-        assert!(second.ms_played >= 1000, "{second:?}");
+        assert!(second.played_ms >= 1000, "{second:?}");
 
         hub.call("playback.stop", json!({})).await;
         let third = hub.listens(3).await.remove(2);

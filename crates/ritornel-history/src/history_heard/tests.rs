@@ -260,7 +260,7 @@ impl Rig {
                         ),
                     )?;
                     c.execute(
-                        "INSERT INTO source_item (public_uuid, source_instance_id, item_kind,
+                        "INSERT INTO source_item (public_uuid, source_id, item_kind,
                                                   provider_key, size_bytes, mtime_ms,
                                                   first_seen_at_ms, current_recording_id, rev)
                          VALUES (?1, ?2, 'file', ?3, 1000, 0, 0, ?4, ?5)",

@@ -442,7 +442,7 @@ pub(crate) async fn sweep(core: std::sync::Arc<Core>) {
 fn stopped_early(core: &Core, job: &ritornel_engine::Job, cancel: &JobCancel) -> bool {
     match cancel.stopped() {
         Some(JobStop::Cancelled) => {
-            finish(core, job, JobState::Cancelled, None);
+            finish(core, job, JobState::Canceled, None);
             true
         }
         Some(JobStop::Shutdown) => true,
@@ -529,7 +529,7 @@ fn dry_run_job(
                 .staging()
                 .save_report_guarded(params.run_id, begun_at, &report, &cancel)
             {
-                Ok(Err(JobStop::Cancelled)) => finish(core, &job, JobState::Cancelled, None),
+                Ok(Err(JobStop::Cancelled)) => finish(core, &job, JobState::Canceled, None),
                 Ok(Err(JobStop::Shutdown)) => {}
                 Ok(Ok(true)) => finish(core, &job, JobState::Succeeded, None),
                 Ok(Ok(false)) => failed(
@@ -672,7 +672,7 @@ fn apply_job(
     });
     match applied {
         Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
-            finish(core, &job, JobState::Cancelled, None)
+            finish(core, &job, JobState::Canceled, None)
         }
         Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => {}
         Some(Ok((_, report))) => {
@@ -745,7 +745,7 @@ fn undo_job(
     });
     match undone {
         Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
-            finish(core, &job, JobState::Cancelled, None)
+            finish(core, &job, JobState::Canceled, None)
         }
         Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => {}
         Some(Ok(_)) => finish(core, &job, JobState::Succeeded, None),

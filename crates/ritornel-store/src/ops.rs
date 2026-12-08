@@ -574,7 +574,7 @@ pub struct ServerOutboxPage {
 sql_row! {
     struct OutboxInspectRow {
         id: i64,
-        listen_uuid: Vec<u8>,
+        observation_uuid: Vec<u8>,
         attempts: i64,
         next_attempt_at_ms: i64,
         last_error: Option<String>,
@@ -641,7 +641,7 @@ impl ServerStore {
             .map(|row| InspectedOutboxItem {
                 row_id: row.id,
                 kind: "history.ingest".to_owned(),
-                dedupe_key: format_key(&row.listen_uuid),
+                dedupe_key: format_key(&row.observation_uuid),
                 attempts: unsigned_u32(row.attempts),
                 next_attempt_at_ms: row.next_attempt_at_ms,
                 last_error: show_paths.then_some(row.last_error).flatten(),

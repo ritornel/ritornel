@@ -7,7 +7,7 @@ use std::sync::{Arc, PoisonError};
 use ritornel_contract::methods::{ImagesImport, JobsCancel, LibraryScan, Method, SourcesAdd};
 use ritornel_contract::{
     ErrorCode, ErrorReason, Event, ImageFolder, ImageFolders, ImagesImported, ImportImagesParams,
-    Job, JobCancelParams, JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget,
+    Job, JobCancelParams, JobCanceled, JobDetail, JobGetParams, JobItem, JobState, JobTarget,
     JobsEvent, JobsList, LibraryStats, Receipt, ReviewList, RpcError, ScanStartParams, ScanStarted,
     Source, SourceAdded, SourceId, SourceKind, SourcesAddParams, SourcesList,
 };
@@ -657,7 +657,7 @@ impl Core {
         stores: &Stores,
         params: &JobCancelParams,
         session: &crate::session::Session,
-    ) -> Result<JobCancelled, RpcError> {
+    ) -> Result<JobCanceled, RpcError> {
         let found = stores
             .server
             .job(params.job_id.into())
@@ -685,13 +685,13 @@ impl Core {
         self.publish_stored_job(stores, &asked);
         #[cfg(feature = "portable-sync")]
         if found.kind == crate::devices::JOB {
-            if asked.state == JobState::Cancelled {
+            if asked.state == JobState::Canceled {
                 crate::devices::cancelled_unclaimed(self, &asked);
             } else if !asked.state.ended() {
                 crate::devices::stopping(self, &asked);
             }
         }
-        Ok(JobCancelled {
+        Ok(JobCanceled {
             receipt: if asked.state.ended() {
                 Receipt::done(params.command_id, None)
             } else {
