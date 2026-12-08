@@ -587,9 +587,6 @@ pub struct Player {
     /// rather than finding it near its start and going back an entry.
     restarted: VecDeque<Command>,
     failures_in_a_row: u32,
-    /// The loaded track's span and the entry following it that could not
-    /// be prepared: not tried again until either changes.
-    unprepared: Option<(u64, Id)>,
     last_progress_mono: i64,
     last_progress_sent: Option<(Id, i64, bool)>,
     volume: f64,
@@ -731,7 +728,6 @@ impl Player {
             seeks: 0,
             restarted: VecDeque::new(),
             failures_in_a_row: 0,
-            unprepared: None,
             last_progress_mono: mono,
             last_progress_sent: None,
             volume,
@@ -1370,6 +1366,21 @@ impl Player {
         events: &mut Vec<PlayerEvent>,
     ) -> Result<(), Error> {
         self.start_entry(server, library, events, true)
+            .inspect_err(|_| self.pause_if_stranded())
+    }
+
+    /// Pauses a player left buffering on nothing, which no tick moves on
+    /// from, so that play opens its entry again. A handoff still to start
+    /// is left to the next tick.
+    fn pause_if_stranded(&mut self) {
+        if let Phase::Buffering {
+            fetching: None,
+            start_handoff: false,
+            ..
+        } = self.phase
+        {
+            self.phase.pause_playing();
+        }
     }
 
     /// As [`start`](Self::start), preparing what follows before the track
@@ -1381,23 +1392,24 @@ impl Player {
         events: &mut Vec<PlayerEvent>,
         prepare_first: bool,
     ) -> Result<(), Error> {
-        let roots = roots(server)?;
         loop {
             let Some(entry) = self.entry().cloned() else {
                 self.phase = Phase::Stopped;
                 return Ok(());
             };
-            if let Some(track) = library.track(entry.appearance)? {
-                self.display = Some(track);
-            } else if self
+            // Another entry's track is not shown, should a read below fail.
+            if self
                 .display
                 .as_ref()
-                .is_none_or(|track| track.appearance != entry.appearance)
+                .is_some_and(|track| track.appearance != entry.appearance)
             {
                 self.display = None;
             }
+            if let Some(track) = library.track(entry.appearance)? {
+                self.display = Some(track);
+            }
             let held = self.recorder.held().is_some();
-            let opened = self.open(&entry, library, &roots)?;
+            let opened = self.open(&entry, library, &roots(server)?)?;
             // A held listen that another copy ended is saved at once.
             if held && self.recorder.held().is_none() {
                 self.save(server, events);
@@ -2321,9 +2333,7 @@ impl Player {
         // did, the listen it closed and the failure, is still said.
         if let Err(error) = moved_on {
             tracing::error!(%error, "could not move on from the track that ended");
-            if matches!(self.phase, Phase::Buffering { fetching: None, .. }) {
-                self.phase.pause_playing();
-            }
+            self.pause_if_stranded();
             self.changed(&mut events);
             return Ok(events);
         }
@@ -2711,9 +2721,10 @@ impl Player {
 
     /// Lets the entry prepared to follow the current one go, if an edit has
     /// changed what follows: the next tick prepares what follows now. It is
-    /// kept while the same entry still follows for the same reason, so that
-    /// an edit elsewhere costs no join, and where the output has run into it
-    /// already, when the join takes it wherever it is.
+    /// kept while the same entry still follows for the same reason (for any,
+    /// where it was not opened), so that an edit elsewhere costs no join nor
+    /// a lookahead that failed tried again, and where the output has run into
+    /// it already, when the join takes it wherever it is.
     fn forget_prepared(&mut self) {
         let Some(prepared) = self.phase.active().and_then(|a| a.prepared.as_ref()) else {
             return;
@@ -2726,7 +2737,9 @@ impl Player {
             let entry = self.queue.get(index)?.entry_id;
             Some((entry, Some(self.follows_by(index))))
         });
-        if follows == Some((prepared.entry_id, decided)) {
+        if follows.is_some_and(|(entry, reason)| {
+            entry == prepared.entry_id && decided.is_none_or(|decided| Some(decided) == reason)
+        }) {
             return;
         }
         if self.renderer.cancel_next()
@@ -2738,19 +2751,19 @@ impl Player {
 
     /// Best-effort wrapper around [`Self::prepare_next`] so a lookahead
     /// error never aborts or suppresses events for an already-playing
-    /// track. It is tried once for each track loaded and entry following
-    /// it, not at every tick: one that cannot be prepared loads at its turn.
+    /// track. The entry that could not be prepared is not tried again at
+    /// every tick: it loads at its turn, as one declined does.
     fn try_prepare_next(&mut self, server: &ServerStore, library: Option<&dyn Catalog>) {
-        let next = self.following().and_then(|index| self.queue.get(index));
-        let span = self.phase.loaded().map(|loaded| loaded.span);
-        let tried = span.zip(next.map(|entry| entry.entry_id));
-        if tried.is_some() && tried == self.unprepared {
-            return;
-        }
-        self.unprepared = None;
         if let Err(error) = self.prepare_next(server, library) {
             tracing::warn!(%error, "could not prepare next track for gapless transition");
-            self.unprepared = tried;
+            let next = self.following().and_then(|index| self.queue.get(index));
+            if let (Some(entry_id), Some(a)) = (next.map(|e| e.entry_id), self.phase.active_mut()) {
+                a.prepared = Some(Prepared {
+                    entry_id,
+                    loaded: None,
+                    display: None,
+                });
+            }
         }
     }
 

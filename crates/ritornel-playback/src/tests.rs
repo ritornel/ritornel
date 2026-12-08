@@ -5672,6 +5672,77 @@ fn unpreparable_next_song_is_tried_once_per_following_entry() {
 }
 
 #[test]
+fn unreadable_next_track_info_pauses_showing_none() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let mut rig = Rig::new();
+    rig.play_tracks(&[0, 1]);
+    rig.pass(239_000);
+    let catalog = FailSecondTrack {
+        inner: &rig.library,
+        fail_appearance: rig.tracks[1],
+        fail: AtomicBool::new(true),
+        refused: AtomicUsize::new(0),
+    };
+    // The first ends, and what the second is cannot be read: the player
+    // pauses on the second, showing nothing of the first.
+    let mut paused = None;
+    for _ in 0..3 {
+        rig.fake.advance(1_000);
+        let events = rig.player.tick(&rig.server, Some(&catalog)).unwrap();
+        if events.contains(&super::PlayerEvent::State) && paused.is_none() {
+            paused = Some(rig.player.state());
+        }
+    }
+    let state = paused.expect("the player never said it moved on");
+    let current = state.current.unwrap();
+    assert_eq!((state.status, current.index), (Status::Paused, 1));
+    assert!(current.track.is_none());
+}
+
+#[test]
+fn repeat_all_wrap_failing_on_resume_pauses() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let mut rig = Rig::new();
+    rig.fake.broken(file(1), "unreadable");
+    rig.set(None, Some(super::Repeat::All));
+    rig.break_writes("BEFORE UPDATE OF failed_reason ON queue_entry");
+    rig.play_tracks(&[0, 1]);
+    rig.pass(241_000);
+    // The second could not open nor be marked: the player waits on it.
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 1)
+    );
+
+    // Play marks it and goes round to the first, which cannot be read.
+    rig.heal();
+    let request = rig.request("playback.resume");
+    let catalog = FailSecondTrack {
+        inner: &rig.library,
+        fail_appearance: rig.tracks[0],
+        fail: AtomicBool::new(true),
+        refused: AtomicUsize::new(0),
+    };
+    let resumed = rig.player.resume(request, &rig.server, Some(&catalog));
+    assert!(resumed.is_err());
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 0)
+    );
+
+    rig.resume();
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Playing, 0)
+    );
+}
+
+#[test]
 fn playing_handoff_starts_playing_when_lookahead_prepare_fails_once() {
     use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
 
