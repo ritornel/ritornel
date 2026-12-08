@@ -115,8 +115,9 @@ fn source(row: &rusqlite::Row<'_>, hub: Id) -> rusqlite::Result<Source> {
 /// The bytes a hash of `len` bytes, written as hex, stands for. Anything
 /// but exactly `2 * len` hex digits is not a hash this program wrote.
 fn unhex(text: &str, len: usize) -> Result<Vec<u8>, Error> {
-    ritornel_contract::hex::decode(text)
-        .filter(|bytes| bytes.len() == len)
+    Some(text)
+        .filter(|text| text.len() == 2 * len)
+        .and_then(ritornel_contract::hex::decode)
         .ok_or(Error::Corrupt("a hash that is not hex of its length"))
 }
 
