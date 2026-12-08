@@ -103,7 +103,7 @@ fn render_status(status: &LastfmStatus) -> String {
                 if status.time_zones_set {
                     "`ritornelctl lastfm sync` runs it now"
                 } else {
-                    "add a zone with `ritornelctl history zone add`, then run \
+                    "add a zone with `ritornelctl history time-zones add`, then run \
                      `ritornelctl lastfm sync`"
                 }
             ),
@@ -115,7 +115,7 @@ fn render_status(status: &LastfmStatus) -> String {
         if status.time_zones_set {
             "set".to_owned()
         } else {
-            "none: add one with `ritornelctl history zone add`".to_owned()
+            "none: add one with `ritornelctl history time-zones add`".to_owned()
         },
     ));
     for count in &status.deliveries {

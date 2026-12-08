@@ -1,4 +1,4 @@
-//! `ritornelctl identity review`: the bindings marked for review, with the
+//! `ritornelctl ops identity-review`: the bindings marked for review, with the
 //! candidate each nearly matched and why it did not bind.
 
 use std::io::Write;

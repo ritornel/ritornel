@@ -429,7 +429,7 @@ fn settings_say_what_gave_each_and_the_wake_setting_is_changed_from_a_terminal()
     let scratch = scratch();
     let data_dir = scratch.data_dir();
     std::fs::create_dir_all(&data_dir).unwrap();
-    std::fs::write(data_dir.join("config.toml"), "cache_size = \"512 MiB\"\n").unwrap();
+    std::fs::write(data_dir.join("config.toml"), "cache_budget = \"512 MiB\"\n").unwrap();
     let server = start_with(&data_dir, &[("RITORNEL_NAME", "Kitchen Speakers")]);
     let settings = |extra: &[&str]| {
         let mut command = ritornelctl(&["settings", "--data-dir"]);
@@ -502,13 +502,13 @@ fn settings_say_what_gave_each_and_the_wake_setting_is_changed_from_a_terminal()
 }
 
 #[test]
-fn inspect_runtime_and_logs_report_from_the_running_server() {
+fn ops_runtime_and_logs_report_from_the_running_server() {
     let scratch = scratch();
     let data_dir = scratch.data_dir();
     let dir = data_dir.to_str().unwrap();
     let server = start(&data_dir);
 
-    let rt_text = run(ritornelctl(&["inspect", "runtime", "--data-dir", dir]));
+    let rt_text = run(ritornelctl(&["ops", "runtime", "--data-dir", dir]));
     assert_eq!((rt_text.code, rt_text.stderr.as_str()), (Some(0), ""));
     assert!(
         rt_text.stdout.contains(&server.server_id),
@@ -520,7 +520,7 @@ fn inspect_runtime_and_logs_report_from_the_running_server() {
     assert!(rt_text.stdout.contains("Storage"), "{}", rt_text.stdout);
 
     let rt_json = run(ritornelctl(&[
-        "inspect",
+        "ops",
         "runtime",
         "--data-dir",
         dir,
@@ -544,6 +544,7 @@ fn inspect_runtime_and_logs_report_from_the_running_server() {
     assert_eq!(snap["storage"]["truncated"], false);
 
     let logs_json = run(ritornelctl(&[
+        "ops",
         "logs",
         "--data-dir",
         dir,
@@ -558,7 +559,14 @@ fn inspect_runtime_and_logs_report_from_the_running_server() {
     assert_eq!(tail["serverId"], server.server_id.as_str());
     assert!(!tail["entries"].as_array().unwrap().is_empty());
 
-    let logs_text = run(ritornelctl(&["logs", "--data-dir", dir, "--limit", "5"]));
+    let logs_text = run(ritornelctl(&[
+        "ops",
+        "logs",
+        "--data-dir",
+        dir,
+        "--limit",
+        "5",
+    ]));
     assert_eq!((logs_text.code, logs_text.stderr.as_str()), (Some(0), ""));
     assert!(!logs_text.stdout.is_empty());
 

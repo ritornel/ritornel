@@ -34,8 +34,8 @@ pub(crate) const BACKUP_DIR_VAR: &str = "RITORNEL_BACKUP_DIR";
 /// The environment variable that sets the server's name.
 pub(crate) const NAME_VAR: &str = "RITORNEL_NAME";
 
-/// The environment variable that sets the size of the cache of masters.
-pub(crate) const CACHE_SIZE_VAR: &str = "RITORNEL_CACHE_SIZE";
+/// The environment variable that sets the budget of the cache of masters.
+pub(crate) const CACHE_BUDGET_VAR: &str = "RITORNEL_CACHE_BUDGET";
 
 /// The environment variable that sets the player's volume curve.
 pub(crate) const VOLUME_CURVE_VAR: &str = "RITORNEL_VOLUME_CURVE";
@@ -277,8 +277,8 @@ pub struct Origins {
     pub backup_dir: Option<Origin>,
     /// The name.
     pub name: Option<Origin>,
-    /// The cache size.
-    pub cache_size: Option<Origin>,
+    /// The cache budget.
+    pub cache_budget: Option<Origin>,
 }
 
 /// The settings given on the command line.
@@ -291,7 +291,7 @@ pub(crate) struct Flags {
     pub(crate) listen: Option<String>,
     pub(crate) backup_dir: Option<String>,
     pub(crate) name: Option<String>,
-    pub(crate) cache_size: Option<String>,
+    pub(crate) cache_budget: Option<String>,
     pub(crate) volume_curve: Option<String>,
     pub(crate) no_volumes: bool,
     pub(crate) no_media_session: bool,
@@ -314,7 +314,7 @@ struct File {
     listen: Option<String>,
     backup_dir: Option<String>,
     name: Option<String>,
-    cache_size: Option<String>,
+    cache_budget: Option<String>,
     volume_curve: Option<String>,
 }
 
@@ -411,8 +411,8 @@ pub enum ConfigError {
     BackupInside(Origin),
     /// The name is empty, too long, or holds a control character.
     Name(Origin),
-    /// The cache size is not a whole number of MiB or GiB above 0.
-    CacheSize(Origin),
+    /// The cache budget is not a whole number of MiB or GiB above 0.
+    CacheBudget(Origin),
     /// The volume curve is not `cubic` or `log`.
     VolumeCurve(Origin),
     /// A switch's environment variable, named here, is not `1`, `true`,
@@ -454,10 +454,10 @@ impl fmt::Display for ConfigError {
                 "{} must be 1 to {MAX_CLIENT_TEXT} characters with no control characters",
                 origin.place("--name", NAME_VAR, "name")
             ),
-            Self::CacheSize(origin) => write!(
+            Self::CacheBudget(origin) => write!(
                 f,
                 "{} must be a whole number of MiB or GiB above 0, such as 512 MiB or 8 GiB",
-                origin.place("--cache-size", CACHE_SIZE_VAR, "cache_size")
+                origin.place("--cache-budget", CACHE_BUDGET_VAR, "cache_budget")
             ),
             Self::VolumeCurve(origin) => write!(
                 f,
@@ -480,7 +480,7 @@ impl std::error::Error for ConfigError {
             | Self::BackupRelative(_)
             | Self::BackupInside(_)
             | Self::Name(_)
-            | Self::CacheSize(_)
+            | Self::CacheBudget(_)
             | Self::VolumeCurve(_)
             | Self::Switch(_) => None,
         }
@@ -588,16 +588,16 @@ fn resolve(
         None => None,
     };
     let cache_bytes = match chosen(
-        flags.cache_size.as_deref(),
-        env(CACHE_SIZE_VAR),
-        file.cache_size,
+        flags.cache_budget.as_deref(),
+        env(CACHE_BUDGET_VAR),
+        file.cache_budget,
     ) {
         Some((text, origin)) => {
-            origins.cache_size = Some(origin);
+            origins.cache_budget = Some(origin);
             Some(
                 text.as_deref()
                     .and_then(bytes)
-                    .ok_or(ConfigError::CacheSize(origin))?,
+                    .ok_or(ConfigError::CacheBudget(origin))?,
             )
         }
         None => None,
@@ -1169,11 +1169,11 @@ mod tests {
         file: Option<&str>,
     ) -> Result<Option<u64>, String> {
         let variables: Vec<_> = variable
-            .map(|value| (CACHE_SIZE_VAR, value))
+            .map(|value| (CACHE_BUDGET_VAR, value))
             .into_iter()
             .collect();
         let flags = Flags {
-            cache_size: flag.map(str::to_owned),
+            cache_budget: flag.map(str::to_owned),
             ..Flags::default()
         };
         resolve(Path::new(ROOT), &flags, &env(&variables), file)
@@ -1182,10 +1182,10 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_size_follows_the_same_order_in_mib_or_gib() {
+    fn the_cache_budget_follows_the_same_order_in_mib_or_gib() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        const FILE: &str = "cache_size = \"8 GiB\"\n";
+        const FILE: &str = "cache_budget = \"8 GiB\"\n";
         assert_eq!(cache_bytes(None, None, None), Ok(None));
         assert_eq!(cache_bytes(None, None, Some(FILE)), Ok(Some(8 * GIB)));
         assert_eq!(
@@ -1200,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_size_that_is_not_a_whole_number_of_mib_or_gib_above_0_is_refused() {
+    fn a_cache_budget_that_is_not_a_whole_number_of_mib_or_gib_above_0_is_refused() {
         for wrong in [
             "0 GiB",
             "8",
@@ -1215,7 +1215,7 @@ mod tests {
             assert_eq!(
                 cache_bytes(Some(wrong), None, None),
                 Err(
-                    "--cache-size must be a whole number of MiB or GiB above 0, such as 512 \
+                    "--cache-budget must be a whole number of MiB or GiB above 0, such as 512 \
                      MiB or 8 GiB"
                         .to_owned()
                 ),
@@ -1225,12 +1225,21 @@ mod tests {
         assert!(
             cache_bytes(None, Some("lots"), None)
                 .unwrap_err()
-                .starts_with("RITORNEL_CACHE_SIZE must be")
+                .starts_with("RITORNEL_CACHE_BUDGET must be")
         );
         assert!(
-            cache_bytes(None, None, Some("cache_size = 8"))
+            cache_bytes(None, None, Some("cache_budget = 8"))
                 .unwrap_err()
                 .starts_with("config.toml:")
+        );
+    }
+
+    #[test]
+    fn old_cache_size_key_is_refused() {
+        let error = cache_bytes(None, None, Some("cache_size = \"8 GiB\"\n")).unwrap_err();
+        assert!(
+            error.starts_with("config.toml: unknown field `cache_size`"),
+            "{error}"
         );
     }
 
@@ -1466,7 +1475,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_size_fits_in_53_bits() {
+    fn a_cache_budget_fits_in_53_bits() {
         assert_eq!(bytes("8388607 GiB"), Some(8_388_607 << 30));
         assert_eq!(bytes("8388608 GiB"), None);
     }
@@ -1491,7 +1500,7 @@ mod tests {
                 listen: Some(Origin::Environment),
                 backup_dir: None,
                 name: Some(Origin::Flag),
-                cache_size: None,
+                cache_budget: None,
                 ..Origins::default()
             }
         );

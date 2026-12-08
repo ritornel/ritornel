@@ -70,16 +70,17 @@ pub(crate) fn describe_awake(awake: Awake) -> String {
     }
 }
 
-/// A size in bytes, in the unit `--cache-size` takes where it fits one.
-fn size(bytes: u64) -> String {
+/// A cache budget in the exact `GiB` or `MiB` unit `--cache-budget` and
+/// `config.toml` accept, falling back to `server::size` otherwise.
+fn cache_budget(bytes: u64) -> String {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
-    if bytes.is_multiple_of(GIB) {
+    if bytes > 0 && bytes.is_multiple_of(GIB) {
         format!("{} GiB", bytes / GIB)
-    } else if bytes.is_multiple_of(MIB) {
+    } else if bytes > 0 && bytes.is_multiple_of(MIB) {
         format!("{} MiB", bytes / MIB)
     } else {
-        format!("{bytes} bytes")
+        server::size(bytes)
     }
 }
 
@@ -116,7 +117,7 @@ fn render(settings: &ServerSettings) -> String {
         (
             "Cache",
             given(
-                size(settings.cache_budget_bytes.value),
+                cache_budget(settings.cache_budget_bytes.value),
                 settings.cache_budget_bytes.set_by,
             ),
         ),
@@ -223,7 +224,12 @@ Log level         info (default)
 Backups           none (default)
 "
         );
-        assert_eq!(size(2 << 30), "2 GiB");
-        assert_eq!(size(1000), "1000 bytes");
+        assert_eq!(cache_budget(2 << 30), "2 GiB");
+        assert_eq!(cache_budget(1025 << 20), "1025 MiB");
+        assert_eq!(cache_budget(1536 << 20), "1536 MiB");
+        assert_eq!(cache_budget(1024 << 30), "1024 GiB");
+        assert_eq!(cache_budget(0), "0 bytes");
+        assert_eq!(cache_budget(1000), "1000 bytes");
+        assert_eq!(cache_budget(1), "1 byte");
     }
 }

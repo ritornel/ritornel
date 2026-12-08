@@ -284,7 +284,7 @@ mod enabled {
             match Self::library(stores, |library| zones_set(library)) {
                 Ok(true) => Ok(session),
                 Ok(false) => {
-                    Err("no zones: add one with `ritornelctl history zone add`".to_owned())
+                    Err("no zones: add one with `ritornelctl history time-zones add`".to_owned())
                 }
                 Err(failed) => Err(failed.message),
             }
@@ -644,7 +644,7 @@ mod enabled {
                 return Err(RpcError::new(
                     ErrorCode::Invalid,
                     "say where you were first, so that each imported play falls on the right \
-                     day: `ritornelctl history zone add <zone>`",
+                     day: `ritornelctl history time-zones add <zone>`",
                 )
                 .with_reason(ErrorReason::NoTimeZones));
             }

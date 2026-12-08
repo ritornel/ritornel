@@ -60,7 +60,7 @@ pub struct Run {
     /// computer's in place of the default.
     pub name: Option<String>,
     /// The most a satellite's cache of masters pulled from its hub holds,
-    /// in bytes, by the `cache_size` setting. With none it is 2 GiB.
+    /// in bytes, by the `cache_budget` setting. With none it is 2 GiB.
     pub cache_bytes: Option<u64>,
     /// For the tests alone: how long the audio route waits before each
     /// chunk of a master it sends, so that a satellite's pull can be held

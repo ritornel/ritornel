@@ -1,4 +1,4 @@
-//! `ritornelctl logs`: bounded tail of structured server logs, locally or from
+//! `ritornelctl ops logs`: bounded tail of structured server logs, locally or from
 //! a linked satellite through the hub. See "Runtime and log diagnostics" in
 //! docs/internals/server.md.
 

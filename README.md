@@ -18,7 +18,7 @@ What works today:
 - **A listening history.** Every play is kept locally. A Last.fm history and a Spotify data archive can be imported, plays can be scrobbled with a Last.fm API key of your own, and the history can be exported to a folder.
 - **Hubs and satellites.** One server holds the library as its hub. Other servers link to it over TLS pinned to the hub's key, on the local network or a tailnet, play its music from a local cache, and send their listens back to it.
 - **Portable sync.** Saved selections of albums or songs sync to Rockbox players, Microsoft Zune players and plain folders, and the plays those players record are read back into the history.
-- **Corrections from MusicBrainz.** A scan keeps the CUE sheets and rip logs beside your files. Once you allow lookups, `ritornelctl corrections` asks MusicBrainz about the discs of a folder or album, one at a time, and lets you accept, refuse or undo the album and edition fixes it proposes.
+- **Corrections from MusicBrainz.** A scan keeps the CUE sheets and rip logs beside your files. Once you allow lookups, `ritornelctl curation` asks MusicBrainz about the discs of a folder or album, one at a time, and lets you accept, refuse or undo the album and edition fixes it proposes.
 
 The server and the desktop app run on macOS, Linux and Windows, each with the system's own sound output, media keys and background service. `mise run install` installs them on macOS and Linux; Windows has no install yet. Linux also builds a headless hub with no sound, and a headless player for a small board such as a Raspberry Pi. For iOS, the server builds as a player an app runs in process. [`docs/internals/platforms.md`](docs/internals/platforms.md) says what runs where.
 

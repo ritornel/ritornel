@@ -15,7 +15,7 @@ See [`docs/internals/server.md`](server.md) for the data directory and backups, 
 
 - Rebuild every binary you will deploy from the same release commit. Earlier v18 development builds are stale. On each server's target platform, run `python3 scripts/check-shipped-server.py <server-binary>`. It checks for test hooks and `invent` controls, verifies that help lists `--no-volumes` and `--no-media-session`, and starts the server on loopback to check that it answers `GET /v1/descriptor` and shuts down cleanly. On each desktop target, run `python3 scripts/check-shipped-server.py --desktop <desktop-binary>` to verify that the executable contains no test controls.
 - Rehearse with the verified release server in an empty scratch directory. Start it with `ritornel-server serve --data-dir <scratch> --no-volumes --no-media-session --listen 127.0.0.1:0 --output none`.
-- Run `ritornelctl inspect` with the CLI from the same release as the hub it inspects. Inspection commands are guaranteed only at the same contract version.
+- Run `ritornelctl ops` with the CLI from the same release as the hub it diagnoses. Diagnostic commands are guaranteed only at the same contract version.
 
 ## Archiving v0.1
 
@@ -45,8 +45,8 @@ The hub is built with the `lastfm` feature for the Last.fm import and scrobbling
 
 On the new hub, in this order:
 
-1. **Create and scan.** `ritornelctl library create`, then `ritornelctl scan <folder>` for each music folder, and `ritornelctl artists pictures <folder>` for a folder of artist portraits.
-2. **Set the listener's time zones.** `ritornelctl history zone add <zone> [--from <YYYY-MM-DD>] [--until <YYYY-MM-DD>]` for each period (`history.setTimeZones`, stored in `listener.zone_periods_json`). `--from` is the first day in the zone and `--until` is the day after the last, so a period that ends on 31 March takes `--until <year>-04-01`. An imported scrobble is dated in the zone the listener was in that day, so `lastfm.sync` refuses with `no_time_zones` until a zone is set, and Spotify streams no zone covers are listed as problems in the dry run.
+1. **Create and scan.** `ritornelctl library create`, then `ritornelctl scan <folder>` for each music folder, and `ritornelctl images import <folder>` for a folder of artist portraits.
+2. **Set the listener's time zones.** `ritornelctl history time-zones add <zone> [--from <YYYY-MM-DD>] [--until <YYYY-MM-DD>]` for each period (`history.setTimeZones`, stored in `listener.zone_periods_json`). `--from` is the first day in the zone and `--until` is the day after the last, so a period that ends on 31 March takes `--until <year>-04-01`. An imported scrobble is dated in the zone the listener was in that day, so `lastfm.sync` refuses with `no_time_zones` until a zone is set, and Spotify streams no zone covers are listed as problems in the dry run.
 3. **Sign in to Last.fm and import.** Give the server `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET`, or a `0600` `lastfm.env` in its data directory (group or other access is refused on Unix whenever the file exists). The hub reads them only as it starts, so restart it after writing `lastfm.env` or setting the variables. Then run `ritornelctl lastfm signin` and `ritornelctl lastfm sync`. The sync imports the whole history and the loved tracks. Scrobbling stays off.
 4. **Import Spotify's history.** `ritornelctl spotify import <archive>` stages the extended streaming history and prints the dry run, and `ritornelctl spotify apply <run>` applies it ("Spotify streams" in `docs/internals/history.md`).
 5. **Rate again.** Star ratings are set again from a client, such as the desktop app (`library.setRating`); `ritornelctl` has no rating command. The `v0.1` export's `ratings.jsonl` lists them.

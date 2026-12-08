@@ -4,7 +4,7 @@
 //! ritornel-server serve [--data-dir <dir>] [--listen <address>] [--owned]
 //!                       [--log-level <level>] [--output <output>]
 //!                       [--backup-dir <dir>] [--name <name>]
-//!                       [--cache-size <size>] [--volume-curve <curve>]
+//!                       [--cache-budget <size>] [--volume-curve <curve>]
 //!                       [--no-volumes] [--no-media-session]
 //! ritornel-server credential rotate [--data-dir <dir>]
 //! ritornel-server service install [--data-dir <dir>]
@@ -34,7 +34,7 @@ Usage:
   ritornel-server serve [--data-dir <dir>] [--listen <address>] [--owned]
                         [--log-level <level>] [--output <output>]
                         [--backup-dir <dir>] [--name <name>]
-                        [--cache-size <size>] [--volume-curve <curve>]
+                        [--cache-budget <size>] [--volume-curve <curve>]
                         [--no-volumes] [--no-media-session]
   ritornel-server credential rotate [--data-dir <dir>]
   ritornel-server service install [--data-dir <dir>]
@@ -100,7 +100,7 @@ Options:
                         Defaults to available cores minus one, minimum one
   --transcode-cache-size <size> Budget for cached transcodes, in MiB or GiB (default 10 GiB)
   --transcode-profiles <json>   JSON object adding to or overriding the built-in profiles
-  --cache-size <size>   The most a satellite keeps of the music it pulls
+  --cache-budget <size> The most a satellite keeps of the music it pulls
                         from its hub, in MiB or GiB, such as 8 GiB. The
                         oldest goes first once it holds more. The default
                         is 2 GiB
@@ -131,7 +131,7 @@ Environment:
   RITORNEL_TRANSCODE_WORKERS     Worker count when --transcode-workers is not given
   RITORNEL_TRANSCODE_CACHE_SIZE  Cache budget when --transcode-cache-size is not given
   RITORNEL_TRANSCODE_PROFILES    Named profiles when --transcode-profiles is not given
-  RITORNEL_CACHE_SIZE   The cache's size, when --cache-size is not given
+  RITORNEL_CACHE_BUDGET The cache budget, when --cache-budget is not given
   RITORNEL_VOLUME_CURVE The volume curve, when --volume-curve is not given
   RITORNEL_NO_VOLUMES   1 or true for --no-volumes, when it is not given
   RITORNEL_NO_MEDIA_SESSION
@@ -212,7 +212,7 @@ pub(crate) struct ServeArgs {
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     pub(crate) name: Option<String>,
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub(crate) cache_size: Option<String>,
+    pub(crate) cache_budget: Option<String>,
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     pub(crate) volume_curve: Option<String>,
     #[arg(long)]
@@ -268,9 +268,9 @@ fn usage(error: &clap::Error) -> Error {
             "--name needs a name"
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation
-            if option.starts_with("--cache-size") =>
+            if option.starts_with("--cache-budget") =>
         {
-            "--cache-size needs a size"
+            "--cache-budget needs a size"
         }
         ErrorKind::InvalidValue | ErrorKind::ValueValidation
             if option.starts_with("--volume-curve") =>
@@ -382,7 +382,7 @@ mod tests {
             output: None,
             backup_dir: None,
             name: Some("Workbench Speakers".to_owned()),
-            cache_size: Some("8 GiB".to_owned()),
+            cache_budget: Some("8 GiB".to_owned()),
             volume_curve: Some("log".to_owned()),
             transcode_workers: None,
             transcode_cache_size: None,
@@ -402,7 +402,7 @@ mod tests {
                 "debug",
                 "--name",
                 "Workbench Speakers",
-                "--cache-size",
+                "--cache-budget",
                 "8 GiB",
                 "--volume-curve",
                 "log",
@@ -418,7 +418,7 @@ mod tests {
                 "/srv/ritornel",
                 "--name",
                 "Workbench Speakers",
-                "--cache-size",
+                "--cache-budget",
                 "8 GiB",
                 "--no-media-session",
                 "--volume-curve",
@@ -434,7 +434,7 @@ mod tests {
                 "--data-dir=/srv/ritornel",
                 "--listen=127.0.0.1:5000",
                 "--name=Workbench Speakers",
-                "--cache-size=8 GiB",
+                "--cache-budget=8 GiB",
                 "--volume-curve=log",
                 "--no-volumes",
                 "--no-media-session",
@@ -520,7 +520,10 @@ mod tests {
             (&["serve", "--listen", ""], "--listen needs an address"),
             (&["serve", "--name", ""], "--name needs a name"),
             (&["serve", "--name", "--owned"], "--name needs a name"),
-            (&["serve", "--cache-size", ""], "--cache-size needs a size"),
+            (
+                &["serve", "--cache-budget", ""],
+                "--cache-budget needs a size",
+            ),
             (
                 &["serve", "--volume-curve", ""],
                 "--volume-curve needs a curve",
@@ -537,6 +540,16 @@ mod tests {
             let (_, _, err) = program(line, &[]);
             assert_eq!(err, format!("ritornel-server: {message}\n"), "{line:?}");
         }
+    }
+
+    #[test]
+    fn old_cache_size_flag_is_refused() {
+        let (code, _, err) = program(&["serve", "--cache-size", "8 GiB"], &[]);
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(
+            err,
+            "ritornel-server: unknown argument; try `ritornel-server --help`\n"
+        );
     }
 
     #[test]
