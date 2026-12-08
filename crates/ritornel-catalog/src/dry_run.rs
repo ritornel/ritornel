@@ -1,6 +1,6 @@
 //! A dry run of the resolver over the stored revisions: what a policy
 //! would change, compared with the assignments in force. Nothing is
-//! written. Catalog unit tests and tools that enable `test-helpers` can use it.
+//! written. Catalog unit tests can use it directly. Tests in other crates enable `test-helpers`.
 
 use ritornel_contract::{FileFacts, Nearest, RecordingId, ReleaseId};
 
