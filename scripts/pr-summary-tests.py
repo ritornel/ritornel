@@ -169,6 +169,15 @@ must_match = [
     "apps/server/src/listener/writes.rs",
     "apps/desktop/src/settings/lastfm.rs",
     "apps/desktop/src/devices/history.rs",
+    "apps/server/src/dispatch/media_keys.rs",
+    "apps/server/src/dispatch/media_target.rs",
+    "apps/server/src/dispatch/media_target/tests.rs",
+    "apps/server/src/dispatch/players.rs",
+    "apps/server/src/platform/mod.rs",
+    "apps/server/src/platform/mac.rs",
+    "apps/server/src/platform/linux.rs",
+    "apps/server/src/platform/windows.rs",
+    "crates/ritornel-windows/src/window.rs",
 ]
 _, matched = pr_summary.match_review_tiers(REPO_ROOT, [f for f in must_match if f in tracked])
 missing = [f for f in must_match if f in tracked and f not in matched]
