@@ -103,21 +103,19 @@ pub struct DiscList {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct LookupParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
     /// A release, by its ID: the discs of the folders its files are in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release_id: Option<ReleaseId>,
     /// A folder, by its path under its root: its discs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub folder: Option<String>,
     /// The root the folder is in, by its name. Needed only when more than
     /// one root has a folder of that path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub root: Option<String>,
     /// Ask again about a disc that has a reply already.
     #[serde(default)]
@@ -226,35 +224,30 @@ pub struct CurationSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ProposalCandidate {
     /// Its MusicBrainz release group ID: the album.
     pub release_group: String,
     /// For an edition: the release's MusicBrainz ID. Its title and first
     /// year are then the release's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release: Option<String>,
     /// For an edition: where the release came out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub country: Option<String>,
     /// For an edition: how many media the release has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub media: Option<u32>,
     /// Its title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// Who it is credited to.
     pub artist: String,
     /// Its kind, such as `album`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub primary_type: Option<String>,
     /// The year it first came out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub first_year: Option<u32>,
     /// How many of the replies' releases are of it.
     pub releases: u32,
@@ -269,6 +262,7 @@ pub struct ProposalCandidate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct FileValue {
     /// The file's ID.
     pub source_item_id: SourceItemId,
@@ -284,12 +278,10 @@ pub struct FileValue {
     pub ordinal: u32,
     /// The value, or nothing when the yes clears the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub value: Option<String>,
     /// What the file says for it now, as the catalog reads it. Only from
     /// `curation.preview`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub now: Option<String>,
 }
 
@@ -401,17 +393,16 @@ pub struct ProposalGot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Choice {
     /// The proposal.
     pub proposal_id: ProposalId,
     /// The candidate, by its release group ID. Left out, the likeliest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release_group: Option<String>,
     /// For an edition: the candidate release, by its ID. Left out, the
     /// likeliest of the album's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release: Option<String>,
 }
 
@@ -436,22 +427,19 @@ pub struct PreviewParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AlbumShape {
     /// The title its tile shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// The credit its tile shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub artist: Option<String>,
     /// Its kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub primary_type: Option<String>,
     /// The year it first came out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub first_year: Option<u32>,
     /// How many releases it holds.
     pub releases: u32,
@@ -520,16 +508,15 @@ pub struct ConfirmParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AnswerWritten {
     /// The answer's ID.
     pub decision_id: DecisionId,
     /// The proposal a yes or a no to one answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub proposal_id: Option<ProposalId>,
     /// The answer an undo undid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub undoes: Option<DecisionId>,
 }
 
@@ -551,6 +538,7 @@ pub struct Answered {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DeclineParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -562,11 +550,9 @@ pub struct DeclineParams {
     /// The candidate not to offer these files again, by its release group
     /// ID; with `stop_asking`, none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release_group: Option<String>,
     /// For an edition: the release not to offer them again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release: Option<String>,
     /// Ask no more about these files, by any proposal of this one's kind
     /// (and, for an album, its editions), in place of naming a candidate.
@@ -618,6 +604,7 @@ pub enum AnswerVerb {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Answer {
     /// Its ID.
     pub decision_id: DecisionId,
@@ -625,33 +612,26 @@ pub struct Answer {
     pub verb: AnswerVerb,
     /// For a yes or a no to a proposal: the proposal it answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub proposal_id: Option<ProposalId>,
     /// For a yes, or a no to a candidate: the album, by its release group
     /// ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release_group: Option<String>,
     /// What a yes or a no to a proposal was about: `album` or `edition`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub kind: Option<String>,
     /// For a yes or a no to an edition: the release, by its ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release: Option<String>,
     /// For a yes or a no to a candidate: the album's title, as it was
     /// shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// For an undo: the answer it undid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub undoes: Option<DecisionId>,
     /// For an answer that was undone: the undo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub undone_by: Option<DecisionId>,
     /// How many files it is about: those it put values on, or a no's.
     pub files: u32,
@@ -663,14 +643,13 @@ pub struct Answer {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AnswersParams {
     /// The answers older than this one; from the newest when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub before: Option<DecisionId>,
     /// How many at most: 50 when left out, and never more than 500.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub limit: Option<u32>,
 }
 
@@ -704,32 +683,27 @@ pub struct AnswerParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AnsweredCandidate {
     /// Its release group ID.
     pub release_group: String,
     /// For an edition: the release, by its ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release: Option<String>,
     /// Its title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// Who it is credited to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub artist: Option<String>,
     /// Its kind: `album`, `single`, `ep`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub primary_type: Option<String>,
     /// When it first came out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub first_date: Option<String>,
     /// How many of the replies' releases were of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub releases: Option<u32>,
 }
 

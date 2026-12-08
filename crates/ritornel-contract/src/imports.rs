@@ -16,6 +16,7 @@ use crate::{HardwareKind, Job, Platform, PlayedVia, Receipt};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct SpotifyStream {
     /// When the stream ended, in Unix milliseconds, to the second.
     pub ended_at_ms: i64,
@@ -29,49 +30,38 @@ pub struct SpotifyStream {
     pub artist: String,
     /// The album, as Spotify named it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub album: Option<String>,
     /// Why it began, as Spotify says it, such as `clickrow`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub reason_start: Option<String>,
     /// Why it ended, as Spotify says it, such as `trackdone`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub reason_end: Option<String>,
     /// Whether shuffle was on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub shuffle: Option<bool>,
     /// Spotify's own mark that the track was skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub skipped: Option<bool>,
     /// Whether it played offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub offline: Option<bool>,
     /// When offline mode was used, as the row gives it. Its unit is not
     /// documented, so it is kept as given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub offline_timestamp: Option<i64>,
     /// Whether it was played in a private session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub incognito: Option<bool>,
     /// The operating system of the device that played it, when the row
     /// says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub platform: Option<Platform>,
     /// The hardware the sound came out of, when the row says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub hardware_kind: Option<HardwareKind>,
     /// How that device played it, when the row says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub via: Option<PlayedVia>,
 }
 
@@ -240,6 +230,7 @@ pub struct ImportRuns {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ImportRun {
     /// The run.
     pub import_run_id: ImportRunId,
@@ -255,11 +246,9 @@ pub struct ImportRun {
     /// apply works its report out again in the write that applies it, and
     /// that one is what applying did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub report: Option<ImportReport>,
     /// The run as the library holds it, once it has been applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub applied: Option<AppliedRun>,
 }
 

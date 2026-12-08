@@ -192,6 +192,7 @@ pub struct LibraryEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ServersEvent {
     /// The server's status, whole. The client replaces its copy if this
     /// one's revision is higher.
@@ -201,19 +202,15 @@ pub struct ServersEvent {
     pub capabilities: Vec<String>,
     /// On a satellite whose hub is reachable, the permissions its hub link holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub hub_permissions: Option<Vec<Permission>>,
     /// On a satellite whose hub is reachable, the contract version its hub speaks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub hub_contract_version: Option<u32>,
     /// On a satellite whose hub is reachable, the minimum contract version its hub accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub hub_min_contract_version: Option<u32>,
     /// On a satellite whose hub is reachable, the capability flags its hub advertises.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub hub_capabilities: Option<Vec<String>>,
 }
 
@@ -244,17 +241,16 @@ pub struct TopicsParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Subscriptions {
     /// The player ID from the request, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub player_id: Option<PlayerId>,
     /// Topics held for the requested player, or local topics when the request omitted the player.
     pub topics: Vec<Topic>,
     /// Current server and hub snapshot returned when subscribing to the local
     /// `servers` topic, closing any gap between `server.hello` and subscription.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub server: Option<ServersEvent>,
 }
 

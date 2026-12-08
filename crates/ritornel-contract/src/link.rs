@@ -24,6 +24,7 @@ use crate::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct LinkInviteParams {
     /// Where the satellite may reach the hub, as `host:port`, in the order
     /// to try: an address on a private network or a tailnet, or a name the
@@ -34,12 +35,10 @@ pub struct LinkInviteParams {
     /// The named role to grant the joining satellite. Defaults to `satellite`
     /// when neither `role` nor `permissions` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub role: Option<TokenRole>,
     /// Explicit permissions to grant the joining satellite. Every requested
     /// permission must be held by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub permissions: Option<Vec<Permission>>,
 }
 
@@ -188,6 +187,7 @@ impl Default for Awake {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct HubStatus {
     /// The hub's server ID.
     pub server_id: ServerId,
@@ -205,21 +205,17 @@ pub struct HubStatus {
     /// out until it has tried, which it does when it is first asked for
     /// something only the hub has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub answers: Option<bool>,
     /// Since when it has, or has not, as Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub since_at_ms: Option<i64>,
     /// How the satellite last reached it: the route as the link names it,
     /// and the address it resolved to where that differs, such as
     /// `studio-mac.local:4747 (192.168.1.20:4747)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub route: Option<String>,
     /// Why the last try failed, while it does not answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub problem: Option<String>,
 }
 
@@ -227,6 +223,7 @@ pub struct HubStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct SatelliteStatus {
     /// The satellite's server ID.
     pub server_id: ServerId,
@@ -240,7 +237,6 @@ pub struct SatelliteStatus {
     pub permissions: Vec<Permission>,
     /// The named role matching its permissions, if unchanged from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub token_role: Option<TokenRole>,
     /// Whether this satellite currently holds an active presence connection to
     /// the hub.
@@ -249,17 +245,14 @@ pub struct SatelliteStatus {
     /// When this satellite was last seen by the hub (handshake, ping, or call),
     /// in Unix milliseconds. Left out if not yet seen in this run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub last_seen_at_ms: Option<i64>,
     /// The satellite's build display version from its most recent `server.hello`,
     /// when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub version: Option<String>,
     /// Coarse output or audio glitch note reported by this satellite's player,
     /// when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub audio_problem: Option<String>,
 }
 
@@ -283,6 +276,7 @@ pub struct LinkTracksParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct LinkTracks {
     /// Each appearance asked for, in order: `null` for one the library
     /// does not have.
@@ -290,11 +284,9 @@ pub struct LinkTracks {
     /// The release's tracks, when one was asked for and the library has
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release: Option<Vec<TrackSummary>>,
     /// The library's first listener: whom a new player plays for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub listener_id: Option<ListenerId>,
 }
 
@@ -411,16 +403,15 @@ pub enum LinkPlayerEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct LinkPingParams {
     /// Whether the satellite's player is playing.
     pub playing: bool,
     /// Current playback status, track title and output, from the presence connection alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub player: Option<crate::PlayerSummary>,
     /// Coarse output or audio glitch note on this satellite, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub audio_problem: Option<String>,
 }
 

@@ -13,6 +13,7 @@ use crate::{Count, RecordingId, SourceItemId};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct FileFacts {
     /// The source item's ID.
     pub source_item_id: SourceItemId,
@@ -20,27 +21,21 @@ pub struct FileFacts {
     pub path: String,
     /// The title its tags give, or its file name gives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// The artist its tags give.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub artist: Option<String>,
     /// The album its tags give.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub album: Option<String>,
     /// The disc number its tags give.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub disc: Option<u64>,
     /// The track number its tags give.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub track: Option<u64>,
     /// Its length in milliseconds, from the audio read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub duration_ms: Option<u64>,
 }
 
@@ -65,6 +60,7 @@ pub struct Penalties {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Nearest {
     /// The file whose claims it was compared with.
     pub file: FileFacts,
@@ -72,13 +68,11 @@ pub struct Nearest {
     pub distance: f64,
     /// What made the distance up, when the resolver can say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub penalties: Option<Penalties>,
     /// The recording it nearly matched, after redirects, where one exists:
     /// for a review, the one the decision names, or else the one that file
     /// is bound to now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub recording_id: Option<RecordingId>,
 }
 
@@ -133,6 +127,7 @@ impl ReviewCause {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Review {
     /// Why it was marked.
     pub cause: ReviewCause,
@@ -140,11 +135,9 @@ pub struct Review {
     pub file: FileFacts,
     /// The candidate it nearly matched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub nearest: Option<Nearest>,
     /// The gap from that candidate to the runner-up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub runner_up_gap: Option<f64>,
     /// How many candidates were weighed, at most five.
     pub candidates: u64,

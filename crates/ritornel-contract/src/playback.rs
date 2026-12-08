@@ -33,49 +33,40 @@ pub enum PlaybackStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct TrackSummary {
     /// The track appearance.
     pub track_id: TrackId,
     /// Its recording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub recording_id: Option<RecordingId>,
     /// Its release. Left out for a loose file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub release_id: Option<ReleaseId>,
     /// The title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// The artist credit, as one string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub artist: Option<String>,
     /// The album's title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub album: Option<String>,
     /// The disc number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub disc_number: Option<u32>,
     /// The track number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub track_number: Option<u32>,
     /// The length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub duration_ms: Option<u64>,
     /// The cover of its release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub image_id: Option<ImageId>,
     /// The listener's stars for its recording, 0 to 100, ten to the half
     /// star. Left out when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub rating: Option<u32>,
     /// Whether its recording is loved, here or at a service.
     #[serde(default)]
@@ -155,6 +146,7 @@ pub enum OutputProblemReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct OutputProblem {
     /// When it first failed, as Unix milliseconds.
     pub began_at_ms: i64,
@@ -162,12 +154,10 @@ pub struct OutputProblem {
     pub detail: String,
     /// Why, where it is one of these.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub reason: Option<OutputProblemReason>,
     /// What took the device over, as the device names it. Display text
     /// only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub source: Option<String>,
 }
 
@@ -190,6 +180,7 @@ pub enum Repeat {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct PlaybackState {
     /// Counts the changes to this state. A client keeps the copy with the
     /// highest.
@@ -198,25 +189,20 @@ pub struct PlaybackState {
     pub status: PlaybackStatus,
     /// The entry it is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub entry_id: Option<QueueEntryId>,
     /// That entry's place in the queue, from 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub index: Option<u32>,
     /// What that entry's track shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub track: Option<TrackSummary>,
     /// The copy open for it, while one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub copy: Option<CopyInUse>,
     /// Where in the track.
     pub position_ms: u64,
     /// How long the track is, when that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub duration_ms: Option<u64>,
     /// The player's own gain, 0 to 1.
     pub volume: f64,
@@ -369,6 +355,7 @@ pub enum QueryCollection {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
+#[cfg_attr(test, ts(optional_fields))]
 pub enum PlaySource {
     /// These track appearances, in this order.
     Tracks {
@@ -386,7 +373,6 @@ pub enum PlaySource {
         collection: QueryCollection,
         /// The sort order. Defaults to the collection's default when omitted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
         sort: Option<SortKey>,
         /// Filter narrowing the query.
         #[serde(
@@ -394,15 +380,12 @@ pub enum PlaySource {
             skip_serializing_if = "Option::is_none",
             deserialize_with = "crate::list::strict_filter_opt"
         )]
-        #[cfg_attr(test, ts(optional))]
         filter: Option<Filter>,
         /// Text search query within the collection.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
         text: Option<String>,
         /// Track appearance in the resolved list to start playback from.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
         start_track_id: Option<TrackId>,
     },
 }
@@ -417,16 +400,15 @@ pub enum PlaySource {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
+#[cfg_attr(test, ts(optional_fields))]
 pub enum LoadTracksAction {
     /// Replace the queue and begin playback.
     Play {
         /// Zero-based index into `trackIds` to start from.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
         start: Option<u32>,
         /// Shuffle on or off from now. Left out, the player's setting stays.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
         shuffle: Option<bool>,
     },
     /// Insert the resolved tracks into the queue.
@@ -436,11 +418,9 @@ pub enum LoadTracksAction {
         place: QueuePlace,
         /// The queue revision the edit was decided on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
         expected_revision: Option<u64>,
         /// Whether to play if the queue was empty when added.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
         play_if_empty: Option<bool>,
     },
 }
@@ -505,10 +485,10 @@ pub struct MediaTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct PlaybackPlayParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -517,7 +497,6 @@ pub struct PlaybackPlayParams {
     /// The track to start at, from 0. The default is the first, or with
     /// shuffle on, any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub start: Option<u32>,
     /// Why it is played. With none, a release is played as an album and
     /// tracks by hand.
@@ -526,12 +505,10 @@ pub struct PlaybackPlayParams {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "strict_play_context_opt"
     )]
-    #[cfg_attr(test, ts(optional))]
     pub context: Option<PlayContext>,
     /// Shuffle on or off from now: on plays the start first and the rest
     /// in a new random order. Left out, the player's setting stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub shuffle: Option<bool>,
 }
 
@@ -615,29 +592,25 @@ pub struct PlaybackSkipParams {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct PlaybackSetParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
     pub command_id: CommandId,
     /// The player's own gain, 0 to 1. It is not the system's volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub volume: Option<f64>,
     /// Whether it is muted. The volume is kept while it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub muted: Option<bool>,
     /// Shuffle. On writes a new random order with the current entry first;
     /// off goes back to queue order at the current entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub shuffle: Option<bool>,
     /// Repeat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub repeat: Option<Repeat>,
 }
 
@@ -680,21 +653,19 @@ pub enum QueueOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct QueueWindowParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub player_id: Option<PlayerId>,
     /// The first entry, from 0.
     #[serde(default)]
     pub offset: u32,
     /// How many entries, at most 500. The default is 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub limit: Option<u32>,
     /// The order. The default is queue order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub order: Option<QueueOrder>,
 }
 
@@ -734,10 +705,10 @@ fn strict_queue_place<'de, D: serde::Deserializer<'de>>(d: D) -> Result<QueuePla
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct QueueAddParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -753,19 +724,16 @@ pub struct QueueAddParams {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "strict_play_context_opt"
     )]
-    #[cfg_attr(test, ts(optional))]
     pub context: Option<PlayContext>,
     /// The queue revision the edit was decided on. If the queue has moved
     /// past it, the edit is refused with `conflict` and changes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub expected_revision: Option<u64>,
     /// Whether to play what was added, from the entry that plays first,
     /// if the queue was empty when the server made the edit. Left out, or
     /// with anything in the queue, the player stays as it is, and with
     /// nothing current waits, stopped, on that entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub play_if_empty: Option<bool>,
 }
 
@@ -773,10 +741,10 @@ pub struct QueueAddParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct QueueRemoveParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -785,7 +753,6 @@ pub struct QueueRemoveParams {
     pub entry_ids: Vec<QueueEntryId>,
     /// As for an add.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub expected_revision: Option<u64>,
 }
 
@@ -793,10 +760,10 @@ pub struct QueueRemoveParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct QueueMoveParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
     pub command_id: CommandId,
@@ -808,7 +775,6 @@ pub struct QueueMoveParams {
     pub place: QueuePlace,
     /// As for an add.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub expected_revision: Option<u64>,
 }
 
@@ -816,16 +782,15 @@ pub struct QueueMoveParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct QueueClearParams {
     /// Target from `players.list`. Omit to use this server's own player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub player_id: Option<PlayerId>,
     /// The command's ID, made by the client.
     pub command_id: CommandId,
     /// As for an add.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub expected_revision: Option<u64>,
 }
 

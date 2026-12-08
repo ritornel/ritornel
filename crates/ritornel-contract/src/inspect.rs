@@ -93,6 +93,7 @@ pub struct MigrationSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ColumnSchema {
     /// The column's name.
     pub name: String,
@@ -104,15 +105,12 @@ pub struct ColumnSchema {
     pub pk: bool,
     /// SQL default expression, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub default_value: Option<String>,
     /// Referenced foreign-key table, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub fk_table: Option<String>,
     /// Referenced foreign-key column, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub fk_column: Option<String>,
 }
 
@@ -160,6 +158,7 @@ pub struct TableSchema {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DbSummary {
     /// Which database this describes.
     pub db: OpsDb,
@@ -167,11 +166,9 @@ pub struct DbSummary {
     pub schema_version: u32,
     /// Size of the main database file on disk in bytes. Left out for in-memory databases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub file_bytes: Option<u64>,
     /// Size of the `-wal` file on disk in bytes (0 when absent). Left out for in-memory databases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub wal_bytes: Option<u64>,
     /// SQLite page size in bytes.
     pub page_size_bytes: u64,
@@ -210,16 +207,15 @@ pub struct QueueDepths {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct DbInspection {
     /// This server's `server.db` summary.
     pub server: DbSummary,
     /// This hub's `library.db` summary. Left out on satellites or unassigned servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub library: Option<DbSummary>,
     /// Current `library_meta.rev`, when a library is open on this server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub library_revision: Option<u64>,
     /// Queue and conflict counts.
     pub queues: QueueDepths,
@@ -229,6 +225,7 @@ pub struct DbInspection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct OpsTableParams {
     /// Which database holds the table.
     pub db: OpsDb,
@@ -239,19 +236,15 @@ pub struct OpsTableParams {
     pub offset: u64,
     /// Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub limit: Option<u32>,
     /// Row order by primary key / rowid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub order: Option<OpsOrder>,
     /// Optional column name to filter by exact equality (paired with `equals`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub column: Option<String>,
     /// Exact value to match when `column` is given (matches integers, text, or UUID hex/strings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub equals: Option<String>,
 }
 
@@ -450,6 +443,7 @@ pub struct InspectedSourceRevision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct InspectedAudioAsset {
     /// Public UUID of the audio asset.
     pub audio_asset_id: AudioAssetId,
@@ -459,7 +453,6 @@ pub struct InspectedAudioAsset {
     pub audio_hash: String,
     /// Lowercase FLAC STREAMINFO MD5 hex digest, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub flac_md5: Option<String>,
     /// Codec name (`flac`, `mp3`, `aac`, ...).
     pub codec: String,
@@ -469,11 +462,9 @@ pub struct InspectedAudioAsset {
     pub channel_layout: String,
     /// Bits per sample, when lossless/known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub bit_depth: Option<u32>,
     /// Bitrate in kbps, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub bitrate_kbps: Option<u32>,
     /// Whether the audio stream is lossless.
     pub lossless: bool,
@@ -515,6 +506,7 @@ pub struct InspectedMetadataClaim {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct InspectedAssignment {
     /// Internal assignment row ID.
     pub row_id: i64,
@@ -522,7 +514,6 @@ pub struct InspectedAssignment {
     pub recording_id: RecordingId,
     /// Bound track appearance's public ID, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub track_id: Option<TrackId>,
     /// `identity_decision.id` that created this assignment.
     pub decision_row_id: i64,
@@ -530,7 +521,6 @@ pub struct InspectedAssignment {
     pub effective_from_at_ms: i64,
     /// When a later assignment superseded this row, if superseded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub superseded_at_ms: Option<i64>,
     /// Whether this row is the active assignment.
     pub current: bool,
@@ -540,6 +530,7 @@ pub struct InspectedAssignment {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct InspectedIdentityDecision {
     /// Internal decision row ID.
     pub row_id: i64,
@@ -551,11 +542,9 @@ pub struct InspectedIdentityDecision {
     pub resolver_version: u32,
     /// Distance score in `0..=1`, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub score: Option<f64>,
     /// Gap to runner-up candidate, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub runner_up_gap: Option<f64>,
     /// Whether the decision was flagged for review.
     pub needs_review: bool,
@@ -563,11 +552,9 @@ pub struct InspectedIdentityDecision {
     pub actor_kind: String,
     /// Public ID of the session it was made through, when made through one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub actor_session_id: Option<SessionId>,
     /// Optional human/resolver rationale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub rationale: Option<String>,
     /// Unix timestamp in milliseconds when decided.
     pub decided_at_ms: i64,
@@ -579,6 +566,7 @@ pub struct InspectedIdentityDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct InspectedIdentityExclusion {
     /// Internal exclusion row ID.
     pub row_id: i64,
@@ -589,11 +577,9 @@ pub struct InspectedIdentityExclusion {
     /// Public ID of the session it was recorded through, when recorded
     /// through one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub actor_session_id: Option<SessionId>,
     /// Optional reason text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub reason: Option<String>,
     /// Unix timestamp in milliseconds when created.
     pub created_at_ms: i64,
@@ -603,6 +589,7 @@ pub struct InspectedIdentityExclusion {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct InspectedSourceItem {
     /// Public UUID of the source item.
     pub source_item_id: SourceItemId,
@@ -614,44 +601,35 @@ pub struct InspectedSourceItem {
     pub item_kind: String,
     /// Server holding the root, when backed by a library root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub server_id: Option<ServerId>,
     /// Display name of the server holding the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub server_name: Option<String>,
     /// Logical root name, when backed by a root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub root_name: Option<String>,
     /// Provider key (root-relative path for files, service key for external sources).
     pub rel_path: String,
     /// Absolute filesystem path on this server. Only included when the session holds
     /// `folders:manage` and the root is local to this server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub abs_path: Option<String>,
     /// File size in bytes, for files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub size_bytes: Option<u64>,
     /// File modification timestamp in milliseconds, for files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub modified_at_ms: Option<i64>,
     /// When the file was first noticed missing, if missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub missing_since_at_ms: Option<i64>,
     /// When this source item was retired, if retired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub retired_at_ms: Option<i64>,
     /// When this item was first scanned/seen.
     pub first_seen_at_ms: i64,
     /// Current revision's hashed audio stream, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub audio_asset: Option<InspectedAudioAsset>,
     /// Revisions of this source item, newest first.
     pub revisions: Vec<InspectedSourceRevision>,
@@ -671,20 +649,18 @@ pub struct InspectedSourceItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct EntityProvenance {
     /// The requested entity.
     pub entity: InspectedEntity,
     /// The canonical entity when the requested entity was merged/redirected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub canonical: Option<InspectedEntity>,
     /// Display title of the entity, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// Display artist credit of the entity, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub artist: Option<String>,
     /// Underlying source items and their provenance chains.
     pub source_items: Vec<InspectedSourceItem>,
@@ -706,6 +682,7 @@ pub struct OpsPlayParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct InspectedObservation {
     /// Internal observation row ID.
     pub row_id: i64,
@@ -719,7 +696,6 @@ pub struct InspectedObservation {
     pub role: String,
     /// Join/dedupe reason (`chain`, `echo`, `repeat`, `start`, `during`, `renamed`, `pin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub joined_by: Option<String>,
     /// Source key (UUID string when 16 bytes, otherwise lowercase hex).
     pub source_key: String,
@@ -729,27 +705,21 @@ pub struct InspectedObservation {
     pub received_at_ms: i64,
     /// Measured sender-minus-hub clock skew in milliseconds, when stamped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub clock_skew_ms: Option<i64>,
     /// Rendered/reported milliseconds played, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub played_ms: Option<u64>,
     /// End reason (`finished`, `next`, `crash`, ...), for listens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub end_reason: Option<String>,
     /// Reported artist spelling, for imports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub artist: Option<String>,
     /// Reported title spelling, for imports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// Reported album spelling, for imports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub album: Option<String>,
     /// Verbatim JSON payload stored on the observation.
     pub payload: Value,
@@ -759,6 +729,7 @@ pub struct InspectedObservation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct InspectedDelivery {
     /// Internal delivery row ID.
     pub row_id: i64,
@@ -776,29 +747,23 @@ pub struct InspectedDelivery {
     pub title: String,
     /// Sent album string, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub album: Option<String>,
     /// Service-corrected artist string, when accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub accepted_artist: Option<String>,
     /// Service-corrected title string, when accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub accepted_title: Option<String>,
     /// Service ignore reason code, when ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub ignored_code: Option<i64>,
     /// Service detail or refusal/withdrawal reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub detail: Option<String>,
     /// Number of send attempts made.
     pub attempts: u32,
     /// Next retry timestamp in milliseconds, when pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub next_attempt_at_ms: Option<i64>,
     /// Last update timestamp in milliseconds.
     pub updated_at_ms: i64,
@@ -808,6 +773,7 @@ pub struct InspectedDelivery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct InspectedPlayCorrection {
     /// Correction's `history_observation.id`.
     pub observation_row_id: i64,
@@ -815,19 +781,15 @@ pub struct InspectedPlayCorrection {
     pub verb: String,
     /// Optional note attached to the correction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub note: Option<String>,
     /// Specific target observation ID, when targeted directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub target_observation_row_id: Option<i64>,
     /// Target recording public ID for `set_recording`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub recording_id: Option<RecordingId>,
     /// Public ID of the session it was made through, when made through one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub actor_session_id: Option<SessionId>,
     /// When the correction observation was recorded.
     pub created_at_ms: i64,
@@ -837,6 +799,7 @@ pub struct InspectedPlayCorrection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct PlayProvenance {
     /// Public ID of the derived `play_event`.
     pub play_id: PlayId,
@@ -846,27 +809,21 @@ pub struct PlayProvenance {
     pub listener_name: String,
     /// Bound canonical recording public ID, if bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub recording_id: Option<RecordingId>,
     /// Bound track appearance public ID, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub track_id: Option<TrackId>,
     /// Source item public ID, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub source_item_id: Option<SourceItemId>,
     /// Display title of the bound recording, if bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// Display artist of the bound recording, if bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub artist: Option<String>,
     /// Derived start instant in Unix milliseconds, if dated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub event_at_ms: Option<i64>,
     /// Time anchor (`start`, `end`, `none`).
     pub time_anchor: String,
@@ -874,7 +831,6 @@ pub struct PlayProvenance {
     pub clock_basis: String,
     /// Resolved IANA time zone name, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub zone_name: Option<String>,
     /// Zone basis (`captured`, `assumed`, `offset_only`, `none`).
     pub zone_basis: String,
@@ -884,11 +840,9 @@ pub struct PlayProvenance {
     pub evidence_class: String,
     /// Played duration in milliseconds, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub played_ms: Option<u64>,
     /// Track duration in milliseconds, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub track_duration_ms: Option<u64>,
     /// Derived outcome (`listened`, `skipped`, `partial`, `unknown`).
     pub outcome: String,
@@ -1007,22 +961,20 @@ pub struct OpsRevisionsParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct LibraryRevisionEntry {
     /// Monotonic library revision number.
     pub rev: u64,
     /// Client command ID, if the write came from an idempotent command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub command_id: Option<CommandId>,
     /// Contract method or internal writer name (`scan.step`, `library.setRating`, ...).
     pub method: String,
     /// Handling session's public ID, when initiated by a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub client_session_id: Option<SessionId>,
     /// Handling session's subject kind (`person`, `agent`, `server`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub client_kind: Option<String>,
     /// Unix timestamp in milliseconds when committed.
     pub committed_at_ms: i64,
@@ -1087,18 +1039,16 @@ pub struct RuntimeCounter {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct StorageStatus {
     /// Bytes available to this server on the data directory's filesystem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub available_bytes: Option<u64>,
     /// Total capacity in bytes of the data directory's filesystem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub total_bytes: Option<u64>,
     /// Bytes used by `library.db` (including `-wal` and `-shm`), when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub library_db_bytes: Option<u64>,
     /// Bytes used by `server.db` (including `-wal` and `-shm`).
     pub server_db_bytes: u64,
@@ -1138,6 +1088,7 @@ pub struct ActiveOutputRuntime {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AudioRuntime {
     /// Ring buffer underrun callbacks since boot.
     pub underruns: RuntimeCounter,
@@ -1154,11 +1105,9 @@ pub struct AudioRuntime {
     /// Active output specification and ring fill when open. Left out while the
     /// output is closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub output: Option<ActiveOutputRuntime>,
     /// Active output failure, when the output could not be opened or went away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub problem: Option<crate::OutputProblem>,
 }
 
@@ -1177,15 +1126,14 @@ pub struct MasterPullSample {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct LinkRuntime {
     /// Most recently completed master pull from the hub, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub last_pull: Option<MasterPullSample>,
     /// Slowest master pull from the hub since boot (by duration, breaking ties
     /// by bytes), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub worst_pull: Option<MasterPullSample>,
     /// Number of times a master was served from the local audio cache without
     /// pulling over the network.
@@ -1202,7 +1150,6 @@ pub struct LinkRuntime {
     /// Round-trip time of the most recent hub presence ping (`link.ping`) in
     /// milliseconds, when measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub last_rtt_ms: Option<u64>,
 }
 
@@ -1211,6 +1158,7 @@ pub struct LinkRuntime {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct RuntimeSnapshot {
     /// Server ID of the server that produced this snapshot.
     pub server_id: ServerId,
@@ -1232,12 +1180,10 @@ pub struct RuntimeSnapshot {
     pub storage: StorageStatus,
     /// Audio pipeline telemetry. Left out on servers with no audio output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub audio: Option<AudioRuntime>,
     /// Satellite uplink and master-pull telemetry. Left out on hubs and
     /// unassigned servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub link: Option<LinkRuntime>,
 }
 

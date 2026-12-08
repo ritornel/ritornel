@@ -112,6 +112,7 @@ pub struct HelloParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct PresenceHello {
     /// Whether this satellite drives an output.
     pub has_player: bool,
@@ -119,11 +120,9 @@ pub struct PresenceHello {
     pub sends_now_playing: bool,
     /// Initial state when this satellite has a player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub player: Option<PlayerSummary>,
     /// Coarse output or audio glitch note on this satellite, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub audio_problem: Option<String>,
 }
 
@@ -131,16 +130,15 @@ pub struct PresenceHello {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct PlayerSummary {
     /// What the player is doing.
     pub status: crate::PlaybackStatus,
     /// The current track while playing, paused or buffering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// The output once opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub output: Option<crate::OutputInfo>,
 }
 
@@ -159,6 +157,7 @@ pub enum PlayerKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct PlayerInfo {
     /// Stable ID for this place. Clients use the ID returned by the list.
     pub player_id: PlayerId,
@@ -176,25 +175,20 @@ pub struct PlayerInfo {
     pub since_at_ms: i64,
     /// Current status, while reachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub status: Option<crate::PlaybackStatus>,
     /// Current title, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     /// Open output, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub output: Option<crate::OutputInfo>,
     /// Whether its volume cannot be set. Left out when it can.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[cfg_attr(test, ts(optional))]
-    #[cfg_attr(test, ts(as = "Option<bool>"))]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub fixed_volume: bool,
     /// What the device plays that Ritornel did not send it, as the device
     /// names it. Display text only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub external_source: Option<String>,
 }
 
@@ -217,6 +211,7 @@ pub const MAX_CLIENT_TEXT: usize = 100;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct PublicDescriptor {
     /// The server's ID: made on first start and never changed.
     pub server_id: ServerId,
@@ -251,13 +246,11 @@ pub struct PublicDescriptor {
     /// The server's Ed25519 public key, as 64 hex digits: what a client or
     /// a peer pins. Left out by a server that has none to give.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub public_key: Option<String>,
     /// The signature, as 128 hex digits, of [`descriptor_proof`] for the
     /// nonce the caller sent as `?nonce=`: proof that the answer came from
     /// the holder of `public_key`. Left out when no nonce was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub proof: Option<String>,
 }
 
@@ -309,6 +302,7 @@ pub struct Limits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Descriptor {
     /// What anyone may know.
     #[serde(flatten)]
@@ -317,23 +311,18 @@ pub struct Descriptor {
     pub permissions: Vec<Permission>,
     /// The named role this session's permissions match, when unchanged from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub token_role: Option<TokenRole>,
     /// On a satellite, the permissions its hub link holds when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub hub_permissions: Option<Vec<Permission>>,
     /// On a satellite, the contract version its hub speaks when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub hub_contract_version: Option<u32>,
     /// On a satellite, the minimum contract version its hub accepts when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub hub_min_contract_version: Option<u32>,
     /// On a satellite, the capability flags its hub advertises when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub hub_capabilities: Option<Vec<String>>,
 }
 
@@ -473,10 +462,10 @@ pub struct Acknowledged {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ServerStatus {
     /// Encoder capabilities, effective profiles and cache usage on this server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub transcode: Option<crate::transcode::TranscodeStatus>,
     /// The server's ID.
     pub server_id: ServerId,
@@ -489,46 +478,38 @@ pub struct ServerStatus {
     /// The library this server holds, as its hub. It is left out when the
     /// server holds none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub library: Option<LibraryStatus>,
     /// The space left where the server keeps what it owns.
     pub free_disk: FreeDisk,
     /// The directory the server writes its logs in, on the server's own
     /// disk. Left out when the session lacks `folders:manage`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub log_path: Option<String>,
     /// Whether the server watches its folders for changes, and what it last
     /// did on its own. Left out by a server that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub watch: Option<WatchStatus>,
     /// Where this server backs up, and what its backups last did. Left out
     /// by a server that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub backup: Option<BackupStatus>,
     /// Whether the listening record is advancing, and what has stopped it
     /// if not. Left out by a server that does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub record: Option<HealthReport>,
     /// On a satellite, its hub and whether it answers. Its `library` is
     /// then the hub's. Left out on any other server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub hub: Option<crate::HubStatus>,
     /// Routes this hub offers for satellite linking and reachability
     /// (`host:port`), when running as a hub listening on the private network.
     /// Left out when not a hub or listening on loopback only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub advertised_routes: Option<Vec<String>>,
     /// Coarse note when the local player's output is failing or has
     /// experienced recent audio glitches. Left out when healthy or when this
     /// server has no player.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub audio_problem: Option<String>,
 }
 
@@ -648,20 +629,18 @@ pub struct Dismissed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct BackupStatus {
     /// The folder backups are written to, on the server's own disk. Left
     /// out when none is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub place: Option<String>,
     /// The last backup written. Left out when there has been none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub last: Option<BackupMade>,
     /// The last backup that could not be written, when none has been
     /// written since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub failed: Option<BackupFailure>,
 }
 
@@ -797,6 +776,7 @@ pub struct WatchingSet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct WatchedFolder {
     /// The root's name.
     pub name: String,
@@ -806,16 +786,13 @@ pub struct WatchedFolder {
     pub state: WatchState,
     /// Why it is rescanned on a timer alone, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub detail: Option<String>,
     /// When the oldest change not yet taken in was seen, as Unix
     /// milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub pending_since_at_ms: Option<i64>,
     /// The last rescan or import the server started on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub last_auto: Option<AutoRun>,
 }
 
@@ -869,6 +846,7 @@ impl WatchState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AutoRun {
     /// What started it.
     pub trigger: AutoTrigger,
@@ -876,13 +854,11 @@ pub struct AutoRun {
     pub started_at_ms: i64,
     /// When it ended, once it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub finished_at_ms: Option<i64>,
     /// Where it is. An import that found nothing to change succeeded.
     pub state: crate::JobState,
     /// The rescan's job. An import is no job, and has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub job_id: Option<JobId>,
 }
 
@@ -1006,26 +982,23 @@ pub const MAX_LOG_LIMIT: u32 = 500;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct OpsLogsParams {
     /// Target satellite server ID when asking a hub for a linked satellite's
     /// logs. Omitting it (or naming this server) reads this server's logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub server_id: Option<ServerId>,
     /// Maximum entries to return (1..=[`MAX_LOG_LIMIT`], defaults to
     /// [`DEFAULT_LOG_LIMIT`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub limit: Option<u32>,
     /// Minimum severity level to include (`error`, `warn`, `info`, `debug`,
     /// `trace`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub min_level: Option<LogLevel>,
     /// Only include entries whose timestamp is at or after this Unix
     /// millisecond instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub since_at_ms: Option<i64>,
 }
 
@@ -1033,6 +1006,7 @@ pub struct OpsLogsParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct LogEntry {
     /// When the line was logged, in Unix milliseconds.
     pub logged_at_ms: i64,
@@ -1041,11 +1015,9 @@ pub struct LogEntry {
     /// The boot ID of the server run that wrote the line, when present and
     /// readable as one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub boot_id: Option<BootId>,
     /// Rust logging target, when present on the line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub target: Option<String>,
     /// Human-readable log message.
     pub message: String,
