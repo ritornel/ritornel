@@ -177,7 +177,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::File { source, .. } => Some(source),
-            Self::Call(error) => Some(error),
+            Self::Call(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -279,5 +279,12 @@ mod tests {
             .to_string(),
             "playback.get timed out after 250ms"
         );
+    }
+
+    #[test]
+    fn call_error_source_is_the_rpc_error() {
+        let error = Error::Call(Box::new(RpcError::new(ErrorCode::Forbidden, "no")));
+        let source = std::error::Error::source(&error);
+        assert!(source.and_then(|s| s.downcast_ref::<RpcError>()).is_some());
     }
 }

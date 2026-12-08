@@ -54,9 +54,12 @@ async fn what_a_newer_server_may_say_is_passed_over() {
         let frame = json!({ "jsonrpc": "2.0", "id": id, "error": error });
         server.say(&frame.to_string()).await;
     });
-    assert!(
-        matches!(&refused, Err(Error::Call(said)) if !said.kind().is_known()),
-        "{refused:?}"
+    let Err(Error::Call(said)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(
+        said.kind(),
+        ErrorCode::Unrecognized("a_code_of_the_future".into())
     );
     assert_eq!(client.try_next_event(), None);
 }

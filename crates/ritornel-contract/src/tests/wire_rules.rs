@@ -596,23 +596,42 @@ fn tags(document: &Value) -> Found {
 /// A value no enum of the contract knows.
 const UNKNOWN: &str = "not_a_word_of_this_contract";
 
+/// A value of `T`'s wire shape that no enum of the contract knows: a word
+/// for an enum of words, or an object tagged as its variants are.
+fn unknown<T: schemars::JsonSchema>() -> Value {
+    let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap();
+    let variants = schema["oneOf"].as_array().or(schema["anyOf"].as_array());
+    let variants: Vec<_> = variants
+        .into_iter()
+        .flatten()
+        .filter_map(|variant| variant["properties"].as_object())
+        .collect();
+    match tag(&variants) {
+        _ if variants.is_empty() => json!(UNKNOWN),
+        "" => json!({ UNKNOWN: {} }),
+        tag => json!({ tag: UNKNOWN }),
+    }
+}
+
 /// Every enum and tagged union of the contract, by its name in the schema,
-/// and what its Rust reader does with a value it does not know (a word, or
-/// an object tagged by `type` or by `topic`): refuses it (`closed`), reads
+/// and what its Rust reader does with a value of its shape it does not know
+/// (see [`unknown`]): refuses it (`closed`), reads
 /// it and writes it back exactly as it came (`open`), reads it and cannot
 /// write it (`read only`), or reads it as another value of its own.
 macro_rules! readers {
     ($($kind:ty),* $(,)?) => {
         BTreeSet::from([$((
             <$kind as schemars::JsonSchema>::schema_name().into_owned(),
-            [json!(UNKNOWN), json!({ "type": UNKNOWN }), json!({ "topic": UNKNOWN })]
-                .into_iter()
-                .find_map(|value| Some((serde_json::from_value::<$kind>(value.clone()).ok()?, value)))
-                .map_or("closed", |(read, value)| match serde_json::to_value(read) {
-                    Ok(written) if written == value => "open",
-                    Ok(_) => "written as another",
-                    Err(_) => "read only",
-                }),
+            {
+                let value = unknown::<$kind>();
+                serde_json::from_value::<$kind>(value.clone()).map_or("closed", |read| {
+                    match serde_json::to_value(read) {
+                        Ok(written) if written == value => "open",
+                        Ok(_) => "written as another",
+                        Err(_) => "read only",
+                    }
+                })
+            },
         ),)*])
     };
 }

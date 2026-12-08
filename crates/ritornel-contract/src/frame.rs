@@ -325,7 +325,7 @@ fn error_value(error: &RpcError) -> Value {
     // A server never writes a code it cannot name. One a newer hub sent a
     // satellite goes on as the code its `retryable` makes it most like.
     let code = error.known_kind();
-    let number = if code == error.kind() {
+    let number = if error.data.code.is_known() {
         error.code
     } else {
         code.rpc_code()

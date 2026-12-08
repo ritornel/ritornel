@@ -11,9 +11,9 @@
 /// type params take as well as answers carry.
 macro_rules! open_enum {
     (in_params $($rest:tt)*) => {
-        open_enum!(@ [ts(skip)] [schemars()] $($rest)*);
+        open_enum!(@ [ts(skip)] [] $($rest)*);
     };
-    (@ [$($ts:tt)*] [$($schema:tt)*]
+    (@ [$($ts:tt)*] [$($schema:meta)*]
         $(#[$meta:meta])*
         $vis:vis enum $name:ident {
             $($(#[$doc:meta])* $variant:ident = $wire:literal,)*
@@ -21,11 +21,16 @@ macro_rules! open_enum {
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-        #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema), $($schema)*)]
+        #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema) $(, $schema)*)]
         $vis enum $name {
-            $($(#[$doc])* #[cfg_attr(test, schemars(rename = $wire), ts(rename = $wire))] $variant,)*
+            $(
+                $(#[$doc])*
+                #[cfg_attr(test, schemars(rename = $wire), ts(rename = $wire))]
+                $variant,
+            )*
             /// A word this side does not know, from a newer peer, kept as it
-            /// came and written back as it came.
+            /// came and written back as it came. Build one with `parse`, which
+            /// never holds a word this side knows here.
             #[cfg_attr(test, schemars(skip), $($ts)*)]
             Unrecognized(String),
         }
@@ -73,7 +78,11 @@ macro_rules! open_enum {
 
         impl<'de> ::serde::Deserialize<'de> for $name {
             fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                <String as ::serde::Deserialize>::deserialize(d).map(|word| Self::parse(&word))
+                let word = <String as ::serde::Deserialize>::deserialize(d)?;
+                Ok(match word.as_str() {
+                    $($wire => Self::$variant,)*
+                    _ => Self::Unrecognized(word),
+                })
             }
         }
 
