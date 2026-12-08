@@ -1439,7 +1439,8 @@ async fn send_player_events_tracked(
                     // A refusal means the hub answered. An obsolete or unpermitted
                     // presence must back off before registering again.
                     warn!(%error, "the hub refused a player report");
-                    if matches!(error.kind(), ErrorCode::Unavailable | ErrorCode::Forbidden) {
+                    let refused = error.known_kind();
+                    if matches!(refused, ErrorCode::Unavailable | ErrorCode::Forbidden) {
                         return Ok(ReportEnd::Refused);
                     }
                 }
@@ -1667,6 +1668,45 @@ pub(crate) mod wait_tests {
         // Only an accepted session resets back to the minimum wait.
         assert_eq!(backoff.delay(true), Duration::from_millis(250));
         assert_eq!(backoff.delay(false), Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use ritornel_client::Client;
+    use serde_json::{Value, json};
+
+    use super::{ReportEnd, send_player_events_tracked};
+    use crate::testing::{core, with_player};
+
+    /// A newer hub's refusal of a player report, in a code this build does
+    /// not know, that may pass later ends the report as `unavailable` does:
+    /// the presence backs off and registers again.
+    #[tokio::test]
+    async fn newer_hub_refusal_that_may_pass_ends_report_as_refused() {
+        let (core, _scratch) = core();
+        with_player(&core);
+        let (out, mut requests) = tokio::sync::mpsc::channel(1);
+        let (replies, incoming) = tokio::sync::mpsc::channel(1);
+        let client = Client::over_memory(out, incoming);
+        let hub = async {
+            let frame: Value = serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
+            let data = json!({"code": "overloaded_later", "retryable": true, "details": {}});
+            let error = json!({"code": -32000, "message": "later", "data": data});
+            let refusal = json!({"jsonrpc": "2.0", "id": frame["id"], "error": error});
+            replies.send(refusal.to_string()).await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        let accepted = AtomicBool::new(false);
+        let ended = tokio::select! {
+            () = hub => unreachable!("the hub never stops answering"),
+            ended = send_player_events_tracked(&core, &client, Duration::from_secs(60), &accepted)
+                => ended,
+        };
+        assert_eq!(ended, Ok(ReportEnd::Refused));
     }
 }
 

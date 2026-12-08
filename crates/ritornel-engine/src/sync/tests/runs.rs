@@ -1170,6 +1170,33 @@ fn expected_rules_revision_guards_updates_and_increments_on_save() {
     assert_eq!(updated.rules.len(), 1);
 }
 
+/// Two changes decided on the same older purpose: the first brings the new
+/// one's defaults and clears the picture, and the second, made after, finds
+/// the purpose kept and brings nothing over that.
+#[test]
+fn purpose_brings_defaults_only_where_kept_one_differs() {
+    use ritornel_contract::DevicePurpose::CarStereo;
+    let at = rig();
+    let change = |changes| {
+        at.library
+            .change_sync_target(request(), at.target, changes)
+            .unwrap()
+    };
+    let car = || TargetChanges {
+        purpose: Some(CarStereo),
+        ..TargetChanges::default()
+    };
+    change(TargetChanges {
+        cover_px: Some(None),
+        ..car()
+    });
+    change(car());
+    let kept = at.library.sync_target(at.target).unwrap().unwrap().settings;
+    assert_eq!(kept.folder_purpose, Some(CarStereo));
+    assert_eq!(kept.format, purpose_defaults(CarStereo).format);
+    assert_eq!(kept.cover_px, None);
+}
+
 #[test]
 fn persistent_key_window_records_assigned_key_and_rejects_placeholder_only() {
     let at = rig();

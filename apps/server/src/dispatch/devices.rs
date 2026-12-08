@@ -1683,15 +1683,9 @@ impl Core {
             if !folder {
                 return Err(invalid("folderPurpose", "only a folder has a purpose"));
             }
+            // Its defaults are brought in the write, only if it is new there.
             changes.purpose = Some(purpose);
-            // Only a new purpose brings its defaults: the one the folder has
-            // already, sent again, leaves its format and picture as set.
-            if target.settings.folder_purpose != Some(purpose) {
-                described.settings.folder_purpose = Some(purpose);
-                let defaults = purpose_defaults(purpose);
-                changes.format = Some(defaults.format);
-                changes.cover_px = Some(Some(defaults.cover_px));
-            }
+            described.settings.folder_purpose = Some(purpose);
         }
         let known = crate::devices::known_description(self, &described);
         let family_edit = params.format.is_some()
@@ -2744,6 +2738,15 @@ mod tests {
             assert_eq!(folder.settings(), (plain, Some(500)));
             folder.set(json!({ "folderPurpose": "car_stereo" }));
             assert_eq!(folder.settings(), (mp3(Mp3::V0), Some(300)));
+        }
+
+        #[test]
+        fn changed_with_explicit_settings_keeps_them() {
+            let folder = Folder::new();
+            folder.set(json!({
+                "folderPurpose": "car_stereo", "format": mp3(Mp3::V2), "coverPx": null,
+            }));
+            assert_eq!(folder.settings(), (mp3(Mp3::V2), None));
         }
 
         #[test]

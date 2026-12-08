@@ -227,7 +227,8 @@ pub struct NewTarget {
     pub name: String,
     /// Its format.
     pub format: DeviceFormat,
-    /// What a folder is for.
+    /// What a folder is for. Only a purpose other than the one kept brings
+    /// its format and picture size, where those are not given too.
     pub purpose: Option<DevicePurpose>,
     /// The longest side of an embedded picture.
     pub cover_px: Option<u32>,
@@ -994,13 +995,28 @@ impl LibraryStore {
             if let Some(setup) = &changes.setup {
                 set("setup", &word(setup)?)?;
             }
-            if let Some(format) = &changes.format {
+            // Compared with the purpose kept, in this write, so that a call
+            // decided on an older one never brings defaults over another's.
+            let mut format = changes.format;
+            let mut cover_px = changes.cover_px;
+            if let Some(purpose) = changes.purpose {
+                let purpose = word(&purpose)?;
+                let kept: Option<String> = connection.query_row(
+                    "SELECT folder_purpose FROM device WHERE id = ?1",
+                    [row],
+                    ritornel_store::sql_row::scalar,
+                )?;
+                if kept.as_deref() != Some(purpose.as_str()) {
+                    set("folder_purpose", &purpose)?;
+                    let defaults = super::purpose_defaults(of_word(purpose)?);
+                    format.get_or_insert(defaults.format);
+                    cover_px.get_or_insert(Some(defaults.cover_px));
+                }
+            }
+            if let Some(format) = &format {
                 set("format_json", &serde_json::to_string(format)?)?;
             }
-            if let Some(purpose) = &changes.purpose {
-                set("folder_purpose", &word(purpose)?)?;
-            }
-            if let Some(px) = &changes.cover_px {
+            if let Some(px) = &cover_px {
                 set("cover_px", px)?;
             }
             if let Some(id3v1) = &changes.id3v1 {

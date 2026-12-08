@@ -2206,7 +2206,16 @@ mod tests {
             else {
                 return;
             };
-            let result = store.keep_result(other, "lastfm.signInFinish", "\"else\"".into());
+            let (kept_tx, kept) = mpsc::channel();
+            std::thread::spawn(move || {
+                let result = store.keep_result(other, "lastfm.signInFinish", "\"else\"".into());
+                let _ = kept_tx.send(result);
+            });
+            // A minute is a backstop: held across this write, `server.db`
+            // would keep the receipt from being kept until this returns.
+            let result = kept
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the receipt waited for server.db, held across the account's write");
             competed_tx.send(result).unwrap();
         }));
         let kept = keep_session(&store, &library, &approved("someone"), None, this);
