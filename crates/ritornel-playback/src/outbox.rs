@@ -33,20 +33,20 @@ pub struct Delivered {
     pub duplicates: usize,
     /// Deliveries that failed transiently, each with why, to be tried again.
     pub failed: Vec<(crate::Id, String)>,
-    /// Deliveries permanently rejected by the hub and quarantined until
-    /// retried or discarded by an operator (`None` when the row's `listen_uuid`
-    /// itself is malformed on disk).
+    /// Deliveries permanently rejected by the hub, or whose staged listen
+    /// cannot be read here, quarantined until retried or discarded by an
+    /// operator (`None` when the row's `listen_uuid` itself is malformed on
+    /// disk).
     pub quarantined: Vec<(Option<crate::Id>, String)>,
     /// When the next delivery that is not due yet is due.
     pub next_due_ms: Option<i64>,
 }
 
-/// Whether `error` is a permanent rejection that retrying will never fix.
+/// Whether `error`, from the destination, is a permanent rejection of the
+/// listen that retrying will never fix. The destination's own corruption is
+/// not the listen's, and is tried again.
 fn is_permanent(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::BadListen(_) | Error::RejectedListen(_) | Error::Corrupt(_)
-    )
+    matches!(error, Error::BadListen(_) | Error::RejectedListen(_))
 }
 
 /// The record a staged listen is sent as.
@@ -200,13 +200,23 @@ pub fn deliver_listens_to(
             done.quarantined.push((None, reason));
             continue;
         };
-        let sent = match staged_listen(server, listen_id) {
-            Ok(Some(staged)) => record_of(server, &staged).and_then(|record| (to.ingest)(&record)),
+        let record = match staged_listen(server, listen_id) {
+            Ok(Some(staged)) => record_of(server, &staged),
             Ok(None) => Err(Error::Corrupt(
                 "an outbox row for a listen that is not staged",
             )),
-            Err(error) if is_permanent(&error) => Err(error),
+            Err(error @ Error::Corrupt(_)) => Err(error),
             Err(error) => return Err(error),
+        };
+        // A staged listen that cannot be read here is never sent.
+        let sent = match record {
+            Err(error @ Error::Corrupt(_)) => {
+                let reason = error.to_string();
+                delivery_quarantined(server, delivery.row, reason.clone())?;
+                done.quarantined.push((Some(listen_id), reason));
+                continue;
+            }
+            record => record.and_then(|record| (to.ingest)(&record)),
         };
         match sent {
             Ok(outcome) => {

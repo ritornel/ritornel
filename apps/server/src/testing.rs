@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
+use ritornel_engine::{Id, OsEntropy, ServerStore, SystemClock};
 
 use crate::Bounds;
 use crate::data_dir::DataDir;
@@ -28,7 +28,6 @@ pub(crate) fn core() -> (Arc<Core>, Scratch) {
 /// Gives the core a player on the null output, which opens nothing
 /// until a track is played.
 pub(crate) fn with_player(core: &Core) {
-    use ritornel_contract::Id;
     use ritornel_playback::{LocalAudioBackend, Output, Player, PlayerSetup, SystemTimekeeper};
     let player = core
         .with_stores(|stores| {
@@ -142,4 +141,46 @@ impl ritornel_engine::Clock for SetClock {
     fn now_ms(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
+}
+
+/// Stages a closed listen, due at `now_ms`, in the `server.db` at `db_path`.
+pub(crate) fn stage_closed(db_path: &Path, listen_id: Id, now_ms: i64) {
+    let server_id = Id::from_bytes([1; 16]);
+    let listener = Id::from_bytes([2; 16]);
+    let appearance = Id::from_bytes([3; 16]);
+    let asset = Id::from_bytes([4; 16]);
+    let source_item = Id::from_bytes([5; 16]);
+    let boot = Id::from_bytes([6; 16]);
+    // Staged directly via SQL, using the real schema.
+    let db = rusqlite::Connection::open(db_path).unwrap();
+    db.execute(
+        "INSERT INTO observation_outbox (
+            listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid,
+            asset_uuid,
+            copy_kind, source_item_uuid, source_revision_no, started_at_ms, zone_name,
+            started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
+            ms_played, heard_ranges_json, heard_ranges_approximate, max_position_ms,
+            seek_count, pause_count, context_kind, shuffle,
+            checkpoint_at_ms, checkpoint_position_ms, checkpoint_mono_ms,
+            end_position_ms, end_reason, ended_at_ms, ended_mono_ms,
+            next_attempt_at_ms, queued_at_ms
+         ) VALUES (
+            ?1, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'UTC', 1000, ?8, 'user_pick', 0, 180000,
+            120000, '[[0,120000]]', 0, 120000, 0, 0, 'manual', 0,
+            ?9, 120000, 121000, 120000, 'finished', ?9, 121000,
+            ?9, ?9
+         )",
+        rusqlite::params![
+            listen_id.as_bytes().as_slice(),
+            listener.as_bytes().as_slice(),
+            server_id.as_bytes().as_slice(),
+            appearance.as_bytes().as_slice(),
+            asset.as_bytes().as_slice(),
+            source_item.as_bytes().as_slice(),
+            now_ms,
+            boot.as_bytes().as_slice(),
+            now_ms + 120_000,
+        ],
+    )
+    .unwrap();
 }

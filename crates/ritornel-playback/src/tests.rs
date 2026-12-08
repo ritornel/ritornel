@@ -4977,6 +4977,39 @@ fn permanently_rejected_listens_are_quarantined_and_stop_retrying() {
 }
 
 #[test]
+fn corrupt_destination_keeps_listen_retriable() {
+    use crate::Error;
+
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(60_000);
+    rig.stop();
+    let [staged] = rig.staged().try_into().unwrap();
+    let listen_id = staged.started.listen_id;
+
+    let done = super::deliver_listens_to(
+        &rig.server,
+        &Destination {
+            library: rig.library.library_id(),
+            ingest: &|_| Err(Error::Corrupt("a stored word the library cannot read")),
+        },
+        &*rig.clock,
+        &|| Ok(()),
+        super::MAX_BACKOFF_MS,
+        &|| false,
+    )
+    .unwrap();
+    assert!(done.quarantined.is_empty(), "{done:?}");
+    assert_eq!(done.failed.len(), 1);
+    let [kept] = outbox_listens(&rig.server, false)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(kept.listen_id, Some(listen_id));
+    assert_eq!(kept.status, super::OutboxStatus::Retrying);
+}
+
+#[test]
 fn in_place_file_rewrite_during_short_pause_fails_on_disk_while_atomic_rename_plays_on() {
     use std::io::Write;
     use std::path::Path;

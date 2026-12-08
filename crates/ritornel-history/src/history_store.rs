@@ -34,7 +34,7 @@ use ritornel_store::history_record::{
 };
 pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
 pub use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
-use ritornel_store::{HistoryInputs, HistorySnapshotToken};
+use ritornel_store::{HistoryInputs, HistorySnapshotToken, sql_row};
 
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
 /// names it: what the library's commit hook is told.
@@ -258,9 +258,18 @@ pub(crate) fn record_of<T: serde::de::DeserializeOwned>(
 }
 
 fn listen(row: &Row<'_>) -> rusqlite::Result<Listen> {
+    let observation = row.get(0)?;
     let record: ListenRecord = record_of(row, 10)?;
+    // The hub refuses a listen naming a reason or a context it does not
+    // know, so an unknown one here was written by a newer server or is
+    // damage. Derivation stops and names it rather than skip the play,
+    // which would leave history short with nothing to say so.
+    let unknown = |field, word: &str| {
+        let at = format!("history_observation {observation} record.{field}");
+        sql_row::unknown_word(10, at, word)
+    };
     Ok(Listen {
-        observation: ObservationKey::from_raw(row.get(0)?),
+        observation: ObservationKey::from_raw(observation),
         endpoint: EndpointKey::from_raw(row.get(1)?),
         source_key: row.get(2)?,
         listener: ListenerKey::from_raw(row.get(3)?),
@@ -283,9 +292,10 @@ fn listen(row: &Row<'_>) -> rusqlite::Result<Listen> {
         continues: record.continues.map(|key| key.as_bytes().to_vec()),
         ms_played: record.ms_played,
         track_duration_ms: record.track_duration_ms,
-        end_reason: EndReason::parse(&record.end_reason).ok_or(rusqlite::Error::InvalidQuery)?,
+        end_reason: EndReason::parse(&record.end_reason)
+            .ok_or_else(|| unknown("endReason", &record.end_reason))?,
         context_kind: ContextKind::parse(&record.context_kind)
-            .ok_or(rusqlite::Error::InvalidQuery)?,
+            .ok_or_else(|| unknown("contextKind", &record.context_kind))?,
         context_ref: record.context_ref.map(|key| *key.as_bytes()),
         shuffle: record.shuffle,
     })

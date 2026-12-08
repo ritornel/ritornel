@@ -71,6 +71,14 @@ impl<'a, 'stmt> RowCursor<'a, 'stmt> {
     }
 }
 
+/// The error of a word read from column `index` that names nothing this
+/// server knows, such as one a newer server wrote: `what` says where it was
+/// read, by table, row and column or field.
+pub fn unknown_word(index: usize, what: impl fmt::Display, word: &str) -> rusqlite::Error {
+    let why = format!("{what} holds `{word}`, which this server does not know");
+    rusqlite::Error::FromSqlConversionFailure(index, Type::Text, why.into())
+}
+
 /// Decodes a single-column row, failing if the query returned more or fewer
 /// than one column.
 pub fn scalar<T: FromSql>(row: &Row<'_>) -> rusqlite::Result<T> {

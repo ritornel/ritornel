@@ -296,56 +296,14 @@ fn write_mutation(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::path::Path;
     use std::sync::Arc;
 
     use ritornel_engine::{Error as EngineError, Id, OsEntropy, ServerStore};
     use ritornel_playback::{Destination, OutboxStatus, deliver_listens_to, outbox_listens};
 
     use crate::cli::run;
-    use crate::testing::{Scratch, SetClock, env};
+    use crate::testing::{Scratch, SetClock, env, stage_closed};
     use crate::{EXIT_IN_USE, EXIT_USAGE, HeldDir};
-
-    fn stage_closed(db_path: &Path, listen_id: Id, now_ms: i64) {
-        let server_id = Id::from_bytes([1; 16]);
-        let listener = Id::from_bytes([2; 16]);
-        let appearance = Id::from_bytes([3; 16]);
-        let asset = Id::from_bytes([4; 16]);
-        let source_item = Id::from_bytes([5; 16]);
-        let boot = Id::from_bytes([6; 16]);
-        // Stage and close a listen directly via SQL using the real schema so
-        // this unit test exercises `ritornel-server outbox` end to end.
-        let db = rusqlite::Connection::open(db_path).unwrap();
-        db.execute(
-            "INSERT INTO observation_outbox (
-                listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid, asset_uuid,
-                copy_kind, source_item_uuid, source_revision_no, started_at_ms, zone_name,
-                started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
-                ms_played, heard_ranges_json, heard_ranges_approximate, max_position_ms,
-                seek_count, pause_count, context_kind, shuffle,
-                checkpoint_at_ms, checkpoint_position_ms, checkpoint_mono_ms,
-                end_position_ms, end_reason, ended_at_ms, ended_mono_ms,
-                next_attempt_at_ms, queued_at_ms
-             ) VALUES (
-                ?1, ?2, ?3, ?3, ?4, ?5, 'master', ?6, 1, ?7, 'UTC', 1000, ?8, 'user_pick', 0, 180000,
-                120000, '[[0,120000]]', 0, 120000, 0, 0, 'manual', 0,
-                ?9, 120000, 121000, 120000, 'finished', ?9, 121000,
-                ?9, ?9
-             )",
-            rusqlite::params![
-                listen_id.as_bytes().as_slice(),
-                listener.as_bytes().as_slice(),
-                server_id.as_bytes().as_slice(),
-                appearance.as_bytes().as_slice(),
-                asset.as_bytes().as_slice(),
-                source_item.as_bytes().as_slice(),
-                now_ms,
-                boot.as_bytes().as_slice(),
-                now_ms + 120_000,
-            ],
-        )
-        .unwrap();
-    }
 
     fn cli(line: &[&str]) -> (u8, String, String) {
         let args: Vec<OsString> = line.iter().map(OsString::from).collect();
