@@ -89,7 +89,7 @@ fn listen(listen: &ListenOn) -> String {
     match &listen.network {
         ListenNetwork::Loopback => format!("127.0.0.1:{}", listen.port),
         ListenNetwork::Private => format!("private:{}", listen.port),
-        ListenNetwork::Unrecognized(word) => format!("{word}:{}", listen.port),
+        ListenNetwork::Unrecognized(word) => format!("{}:{}", server::safe_text(word), listen.port),
     }
 }
 
@@ -162,9 +162,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_network_is_shown_as_it_came() {
-        let network = ListenNetwork::parse("tailnet");
-        assert_eq!(listen(&ListenOn { network, port: 7 }), "tailnet:7");
+    fn unknown_network_is_shown_escaped() {
+        let network = ListenNetwork::parse("tail\rnet");
+        assert_eq!(listen(&ListenOn { network, port: 7 }), "tail\\rnet:7");
     }
 
     #[test]

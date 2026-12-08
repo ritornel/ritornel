@@ -284,7 +284,9 @@ impl Core {
         // An applied run shows what its apply did, or nothing: never its
         // dry run.
         if run.applied.is_some() {
-            run.report = self.staging.applied_report(params.import_run_id.into());
+            run.report = (self.staging)
+                .applied_report(params.import_run_id.into())
+                .map_err(internal)?;
         }
         Ok(run)
     }
@@ -618,6 +620,7 @@ mod tests {
         assert!(
             core.staging()
                 .applied_report(Id::from_bytes([9; 16]))
+                .unwrap()
                 .is_none()
         );
     }

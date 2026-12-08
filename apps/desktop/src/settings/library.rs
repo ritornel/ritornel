@@ -34,12 +34,14 @@ fn watching(folder: Option<&WatchedFolder>, on: bool, clock: &Clock) -> Option<i
             .flex_none()
             .text_color(theme::dim())
             .text_right()
-            .child(if folder.state == WatchState::Offline {
-                // A disk that comes and goes: a ring while it is gone.
-                said(Mark::away(Status::Need), watch_state(folder)).justify_end()
-            } else {
-                div().child(watch_state(folder))
-            })
+            .children(watch_state(folder).map(|state| {
+                if folder.state == WatchState::Offline {
+                    // A disk that comes and goes: a ring while it is gone.
+                    said(Mark::away(Status::Need), state).justify_end()
+                } else {
+                    div().child(state)
+                }
+            }))
             .children(last_auto(folder, clock).map(|said| {
                 let failed = folder
                     .last_auto

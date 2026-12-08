@@ -486,7 +486,7 @@ fn inferred(place: &Path) -> Result<Owner, BackupError> {
         if !is_dir {
             continue;
         }
-        let (at_ms, from) = taken_from(&path)
+        let (at_ms, from, _) = taken_from(&path)
             .map_err(|why| unclear(place, format!("{}: {why}", plain_path(&path).display())))?;
         found.push((at_ms, path, from));
     }
@@ -534,9 +534,9 @@ struct Manifest {
     canonical_from: Option<String>,
 }
 
-/// When the backup in `folder` was taken, and from which data directory,
-/// as its `backup.json` says.
-fn taken_from(folder: &Path) -> Result<(i64, PathBuf), String> {
+/// When the backup in `folder` was taken, from which data directory, and
+/// why, as its `backup.json` says.
+fn taken_from(folder: &Path) -> Result<(i64, PathBuf, BackupReason), String> {
     let bytes = read_regular_in_dir(folder, "backup.json", 1_048_576)
         .map_err(|error| format!("cannot read backup.json: {error}"))?;
     let m: Manifest = serde_json::from_slice(&bytes)
@@ -550,7 +550,7 @@ fn taken_from(folder: &Path) -> Result<(i64, PathBuf), String> {
         .map(PathBuf::from)
         .filter(|from| from.is_absolute())
         .ok_or("backup.json does not name the data directory it was taken from")?;
-    Ok((at_ms, from))
+    Ok((at_ms, from, BackupReason::parse(&m.reason)))
 }
 
 /// Whether `path`, as the system resolves it now, is the data directory
@@ -761,8 +761,11 @@ impl MigrationBackup {
                 .join("backup.json")
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_file())
-            && taken_from(&self.path)
-                .is_ok_and(|(at, from)| at == self.at_ms && same_dir(&from, &resolved(dir.root())))
+            && taken_from(&self.path).is_ok_and(|(at, from, reason)| {
+                at == self.at_ms
+                    && reason == BackupReason::BeforeMigration
+                    && same_dir(&from, &resolved(dir.root()))
+            })
             && ["server.db", "library.db"].into_iter().all(|name| {
                 let live = present(&dir.root().join(name));
                 let copy = self.path.join(name).symlink_metadata();
@@ -1502,6 +1505,18 @@ mod tests {
         };
         let first = take(AT);
         assert_eq!(take(AT + REUSE_MS), first);
+        // A copy whose manifest names another reason, or one this server
+        // does not know, is not taken for one made before migrating.
+        let manifest = first.path.join("backup.json");
+        let kept = std::fs::read_to_string(&manifest).unwrap();
+        let why = r#""reason": "before_migration""#;
+        assert!(kept.contains(why));
+        for reason in ["on_demand", "weekly"] {
+            let other = kept.replace(why, &format!(r#""reason": "{reason}""#));
+            std::fs::write(&manifest, other).unwrap();
+            assert_ne!(take(AT), first, "{reason}");
+            std::fs::write(&manifest, &kept).unwrap();
+        }
         let expired = take(AT + REUSE_MS + 1);
         assert_ne!(expired, first);
         let earlier = take(AT);

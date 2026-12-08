@@ -113,6 +113,13 @@ pub(super) fn transcode_replay(
     Ok((command, started))
 }
 
+/// Whether an outcome holds only words this server knows: a job keeps no
+/// other, and reads no other back.
+pub(super) fn known_transcode(outcome: &ritornel_contract::TranscodeOutcome) -> bool {
+    use ritornel_contract::TranscodeOutcome;
+    !matches!(outcome, TranscodeOutcome::Blocked { reason } if !reason.is_known())
+}
+
 /// What came of each appearance of an encode batch that has ended, as
 /// `job.checkpoint_json` keeps it. Why one failed can name a path.
 fn transcodes(
@@ -131,10 +138,7 @@ fn transcodes(
         .transpose()
         .map_err(|_| invalid())?
         .unwrap_or_default();
-    if !items
-        .iter()
-        .all(|item| super::transcode::known(&item.outcome))
-    {
+    if !items.iter().all(|item| known_transcode(&item.outcome)) {
         return Err(invalid());
     }
     if !show_paths {
@@ -763,10 +767,8 @@ mod tests {
         use ritornel_contract::{TranscodeBlocked, TranscodeItem, TranscodeOutcome};
         let blocked = |reason| TranscodeOutcome::Blocked { reason };
         let unknown = TranscodeBlocked::parse("no_gpu");
-        assert!(super::super::transcode::known(&blocked(
-            TranscodeBlocked::NoEncoder
-        )));
-        assert!(!super::super::transcode::known(&blocked(unknown)));
+        assert!(known_transcode(&blocked(TranscodeBlocked::NoEncoder)));
+        assert!(!known_transcode(&blocked(unknown)));
         let items = [TranscodeItem {
             track_id: ritornel_contract::Id::from_bytes([2; 16]).into(),
             outcome: blocked(TranscodeBlocked::NoEncoder),

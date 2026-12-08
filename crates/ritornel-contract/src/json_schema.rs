@@ -209,7 +209,6 @@ pub(super) fn document(backwards: bool) -> Value {
     document_for(backwards, |_| true)
 }
 
-/// Collect only the selected methods' types, alongside the event, error and HTTP roots.
 /// Takes `null` from the schema of each member an object may leave out,
 /// in `node` and in every schema within it. Only such a member's own
 /// schema changes: an array's items that may be `null` stay so.
@@ -271,6 +270,7 @@ fn not_null(schema: &mut Value) {
     }
 }
 
+/// Collect only the selected methods' types, alongside the event, error and HTTP roots.
 pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> Value {
     let mut table = Table::default();
     visit_methods(&mut table);

@@ -552,6 +552,25 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
             detail: None,
         })
     );
+    // An action's stored error word this server does not know is refused
+    // before the run is made complete by it.
+    let set_code = |code: &'static str| {
+        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+        at.library
+            .write(scoped, move |write| {
+                write.connection().execute(
+                    "UPDATE sync_action SET error_code = ?1 WHERE error_code IS NOT NULL",
+                    [code],
+                )?;
+                Ok(String::new())
+            })
+            .unwrap();
+    };
+    set_code("too_hot");
+    assert!(refused_unknown(
+        at.library.sync_marker(at.target, Some(&marker))
+    ));
+    set_code("prepare_failed");
     assert!(matches!(
         at.library.sync_marker(at.target, Some(&marker)).unwrap(),
         MarkerState::Finished(_)

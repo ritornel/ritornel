@@ -361,9 +361,14 @@ pub(crate) fn problem(
     }
 }
 
-/// Stable identifier suffix for an attention code in debug selectors and button IDs.
-pub(crate) fn attention_id(reason: &DeviceAttentionCode) -> &str {
-    reason.as_str()
+/// What to do about an attention, then since when it has been so: "Since
+/// 3 May." alone when there is nothing to do.
+pub(crate) fn since(then: &str, when: &str) -> String {
+    if then.is_empty() {
+        format!("Since {when}.")
+    } else {
+        format!("{then} Since {when}.")
+    }
 }
 
 /// An attention reason, on a device's tab or pill.
@@ -519,10 +524,13 @@ pub(crate) fn error(code: &SyncActionErrorCode) -> &'static str {
 pub(crate) fn note(note: &DeviceProbeNote) -> Option<&'static str> {
     match note {
         DeviceProbeNote::DatabaseManual => Some(
-            "Rockbox’s database doesn’t show new music until it’s updated: Settings → General Settings → Database → Update Now. Auto Update there does it by itself, with Directory Cache on.",
+            "Rockbox’s database doesn’t show new music until it’s updated: Settings → General \
+             Settings → Database → Update Now. Auto Update there does it by itself, with \
+             Directory Cache on.",
         ),
         DeviceProbeNote::SidecarsPresent => Some(
-            "Files starting with “._” are on it, which Rockbox shows as broken tracks. Those Ritornel didn’t cause are left alone.",
+            "Files starting with “._” are on it, which Rockbox shows as broken tracks. Those \
+             Ritornel didn’t cause are left alone.",
         ),
         DeviceProbeNote::Unrecognized(_) => None,
     }

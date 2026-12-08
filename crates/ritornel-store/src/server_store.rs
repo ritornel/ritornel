@@ -540,8 +540,14 @@ impl ServerStore {
         })
     }
 
-    /// Records a backup that was written. A failure before it is over.
+    /// Records a backup that was written. A failure before it is over. A
+    /// reason this server does not know is refused, and nothing is changed.
     pub fn backup_taken(&self, taken: &BackupTaken) -> Result<(), Error> {
+        if !ritornel_contract::BackupReason::parse(&taken.reason).is_known() {
+            return Err(Error::Corrupt(
+                "a backup reason this server does not know is not kept",
+            ));
+        }
         let json = serde_json::to_string(taken)?;
         self.writer.call(move |connection| {
             let transaction = connection.transaction()?;
@@ -1287,5 +1293,25 @@ mod tests {
         for extension in ["db-wal", "db-shm"] {
             assert!(!path.with_extension(extension).try_exists().unwrap());
         }
+    }
+
+    #[test]
+    fn backup_taken_with_unknown_reason_changes_nothing() {
+        let store = in_memory(&Arc::new(FixedClock::at(T0)));
+        let failed = BackupFailed {
+            at_ms: T0,
+            message: "the disk is full".to_owned(),
+        };
+        store.backup_failed(&failed).unwrap();
+        let weekly = BackupTaken {
+            at_ms: T0 + 1,
+            path: "/srv/backups/weekly".to_owned(),
+            reason: "weekly".to_owned(),
+        };
+        assert!(matches!(
+            store.backup_taken(&weekly),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(store.backups().unwrap(), (None, Some(failed)));
     }
 }

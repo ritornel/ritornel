@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, Render, RenderImage, SharedString,
+    AppContext, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ObjectFit, ParentElement, Render, RenderImage, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, canvas, div, img,
     prelude::FluentBuilder, px,
 };
@@ -113,8 +113,18 @@ fn catalog_changed(changed: &[LibraryChange]) -> bool {
     changed.is_empty() || changed.iter().any(catalog)
 }
 
-/// Albums into shelves, by the sections that say where each begins.
-fn shelve(albums: &[AlbumTile], sections: &[Section]) -> Vec<(Shelf, Vec<AlbumTile>)> {
+/// Records of one kind, under the heading they are shown with.
+#[derive(Debug, Clone, PartialEq)]
+struct Shelved {
+    shelf: Shelf,
+    heading: SharedString,
+    records: Vec<AlbumTile>,
+}
+
+/// Albums into shelves, by the sections that say where each begins. A
+/// shelf this app knows is headed in its own words, and one it does not in
+/// the server's, if it gives any.
+fn shelve(albums: &[AlbumTile], sections: &[Section]) -> Vec<Shelved> {
     let mut shelves = Vec::new();
     for (at, section) in sections.iter().enumerate() {
         let start = section.index as usize;
@@ -128,7 +138,15 @@ fn shelve(albums: &[AlbumTile], sections: &[Section]) -> Vec<(Shelf, Vec<AlbumTi
         if let Some(shelf) = section.shelf.clone()
             && !records.is_empty()
         {
-            shelves.push((shelf, records));
+            let heading = match &shelf {
+                Shelf::Unrecognized(_) if !section.label.trim().is_empty() => &section.label,
+                known => known.label(),
+            };
+            shelves.push(Shelved {
+                heading: heading.to_owned().into(),
+                shelf,
+                records,
+            });
         }
     }
     shelves
@@ -137,7 +155,7 @@ fn shelve(albums: &[AlbumTile], sections: &[Section]) -> Vec<(Shelf, Vec<AlbumTi
 /// Everything the page reads, at once.
 struct Read {
     artist: Option<ArtistPage>,
-    shelves: Option<Vec<(Shelf, Vec<AlbumTile>)>>,
+    shelves: Option<Vec<Shelved>>,
     songs: Vec<TrackRow>,
     songs_revision: Option<u64>,
     catalog_revision: Option<u64>,
@@ -185,7 +203,7 @@ pub(crate) struct Artist {
     /// The thing whose menu is open, or closing, as the page began to draw.
     menued: Option<(String, f32)>,
     page: Option<ArtistPage>,
-    shelves: Vec<(Shelf, Vec<AlbumTile>)>,
+    shelves: Vec<Shelved>,
     tracks: Entity<Tracks>,
     history: Option<HistoryOf>,
     covers: crate::covers::ImageCache,
@@ -1045,7 +1063,7 @@ impl Artist {
     /// A click on the `n`th of their records, as a script asks.
     #[cfg(feature = "dev-tools")]
     pub(crate) fn open_record(&mut self, n: usize, cx: &mut Context<Self>) {
-        let Some(tile) = self.shelves.iter().flat_map(|(_, records)| records).nth(n) else {
+        let Some(tile) = self.shelves.iter().flat_map(|s| &s.records).nth(n) else {
             return;
         };
         let row = Arc::new(TileRow::of_album(tile.clone()));
@@ -1076,7 +1094,7 @@ impl Artist {
     #[allow(clippy::too_many_arguments)]
     fn card(
         &mut self,
-        id: (&'static str, usize),
+        id: ElementId,
         tile: &AlbumTile,
         side: f32,
         words: Words,
@@ -1172,7 +1190,7 @@ impl Artist {
         let shelves = self.shelves.clone();
         let mut lines: Vec<Vec<(usize, f32)>> = Vec::new();
         let mut used = 0f32;
-        for (at, (_, records)) in shelves.iter().enumerate() {
+        for (at, Shelved { records, .. }) in shelves.iter().enumerate() {
             let step = if at == 0 {
                 FIRST_CARD + 20.
             } else {
@@ -1205,7 +1223,12 @@ impl Artist {
             let mut line_min = 0f32;
             let mut line_max = 0f32;
             for (at, wide) in line {
-                let Some((shelf, records)) = shelves.get(at) else {
+                let Some(Shelved {
+                    shelf,
+                    heading,
+                    records,
+                }) = shelves.get(at)
+                else {
                     continue;
                 };
                 let first = at == 0;
@@ -1262,7 +1285,7 @@ impl Artist {
                         row_bottom_max >= view_min && row_top_min <= view_max
                     };
                     cards_row = cards_row.child(self.card(
-                        (shelf_id(shelf), index),
+                        card_id(shelf, index),
                         tile,
                         track,
                         words,
@@ -1281,7 +1304,7 @@ impl Artist {
                         .child(
                             div()
                                 .mb(px(14.))
-                                .child(record::heading(shelf.label(), window)),
+                                .child(record::heading(heading.clone(), window)),
                         )
                         .child(cards),
                 );
@@ -1437,15 +1460,10 @@ impl Artist {
     }
 }
 
-fn shelf_id(shelf: &Shelf) -> &'static str {
-    match shelf {
-        Shelf::Albums => "albums",
-        Shelf::Singles => "singles",
-        Shelf::Live => "live",
-        Shelf::Collections => "collections",
-        Shelf::AppearsOn => "appears-on",
-        Shelf::Unrecognized(_) => "other",
-    }
+/// A record's card, by its shelf's word and its place on it: never the same
+/// for two shelves, whether this app knows them or not.
+fn card_id(shelf: &Shelf, index: usize) -> ElementId {
+    (SharedString::from(shelf.as_str().to_owned()), index).into()
 }
 
 fn gutter(width: f32) -> f32 {
@@ -1497,7 +1515,7 @@ impl Render for Artist {
             let counts: Vec<usize> = self
                 .shelves
                 .iter()
-                .map(|(_, records)| records.len())
+                .map(|shelved| shelved.records.len())
                 .collect();
             let beside = history_beside(content, &counts, has_history(history.as_ref()));
             let across = !beside && content >= HISTORY_ACROSS;
@@ -1604,7 +1622,7 @@ impl Render for Artist {
             let counts: Vec<(Shelf, u64)> = self
                 .shelves
                 .iter()
-                .map(|(shelf, records)| (shelf.clone(), records.len() as u64))
+                .map(|shelved| (shelved.shelf.clone(), shelved.records.len() as u64))
                 .collect();
             artist_facts(&counts, artist.artist.track_count)
         });
@@ -2145,22 +2163,38 @@ mod tests {
         ]));
     }
 
-    #[test]
-    fn album_on_unknown_shelf_is_shown_under_a_heading() {
-        let section = |index, shelf| Section {
-            label: String::new(),
+    fn section(index: u64, shelf: Shelf, label: &str) -> Section {
+        Section {
+            label: label.to_owned(),
             index,
             shelf: Some(shelf),
+        }
+    }
+
+    #[test]
+    fn album_on_unknown_shelf_is_shown_under_a_heading() {
+        let (vinyl, tape) = (Shelf::parse("vinyl"), Shelf::parse("tape"));
+        let sections = [
+            section(0, Shelf::Albums, "LPs"),
+            section(1, vinyl.clone(), "Vinyl"),
+            section(2, tape.clone(), " "),
+        ];
+        let shelves = shelve(&[album(0), album(1), album(2)], &sections);
+        let shelved = |shelf: &Shelf, heading: &'static str, n| Shelved {
+            shelf: shelf.clone(),
+            heading: heading.into(),
+            records: vec![album(n)],
         };
-        let vinyl = Shelf::parse("vinyl");
-        let sections = [section(0, Shelf::Albums), section(1, vinyl.clone())];
-        let shelves = shelve(&[album(0), album(1)], &sections);
+        // A known shelf is headed in this app's words, and an unknown one
+        // in the server's, or "Other records" when it gives none.
         let expected = [
-            (Shelf::Albums, vec![album(0)]),
-            (vinyl.clone(), vec![album(1)]),
+            shelved(&Shelf::Albums, "Albums", 0),
+            shelved(&vinyl, "Vinyl", 1),
+            shelved(&tape, "Other records", 2),
         ];
         assert_eq!(shelves, expected);
-        assert_eq!(vinyl.label(), "Other records");
+        assert_ne!(card_id(&vinyl, 0), card_id(&tape, 0));
+        assert_ne!(card_id(&vinyl, 0), card_id(&Shelf::Albums, 0));
     }
 
     /// An invented album of theirs, the `n`th, with no cover.
@@ -2221,7 +2255,7 @@ mod tests {
         for (count, widths) in [(1, &few), (3, &few), (9, &every), (20, &every)] {
             let albums: Vec<AlbumTile> = (0..count).map(album).collect();
             page.update(cx, |page, cx| {
-                page.shelves = vec![(Shelf::Albums, albums.clone())];
+                page.shelves = shelve(&albums, &[section(0, Shelf::Albums, "")]);
                 page.measured_area = 0.;
                 cx.notify();
             });

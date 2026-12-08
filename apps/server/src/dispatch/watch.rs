@@ -285,8 +285,9 @@ impl Core {
         crate::watch::imported(trigger, started_at, self.now_ms(), ok)
     }
 
-    /// What the status says of watching.
-    pub(crate) fn watch_status(&self, stores: &Stores) -> WatchStatus {
+    /// What the status says of watching. A last automatic rescan that
+    /// cannot be read is an error, never none.
+    pub(crate) fn watch_status(&self, stores: &Stores) -> Result<WatchStatus, RpcError> {
         let (off, shown) = self.watching().map(Watching::shown).unwrap_or_else(|| {
             (
                 Some("this run of the server does not watch".to_owned()),
@@ -300,30 +301,28 @@ impl Core {
             .into_iter()
             .map(|shown| {
                 let last_auto = match shown.kind {
-                    WatchedKind::Music => stores
-                        .server()
+                    WatchedKind::Music => (stores.server())
                         .last_automatic_job("scan", &shown.name)
-                        .ok()
-                        .flatten()
-                        .and_then(|job| crate::watch::auto_run(&job)),
+                        .and_then(|job| job.as_ref().map(crate::watch::auto_run).transpose())
+                        .map_err(|error| super::failed(crate::Error::Store(error)))?,
                     WatchedKind::Images | WatchedKind::Unrecognized(_) => shown.imported,
                 };
-                WatchedFolder {
+                Ok(WatchedFolder {
                     name: shown.name,
                     kind: shown.kind,
                     state: shown.state,
                     detail: shown.detail,
                     pending_since_at_ms: shown.pending_since,
                     last_auto,
-                }
+                })
             })
-            .collect();
-        WatchStatus {
+            .collect::<Result<_, RpcError>>()?;
+        Ok(WatchStatus {
             on: off.is_none(),
             enabled: stores.server().watching().unwrap_or(true),
             off,
             folders,
-        }
+        })
     }
 
     /// `sources.setWatching`: the setting is kept in `server.db` with the
@@ -353,7 +352,7 @@ impl Core {
         }
         Ok(WatchingSet {
             receipt: Receipt::done(params.command_id, None),
-            watch: self.watch_status(stores),
+            watch: self.watch_status(stores)?,
         })
     }
 }

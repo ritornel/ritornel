@@ -62,6 +62,21 @@ pub(super) fn of_known_word<T: OpenEnum>(word: &str) -> Result<T, Error> {
     }
 }
 
+/// Refuses the stored error words of the actions `query` selects, before a
+/// write decides by them, where one is a word this server does not know.
+pub(super) fn known_action_codes(
+    connection: &Connection,
+    query: &str,
+    params: impl rusqlite::Params,
+) -> Result<(), Error> {
+    let mut statement = connection.prepare_cached(query)?;
+    let codes = statement.query_map(params, |row| row.get::<_, String>(0))?;
+    for code in codes {
+        of_known_word::<SyncActionErrorCode>(&code?)?;
+    }
+    Ok(())
+}
+
 fn unsigned(number: Option<i64>) -> Option<u64> {
     number.and_then(|number| u64::try_from(number).ok())
 }
@@ -1751,6 +1766,12 @@ impl LibraryStore {
                 outcome,
                 DeviceOutcome::Complete | DeviceOutcome::FailedInPart
             ) {
+                known_action_codes(
+                    connection,
+                    "SELECT DISTINCT error_code FROM sync_action
+                     WHERE device_id = ?1 AND error_code IS NOT NULL",
+                    [target],
+                )?;
                 connection.execute(
                     "DELETE FROM sync_action AS earlier
                      WHERE device_id = ?1 AND run_id <> ?2 AND state <> 'issued'

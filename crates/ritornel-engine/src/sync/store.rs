@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use ritornel_contract::{
     DeviceFormat, DeviceHow, DeviceRole, DeviceUnit, DeviceWhenFull, Format, ListKind, Query,
+    SyncActionErrorCode,
 };
 use ritornel_device::{
     Description, Digest, Expected, MetadataMode, ObjectKey, ObjectKeyKind, ObjectPath, PlaySource,
@@ -1165,6 +1166,13 @@ impl LibraryStore {
         // made complete only as it was read, in the transaction that does
         // so. A run that ended so is left as it is.
         let written = self.write(request(), move |write| {
+            super::records::known_action_codes(
+                write.connection(),
+                "SELECT DISTINCT a.error_code FROM sync_action a
+                 JOIN sync_run r ON r.id = a.run_id
+                 WHERE r.public_uuid = ?1 AND a.error_code IS NOT NULL",
+                [run.0],
+            )?;
             let changed = write.connection().execute(
                 "UPDATE sync_run
                  SET outcome = CASE WHEN actions_failed > 0 OR EXISTS (
@@ -1456,10 +1464,13 @@ impl LibraryStore {
             let Some(row) = row else {
                 return Ok(None);
             };
+            let code = (row.error_code.as_deref())
+                .map(super::records::of_known_word::<SyncActionErrorCode>)
+                .transpose()?;
             let retryable = match row.kind.as_str() {
                 "replace" => {
                     row.state == "failed"
-                        && row.error_code.as_deref() == Some("cut_off")
+                        && code == Some(SyncActionErrorCode::CutOff)
                         && row.end_reason.as_deref() == Some("missing")
                 }
                 "add" => row.state == "failed",

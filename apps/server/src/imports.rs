@@ -290,29 +290,29 @@ impl Staging {
             // A new piece makes the last report out of date.
             let _ = std::fs::remove_file(dir.join("report.json"));
         }
-        Ok(self.shown(run, &meta))
+        self.shown(run, &meta).map_err(Refused::Disk)
     }
 
-    fn shown(&self, run: Id, meta: &Meta) -> ImportRun {
-        ImportRun {
+    /// A run as it is shown, with its last report; one that cannot be read
+    /// is an error, never no report.
+    fn shown(&self, run: Id, meta: &Meta) -> Result<ImportRun, Error> {
+        Ok(ImportRun {
             import_run_id: run.into(),
             pieces: meta.pieces,
             received: u32::try_from(meta.received.len()).unwrap_or(u32::MAX),
             streams: meta.received.values().sum(),
             expires_at_ms: meta.begun_at + KEEP_MS,
-            report: read_report(&self.run_dir(run).join("report.json"))
-                .ok()
-                .flatten(),
+            report: read_report(&self.run_dir(run).join("report.json"))?,
             applied: None,
-        }
+        })
     }
 
     /// A staged run that has not expired, with its last report.
     pub(crate) fn run(&self, run: Id, now: i64) -> Result<Option<ImportRun>, Error> {
-        Ok(self
-            .meta(run)?
+        self.meta(run)?
             .filter(|meta| now.saturating_sub(meta.begun_at) <= KEEP_MS)
-            .map(|meta| self.shown(run, &meta)))
+            .map(|meta| self.shown(run, &meta))
+            .transpose()
     }
 
     /// What an apply reads of a staged run, in one look under the lock:
@@ -414,10 +414,8 @@ impl Staging {
     }
 
     /// The report of a run's apply, when one was kept.
-    pub(crate) fn applied_report(&self, run: Id) -> Option<ImportReport> {
+    pub(crate) fn applied_report(&self, run: Id) -> Result<Option<ImportReport>, Error> {
         read_report(&self.run_dir(run).join("applied.json"))
-            .ok()
-            .flatten()
     }
 
     fn save(
@@ -795,7 +793,7 @@ fn undo_job(
 #[cfg(test)]
 mod tests {
 
-    use ritornel_contract::{StreamTier, TierJoins};
+    use ritornel_contract::{JoinSample, StreamTier, TierJoins};
     use serde_json::json;
 
     use super::*;
@@ -994,9 +992,9 @@ mod tests {
         assert!(staging.save_report(run(), begun_again, &report).unwrap());
         assert!(staging.run(run(), later).unwrap().unwrap().report.is_some());
         // An apply's report is kept apart from the dry run's.
-        assert!(staging.applied_report(run()).is_none());
+        assert!(staging.applied_report(run()).unwrap().is_none());
         assert!(staging.save_applied(run(), begun_again, &report).unwrap());
-        assert_eq!(staging.applied_report(run()), Some(report));
+        assert_eq!(staging.applied_report(run()).unwrap(), Some(report));
     }
 
     fn report() -> ImportReport {
@@ -1026,42 +1024,75 @@ mod tests {
     fn report_with_unknown_word_is_neither_kept_nor_read() {
         let scratch = Scratch::new();
         let staging = Staging::start(scratch.path().join("imports")).unwrap();
-        staging
-            .stage(run(), 0, 1, READER, &[stream("Low Tide")], NOW)
-            .unwrap();
+        let stage = || staging.stage(run(), 0, 1, READER, &[stream("Low Tide")], NOW);
+        stage().unwrap();
         let (_, begun_at) = staging.streams(run(), NOW).unwrap().unwrap();
         let tier = |tier| TierJoins {
             tier,
             joined: 1,
             second: 0,
         };
-        for unknown in [
+        let sample = |tier| JoinSample {
+            tier,
+            second: false,
+            stream_artist: "Invented Artist".to_owned(),
+            stream_title: "Low Tide".to_owned(),
+            scrobble_artist: "Invented Artist".to_owned(),
+            scrobble_title: "Low Tide".to_owned(),
+            from_start_ms: 0,
+            played_ms: 1_000,
+        };
+        let known = ImportReport {
+            problems: vec![ImportProblem::NoTimeZone],
+            tiers: vec![tier(StreamTier::Start)],
+            samples: vec![sample(StreamTier::Start)],
+            ..report()
+        };
+        assert!(super::known(&known));
+        let unknown = [
             ImportReport {
                 problems: vec![ImportProblem::parse("no_passport")],
-                ..report()
+                ..known.clone()
             },
             ImportReport {
                 tiers: vec![tier(StreamTier::parse("d"))],
-                ..report()
+                ..known.clone()
             },
-        ] {
-            assert!(staging.save_report(run(), begun_at, &unknown).is_err());
-            assert!(staging.save_applied(run(), begun_at, &unknown).is_err());
+            ImportReport {
+                samples: vec![sample(StreamTier::parse("d"))],
+                ..known.clone()
+            },
+        ];
+        for unknown in &unknown {
+            assert!(!super::known(unknown));
+            assert!(staging.save_report(run(), begun_at, unknown).is_err());
+            assert!(staging.save_applied(run(), begun_at, unknown).is_err());
         }
         assert!(staging.run(run(), NOW).unwrap().unwrap().report.is_none());
-        assert!(staging.applied_report(run()).is_none());
-        let known = ImportReport {
-            tiers: vec![tier(StreamTier::Start)],
-            ..report()
-        };
-        for name in ["report.json", "applied.json"] {
+        assert!(staging.applied_report(run()).unwrap().is_none());
+        // One kept all the same is an error wherever it is read, never no
+        // report.
+        let spoiled = [
+            ("problems", 0, "", "no_passport"),
+            ("tiers", 0, "tier", "d"),
+            ("samples", 0, "tier", "d"),
+        ];
+        for (list, at, field, word) in spoiled {
             let mut kept = serde_json::to_value(&known).unwrap();
-            kept["tiers"][0]["tier"] = json!("d");
-            write_json(&staging.run_dir(run()).join(name), &kept).unwrap();
+            let place = &mut kept[list][at];
+            *(if field.is_empty() {
+                place
+            } else {
+                &mut place[field]
+            }) = json!(word);
+            for name in ["report.json", "applied.json"] {
+                write_json(&staging.run_dir(run()).join(name), &kept).unwrap();
+            }
+            assert!(staging.whole(run(), NOW).is_err(), "{list}");
+            assert!(staging.run(run(), NOW).is_err(), "{list}");
+            assert!(matches!(stage(), Err(Refused::Disk(_))), "{list}");
+            assert!(staging.applied_report(run()).is_err(), "{list}");
         }
-        assert!(staging.whole(run(), NOW).is_err());
-        assert!(staging.run(run(), NOW).unwrap().unwrap().report.is_none());
-        assert!(staging.applied_report(run()).is_none());
     }
 
     #[test]

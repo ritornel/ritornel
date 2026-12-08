@@ -4518,7 +4518,15 @@ fn unknown_device_words_are_said_generically() {
     assert_eq!(words::problem(&asleep, DeviceKind::Portable), said);
     let hot = Code::parse("too_hot");
     assert_eq!(words::attention(&hot).1, "");
-    assert_eq!(words::attention_id(&hot), "too_hot");
+    // Nothing to do, said all the same since when.
+    assert_eq!(
+        words::since(words::attention(&hot).1, "3 May"),
+        "Since 3 May."
+    );
+    assert_eq!(
+        words::since("Plug it in.", "3 May"),
+        "Plug it in. Since 3 May."
+    );
     let code = SyncActionErrorCode::parse("too_hot");
     assert_eq!(words::error(&code), "It wasn’t done.");
     assert_eq!(words::reason(&SyncActionReason::parse("lyrics")), None);
@@ -5889,10 +5897,6 @@ fn a_zune_s_words_tiles_retags_and_counter_play_windows_are_said_cleanly() {
     assert_eq!(
         words::state(&blocked.device, &clock()).words,
         "Needs a USB driver"
-    );
-    assert_eq!(
-        words::attention_id(&DeviceAttentionCode::UnsupportedDriver),
-        "unsupported_driver"
     );
     assert_eq!(
         words::attention_status(DeviceAttentionLevel::NeedsYou),

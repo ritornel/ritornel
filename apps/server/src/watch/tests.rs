@@ -555,9 +555,11 @@ fn unknown_trigger_is_neither_kept_nor_read() {
         .auto_scan("music", rig.source, AutoTrigger::Change, None);
     assert!(matches!(queued, super::Rescan::Started(_)));
     let mut job = rig.jobs().pop().unwrap();
-    assert!(super::auto_run(&job).is_some());
+    assert_eq!(super::auto_run(&job).unwrap().trigger, AutoTrigger::Change);
+    // Read back, it is an error, never no automatic run.
     job.params_json = job.params_json.replace("\"change\"", "\"weekly\"");
-    assert!(super::auto_run(&job).is_none());
+    let read = super::auto_run(&job);
+    assert!(matches!(read, Err(ritornel_engine::Error::Corrupt(_))));
 }
 
 #[test]
@@ -1061,6 +1063,7 @@ fn a_server_that_is_not_the_hub_watches_nothing() {
     assert_eq!(core.watched_folders(), None);
     let status = core
         .with_stores(|stores| core.watch_status(stores))
+        .unwrap()
         .unwrap();
     assert!(!status.on);
     assert!(status.folders.is_empty());

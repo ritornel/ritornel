@@ -5,7 +5,7 @@ use ritornel_contract::{
     BackedUp, BackupFailure, BackupMade, BackupParams, BackupReason, BackupStatus, ErrorCode,
     ErrorReason, Receipt, RpcError,
 };
-use ritornel_engine::{BackupFailed, BackupTaken, Error, ServerStore};
+use ritornel_engine::{BackupFailed, BackupTaken, ServerStore};
 use tracing::{info, warn};
 
 use super::{Core, Stores};
@@ -21,16 +21,11 @@ pub(crate) fn record_backup(
     failed: Option<&str>,
 ) {
     let kept = match (taken, failed) {
-        (Some(taken), _) => match taken.reason.known_str() {
-            Some(reason) => store.backup_taken(&BackupTaken {
-                at_ms: taken.at_ms,
-                path: taken.path.to_string_lossy().into_owned(),
-                reason: reason.to_owned(),
-            }),
-            None => Err(Error::Corrupt(
-                "a backup reason this server does not know is not kept",
-            )),
-        },
+        (Some(taken), _) => store.backup_taken(&BackupTaken {
+            at_ms: taken.at_ms,
+            path: taken.path.to_string_lossy().into_owned(),
+            reason: taken.reason.as_str().to_owned(),
+        }),
         (None, Some(message)) => store.backup_failed(&BackupFailed {
             at_ms,
             message: message.to_owned(),
@@ -42,20 +37,34 @@ pub(crate) fn record_backup(
     }
 }
 
-/// The last backup taken, with its reason, and the last that failed.
-type Kept = (Option<(BackupTaken, BackupReason)>, Option<BackupFailed>);
-
-/// What `server.db` keeps of backups, refused if the last names a reason
-/// this server does not know, which it never keeps.
-fn kept_backups(store: &ServerStore) -> Result<Kept, Error> {
-    let (last, failed) = store.backups()?;
-    let last = last.map(|taken| match BackupReason::parse(&taken.reason) {
-        reason if reason.is_known() => Ok((taken, reason)),
-        _ => Err(Error::Corrupt(
-            "a kept backup reason is one this server does not know",
-        )),
+/// Backups, as `server.status` says them, kept in `store`.
+fn backup_status(store: &ServerStore, place: Option<String>, show_paths: bool) -> BackupStatus {
+    let (last, failed) = store.backups().unwrap_or_else(|error| {
+        warn!(%error, "what backups did could not be read from server.db");
+        (None, None)
     });
-    Ok((last.transpose()?, failed))
+    // A last backup whose reason this server does not know, which it never
+    // keeps, is not said, and hides no failure after it.
+    let last = last.and_then(|taken| match BackupReason::parse(&taken.reason) {
+        reason if reason.is_known() => Some((taken, reason)),
+        _ => {
+            warn!(reason = %taken.reason, "the last backup kept names an unknown reason");
+            None
+        }
+    });
+    BackupStatus {
+        place,
+        last: last.map(|(taken, reason)| BackupMade {
+            made_at_ms: taken.at_ms,
+            present: std::path::Path::new(&taken.path).is_dir(),
+            path: show_paths.then_some(taken.path),
+            reason,
+        }),
+        failed: failed.map(|failed| BackupFailure {
+            failed_at_ms: failed.at_ms,
+            message: show_paths.then_some(failed.message),
+        }),
+    }
 }
 
 impl Core {
@@ -73,24 +82,7 @@ impl Core {
     /// Backups, as `server.status` says them. Paths and OS failure text are
     /// omitted when `show_paths` is false (caller lacks `folders:manage`).
     pub(super) fn backup_status(&self, stores: &Stores, show_paths: bool) -> BackupStatus {
-        let place = self.backup_place(show_paths);
-        let (last, failed) = kept_backups(stores.server()).unwrap_or_else(|error| {
-            warn!(%error, "what backups did could not be read from server.db");
-            (None, None)
-        });
-        BackupStatus {
-            place,
-            last: last.map(|(taken, reason)| BackupMade {
-                made_at_ms: taken.at_ms,
-                present: std::path::Path::new(&taken.path).is_dir(),
-                path: show_paths.then_some(taken.path),
-                reason,
-            }),
-            failed: failed.map(|failed| BackupFailure {
-                failed_at_ms: failed.at_ms,
-                message: show_paths.then_some(failed.message),
-            }),
-        }
+        backup_status(stores.server(), self.backup_place(show_paths), show_paths)
     }
 
     /// `server.backup`: a backup now, while the server goes on playing.
@@ -228,14 +220,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_backup_reason_is_neither_kept_nor_read() {
+    fn unknown_backup_reason_is_neither_kept_nor_said() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ServerStore::open(
-            &dir.path().join("server.db"),
-            Arc::new(SystemClock),
-            Arc::new(OsEntropy),
-        )
-        .unwrap();
+        let path = dir.path().join("server.db");
+        let store = ServerStore::open(&path, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
         let taken = Taken {
             path: "/srv/backups/weekly".into(),
             at_ms: 1_000,
@@ -243,12 +231,28 @@ mod tests {
         };
         record_backup(&store, 1_000, Some(&taken), None);
         assert_eq!(store.backups().unwrap(), (None, None));
-        let kept = BackupTaken {
-            at_ms: 1_000,
-            path: "/srv/backups/weekly".to_owned(),
-            reason: "weekly".to_owned(),
+        // One kept all the same is not said, and the failure after it is.
+        let failed = BackupFailed {
+            at_ms: 2_000,
+            message: "the disk is full".to_owned(),
         };
-        store.backup_taken(&kept).unwrap();
-        assert!(matches!(kept_backups(&store), Err(Error::Corrupt(_))));
+        store.backup_failed(&failed).unwrap();
+        let kept = r#"{"at_ms":1000,"path":"/srv/backups/weekly","reason":"weekly"}"#;
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO server_setting (key, value_json) VALUES ('backup.last', ?1)",
+                [kept],
+            )
+            .unwrap();
+        assert_eq!(store.backups().unwrap().0.unwrap().reason, "weekly");
+        let status = backup_status(&store, None, true);
+        assert_eq!(status.last, None);
+        assert_eq!(
+            status
+                .failed
+                .map(|failed| (failed.failed_at_ms, failed.message)),
+            Some((2_000, Some(failed.message)))
+        );
     }
 }

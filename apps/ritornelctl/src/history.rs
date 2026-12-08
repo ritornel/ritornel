@@ -16,8 +16,7 @@ use ritornel_client::contract::{
     AlbumRef, AlbumTile, ArtistId, ArtistRow, Heard, HeardAlbums, HeardArtists, HeardListParams,
     HeardOrder, HistoryAlbumParams, HistoryArtistParams, HistoryOf, HistoryRebuildParams,
     HistoryRebuilt, HistoryRecentParams, ListKind, ListParams, NoParams, OnThisDay,
-    OnThisDayParams, Play, PlayOutcome, RecentPlays, SetTimeZonesParams, TimeZonePeriod,
-    TimeZonePeriods,
+    OnThisDayParams, Play, RecentPlays, SetTimeZonesParams, TimeZonePeriod, TimeZonePeriods,
 };
 use ritornel_client::{Client, local};
 
@@ -48,13 +47,7 @@ fn render_play(play: &Play) -> String {
         Some(artist) => format!("{title} — {artist}"),
         None => title.to_owned(),
     };
-    let outcome = match &play.outcome {
-        PlayOutcome::Listened => "listened",
-        PlayOutcome::Skipped => "skipped",
-        PlayOutcome::Partial => "partial",
-        PlayOutcome::Unknown => "unknown",
-        PlayOutcome::Unrecognized(word) => word,
-    };
+    let outcome = server::safe_text(play.outcome.as_str());
     let length = play.duration_ms.map_or_else(|| "?".to_owned(), clock);
     let counts = if play.excluded {
         "excluded"
@@ -625,19 +618,20 @@ mod tests {
     }
 
     #[test]
-    fn unknown_outcome_is_shown_as_it_came() {
+    fn unknown_outcome_is_shown_escaped_and_kept_as_it_came() {
         let play: Play = serde_json::from_value(json!({
             "playId": PlayId::from(Id::from_bytes([1; 16])),
             "playedAtMs": 0, "localDate": "1970-01-01", "clockBasis": "hub_age",
-            "track": {"title": "Test track"}, "outcome": "abandoned", "counts": false,
+            "track": {"title": "Test track"}, "outcome": "aban\u{1b}[2Jdoned", "counts": false,
             "excluded": false, "captures": [],
         }))
         .unwrap();
-        assert!(
-            render_play(&play).contains("  abandoned "),
-            "{}",
-            render_play(&play)
-        );
+        let said = render_play(&play);
+        assert!(said.contains("  aban\\u{1b}[2Jdoned "), "{said}");
+        let mut out = Vec::new();
+        server::write_output(true, &mut out, &play, render_play).unwrap();
+        let kept: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(kept["outcome"], "aban\u{1b}[2Jdoned");
     }
 
     #[tokio::test]

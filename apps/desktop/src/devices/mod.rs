@@ -1230,14 +1230,11 @@ impl DevicesPage {
             let (what, then) = words::attention(&one.reason);
             let then = match one.since_at_ms {
                 Some(since) if one.reason != DeviceAttentionCode::Connect => {
-                    format!(
-                        "{then} Since {}.",
-                        crate::settings::words::when(since, clock)
-                    )
+                    words::since(then, &crate::settings::words::when(since, clock))
                 }
                 _ => then.to_owned(),
             };
-            let name = format!("attention-{}", words::attention_id(&one.reason));
+            let name = format!("attention-{}", one.reason.as_str());
             let status = words::attention_status(one.level);
             let (what, then, actions) = match self.cut(detail, doing, cx) {
                 Some(cut) if one.reason == DeviceAttentionCode::DoesNotFit => cut,
@@ -1411,7 +1408,7 @@ impl DevicesPage {
     ) -> Option<Button> {
         use DeviceAttentionCode as Code;
         // Several reasons may have one at once.
-        let id = SharedString::from(format!("way-out-{}", words::attention_id(reason)));
+        let id = SharedString::from(format!("way-out-{}", reason.as_str()));
         let btn = |label: &'static str| Button::new(id.clone(), label, Role::Secondary).compact();
         let list = |label, shown| {
             Some(btn(label).on_click(cx.listener(move |page, _, _, cx| {
@@ -1738,7 +1735,9 @@ impl Asked {
                     .when(!self.what.is_empty(), |words| {
                         words.child(div().font_weight(FontWeight(600.)).child(self.what))
                     })
-                    .child(div().text_color(theme::dim()).child(self.then))
+                    .when(!self.then.is_empty(), |words| {
+                        words.child(div().text_color(theme::dim()).child(self.then))
+                    })
                     .when(!self.actions.is_empty(), |words| {
                         words.child(
                             div()
