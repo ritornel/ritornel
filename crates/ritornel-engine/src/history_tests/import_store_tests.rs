@@ -2234,13 +2234,7 @@ fn a_correction_by_time_finds_a_joined_scrobble_by_its_own_stamp() {
         T0 - 2 * HOUR,
         T0,
     ));
-    let endpoint = rig
-        .library
-        .history()
-        .service_account(rig.account)
-        .unwrap()
-        .unwrap()
-        .endpoint;
+    let endpoint = rig.library.account_endpoint(rig.account).unwrap();
     let (recording, row): (Id, String) = rig
         .library
         .read(|connection| {

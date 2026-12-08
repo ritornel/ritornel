@@ -975,12 +975,9 @@ fn places_of(copies: &HashMap<i64, Vec<CopyRow>>) -> HashMap<i64, Vec<Place>> {
 }
 
 impl LibraryStore {
-    /// What a plan of `target` is made from: what its rules want now, each
-    /// track's file as it would be written, and what was written before.
-    /// Every key and every tag is worked out from the library, so no file is
-    /// opened. `device` names what the device plays and how its keys are
-    /// stored, `roots` are this server's, and `known` says what is known of an
-    /// encode of a master in a profile.
+    /// As [`sync_inputs_in`](Self::sync_inputs_in), in the target's own
+    /// format.
+    #[cfg(test)]
     pub fn sync_inputs(
         &self,
         target: Id,
@@ -1024,8 +1021,13 @@ impl LibraryStore {
         Ok(claims)
     }
 
-    /// As [`sync_inputs`](Self::sync_inputs), in another format than the
-    /// target's own where one is given.
+    /// What a plan of `target` is made from: what its rules want now, each
+    /// track's file as it would be written, and what was written before.
+    /// Every key and every tag is worked out from the library, so no file is
+    /// opened. `device` names what the device plays and how its keys are
+    /// stored, `roots` are this server's, `format` is one to plan in other
+    /// than the target's own, and `known` says what is known of an encode of
+    /// a master in a profile.
     pub fn sync_inputs_in(
         &self,
         target: Id,
@@ -1931,7 +1933,7 @@ impl InDoubt {
     }
 }
 
-/// What [`LibraryStore::sync_inputs`] reads in one transaction.
+/// What [`LibraryStore::sync_inputs_in`] reads in one transaction.
 struct Read {
     revision: i64,
     settings: SyncSettings,
@@ -1995,6 +1997,7 @@ impl ServerStore {
     }
 
     /// Every folder target on this machine, with its root.
+    #[cfg(test)]
     pub fn sync_roots(&self) -> Result<Vec<(Token, PathBuf)>, Error> {
         self.read(|db| {
             let mut statement =

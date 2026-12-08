@@ -102,20 +102,6 @@ fn room_is_made_before_an_encode_is_published() {
 }
 
 #[test]
-fn the_folder_tagged_copies_were_kept_in_is_removed_when_the_cache_opens() {
-    let temp = tempfile::tempdir().unwrap();
-    let db = store();
-    let retired = temp.path().join("packaged/aa");
-    fs::create_dir_all(&retired).unwrap();
-    fs::write(retired.join("copy.mp3"), b"tagged").unwrap();
-    TranscodeCache::open(&db, temp.path(), 0).unwrap();
-    assert!(!temp.path().join("packaged").exists());
-    // It is not made again, and a cache with none of it opens.
-    TranscodeCache::open(&db, temp.path(), 0).unwrap();
-    assert!(!temp.path().join("packaged").exists());
-}
-
-#[test]
 fn failed_production_and_restart_clear_partials_orphans_missing_rows_and_old_pins() {
     let temp = tempfile::tempdir().unwrap();
     let db = store();

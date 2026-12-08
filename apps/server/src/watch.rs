@@ -1351,7 +1351,7 @@ pub(crate) fn auto_run(job: &ritornel_engine::Job) -> Option<AutoRun> {
         trigger: params.trigger,
         started_at_ms: job.started_at_ms.unwrap_or(job.created_at_ms),
         finished_at_ms: job.finished_at_ms,
-        state: crate::dispatch::job_state(job.state),
+        state: job.state,
         job_id: Some(job.public_id.into()),
     })
 }

@@ -3,10 +3,9 @@
 
 use ritornel_contract::methods::{LibrarySetRating, Method};
 use ritornel_contract::{ErrorCode, RatingSet, RatingSetParams, Receipt, RpcError};
-use ritornel_engine::{Command, WriteRequest};
 
 use super::playback::refused;
-use super::{Core, Stores, fingerprint, revision};
+use super::{Core, Stores, command_write, revision};
 use crate::session::Session;
 
 impl Core {
@@ -17,14 +16,7 @@ impl Core {
         params: &RatingSetParams,
     ) -> Result<RatingSet, RpcError> {
         let key = params.command_id;
-        let request = WriteRequest {
-            method: LibrarySetRating::NAME,
-            command: Some(Command {
-                id: key.into(),
-                fingerprint: fingerprint::<LibrarySetRating>(params)?,
-            }),
-            client: session.client(),
-        };
+        let request = command_write::<LibrarySetRating>(key, params, session)?;
         let rating = params.rating;
         let written = Self::library(stores, |library| {
             library

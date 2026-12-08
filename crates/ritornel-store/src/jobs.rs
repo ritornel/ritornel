@@ -68,53 +68,20 @@ impl JobCancel {
     }
 }
 
-/// Where a job is in its life.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JobState {
-    /// Waiting for the worker.
-    Queued,
-    /// Claimed by a worker of this run.
-    Running,
-    /// Asked to stop, and not yet stopped.
-    Cancelling,
-    /// It ended and did what it was for.
-    Succeeded,
-    /// It ended on an error.
-    Failed,
-    /// It ended because it was asked to.
-    Cancelled,
-}
+pub use ritornel_contract::JobState;
 
-impl JobState {
-    /// The state as the schema writes it.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::Cancelling => "cancelling",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        [
-            Self::Queued,
-            Self::Running,
-            Self::Cancelling,
-            Self::Succeeded,
-            Self::Failed,
-            Self::Cancelled,
-        ]
-        .into_iter()
-        .find(|state| state.as_str() == text)
-    }
-
-    /// Whether the job has ended.
-    pub const fn ended(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
-    }
+/// The state the schema wrote as `text`, in [`JobState::as_str`]'s words.
+fn parse_state(text: &str) -> Option<JobState> {
+    [
+        JobState::Queued,
+        JobState::Running,
+        JobState::Cancelling,
+        JobState::Succeeded,
+        JobState::Failed,
+        JobState::Cancelled,
+    ]
+    .into_iter()
+    .find(|state| state.as_str() == text)
 }
 
 /// One job, as its row holds it.
@@ -316,7 +283,7 @@ impl TryFrom<JobRow> for Job {
             target: row.target_uuid.map(Id::from_bytes),
             params_json: row.params_json,
             // `state` is `JobRow`'s sixth column.
-            state: JobState::parse(&row.state).ok_or_else(|| {
+            state: parse_state(&row.state).ok_or_else(|| {
                 sql_row::unknown_word(5, format_args!("job {} state", row.id), &row.state)
             })?,
             step: row.step,

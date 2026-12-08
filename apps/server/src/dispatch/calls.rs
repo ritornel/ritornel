@@ -26,19 +26,6 @@ const LISTED: u32 = 100;
 /// The longest a root's name may be, in characters.
 const MAX_ROOT_NAME: usize = 100;
 
-/// A job's state as the contract carries it.
-pub(crate) fn job_state(state: ritornel_engine::JobState) -> JobState {
-    use ritornel_engine::JobState as Engine;
-    match state {
-        Engine::Queued => JobState::Queued,
-        Engine::Running => JobState::Running,
-        Engine::Cancelling => JobState::Cancelling,
-        Engine::Succeeded => JobState::Succeeded,
-        Engine::Failed => JobState::Failed,
-        Engine::Cancelled => JobState::Cancelled,
-    }
-}
-
 /// A job as the contract carries it. Its error and its label, which may
 /// hold host filesystem paths, are omitted when `show_paths` is false.
 pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
@@ -77,7 +64,7 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
                     }
                 }
             }),
-        state: job_state(job.state),
+        state: job.state,
         done: unsigned(job.done),
         total: job.total.map(unsigned),
         bytes: unsigned(job.bytes),
@@ -133,7 +120,7 @@ fn transcodes(
     show_paths: bool,
 ) -> Result<Vec<ritornel_contract::TranscodeItem>, RpcError> {
     use ritornel_contract::{TranscodeItem, TranscodeOutcome};
-    if job.kind != ENCODE_JOB || job.state != ritornel_engine::JobState::Succeeded {
+    if job.kind != ENCODE_JOB || job.state != JobState::Succeeded {
         return Ok(Vec::new());
     }
     let mut items: Vec<TranscodeItem> = job
@@ -698,7 +685,7 @@ impl Core {
         self.publish_stored_job(stores, &asked);
         #[cfg(feature = "portable-sync")]
         if found.kind == crate::devices::JOB {
-            if asked.state == ritornel_engine::JobState::Cancelled {
+            if asked.state == JobState::Cancelled {
                 crate::devices::cancelled_unclaimed(self, &asked);
             } else if !asked.state.ended() {
                 crate::devices::stopping(self, &asked);
@@ -728,7 +715,7 @@ impl Core {
 mod tests {
     use super::*;
 
-    fn job(kind: &str, state: ritornel_engine::JobState) -> ritornel_engine::Job {
+    fn job(kind: &str, state: JobState) -> ritornel_engine::Job {
         ritornel_engine::Job {
             id: 1,
             public_id: ritornel_contract::Id::from_bytes([1; 16]),
@@ -755,7 +742,7 @@ mod tests {
 
     #[test]
     fn a_job_shows_no_path_to_a_session_without_folders() {
-        let mut scanning = job("scan", ritornel_engine::JobState::Running);
+        let mut scanning = job("scan", JobState::Running);
         scanning.label = Some("Invented Artist/Invented Album/01 Song.flac".to_owned());
         scanning.error = Some("/srv/invented/music: permission denied".to_owned());
         let shown = job_for(&scanning, true);

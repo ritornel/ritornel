@@ -17,6 +17,19 @@ pub(crate) mod import_store_tests;
 mod ratings_tests;
 
 impl LibraryStore {
+    /// The history endpoint a service account's plays are observations of.
+    pub(crate) fn account_endpoint(&self, account: crate::Id) -> Result<crate::Id, Error> {
+        self.read(move |connection| {
+            Ok(connection.query_row(
+                "SELECT e.public_uuid AS endpoint FROM service_account sa
+                 JOIN history_endpoint e ON e.id = sa.endpoint_id
+                 WHERE sa.public_uuid = ?1",
+                [account.as_bytes()],
+                |row| Ok(crate::Id::from_bytes(row.get("endpoint")?)),
+            )?)
+        })
+    }
+
     pub(crate) fn said_of(&self, recordings: Vec<i64>) -> Result<HashMap<i64, Said>, Error> {
         self.read(move |connection| ritornel_store::ratings::said(connection, &recordings))
     }

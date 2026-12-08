@@ -2662,13 +2662,7 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
         .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
-    let endpoint = at
-        .library
-        .history()
-        .service_account(account)
-        .unwrap()
-        .unwrap()
-        .endpoint;
+    let endpoint = at.library.account_endpoint(account).unwrap();
     let rec_a = recording_of_track(&at, 0);
     let rec_b = recording_of_track(&at, 1);
     let rec_c = recording_of_track(&at, 2);
@@ -2861,13 +2855,7 @@ fn a_recording_correction_by_date_range_or_to_unbound_survives_rebuild() {
         .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
-    let endpoint = at
-        .library
-        .history()
-        .service_account(account)
-        .unwrap()
-        .unwrap()
-        .endpoint;
+    let endpoint = at.library.account_endpoint(account).unwrap();
     let rec_a = recording_of_track(&at, 0);
     let rec_b = recording_of_track(&at, 1);
     let rec_c = recording_of_track(&at, 2);
@@ -2952,13 +2940,7 @@ fn invalid_recording_correction_inputs_are_refused() {
         .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
-    let endpoint = at
-        .library
-        .history()
-        .service_account(account)
-        .unwrap()
-        .unwrap()
-        .endpoint;
+    let endpoint = at.library.account_endpoint(account).unwrap();
     scrobble_of(&at, account, 1_500_000_000, "Moss Arcade", ALBUM[0].title);
     let keys = import_keys_oldest_first(&at, endpoint);
     let rec_a = recording_of_track(&at, 0);
@@ -3112,13 +3094,7 @@ fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appe
         .history()
         .ensure_service_account("lastfm", "someone", None)
         .unwrap();
-    let endpoint = at
-        .library
-        .history()
-        .service_account(account)
-        .unwrap()
-        .unwrap()
-        .endpoint;
+    let endpoint = at.library.account_endpoint(account).unwrap();
     scrobble_of(&at, account, 1_500_000_000, "Moss Arcade", ALBUM[0].title);
     let keys = import_keys_oldest_first(&at, endpoint);
 

@@ -21,7 +21,7 @@ use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads
 use ritornel_source::Catalogue;
 
 use super::playback::refused;
-use super::{Core, Stores, fingerprint, lock, revision};
+use super::{Core, Stores, command_write, fingerprint, lock, revision};
 use crate::session::Session;
 
 /// The library's settings, from whether a call let it be asked about.
@@ -231,14 +231,7 @@ impl Core {
         let _answering = lock(&self.answering);
         no_scan_running(stores)?;
         let key = params.command_id;
-        let request = WriteRequest {
-            method: CurationApply::NAME,
-            command: Some(Command {
-                id: key.into(),
-                fingerprint: fingerprint::<CurationApply>(apply)?,
-            }),
-            client: session.client(),
-        };
+        let request = command_write::<CurationApply>(key, apply, session)?;
         let confirmations = params.answers.clone();
         let written = Self::library(stores, |library| {
             library
@@ -271,14 +264,7 @@ impl Core {
         let _answering = lock(&self.answering);
         no_scan_running(stores)?;
         let key = params.command_id;
-        let request = WriteRequest {
-            method: CurationApply::NAME,
-            command: Some(Command {
-                id: key.into(),
-                fingerprint: fingerprint::<CurationApply>(apply)?,
-            }),
-            client: session.client(),
-        };
+        let request = command_write::<CurationApply>(key, apply, session)?;
         let answers = params
             .decision_ids
             .iter()
@@ -313,14 +299,7 @@ impl Core {
         params: &DeclineParams,
     ) -> Result<Answered, RpcError> {
         let key = params.command_id;
-        let request = WriteRequest {
-            method: CurationApply::NAME,
-            command: Some(Command {
-                id: key.into(),
-                fingerprint: fingerprint::<CurationApply>(apply)?,
-            }),
-            client: session.client(),
-        };
+        let request = command_write::<CurationApply>(key, apply, session)?;
         let params = params.clone();
         let written = Self::library(stores, |library| {
             library
@@ -353,14 +332,7 @@ impl Core {
         let _answering = lock(&self.answering);
         no_scan_running(stores)?;
         let key = params.command_id;
-        let request = WriteRequest {
-            method: CurationApply::NAME,
-            command: Some(Command {
-                id: key.into(),
-                fingerprint: fingerprint::<CurationApply>(apply)?,
-            }),
-            client: session.client(),
-        };
+        let request = command_write::<CurationApply>(key, apply, session)?;
         let releases = params
             .release_ids
             .iter()
@@ -427,14 +399,7 @@ impl Core {
             ));
         };
         let key = params.command_id;
-        let request = WriteRequest {
-            method: LibrarySetSettings::NAME,
-            command: Some(Command {
-                id: key.into(),
-                fingerprint: fingerprint::<LibrarySetSettings>(params)?,
-            }),
-            client: session.client(),
-        };
+        let request = command_write::<LibrarySetSettings>(key, params, session)?;
         let written = Self::library(stores, |library| {
             library
                 .set_lookups(request, enabled, move |rev| {
@@ -468,14 +433,7 @@ impl Core {
                 (EntityKind::ReleaseGroup, release_group_id.into())
             }
         };
-        let request = WriteRequest {
-            method: LibraryEditMetadata::NAME,
-            command: Some(Command {
-                id: params.command_id.into(),
-                fingerprint: fingerprint::<LibraryEditMetadata>(params)?,
-            }),
-            client: session.client(),
-        };
+        let request = command_write::<LibraryEditMetadata>(params.command_id, params, session)?;
         let field = params.field.as_stored();
         let projected = Self::library(stores, |library| {
             match &params.value {

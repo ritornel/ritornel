@@ -383,7 +383,7 @@ mod enabled {
                 last: last.as_ref().and_then(|ended| {
                     Some(LastImport {
                         ended_at_ms: ended.finished_at_ms?,
-                        state: crate::dispatch::calls::job_state(ended.state),
+                        state: ended.state,
                         failure: ended.error.clone(),
                     })
                 }),

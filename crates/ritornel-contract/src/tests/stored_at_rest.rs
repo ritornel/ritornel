@@ -23,14 +23,14 @@ use crate::transcode::Mp3;
 use crate::{
     Answered, AnsweredCandidate, AutoTrigger, Awake, BackupReason, CommandId, DeviceChoice,
     DeviceFormat, DeviceHow, DeviceLogClock, DeviceLogging, DeviceLossyTarget, Format,
-    HandoffResult, HistoryRebuilt, ImagesImported, ImportReport, LibraryCreated,
+    HandoffResult, HistoryRebuilt, ImagesImported, ImportReport, JobState, LibraryCreated,
     LibrarySettingsSet, ListKind, LookupDone, Permission, PlaybackChanged, Predicate, Query,
     RatingSet, Receipt, ScanSummary, SourceAdded, SpotifyStream, SyncSummary, TokenRole,
     TranscodeOutcome,
 };
 
 /// The digest [`digest`] makes of [`STORED_AT_REST`].
-const EXPECTED_DIGEST: &str = "2c4ac74c0e2e4cb0950e9e45fe960bdec5b19e095c0b2a5a1cea447dd96a63dc";
+const EXPECTED_DIGEST: &str = "18ffeb367d97afe7d8c2aa360c6053fb7813832291bb5659a806fb23c08e1ea1";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
@@ -63,6 +63,7 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     HistoryRebuilt => "`library_revision.result_json` in library.db",
     ImagesImported => "a stored command result",
     ImportReport => "`report.json` and `applied.json` of an import run in the data directory",
+    JobState => "`job.state` in server.db, as `JobState::as_str` spells it",
     LibraryCreated => "a stored command result",
     LibrarySettingsSet => "a stored command result",
     ListKind => "`sync_rule.query_json` in library.db, as a saved query's list",
@@ -152,6 +153,32 @@ fn backup_reason_is_kept_as_it_is_spelled() {
         assert_eq!(reason.as_str(), kept);
         assert_eq!(serde_json::to_value(reason).unwrap(), json!(kept));
         assert_eq!(BackupReason::from_wire(kept), Some(reason));
+    }
+}
+
+/// `server.db` keeps a job's state as [`JobState::as_str`] spells it,
+/// which its schema does not show.
+#[test]
+fn job_state_is_kept_as_it_is_spelled() {
+    for (state, kept) in [
+        (JobState::Queued, "queued"),
+        (JobState::Running, "running"),
+        (JobState::Cancelling, "cancelling"),
+        (JobState::Succeeded, "succeeded"),
+        (JobState::Failed, "failed"),
+        (JobState::Cancelled, "cancelled"),
+    ] {
+        // A new state fails to build here until it is spelled above.
+        match state {
+            JobState::Queued
+            | JobState::Running
+            | JobState::Cancelling
+            | JobState::Succeeded
+            | JobState::Failed
+            | JobState::Cancelled => {}
+        }
+        assert_eq!(state.as_str(), kept);
+        assert_eq!(serde_json::to_value(state).unwrap(), json!(kept));
     }
 }
 

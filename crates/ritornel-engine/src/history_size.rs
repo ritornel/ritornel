@@ -26,9 +26,67 @@ use crate::invent::testing::NOW;
 use crate::invent::{Invented, Plan};
 use crate::testing::{FixedClock, Scratch};
 use crate::{
-    Id, IngestOutcome, LibraryStore, Observations, OsEntropy, ServerStore, Today, WriteRequest,
-    ZonePeriodRow,
+    Error, Id, IngestOutcome, LibraryStore, Observations, OsEntropy, ServerStore, Today,
+    WriteRequest, ZonePeriodRow,
 };
+
+impl LibraryStore {
+    /// How often `listener` played each recording, and when last, in one
+    /// pass: what the Songs view and a wall read. Only plays that count
+    /// and are not excluded, dated or not, from every source. Read through
+    /// the partial index on counted plays; there is no rollup table
+    /// ("Queries" in docs/internals/history.md).
+    fn play_counts(&self, listener: Id) -> Result<Vec<(Id, i64, Option<i64>)>, Error> {
+        self.read(move |connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT r.public_uuid AS recording, counted.plays, counted.last FROM
+                   (SELECT recording_id, count(*) AS plays, max(event_at_ms) AS last
+                    FROM play_event
+                    WHERE listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
+                      AND counts = 1 AND excluded = 0 AND recording_id IS NOT NULL
+                    GROUP BY recording_id) counted
+                 JOIN recording r ON r.id = counted.recording_id",
+            )?;
+            let rows = statement.query_map([listener.as_bytes()], |row| {
+                Ok((
+                    Id::from_bytes(row.get("recording")?),
+                    row.get("plays")?,
+                    row.get("last")?,
+                ))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// How often `listener` played one artist's recordings in each year,
+    /// by the plays' local dates, oldest year first: the bars on an
+    /// artist's page. Only dated plays that count and are not excluded.
+    fn artist_plays_by_year(&self, listener: Id, artist: Id) -> Result<Vec<(i64, i64)>, Error> {
+        self.read(move |connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT pe.local_date_ymd / 10000 AS year, count(*) AS plays FROM play_event pe
+                 WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
+                   AND pe.counts = 1 AND pe.excluded = 0 AND pe.local_date_ymd IS NOT NULL
+                   AND pe.recording_id IN (
+                     SELECT r.id FROM artist a
+                     LEFT JOIN entity_successor sa ON sa.entity_id = a.id
+                     JOIN artist_credit_name acn ON acn.artist_id = a.id
+                     JOIN recording r ON r.display_artist_credit_id = acn.artist_credit_id
+                     WHERE coalesce(sa.successor_id, a.id) = (
+                       SELECT coalesce(sa2.successor_id, a2.id) FROM artist a2
+                       LEFT JOIN entity_successor sa2 ON sa2.entity_id = a2.id
+                       WHERE a2.public_uuid = ?2
+                     )
+                       AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id))
+                 GROUP BY year ORDER BY year",
+            )?;
+            let rows = statement.query_map((listener.as_bytes(), artist.as_bytes()), |row| {
+                Ok((row.get("year")?, row.get("plays")?))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+}
 
 /// An invented library of `albums` records, its IDs from the system's
 /// random numbers: a history this size draws more of them than counted
@@ -236,7 +294,7 @@ fn the_counts_and_an_artists_years_agree_with_counting_by_hand() {
     let listener = store.history().default_listener().unwrap().unwrap();
     zone(store, listener);
     import(store, account, 3_000);
-    let counts = store.history().play_counts(listener).unwrap();
+    let counts = store.play_counts(listener).unwrap();
     let total: i64 = counts.iter().map(|(_, plays, _)| plays).sum();
     let by_hand: i64 = store
         .read(|connection| {
@@ -253,10 +311,7 @@ fn the_counts_and_an_artists_years_agree_with_counting_by_hand() {
         "four fifths of the plays are of the library: {total}"
     );
     let artist = favourite(store);
-    let years = store
-        .history()
-        .artist_plays_by_year(listener, artist)
-        .unwrap();
+    let years = store.artist_plays_by_year(listener, artist).unwrap();
     assert!(years.windows(2).all(|pair| pair[0].0 < pair[1].0));
     assert!(years.first().unwrap().0 >= 2007 && years.last().unwrap().0 <= 2026);
     let of_artist: i64 = store
@@ -297,18 +352,14 @@ fn imported_size() {
     let took = import(store, account, PLAYS);
     eprintln!("imported {PLAYS} plays through the ingest call in {took:?}");
 
-    let counts = store.history().play_counts(listener).unwrap();
+    let counts = store.play_counts(listener).unwrap();
     let songs = slowest(5, || {
-        assert_eq!(
-            store.history().play_counts(listener).unwrap().len(),
-            counts.len()
-        );
+        assert_eq!(store.play_counts(listener).unwrap().len(), counts.len());
     });
     let artist = favourite(store);
     let years = slowest(5, || {
         assert!(
             !store
-                .history()
                 .artist_plays_by_year(listener, artist)
                 .unwrap()
                 .is_empty()
@@ -433,11 +484,7 @@ fn imported_size() {
          a full rebuild: {rebuild:?}\n\
          plays {}, matched {}",
         counts.len(),
-        store
-            .history()
-            .artist_plays_by_year(listener, artist)
-            .unwrap()
-            .len(),
+        store.artist_plays_by_year(listener, artist).unwrap().len(),
         page.plays,
         matched.plays,
         matched.matched_plays,

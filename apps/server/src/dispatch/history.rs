@@ -13,13 +13,11 @@ use ritornel_contract::{
     RecentPlays, RecordingHistory, RecordingHistoryParams, RpcError, SetTimeZonesParams,
     TimeZonePeriod, TimeZonePeriods, TimeZonesSet, TrackDetail, TrackGetParams, TrackLove,
 };
-use ritornel_engine::{
-    Command, Id, LibraryStore, PlayRow, Today, WriteRequest, ZonePeriodRow, unsigned,
-};
+use ritornel_engine::{Id, LibraryStore, PlayRow, Today, ZonePeriodRow, unsigned};
 use ritornel_playback::{SystemTimekeeper, Timekeeper, undelivered_listens};
 
 use super::playback::{refused, signed};
-use super::{Core, Stores, fingerprint};
+use super::{Core, Stores, command_write};
 use crate::session::Session;
 
 /// The most plays one call returns.
@@ -373,14 +371,7 @@ impl Core {
             });
         }
         let key = params.command_id;
-        let request = WriteRequest {
-            method: HistorySetTimeZones::NAME,
-            command: Some(Command {
-                id: key.into(),
-                fingerprint: fingerprint::<HistorySetTimeZones>(params)?,
-            }),
-            client: session.client(),
-        };
+        let request = command_write::<HistorySetTimeZones>(key, params, session)?;
         let expected = params.expected_revision.map(signed);
         let answer = Self::library(stores, |library| {
             let listener = Self::listener(library)?;
@@ -436,14 +427,7 @@ impl Core {
     ) -> Result<HistoryRebuilt, RpcError> {
         let key = params.command_id;
         let dry_run = params.dry_run;
-        let request = WriteRequest {
-            method: HistoryRebuild::NAME,
-            command: Some(Command {
-                id: key.into(),
-                fingerprint: fingerprint::<HistoryRebuild>(params)?,
-            }),
-            client: session.client(),
-        };
+        let request = command_write::<HistoryRebuild>(key, params, session)?;
         let answer = Self::library(stores, |library| {
             library
                 .history()

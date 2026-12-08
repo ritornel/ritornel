@@ -16,11 +16,12 @@ use ritornel_contract::methods::{
     LibraryCreate, Method, MethodId, OpsLogsCall, OpsRuntime, PlaybackMove, ServerBackup,
 };
 use ritornel_contract::{
-    CONTRACT_VERSION, ContractRange, Descriptor, ErrorCode, ErrorReason, Event, Frame, FreeDisk,
-    HelloParams, IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated, LibraryStatus, Limits,
-    ListSupport, MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, OnSatellite, Permission, PublicDescriptor,
-    QueueEditParams, Receipt, Request, Response, RpcError, ServerInfo, ServerRole, ServersEvent,
-    Topic, Versions, capability, descriptor_proof, hex, legacy_contract_version,
+    CONTRACT_VERSION, CommandId, ContractRange, Descriptor, ErrorCode, ErrorReason, Event, Frame,
+    FreeDisk, HelloParams, IMAGE_SIZES, Id, LibraryCreateParams, LibraryCreated, LibraryStatus,
+    Limits, ListSupport, MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, OnSatellite, Permission,
+    PublicDescriptor, QueueEditParams, Receipt, Request, Response, RpcError, ServerInfo,
+    ServerRole, ServersEvent, Topic, Versions, capability, descriptor_proof, hex,
+    legacy_contract_version,
 };
 use ritornel_engine::{
     Clock, Command, Entropy, Fingerprint, LibraryStore, MAX_PAGE_ROWS, Role, SQLITE_VERSION,
@@ -104,7 +105,6 @@ pub(crate) use calls::{ENCODE_JOB, PRUNE_JOB};
 pub(crate) use transcode::Transcodes;
 
 pub(crate) use backup::record_backup;
-pub(crate) use calls::job_state;
 pub(crate) use corrections::catalogue;
 #[cfg(feature = "portable-sync")]
 pub(crate) use devices::track_row;
@@ -2592,14 +2592,7 @@ impl Core {
         session: &Session,
         params: &LibraryCreateParams,
     ) -> Result<LibraryCreated, RpcError> {
-        let request = WriteRequest {
-            method: LibraryCreate::NAME,
-            command: Some(Command {
-                id: params.command_id.into(),
-                fingerprint: fingerprint::<LibraryCreate>(params)?,
-            }),
-            client: session.client(),
-        };
+        let request = command_write::<LibraryCreate>(params.command_id, params, session)?;
         // A new library is written to `library.db` and then claimed in
         // `server.db`: a backup waits for both. That is taken before the
         // library, as every call that writes both takes the two, and only
@@ -2712,6 +2705,23 @@ fn fingerprint<M: Method>(params: &M::Params) -> Result<Fingerprint, RpcError> {
         )
     })?;
     Ok(Fingerprint::of(M::NAME, &written))
+}
+
+/// A write with a receipt: `M`'s command `key`, fingerprinted from `params`,
+/// on behalf of `session`'s client.
+fn command_write<M: Method>(
+    key: CommandId,
+    params: &M::Params,
+    session: &Session,
+) -> Result<WriteRequest, RpcError> {
+    Ok(WriteRequest {
+        method: M::NAME,
+        command: Some(Command {
+            id: key.into(),
+            fingerprint: fingerprint::<M>(params)?,
+        }),
+        client: session.client(),
+    })
 }
 
 /// What a client is told when a command failed in the server.
