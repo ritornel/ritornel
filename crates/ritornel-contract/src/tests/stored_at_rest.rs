@@ -24,13 +24,13 @@ use crate::{
     Answered, AnsweredCandidate, AutoTrigger, Awake, BackupReason, CommandId, DeviceChoice,
     DeviceFormat, DeviceHow, DeviceLogClock, DeviceLogging, DeviceLossyTarget, Format,
     HandoffResult, HistoryRebuilt, ImagesImported, ImportReport, JobState, LibraryCreated,
-    LibrarySettingsSet, ListKind, LookupDone, Permission, PlaybackChanged, Predicate, Query,
-    RatingSet, Receipt, ScanSummary, SourceAdded, SpotifyStream, SyncSummary, TokenRole,
-    TranscodeOutcome,
+    LibrarySettingsSet, ListKind, LookupDone, Permission, PlaybackChanged, PlaybackMoveParams,
+    Predicate, Query, RatingSet, Receipt, ScanSummary, SourceAdded, SpotifyStream, SyncSummary,
+    TokenRole, TranscodeOutcome,
 };
 
 /// The digest [`digest`] makes of [`STORED_AT_REST`].
-const EXPECTED_DIGEST: &str = "18ffeb367d97afe7d8c2aa360c6053fb7813832291bb5659a806fb23c08e1ea1";
+const EXPECTED_DIGEST: &str = "0eef1535542188fd7fa5474640ef03ffee05ea6323ea3464432aedceb16d34da";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);
@@ -71,6 +71,8 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     Mp3 => "`device.format_json` in library.db",
     Permission => "`session.permissions_json` in server.db",
     PlaybackChanged => "`command_receipt.result_json` in server.db",
+    PlaybackMoveParams =>
+        "`server_setting` `move.<command>` in server.db, as a pending move's movement",
     Predicate => "`sync_rule.query_json` in library.db, as a saved query's filter",
     PreparingJson => "`preparing.json` in the data directory",
     Query => "`sync_rule.query_json` in library.db, as a saved query's query",

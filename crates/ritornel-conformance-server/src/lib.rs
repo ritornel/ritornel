@@ -37,8 +37,7 @@ use ritornel_contract::{
     Frame, HelloParams, IMAGE_SIZES, Id, InviteLink, LibraryStats, Limits, LinkGranted,
     LinkPingParams, LinkPinged, LinkRequest, ListSupport, MIN_CONTRACT_VERSION, NONCE_PARAM,
     PublicDescriptor, RpcError, SecretString, ServerInfo, ServerRole, ServersEvent, Subscriptions,
-    TokenRole, Topic, TopicsParams, capability, descriptor_proof, hex, legacy_contract_version,
-    link_request_proof, route,
+    TokenRole, Topic, TopicsParams, capability, descriptor_proof, hex, link_request_proof, route,
 };
 use ritornel_server::test_support::{dial_hub, hub_tls};
 use ritornel_store::{Signer, verify_signature};
@@ -808,9 +807,10 @@ async fn dispatch_rpc(
     let raw = params.unwrap_or_else(|| json!({}));
     match method {
         "server.hello" => {
-            if legacy_contract_version(&raw).is_some() {
+            let own = core.config.contract_range;
+            if core.config.enforce_hello_floor && own.rejects_hello(&raw) {
                 core.state.lock().await.stats.rejected_hellos += 1;
-                return Err(incompatible_error(core.config.contract_range));
+                return Err(incompatible_error(own));
             }
             let parsed: HelloParams =
                 serde_json::from_value(raw).map_err(|err| bad_params(method, err))?;
@@ -822,12 +822,7 @@ async fn dispatch_rpc(
                     "minContractVersion must be between 1 and contractVersion",
                 ));
             }
-            let mut state = core.state.lock().await;
-            let own = core.config.contract_range;
-            if core.config.enforce_hello_floor && !own.overlaps(peer_range) {
-                state.stats.rejected_hellos += 1;
-                return Err(incompatible_error(own));
-            }
+            let state = core.state.lock().await;
             *greeted = true;
             Ok(core.descriptor_value(&state, is_link))
         }

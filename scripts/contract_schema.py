@@ -31,6 +31,8 @@ def schema(s):
     if not isinstance(s, dict):
         return s
     out = dict(s)
+    if out.get("x-ritornel-enum-class") == "closed":
+        del out["x-ritornel-enum-class"]  # Closed is the default.
     for key in ("description", "title", "$comment", "examples"):
         out.pop(key, None)
     for key in ("properties", "$defs", "patternProperties"):
