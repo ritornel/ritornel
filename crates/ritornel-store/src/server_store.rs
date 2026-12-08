@@ -65,20 +65,6 @@ pub struct Changed {
     /// What the change found the first time: for a sign-out, whether there
     /// was a session; for the others, `true`.
     pub found: bool,
-    /// Whether watching is on, as the transaction left the setting: the
-    /// current setting on a replay, which a newer command may have changed.
-    pub watching: bool,
-}
-
-fn read_watching(connection: &Connection) -> Result<bool, Error> {
-    let value: Option<String> = connection
-        .query_row(
-            "SELECT value_json FROM server_setting WHERE key = ?1",
-            [WATCH_SETTING],
-            sql_row::scalar,
-        )
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
 }
 
 fn set_watching(connection: &Connection, on: bool) -> Result<(), Error> {
@@ -441,7 +427,16 @@ impl ServerStore {
     /// Whether the hub watches its folders for changes: on unless turned
     /// off. See "Watching" in docs/internals/identity.md.
     pub fn watching(&self) -> Result<bool, Error> {
-        self.reader.call(read_watching)
+        self.reader.call(|connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key = ?1",
+                    [WATCH_SETTING],
+                    sql_row::scalar,
+                )
+                .optional()?;
+            Ok(value.as_deref() != Some("false"))
+        })
     }
 
     /// When this server keeps its machine from sleeping for its linked
@@ -488,7 +483,6 @@ impl ServerStore {
                 return Ok(Changed {
                     now: false,
                     found: stored == "true",
-                    watching: read_watching(transaction)?,
                 });
             }
             let found = match &change {
@@ -519,11 +513,7 @@ impl ServerStore {
                 if found { "true" } else { "false" },
                 now_ms,
             )?;
-            Ok(Changed {
-                now: true,
-                found,
-                watching: read_watching(transaction)?,
-            })
+            Ok(Changed { now: true, found })
         })
     }
 

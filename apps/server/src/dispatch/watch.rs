@@ -79,34 +79,17 @@ impl Core {
     }
 
     fn watch_off_in(&self, stores: &Stores) -> Option<String> {
-        if let Some(off) = self.watch_off_now() {
-            return Some(off);
-        }
-        match stores.server().watching() {
-            Ok(enabled) => (!enabled).then(|| "watching is turned off".to_owned()),
-            Err(failed) => Some(failed.to_string()),
-        }
-    }
-
-    /// Why watching is off with the setting `enabled`, read already: a
-    /// watcher that stopped for good stays off whatever the setting.
-    fn watch_off_for(&self, enabled: bool) -> Option<String> {
-        self.watch_off_now()
-            .or_else(|| (!enabled).then(|| "watching is turned off".to_owned()))
-    }
-
-    /// Why watching is off whatever the setting, known without reading it.
-    fn watch_off_now(&self) -> Option<String> {
-        if let Some(fatal) = self.watching().and_then(Watching::fatal_off) {
-            return Some(fatal);
-        }
         if !self.watching().is_some_and(|watching| watching.run().on) {
             return Some("this run of the server does not watch".to_owned());
         }
         if lock(&self.this).role != ServerRole::Hub {
             return Some("this server is not the library's hub".to_owned());
         }
-        None
+        match stores.server().watching() {
+            Ok(true) => None,
+            Ok(false) => Some("watching is turned off".to_owned()),
+            Err(failed) => Some(failed.to_string()),
+        }
     }
 
     /// The folders the hub watches: each folder source's root and each
@@ -302,49 +285,49 @@ impl Core {
         crate::watch::imported(trigger, started_at, self.now_ms(), ok)
     }
 
-    /// What the status says of watching. A last automatic rescan that
-    /// cannot be read is an error, never none.
-    pub(crate) fn watch_status(&self, stores: &Stores) -> Result<WatchStatus, RpcError> {
+    /// What the status says of watching.
+    pub(crate) fn watch_status(&self, stores: &Stores) -> WatchStatus {
+        let (off, shown) = self.watching().map(Watching::shown).unwrap_or_else(|| {
+            (
+                Some("this run of the server does not watch".to_owned()),
+                Vec::new(),
+            )
+        });
         // The thread says what it last found, and the role or the setting
         // may have changed since.
-        let (off, shown) = self.watching().map(Watching::shown).unwrap_or_default();
         let off = off.or_else(|| self.watch_off_in(stores));
-        let folders = self.watch_folders(stores, shown)?;
-        Ok(WatchStatus {
-            on: off.is_none(),
-            enabled: stores.server().watching().unwrap_or(true),
-            off,
-            folders,
-        })
-    }
-
-    /// The watched folders as shown, with each music folder's last
-    /// automatic rescan, which can fail to be read.
-    fn watch_folders(
-        &self,
-        stores: &Stores,
-        shown: Vec<crate::watch::Shown>,
-    ) -> Result<Vec<WatchedFolder>, RpcError> {
-        shown
+        let folders = shown
             .into_iter()
             .map(|shown| {
                 let last_auto = match shown.kind {
+                    // One that cannot be read is left out, and the status
+                    // stays whole.
                     WatchedKind::Music => (stores.server())
                         .last_automatic_job("scan", &shown.name)
                         .and_then(|job| job.as_ref().map(crate::watch::auto_run).transpose())
-                        .map_err(|error| super::failed(crate::Error::Store(error)))?,
+                        .unwrap_or_else(|error| {
+                            let root = &shown.name;
+                            warn!(%root, %error, "the last automatic rescan is unreadable");
+                            None
+                        }),
                     WatchedKind::Images | WatchedKind::Unrecognized(_) => shown.imported,
                 };
-                Ok(WatchedFolder {
+                WatchedFolder {
                     name: shown.name,
                     kind: shown.kind,
                     state: shown.state,
                     detail: shown.detail,
                     pending_since_at_ms: shown.pending_since,
                     last_auto,
-                })
+                }
             })
-            .collect()
+            .collect();
+        WatchStatus {
+            on: off.is_none(),
+            enabled: stores.server().watching().unwrap_or(true),
+            off,
+            folders,
+        }
     }
 
     /// `sources.setWatching`: the setting is kept in `server.db` with the
@@ -360,13 +343,6 @@ impl Core {
             id: params.command_id.into(),
             fingerprint: super::fingerprint::<SourcesSetWatching>(params)?,
         };
-        // The answer carries the folders, and reading them can fail: they
-        // are read first, so a toggle that would be refused has not been kept.
-        let shown = self
-            .watching()
-            .map(|watching| watching.shown().1)
-            .unwrap_or_default();
-        let folders = self.watch_folders(stores, shown)?;
         let changed = stores
             .server()
             .change_once(
@@ -379,18 +355,9 @@ impl Core {
         if changed.now {
             self.watching_set(params.on);
         }
-        // Once kept, the toggle is answered with the setting as stored, which
-        // a newer command may have changed since this one, read in the same
-        // transaction.
-        let off = self.watch_off_for(changed.watching);
         Ok(WatchingSet {
             receipt: Receipt::done(params.command_id, None),
-            watch: WatchStatus {
-                on: off.is_none(),
-                enabled: changed.watching,
-                off,
-                folders,
-            },
+            watch: self.watch_status(stores),
         })
     }
 }

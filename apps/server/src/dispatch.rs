@@ -2542,7 +2542,7 @@ impl Core {
             (this.name.clone(), this.role)
         };
         drop(read);
-        let watch = self.watch_status(stores)?;
+        let watch = self.watch_status(stores);
         let backup = self.backup_status(stores, show_paths);
         let record = self.record_status(stores);
         let advertised_routes = if role == ServerRole::Hub {

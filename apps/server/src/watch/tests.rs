@@ -15,10 +15,7 @@ use ritornel_contract::{
 use ritornel_engine::{JobState, OsEntropy, ScanSettings, ServerStore, scan_summary};
 use serde_json::{Value, json};
 
-use super::{
-    Backend, Folder, Now, SIGNALS, Signal, Signals, WATCHER_PANIC_STATUS, Watch, WatchRun, receive,
-    tick,
-};
+use super::{Backend, Folder, Now, SIGNALS, Signal, Signals, Watch, WatchRun, receive, tick};
 use crate::data_dir::DataDir;
 use crate::dispatch::{Core, Stores};
 use crate::session::{Session, SessionGrant};
@@ -565,111 +562,62 @@ fn unknown_trigger_is_neither_kept_nor_read() {
     assert!(matches!(read, Err(ritornel_engine::Error::Corrupt(_))));
 }
 
-#[test]
-fn set_watching_refused_for_unreadable_trigger_keeps_setting() {
+/// Keeps an automatic rescan of `music` whose trigger this server does
+/// not know, as a newer server might have.
+fn keep_weekly_scan(rig: &Rig) {
     use ritornel_engine::{Command, Fingerprint, NewJob};
-    let rig = Rig::new();
-    rig.core
-        .with_stores(|stores| {
-            let params = json!({ "sourceId": SourceId::from(rig.source), "trigger": "weekly" });
-            let new = NewJob {
-                kind: "scan",
-                dedupe_key: "music".to_owned(),
-                target_kind: "source",
-                target: rig.source,
-                params_json: params.to_string(),
-                session: None,
-            };
-            let command = Command {
-                id: Id::from_bytes([0xee; 16]),
-                fingerprint: Fingerprint::of("scan.auto", b"weekly"),
-            };
-            stores
-                .server()
-                .start_job(command, "scan.auto", new)
-                .unwrap();
-        })
-        .unwrap();
-    let mut params = json!({ "commandId": CommandId::from(Id::from_bytes([0xef; 16])) });
-    params["on"] = json!(false);
-    let request = Frame::Request(Request {
-        id: RequestId::Number(1),
-        method: "sources.setWatching".to_owned(),
-        params: Some(params),
-    });
-    let Some(Frame::Response(response)) = rig.core.dispatch(&rig.session, request) else {
-        panic!("a request gets a response");
+    let params = json!({ "sourceId": SourceId::from(rig.source), "trigger": "weekly" });
+    let new = NewJob {
+        kind: "scan",
+        dedupe_key: "music".to_owned(),
+        target_kind: "source",
+        target: rig.source,
+        params_json: params.to_string(),
+        session: None,
     };
-    let error = response.outcome.unwrap_err();
-    assert_eq!(error.data.code, ritornel_contract::ErrorCode::Internal);
-    let watching = rig.core.with_stores(|stores| stores.server().watching());
-    assert!(watching.unwrap().unwrap());
-    assert_eq!(rig.core.watch_off(), None);
+    let command = Command {
+        id: Id::from_bytes([0xee; 16]),
+        fingerprint: Fingerprint::of("scan.auto", b"weekly"),
+    };
+    let kept = rig
+        .core
+        .with_stores(|stores| stores.server().start_job(command, "scan.auto", new));
+    kept.unwrap().unwrap();
 }
 
 #[test]
-fn set_watching_from_off_with_unreadable_trigger_is_kept_and_answered() {
-    use ritornel_engine::{Command, Fingerprint, NewJob};
+fn status_leaves_out_unreadable_last_auto_and_warns() {
     let rig = Rig::new();
-    rig.core
-        .with_stores(|stores| {
-            rig.core.set_watching(stores, false).unwrap();
-            let params = json!({ "sourceId": SourceId::from(rig.source), "trigger": "weekly" });
-            let new = NewJob {
-                kind: "scan",
-                dedupe_key: "music".to_owned(),
-                target_kind: "source",
-                target: rig.source,
-                params_json: params.to_string(),
-                session: None,
-            };
-            let command = Command {
-                id: Id::from_bytes([0xee; 16]),
-                fingerprint: Fingerprint::of("scan.auto", b"weekly"),
-            };
-            stores
-                .server()
-                .start_job(command, "scan.auto", new)
-                .unwrap();
-        })
-        .unwrap();
-    let watching = rig.core.watching().unwrap();
-    watching.show(Some("watching is turned off".to_owned()), Vec::new());
-    let set = |n: u8, on: bool| {
-        let params = json!({ "commandId": CommandId::from(Id::from_bytes([n; 16])), "on": on });
-        let request = Frame::Request(Request {
-            id: RequestId::Number(n.into()),
-            method: "sources.setWatching".to_owned(),
-            params: Some(params),
-        });
-        let Some(Frame::Response(response)) = rig.core.dispatch(&rig.session, request) else {
-            panic!("a request gets a response");
-        };
-        response.outcome.expect("the toggle is answered")
-    };
-    let kept = || {
+    keep_weekly_scan(&rig);
+    let logs = Scratch::new();
+    let mut status = Value::Null;
+    let events = crate::logs::tests::events(logs.path(), || status = rig.status());
+    let folders = status["folders"].as_array().unwrap();
+    let music = folders.iter().find(|f| f["name"] == "music").unwrap();
+    assert!(music["lastAuto"].is_null());
+    let warned = events
+        .iter()
+        .find(|event| event["message"] == "the last automatic rescan is unreadable")
+        .expect("the unreadable rescan is warned of");
+    assert_eq!(warned["level"], "warn");
+    assert_eq!(warned["root"], "music");
+}
+
+#[test]
+fn set_watching_with_unreadable_last_auto_is_kept() {
+    let mut rig = Rig::new();
+    keep_weekly_scan(&rig);
+    let kept = |rig: &Rig| {
         let watching = rig.core.with_stores(|stores| stores.server().watching());
         watching.unwrap().unwrap()
     };
-    set(0x51, false);
-    let answer = set(0x52, true);
-    assert_eq!(answer["watch"]["enabled"], json!(true));
-    assert_eq!(answer["watch"]["on"], json!(true));
-    assert_eq!(answer["watch"]["off"], json!(null));
-    assert_eq!(answer["watch"]["folders"], json!([]));
-    assert!(kept());
-    // An older command sent again answers with the setting as it is now.
-    let replayed = set(0x51, false);
-    assert_eq!(replayed["watch"]["enabled"], json!(true));
-    assert_eq!(replayed["watch"]["on"], json!(true));
-    assert_eq!(replayed["watch"]["off"], json!(null));
-    assert!(kept());
-    // A watcher that stopped for good stays off whatever the setting.
-    watching.show(Some(WATCHER_PANIC_STATUS.to_owned()), Vec::new());
-    let answer = set(0x53, true);
-    assert_eq!(answer["watch"]["enabled"], json!(true));
-    assert_eq!(answer["watch"]["on"], json!(false));
-    assert_eq!(answer["watch"]["off"], json!(WATCHER_PANIC_STATUS));
+    for on in [false, true] {
+        let mut params = rig.key();
+        params["on"] = json!(on);
+        let answer = rig.call("sources.setWatching", params);
+        assert_eq!(answer["watch"]["enabled"], json!(on));
+        assert_eq!(kept(&rig), on);
+    }
 }
 
 #[test]
@@ -1173,7 +1121,6 @@ fn a_server_that_is_not_the_hub_watches_nothing() {
     assert_eq!(core.watched_folders(), None);
     let status = core
         .with_stores(|stores| core.watch_status(stores))
-        .unwrap()
         .unwrap();
     assert!(!status.on);
     assert!(status.folders.is_empty());
