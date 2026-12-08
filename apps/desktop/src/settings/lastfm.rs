@@ -358,7 +358,7 @@ pub(super) fn render(
                         })
                         .when(index == 0, |row| row.rounded_t(px(7.)))
                     })
-                    .child(div().flex_1().child(zone_name(&period.zone)))
+                    .child(div().flex_1().child(zone_name(&period.zone_name)))
                     .child(
                         div()
                             .text_color(theme::dim())

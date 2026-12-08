@@ -123,7 +123,7 @@ pub struct PlayRow {
     /// Its local hour.
     pub local_hour: Option<i64>,
     /// The zone that date is in.
-    pub zone: Option<String>,
+    pub zone_name: Option<String>,
     /// The zone's offset from UTC then, in minutes.
     pub offset_minutes: Option<i64>,
     /// Which clock the time rests on.
@@ -159,7 +159,7 @@ pub struct PlayRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZonePeriodRow {
     /// The zone, by its IANA name.
-    pub zone: String,
+    pub zone_name: String,
     /// From when, as Unix milliseconds; `None` is open.
     pub from_ms: Option<i64>,
     /// Until when, not included; `None` is open.
@@ -220,7 +220,7 @@ pub struct ListenRow {
     /// The listen it continues.
     pub continues: Option<Id>,
     /// The playing server's zone at the start.
-    pub zone: Option<String>,
+    pub zone_name: Option<String>,
 }
 
 /// A play event's ID: 16 bytes computed from its first observation's
@@ -277,7 +277,7 @@ fn listen(row: &Row<'_>) -> rusqlite::Result<Listen> {
             sent_boot: row.get(7)?,
             clock_skew_ms: row.get(8)?,
         },
-        zone: row.get(9)?,
+        zone_name: row.get(9)?,
         started_at_ms: record.started_at_ms,
         ended_at_ms: record.ended_at_ms,
         started_mono_ms: record.started_mono_ms,
@@ -588,7 +588,7 @@ pub(crate) fn corrections(connection: &Connection) -> Result<Vec<Correction>, Er
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StoredZonePeriod {
-    pub(crate) zone: String,
+    pub(crate) zone_name: String,
     pub(crate) from_ms: Option<i64>,
     pub(crate) to_ms: Option<i64>,
 }
@@ -608,7 +608,7 @@ pub fn zone_periods(connection: &Connection) -> Result<Vec<TimeZonePeriod>, Erro
         for p in parse_zone_periods(&json_text)? {
             out.push(TimeZonePeriod {
                 listener,
-                zone: p.zone,
+                zone_name: p.zone_name,
                 from_ms: p.from_ms,
                 to_ms: p.to_ms,
             });
@@ -1072,7 +1072,7 @@ pub(crate) fn play_rows_of(connection: &Connection, play: &Play) -> Result<PlayR
         Value::from(time.anchor.as_str().to_owned()),
         Value::from(time.clock_basis.as_str().to_owned()),
         Value::from(time.precision_ms),
-        Value::from(time.zone.clone()),
+        Value::from(time.zone_name.clone()),
         Value::from(time.zone_basis.as_str().to_owned()),
         Value::from(local.map(|local| local.offset_minutes)),
         Value::from(local.map(|local| local.date)),
@@ -2293,7 +2293,7 @@ fn play_rows(
             at_ms: row.get(2)?,
             local_date: row.get(3)?,
             local_hour: row.get(4)?,
-            zone: row.get(5)?,
+            zone_name: row.get(5)?,
             offset_minutes: row.get(6)?,
             clock_basis: row.get(7)?,
             appearance: id(8)?,
@@ -2354,7 +2354,7 @@ fn play_rows(
                         end_position_ms: record.end_position_ms,
                         played_ms: record.played_ms,
                         continues: record.continues_observation_id.map(Into::into),
-                        zone: row.get(1)?,
+                        zone_name: row.get(1)?,
                     },
                 ))
             })?
@@ -2643,7 +2643,7 @@ impl crate::History<'_> {
             let mut periods: Vec<ZonePeriodRow> = parse_zone_periods(&row.1)?
                 .into_iter()
                 .map(|p| ZonePeriodRow {
-                    zone: p.zone,
+                    zone_name: p.zone_name,
                     from_ms: p.from_ms,
                     to_ms: p.to_ms,
                 })
@@ -2686,7 +2686,7 @@ impl crate::History<'_> {
         receipt: impl FnOnce(i64) -> String + Send + 'static,
     ) -> Result<String, Error> {
         for period in &periods {
-            if !derive::known_zone(&period.zone) {
+            if !derive::known_zone(&period.zone_name) {
                 return Err(Error::Invalid("a zone the zone database does not know"));
             }
             if let (Some(from), Some(to)) = (period.from_ms, period.to_ms)
@@ -2724,7 +2724,7 @@ impl crate::History<'_> {
             let mut stored: Vec<StoredZonePeriod> = periods
                 .iter()
                 .map(|p| StoredZonePeriod {
-                    zone: p.zone.clone(),
+                    zone_name: p.zone_name.clone(),
                     from_ms: p.from_ms,
                     to_ms: p.to_ms,
                 })
@@ -2734,7 +2734,7 @@ impl crate::History<'_> {
                     .is_some()
                     .cmp(&b.from_ms.is_some())
                     .then(a.from_ms.cmp(&b.from_ms))
-                    .then(a.zone.cmp(&b.zone))
+                    .then(a.zone_name.cmp(&b.zone_name))
             });
             let json = serde_json::to_string(&stored)?;
             connection.execute(

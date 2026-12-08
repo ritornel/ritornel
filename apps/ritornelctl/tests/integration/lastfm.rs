@@ -284,7 +284,7 @@ fn a_last_fm_history_is_imported_through_a_kill_and_a_play_is_scrobbled_once() {
     let day = json(&data_dir, &["history", "on-this-day", "--day", "07-01"]);
     let play = &day["plays"][0];
     assert_eq!(play["localDate"], "2009-07-01");
-    assert_eq!(play["zone"], "Europe/Helsinki");
+    assert_eq!(play["zoneName"], "Europe/Helsinki");
     assert_eq!(play["clockBasis"], "source_utc");
     assert_eq!(play["track"]["title"], "First Light");
 

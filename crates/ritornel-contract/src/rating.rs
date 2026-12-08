@@ -30,6 +30,7 @@ pub struct RatingSetParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct RatingSet {
     /// The receipt, with the library revision of the write.
     #[serde(flatten)]
@@ -38,6 +39,7 @@ pub struct RatingSet {
     /// it was merged into.
     pub recording_id: RecordingId,
     /// Its stars now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rating: Option<u32>,
 }
 

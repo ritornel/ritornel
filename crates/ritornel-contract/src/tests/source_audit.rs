@@ -154,14 +154,6 @@ impl TsAttrs {
     }
 }
 
-const MIXED_OPTIONS: [&str; 5] = [
-    "DeviceSettings", // Unset limits are serialized as null.
-    // Both row kinds preserve null display metadata for actions and music.
-    "DeviceTrackRow",
-    "DeviceGroupRow",
-    "DeviceMusicTrackRow",
-    "DeviceMusicGroupRow",
-];
 /// The plain `Option<T>` fields that may be left out and may be `null` too,
 /// in TypeScript `ts(optional = nullable)`, each with why. Every other such
 /// field is one or the other, so that leaving one out never stands for
@@ -279,7 +271,8 @@ fn omitted_wire_fields_are_optional_in_typescript() {
         audit.visit_file(&syn::parse_file(&text).unwrap());
     }
     assert!(audit.errors.is_empty(), "{}", audit.errors.join("\n"));
-    assert_eq!(audit.mixed, MIXED_OPTIONS.map(str::to_owned).into());
+    // No type leaves out one `None` and writes another as `null`.
+    assert!(audit.mixed.is_empty(), "{:?}", audit.mixed);
 }
 
 #[test]

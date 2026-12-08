@@ -995,13 +995,13 @@ methods! {
     /// `devices.eject`: answers once the device is safe to unplug. It is
     /// refused as `conflict` with the reason `busy` while a run is open.
     DevicesEject: "devices.eject", Command, needs: [LibraryWrite],
-    DeviceCommandParams => DeviceDone, on_satellite: Forward, capability: Devices;
+    DeviceCommandParams => Receipt, on_satellite: Forward, capability: Devices;
 
     /// `devices.forget`: ends a device. What it played, and the record of
     /// what was synced to it, stay. It is refused as `conflict` with the
     /// reason `busy` while a run is open.
     DevicesForget: "devices.forget", Command, needs: [LibraryWrite],
-    DeviceCommandParams => DeviceDone, on_satellite: Forward, capability: Devices;
+    DeviceCommandParams => Receipt, on_satellite: Forward, capability: Devices;
 }
 
 /// The row of the table for the method named `name`, if there is one.

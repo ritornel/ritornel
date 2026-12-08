@@ -44,7 +44,7 @@ pub struct PlaysPlan {
     pub years: u32,
     /// The zone the listener is taken to have been in, when the library
     /// has none for them yet: an imported play is dated in it.
-    pub zone: String,
+    pub zone_name: String,
 }
 
 /// An artist and their records, each a title and its songs.
@@ -334,7 +334,7 @@ pub fn invent_plays(
                 + hours_of(who, stranger, hour(&mut rng)) * 3_600_000
                 + i64::try_from(rng.below(3_600)).unwrap_or(0) * 1_000;
             // The hour is the listener's, where they were.
-            when -= crate::local_time(when, &plan.zone)
+            when -= crate::local_time(when, &plan.zone_name)
                 .map_or(0, |local| local.offset_minutes * 60_000);
             for song in first..first + run {
                 if when < plan.now_ms - 3_600_000 {
@@ -369,7 +369,7 @@ pub fn invent_plays(
             listener,
             None,
             vec![ZonePeriodRow {
-                zone: plan.zone.clone(),
+                zone_name: plan.zone_name.clone(),
                 from_ms: None,
                 to_ms: None,
             }],

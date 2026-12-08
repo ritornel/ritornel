@@ -655,8 +655,10 @@ pub struct TracksLocateParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Located {
-    /// The row's index, or `null` when absent.
+    /// The row's index. Omitted when it is not in the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u64>,
     /// Total matching items in the evaluated list.
     pub total: u64,
@@ -742,13 +744,16 @@ pub struct Credit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ArtistRow {
     /// The artist.
     pub artist_id: ArtistId,
-    /// Their name, as displayed. `null` until the library has one.
+    /// Their name, as displayed. Omitted until the library has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// The name they are filed under, where it differs from how it is
     /// written, such as "Beatles, The".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_name: Option<String>,
     /// How many records name them in their credit, counted as the Albums
     /// list shows them.
@@ -757,7 +762,8 @@ pub struct ArtistRow {
     /// theirs.
     pub track_count: u64,
     /// Their picture: their portrait where the library has one, else the
-    /// cover of their earliest record that has one. `null` when neither.
+    /// cover of their earliest record that has one. Omitted when neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<ImageId>,
     /// Whether `imageId` is their portrait, not a cover.
     pub portrait: bool,
@@ -806,16 +812,19 @@ impl AlbumRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Format {
     /// The codec, such as `flac` or `mp3`.
     pub codec: String,
     /// Whether it is lossless.
     pub lossless: bool,
     /// Bits a sample, for a format that has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bit_depth: Option<u32>,
     /// Samples a second.
     pub sample_rate_hz: u32,
     /// The bit rate, for a lossy format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_kbps: Option<u32>,
 }
 
@@ -836,16 +845,20 @@ pub struct Quality {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AlbumTile {
     /// What the tile is.
     #[serde(rename = "ref")]
     pub album: AlbumRef,
-    /// The title of the release it shows. `null` until the library has one.
+    /// The title of the release it shows. Omitted until the library has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Who it is by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist_credit: Option<Credit>,
     /// The year it first came out, for a group shown as one tile, or the
     /// release's own year.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<i64>,
     /// How many tracks the release it shows has.
     pub track_count: u64,
@@ -853,10 +866,12 @@ pub struct AlbumTile {
     pub duration_ms: u64,
     /// How many versions its group has. 1 for a record with one.
     pub version_count: u64,
-    /// Its cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none.
+    /// Its cover, for `GET /v1/images/{imageId}/{size}`. Omitted when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<ImageId>,
-    /// The best copy across its tracks. `null` when none of its tracks has
+    /// The best copy across its tracks. Omitted when none of its tracks has
     /// a copy the library has read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<Quality>,
 }
 
@@ -890,38 +905,50 @@ pub struct TrackCopy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct TrackRow {
     /// The track.
     pub track_id: TrackId,
     /// The recording it is of.
     pub recording_id: RecordingId,
-    /// The release it is on. `null` for a loose file.
+    /// The release it is on. Omitted for a loose file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_id: Option<ReleaseId>,
     /// Its title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Who it is by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist_credit: Option<Credit>,
     /// The title of its release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album_title: Option<String>,
     /// Its disc number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disc: Option<i64>,
     /// Its track number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<i64>,
     /// The year of its release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<i64>,
     /// How long it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
     /// How many times its recording has been played, by the current rule.
     pub play_count: u64,
-    /// When its recording was last played, or `null` when no dated play
+    /// When its recording was last played. Omitted when no dated play
     /// exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_played_at_ms: Option<i64>,
     /// When it came into the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_at_ms: Option<i64>,
     /// The copies of it that exist, and where.
     pub copies: Vec<TrackCopy>,
     /// The listener's stars for its recording, 0 to 100, ten to the half
-    /// star, or `null` when it has none.
+    /// star. Omitted when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rating: Option<u32>,
     /// Whether its recording is loved, here or at a service.
     pub loved: bool,

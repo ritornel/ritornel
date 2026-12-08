@@ -23,8 +23,8 @@ use crate::{ArtistId, ReleaseGroupId, ReleaseId};
 /// counting each pixel by how coloured it is, and how strong the colour
 /// is there. It is a hue and not a colour to paint with: a client sets its
 /// lightness for its own palette, so that it reads on a dark window and a
-/// light one alike. `null` where it is given is a picture that is close to
-/// grey all over, or one that could not be read.
+/// light one alike. It is omitted where it would be given for a picture
+/// that is close to grey all over, or one that could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -49,12 +49,14 @@ pub struct ArtistGetParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ArtistPage {
     /// The artist's row. Their `imageId` is what their page is drawn from.
     #[serde(flatten)]
     pub artist: ArtistRow,
-    /// The colour of that picture. `null` when it has none, or it is close
+    /// The colour of that picture. Omitted when it has none, or it is close
     /// to grey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dominant_color: Option<DominantColor>,
     /// The library revision this was read at.
     pub library_revision: u64,
@@ -95,17 +97,21 @@ pub enum RecordType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AlbumVersion {
     /// The release, for `albums.get`.
     pub release_id: ReleaseId,
     /// Its title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The year it came out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<i64>,
     /// How many tracks it has.
     pub track_count: u64,
-    /// The best copy across its tracks. `null` when none has a copy the
+    /// The best copy across its tracks. Omitted when none has a copy the
     /// library has read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<Quality>,
     /// Whether it is the one the group is set to show.
     pub shown: bool,
@@ -116,6 +122,7 @@ pub struct AlbumVersion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct AlbumPage {
     /// What an Albums tile says of it. Its `ref` is what was asked for: a
     /// release asked for by an ID it was merged from is named by the one
@@ -128,6 +135,7 @@ pub struct AlbumPage {
     /// The release group it is a version of.
     pub release_group_id: ReleaseGroupId,
     /// What kind of record it is, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_type: Option<RecordType>,
     /// The shelf its artist's discography files it on.
     pub shelf: Shelf,
@@ -136,8 +144,9 @@ pub struct AlbumPage {
     /// The other versions of the record: every other release of its group,
     /// oldest first.
     pub versions: Vec<AlbumVersion>,
-    /// The colour of its cover. `null` when it has none, or it is close to
+    /// The colour of its cover. Omitted when it has none, or it is close to
     /// grey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dominant_color: Option<DominantColor>,
     /// The library revision this was read at.
     pub library_revision: u64,
@@ -193,7 +202,7 @@ mod tests {
             json!({ "type": "release_group", "id": ReleaseGroupId::from(id(1)) })
         );
         assert_eq!(wire["releaseId"], json!(ReleaseId::from(id(2))));
-        assert_eq!(wire["recordType"], json!(null));
+        assert!(wire.get("recordType").is_none());
         assert_eq!(wire["shelf"], "albums");
         assert_eq!(wire["libraryRevision"], 9);
         assert_eq!(wire["catalogRevision"], 8);

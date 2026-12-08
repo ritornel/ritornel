@@ -21,7 +21,7 @@ fn the_stream_holds_every_counted_play_in_layers_by_the_year_each_artist_was_fou
         seed: 5,
         now_ms: NOW,
         years: 6,
-        zone: "Europe/London".to_owned(),
+        zone_name: "Europe/London".to_owned(),
     };
     invent_plays(store, &plan, |_, _| {}).unwrap();
     let stream = store.history().history_stream(listener, today).unwrap();

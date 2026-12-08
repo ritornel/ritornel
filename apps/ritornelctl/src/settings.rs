@@ -147,7 +147,7 @@ fn render(settings: &ServerSettings) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ritornel_client::contract::{LogLevel, Setting};
+    use ritornel_client::contract::{LogLevel, OptionalSetting, Setting};
 
     use super::*;
 
@@ -207,7 +207,7 @@ mod tests {
                 value: LogLevel::Info,
                 set_by: SetBy::Default,
             },
-            backup_dir: Setting {
+            backup_dir: OptionalSetting {
                 value: None,
                 set_by: SetBy::Default,
             },

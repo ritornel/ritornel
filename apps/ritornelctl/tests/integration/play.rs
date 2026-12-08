@@ -116,7 +116,7 @@ fn ritornelctl_play_plays_a_folder_start_to_finish_and_every_listen_reaches_hist
         assert_eq!(play["counts"], true);
         assert_eq!(play["outcome"], "listened");
         assert_eq!(play["clockBasis"], "hub_age");
-        assert_eq!(play["zone"], zone.as_str());
+        assert_eq!(play["zoneName"], zone.as_str());
         assert_eq!(play["captures"][0]["endReason"], "finished");
     }
     // Newest first: the second track began on its own when the first

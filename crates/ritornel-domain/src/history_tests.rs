@@ -50,7 +50,7 @@ fn listen(observation: i64, key: u8, played_ms: i64) -> Listen {
             sent_boot: Some(BOOT),
             clock_skew_ms: Some(0),
         },
-        zone: Some("America/New_York".to_owned()),
+        zone_name: Some("America/New_York".to_owned()),
         started_at_ms,
         ended_at_ms,
         started_mono_ms: 5_000_000 + (started_at_ms - T0),
@@ -448,7 +448,7 @@ fn a_play_that_would_fall_on_the_wrong_day_by_a_fast_clock_does_not() {
 #[test]
 fn a_captured_zone_gives_the_local_date_hour_weekday_and_offset_across_dst() {
     let [play] = plays(&[listen(0, 1, 200_000)]).try_into().unwrap();
-    assert_eq!(play.time.zone.as_deref(), Some("America/New_York"));
+    assert_eq!(play.time.zone_name.as_deref(), Some("America/New_York"));
     assert_eq!(play.time.zone_basis, ZoneBasis::Captured);
     assert_eq!(play.time.calendar_basis, CalendarBasis::Zone);
     assert_eq!(
@@ -470,27 +470,27 @@ fn a_captured_zone_gives_the_local_date_hour_weekday_and_offset_across_dst() {
 #[test]
 fn a_zone_that_says_nothing_gives_way_to_the_listeners_zone_for_that_date() {
     let mut in_utc = listen(1, 1, 200_000);
-    in_utc.zone = Some("UTC".to_owned());
+    in_utc.zone_name = Some("UTC".to_owned());
     let mut no_zone = listen(2, 2, 200_000);
-    no_zone.zone = None;
+    no_zone.zone_name = None;
     let periods = [
         TimeZonePeriod {
             listener: lis(1),
-            zone: "Europe/Lisbon".to_owned(),
+            zone_name: "Europe/Lisbon".to_owned(),
             from_ms: None,
             to_ms: Some(T0 + 15 * MINUTE),
         },
         TimeZonePeriod {
             listener: lis(1),
-            zone: "Asia/Tokyo".to_owned(),
+            zone_name: "Asia/Tokyo".to_owned(),
             from_ms: Some(T0 + 15 * MINUTE),
             to_ms: None,
         },
     ];
     let derived = derive_with(&[in_utc.clone(), no_zone.clone()], &[], &periods);
-    assert_eq!(derived[0].time.zone.as_deref(), Some("Europe/Lisbon"));
+    assert_eq!(derived[0].time.zone_name.as_deref(), Some("Europe/Lisbon"));
     assert_eq!(derived[0].time.zone_basis, ZoneBasis::Assumed);
-    assert_eq!(derived[1].time.zone.as_deref(), Some("Asia/Tokyo"));
+    assert_eq!(derived[1].time.zone_name.as_deref(), Some("Asia/Tokyo"));
     // 21:20 UTC is 06:20 the next morning in Tokyo.
     let local = derived[1].time.local.unwrap();
     assert_eq!((local.date, local.hour), (20_261_116, 6));
@@ -697,13 +697,13 @@ fn an_import_counts_by_its_sources_verdict_and_is_dated_in_the_listeners_zone_th
     let periods = [
         TimeZonePeriod {
             listener: lis(1),
-            zone: "America/New_York".to_owned(),
+            zone_name: "America/New_York".to_owned(),
             from_ms: None,
             to_ms: None,
         },
         TimeZonePeriod {
             listener: lis(1),
-            zone: "Europe/Helsinki".to_owned(),
+            zone_name: "Europe/Helsinki".to_owned(),
             from_ms: Some(1_243_814_400_000),
             to_ms: Some(1_249_084_800_000),
         },
@@ -716,7 +716,7 @@ fn an_import_counts_by_its_sources_verdict_and_is_dated_in_the_listeners_zone_th
     assert_eq!((play.outcome, play.played_ms), (Outcome::Listened, None));
     assert_eq!((play.recording, play.source_item), (None, si(9)));
     assert_eq!(play.time.clock_basis, ClockBasis::SourceUtc);
-    assert_eq!(play.time.zone.as_deref(), Some("Europe/Helsinki"));
+    assert_eq!(play.time.zone_name.as_deref(), Some("Europe/Helsinki"));
     assert_eq!(play.time.zone_basis, ZoneBasis::Assumed);
     assert_eq!(play.time.local.unwrap().date, 20_090_701);
 
@@ -808,13 +808,13 @@ fn played_time_stays_within_the_range_of_a_play() {
 fn an_unrecognised_captured_zone_leaves_room_for_the_listeners_zone() {
     let period = TimeZonePeriod {
         listener: lis(1),
-        zone: "Asia/Tokyo".to_owned(),
+        zone_name: "Asia/Tokyo".to_owned(),
         from_ms: None,
         to_ms: None,
     };
     for name in ["", "Invented/Harbour"] {
         let mut heard = listen(1, 1, 100);
-        heard.zone = Some(name.to_owned());
+        heard.zone_name = Some(name.to_owned());
         let plays = derive_with(
             std::slice::from_ref(&heard),
             &[],
@@ -1289,7 +1289,7 @@ fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
     // after a read an hour on: it is not believed.
     let chicago = [TimeZonePeriod {
         listener: lis(1),
-        zone: "America/Chicago".to_owned(),
+        zone_name: "America/Chicago".to_owned(),
         from_ms: None,
         to_ms: None,
     }];
@@ -1325,7 +1325,7 @@ fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
 fn a_utc_device_log_dates_directly_and_uses_zone_only_for_calendar_fields() {
     let chicago = [TimeZonePeriod {
         listener: lis(1),
-        zone: "America/Chicago".to_owned(),
+        zone_name: "America/Chicago".to_owned(),
         from_ms: None,
         to_ms: None,
     }];
@@ -1340,7 +1340,7 @@ fn a_utc_device_log_dates_directly_and_uses_zone_only_for_calendar_fields() {
     assert_eq!(play.time.anchor, TimeAnchor::End);
     assert_eq!(play.time.clock_basis, ClockBasis::DeviceWall);
     assert_eq!(play.time.calendar_basis, CalendarBasis::Zone);
-    assert_eq!(play.time.zone.as_deref(), Some("America/Chicago"));
+    assert_eq!(play.time.zone_name.as_deref(), Some("America/Chicago"));
     assert_eq!(play.time.zone_basis, ZoneBasis::Assumed);
     assert_eq!(play.time.local.map(|local| local.hour), Some(6));
     assert_eq!(play.time.precision_ms, Some(DEVICE_WALL_PRECISION_MS));
@@ -1352,7 +1352,7 @@ fn a_utc_device_log_dates_directly_and_uses_zone_only_for_calendar_fields() {
     };
     let play = &derive_lines_of(&[zoneless], &[])[0];
     assert_eq!(play.time.event_at_ms, Some(WALL * 1000 - 200_000));
-    assert_eq!(play.time.zone, None);
+    assert_eq!(play.time.zone_name, None);
     assert_eq!(play.time.zone_basis, ZoneBasis::None);
     assert_eq!(play.time.calendar_basis, CalendarBasis::None);
     assert_eq!(play.time.local, None);
@@ -1377,7 +1377,7 @@ fn device_start_time_clamps_position_to_length_and_checks_bounds_on_end() {
     // Checked clock skew & agreement under both local and UTC.
     let chicago = [TimeZonePeriod {
         listener: lis(1),
-        zone: "America/Chicago".to_owned(),
+        zone_name: "America/Chicago".to_owned(),
         from_ms: None,
         to_ms: None,
     }];
@@ -1671,13 +1671,13 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     let periods = vec![
         TimeZonePeriod {
             listener: lis(1),
-            zone: "America/Los_Angeles".to_owned(),
+            zone_name: "America/Los_Angeles".to_owned(),
             from_ms: None,
             to_ms: Some(boundary_ms),
         },
         TimeZonePeriod {
             listener: lis(1),
-            zone: "America/New_York".to_owned(),
+            zone_name: "America/New_York".to_owned(),
             from_ms: Some(boundary_ms),
             to_ms: None,
         },
@@ -1731,7 +1731,7 @@ fn local_device_clock_respects_zone_period_boundaries_and_dst_fallback() {
     // testing only 05:30Z.
     let fold_periods = vec![TimeZonePeriod {
         listener: lis(1),
-        zone: "America/New_York".to_owned(),
+        zone_name: "America/New_York".to_owned(),
         from_ms: Some(1_793_512_800_000), // 2026-11-01T06:00:00Z
         to_ms: None,
     }];
@@ -1785,13 +1785,13 @@ fn utc_device_line_uses_start_time_zone_and_caps_elapsed_duration() {
     let periods = vec![
         TimeZonePeriod {
             listener: lis(1),
-            zone: "America/Los_Angeles".to_owned(),
+            zone_name: "America/Los_Angeles".to_owned(),
             from_ms: None,
             to_ms: Some(boundary_ms),
         },
         TimeZonePeriod {
             listener: lis(1),
-            zone: "America/New_York".to_owned(),
+            zone_name: "America/New_York".to_owned(),
             from_ms: Some(boundary_ms),
             to_ms: None,
         },
@@ -1814,7 +1814,10 @@ fn utc_device_line_uses_start_time_zone_and_caps_elapsed_duration() {
         lengths: &HashMap::new(),
     });
     assert_eq!(plays.len(), 1);
-    assert_eq!(plays[0].time.zone.as_deref(), Some("America/Los_Angeles"));
+    assert_eq!(
+        plays[0].time.zone_name.as_deref(),
+        Some("America/Los_Angeles")
+    );
     assert_eq!(plays[0].time.event_at_ms, Some(WALL * 1000 - 200_000));
 
     // Omitting length_ms leaves end unchanged; huge durations cap at 24 hours.

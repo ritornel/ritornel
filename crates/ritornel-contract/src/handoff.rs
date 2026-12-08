@@ -23,6 +23,7 @@ pub struct PlaybackMoveParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct HandoffEntry {
     /// Stable ID of the current entry.
     pub entry_id: QueueEntryId,
@@ -31,6 +32,7 @@ pub struct HandoffEntry {
     /// How this track was queued.
     pub context: PlayContext,
     /// Position in the shuffled play order, when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shuffle_position: Option<i64>,
 }
 
@@ -38,6 +40,7 @@ pub struct HandoffEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct HandoffSnapshot {
     /// All entries in ordinary queue order.
     pub entries: Vec<HandoffEntry>,
@@ -52,8 +55,10 @@ pub struct HandoffSnapshot {
     /// Repeat mode to carry with the queue.
     pub repeat: Repeat,
     /// Source listen to continue when audio starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<ObservationId>,
     /// Library listener for the continued listen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listener_id: Option<ListenerId>,
     /// Source revision used to guard a delayed release.
     pub queue_revision: u64,

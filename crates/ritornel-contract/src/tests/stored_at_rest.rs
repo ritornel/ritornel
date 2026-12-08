@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// The digest [`digest`] makes of [`STORED_AT_REST`].
-const EXPECTED_DIGEST: &str = "511de207fca5ffb5bd20aa7201b338d0ad42b9d06d3c0d93a927d7a5f7d64aed";
+const EXPECTED_DIGEST: &str = "d2f6203894b5e57f9d20c2a03e521a723dcaa05a68fb1a4ba659e48ad19aab07";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);

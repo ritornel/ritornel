@@ -150,7 +150,8 @@ fn key(event: &Event) -> String {
         | Event::Library(_)
         | Event::Playback(_)
         | Event::Progress(_)
-        | Event::Queue(_) => String::new(),
+        | Event::Queue(_)
+        | Event::Unrecognized => String::new(),
         Event::Devices(event) => event.device_id.to_string(),
     }
 }

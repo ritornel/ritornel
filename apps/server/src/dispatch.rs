@@ -3655,7 +3655,7 @@ mod tests {
             ),
         );
         let settings = call(&core, &mgr, "server.settings", None).unwrap();
-        assert!(settings["backupDir"]["value"].is_null());
+        assert!(settings["backupDir"].get("value").is_none());
         assert_eq!(
             call(&core, &monitor, "artists.list", None),
             Err((ErrorCode::Forbidden, json!({})))

@@ -244,7 +244,7 @@ fn zone(library: &LibraryStore, listener: Id) {
             listener,
             None,
             vec![ZonePeriodRow {
-                zone: "America/New_York".to_owned(),
+                zone_name: "America/New_York".to_owned(),
                 from_ms: None,
                 to_ms: None,
             }],

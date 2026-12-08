@@ -126,7 +126,6 @@ impl_command_result!(
     SignInFinished,
     SignedOut,
     SourceAdded,
-    DeviceDone,
     DeviceStarted,
     DeviceUpdated,
     WatchingSet,

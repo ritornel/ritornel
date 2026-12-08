@@ -22,13 +22,15 @@ pub enum ReplayGain {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct Dsp {
     /// Gain tag applied to the samples.
     pub replay_gain: ReplayGain,
-    /// Sample-rate ceiling in Hz, or null to use the encoder default.
+    /// Sample-rate ceiling in Hz. Omitted to use the encoder default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rate_hz: Option<u32>,
-    /// Bit-depth ceiling for FLAC, or null to keep the master's.
-    #[serde(default)]
+    /// Bit-depth ceiling for FLAC. Omitted to keep the master's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bits: Option<u16>,
 }
 

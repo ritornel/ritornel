@@ -41,6 +41,21 @@ pub struct Setting<T> {
     pub set_by: SetBy,
 }
 
+/// A setting that may have no value, or one the caller may not see, and
+/// what gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, ts(optional_fields))]
+pub struct OptionalSetting {
+    /// The value the server runs with. Omitted when there is none, or it
+    /// is hidden from the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// What gave it, said even when the value is hidden.
+    pub set_by: SetBy,
+}
+
 /// Which network a server listens on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
@@ -163,8 +178,9 @@ pub struct ServerSettings {
     /// The least severe level it logs.
     pub log_level: Setting<LogLevel>,
     /// The folder backups are written to, outside the data directory.
-    /// With none there is no backup.
-    pub backup_dir: Setting<Option<String>>,
+    /// With none there is no backup. Its value is hidden from a caller
+    /// without `folders:manage`.
+    pub backup_dir: OptionalSetting,
 }
 
 /// The params of `server.setSettings`: the settings to change, each left

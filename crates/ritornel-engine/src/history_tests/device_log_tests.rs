@@ -688,7 +688,7 @@ fn a_possible_repeat_that_a_zone_dates_later_takes_no_play_of_another_log() {
             listener,
             None,
             vec![crate::ZonePeriodRow {
-                zone: "Asia/Tokyo".to_owned(),
+                zone_name: "Asia/Tokyo".to_owned(),
                 from_ms: None,
                 to_ms: None,
             }],
@@ -1098,7 +1098,7 @@ fn a_play_sent_once_is_not_sent_again_at_a_second_that_has_gone_out_of_bounds() 
                 listener,
                 None,
                 vec![crate::ZonePeriodRow {
-                    zone: "America/New_York".to_owned(),
+                    zone_name: "America/New_York".to_owned(),
                     from_ms: None,
                     to_ms: None,
                 }],
@@ -1242,7 +1242,7 @@ fn a_zone_set_later_dates_the_plays_again_and_a_correction_moves_one_by_its_inst
                 listener,
                 None,
                 vec![crate::ZonePeriodRow {
-                    zone: "America/New_York".to_owned(),
+                    zone_name: "America/New_York".to_owned(),
                     from_ms: None,
                     to_ms: None,
                 }],

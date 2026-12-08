@@ -66,6 +66,15 @@ struct ContractChecks {
         let (relayed, sent) = (try json(later), try read(JSONValue.self, data(#""quota_spent""#)))
         precondition(relayed == sent)
         precondition((try? read(ErrorData.self, data("3"))) == nil)
+        // A topic is open where a server writes it, and closed in params.
+        precondition((try? read(ToServer.Topic.self, #""future""#)) == nil)
+        let topic = try read(FromServer.Topic.self, #""future""#)
+        precondition(topic == .unrecognized("future"))
+        let event = #"{"topic":"future","temp":72}"#
+        guard case .unrecognized(let kept) = try read(Event.self, event) else {
+            preconditionFailure("an event on an unknown topic is kept")
+        }
+        precondition(kept["temp"] == .integer(72) && kept["topic"] == .string("future"))
         // Stars are never left out: null takes them away, a number sets them.
         let rate = #"{"commandId":"command_\#(raw)","recordingId":"recording_\#(raw)""#
         for (rating, text) in [(nil, "null"), (4, "4")] as [(Int64?, String)] {

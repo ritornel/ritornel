@@ -151,7 +151,7 @@ fn render_zones(zones: &TimeZonePeriods) -> String {
                 "{:<12} {:<12} {}\n",
                 period.from_date.as_deref().unwrap_or("always"),
                 period.until_date.as_deref().unwrap_or("on"),
-                period.zone
+                period.zone_name
             )
         })
         .collect()
@@ -548,7 +548,7 @@ pub(crate) fn history(
         }
         Some(HistoryCommand::Zone(ZoneCommand::Add(add))) => {
             let period = TimeZonePeriod {
-                zone: add.zone.clone(),
+                zone_name: add.zone.clone(),
                 from_date: add.from.clone(),
                 until_date: add.until.clone(),
             };

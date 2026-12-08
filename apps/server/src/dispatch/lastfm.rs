@@ -928,7 +928,7 @@ mod tests {
 
     fn set_zone(core: &Core, session: &Session) {
         let mut zones = key(0x20);
-        zones["periods"] = json!([{ "zone": "Europe/Helsinki" }]);
+        zones["periods"] = json!([{ "zoneName": "Europe/Helsinki" }]);
         call(core, session, "history.setTimeZones", zones).unwrap();
     }
 

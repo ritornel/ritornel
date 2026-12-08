@@ -252,7 +252,7 @@ async fn writes_are_attributed(client: &Client, data_dir: &Path, by: &Who) {
         .call::<HistorySetTimeZones>(&SetTimeZonesParams {
             command_id: key().into(),
             periods: vec![TimeZonePeriod {
-                zone: "Europe/London".to_owned(),
+                zone_name: "Europe/London".to_owned(),
                 from_date: None,
                 until_date: None,
             }],
@@ -538,7 +538,7 @@ async fn zones_decided_on_a_revision_they_have_moved_past_are_refused_and_the_cu
             let params = SetTimeZonesParams {
                 command_id: idempotency_key.into(),
                 periods: vec![TimeZonePeriod {
-                    zone: zone.to_owned(),
+                    zone_name: zone.to_owned(),
                     from_date: None,
                     until_date: None,
                 }],
@@ -587,7 +587,7 @@ async fn zones_decided_on_a_revision_they_have_moved_past_are_refused_and_the_cu
 
         // One that names no revision replaces what is there.
         set(key(), "Asia/Tokyo", None).await.unwrap();
-        assert_eq!(read().await.periods[0].zone, "Asia/Tokyo");
+        assert_eq!(read().await.periods[0].zone_name, "Asia/Tokyo");
         drop(client);
         running.server.stop().await.unwrap();
     })

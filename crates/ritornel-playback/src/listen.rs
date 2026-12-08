@@ -586,7 +586,7 @@ mod tests {
             source_item: id,
             source_revision: 1,
             started_at_ms: 0,
-            zone: None,
+            zone_name: None,
             started_mono_ms: 0,
             boot: id,
             start_reason: ritornel_domain::history::StartReason::UserPick,

@@ -129,6 +129,11 @@ const EVENT_ENUMS: &[&str] = &["Event", "LinkPlayerEvent"];
 const RELAY_METHOD: &str = "link.event";
 const RELAYED_TOPICS: &[&str] = &["playback", "progress", "queue"];
 
+/// The params a client sends even as `null`, which clears what each sets:
+/// leaving one out must not. A server leaves out what it has not got, so no
+/// other field is both required and `null`.
+const CLEARED_BY_NULL: &[&str] = &["EditMetadataParams.value", "RatingSetParams.rating"];
+
 /// Why each of `exceptions` is not one its class admits at contract
 /// `version`.
 fn inadmissible(exceptions: &[Exception], version: u32) -> Vec<String> {
@@ -696,6 +701,193 @@ fn strict_params(document: &Value) -> Found {
     found
 }
 
+/// Each required field of `side` that may be `null`, as `Type.field`.
+fn required_and_null(document: &Value, side: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let definitions = document["$defs"][side]["$defs"].as_object();
+    for (owner, definition) in definitions.into_iter().flatten() {
+        each_schema(definition, &mut |schema| {
+            let required = schema["required"].as_array().into_iter().flatten();
+            for name in required.filter_map(Value::as_str) {
+                if typed_null(document, &schema["properties"][name], &mut BTreeSet::new()) {
+                    found.insert(format!("{owner}.{name}"));
+                }
+            }
+        });
+    }
+    found
+}
+
+/// Whether `schema` places no constraint on its JSON value (e.g. `{}` or `true`).
+fn unconstrained(schema: &Value) -> bool {
+    schema == &Value::Bool(true)
+        || schema.as_object().is_some_and(|map| {
+            map.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "description" | "title" | "$comment" | "examples"
+                )
+            })
+        })
+}
+
+/// Whether a schema node's own `type` keyword admits `"null"` (without
+/// descending into child unions).
+fn own_type_admits_null(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(kind)) => kind == "null",
+        Some(Value::Array(kinds)) => kinds.iter().any(|k| k.as_str() == Some("null")),
+        _ => true,
+    }
+}
+
+/// Whether `schema` accepts JSON `null` under JSON Schema combinator semantics
+/// (`allOf` requires every branch, `oneOf` requires exactly one, `anyOf` any).
+fn permits_null<'a>(document: &'a Value, schema: &'a Value, seen: &mut BTreeSet<&'a str>) -> bool {
+    if schema == &Value::Bool(false) {
+        return false;
+    }
+    if unconstrained(schema) {
+        return true;
+    }
+    if let Some(reference) = schema["$ref"].as_str() {
+        if !seen.insert(reference) {
+            return false;
+        }
+        let ok = document
+            .pointer(reference.trim_start_matches('#'))
+            .is_some_and(|target| permits_null(document, target, seen));
+        seen.remove(reference);
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(value) = schema.get("const")
+        && !value.is_null()
+    {
+        return false;
+    }
+    if let Some(values) = schema["enum"].as_array()
+        && !values.contains(&Value::Null)
+    {
+        return false;
+    }
+    if !own_type_admits_null(schema) {
+        return false;
+    }
+    if let Some(parts) = schema["allOf"].as_array()
+        && !parts.iter().all(|part| permits_null(document, part, seen))
+    {
+        return false;
+    }
+    if let Some(parts) = schema["anyOf"].as_array()
+        && !parts.iter().any(|part| permits_null(document, part, seen))
+    {
+        return false;
+    }
+    if let Some(parts) = schema["oneOf"].as_array()
+        && parts
+            .iter()
+            .filter(|part| permits_null(document, part, seen))
+            .count()
+            != 1
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether `schema` explicitly mentions `null` (via `type`, `const`, or `enum`),
+/// distinguishing typed nullables from unconstrained opaque JSON `{}`.
+fn mentions_null<'a>(document: &'a Value, schema: &'a Value, seen: &mut BTreeSet<&'a str>) -> bool {
+    if let Some(reference) = schema["$ref"].as_str()
+        && seen.insert(reference)
+    {
+        let ok = document
+            .pointer(reference.trim_start_matches('#'))
+            .is_some_and(|target| mentions_null(document, target, seen));
+        seen.remove(reference);
+        if ok {
+            return true;
+        }
+    }
+    let direct = schema.get("const") == Some(&Value::Null)
+        || schema["enum"]
+            .as_array()
+            .is_some_and(|values| values.contains(&Value::Null))
+        || kinds(schema).contains("null");
+    direct
+        || ["anyOf", "oneOf", "allOf"].iter().any(|key| {
+            schema[*key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| mentions_null(document, part, seen))
+        })
+}
+
+/// Whether `schema` names `null` as one of its admitted values, through
+/// references, unions and intersections. A schema that constrains nothing, as
+/// an opaque payload's `{}` does, takes `null` as any JSON and is no nullable
+/// field.
+fn typed_null<'a>(document: &'a Value, schema: &'a Value, seen: &mut BTreeSet<&'a str>) -> bool {
+    !unconstrained(schema)
+        && mentions_null(document, schema, seen)
+        && permits_null(document, schema, seen)
+}
+
+#[test]
+fn only_a_param_null_clears_is_both_required_and_null() {
+    let document = document(false);
+    let listed: BTreeSet<_> = CLEARED_BY_NULL.iter().map(ToString::to_string).collect();
+    assert_eq!(required_and_null(&document, TO_SERVER), listed);
+    assert_eq!(required_and_null(&document, FROM_SERVER), BTreeSet::new());
+}
+
+#[test]
+fn required_and_null_rule_follows_references_and_unions_but_not_opaque_json() {
+    let refer = |name: &str| json!({ "$ref": format!("#/$defs/{FROM_SERVER}/$defs/{name}") });
+    let properties = json!({
+        "referred": refer("Maybe"),
+        "nested": { "anyOf": [{ "type": "string" }, { "anyOf": [{ "type": "null" }] }] },
+        "within": { "allOf": [{ "oneOf": [{ "const": null }] }] },
+        "narrowed": { "allOf": [{ "type": ["string", "null"] }, { "type": "string" }] },
+        "outerType": { "type": "string", "oneOf": [{ "type": "null" }] },
+        "refSibling": { "$ref": format!("#/$defs/{FROM_SERVER}/$defs/Maybe"), "type": "string" },
+        "refSiblingNull": { "$ref": format!("#/$defs/{FROM_SERVER}/$defs/Any"), "type": "null" },
+        "bothNull": { "oneOf": [{ "type": "null" }, { "type": ["string", "null"] }] },
+        "listed": { "enum": ["a", null] },
+        "looped": refer("Loop"),
+        "payload": {},
+        "anything": true,
+        "plain": { "type": "string" },
+        "omitted": { "type": ["string", "null"] },
+    });
+    let required: Vec<_> = properties
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| *k != "omitted")
+        .collect();
+    let document = json!({ "$defs": { FROM_SERVER: { "$defs": {
+        "Any": {},
+        "Maybe": { "type": ["string", "null"] },
+        "Loop": { "anyOf": [refer("Loop"), { "type": "string" }] },
+        "Row": { "properties": properties, "required": required },
+    } } } });
+    let found = [
+        "Row.listed",
+        "Row.nested",
+        "Row.refSiblingNull",
+        "Row.referred",
+        "Row.within",
+    ];
+    assert_eq!(
+        required_and_null(&document, FROM_SERVER),
+        found.map(String::from).into()
+    );
+}
+
 #[test]
 fn every_instant_duration_date_and_size_says_its_unit() {
     units(&document(false)).holds("a time or size without its unit", UNIT_EXCEPTIONS);
@@ -722,7 +914,7 @@ fn every_calls_params_refuse_unknown_fields() {
 #[test]
 fn every_enums_class_is_what_its_rust_reader_does() {
     // A new enum is listed here, and an open one reads what it does not know.
-    let rust = readers![
+    let mut rust = readers![
         ActorKind,
         AlbumLocateTarget,
         AlbumRef,
@@ -847,6 +1039,10 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         WatchState,
         WatchedKind
     ];
+    // Params refuse a topic the server does not know.
+    let unknown = json!({ "topics": [UNKNOWN] });
+    assert!(serde_json::from_value::<TopicsParams>(unknown).is_err());
+    rust.insert(("Topic".into(), "closed"));
     let document = document(false);
     let read_open = open_in_to_server(&document);
     assert!(read_open.is_empty(), "open in toServer: {read_open:?}");

@@ -91,7 +91,7 @@ pub struct PlayedCapture {
     pub continues_observation_id: Option<ObservationId>,
     /// The zone the playing server was in at its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zone: Option<String>,
+    pub zone_name: Option<String>,
 }
 
 /// One play.
@@ -107,7 +107,7 @@ pub struct Play {
     /// for a stream or a player's log. Left out for a play with no date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub played_at_ms: Option<i64>,
-    /// Its local date, as `YYYY-MM-DD`, in `zone`.
+    /// Its local date, as `YYYY-MM-DD`, in `zoneName`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_date: Option<String>,
     /// Its local hour.
@@ -115,7 +115,7 @@ pub struct Play {
     pub local_hour: Option<u32>,
     /// The zone its local date is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zone: Option<String>,
+    pub zone_name: Option<String>,
     /// That zone's offset from UTC then, in minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub utc_offset_minutes: Option<i32>,

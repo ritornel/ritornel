@@ -101,6 +101,20 @@ export function canFeature(descriptor: Descriptor, capability: Capability): bool
   );
 }
 
+/**
+ * Whether a server-sent `EventFrame["params"]` is on a topic this client knows,
+ * narrowing it to `Event`. Checks the topic at the validated frame boundary
+ * rather than validating every payload field at runtime.
+ */
+export function knownEvent(params: EventFrame["params"]): params is Event {
+  return (
+    typeof params === "object" &&
+    params !== null &&
+    typeof params.topic === "string" &&
+    (TOPICS as readonly string[]).includes(params.topic)
+  );
+}
+
 /** Applies a `servers` event for this server, returning an updated descriptor. */
 export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): Descriptor {
   if (event.server.serverId !== descriptor.serverId || event.server.revision < descriptor.revision) {

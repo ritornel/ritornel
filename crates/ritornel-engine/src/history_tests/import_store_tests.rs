@@ -622,14 +622,14 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
             .unwrap()
     };
     let home = ZonePeriodRow {
-        zone: "America/New_York".to_owned(),
+        zone_name: "America/New_York".to_owned(),
         from_ms: None,
         to_ms: None,
     };
     assert_eq!(set(vec![home.clone()]), "1");
     assert_eq!(date(), "20090630");
     let trip = ZonePeriodRow {
-        zone: "Europe/Helsinki".to_owned(),
+        zone_name: "Europe/Helsinki".to_owned(),
         from_ms: crate::start_of_day_ms(20_090_601, "Europe/Helsinki"),
         to_ms: crate::start_of_day_ms(20_090_801, "Europe/Helsinki"),
     };
@@ -667,7 +667,7 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
         listener,
         None,
         vec![ZonePeriodRow {
-            zone: "Mars/Olympus".to_owned(),
+            zone_name: "Mars/Olympus".to_owned(),
             ..trip
         }],
         |_| String::new(),
@@ -703,7 +703,7 @@ fn time_zones_tell_plays_alone() {
     let listener = rig.library.history().default_listener().unwrap().unwrap();
     let told = crate::testing::told(&rig.library);
     let home = ZonePeriodRow {
-        zone: "America/New_York".to_owned(),
+        zone_name: "America/New_York".to_owned(),
         from_ms: None,
         to_ms: None,
     };

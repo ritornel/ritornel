@@ -1279,7 +1279,7 @@ impl Player {
             source_item: copy.source_item,
             source_revision: copy.revision_no,
             started_at_ms: 0,
-            zone: self.setup.timekeeper.zone(),
+            zone_name: self.setup.timekeeper.zone(),
             started_mono_ms: 0,
             boot: crate::timekeeping::clock_boot(&*self.setup.timekeeper, self.setup.run),
             start_reason: reason,

@@ -584,7 +584,8 @@ async fn write_notifies_library_subscribers_with_catalog_revision(via: Via) {
             | Event::Progress(_)
             | Event::Players
             | Event::Devices(_)
-            | Event::Queue(_) => {}
+            | Event::Queue(_)
+            | Event::Unrecognized => {}
         }
     }
     assert_eq!(library.len(), 1);

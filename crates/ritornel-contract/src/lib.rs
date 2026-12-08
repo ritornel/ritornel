@@ -185,8 +185,9 @@ pub use server::{
     WatchStatus, WatchedFolder, WatchedKind, WatchingParams, WatchingSet, descriptor_proof,
 };
 pub use settings::{
-    LibrarySettings, LibrarySettingsSet, ListenNetwork, ListenOn, LogLevel, ServerSettings,
-    ServerSettingsSet, SetBy, SetLibrarySettingsParams, SetServerSettingsParams, Setting,
+    LibrarySettings, LibrarySettingsSet, ListenNetwork, ListenOn, LogLevel, OptionalSetting,
+    ServerSettings, ServerSettingsSet, SetBy, SetLibrarySettingsParams, SetServerSettingsParams,
+    Setting,
 };
 pub use sync_device::*;
 pub use ticket::{SocketTicket, TICKET_PARAM};
