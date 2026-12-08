@@ -247,6 +247,7 @@ CREATE TABLE observation_outbox (
   next_attempt_at_ms       INTEGER,
   last_error               TEXT,
   queued_at_ms             INTEGER,
+  CHECK (context_uuid IS NULL OR context_kind IN ('album', 'artist')),
   CHECK ((ended_at_ms IS NULL) = (end_reason IS NULL)),
   CHECK ((ended_at_ms IS NULL) = (end_position_ms IS NULL)),
   CHECK (ended_at_ms IS NOT NULL OR ended_mono_ms IS NULL),
@@ -276,6 +277,7 @@ CREATE TABLE queue_entry (
   added_by_session_id INTEGER REFERENCES session(id),
   failed_reason       TEXT,
   added_at_ms         INTEGER NOT NULL,
+  CHECK (context_uuid IS NULL OR context_kind IN ('album', 'artist')),
   UNIQUE (player_uuid, public_uuid),
   UNIQUE (player_uuid, id)
 ) STRICT;

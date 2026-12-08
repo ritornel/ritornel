@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  fb0ce2bd2b39404de5a7f233220908de3f60dbdf20c98dbc347cec6e5b1459ab
+--   0001_initial  53e3c3c9ff63344087fbf7b005326110661c290d26aac6bd5fb82335f4b2a96b
 
 CREATE TABLE schema_migration (
   version       INTEGER PRIMARY KEY,
@@ -238,6 +238,7 @@ CREATE TABLE observation_outbox (
   next_attempt_at_ms       INTEGER,
   last_error               TEXT,
   queued_at_ms             INTEGER,
+  CHECK (context_uuid IS NULL OR context_kind IN ('album', 'artist')),
   CHECK ((ended_at_ms IS NULL) = (end_reason IS NULL)),
   CHECK ((ended_at_ms IS NULL) = (end_position_ms IS NULL)),
   CHECK (ended_at_ms IS NOT NULL OR ended_mono_ms IS NULL),
@@ -266,6 +267,7 @@ CREATE TABLE queue_entry (
   added_by_session_id INTEGER REFERENCES session(id),
   failed_reason       TEXT,
   added_at_ms         INTEGER NOT NULL,
+  CHECK (context_uuid IS NULL OR context_kind IN ('album', 'artist')),
   UNIQUE (player_uuid, public_uuid),
   UNIQUE (player_uuid, id)
 ) STRICT;
