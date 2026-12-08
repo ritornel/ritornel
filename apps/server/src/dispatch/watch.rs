@@ -338,8 +338,8 @@ impl Core {
             id: params.command_id.into(),
             fingerprint: super::fingerprint::<SourcesSetWatching>(params)?,
         };
-        // The answer carries the status, and reading it can fail: it is
-        // read first, so a toggle it would refuse has not taken effect.
+        // The answer carries the folders, and reading them can fail: they
+        // are read first, so a toggle that would be refused has not been kept.
         let before = self.watch_status(stores)?;
         let changed = stores
             .server()
@@ -353,20 +353,17 @@ impl Core {
         if changed.now {
             self.watching_set(params.on);
         }
+        // Once kept, the toggle is answered with the setting as stored, which
+        // a newer command may have changed since this one.
+        let off = self.watch_off_in(stores);
         Ok(WatchingSet {
             receipt: Receipt::done(params.command_id, None),
-            watch: self.watch_status(stores).unwrap_or_else(|_| {
-                // Once kept, the toggle is answered: the woken thread may show
-                // a folder whose last run cannot be read, so the folders read
-                // before stand in.
-                let off = self.watch_off_in(stores);
-                WatchStatus {
-                    on: off.is_none(),
-                    enabled: stores.server().watching().unwrap_or(params.on),
-                    off,
-                    ..before
-                }
-            }),
+            watch: WatchStatus {
+                on: off.is_none(),
+                enabled: stores.server().watching().unwrap_or(params.on),
+                off,
+                folders: before.folders,
+            },
         })
     }
 }
