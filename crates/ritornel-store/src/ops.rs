@@ -840,8 +840,9 @@ impl LibraryStore {
     }
 
     /// Reads one page of a browsable `library.db` table or view, ordered by its
-    /// primary key (or by every column when it has none), redacting the
-    /// receipts that can name a host path when `!show_paths`.
+    /// primary key (or by every column when it has none). When `!show_paths`, it
+    /// hides `request_fingerprint` on every receipt and redacts `result_json` on
+    /// the receipts that can name a host path.
     pub fn ops_table(
         &self,
         params: &OpsTableParams,
