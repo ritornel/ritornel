@@ -1,5 +1,5 @@
-//! Contract tests of the socket ticket: how the desktop's page opens the
-//! socket, and why no other page can. A real server inside the test
+//! Contract tests of the socket ticket: how a client opens the socket with
+//! one, and why no page can. A real server inside the test
 //! process, on a data directory of its own and a port the system picks,
 //! as in `contract.rs`. See "Query-string credentials and origin checks"
 //! in docs/internals/contract.md.
@@ -33,9 +33,6 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::support::{Running, Scratch, WAIT, bounded, pipe_lines, terminate, token_in};
-
-/// The `Origin` the desktop's page presents.
-const DESKTOP: &str = "tauri://localhost";
 
 async fn start() -> Running {
     Running::start("ritornel-server-ticket-").await
@@ -204,7 +201,7 @@ async fn a_ticket_opens_one_socket_of_the_kind_the_credential_holds() {
         );
         drop(socket);
         assert_eq!(
-            with_ticket(endpoint, issued.ticket.expose(), Some(DESKTOP))
+            with_ticket(endpoint, issued.ticket.expose(), None)
                 .await
                 .err(),
             Some(401)
@@ -214,12 +211,12 @@ async fn a_ticket_opens_one_socket_of_the_kind_the_credential_holds() {
 }
 
 #[tokio::test]
-async fn the_desktops_page_opens_the_socket_with_a_ticket_and_gets_events() {
+async fn ticket_socket_gets_events() {
     bounded(async {
         let running = start().await;
         let ticket = running.ticket().await;
 
-        let mut socket = with_ticket(running.endpoint(), &ticket, Some(DESKTOP))
+        let mut socket = with_ticket(running.endpoint(), &ticket, None)
             .await
             .unwrap();
         let descriptor = call(&mut socket, 1, "server.hello", hello()).await;
@@ -246,26 +243,20 @@ async fn the_desktops_page_opens_the_socket_with_a_ticket_and_gets_events() {
 }
 
 #[tokio::test]
-async fn a_ticket_from_any_other_origin_is_refused_and_is_spent() {
+async fn ticket_with_any_origin_is_refused_and_spent() {
     bounded(async {
         let running = start().await;
         let endpoint = running.endpoint();
         let own = format!("http://{endpoint}");
         // A page on the web, pages on this machine, a page with no origin
-        // to name, and near misses of the desktop's.
+        // to name, and a webview's origin, which no longer stands apart.
         for origin in [
             "https://example.com",
             own.as_str(),
             "http://127.0.0.1:4747",
             "http://localhost",
             "null",
-            "http://tauri.localhost",
-            "https://tauri.localhost",
-            "tauri://localhost.example.com",
-            "tauri://localhost:80",
-            "tauri://localhost/",
-            "TAURI://LOCALHOST",
-            "tauri://localhos",
+            "tauri://localhost",
         ] {
             let ticket = running.ticket().await;
             assert_eq!(
@@ -274,48 +265,36 @@ async fn a_ticket_from_any_other_origin_is_refused_and_is_spent() {
                 "{origin}"
             );
             // A ticket that reached a stranger opens nothing afterwards,
-            // from anywhere.
+            // not even for a program.
             assert_eq!(
-                with_ticket(endpoint, &ticket, Some(DESKTOP)).await.err(),
+                with_ticket(endpoint, &ticket, None).await.err(),
                 Some(401),
                 "{origin}"
             );
         }
+        // With no origin, a ticket still opens the socket.
+        let ticket = running.ticket().await;
+        with_ticket(endpoint, &ticket, None).await.unwrap();
     })
     .await;
 }
 
 #[tokio::test]
-async fn the_desktops_origin_opens_nothing_without_a_ticket() {
+async fn header_is_tried_before_ticket() {
     bounded(async {
         let running = start().await;
         let endpoint = running.endpoint();
-        let origin = [("origin", DESKTOP)];
-
-        // Every Tauri app has this origin, so it is not a credential.
-        assert_eq!(upgrade(endpoint, "", &origin).await.err(), Some(401));
-        // A page cannot send the header, so a request with the origin and
-        // the header is not the page's, and is refused though the
-        // credential is right.
         let authorization = format!("Bearer {}", running.token());
-        assert_eq!(
-            upgrade(
-                endpoint,
-                "",
-                &[("origin", DESKTOP), ("authorization", &authorization)]
-            )
-            .await
-            .err(),
-            Some(403)
-        );
-        // And it is the ticket that lets the page in: with the header as
-        // well, the header is what was presented.
         let ticket = running.ticket().await;
+        // Refused for its origin, with the header as what was presented.
         assert_eq!(
             upgrade(
                 endpoint,
                 &format!("?{TICKET_PARAM}={ticket}"),
-                &[("origin", DESKTOP), ("authorization", &authorization)]
+                &[
+                    ("origin", "https://example.com"),
+                    ("authorization", &authorization)
+                ]
             )
             .await
             .err(),
@@ -323,7 +302,7 @@ async fn the_desktops_origin_opens_nothing_without_a_ticket() {
         );
         // The header was accepted first, so the ticket was never tried,
         // and still works.
-        with_ticket(endpoint, &ticket, Some(DESKTOP)).await.unwrap();
+        with_ticket(endpoint, &ticket, None).await.unwrap();
     })
     .await;
 }
@@ -344,14 +323,12 @@ async fn an_expired_ticket_is_refused() {
             .unwrap();
         assert_eq!(issued.expires_in_ms, 0);
 
-        for origin in [None, Some(DESKTOP)] {
-            assert_eq!(
-                with_ticket(endpoint, issued.ticket.expose(), origin)
-                    .await
-                    .err(),
-                Some(401)
-            );
-        }
+        assert_eq!(
+            with_ticket(endpoint, issued.ticket.expose(), None)
+                .await
+                .err(),
+            Some(401)
+        );
         // The credential still opens the socket: only tickets ran out.
         let authorization = format!("Bearer {}", running.token());
         upgrade(endpoint, "", &[("authorization", &authorization)])
@@ -386,14 +363,12 @@ async fn a_made_up_ticket_is_refused_and_the_credential_is_not_a_ticket() {
             if made_up == real {
                 continue;
             }
-            for origin in [None, Some(DESKTOP)] {
-                assert_eq!(
-                    with_ticket(endpoint, &made_up, origin).await.err(),
-                    Some(401),
-                    "a ticket of {} characters",
-                    made_up.len()
-                );
-            }
+            assert_eq!(
+                with_ticket(endpoint, &made_up, None).await.err(),
+                Some(401),
+                "a ticket of {} characters",
+                made_up.len()
+            );
         }
         // Other ways of writing a query string that are not a ticket.
         for query in [
@@ -459,7 +434,7 @@ async fn a_ticket_opens_the_socket_and_no_other_route() {
             assert!(!answer.allows_a_page(), "{method} {path}");
         }
         // It was not tried on any of them, so it is not spent.
-        with_ticket(endpoint, &ticket, Some(DESKTOP)).await.unwrap();
+        with_ticket(endpoint, &ticket, None).await.unwrap();
 
         // On the socket's route it is tried, and so spent, even by a
         // request that is not an upgrade and opens nothing.
@@ -472,10 +447,7 @@ async fn a_ticket_opens_the_socket_and_no_other_route() {
         )
         .await;
         assert!((400..500).contains(&plain.status), "{}", plain.status);
-        assert_eq!(
-            with_ticket(endpoint, &ticket, Some(DESKTOP)).await.err(),
-            Some(401)
-        );
+        assert_eq!(with_ticket(endpoint, &ticket, None).await.err(), Some(401));
     })
     .await;
 }
@@ -504,7 +476,7 @@ async fn a_ticket_is_made_only_for_the_credential_in_a_header() {
         );
         assert!(!made.allows_a_page());
         let issued: SocketTicket = serde_json::from_str(&made.body).unwrap();
-        with_ticket(endpoint, issued.ticket.expose(), Some(DESKTOP))
+        with_ticket(endpoint, issued.ticket.expose(), None)
             .await
             .unwrap();
 
@@ -554,7 +526,7 @@ async fn a_page_cannot_ask_for_a_ticket() {
         let endpoint = running.endpoint();
         let authorization = format!("Bearer {}", running.token());
 
-        for origin in [DESKTOP, "https://example.com", "http://localhost", "null"] {
+        for origin in ["https://example.com", "http://localhost", "null"] {
             // What a browser sends first for a request with an
             // `Authorization` header. It carries no credential, and it is
             // answered like any other request without one: with nothing
@@ -676,11 +648,11 @@ async fn neither_a_ticket_nor_the_credential_is_in_anything_the_server_writes() 
         let endpoint = found.endpoint;
         let token = token_in(&data_dir);
 
-        // Every way a ticket passes through the server: used by the page,
+        // Every way a ticket passes through the server: used by a program,
         // used a second time, presented by a stranger, expired by being
         // spent, and one that is never used at all.
         let used = found.ticket().await.unwrap().ticket.into_inner();
-        let mut socket = with_ticket(endpoint, &used, Some(DESKTOP)).await.unwrap();
+        let mut socket = with_ticket(endpoint, &used, None).await.unwrap();
         call(&mut socket, 1, "server.hello", hello()).await;
         call(&mut socket, 2, "server.status", json!({})).await;
         assert_eq!(with_ticket(endpoint, &used, None).await.err(), Some(401));

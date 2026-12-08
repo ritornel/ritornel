@@ -202,8 +202,7 @@ impl LocalServer {
     }
 
     /// Trades the local credential for a ticket that opens one socket,
-    /// for something that cannot send the credential itself: the desktop's
-    /// shell asks for one each time its page connects.
+    /// for a client that cannot send the credential on its upgrade.
     ///
     /// The credential is sent only once the connection is known to be to
     /// the server, exactly as in [`connect`](Self::connect).

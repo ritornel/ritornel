@@ -73,25 +73,13 @@ impl<S: Send + Sync> FromRequestParts<S> for Transport {
     }
 }
 
-/// Where a request carried what let it in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Presented {
-    /// The credential, in an `Authorization` header.
-    Header,
-    /// A ticket, in the query string of the socket's route.
-    Ticket,
-    /// A media token, in the query string of a media route.
-    MediaToken,
-}
-
-/// Verified caller and presentation mechanism produced exclusively by
+/// Verified caller (and linked peer, if any) produced exclusively by
 /// [`enforce`]. Extracting this in a route handler guarantees the request
 /// cleared the shared credential-transport gate.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Authenticated {
     caller: Caller,
     peer: Option<Peer>,
-    presented: Presented,
 }
 
 impl Authenticated {
@@ -105,10 +93,6 @@ impl Authenticated {
 
     pub(super) const fn peer(&self) -> Option<Peer> {
         self.peer
-    }
-
-    pub(super) const fn presented(&self) -> Presented {
-        self.presented
     }
 }
 
@@ -257,21 +241,13 @@ pub(super) async fn enforce(
             // Defense in depth: exposed plain-HTTP link tokens are already
             // revoked and refused above.
             .filter(|(_, peer)| peer.is_none() || transport.is_tls())
-            .map(|(caller, peer)| Authenticated {
-                caller,
-                peer,
-                presented: Presented::Header,
-            })
+            .map(|(caller, peer)| Authenticated { caller, peer })
             .or_else(|| {
                 (access == RouteAccess::WebSocket)
                     .then(|| query_param(&request, TICKET_PARAM))
                     .flatten()
                     .and_then(|ticket| tickets.redeem(ticket))
-                    .map(|caller| Authenticated {
-                        caller,
-                        peer: None,
-                        presented: Presented::Ticket,
-                    })
+                    .map(|caller| Authenticated { caller, peer: None })
             })
     } else {
         None
@@ -290,7 +266,6 @@ pub(super) async fn enforce(
                     ),
                 },
                 peer: None,
-                presented: Presented::MediaToken,
             })
     });
 

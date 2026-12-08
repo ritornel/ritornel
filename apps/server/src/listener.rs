@@ -32,12 +32,11 @@
 //! `Authorization: Bearer` header, which a native client can send and a
 //! page opening a socket cannot.
 //!
-//! The desktop's page therefore opens the socket with a ticket in the
-//! query string, which its shell got for it by presenting the credential
-//! (`ticket`). That is the only thing a page is let do here. The socket
-//! takes one origin, the desktop page's, and only with a ticket; the
-//! ticket route takes no origin at all; and no route answers a preflight,
-//! so a page in a browser can neither get a ticket nor use one.
+//! A client that would rather keep the credential out of the upgrade opens
+//! the socket with a ticket in the query string, got by presenting the
+//! credential (`ticket`). Neither the socket nor the ticket route takes a
+//! request that names an origin, and no route answers a preflight, so a
+//! page in a browser can neither get a ticket nor open the socket.
 //!
 //! The socket is a thin codec. A text message in is one frame for the
 //! dispatcher, and each frame queued on the session goes out as one text
@@ -49,8 +48,8 @@ mod auth_tests;
 mod cache;
 mod writes;
 
+use auth::Authenticated;
 pub(crate) use auth::Transport;
-use auth::{Authenticated, Presented};
 pub(crate) use writes::RendererAudio;
 use writes::WritePolicy;
 
@@ -95,12 +94,6 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// The most a connection may send as the head of a request. The requests
 /// of this contract are a line, a credential and a few headers.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
-
-/// The legacy webview `Origin` allowed on `/v1/ws` when paired with a
-/// ticket. Keeping this narrow allowlist blocks browser pages while still
-/// requiring a one-time ticket ("Query-string credentials and origin
-/// checks" in docs/internals/contract.md). Native clients send no `Origin`.
-const DESKTOP_ORIGIN: &str = "tauri://localhost";
 
 /// The shortest and the longest nonce the descriptor signs, in bytes.
 const MIN_NONCE_BYTES: usize = 16;
@@ -558,9 +551,9 @@ async fn ticket(
             .into_response();
     }
     // A program asks for a ticket, and a program names no origin. A page
-    // does, and no page is given one: its shell asks for it. A browser
-    // would not get this far in any case, since a request with an
-    // `Authorization` header is preflighted and no preflight is answered.
+    // does, and no page is given one. A browser would not get this far in
+    // any case, since a request with an `Authorization` header is
+    // preflighted and no preflight is answered.
     if headers.contains_key(header::ORIGIN) {
         return (StatusCode::FORBIDDEN, "a page may not ask for a ticket\n").into_response();
     }
@@ -870,27 +863,19 @@ async fn cover(core: Arc<Core>, art: Id, size: u32) -> Response {
     }
 }
 
-/// Whether a request that names these origins may open the socket.
+/// Opens the socket for a native client.
 ///
-/// A browser names the page that opened the socket, and a native client
-/// names nothing. The one page the server knows is the desktop's, and it is
-/// known only when it comes with a ticket: a page cannot send the header,
-/// so a request that has both an origin and the header is not the
-/// desktop's page.
-fn origin_may_open_a_socket(headers: &HeaderMap, presented: Presented) -> bool {
-    let mut origins = headers.get_all(header::ORIGIN).iter().peekable();
-    origins.peek().is_none()
-        || (presented == Presented::Ticket
-            && origins.all(|origin| origin.as_bytes() == DESKTOP_ORIGIN.as_bytes()))
-}
-
+/// A browser names the page that opened the socket in `Origin`, and a
+/// native client names nothing, so any upgrade carrying an `Origin` is
+/// refused ("Query-string credentials and origin checks" in
+/// docs/internals/contract.md).
 async fn socket(
     State(core): State<Arc<Core>>,
     auth: Authenticated,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if !origin_may_open_a_socket(&headers, auth.presented()) {
+    if headers.contains_key(header::ORIGIN) {
         return (StatusCode::FORBIDDEN, "this origin may not open a socket\n").into_response();
     }
     // Refused here, before the upgrade, so the client is told why. A

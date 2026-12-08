@@ -3,9 +3,9 @@
 //! docs/internals/contract.md, and "Local credentials, sessions, and tokens"
 //! in docs/internals/linking.md.
 //!
-//! A page cannot set a header on a WebSocket upgrade, so the desktop's page
-//! cannot present the credential as a native client does. A program that
-//! holds the credential trades it for a ticket, with `POST`
+//! A client that cannot set a header on its WebSocket upgrade cannot
+//! present the credential as a native client does. A program that holds
+//! the credential trades it for a ticket, with `POST`
 //! [`route::TICKET`](crate::route::TICKET) and the credential in an
 //! `Authorization` header, and the socket is then opened with the ticket in
 //! the query string:
