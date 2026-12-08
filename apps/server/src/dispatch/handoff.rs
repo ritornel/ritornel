@@ -17,7 +17,7 @@ use tokio::sync::Notify;
 
 use super::{
     Core, fingerprint, lock,
-    playback::{no_player, refused},
+    playback::{no_player, refused, settled},
 };
 
 const STEP_WAIT: Duration = Duration::from_secs(3);
@@ -237,7 +237,16 @@ impl Core {
         }
         self.with_player(held, &handles, &slot, |player, server, _| {
             let mut events = Vec::new();
-            let result = player.handoff(p, server, &mut events).map_err(refused);
+            // Answered as a result, so it is settled here, as a failed call is.
+            let result = settled(player, |player| player.handoff(p, server, &mut events));
+            let result = result.map_err(|(error, said)| {
+                for event in said {
+                    if !events.contains(&event) {
+                        events.push(event);
+                    }
+                }
+                refused(error)
+            });
             Ok((result, events))
         })?
     }

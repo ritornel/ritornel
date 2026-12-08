@@ -3906,6 +3906,74 @@ fn a_song_none_of_which_is_heard_is_marked_at_once_in_the_live_queue() {
     assert_eq!(rig.queue()[0].2.as_deref(), Some("unreadable"));
 }
 
+impl Rig {
+    /// Settles the player after a call that failed, as the server does:
+    /// whether that said the state changed.
+    fn settle(&mut self) -> bool {
+        let mut events = Vec::new();
+        self.player.settle(false, &mut events);
+        events.contains(&super::PlayerEvent::State)
+    }
+
+    /// Plays `tracks` with every mark of an entry as failed refused, and
+    /// ticks once `ms` in: what that tick said.
+    fn fail_unmarked(&mut self, tracks: &[usize], ms: u64) -> Vec<super::PlayerEvent> {
+        self.break_writes("BEFORE UPDATE OF failed_reason ON queue_entry");
+        self.play_tracks(tracks);
+        self.fake.advance(ms);
+        self.player.tick(&self.server, Some(&self.library)).unwrap()
+    }
+
+    fn failed(events: &[super::PlayerEvent]) -> usize {
+        let failed = |event: &&_| matches!(event, super::PlayerEvent::Failed { .. });
+        events.iter().filter(failed).count()
+    }
+}
+
+#[test]
+fn unmarkable_failed_song_pauses_instead_of_buffering() {
+    let mut rig = Rig::new();
+    rig.fake.cut(file(0), 0);
+    // The song fails unheard and cannot be marked: the player pauses on
+    // it rather than waiting on a fetch that never comes, and says so.
+    let events = rig.fail_unmarked(&[0, 1], 10);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 0)
+    );
+    assert!(events.contains(&super::PlayerEvent::State));
+    assert_eq!(Rig::failed(&events), 1);
+
+    // Play tries it again, marks it, and moves on to the next.
+    rig.heal();
+    rig.resume();
+    rig.pass(1_000);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Playing, 1)
+    );
+    assert_eq!(rig.queue()[0].2.as_deref(), Some("unreadable"));
+}
+
+#[test]
+fn unmarkable_next_song_pauses_keeping_closed_listen() {
+    let mut rig = Rig::new();
+    rig.fake.cut(file(0), 5_000);
+    rig.fake.broken(file(1), "unreadable");
+    // The first is heard before it fails, and the next cannot open nor be
+    // marked: the listen closed is still said, as both failures are.
+    let events = rig.fail_unmarked(&[0, 1, 2], 6_000);
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 1)
+    );
+    assert!(events.contains(&super::PlayerEvent::ListenClosed));
+    assert_eq!(Rig::failed(&events), 2);
+}
+
 #[test]
 fn an_output_that_stops_answering_after_running_on_into_the_next_song_waits_in_that_song() {
     let mut rig = Rig::new();
@@ -5490,12 +5558,15 @@ struct FailSecondTrack<'a> {
     inner: &'a crate::LibraryStore,
     fail_appearance: Id,
     fail: std::sync::atomic::AtomicBool,
+    refused: std::sync::atomic::AtomicUsize,
 }
 
 impl super::Catalog for FailSecondTrack<'_> {
     fn track(&self, appearance: Id) -> Result<Option<super::TrackDisplay>, crate::Error> {
         if appearance == self.fail_appearance && self.fail.load(std::sync::atomic::Ordering::SeqCst)
         {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err(crate::Error::Playback(
                 "transient lookahead error".to_owned(),
             ));
@@ -5526,7 +5597,7 @@ impl super::Catalog for FailSecondTrack<'_> {
 }
 
 #[test]
-fn prepare_next_error_during_start_still_plays_commits_and_prepares_on_next_tick() {
+fn prepare_next_error_during_start_still_plays_and_commits() {
     let mut rig = Rig::new();
     let req = rig.request("playback.play");
     let what = super::PlayTracks {
@@ -5542,6 +5613,7 @@ fn prepare_next_error_during_start_still_plays_commits_and_prepares_on_next_tick
             inner: &rig.library,
             fail_appearance: rig.tracks[1],
             fail: std::sync::atomic::AtomicBool::new(true),
+            refused: std::sync::atomic::AtomicUsize::new(0),
         };
         rig.player
             .play(req, what, &rig.server, Some(&catalog))
@@ -5555,6 +5627,267 @@ fn prepare_next_error_during_start_still_plays_commits_and_prepares_on_next_tick
     assert!(rig.player.state().position_ms > 0);
     rig.tick();
     assert_eq!(rig.player.status(), Status::Playing);
+}
+
+#[test]
+fn unpreparable_next_song_is_tried_once_per_following_entry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let mut rig = Rig::new();
+    let [play, one, off] =
+        ["playback.play", "playback.set", "playback.set"].map(|m| rig.request(m));
+    let catalog = FailSecondTrack {
+        inner: &rig.library,
+        fail_appearance: rig.tracks[1],
+        fail: AtomicBool::new(true),
+        refused: AtomicUsize::new(0),
+    };
+    let what = super::PlayTracks {
+        tracks: vec![rig.tracks[0], rig.tracks[1]],
+        start: Some(0),
+        context: (ContextKind::Manual, None),
+        actor: None,
+        shuffle: None,
+        known: true,
+    };
+    rig.player
+        .play(play, what, &rig.server, Some(&catalog))
+        .unwrap();
+    let (server, fake) = (&rig.server, &rig.fake);
+    let ticks = |player: &mut Player| {
+        for _ in 0..5 {
+            fake.advance(1_000);
+            player.tick(server, Some(&catalog)).unwrap();
+        }
+        catalog.refused.load(Ordering::SeqCst)
+    };
+    assert_eq!(ticks(&mut rig.player), 1);
+
+    // Another entry follows, then the one that failed again: it is tried
+    // anew, once.
+    let repeat = |repeat| super::Settings {
+        repeat: Some(repeat),
+        ..super::Settings::default()
+    };
+    rig.player
+        .set(one, repeat(super::Repeat::One), server)
+        .unwrap();
+    assert_eq!(ticks(&mut rig.player), 1);
+    rig.player
+        .set(off, repeat(super::Repeat::Off), server)
+        .unwrap();
+    assert_eq!(ticks(&mut rig.player), 2);
+}
+
+#[test]
+fn unreadable_next_track_info_pauses_showing_none() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let mut rig = Rig::new();
+    rig.play_tracks(&[0, 1]);
+    rig.pass(239_000);
+    let catalog = FailSecondTrack {
+        inner: &rig.library,
+        fail_appearance: rig.tracks[1],
+        fail: AtomicBool::new(true),
+        refused: AtomicUsize::new(0),
+    };
+    // The first ends, and what the second is cannot be read: the player
+    // pauses on the second, showing nothing of the first.
+    let mut paused = None;
+    for _ in 0..3 {
+        rig.fake.advance(1_000);
+        let events = rig.player.tick(&rig.server, Some(&catalog)).unwrap();
+        if events.contains(&super::PlayerEvent::State) && paused.is_none() {
+            paused = Some(rig.player.state());
+        }
+    }
+    let state = paused.expect("the player never said it moved on");
+    let current = state.current.unwrap();
+    assert_eq!((state.status, current.index), (Status::Paused, 1));
+    assert!(current.track.is_none());
+}
+
+#[test]
+fn repeat_all_wrap_failing_on_resume_pauses() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let mut rig = Rig::new();
+    rig.fake.broken(file(1), "unreadable");
+    rig.set(None, Some(super::Repeat::All));
+    rig.break_writes("BEFORE UPDATE OF failed_reason ON queue_entry");
+    rig.play_tracks(&[0, 1]);
+    rig.pass(241_000);
+    // The second could not open nor be marked: the player waits on it.
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 1)
+    );
+
+    // Play marks it and goes round to the first, which cannot be read.
+    rig.heal();
+    let request = rig.request("playback.resume");
+    let catalog = FailSecondTrack {
+        inner: &rig.library,
+        fail_appearance: rig.tracks[0],
+        fail: AtomicBool::new(true),
+        refused: AtomicUsize::new(0),
+    };
+    let resumed = rig.player.resume(request, &rig.server, Some(&catalog));
+    assert!(resumed.is_err());
+    assert!(rig.settle());
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 0)
+    );
+
+    rig.resume();
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Playing, 0)
+    );
+}
+
+#[test]
+fn skip_from_fetch_to_unreadable_track_info_pauses() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0]);
+    rig.play(0);
+    let wanted = rig.player.wanted().unwrap();
+    let (request, from) = (rig.request("playback.skip"), rig.entry());
+    // What the second is cannot be read as the player skips to it from
+    // the first's fetch: it pauses there, waiting on no fetch.
+    let skipped = {
+        let catalog = FailSecondTrack {
+            inner: &rig.library,
+            fail_appearance: rig.tracks[1],
+            fail: AtomicBool::new(true),
+            refused: AtomicUsize::new(0),
+        };
+        rig.player
+            .skip(request, from, Direction::Next, &rig.server, Some(&catalog))
+    };
+    assert!(skipped.is_err());
+    assert_eq!(rig.player.wanted(), None);
+    assert!(rig.settle());
+    // The first's master handed back late changes nothing.
+    rig.fetched(wanted, Ok(()));
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 1)
+    );
+
+    rig.resume();
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Playing, 1)
+    );
+}
+
+#[test]
+fn unmarkable_file_changed_on_seek_pauses() {
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(20_000);
+    rig.fake.rewrite_loaded();
+    rig.break_writes("BEFORE UPDATE OF failed_reason ON queue_entry");
+    let (request, entry) = (rig.request("playback.seek"), rig.entry());
+    let sought = rig
+        .player
+        .seek(request, entry, 100_000, &rig.server, Some(&rig.library));
+    assert!(sought.is_err());
+    // Settled as the call returns, it pauses on the entry, and says so.
+    assert!(rig.settle());
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 0)
+    );
+
+    rig.heal();
+    rig.resume();
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Playing, 0)
+    );
+}
+
+#[test]
+fn removed_playing_entry_with_no_library_pauses() {
+    let mut rig = Rig::new();
+    rig.play_tracks(&[0, 1]);
+    let (request, entry) = (rig.request("queue.remove"), rig.entry());
+    rig.player
+        .remove(request, None, &[entry], &rig.server, None)
+        .unwrap();
+    // Nothing can open the next without a library: it waits paused on it.
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 0)
+    );
+    assert_eq!(rig.player.wanted(), None);
+}
+
+#[test]
+fn handoff_start_failing_wrap_settles_paused() {
+    use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let (mut src, mut dst) = (Rig::new(), Rig::new());
+    let last = ALBUM.len() - 1;
+    src.set(None, Some(super::Repeat::All));
+    src.play(last);
+    let movement = PlaybackMoveParams {
+        from: src.player.player_id().into(),
+        to: dst.player.player_id().into(),
+        entry_id: src.entry().into(),
+        command_id: id(0xd5).into(),
+    };
+    let take = LinkHandoffParams::Take { movement };
+    let taken = src.player.handoff(take, &src.server, &mut Vec::new());
+    let Ok(HandoffResult::Taken { snapshot }) = taken else {
+        panic!("expected Taken");
+    };
+    let load = LinkHandoffParams::Load {
+        movement,
+        handoff_id: id(0xd6).into(),
+        snapshot: Some(snapshot),
+    };
+    dst.player
+        .handoff(load, &dst.server, &mut Vec::new())
+        .unwrap();
+    // The last cannot open, and the first it goes round to cannot be read:
+    // the tick that starts the handoff fails, and settling pauses it.
+    dst.fake.broken(file(last), "unreadable");
+    let ticked = {
+        let catalog = FailSecondTrack {
+            inner: &dst.library,
+            fail_appearance: dst.tracks[0],
+            fail: AtomicBool::new(true),
+            refused: AtomicUsize::new(0),
+        };
+        dst.player.tick(&dst.server, Some(&catalog))
+    };
+    assert!(ticked.is_err());
+    assert_eq!(dst.player.status(), Status::Buffering);
+    assert!(dst.settle());
+    let state = dst.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 0)
+    );
+
+    dst.resume();
+    assert_eq!(dst.player.status(), Status::Playing);
 }
 
 #[test]
@@ -5602,6 +5935,7 @@ fn playing_handoff_starts_playing_when_lookahead_prepare_fails_once() {
             inner: &dst.library,
             fail_appearance: dst.tracks[1],
             fail: std::sync::atomic::AtomicBool::new(true),
+            refused: std::sync::atomic::AtomicUsize::new(0),
         };
         dst.player
             .tick(&dst.server, Some(&catalog))

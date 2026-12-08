@@ -181,6 +181,33 @@ pub(super) fn track(display: &TrackDisplay) -> TrackSummary {
     }
 }
 
+/// Runs a call on the player. Should it fail, the player is settled
+/// before anything reads it, and what the call changed is said: no failed
+/// call leaves it stranded, and nothing it changed goes unsaid, whatever
+/// call comes after.
+pub(super) fn settled<T>(
+    player: &mut Player,
+    call: impl FnOnce(&mut Player) -> Result<T, ritornel_engine::Error>,
+) -> Result<T, (ritornel_engine::Error, Vec<PlayerEvent>)> {
+    // What a call may change before it fails: whether the player plays, what
+    // it is on and the state's revision, and the queue.
+    let seen = |player: &Player| {
+        let state = player.state();
+        let now = state.current.map(|now| now.entry_id);
+        ((state.status, now, state.revision), state.queue_revision)
+    };
+    let (before, queue_before) = seen(player);
+    call(player).map_err(|error| {
+        let (after, queue) = seen(player);
+        let mut events = Vec::new();
+        if queue != queue_before {
+            events.push(PlayerEvent::Queue(queue));
+        }
+        player.settle(after != before, &mut events);
+        (error, events)
+    })
+}
+
 /// An appearance the library no longer shows: its ID and nothing else.
 fn bare(appearance: Id) -> TrackSummary {
     TrackSummary {
@@ -458,11 +485,8 @@ impl Core {
         // nothing is played from a hub this server has left.
         let hub = self.hub_catalog().map(|hub| hub.local());
         let player = guard.as_mut().ok_or_else(|| on.empty())?;
-        let worked = work(
-            player,
-            &handles.server,
-            local_catalog(handles.library.as_deref(), hub.as_ref()),
-        );
+        let library = local_catalog(handles.library.as_deref(), hub.as_ref());
+        let worked = settled(player, |player| work(player, &handles.server, library));
         // Kept with the player held, whatever the call came to: a call that
         // failed may still have changed it.
         self.note_sounding(on, player);
@@ -474,7 +498,7 @@ impl Core {
         let wants = worked.is_ok() && (player.wanted().is_some() || hub.is_some());
         let (done, mut events) = match worked {
             Ok((done, events)) => (Ok(done), events),
-            Err(error) => (Err(refused(error)), Vec::new()),
+            Err((error, events)) => (Err(refused(error)), events),
         };
         if rating_changed && !events.contains(&PlayerEvent::State) {
             events.push(PlayerEvent::State);
@@ -546,10 +570,8 @@ impl Core {
         handles: &StoreHandles,
     ) -> Result<(), ritornel_engine::Error> {
         let hub = self.hub_catalog().map(|hub| hub.local());
-        let ticked = player.tick(
-            &handles.server,
-            local_catalog(handles.library.as_deref(), hub.as_ref()),
-        );
+        let library = local_catalog(handles.library.as_deref(), hub.as_ref());
+        let ticked = settled(player, |player| player.tick(&handles.server, library));
         self.note_sounding(on, player);
         self.refresh_live(on, player);
         // The record's sign follows the player's saves, and nothing
@@ -558,7 +580,15 @@ impl Core {
             Some(why) => self.listen_unsaved(on.id, why.to_owned()),
             None => self.listen_saved(on.id),
         }
-        let events = ticked?;
+        let events = match ticked {
+            Ok(events) => events,
+            Err((error, events)) => {
+                if !events.is_empty() {
+                    self.publish_player(on, events, Some(player.state()));
+                }
+                return Err(error);
+            }
+        };
         let state = (!events.is_empty()).then(|| player.state());
         // On a satellite, a master it may have left is let go of too.
         let wants =

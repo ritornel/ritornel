@@ -559,7 +559,11 @@ impl Player {
                 (Some(_), Some(library)) if self.status().wants_sound() => {
                     self.start(server, library, &mut events)?;
                 }
-                (Some(_), library) => self.display = self.read_display(library),
+                // With no library to open it, it waits paused.
+                (Some(_), library) => {
+                    self.pause_if_stranded();
+                    self.display = self.read_display(library);
+                }
                 (None, _) => {
                     self.phase = Phase::Stopped;
                     self.display = None;

@@ -4425,6 +4425,85 @@ mod tests {
         assert_eq!(last["state"], newest);
     }
 
+    /// The states sent to `session` on the `playback` topic since it last
+    /// looked.
+    fn playback_said(session: &Session) -> Vec<Value> {
+        session
+            .drain()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                Frame::Notification(note) => note.params,
+                _ => None,
+            })
+            .filter(|event| event["topic"] == "playback")
+            .map(|event| event["state"].clone())
+            .collect()
+    }
+
+    /// A skip that fails after letting go of the track says at once that
+    /// the player paused, and a second call that fails loses none of it.
+    #[test]
+    fn failed_skip_says_paused_at_once() {
+        let (core, scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let entries = playing(&core, &session, scratch.path(), &["a.flac", "b.flac"]);
+        // The next song cannot open, and its entry cannot be marked.
+        std::fs::remove_file(scratch.path().join("music/b.flac")).unwrap();
+        core.with_stores(|stores| {
+            stores.server().transact(|transaction, _, _| {
+                Ok(transaction.execute_batch(
+                    "CREATE TEMP TRIGGER refuse_mark BEFORE UPDATE OF failed_reason
+                     ON queue_entry BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                )?)
+            })
+        })
+        .unwrap()
+        .unwrap();
+        let topics = json!({ "topics": ["playback"] });
+        call(&core, &session, "events.subscribe", Some(topics)).unwrap();
+        let skip = json!({
+            "commandId": CommandId::from(Id::from_bytes([0xd6; 16])),
+            "fromEntryId": ritornel_contract::QueueEntryId::from(entries[0]),
+            "direction": "next",
+        });
+        assert!(call(&core, &session, "playback.skip", Some(skip)).is_err());
+        let said = playback_said(&session);
+        let paused = said.last().expect("the pause was never said");
+        assert_eq!(paused["status"], json!("paused"));
+
+        let resume = Some(key(0xd7));
+        assert!(call(&core, &session, "playback.resume", resume).is_err());
+        let state = call(&core, &session, "playback.get", None).unwrap();
+        let said = playback_said(&session);
+        assert_eq!(said.last().unwrap_or(paused), &state);
+    }
+
+    /// A call that pauses the player without saying so and then fails is
+    /// said to have paused it, as a new revision that clients take.
+    #[test]
+    fn failed_call_that_paused_says_so() {
+        let (core, scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        playing(&core, &session, scratch.path(), &["a.flac"]);
+        let before = call(&core, &session, "playback.get", None).unwrap();
+        assert_eq!(before["status"], json!("playing"));
+        let topics = json!({ "topics": ["playback"] });
+        call(&core, &session, "events.subscribe", Some(topics)).unwrap();
+        let handles = core.store_handles().unwrap();
+        let guard = core.own.lock_player().unwrap();
+        // Shutting down pauses where it is and says nothing of it.
+        let failed = core.with_player(guard, &handles, &core.own, |player, server, _| {
+            player.shutdown(server)?;
+            Err::<((), _), _>(ritornel_engine::Error::Invalid("refused after pausing"))
+        });
+        assert!(failed.is_err());
+        let said = playback_said(&session);
+        let paused = said.last().expect("the pause was never said");
+        assert_eq!(paused["status"], json!("paused"));
+        let revision = |state: &Value| state["revision"].as_u64().unwrap();
+        assert!(revision(paused) > revision(&before));
+    }
+
     #[tokio::test]
     async fn every_method_in_the_table_has_a_handler() {
         let (core, _scratch) = core();

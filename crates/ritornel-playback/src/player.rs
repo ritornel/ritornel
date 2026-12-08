@@ -1368,6 +1368,31 @@ impl Player {
         self.start_entry(server, library, events, true)
     }
 
+    /// After a call that failed: pauses a player it left buffering on
+    /// nothing it awaits, and says the state changed if that did, or if the
+    /// call `changed` it, as a new revision. The server does this as every
+    /// command or tick that fails returns, so that no call leaves the player
+    /// stranded and what it did is said at once, whatever comes after.
+    pub fn settle(&mut self, changed: bool, events: &mut Vec<PlayerEvent>) {
+        if self.pause_if_stranded() || changed {
+            self.changed(events);
+        }
+    }
+
+    /// Pauses a player left buffering on nothing it awaits, such as a fetch
+    /// for the entry it left, so that play opens its entry again. Only a
+    /// call that failed between leaving a track and starting another leaves
+    /// it so, and no tick would move it on. A handoff still to start is left
+    /// to the next tick. Whether it paused.
+    fn pause_if_stranded(&mut self) -> bool {
+        let stranded = matches!(self.phase, Phase::Buffering { fetching, start_handoff: false, .. }
+            if fetching.is_none_or(|fetch| !self.awaits(fetch)));
+        if stranded {
+            self.phase = Phase::paused_buffering(None, false);
+        }
+        stranded
+    }
+
     /// As [`start`](Self::start), preparing what follows before the track
     /// plays only if `prepare_first`: otherwise the next tick does.
     fn start_entry(
@@ -1377,23 +1402,24 @@ impl Player {
         events: &mut Vec<PlayerEvent>,
         prepare_first: bool,
     ) -> Result<(), Error> {
-        let roots = roots(server)?;
         loop {
             let Some(entry) = self.entry().cloned() else {
                 self.phase = Phase::Stopped;
                 return Ok(());
             };
-            if let Some(track) = library.track(entry.appearance)? {
-                self.display = Some(track);
-            } else if self
+            // Another entry's track is not shown, should a read below fail.
+            if self
                 .display
                 .as_ref()
-                .is_none_or(|track| track.appearance != entry.appearance)
+                .is_some_and(|track| track.appearance != entry.appearance)
             {
                 self.display = None;
             }
+            if let Some(track) = library.track(entry.appearance)? {
+                self.display = Some(track);
+            }
             let held = self.recorder.held().is_some();
-            let opened = self.open(&entry, library, &roots)?;
+            let opened = self.open(&entry, library, &roots(server)?)?;
             // A held listen that another copy ended is saved at once.
             if held && self.recorder.held().is_none() {
                 self.save(server, events);
@@ -1445,9 +1471,8 @@ impl Player {
                         self.forget_fetched_appearance(entry.appearance);
                     }
                     // Before it plays, so that its decoder has the next before
-                    // it can reach its end, however short it is. A transient
-                    // lookahead failure does not stop the current track from
-                    // playing; subsequent ticks retry `prepare_next`.
+                    // it can reach its end, however short it is. A lookahead
+                    // failure does not stop the current track from playing.
                     if prepare_first {
                         self.try_prepare_next(server, Some(library));
                     }
@@ -2223,6 +2248,8 @@ impl Player {
     /// due; moves on from a track whose audio ran out, or that went with
     /// the output; and prepares what follows. A save that fails does not
     /// stop it, and is not said here: see [`save_failing`](Self::save_failing).
+    /// Nor does a failure to move on from a track that ended, which is
+    /// logged, its events kept.
     pub fn tick(
         &mut self,
         server: &ServerStore,
@@ -2283,31 +2310,42 @@ impl Player {
             self.changed(&mut events);
             return Ok(events);
         }
-        match self.phase.active_mut().and_then(|a| a.ran_out.take()) {
+        let moved_on = match self.phase.active_mut().and_then(|a| a.ran_out.take()) {
             Some((End::Failed(failed), heard)) => {
                 self.blame_copy(library);
                 self.leave(server, EndReason::Error, &mut events);
                 if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
-                    if !heard {
-                        self.mark_failed(server, "unreadable", &mut events)?;
-                    }
                     events.push(PlayerEvent::Failed {
                         entry,
                         reason: failed,
                     });
                 }
-                self.advance(false, server, library, &mut events)?;
+                let marked = if heard {
+                    Ok(())
+                } else {
+                    self.mark_failed(server, "unreadable", &mut events)
+                };
+                marked.and_then(|()| self.advance(false, server, library, &mut events))
             }
             Some((End::Joined { .. }, _)) => {
                 // It ran into a track taken out of the queue, which stops.
                 self.leave(server, EndReason::Removed, &mut events);
-                self.advance(true, server, library, &mut events)?;
+                self.advance(true, server, library, &mut events)
             }
             Some(_) => {
                 self.leave(server, EndReason::Finished, &mut events);
-                self.advance(true, server, library, &mut events)?;
+                self.advance(true, server, library, &mut events)
             }
-            None => {}
+            None => Ok(()),
+        };
+        // A track left with nothing fetched in its place would wait for
+        // ever: it pauses there for play to try again, and what the tick
+        // did, the listen it closed and the failure, is still said.
+        if let Err(error) = moved_on {
+            tracing::error!(%error, "could not move on from the track that ended");
+            self.pause_if_stranded();
+            self.changed(&mut events);
+            return Ok(events);
         }
         self.reopen_if_stale(server, library, &mut events)?;
         self.close_if_idle(&mut events);
@@ -2693,9 +2731,10 @@ impl Player {
 
     /// Lets the entry prepared to follow the current one go, if an edit has
     /// changed what follows: the next tick prepares what follows now. It is
-    /// kept while the same entry still follows for the same reason, so that
-    /// an edit elsewhere costs no join, and where the output has run into it
-    /// already, when the join takes it wherever it is.
+    /// kept while the same entry still follows for the same reason (for any,
+    /// where it was not opened), so that an edit elsewhere costs no join nor
+    /// a lookahead that failed tried again, and where the output has run into
+    /// it already, when the join takes it wherever it is.
     fn forget_prepared(&mut self) {
         let Some(prepared) = self.phase.active().and_then(|a| a.prepared.as_ref()) else {
             return;
@@ -2706,9 +2745,11 @@ impl Player {
             .map(|loaded| loaded.listen.start_reason);
         let follows = self.following().and_then(|index| {
             let entry = self.queue.get(index)?.entry_id;
-            Some((entry, Some(self.follows_by(index))))
+            Some((entry, self.follows_by(index)))
         });
-        if follows == Some((prepared.entry_id, decided)) {
+        if follows.is_some_and(|(entry, reason)| {
+            entry == prepared.entry_id && decided.is_none_or(|decided| decided == reason)
+        }) {
             return;
         }
         if self.renderer.cancel_next()
@@ -2718,12 +2759,21 @@ impl Player {
         }
     }
 
-    /// Best-effort wrapper around [`Self::prepare_next`] so a transient
-    /// lookahead catalog error never aborts or suppresses events for an
-    /// already-playing track; subsequent ticks retry automatically.
+    /// Best-effort wrapper around [`Self::prepare_next`] so a lookahead
+    /// error never aborts or suppresses events for an already-playing
+    /// track. The entry that could not be prepared is not tried again at
+    /// every tick: it loads at its turn, as one declined does.
     fn try_prepare_next(&mut self, server: &ServerStore, library: Option<&dyn Catalog>) {
         if let Err(error) = self.prepare_next(server, library) {
             tracing::warn!(%error, "could not prepare next track for gapless transition");
+            let next = self.following().and_then(|index| self.queue.get(index));
+            if let (Some(entry_id), Some(a)) = (next.map(|e| e.entry_id), self.phase.active_mut()) {
+                a.prepared = Some(Prepared {
+                    entry_id,
+                    loaded: None,
+                    display: None,
+                });
+            }
         }
     }
 
@@ -2904,7 +2954,7 @@ impl Player {
     /// the second's.
     pub fn wanted(&self) -> Option<Fetch> {
         match &self.phase {
-            Phase::Buffering { fetching, .. } => *fetching,
+            Phase::Buffering { fetching, .. } => fetching.filter(|fetch| self.awaits(*fetch)),
             Phase::Playing(a) if self.heard() => a.fetching_next,
             _ => None,
         }
