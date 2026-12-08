@@ -1386,6 +1386,10 @@ impl Core {
         }
         let record: ListenRecord = serde_json::from_value(params.record)
             .map_err(|error| malformed(format!("that is not a listen: {error}")))?;
+        // Not dead: Serde also reads a positional array, which `get` skips.
+        if record.record_version != LISTEN_RECORD_VERSION {
+            return Err(unread_version(record.record_version.into()));
+        }
         if !record.context_is_named() {
             return Err(malformed(
                 "that listen's context ID is not of the entity its context kind names",
