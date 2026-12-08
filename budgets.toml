@@ -25,8 +25,9 @@
 # are apples-to-apples against v0.1's counted set: any PR moving
 # `ritornel-invent` out of shipped code (#502) lowers both `max_shipped_loc`
 # and `cutover_max_shipped_loc` by the same line count in the same PR.
-cutover_max_shipped_loc = 181000
-max_shipped_loc = 181000
+# Raised by 81 on 8 December for the open value lists; comes back down by at least 81 when #642 lands.
+cutover_max_shipped_loc = 181081
+max_shipped_loc = 181081
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
