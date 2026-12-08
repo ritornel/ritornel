@@ -217,7 +217,8 @@ impl JobState {
 }
 
 /// The params of `library.editMetadata`. A field it does not name is
-/// refused, so a misspelt `value` never withdraws an edit.
+/// refused, and `value` is never left out, so a misspelt or forgotten
+/// `value` never withdraws an edit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -230,10 +231,11 @@ pub struct EditMetadataParams {
     /// track, `album` or `date` of a release, `original_date` or
     /// `primary_type` of a release group.
     pub field: MetadataField,
-    /// The library's value, which wins over every file's tag. Left out, the
-    /// library's value is withdrawn and the tags are shown again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
+    /// The library's value, which wins over every file's tag; `null`
+    /// withdraws it and the tags are shown again. It is never left out: a
+    /// call that forgot it must not withdraw an edit.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[cfg_attr(test, schemars(required, extend("type" = ["string", "null"])))]
     pub value: Option<String>,
 }
 
@@ -643,5 +645,26 @@ mod tests {
         assert!(
             JobState::Cancelled.ended() && JobState::Failed.ended() && JobState::Succeeded.ended()
         );
+    }
+
+    #[test]
+    fn withdrawing_an_edit_is_a_value_of_null() {
+        let wire = json!({
+            "commandId": "command_c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+            "target": { "type": "track", "trackId": "track_7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e" },
+            "field": "title",
+            "value": null,
+        });
+        let params: EditMetadataParams = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(params.value, None);
+        assert_eq!(serde_json::to_value(params).unwrap(), wire);
+        let mut titled = wire.clone();
+        titled["value"] = json!("Title");
+        let params: EditMetadataParams = serde_json::from_value(titled).unwrap();
+        assert_eq!(params.value.as_deref(), Some("Title"));
+        // A call that forgot the value never withdraws the edit.
+        let mut forgot = wire;
+        forgot.as_object_mut().unwrap().remove("value");
+        assert!(serde_json::from_value::<EditMetadataParams>(forgot).is_err());
     }
 }

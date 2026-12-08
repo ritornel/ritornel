@@ -3673,7 +3673,8 @@ export type Dsp = {
 
 /**
  * The params of `library.editMetadata`. A field it does not name is
- * refused, so a misspelt `value` never withdraws an edit.
+ * refused, and `value` is never left out, so a misspelt or forgotten
+ * `value` never withdraws an edit.
  */
 export type EditMetadataParams = {
   /**
@@ -3691,10 +3692,11 @@ export type EditMetadataParams = {
    */
   field: MetadataField,
   /**
-   * The library's value, which wins over every file's tag. Left out, the
-   * library's value is withdrawn and the tags are shown again.
+   * The library's value, which wins over every file's tag; `null`
+   * withdraws it and the tags are shown again. It is never left out: a
+   * call that forgot it must not withdraw an edit.
    */
-  value?: string,
+  value: string | null,
 };
 
 /**

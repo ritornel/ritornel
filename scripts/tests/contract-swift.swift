@@ -75,6 +75,25 @@ struct ContractChecks {
             precondition(params.rating == rating && written == expected)
         }
         precondition((try? read(RatingSetParams.self, rate + "}")) == nil)
+        // An edit's value is never left out either: null withdraws it, a string sets it.
+        let target = #""target":{"type":"track","trackId":"track_\#(raw)"}"#
+        let edit = #"{"commandId":"command_\#(raw)","# + target + #","field":"title""#
+        for (value, text) in [(nil, "null"), ("Title", #""Title""#)] as [(String?, String)] {
+            let sent = edit + #","value":"# + text + "}"
+            let params = try read(EditMetadataParams.self, sent)
+            let (written, expected) = (try json(params), try read(JSONValue.self, sent))
+            precondition(params.value == value && written == expected)
+        }
+        var cleared = try read(EditMetadataParams.self, edit + #","value":"Title"}"#)
+        cleared.value = nil
+        let clearedText = String(decoding: try encoder.encode(cleared), as: UTF8.self)
+        precondition(clearedText.contains(#""value":null"#))
+        do {
+            _ = try read(EditMetadataParams.self, edit + "}")
+            preconditionFailure("an edit without its value was read")
+        } catch DecodingError.keyNotFound(let key, _) {
+            precondition(key.stringValue == "value")
+        }
         precondition((try? read(AlbumRef.self, #"{"type":"future","items":[3,true]}"#)) == nil)
         let text = #"{"type":"release_group","id":"releasegroup_\#(raw)"}"#
         let album = try read(AlbumRef.self, text)
