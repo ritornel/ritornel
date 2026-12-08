@@ -28,7 +28,14 @@ pub(crate) fn core() -> (Arc<Core>, Scratch) {
 /// Gives the core a player on the null output, which opens nothing
 /// until a track is played.
 pub(crate) fn with_player(core: &Core) {
-    use ritornel_playback::{LocalAudioBackend, Output, Player, PlayerSetup, SystemTimekeeper};
+    use ritornel_playback::{LocalAudioBackend, Output};
+    with_output(core, LocalAudioBackend::new(Output::Null { speed: 1 }));
+}
+
+/// Gives the core a player on `output`, restored from where the last one
+/// left off.
+pub(crate) fn with_output(core: &Core, output: ritornel_playback::LocalAudioBackend) {
+    use ritornel_playback::{Player, PlayerSetup, SystemTimekeeper};
     let player = core
         .with_stores(|stores| {
             let setup = PlayerSetup {
@@ -43,8 +50,7 @@ pub(crate) fn with_player(core: &Core) {
                 checkpoint_every_ms: ritornel_playback::CHECKPOINT_EVERY_MS,
                 close_output_after_ms: ritornel_playback::CLOSE_OUTPUT_AFTER_MS,
             };
-            let renderer = Box::new(LocalAudioBackend::new(Output::Null { speed: 1 }));
-            Player::restore(setup, renderer, stores.server(), None)
+            Player::restore(setup, Box::new(output), stores.server(), None)
         })
         .unwrap()
         .unwrap()

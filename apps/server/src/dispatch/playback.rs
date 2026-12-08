@@ -190,17 +190,18 @@ pub(super) fn settled<T>(
     call: impl FnOnce(&mut Player) -> Result<T, ritornel_engine::Error>,
 ) -> Result<T, (ritornel_engine::Error, Vec<PlayerEvent>)> {
     // What a call may change before it fails: whether the player plays, what
-    // it is on and the state's revision, and the queue.
+    // it is on, the state's revision, what is wrong with the output, and the
+    // queue.
     let seen = |player: &Player| {
         let state = player.state();
         let now = state.current.map(|now| now.entry_id);
-        ((state.status, now, state.revision), state.queue_revision)
+        let state_seen = (state.status, now, state.revision, state.output_failing);
+        (state_seen, state.queue_revision)
     };
     let (before, queue_before) = seen(player);
     call(player).map_err(|error| {
         let (after, queue) = seen(player);
-        let mut events = Vec::new();
-        player.settle(after != before, &mut events);
+        let mut events = player.settle(after != before);
         if queue != queue_before && !events.contains(&PlayerEvent::Queue(queue)) {
             events.insert(0, PlayerEvent::Queue(queue));
         }
@@ -806,11 +807,6 @@ impl Core {
             );
         if let Err(error) = handed {
             error!(%error, "a pulled master could not be handed to the player");
-            // What it came to is said all the same.
-            if let Ok(player) = self.own.lock_player() {
-                let state = player.as_ref().map(Player::state);
-                self.publish_player(&self.own, vec![PlayerEvent::State], state);
-            }
         }
     }
 

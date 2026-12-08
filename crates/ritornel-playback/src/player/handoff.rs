@@ -32,14 +32,16 @@ fn receipt_request(
 }
 
 impl Player {
-    /// Runs an authenticated handoff step, including a receipt-only load check.
+    /// Runs an authenticated handoff step, including a receipt-only load
+    /// check, adding what it says to `events`. Should it fail, what it said
+    /// is left for [`settle`](Self::settle).
     pub fn handoff(
         &mut self,
         params: LinkHandoffParams,
         server: &ServerStore,
         events: &mut Vec<PlayerEvent>,
     ) -> Result<HandoffResult, Error> {
-        self.sync(server, events);
+        self.sync(server);
         let result = match params {
             LinkHandoffParams::Take { movement } => {
                 let command = step(movement, 1, "link.handoff.take")?;
@@ -51,7 +53,7 @@ impl Player {
                         _ => return Err(Error::Invalid("the source changed after it was taken")),
                     }
                 } else {
-                    self.take(movement, command, server, events)?
+                    self.take(movement, command, server)?
                 }
             }
             LinkHandoffParams::Load {
@@ -75,7 +77,7 @@ impl Player {
                     if server.stored_result(probe)?.is_some() {
                         HandoffResult::NotLoaded
                     } else if let Some(snapshot) = snapshot {
-                        self.load(movement, command, snapshot, server, events)?;
+                        self.load(movement, command, snapshot, server)?;
                         HandoffResult::Loaded
                     } else {
                         record_command(
@@ -101,23 +103,23 @@ impl Player {
                         receipt_request(command, "link.handoff.release", &HandoffResult::Released)?;
                     // Once more, so that the take is judged on the last the
                     // output said before its track is let go.
-                    self.sync(server, events);
+                    self.sync(server);
                     let held = matches!(
                         taken(server, self.setup.player_id, take)?,
                         Some(HandoffResult::Taken { snapshot }) if self.still_taken(&snapshot)
                     );
                     if held {
                         self.recorder.handoff_end = self.taken_at.take();
-                        let done = self.empty(request, None, server, EndReason::Stopped, events)?;
-                        events.extend(done.events);
+                        self.empty_queue(request, None, server, EndReason::Stopped)?;
                     } else {
-                        self.receipt(server, request, &mut Vec::new())?;
+                        self.record_receipt(server, request)?;
                     }
                 }
                 forget_take(server, self.setup.player_id, take)?;
                 HandoffResult::Released
             }
         };
+        events.append(&mut self.events);
         Ok(result)
     }
 
@@ -135,7 +137,6 @@ impl Player {
         m: PlaybackMoveParams,
         command: Command,
         server: &ServerStore,
-        events: &mut Vec<PlayerEvent>,
     ) -> Result<HandoffResult, Error> {
         if self.phase.active().is_some_and(|a| a.ran_out.is_some())
             || self.status() == Status::Stopped
@@ -193,14 +194,13 @@ impl Player {
                 "the queue exceeds the handoff message limit",
             ));
         }
-        self.pause_output(server, events, Some(m.entry_id.into()))?;
+        self.pause_output(server, Some(m.entry_id.into()))?;
         snapshot.position_ms = self.position().unsigned_abs();
         snapshot.observation_id = self.open_listen().or(self.resume_listen).map(Into::into);
         let result = HandoffResult::Taken { snapshot };
-        self.receipt(
+        self.record_receipt(
             server,
             receipt_request(command, "link.handoff.take", &result)?,
-            &mut Vec::new(),
         )?;
         self.taken_at = self.open_listen().map(|id| {
             (
@@ -217,7 +217,6 @@ impl Player {
         command: Command,
         s: HandoffSnapshot,
         server: &ServerStore,
-        events: &mut Vec<PlayerEvent>,
     ) -> Result<(), Error> {
         use std::collections::HashSet;
         let position =
@@ -272,7 +271,7 @@ impl Player {
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        self.leave(server, EndReason::Replaced, events);
+        self.leave(server, EndReason::Replaced);
         let change = Change {
             command: None,
             expected: None,
@@ -313,8 +312,8 @@ impl Player {
                 start_handoff: true,
             })
         };
-        events.push(PlayerEvent::Queue(self.queue_revision));
-        self.changed(events);
+        self.queue_changed();
+        self.changed();
         Ok(())
     }
 }

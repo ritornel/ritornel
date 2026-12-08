@@ -1112,7 +1112,6 @@ impl Cut {
     }
 }
 
-/// Of `topics`, those the hub is asked for: its library, job, player and device events.
 /// The params of `events.subscribe` or `events.unsubscribe`: the hub's own
 /// player is named by leaving `playerId` out, never by `null`.
 fn topics_params(player: Option<Id>, topics: impl IntoIterator<Item = Topic>) -> Value {
@@ -1122,6 +1121,7 @@ fn topics_params(player: Option<Id>, topics: impl IntoIterator<Item = Topic>) ->
     })
 }
 
+/// Of `topics`, those the hub is asked for: its library, job, player and device events.
 fn followed(session: &Session) -> BTreeMap<Option<Id>, BTreeSet<Topic>> {
     let mut groups = session.subscriptions();
     if let Some(local) = groups.get_mut(&None) {
