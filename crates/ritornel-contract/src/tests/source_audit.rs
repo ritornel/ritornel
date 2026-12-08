@@ -437,9 +437,20 @@ fn split_outside(text: &str, separator: char) -> Vec<&str> {
     parts
 }
 
-/// What uncommented `typescript` declares the type `name` as.
+/// What uncommented `typescript` declares the type `name` as. A generic
+/// type is declared once, whatever it is given: `Page<SongRow>` is `Page`.
 fn declared<'a>(typescript: &'a str, name: &str) -> Option<&'a str> {
-    let (_, rest) = typescript.split_once(&format!("\nexport type {name} = "))?;
+    let name = name.split('<').next()?.trim();
+    let rest = match typescript.split_once(&format!("\nexport type {name} = ")) {
+        Some((_, rest)) => rest,
+        None => {
+            typescript
+                .split_once(&format!("\nexport type {name}<"))?
+                .1
+                .split_once(" = ")?
+                .1
+        }
+    };
     Some(rest.split_once(";\n")?.0)
 }
 
@@ -464,21 +475,37 @@ fn ts_alternatives(text: &str) -> Vec<String> {
     all
 }
 
-/// The members of one alternative of a TypeScript type, and whether each is
-/// optional: those of each object in it, and of each type it is intersected
-/// with by name.
-fn ts_members(typescript: &str, alternative: &str) -> BTreeMap<String, bool> {
-    let mut members = BTreeMap::new();
+/// A member of one alternative of a type: whether it is required, and the
+/// word it holds when that is all it may hold, as a tag does.
+#[derive(Clone)]
+struct Member {
+    required: bool,
+    tag: Option<String>,
+}
+
+type Members = BTreeMap<String, Member>;
+
+/// The members of one alternative of a TypeScript type: those of each
+/// object in it, and of each type it is intersected with by name.
+fn ts_members(typescript: &str, alternative: &str) -> Members {
+    let mut members = Members::new();
     for part in split_outside(alternative, '&').into_iter().map(str::trim) {
         if let Some(object) = part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
             for member in split_outside(object, ',') {
-                let Some((key, _)) = member.split_once(':') else {
+                let Some((key, value)) = member.split_once(':') else {
                     continue;
                 };
                 let key = key.trim();
                 if !key.starts_with('[') {
                     let (key, optional) = key.strip_suffix('?').map_or((key, false), |k| (k, true));
-                    members.insert(key.trim_matches('"').to_owned(), optional);
+                    let value = value.trim();
+                    let tag = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+                    let tag = tag.map(str::to_owned);
+                    let member = Member {
+                        required: !optional,
+                        tag,
+                    };
+                    members.insert(key.trim_matches('"').to_owned(), member);
                 }
             }
         } else if let Some(named) = declared(typescript, part) {
@@ -488,26 +515,21 @@ fn ts_members(typescript: &str, alternative: &str) -> BTreeMap<String, bool> {
     members
 }
 
-/// The properties of one alternative of a schema, and whether each is
-/// required, with those of the schemas it is made of.
-fn schema_members(document: &Value, schema: &Value, members: &mut BTreeMap<String, bool>) {
+/// The properties of one alternative of a schema, with those of the schemas
+/// it is made of.
+fn schema_members(document: &Value, schema: &Value, members: &mut Members) {
     if let Some(reference) = schema["$ref"].as_str() {
-        schema_members(
-            document,
-            &document[reference.trim_start_matches('#')],
-            members,
-        );
+        let pointer = reference.trim_start_matches('#');
+        let referred = document.pointer(pointer);
+        let referred = referred.unwrap_or_else(|| panic!("unresolved $ref: {reference}"));
+        schema_members(document, referred, members);
     }
     let required = schema["required"].as_array().cloned().unwrap_or_default();
-    for property in schema["properties"]
-        .as_object()
-        .into_iter()
-        .flat_map(|o| o.keys())
-    {
-        members.insert(
-            property.clone(),
-            required.contains(&property.as_str().into()),
-        );
+    let properties = schema["properties"].as_object().into_iter().flatten();
+    for (property, value) in properties {
+        let required = required.contains(&property.as_str().into());
+        let tag = value["const"].as_str().map(str::to_owned);
+        members.insert(property.clone(), Member { required, tag });
     }
     for part in schema["allOf"].as_array().into_iter().flatten() {
         schema_members(document, part, members);
@@ -515,10 +537,11 @@ fn schema_members(document: &Value, schema: &Value, members: &mut BTreeMap<Strin
 }
 
 /// Each member whose presence `contract.ts` states otherwise than the
-/// schema, alternative by alternative. A type the server writes is typed as
-/// it writes it, though it is also read: a member always written is
-/// required. A type only read is typed as serde reads it: a member serde may
-/// do without is optional.
+/// schema, alternative by alternative, an alternative matched by its tags
+/// where it has them. A type the server writes is typed as it writes it,
+/// though it is also read: a member always written is required. A type only
+/// read is typed as serde reads it: a member serde may do without is
+/// optional.
 fn presence_errors(document: &Value, typescript: &str) -> Vec<String> {
     let typescript = format!("{}\n", uncommented(&format!("\n{typescript}")));
     let defs = |side| document["$defs"][side]["$defs"].as_object().unwrap();
@@ -528,18 +551,17 @@ fn presence_errors(document: &Value, typescript: &str) -> Vec<String> {
         .iter()
         .chain(read.iter().filter(|(n, _)| !written.contains_key(*n)))
     {
-        // A generic type's instances share its one declaration.
-        if name.contains("_of_") {
-            continue;
-        }
-        let declaration =
-            declared(&typescript, name).unwrap_or_else(|| panic!("contract.ts declares no {name}"));
+        // A generic type's instances, `Page_of_SongRow`, share its one
+        // declaration.
+        let generic = name.split("_of_").next().unwrap();
+        let declaration = declared(&typescript, generic)
+            .unwrap_or_else(|| panic!("contract.ts declares no {name}"));
         let alternatives: Vec<_> = ["oneOf", "anyOf"]
             .iter()
             .find_map(|key| schema[key].as_array())
             .map_or_else(|| vec![schema], |all| all.iter().collect());
         // Members beside a `oneOf` are in each of its alternatives.
-        let mut shared = BTreeMap::new();
+        let mut shared = Members::new();
         schema_members(document, schema, &mut shared);
         let mut schemas = Vec::new();
         for alternative in alternatives {
@@ -550,27 +572,46 @@ fn presence_errors(document: &Value, typescript: &str) -> Vec<String> {
         if schemas.iter().all(BTreeMap::is_empty) {
             continue;
         }
-        let ts = ts_alternatives(declaration);
+        let ts: Vec<_> = ts_alternatives(declaration)
+            .iter()
+            .map(|alternative| ts_members(&typescript, alternative))
+            .collect();
         if ts.len() != schemas.len() {
             errors.push(format!(
                 "{name}: the schema and TypeScript have other alternatives"
             ));
             continue;
         }
-        for (schema, ts) in schemas.iter().zip(ts) {
-            let ts = ts_members(&typescript, &ts);
-            for (member, required) in schema {
-                let error = match ts.get(member) {
+        for (index, schema) in schemas.iter().enumerate() {
+            let tags: Vec<_> = schema
+                .iter()
+                .filter_map(|(key, member)| Some((key, member.tag.as_ref()?)))
+                .collect();
+            let tagged = |ts: &&Members| {
+                let tag = |key: &String| ts.get(key).and_then(|member| member.tag.as_ref());
+                tags.iter().all(|(key, word)| tag(key) == Some(word))
+            };
+            let matched: Vec<_> = ts.iter().filter(tagged).collect();
+            let ts = match (tags.is_empty(), &matched[..]) {
+                (true, _) => &ts[index],
+                (false, [ts]) => ts,
+                (false, _) => {
+                    errors.push(format!("{name}: no one TypeScript alternative is {tags:?}"));
+                    continue;
+                }
+            };
+            for (key, member) in schema {
+                let error = match ts.get(key).map(|ts| ts.required) {
                     None => "is not in TypeScript",
-                    Some(optional) if optional == required && *required => {
+                    Some(false) if member.required => {
                         "is always there, so TypeScript must require it"
                     }
-                    Some(optional) if optional == required => {
+                    Some(true) if !member.required => {
                         "may be left out, so TypeScript must make it optional"
                     }
                     Some(_) => continue,
                 };
-                errors.push(format!("{name}.{member} {error}"));
+                errors.push(format!("{name}.{key} {error}"));
             }
         }
     }
@@ -587,7 +628,8 @@ fn typescript_requires_exactly_what_the_schema_does() {
 fn presence_audit_reads_each_alternative_and_intersection() {
     use serde_json::json;
     let object = |properties, required| json!({ "properties": properties, "required": required });
-    let (any, kind) = (json!({}), json!({ "const": "a" }));
+    let any = json!({});
+    let kind = |tag| json!({ "const": tag });
     let document = json!({ "$defs": {
         "fromServer": { "$defs": {
             "Shared": object(json!({ "loved": any }), json!(["loved"])),
@@ -599,9 +641,12 @@ fn presence_audit_reads_each_alternative_and_intersection() {
                 json!(["commandId"]),
             ),
             "Edit": { "oneOf": [
-                object(json!({ "type": kind, "at": any }), json!(["type"])),
-                object(json!({ "type": kind, "at": any }), json!(["type", "at"])),
-                object(json!({ "type": kind, "stop": any, "why": any }), json!(["type", "why"])),
+                object(json!({ "type": kind("b"), "at": any }), json!(["type", "at"])),
+                object(json!({ "type": kind("a"), "at": any }), json!(["type"])),
+                object(
+                    json!({ "type": kind("c"), "stop": any, "why": any }),
+                    json!(["type", "why"]),
+                ),
             ] },
         } },
     } });
@@ -620,13 +665,49 @@ export type Stop = { stop: boolean, };
         presence_errors(&document, typescript),
         [
             "Shared.loved is always there, so TypeScript must require it",
-            "Edit.at may be left out, so TypeScript must make it optional",
             "Edit.at is always there, so TypeScript must require it",
+            "Edit.at may be left out, so TypeScript must make it optional",
             "Edit.stop may be left out, so TypeScript must make it optional",
             "Edit.why is not in TypeScript",
             "Params.commandId is always there, so TypeScript must require it",
             "Params.limit may be left out, so TypeScript must make it optional",
         ]
+    );
+}
+
+#[test]
+fn presence_audit_catches_a_dropped_intersection_swapped_tags_and_a_loosened_generic() {
+    let document = super::document(false);
+    let typescript = crate::typescript::generate();
+    let caught = |typescript: &str, error: &str| {
+        let errors = presence_errors(&document, typescript);
+        assert!(
+            errors.iter().any(|e| e == error),
+            "{error} not in {errors:?}"
+        );
+    };
+    let changed = |from: &str, to: &str| {
+        assert_eq!(typescript.matches(from).count(), 1, "{from}");
+        typescript.replacen(from, to, 1)
+    };
+    let servers = "{ \"topic\": \"servers\" }";
+    let dropped = changed(&format!("{servers} & ServersEvent"), servers);
+    caught(&dropped, "Event.server is not in TypeScript");
+    // The first two tags of `TranscodeItem`, each where the other was.
+    let start = typescript.find("export type TranscodeItem = ").unwrap();
+    let end = start + 1 + typescript[start + 1..].find("\nexport type ").unwrap();
+    let item = &typescript[start..end];
+    let (encoded, passed) = ("\"type\": \"encoded\"", "\"type\": \"passed_through\"");
+    let swapped = item
+        .replace(encoded, "!")
+        .replace(passed, encoded)
+        .replace('!', passed);
+    let swapped = typescript.replace(item, &swapped);
+    caught(&swapped, "TranscodeItem.key is not in TypeScript");
+    let loosened = changed("  items: Array<T>,", "  items?: Array<T>,");
+    caught(
+        &loosened,
+        "Page_of_SongRow.items is always there, so TypeScript must require it",
     );
 }
 

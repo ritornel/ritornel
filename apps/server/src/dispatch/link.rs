@@ -1307,8 +1307,20 @@ impl Core {
             ));
         };
         // What another machine sends is checked before the record's
-        // arithmetic sees it: no time or count beyond what any clock or
-        // track reaches, and a record of the version this hub reads.
+        // arithmetic sees it: a record of the version this hub reads, and
+        // no time or count beyond what any clock or track reaches. A later
+        // version is refused first, whatever its shape, since this hub may
+        // read it once it is newer.
+        let version = |v| {
+            format!(
+                "that listen is of record version {v}, and this hub reads {LISTEN_RECORD_VERSION}"
+            )
+        };
+        if let Some(v) = params.record.get("v").and_then(serde_json::Value::as_u64)
+            && v > u64::from(LISTEN_RECORD_VERSION)
+        {
+            return Err(RpcError::new(ErrorCode::Invalid, version(v)));
+        }
         if !plausible(&params.record) {
             return Err(malformed(
                 "that listen holds a number no clock or track reaches",
@@ -1328,16 +1340,7 @@ impl Core {
         let record: ListenRecord = serde_json::from_value(params.record)
             .map_err(|error| malformed(format!("that is not a listen: {error}")))?;
         if record.v != LISTEN_RECORD_VERSION {
-            let why = format!(
-                "that listen is of record version {}, and this hub reads {LISTEN_RECORD_VERSION}",
-                record.v
-            );
-            // A later version may be read once this hub is newer.
-            return Err(if record.v < LISTEN_RECORD_VERSION {
-                malformed(why)
-            } else {
-                RpcError::new(ErrorCode::Invalid, why)
-            });
+            return Err(malformed(version(u64::from(record.v))));
         }
         if record.played_on_server != peer
             || record.played_by() != peer

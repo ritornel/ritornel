@@ -12,3 +12,4 @@
 /contract/*.swift text eol=lf linguist-generated
 /crates/ritornel-contract/src/swift-support.swift text eol=lf
 /crates/ritornel-contract/src/ts-support.ts text eol=lf
+/crates/ritornel-contract/src/ts-frames.ts text eol=lf

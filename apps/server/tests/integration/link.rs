@@ -1926,9 +1926,16 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
         let fresh = Id::from_bytes([0x5e; 16]);
         let mut later = record.clone();
         later["v"] = serde_json::json!(record["v"].as_u64().unwrap() + 1);
+        // A later version need not keep this one's shape.
+        let mut reshaped = later.clone();
+        reshaped
+            .as_object_mut()
+            .unwrap()
+            .remove("appearance")
+            .unwrap();
         let mut elsewhere = record.clone();
         elsewhere["sourceRevision"] = serde_json::json!(999_999);
-        for mut odd in [later, elsewhere] {
+        for mut odd in [later, reshaped, elsewhere] {
             odd["listenId"] = serde_json::json!(fresh.to_string());
             let refused = linked
                 .call::<LinkObservation>(&send(odd, fresh.into()))

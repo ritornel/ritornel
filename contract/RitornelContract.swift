@@ -211,8 +211,10 @@ extension ErrorData {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         let details = try c.decode([String: JSONValue].self, forKey: .details)
-        if let reason = details["reason"], case .string = reason {} else if details["reason"] != nil {
-            throw DecodingError.dataCorruptedError(forKey: .details, in: c, debugDescription: "a reason is a string")
+        if let reason = details["reason"] {
+            guard case .string = reason else {
+                throw DecodingError.dataCorruptedError(forKey: .details, in: c, debugDescription: "a reason is a string")
+            }
         }
         self.init(code: try c.decode(ErrorCode.self, forKey: .code), details: details,
                   retryable: try c.decode(Bool.self, forKey: .retryable))
