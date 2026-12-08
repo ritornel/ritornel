@@ -39,6 +39,10 @@ use tokio::sync::Notify;
 
 use super::support::{Scratch, bounded, key};
 
+/// The music root is the same after a scan, corrections, a backup, an export
+/// and a sync.
+mod hands_off;
+
 // ------------------------------------------------------------ what is synced
 
 /// An MP3 of one of the fixtures' audio under a tag of this test's.
