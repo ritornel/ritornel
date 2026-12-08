@@ -103,7 +103,8 @@ pub const DERIVED_SCHEMA_VERSION: i64 = ritornel_store::DERIVED_SCHEMA_VERSION;
 pub const SERVER_SCHEMA_VERSION: i64 = ritornel_store::SERVER_SCHEMA_VERSION;
 
 pub use artist_pictures::{
-    ImageFolder, ImagesImported, KnownPictureFolder, LastPictureImport, check_picture_folder,
+    ImageFolder, ImagesImported, KnownPictureFolder, LastPictureImport, REFRESH_PICTURES,
+    check_picture_folder,
 };
 pub use inspect::{
     InspectTableError, LibraryConflicts, LibraryQueueDepths, ServerOutboxPage, ServerQueueDepths,
@@ -171,14 +172,14 @@ pub fn transcode_master(
         let Some(path) = copy.path(roots).filter(|path| path.is_file()) else {
             continue;
         };
-        let revision = copy.revision_no();
+        let revision = copy.revision_number();
         let (audio, codec, container, gain) = library.read(|db| {
             let (audio, codec, row, container): (AudioAsset, String, i64, Option<String>) = db
                 .query_row(
                     "SELECT aa.hash_scheme, aa.audio_hash, aa.codec, si.id, sr.container
                      FROM source_item si
                      JOIN source_item_revision sr
-                       ON sr.source_item_id = si.id AND sr.revision_no = ?2
+                       ON sr.source_item_id = si.id AND sr.revision_number = ?2
                      JOIN audio_asset aa ON aa.id = sr.audio_asset_id
                      WHERE si.public_uuid = ?1",
                     (copy.source_item().as_bytes(), revision),

@@ -237,10 +237,10 @@ impl<'a> Recorder<'a> {
                 connection
                     .prepare_cached(
                         "INSERT INTO source_item_revision
-                           (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
+                           (source_item_id, revision_number, payload_hash, payload_zstd, audio_asset_id,
                             observed_at_ms, rev, container, scan_error_kind, scan_error_message,
                             opus_output_gain_q8)
-                         VALUES (?1, (SELECT coalesce(max(revision_no), 0) + 1 FROM source_item_revision
+                         VALUES (?1, (SELECT coalesce(max(revision_number), 0) + 1 FROM source_item_revision
                                       WHERE source_item_id = ?1), ?2, zstd_compress(?3), ?4, ?5, ?6,
                                  ?7, ?8, ?9, ?10)",
                     )?

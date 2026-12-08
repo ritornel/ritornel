@@ -12,7 +12,7 @@ use crate::Error;
 /// The `server_setting` row that says which scrobbles that ended unknown
 /// or withdrawn have been seen and set aside: those that ended by a
 /// library revision. A revision only rises, whatever a clock does.
-const DISMISSED: &str = "record.dismissed";
+const DISMISSED: &str = "health.dismissed";
 
 /// A dismissal: through which library revision, by which command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -549,6 +549,15 @@ mod tests {
         };
         assert_eq!(dismiss_record(&store, later).unwrap(), later);
         assert_eq!(record_dismissal(&store).unwrap(), Some(later));
+        // Kept under the namespace of the call that makes it.
+        let keys: Vec<String> = store
+            .read(|connection| {
+                let mut statement = connection.prepare("SELECT key FROM server_setting")?;
+                let keys = statement.query_map([], |row| row.get(0))?;
+                Ok(keys.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        assert!(keys.iter().any(|key| key == "health.dismissed"), "{keys:?}");
         // The first again, long after, as a client that never had its
         // answer might send it: it hides nothing lost since the last.
         let late_retry = Dismissal {

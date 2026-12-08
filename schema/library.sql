@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  bcf91dd79c5cfa91479e8362dd20a0aa9e5e1eeb651ecba237aa10d948870ed2
+--   0001_initial  0b2f3fee0fc323d06fffe2fe81d1f997c6e647bc35e83c55df5102222585d3e7
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -161,7 +161,7 @@ CREATE UNIQUE INDEX source_item_live_key
 CREATE TABLE source_item_revision (
   id                INTEGER PRIMARY KEY,
   source_item_id    INTEGER NOT NULL REFERENCES source_item(id),
-  revision_no       INTEGER NOT NULL,                    -- counts from 1 per item; a listen names (item, revision_no)
+  revision_number   INTEGER NOT NULL,                    -- counts from 1 per item; a listen names (item, revision_number)
   payload_hash      BLOB NOT NULL,
   payload_zstd      BLOB NOT NULL,
   container         TEXT,
@@ -171,7 +171,7 @@ CREATE TABLE source_item_revision (
   audio_asset_id    INTEGER REFERENCES audio_asset(id),  -- the audio this revision held; NULL if the file could not be read as audio
   observed_at_ms    INTEGER NOT NULL,
   rev               INTEGER NOT NULL,
-  UNIQUE (source_item_id, revision_no),
+  UNIQUE (source_item_id, revision_number),
   UNIQUE (source_item_id, payload_hash),
   UNIQUE (source_item_id, id)                          -- lets an item and its claims name a revision only together with its item
 ) STRICT;

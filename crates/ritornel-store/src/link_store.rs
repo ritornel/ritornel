@@ -20,6 +20,9 @@ use crate::{
 
 /// What each command on a link is kept as, in its receipt. What it answers is
 /// the link as it then is, so the receipt says only that it was carried out.
+/// A stored word such as these names the kind of write as a namespace and an
+/// action, cased as a method name is, and need not be a method that can be
+/// called.
 const JOIN_METHOD: &str = "link.join";
 const UNLINK_METHOD: &str = "link.unlink";
 const ROTATE_METHOD: &str = "link.rotate";

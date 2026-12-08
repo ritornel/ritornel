@@ -495,7 +495,7 @@ fn a_moved_file_keeps_its_item_and_its_binding() {
     );
     assert_eq!(rig.one("SELECT count(*) FROM source_item"), "5");
     assert_eq!(
-        rig.rows("SELECT revision_no,
+        rig.rows("SELECT revision_number,
                          json_extract(CAST(zstd_decompress(payload_zstd) AS TEXT), '$.path')
                   FROM source_item_revision
                   WHERE source_item_id = (SELECT id FROM source_item WHERE provider_key LIKE 'Sorted%') ORDER BY 1"),
@@ -783,10 +783,10 @@ fn a_moved_file_keeps_its_item_when_other_audio_takes_its_old_path() {
     );
     assert_eq!(
         rig.rows(
-            "SELECT si.id, sr.revision_no,
+            "SELECT si.id, sr.revision_number,
                     json_extract(CAST(zstd_decompress(sr.payload_zstd) AS TEXT), '$.path')
              FROM source_item_revision sr JOIN source_item si ON si.id = sr.source_item_id
-             ORDER BY si.id, sr.revision_no"
+             ORDER BY si.id, sr.revision_number"
         ),
         [
             "1|1|Tin Weather/02.flac",
@@ -2788,7 +2788,7 @@ fn a_scan_keeps_each_files_gain_and_a_retag_is_another_revisions() {
             .library
             .read(move |db| {
                 Ok(db.query_row(
-                    "SELECT si.public_uuid, sr.revision_no FROM source_item si
+                    "SELECT si.public_uuid, sr.revision_number FROM source_item si
                      JOIN source_item_revision sr ON sr.id = si.current_revision_id
                      WHERE si.provider_key = ?1",
                     [path],

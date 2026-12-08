@@ -307,7 +307,7 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
            (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
            VALUES (1, randomblob(16), 1, 'file', 'a.flac', 100, 1);
          INSERT INTO source_item_revision
-           (id, source_item_id, revision_no, observed_at_ms, payload_hash, payload_zstd, rev)
+           (id, source_item_id, revision_number, observed_at_ms, payload_hash, payload_zstd, rev)
            VALUES (1, 1, 1, 100, zeroblob(32), X'28B52FFD', 1);
          INSERT INTO lookup_response
            (id, catalog, request_kind, request_key, includes, status, body_zstd, body_hash,
@@ -414,7 +414,7 @@ fn every_durable_immutable_table_rejects_update_delete_and_replace_under_recursi
             "UPDATE source_item_revision SET rev = 99 WHERE id = 1",
             "DELETE FROM source_item_revision WHERE id = 1",
             "INSERT OR REPLACE INTO source_item_revision
-               (id, source_item_id, revision_no, observed_at_ms, payload_hash, payload_zstd, rev)
+               (id, source_item_id, revision_number, observed_at_ms, payload_hash, payload_zstd, rev)
              VALUES (1, 1, 1, 200, zeroblob(32), X'28B52FFD', 99)",
         ),
         (
@@ -557,7 +557,7 @@ fn seed_device_fixture(lib: &rusqlite::Connection) {
            VALUES (1, randomblob(16), 1, 'file', 'a.flac', 100, 1),
                   (2, randomblob(16), 1, 'file', 'b.flac', 100, 1);
          INSERT INTO source_item_revision
-           (id, source_item_id, revision_no, observed_at_ms, payload_hash, payload_zstd, rev)
+           (id, source_item_id, revision_number, observed_at_ms, payload_hash, payload_zstd, rev)
            VALUES (1, 1, 1, 100, zeroblob(32), X'28B52FFD', 1);
          INSERT INTO listener (id, public_uuid, name, zone_periods_json, rev)
            VALUES (1, randomblob(16), 'me', '[]', 1);

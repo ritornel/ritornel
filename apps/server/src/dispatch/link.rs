@@ -1281,7 +1281,7 @@ impl Core {
                 let path = copy.path(&roots)?;
                 Some(HubCopy {
                     source_item_id: copy.source_item().into(),
-                    revision: copy.revision_no(),
+                    revision: copy.revision_number(),
                     audio_asset_id: copy.asset().into(),
                     duration_ms: copy.duration_ms(),
                     size_bytes: copy.facts().size_bytes,
@@ -1316,7 +1316,7 @@ impl Core {
         let copy = Catalog::copies(library.store(), appearance, self.server_id)
             .ok()?
             .into_iter()
-            .find(|copy| copy.source_item() == source_item && copy.revision_no() == revision)?;
+            .find(|copy| copy.source_item() == source_item && copy.revision_number() == revision)?;
         Some((copy, roots))
     }
 

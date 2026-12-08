@@ -2319,7 +2319,7 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                 // files share audio (same_audio learns the artist alias).
                 c.execute(
                     "INSERT INTO source_item_revision
-                       (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
+                       (source_item_id, revision_number, payload_hash, payload_zstd, audio_asset_id,
                         observed_at_ms, rev)
                      SELECT ?1, 2, randomblob(32), payload_zstd, ?2, 2, ?3
                      FROM source_item_revision WHERE id = ?4",
@@ -2438,7 +2438,7 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
                     let asset = c.last_insert_rowid();
                     c.execute(
                         "INSERT INTO source_item_revision
-                           (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
+                           (source_item_id, revision_number, payload_hash, payload_zstd, audio_asset_id,
                         observed_at_ms, rev)
                          SELECT ?1, 2, randomblob(32), payload_zstd, ?2, 3, ?3
                          FROM source_item_revision WHERE id = ?4",

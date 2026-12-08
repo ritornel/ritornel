@@ -260,17 +260,21 @@ fn path_carrying_setting_key(key: &str) -> bool {
         || key.ends_with(".scrobbling_place")
 }
 
+/// Whether the stored receipt of a command can name a host path: that of
+/// `sources.add`, kept in `library.db`, names its source's folder. The others
+/// answer with a path, or with settings that may hold one, though what they
+/// store today does not.
 fn path_carrying_receipt_method(method: &str) -> bool {
     matches!(
         method,
-        "sources.add"
-            | "sources.items"
-            | "sources.tracks"
-            | "server.backup"
-            | "history.export"
-            | "server.setSettings"
+        "sources.add" | "server.backup" | "history.export" | "server.setSettings"
     )
 }
+
+/// The `library.db` column `ops.table` neither shows nor filters on for a
+/// session without `folders:manage`, where its row's receipt can name a host
+/// path.
+const LIBRARY_RECEIPT: (&str, &str) = ("library_revision", "result_json");
 
 /// Truncates a text value to the ops/inspect cell byte cap on a UTF-8 boundary.
 pub fn truncate_text(mut text: String) -> String {
@@ -835,8 +839,13 @@ impl LibraryStore {
     }
 
     /// Reads one page of a browsable `library.db` table or view, ordered by its
-    /// primary key (or by every column when it has none).
-    pub fn ops_table(&self, params: &OpsTableParams) -> Result<TablePage, OpsTableError> {
+    /// primary key (or by every column when it has none), redacting the
+    /// receipts that can name a host path when `!show_paths`.
+    pub fn ops_table(
+        &self,
+        params: &OpsTableParams,
+        show_paths: bool,
+    ) -> Result<TablePage, OpsTableError> {
         if params.db != OpsDb::Library {
             return Err(OpsTableError::Invalid(format!(
                 "library ops_table cannot read {}",
@@ -853,6 +862,13 @@ impl LibraryStore {
         if !library_browsable(table) {
             return Err(not_found());
         }
+        let receipts = table == LIBRARY_RECEIPT.0 && !show_paths;
+        if receipts && params.column.as_deref() == Some(LIBRARY_RECEIPT.1) {
+            return Err(OpsTableError::Forbidden(format!(
+                "filtering '{table}.{}' requires folders:manage",
+                LIBRARY_RECEIPT.1
+            )));
+        }
         self.read_snapshot(|connection| {
             let exists = connection
                 .query_row(
@@ -866,6 +882,20 @@ impl LibraryStore {
                 return Ok(Err(not_found()));
             }
             let columns = table_columns_schema(connection, table, None)?;
+            let position = |name: &str| columns.iter().position(|col| col.name == name);
+            let (method, result) = (position("method"), position(LIBRARY_RECEIPT.1));
+            let redact = |cells: &mut [Value]| {
+                let carries_path = method
+                    .and_then(|idx| cells.get(idx))
+                    .and_then(Value::as_str)
+                    .is_some_and(path_carrying_receipt_method);
+                if receipts
+                    && carries_path
+                    && let Some(slot) = result.and_then(|idx| cells.get_mut(idx))
+                {
+                    *slot = Value::Null;
+                }
+            };
             let pks: Vec<String> = columns
                 .iter()
                 .filter(|col| col.pk)
@@ -886,7 +916,7 @@ impl LibraryStore {
                 library_table_layer(table),
                 columns,
                 &order_by,
-                |_| {},
+                redact,
             ))
         })?
     }

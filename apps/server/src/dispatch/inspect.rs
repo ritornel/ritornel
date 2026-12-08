@@ -188,7 +188,7 @@ impl Core {
                     }
                     return Err(no_library());
                 };
-                lib.ops_table(params).map_err(map_inspect_error)
+                lib.ops_table(params, show_paths).map_err(map_inspect_error)
             }
         }
     }

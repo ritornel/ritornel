@@ -815,7 +815,7 @@ mod tests {
             let item = lib.last_insert_rowid();
             lib.execute(
                 "INSERT INTO source_item_revision
-                   (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
+                   (source_item_id, revision_number, payload_hash, payload_zstd, audio_asset_id,
                     observed_at_ms, rev)
                  VALUES (?1, 1, ?2, zstd_compress('{}'), ?3, 0, 1)",
                 (item, Id::from_bytes([0x27; 16]).as_bytes(), asset),
