@@ -504,10 +504,21 @@ struct Member {
 type Members = BTreeMap<String, Member>;
 
 /// The members of one alternative of a TypeScript type: those of each
-/// object in it, and of each type it is intersected with by name.
+/// object in it, and of each type it is intersected with by name, less what
+/// an `Omit` leaves out.
 fn ts_members(typescript: &str, alternative: &str) -> Members {
     let mut members = Members::new();
     for part in split_outside(alternative, '&').into_iter().map(str::trim) {
+        let omit = part.strip_prefix("Omit<").and_then(|p| p.strip_suffix('>'));
+        if let Some([named, keys]) = omit.map(|omit| split_outside(omit, ',')).as_deref() {
+            let named = declared(typescript, named.trim()).unwrap_or_else(|| panic!("{part}"));
+            let mut kept = ts_members(typescript, named);
+            for key in split_outside(keys, '|') {
+                kept.remove(key.trim().trim_matches('"'));
+            }
+            members.extend(kept);
+            continue;
+        }
         if let Some(object) = part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
             for member in split_outside(object, ',') {
                 let Some((key, value)) = member.split_once(':') else {

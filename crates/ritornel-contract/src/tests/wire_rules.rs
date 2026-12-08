@@ -1063,9 +1063,12 @@ fn every_enums_class_is_what_its_rust_reader_does() {
     // word it does not know there, as `open_params.rs` proves of each.
     let document = document(false);
     for name in OPEN_IN_ANSWERS {
-        if document["$defs"][TO_SERVER]["$defs"].get(*name).is_some() {
-            rust.insert(((*name).into(), "closed"));
-        }
+        let in_params = document["$defs"][TO_SERVER]["$defs"].get(*name).is_some();
+        assert!(
+            in_params,
+            "{name} is in OPEN_IN_ANSWERS but no params take it"
+        );
+        rust.insert(((*name).into(), "closed"));
     }
     // An event on a topic this side does not know is passed over, not relayed.
     assert!(rust.remove(&("Event".into(), "read only")));

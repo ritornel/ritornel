@@ -6947,7 +6947,7 @@ export type ListSupport = {
   /**
    * The predicates a filter on it may use.
    */
-  predicates: Array<PredicateName | (string & {})>,
+  predicates: Array<PredicateName>,
 };
 
 /**
@@ -8446,7 +8446,7 @@ export type Predicate = { "type": "by_artist",
 /**
  * The name of a predicate, as the descriptor lists what a list supports.
  */
-export type PredicateName = "by_artist" | "with_artist" | "no_record" | "rated_at_least" | "added_within" | "played_within" | "of_kind" | "artists" | "albums" | "tracks" | "all";
+export type PredicateName = "by_artist" | "with_artist" | "no_record" | "rated_at_least" | "added_within" | "played_within" | "of_kind" | "artists" | "albums" | "tracks" | "all" | (string & {});
 
 /**
  * What a satellite announces on its own connection.
@@ -10736,47 +10736,13 @@ export type SyncPlan = {
 /**
  * One rule, with what it comes to.
  */
-export type SyncRule = {
-  /**
-   * What of it does not fit.
-   */
+export type SyncRule = Omit<SyncRuleSpec, "list" | "query"> & DeviceAmount & {
+  /** What of it does not fit. */
   cut: DeviceAmount,
-  /**
-   * The rule. A new one's is made by the client.
-   */
-  syncRuleId: `syncrule_${string}`,
-  /**
-   * What it does.
-   */
-  role: DeviceRole,
-  /**
-   * What its query is over: albums or tracks.
-   */
-  list: ListKind,
-  /**
-   * What it names, in order: a query as catalog list calls take one.
-   */
-  query: Query,
-  /**
-   * What it is cut by.
-   */
-  unit: DeviceUnit,
-  /**
-   * How many rows of the query it takes, from the first.
-   */
-  limit?: number,
-  /**
-   * Albums.
-   */
-  albums: number,
-  /**
-   * Tracks.
-   */
-  tracks: number,
-  /**
-   * Bytes, in the device's format.
-   */
-  bytes: number,
+  list: ListKind | (string & {}),
+  query: Omit<Query, "sort"> & {
+    sort?: Array<Omit<Sort, "key"> & { key: SortKey | (string & {}) }>,
+  },
 };
 
 /**
@@ -11870,7 +11836,7 @@ export function can(descriptor: Descriptor, method: MethodName, link = false): b
     }
   }
   if (row.requiresHub && descriptor.role !== "hub") return false;
-  const supports = (version: number, minVersion: number, permissions: readonly Permission[]) =>
+  const supports = (version: number, minVersion: number, permissions: readonly string[]) =>
     contractsCompatible(CONTRACT_VERSION, MIN_CONTRACT_VERSION, version, minVersion) &&
     version >= row.since &&
     row.needs.every((need) => permissions.includes(need));

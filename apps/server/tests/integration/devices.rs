@@ -791,6 +791,45 @@ async fn device_whose_stored_rule_holds_unknown_word_is_left_out_of_list() {
     .await;
 }
 
+/// A device whose stored rule this server cannot read holds up no other:
+/// another still goes and comes back, and the folder it is at is still
+/// protected from being taken again as a device's or a source's, while a
+/// folder apart from it is taken.
+#[tokio::test]
+async fn unreadable_rule_holds_up_no_other_device() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (spoiled, spoiled_at) = rig.folder("car").await;
+        let (kept, kept_at) = rig.folder("bike").await;
+        rig.ready(spoiled).await;
+        rig.ready(kept).await;
+        rig.want_everything(spoiled).await;
+        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+        let spoil =
+            r#"UPDATE sync_rule SET query_json = replace(query_json, '"album"', '"tempo"')"#;
+        assert_eq!(db.execute(spoil, []).unwrap(), 1);
+        drop(db);
+        let moved = rig.scratch.0.join("bike moved");
+        std::fs::rename(&kept_at, &moved).unwrap();
+        rig.machine.say();
+        rig.until(kept, "away", |found| !found.device.connection.attached)
+            .await;
+        std::fs::rename(&moved, &kept_at).unwrap();
+        rig.machine.say();
+        rig.ready(kept).await;
+        let in_field = || (ErrorCode::Invalid, Some("path".to_owned()));
+        let inside = spoiled_at.join("in");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert_eq!(refusal(rig.try_add(&inside).await.unwrap_err()), in_field());
+        let refused = rig.try_source(&inside, "music").await.unwrap_err();
+        assert_eq!(refusal(refused), in_field());
+        let apart = rig.scratch.0.join("boat");
+        std::fs::create_dir_all(&apart).unwrap();
+        rig.try_add(&apart).await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_folder_is_set_up_synced_and_the_second_sync_has_nothing_to_do() {
     bounded(async {

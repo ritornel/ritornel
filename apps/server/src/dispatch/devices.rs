@@ -671,10 +671,10 @@ impl Shown<'_> {
         Ok((now, target))
     }
 
-    fn device(&self, id: Id) -> Result<WireDevice, RpcError> {
-        let (now, target) = self.target(id)?;
-        let plan = self.plan(id)?;
-        self.with_plan(&now, &target, plan.as_ref())
+    fn device(&self, target: &SyncTarget) -> Result<WireDevice, RpcError> {
+        let now = Now::of(&self.core.synced().known(target.id));
+        let plan = self.plan(target.id)?;
+        self.with_plan(&now, target, plan.as_ref())
     }
 
     fn with_plan(
@@ -1233,7 +1233,7 @@ impl Core {
         let mut devices = Vec::new();
         for (id, target) in at.library.sync_targets_each().map_err(in_library)? {
             match target {
-                Ok(_) => devices.push(at.device(id)?),
+                Ok(target) => devices.push(at.device(&target)?),
                 Err(error @ ritornel_engine::Error::Corrupt(_)) => {
                     tracing::warn!(device = %id, %error, "leaving out a device it cannot read");
                 }
@@ -1551,7 +1551,7 @@ impl Core {
     ) -> Result<DeviceUpdated, RpcError> {
         Ok(DeviceUpdated {
             receipt: Receipt::done(command.into(), rev.map(revision)),
-            device: at.device(target)?,
+            device: at.device(&self.target(at, target)?)?,
         })
     }
 
@@ -1813,7 +1813,8 @@ impl Core {
             return self.changed_device(at, command.id, Some(written.revision), id);
         }
         let name = name(&params.name)?;
-        let targets = at.library.sync_targets().map_err(in_library)?;
+        let library = at.library;
+        let targets = library.sync_targets_without_rules().map_err(in_library)?;
         let of_marker = |token: Token| {
             targets
                 .iter()
@@ -1931,7 +1932,7 @@ impl Core {
             library,
         };
         let volumes = self.synced().volumes();
-        for target in library.sync_targets().map_err(in_library)? {
+        for target in library.sync_targets_without_rules().map_err(in_library)? {
             if let Some(path) = at.occupied_by(&target, &volumes)?
                 && folders_overlap(folder, &path)
             {

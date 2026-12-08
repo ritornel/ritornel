@@ -3601,7 +3601,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_permission_grants_nothing_and_is_refused_in_params() {
+    fn unknown_permission_is_never_granted() {
         let (core, _scratch) = core();
         let unknown = Permission::parse("mixes:write");
         let held = ritornel_contract::PermissionSet::from_slice(&[

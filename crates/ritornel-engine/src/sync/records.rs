@@ -612,7 +612,7 @@ fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
 }
 
 impl Bare {
-    fn whole(self, connection: &Connection) -> Result<SyncTarget, Error> {
+    fn whole(self, connection: &Connection, with_rules: bool) -> Result<SyncTarget, Error> {
         let Self {
             row,
             mut target,
@@ -638,7 +638,9 @@ impl Bare {
             .transpose()?;
         target.identities = identities(connection, row)?;
         target.epoch = epoch(connection, row)?.map(|(_, number, root)| (number, root));
-        target.rules = rules(connection, row)?;
+        if with_rules {
+            target.rules = rules(connection, row)?;
+        }
         (target.tracks, target.albums) = connection.query_row(
             "SELECT count(DISTINCT now.id), count(DISTINCT rel.id)
              FROM device_object so
@@ -914,17 +916,21 @@ fn end_epoch(write: &Write<'_>, target: i64, reason: &str) -> Result<(), Error> 
 pub type TargetRead = (Id, Result<SyncTarget, Error>);
 
 impl LibraryStore {
-    /// Every target that is not forgotten, from the first seen.
-    pub fn sync_targets(&self) -> Result<Vec<SyncTarget>, Error> {
-        self.sync_targets_each()?
-            .into_iter()
-            .map(|(_, target)| target)
-            .collect()
+    /// Every target that is not forgotten, from the first seen, without its
+    /// rules, which are left empty: what each is and where, which a rule this
+    /// server cannot read does not hold up for the others.
+    pub fn sync_targets_without_rules(&self) -> Result<Vec<SyncTarget>, Error> {
+        let each = self.read_targets(false)?.into_iter();
+        each.map(|(_, target)| target).collect()
     }
 
     /// Every target by its ID, each read alone, so that a list of many can
     /// leave out one whose stored words this server does not know.
     pub fn sync_targets_each(&self) -> Result<Vec<TargetRead>, Error> {
+        self.read_targets(true)
+    }
+
+    fn read_targets(&self, with_rules: bool) -> Result<Vec<TargetRead>, Error> {
         self.read_snapshot(|connection| {
             let mut statement = connection.prepare_cached(&format!("{TARGET} ORDER BY t.id"))?;
             let found: Vec<Bare> = statement
@@ -932,7 +938,7 @@ impl LibraryStore {
                 .collect::<Result<_, rusqlite::Error>>()?;
             Ok(found
                 .into_iter()
-                .map(|one| (one.target.id, one.whole(connection)))
+                .map(|one| (one.target.id, one.whole(connection, with_rules)))
                 .collect())
         })
     }
@@ -944,7 +950,7 @@ impl LibraryStore {
                 .prepare_cached(&format!("{TARGET} AND t.public_uuid = ?1"))?
                 .query_row([target.as_bytes()], bare)
                 .optional()?
-                .map(|one| one.whole(connection))
+                .map(|one| one.whole(connection, true))
                 .transpose()
         })
     }

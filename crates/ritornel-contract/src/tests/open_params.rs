@@ -24,6 +24,8 @@ const UNKNOWN: &str = "not_a_word_of_this_contract";
 /// One step from a schema towards where an open enum sits in it.
 #[derive(Debug, Clone)]
 enum Step {
+    /// Into the definition a `$ref` names.
+    Ref,
     /// A member of an object.
     Member(String),
     /// An item of an array.
@@ -32,6 +34,45 @@ enum Step {
     Branch(usize),
     /// The open enum itself.
     Word(String),
+}
+
+/// Keywords whose schemas the test builds no value through: an open enum
+/// under one fails the test rather than leave its params unproven.
+const UNBUILT: &[&str] = &[
+    "allOf",
+    "prefixItems",
+    "propertyNames",
+    "patternProperties",
+    "dependentSchemas",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+];
+
+/// `paths`, each with `step` before it.
+fn under(found: &mut Vec<Vec<Step>>, step: &Step, paths: Vec<Vec<Step>>) {
+    found.extend(
+        paths
+            .into_iter()
+            .map(|path| [vec![step.clone()], path].concat()),
+    );
+}
+
+/// One value of two built for the same schema: the members of both, or
+/// the other where the first has none.
+fn merged(members: Value, other: Value) -> Value {
+    match (members, other) {
+        (Value::Object(mut members), Value::Object(more)) => {
+            members.extend(more);
+            Value::Object(members)
+        }
+        (Value::Object(members), other) if members.is_empty() => other,
+        (members, other) => panic!("{members} and {other} do not make one value"),
+    }
 }
 
 /// The committed schema, read where every client reads it.
@@ -71,35 +112,47 @@ impl<'a> Schema<'a> {
     /// the definitions on the way, so a recursive one is followed once.
     fn paths(&self, schema: &'a Value, within: &mut Vec<&'a str>) -> Vec<Vec<Step>> {
         let mut found = Vec::new();
-        let mut under = |step: Step, paths: Vec<Vec<Step>>| {
-            for path in paths {
-                found.push([vec![step.clone()], path].concat());
-            }
-        };
         if let Some(reference) = schema["$ref"].as_str() {
             let (name, def) = self.named(reference);
             if self.open.contains(name) {
-                return vec![vec![Step::Word(name.to_owned())]];
+                found.push(vec![Step::Word(name.to_owned())]);
+            } else if !within.contains(&name) {
+                within.push(name);
+                under(&mut found, &Step::Ref, self.paths(def, within));
+                within.pop();
             }
-            if within.contains(&name) {
-                return Vec::new();
-            }
-            within.push(name);
-            let paths = self.paths(def, within);
-            within.pop();
-            return paths;
         }
         for key in ["oneOf", "anyOf"] {
             for (index, branch) in schema[key].as_array().into_iter().flatten().enumerate() {
-                under(Step::Branch(index), self.paths(branch, within));
+                under(&mut found, &Step::Branch(index), self.paths(branch, within));
             }
         }
         for (name, member) in schema["properties"].as_object().into_iter().flatten() {
-            under(Step::Member(name.clone()), self.paths(member, within));
+            under(
+                &mut found,
+                &Step::Member(name.clone()),
+                self.paths(member, within),
+            );
         }
         for key in ["items", "additionalProperties"] {
             if schema[key].is_object() {
-                under(Step::Item, self.paths(&schema[key], within));
+                under(&mut found, &Step::Item, self.paths(&schema[key], within));
+            }
+        }
+        for key in UNBUILT {
+            let inner: Vec<&Value> = match &schema[*key] {
+                Value::Array(schemas) => schemas.iter().collect(),
+                Value::Object(schemas)
+                    if matches!(*key, "patternProperties" | "dependentSchemas") =>
+                {
+                    schemas.values().collect()
+                }
+                inner @ Value::Object(_) => vec![inner],
+                _ => Vec::new(),
+            };
+            for inner in inner {
+                let paths = self.paths(inner, within);
+                assert!(paths.is_empty(), "an open enum under `{key}` in {schema}");
             }
         }
         found
@@ -108,28 +161,29 @@ impl<'a> Schema<'a> {
     /// The least value of `schema` that follows `path`, with `word` where
     /// the path ends in an open enum.
     fn value(&self, schema: &Value, path: &[Step], word: &dyn Fn(&Value) -> Value) -> Value {
+        // A `$ref` beside members is the definition's members and its own,
+        // as a tagged union's arm is its tag beside the event it names.
         if let Some(reference) = schema["$ref"].as_str() {
             let (_, def) = self.named(reference);
-            return match path {
-                [Step::Word(_)] => word(def),
-                _ => self.value(def, path, word),
+            let (inner, outer) = match path {
+                [Step::Word(_)] => return word(def),
+                [Step::Ref, inner @ ..] => (inner, &[][..]),
+                outer => (&[][..], outer),
             };
+            return merged(
+                self.members(schema, outer, word),
+                self.value(def, inner, word),
+            );
         }
+        // An enum flattened into a struct is the struct's members too.
         let branches = schema["oneOf"].as_array().or(schema["anyOf"].as_array());
         if let Some(branches) = branches {
-            let (index, rest) = match path {
-                [Step::Branch(index), rest @ ..] => (*index, rest),
-                _ => (0, path),
+            let (index, inner, outer) = match path {
+                [Step::Branch(index), inner @ ..] => (*index, inner, &[][..]),
+                outer => (0, &[][..], outer),
             };
-            let branch = self.value(&branches[index], rest, word);
-            // An enum flattened into a struct is the struct's members too.
-            return match (self.members(schema, &[], word), branch) {
-                (Value::Object(mut members), Value::Object(more)) => {
-                    members.extend(more);
-                    Value::Object(members)
-                }
-                (_, branch) => branch,
-            };
+            let branch = self.value(&branches[index], inner, word);
+            return merged(self.members(schema, outer, word), branch);
         }
         if let Some(constant) = schema.get("const") {
             return constant.clone();
@@ -252,13 +306,8 @@ fn every_open_word_in_params_is_refused_when_unknown() {
         }
     }
     // What the schema says is open in params is what the generator opened.
-    assert!(
-        schema
-            .open
-            .iter()
-            .all(|name| OPEN_IN_ANSWERS.contains(name))
-    );
-    assert!(schema.open.contains("Topic"), "{:?}", schema.open);
+    let generated: BTreeSet<&str> = OPEN_IN_ANSWERS.iter().copied().collect();
+    assert_eq!(schema.open, generated);
     assert!(
         !types.is_empty() && tried >= types.len(),
         "{tried} in {types:?}"

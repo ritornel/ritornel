@@ -338,6 +338,10 @@ impl ServerStore {
             let Some(row) = held else {
                 return Ok(None);
             };
+            // Only a grant this server can read is carried on.
+            let sql = "SELECT permissions_json FROM session WHERE id = ?1";
+            let granted: String = transaction.query_row(sql, [row], sql_row::scalar)?;
+            permissions_from_json(&granted)?;
             let token = SessionToken::generate(entropy)?;
             let session = new_id(now_ms, entropy)?;
             transaction.execute(
@@ -1029,6 +1033,27 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(store.link_sessions(), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn renewal_of_unknown_permission_is_refused() {
+        let store = store();
+        let current = joined(&store, Id::from_bytes([0x59; 16]));
+        store
+            .transact(move |transaction, _, _| {
+                let sql = r#"UPDATE session SET permissions_json = '["library:read","mixes:write"]'
+                             WHERE public_uuid = ?1"#;
+                Ok(transaction.execute(sql, [current.as_bytes()])?)
+            })
+            .unwrap();
+        let renewed = store.renew_link_session(current, command(1));
+        assert!(matches!(renewed, Err(Error::Corrupt(_))), "{renewed:?}");
+        let links = store.read(|connection| {
+            let sql = "SELECT count(*) FROM session WHERE peer_server_uuid IS NOT NULL";
+            Ok(connection.query_row(sql, [], sql_row::scalar::<i64>)?)
+        });
+        assert_eq!(links.unwrap(), 1);
+        assert!(store.stored_result(command(1)).unwrap().is_none());
     }
 
     #[test]

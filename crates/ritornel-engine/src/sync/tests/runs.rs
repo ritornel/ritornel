@@ -673,7 +673,7 @@ fn a_new_epoch_ends_the_records_of_the_one_before_and_forgetting_ends_them_all()
     assert!(at.library.has_sync_targets().unwrap());
     at.library.forget_sync_target(request(), at.target).unwrap();
     assert!(!at.library.has_sync_targets().unwrap());
-    assert!(at.library.sync_targets().unwrap().is_empty());
+    assert!(at.library.sync_targets_without_rules().unwrap().is_empty());
     assert!(matches!(
         at.library.forget_sync_target(request(), at.target),
         Err(Error::NotFound(_))
@@ -1275,9 +1275,9 @@ fn saved_query_with_unknown_word_is_neither_stored_nor_read() {
 
 /// A stored rule holding a word this server does not know, as from a newer
 /// server on the same library, is refused wherever the rules are read: the
-/// target, its claims, and every target read at once, which a writer that
-/// must know them all does. Read one by one, only that target fails. Reads
-/// that do not take the rules still answer, and mending the rule mends all.
+/// target and its claims. Read one by one, only that target fails. Reads
+/// that do not take the rules, every target's identity and place among
+/// them, still answer, and mending the rule mends all.
 #[test]
 fn stored_rule_with_unknown_word_fails_reads_of_its_rules_only() {
     use ritornel_contract::SyncRuleSpec;
@@ -1330,7 +1330,11 @@ fn stored_rule_with_unknown_word_fails_reads_of_its_rules_only() {
             refused_unknown(at.library.sync_rule_claims(at.target)),
             "{spoil}"
         );
-        assert!(refused_unknown(at.library.sync_targets()), "{spoil}");
+        let places = at.library.sync_targets_without_rules().unwrap();
+        assert!(
+            matches!(places.as_slice(), [target] if target.id == at.target),
+            "{spoil}"
+        );
         let each = at.library.sync_targets_each().unwrap();
         assert!(matches!(each.as_slice(), [(id, read)] if *id == at.target && read.is_err()));
         at.library.list_albums(&ListParams::default()).unwrap();
@@ -1338,7 +1342,7 @@ fn stored_rule_with_unknown_word_fails_reads_of_its_rules_only() {
         set(mend);
         let mended = at.library.sync_target(at.target).unwrap().unwrap();
         assert_eq!(mended.rules.len(), 1);
-        at.library.sync_targets().unwrap();
+        assert!(at.library.sync_targets_each().unwrap()[0].1.is_ok());
     }
 }
 

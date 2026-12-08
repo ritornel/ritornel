@@ -359,7 +359,7 @@ impl Predicate {
     }
 }
 
-open_enum! { in_params
+open_enum! {
     /// The name of a predicate, as the descriptor lists what a list supports.
     pub enum PredicateName {
         /// [`Predicate::ByArtist`].
@@ -980,7 +980,6 @@ pub struct ListSupport {
     #[cfg_attr(test, ts(type = "Array<SortKey | (string & {})>"))]
     pub sorts: Vec<SortKey>,
     /// The predicates a filter on it may use.
-    #[cfg_attr(test, ts(type = "Array<PredicateName | (string & {})>"))]
     pub predicates: Vec<PredicateName>,
 }
 

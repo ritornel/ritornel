@@ -739,7 +739,18 @@ pub struct DeviceAmount {
 /// One rule, with what it comes to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+// Only a server writes a rule with what it comes to, so TypeScript opens
+// its list and its sort keys, which `SyncRuleSpec` keeps closed.
+#[cfg_attr(
+    test,
+    ts(type = "Omit<SyncRuleSpec, \"list\" | \"query\"> & DeviceAmount & {
+/** What of it does not fit. */
+cut: DeviceAmount,
+list: ListKind | (string & {}),
+query: Omit<Query, \"sort\"> & {
+  sort?: Array<Omit<Sort, \"key\"> & { key: SortKey | (string & {}) }>,
+}, }")
+)]
 pub struct SyncRule {
     /// The rule as it is set.
     #[serde(flatten)]

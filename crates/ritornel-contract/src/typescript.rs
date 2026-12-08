@@ -32,9 +32,8 @@ use ts_rs::{Config, TS, TypeVisitor};
 use crate::methods::{Method, MethodKind, MethodVisitor, OnSatellite, visit_methods};
 use crate::{
     CONTRACT_VERSION, EVENT_METHOD, Event, FILTER_VERSION, IMAGE_SIZES, MAX_CLIENT_TEXT,
-    MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NONCE_PARAM, Permission, PredicateName,
-    PublicDescriptor, Receipt, RpcError, SocketTicket, TICKET_PARAM, TokenRole, Topic, capability,
-    route,
+    MEDIA_TOKEN_PARAM, MIN_CONTRACT_VERSION, NONCE_PARAM, Permission, PublicDescriptor, Receipt,
+    RpcError, SocketTicket, TICKET_PARAM, TokenRole, Topic, capability, route,
 };
 
 /// The file, from the repository root.
@@ -232,8 +231,6 @@ pub(super) fn generate() -> String {
     declarations.visit::<Receipt>();
     declarations.visit::<Event>();
     declarations.visit::<Topic>();
-    // Named only where a field says it is open, which ts-rs does not follow.
-    declarations.visit::<PredicateName>();
     declarations.visit::<Permission>();
     declarations.visit::<TokenRole>();
     declarations.visit::<RpcError>();

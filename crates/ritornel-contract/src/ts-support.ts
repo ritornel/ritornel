@@ -44,7 +44,7 @@ export function can(descriptor: Descriptor, method: MethodName, link = false): b
     }
   }
   if (row.requiresHub && descriptor.role !== "hub") return false;
-  const supports = (version: number, minVersion: number, permissions: readonly Permission[]) =>
+  const supports = (version: number, minVersion: number, permissions: readonly string[]) =>
     contractsCompatible(CONTRACT_VERSION, MIN_CONTRACT_VERSION, version, minVersion) &&
     version >= row.since &&
     row.needs.every((need) => permissions.includes(need));
