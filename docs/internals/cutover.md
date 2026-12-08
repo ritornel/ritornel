@@ -70,7 +70,7 @@ Clients are updated to contract v18 with the servers. A reverse proxy in front o
 
 A backup is restored by stopping the server, putting the backup's `server.db`, `library.db` and `config.toml` (when present) into an empty data directory, and starting the server on it, as each backup's `README.txt` says. Last.fm API credentials are never in a backup: set `RITORNEL_LASTFM_API_KEY` and `RITORNEL_LASTFM_API_SECRET`, or place `lastfm.env`, in the restored data directory. A backup copies `library.db` whole, derived tables included (`"includesDerivedTables": true` in its manifest), and copies `server.db` with the tables `schema/tables.toml` marks `backup = false` cleared and scrobbling unbound (`copy_durable_server` in `crates/ritornel-engine/src/backup.rs`, which calls `service_session::unbind_copy`; pre-migration snapshots use `unbind_scrobbling`). A restored server has scrobbling off and bound to no place, and each Last.fm account waits under `scrobbling.held_until_import.<account>` in `library_setting` until its next import ("Copied and restored data directories" and "Last.fm" in `docs/internals/history.md`).
 
-`ritornel-diff restore` (`crates/ritornel-diff`) checks a restore offline. It checks durable-only backups, whose `backup = false` tables are empty or left out. No shipped command produces such a backup today: an on-demand `ritornelctl backup` keeps `library.db` whole (`"includesDerivedTables": true`), so `ritornel-diff restore` cannot pass against it. Such a backup is checked instead by restoring it into a scratch data directory, starting a server on it with `--backup-dir <scratch-folder> --no-volumes --no-media-session --listen 127.0.0.1:0 --output none` and Last.fm credentials unset, and comparing what that server reports with the source. The tool reads three folders of stopped databases with no `-wal`, `-shm` or `-journal` file beside them:
+`ritornel-diff restore` (`crates/ritornel-diff`) checks a restore offline. It checks durable-only backups, whose `backup = false` tables are empty or left out. No shipped command produces such a backup today: an on-demand `ritornelctl backup` keeps `library.db` whole (`"includesDerivedTables": true`), so `ritornel-diff restore` cannot pass against it. Such a backup is checked table by table instead, as "Comparing an on-demand backup" below says. The tool reads three folders of stopped databases with no `-wal`, `-shm` or `-journal` file beside them:
 
 ```text
 ritornel-diff restore --source <dir> --backup <dir> --restored <dir> [--expected <dir>] [--format json]
@@ -82,6 +82,27 @@ ritornel-diff restore --source <dir> --backup <dir> --restored <dir> [--expected
 - `--expected`, where given, holds the derived tables the restore should rebuild in place of the source's.
 
 For every table `schema/tables.toml` marks `backup = true`, it compares the source with the backup, after applying the backup's own changes (the per-account holds and the unbound scrobbling), and the backup with the restored copy. Tables marked `backup = false` must be empty in the backup or absent from it, and the restored copy's rebuilt derived tables must match the source or `--expected`. A restored data directory has no `credential` file, so its first start revokes the local owner's `session` and issues a new one (`apps/server/src/credential.rs`), and `session` differs from the backup by that rotation. It also checks every input's schema against the shipped migrations and, on Unix, that the backup's and the restored copy's databases are `0600`. It exits 0 only when every check passes, and prints up to twenty mismatched keys per table.
+
+### Comparing an on-demand backup
+
+An on-demand `ritornelctl backup` is verified by comparing the hub it was taken from with a restored copy of it. The comparison holds only under these conditions:
+
+- The source hub is idle when the backup is taken: nothing is playing, no job is running, and nothing waits in `observation_outbox`. It is stopped cleanly after the backup and before the comparison, and nothing is written to it in between but the backup's own record: its `backup.last`, and the clearing of any earlier `backup.failed`.
+- The backup's `server.db` and `library.db` are restored into an empty scratch data directory, with no `credential` file. A server is started on it once with `--backup-dir <scratch-folder> --no-volumes --no-media-session --listen 127.0.0.1:0 --output none` and Last.fm credentials unset, allowed to finish projecting (`catalog_revision` equal to `projected_catalog_revision` and `history_rebuild_pending` 0 in `library_meta`), and stopped cleanly.
+
+The comparison covers every table `schema/tables.toml` marks `backup = true` in `server.db` and in `library.db`, and every derived table (`backup = false`) of `library.db`, along with the full-text index `search_text`, keyed by `rowid`. Derived tables must not differ at all. A backed-up table may differ only as the following list allows, and any other difference, in these tables or any other, fails the verification:
+
+| Table | What may differ in the restored copy |
+|---|---|
+| `server.service_session` | `scrobble_from_ms` is `NULL`. No other column changes (`service_session::unbind_copy`). |
+| `server.server_setting` | `<service>.scrobbling_place` is absent where scrobbling was on. On a hub's first backup, `backup.last` is present only in the source; on a repeated backup, the restored copy holds the earlier backup's `backup.last` and the source the new one. A `backup.failed` row that the backup cleared is present only in the restored copy. |
+| `server.session` | The copied local-owner row gains `revoked_at_ms`, and exactly one new local-owner row is added (`apps/server/src/credential.rs`). |
+| `library.library_setting` | Each service account has one `scrobbling.held_until_import.<account>` row: created, or with its `sinceMs` and `rev` stamped again when the source already held one (its `takenAtMs` stays the earlier time). Any `scrobbling.restored.<account>` row is absent. |
+| `library.history_delivery` | Only rows in state `unknown` that an import marked to be sent again change, and only in `detail`, `next_attempt_at_ms`, `updated_at_ms` and `rev` (`unmark_restored` in `crates/ritornel-history/src/delivery_store.rs`). |
+| `library.library_meta` | `rev` is higher by exactly 1 when the library has at least one service account. No other column changes. |
+| `library.library_revision` | Exactly one `history.deliver` row is added, at that revision, when the library has at least one service account. |
+
+`hold_sending` writes the holds, removes the post-restore windows and takes back the marks to send again in the backup's copy without a revision of its own. The restored server's first start stamps the holds in one write (`opened_restored`), which is the added revision. `restore_diff` in `apps/server/tests/integration/restore_diff.rs` builds a hub with two Last.fm accounts, scrobbling on, accepted and re-marked deliveries, a dormant hold, a post-restore window, an earlier backup and a failed one after it, and checks this list exactly.
 
 ## Decisions
 
