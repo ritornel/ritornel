@@ -1026,14 +1026,15 @@ impl ServerStore {
         })
     }
 
-    /// The job of this kind and key that ended last, however it ended.
+    /// The newest finished job of this kind and key. Jobs with the same key run
+    /// one at a time, so their row order survives a wall-clock correction.
     pub fn last_ended_job(&self, kind: &str, dedupe_key: &str) -> Result<Option<Job>, Error> {
         self.read(|connection| {
             JobRow::query_optional(
                 connection,
                 "FROM job WHERE kind = ?1 AND dedupe_key = ?2
                    AND finished_at_ms IS NOT NULL
-                 ORDER BY finished_at_ms DESC, id DESC LIMIT 1",
+                 ORDER BY id DESC LIMIT 1",
                 (kind, dedupe_key),
             )?
             .map(Job::try_from)

@@ -196,7 +196,9 @@ impl Core {
             match last {
                 Ok(last) => {
                     let ended = last.and_then(|job| job.finished_at_ms);
-                    if ended.is_some_and(|ended| now_ms.saturating_sub(ended) < after_ms) {
+                    if ended
+                        .is_some_and(|ended| (0..after_ms).contains(&now_ms.saturating_sub(ended)))
+                    {
                         return Rescan::NotDue;
                     }
                 }

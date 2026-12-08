@@ -331,6 +331,18 @@ impl Rig {
 }
 
 #[test]
+fn backward_clock_step_triggers_one_timer_rescan() {
+    let mut rig = Rig::new();
+    rig.at(T0 + 10 * SECOND);
+    rig.set_back(HOUR);
+    rig.look();
+    assert_eq!(rig.jobs().len(), 2, "the previous scan ended in the future");
+    rig.run_jobs();
+    rig.look();
+    assert_eq!(rig.jobs().len(), 2, "the new scan is still fresh");
+}
+
+#[test]
 fn a_clock_set_back_while_changes_settle_does_not_hold_the_rescan_up() {
     let mut rig = Rig::new();
     assert_eq!(rig.jobs().len(), 1);

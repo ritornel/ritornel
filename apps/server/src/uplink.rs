@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use ritornel_client::contract::{
     CONTRACT_VERSION, ClientKind, ErrorCode, HelloParams, HubStatus, Id, MIN_CONTRACT_VERSION,
@@ -63,7 +64,7 @@ struct Reach {
     /// Why the last try failed, while the hub does not answer.
     problem: Option<String>,
     /// When a connection was last tried and failed.
-    failed_at_ms: Option<i64>,
+    failed_at: Option<Instant>,
     /// Whether the hub advertised portable sync, once it has answered hello.
     portable_sync: Option<bool>,
     /// The hub's advertised contract range, capabilities, and link-session
@@ -79,7 +80,7 @@ struct Reach {
 /// How long after a failed try a call is answered at once, without trying
 /// again: a client that calls ten times a second while the hub is away is
 /// not kept waiting on each.
-const RETRY_AFTER_MS: i64 = 2_000;
+const RETRY_AFTER: Duration = Duration::from_secs(2);
 
 /// How long a call waits for the hub's answer: a lookup of an album's
 /// discs as long as it can take
@@ -489,7 +490,7 @@ impl Uplink {
             reach.via = Some(via);
         }
         reach.problem = None;
-        reach.failed_at_ms = None;
+        reach.failed_at = None;
         drop(reach);
         if answers_changed || info_changed {
             self.changes.send_modify(|count| *count += 1);
@@ -654,8 +655,8 @@ impl Uplink {
     ) -> Result<Client, String> {
         {
             let reach = lock(&self.reach);
-            if let (Some(failed), Some(problem)) = (reach.failed_at_ms, &reach.problem)
-                && self.clock.now_ms().saturating_sub(failed) < RETRY_AFTER_MS
+            if let (Some(failed), Some(problem)) = (reach.failed_at, &reach.problem)
+                && self.clock.instant().duration_since(failed) < RETRY_AFTER
             {
                 return Err(problem.clone());
             }
@@ -711,7 +712,7 @@ impl Uplink {
         };
         if report_loss {
             self.lost(&why);
-            lock(&self.reach).failed_at_ms = Some(self.clock.now_ms());
+            lock(&self.reach).failed_at = Some(self.clock.instant());
         }
         Err(why)
     }
@@ -1644,6 +1645,31 @@ pub(crate) mod wait_tests {
             std::sync::Arc::new(SystemClock),
             Duration::from_secs(8),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backward_clock_step_does_not_extend_the_redial_delay() {
+        use crate::testing::SetClock;
+        use std::sync::Arc;
+
+        let clock = Arc::new(SetClock::at(60_000));
+        let mut uplink = uplink();
+        uplink.clock = clock.clone();
+        let failure = uplink.connect(None, true).await.unwrap_err();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        uplink
+            .link
+            .routes
+            .push(listener.local_addr().unwrap().to_string());
+        clock.set(0);
+        tokio::time::advance(Duration::from_millis(1_999)).await;
+        assert_eq!(uplink.connect(None, true).await.unwrap_err(), failure);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::time::resume();
+        tokio::select! {
+            accepted = listener.accept() => { accepted.unwrap(); }
+            result = uplink.connect(None, true) => panic!("expected a redial, got {result:?}"),
+        }
     }
 
     #[tokio::test]

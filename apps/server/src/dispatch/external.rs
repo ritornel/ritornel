@@ -751,8 +751,8 @@ impl Core {
     /// An external player began to play or ceased to: the machine stays
     /// awake to send it audio. Called with the player held.
     pub(super) fn external_sounds(&self, id: Id, sounds: bool) {
-        let now = self.clock.now_ms();
         let mut awake = lock(&self.awake);
+        let now = self.clock.instant();
         awake.activity.sounds(id, sounds, now);
         awake.follow_the_rule(now);
     }
@@ -1667,7 +1667,7 @@ mod tests {
             !crate::awake::keeps_awake(
                 ritornel_contract::Awake::WhileActive { minutes: 0 },
                 &lock(&hub.core.awake).activity,
-                hub.core.clock.now_ms(),
+                hub.core.clock.instant(),
             ),
             "disposed UPnP slot must clear awake sounding state"
         );
@@ -1770,7 +1770,7 @@ mod tests {
             !crate::awake::keeps_awake(
                 ritornel_contract::Awake::WhileActive { minutes: 0 },
                 &lock(&hub.core.awake).activity,
-                hub.core.clock.now_ms(),
+                hub.core.clock.instant(),
             ),
             "playback.stop on poisoned UPnP slot must clear awake sounding state"
         );

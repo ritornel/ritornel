@@ -889,10 +889,9 @@ impl Core {
     /// Forgets what this hub keeps of a satellite only while it is linked.
     fn satellite_unlinked(&self, stores: &Stores, satellite: Id) {
         self.player_unlinked(stores, satellite);
-        let now = self.clock.now_ms();
         let mut awake = lock(&self.awake);
         awake.activity.forget(satellite);
-        awake.follow_the_rule(now);
+        awake.follow_the_rule(self.clock.instant());
     }
 
     /// Ends the link sessions `revoked`, which `server.db` has revoked: their

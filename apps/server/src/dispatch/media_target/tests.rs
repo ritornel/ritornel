@@ -1341,7 +1341,7 @@ async fn satellite_does_not_read_when_media_subscription_is_refused() {
             .unwrap();
 
         // Stop the follower and release all filler slots, then verify a fresh
-        // ordinary uplink connection succeeds right away (no `failed_at_ms`
+        // ordinary uplink connection succeeds right away (no `failed_at`
         // backoff from the follower's HTTP 503).
         desk_core.unfollow();
         for session in &fillers {

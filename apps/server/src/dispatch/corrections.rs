@@ -1346,7 +1346,7 @@ mod tests {
         assert_eq!(core.peer_health(peer).last_seen_at_ms, Some(t0));
         let awake_before = {
             let awake = super::super::lock(&core.awake);
-            crate::awake::keeps_awake(awake.setting, &awake.activity, core.now_ms())
+            crate::awake::keeps_awake(awake.setting, &awake.activity, core.clock.instant())
         };
         assert!(!awake_before);
 
@@ -1355,7 +1355,7 @@ mod tests {
         assert_eq!(core.peer_health(peer).last_seen_at_ms, Some(t1));
         let awake_after = {
             let awake = super::super::lock(&core.awake);
-            crate::awake::keeps_awake(awake.setting, &awake.activity, core.now_ms())
+            crate::awake::keeps_awake(awake.setting, &awake.activity, core.clock.instant())
         };
         assert!(awake_after);
     }
@@ -1426,7 +1426,7 @@ mod tests {
             assert_eq!(core.peer_health(peer).last_seen_at_ms, Some(t0));
             let awake_after = {
                 let awake = super::super::lock(&core.awake);
-                crate::awake::keeps_awake(awake.setting, &awake.activity, core.now_ms())
+                crate::awake::keeps_awake(awake.setting, &awake.activity, core.clock.instant())
             };
             assert!(!awake_after);
             let summary = call(&core, &owner, "curation.list", json!({})).unwrap();
