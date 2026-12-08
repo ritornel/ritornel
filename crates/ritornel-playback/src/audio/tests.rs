@@ -1727,7 +1727,6 @@ impl Pipeline {
             entropy,
             checkpoint_every_ms: crate::CHECKPOINT_EVERY_MS,
             close_output_after_ms,
-            fail_at_position_ms: None,
         };
         let (player, _) = Player::restore(setup, renderer, &server, Some(&library)).unwrap();
         Self {

@@ -52,7 +52,7 @@ invent = ["ritornel-engine/invent"]
 # the fail points that abort the server as a crash would. Off in every
 # shipped build, whose binary holds neither. The tests turn it on through
 # the dev-dependency on this package below.
-test-hooks = ["ritornel-playback/test-support"]
+test-hooks = ["ritornel-playback/test-hooks"]
 
 [build-dependencies]
 ritornel-build.workspace = true

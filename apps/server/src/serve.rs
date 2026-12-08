@@ -5,14 +5,14 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 
-use ritornel_engine::{Clock, Entropy, OsEntropy, ScanSettings, SystemClock, new_id};
+use ritornel_engine::{Clock, Entropy, OsEntropy, SystemClock, new_id};
 use ritornel_playback::Output;
 use tracing::{error, info};
 
 use crate::cli::ServeArgs;
 use crate::config::{self, Flags, Settings};
 use crate::data_dir::{self, HeldDir};
-use crate::{Bounds, Env, Error, PlaybackRun, Run, Server, logs, platform};
+use crate::{Bounds, Env, Error, Run, Server, logs, platform};
 
 /// Why a run is stopping.
 #[derive(Debug, Clone, Copy)]
@@ -75,29 +75,15 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         "starting"
     );
 
-    let hooks = TestHooks::read(env);
-    let jobs = Run {
+    let mut jobs = Run {
         external_players: Some(settings.external_players.clone()),
         boot_id: Some(boot_id),
-        scan: hooks.scan(),
-        playback: playback(args.output.as_deref(), &settings, &hooks),
-        lastfm: crate::LastfmRun {
-            #[cfg(feature = "lastfm")]
-            credentials: lastfm_credentials(env),
-            base_url: hooks.lastfm_url,
-            chunk: hooks.lastfm_chunk,
-            page_size: hooks.lastfm_page,
-            fail_after_batch: hooks.fail_after_import_batch,
-        },
-        musicbrainz_url: hooks.musicbrainz_url,
         watch: crate::WatchRun::on(),
         backup_dir: settings.backup_dir.clone(),
         keep_awake: true,
-        computer_name: hooks.computer_name.or_else(crate::platform::computer_name),
         name: settings.name.clone(),
         transcode: settings.transcode.clone(),
         cache_bytes: settings.cache_bytes,
-        audio_pace: None,
         log_level: Some(settings.log_level),
         origins: settings.origins,
         #[cfg(feature = "portable-sync")]
@@ -110,7 +96,23 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
                 .then(|| Arc::new(crate::SystemMtp) as Arc<dyn crate::MtpHost>),
             ..crate::DevicesRun::default()
         },
+        ..Run::default()
     };
+    jobs.playback.output = match args.output.as_deref() {
+        Some("default") => Some(Output::Default),
+        Some("null") => Some(Output::Null { speed: 1 }),
+        Some(_) => None,
+        None => Output::has_device().then_some(Output::Default),
+    };
+    jobs.playback.volume_curve = settings.volume_curve;
+    jobs.playback.media_session = !settings.no_media_session;
+    #[cfg(feature = "lastfm")]
+    {
+        jobs.lastfm.credentials = lastfm_credentials(env);
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    apply_test_hooks(&mut jobs, env);
+    jobs.computer_name = jobs.computer_name.or_else(crate::platform::computer_name);
     let run = run(held, args, settings, clock, entropy, jobs, out);
     match &run {
         Ok(()) => info!("stopped"),
@@ -239,85 +241,32 @@ fn run(
 ///   MusicBrainz request to, with no pause between them.
 /// - `RITORNEL_TEST_COMPUTER_NAME`: stands in for the machine's name, so
 ///   that a test need not know it.
-#[derive(Debug, Default)]
-struct TestHooks {
-    scan_batch_files: Option<usize>,
-    fail_after_scan_step: Option<i64>,
-    null_output_speed: Option<u32>,
-    fail_at_position_ms: Option<i64>,
-    #[cfg(any(test, feature = "test-hooks"))]
-    fail_saves_after_ms: Option<i64>,
-    fail_after_ingest: bool,
-    lastfm_url: Option<String>,
-    lastfm_chunk: Option<u64>,
-    lastfm_page: Option<u32>,
-    fail_after_import_batch: Option<u64>,
-    musicbrainz_url: Option<String>,
-    computer_name: Option<String>,
-}
-
-impl TestHooks {
-    #[cfg(any(test, feature = "test-hooks"))]
-    fn read(env: Env<'_>) -> Self {
-        let text = |name: &str| env(name).and_then(|value| value.into_string().ok());
-        let number = |name: &str| text(name).and_then(|value| value.parse::<i64>().ok());
-        let unsigned = |name: &str| number(name).and_then(|value| u64::try_from(value).ok());
-        Self {
-            scan_batch_files: number("RITORNEL_TEST_SCAN_BATCH_FILES")
-                .and_then(|files| usize::try_from(files).ok()),
-            fail_after_scan_step: number("RITORNEL_TEST_FAIL_AFTER_SCAN_STEP"),
-            null_output_speed: number("RITORNEL_TEST_NULL_OUTPUT_SPEED")
-                .and_then(|speed| u32::try_from(speed).ok()),
-            fail_at_position_ms: number("RITORNEL_TEST_FAIL_AT_POSITION_MS"),
-            fail_saves_after_ms: number("RITORNEL_TEST_FAIL_SAVES_AFTER_MS"),
-            fail_after_ingest: env("RITORNEL_TEST_FAIL_AFTER_INGEST").is_some(),
-            lastfm_url: text("RITORNEL_TEST_LASTFM_URL"),
-            lastfm_chunk: unsigned("RITORNEL_TEST_LASTFM_CHUNK"),
-            lastfm_page: number("RITORNEL_TEST_LASTFM_PAGE")
-                .and_then(|page| u32::try_from(page).ok()),
-            fail_after_import_batch: unsigned("RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH"),
-            musicbrainz_url: text("RITORNEL_TEST_MUSICBRAINZ_URL"),
-            computer_name: text("RITORNEL_TEST_COMPUTER_NAME"),
-        }
+#[cfg(any(test, feature = "test-hooks"))]
+fn apply_test_hooks(run: &mut Run, env: Env<'_>) {
+    let text = |name: &str| env(name).and_then(|value| value.into_string().ok());
+    let number = |name: &str| text(name).and_then(|value| value.parse::<i64>().ok());
+    if let Some(files) =
+        number("RITORNEL_TEST_SCAN_BATCH_FILES").and_then(|n| usize::try_from(n).ok())
+    {
+        run.scan.batch_files = files;
     }
-
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    fn read(_: Env<'_>) -> Self {
-        Self::default()
+    run.scan.fail_after_step = number("RITORNEL_TEST_FAIL_AFTER_SCAN_STEP");
+    if let Some(Output::Null { speed }) = &mut run.playback.output
+        && let Some(n) =
+            number("RITORNEL_TEST_NULL_OUTPUT_SPEED").and_then(|n| u32::try_from(n).ok())
+    {
+        *speed = n;
     }
-
-    /// How a scan runs.
-    fn scan(&self) -> ScanSettings {
-        let mut scan = ScanSettings::default();
-        if let Some(files) = self.scan_batch_files {
-            scan.batch_files = files;
-        }
-        scan.fail_after_step = self.fail_after_scan_step;
-        scan
-    }
-}
-
-/// How this run plays: the output `--output` names, and whether the player
-/// is shown in the system's media session (`--no-media-session`).
-fn playback(output: Option<&str>, settings: &Settings, hooks: &TestHooks) -> PlaybackRun {
-    let output = match output {
-        Some("default") => Some(Output::Default),
-        Some("null") => Some(Output::Null {
-            speed: hooks.null_output_speed.unwrap_or(1),
-        }),
-        Some(_) => None,
-        None => Output::has_device().then_some(Output::Default),
-    };
-    PlaybackRun {
-        output,
-        volume_curve: settings.volume_curve,
-        opener: None,
-        fail_at_position_ms: hooks.fail_at_position_ms,
-        #[cfg(any(test, feature = "test-hooks"))]
-        fail_saves_after_ms: hooks.fail_saves_after_ms,
-        fail_after_ingest: hooks.fail_after_ingest,
-        media_session: !settings.no_media_session,
-    }
+    run.playback.fail_at_position_ms = number("RITORNEL_TEST_FAIL_AT_POSITION_MS");
+    run.playback.fail_saves_after_ms = number("RITORNEL_TEST_FAIL_SAVES_AFTER_MS");
+    run.playback.fail_after_ingest = env("RITORNEL_TEST_FAIL_AFTER_INGEST").is_some();
+    run.lastfm.base_url = text("RITORNEL_TEST_LASTFM_URL");
+    run.lastfm.chunk = number("RITORNEL_TEST_LASTFM_CHUNK").and_then(|n| u64::try_from(n).ok());
+    run.lastfm.page_size = number("RITORNEL_TEST_LASTFM_PAGE").and_then(|n| u32::try_from(n).ok());
+    run.lastfm.fail_after_batch =
+        number("RITORNEL_TEST_FAIL_AFTER_IMPORT_BATCH").and_then(|n| u64::try_from(n).ok());
+    run.musicbrainz_url = text("RITORNEL_TEST_MUSICBRAINZ_URL");
+    run.computer_name = text("RITORNEL_TEST_COMPUTER_NAME");
 }
 
 /// The Last.fm API key and secret, read from the environment as

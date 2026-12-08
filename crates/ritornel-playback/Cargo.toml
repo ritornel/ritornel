@@ -17,6 +17,8 @@ default = []
 audio-output = ["dep:cpal"]
 # Exposes the deterministic stepped null output driver for external test crates.
 test-support = []
+# Injects output openers and playback crash points in server tests.
+test-hooks = ["test-support"]
 # Exposes the invented album fixture for downstream engine and history tests.
 test-helpers = []
 

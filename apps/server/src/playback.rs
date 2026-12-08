@@ -18,11 +18,13 @@ use ritornel_contract::{ActiveOutputRuntime, AudioRuntime, OutputProblem, Runtim
 use ritornel_engine::{
     Clock, Entropy, Error as EngineError, Id, Ingested, LibraryStore, SendStamps, ServerStore,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+use ritornel_playback::OutputOpener;
 use ritornel_playback::{
     AudioDiagnostic, CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, CallbackGlitches, Delivered,
-    DeliveryOutcome, Destination, LocalAudioBackend, MAX_BACKOFF_MS, Output, OutputOpener,
-    PendingAudioGlitches, Player, PlayerSetup, SystemTimekeeper, Timekeeper, VolumeCurve,
-    clock_boot, close_crashed_listens, deliver_listens_to, forget_superseded_resumes,
+    DeliveryOutcome, Destination, LocalAudioBackend, MAX_BACKOFF_MS, Output, PendingAudioGlitches,
+    Player, PlayerSetup, SystemTimekeeper, Timekeeper, VolumeCurve, clock_boot,
+    close_crashed_listens, deliver_listens_to, forget_superseded_resumes,
 };
 use tracing::{debug, error, info, warn};
 
@@ -39,9 +41,11 @@ pub struct PlaybackRun {
     /// How the player's `0..=1` volume maps to linear output amplitude.
     pub volume_curve: VolumeCurve,
     /// Custom audio output opener hook (for deterministic stalled-open tests).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub opener: Option<OutputOpener>,
     /// For the crash test alone: the server aborts once the playing track
     /// passes this position, without saving anything.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fail_at_position_ms: Option<i64>,
     /// For the record's tests alone: once the playing track passes this
     /// position, saving its listen fails, and playback goes on.
@@ -49,6 +53,7 @@ pub struct PlaybackRun {
     pub fail_saves_after_ms: Option<i64>,
     /// For the crash test alone: the server aborts once the library has
     /// taken a listen in and before `server.db` lets it go.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fail_after_ingest: bool,
     /// Whether the player is shown in the system's media session, where
     /// the build has one. Only `serve` asks for it.
@@ -286,15 +291,14 @@ pub(crate) fn restore(
     // The output is opened when the first track is, so a server restored
     // paused opens no device until it is asked to play.
     let diag_clock = Arc::clone(clock);
-    let mut renderer = LocalAudioBackend::new(output)
+    let renderer = LocalAudioBackend::new(output)
         .with_volume_curve(run.volume_curve)
         .with_diagnostics(move |report| {
             telemetry.record(&report, diag_clock.now_ms());
             log_audio(report);
         });
-    if let Some(opener) = &run.opener {
-        renderer = renderer.with_opener(opener.clone());
-    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    let renderer = renderer.with_opener(run.opener.clone());
     match SystemTimekeeper.boot() {
         Some(boot) => debug!(%boot, "listens are stamped with the machine's boot"),
         None => warn!(
@@ -313,7 +317,6 @@ pub(crate) fn restore(
         entropy: Arc::clone(entropy),
         checkpoint_every_ms: CHECKPOINT_EVERY_MS,
         close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
-        fail_at_position_ms: run.fail_at_position_ms,
     };
     let (player, _) = Player::restore(
         setup,
@@ -323,7 +326,9 @@ pub(crate) fn restore(
     )
     .map_err(crate::Error::Store)?;
     #[cfg(any(test, feature = "test-hooks"))]
-    let player = player.with_save_failure(run.fail_saves_after_ms);
+    let player = player
+        .with_crash_at(run.fail_at_position_ms)
+        .with_save_failure(run.fail_saves_after_ms);
     let state = player.state();
     // Every start of a server with an output says this, so it is not news.
     debug!(
@@ -455,11 +460,7 @@ pub(crate) struct Workers {
 impl Workers {
     /// Starts the puller, if this server has a player of its own, and the
     /// effect worker. Each player runs its own async `PlayerActor` task.
-    pub(crate) fn start(
-        core: Arc<Core>,
-        fail_after_ingest: bool,
-        run_id: Id,
-    ) -> std::io::Result<Self> {
+    pub(crate) fn start(core: Arc<Core>, run_id: Id) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let puller = if core.has_player() {
             let (pulling, stop_pulling) = (Arc::clone(&core), Arc::clone(&stop));
@@ -474,7 +475,7 @@ impl Workers {
             let (core, stop) = (Arc::clone(&core), Arc::clone(&stop));
             std::thread::Builder::new()
                 .name("ritornel-outbox".to_owned())
-                .spawn(move || deliver(&core, &stop, run_id, fail_after_ingest))?
+                .spawn(move || deliver(&core, &stop, run_id))?
         };
         // Whatever the last run left is waiting.
         core.deliveries().wake();
@@ -611,11 +612,12 @@ fn pull(core: &Arc<Core>, stop: &Arc<AtomicBool>) {
     core.masters().stop();
 }
 
-fn deliver(core: &Core, stop: &AtomicBool, run_id: Id, fail_after_ingest: bool) {
+fn deliver(core: &Core, stop: &AtomicBool, run_id: Id) {
     let clock = ritornel_engine::SystemClock;
     while !stop.load(Ordering::SeqCst) {
         let after_ingest = || {
-            if fail_after_ingest {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if core.services.fail_after_ingest {
                 crate::fail_point();
             }
             Ok(())

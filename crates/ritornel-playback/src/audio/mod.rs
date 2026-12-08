@@ -52,19 +52,23 @@ use crate::renderer::{
 ))]
 pub(super) const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(any(test, feature = "test-hooks"))]
 type OpenerFn =
     dyn Fn(Output, VolumeCurve, &OpenScope<'_>) -> Result<AudioRenderer, RenderError> + Send + Sync;
 
 /// Custom audio output opener hook (used by stalled-open integration tests).
+#[cfg(any(test, feature = "test-hooks"))]
 #[derive(Clone)]
 pub struct OutputOpener(Arc<OpenerFn>);
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl std::fmt::Debug for OutputOpener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("OutputOpener")
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl OutputOpener {
     /// Wraps a closure that opens an [`AudioRenderer`] and observes `OpenScope`.
     pub fn new(
@@ -1503,6 +1507,7 @@ pub struct LocalAudioBackend {
     report: Report,
     output: Output,
     volume_curve: VolumeCurve,
+    #[cfg(any(test, feature = "test-hooks"))]
     opener: Option<OutputOpener>,
     cancel: Arc<OpenCancel>,
     opened: Option<AudioRenderer>,
@@ -1522,6 +1527,7 @@ impl LocalAudioBackend {
             output,
             report: Report::default(),
             volume_curve: VolumeCurve::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
             opener: None,
             cancel: Arc::new(OpenCancel::default()),
             opened: None,
@@ -1533,8 +1539,9 @@ impl LocalAudioBackend {
     }
 
     /// Installs a custom output opener (for stalled-open isolation tests).
-    pub fn with_opener(mut self, opener: OutputOpener) -> Self {
-        self.opener = Some(opener);
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_opener(mut self, opener: Option<OutputOpener>) -> Self {
+        self.opener = opener;
         self
     }
 
@@ -1592,6 +1599,14 @@ impl LocalAudioBackend {
         }
     }
 
+    fn open_output(&self, scope: &OpenScope<'_>) -> Result<AudioRenderer, RenderError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(opener) = &self.opener {
+            return (opener.0)(self.output, self.volume_curve, scope);
+        }
+        AudioRenderer::open_with_cancel(self.output, self.volume_curve, &self.cancel, scope)
+    }
+
     /// The output, opened if it is not open, to load a track on.
     fn open(&mut self) -> Result<&mut AudioRenderer, RenderError> {
         self.let_go_if_lost();
@@ -1599,15 +1614,7 @@ impl LocalAudioBackend {
             Some(opened) => opened,
             None => {
                 let scope = self.cancel.enter()?;
-                let mut opened = match &self.opener {
-                    Some(opener) => (opener.0)(self.output, self.volume_curve, &scope)?,
-                    None => AudioRenderer::open_with_cancel(
-                        self.output,
-                        self.volume_curve,
-                        &self.cancel,
-                        &scope,
-                    )?,
-                };
+                let mut opened = self.open_output(&scope)?;
                 opened.report = self.report.clone();
                 opened.set_volume(self.volume);
                 opened

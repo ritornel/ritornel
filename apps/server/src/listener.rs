@@ -604,6 +604,7 @@ async fn audio(
         return StatusCode::NOT_FOUND.into_response();
     };
     let (appearance, item) = (Id::from(appearance), Id::from(item));
+    #[cfg(any(test, feature = "test-hooks"))]
     let pace = core.services.audio_pace;
     // Reading the library and opening the file wait on the disk.
     let opened = tokio::task::spawn_blocking(move || {
@@ -625,20 +626,22 @@ async fn audio(
             .into_response();
     }
     let response = Response::builder().header(header::CONTENT_TYPE, "application/octet-stream");
+    #[cfg(any(test, feature = "test-hooks"))]
     let is_head = method == Method::HEAD;
     let file = async { Ok((tokio::fs::File::from_std(file), ())) };
     let response = cache::ranged(response, size, None, method, &headers, file).await;
-    let Some(pace) = pace.filter(|_| !is_head) else {
-        return response;
-    };
-    response.map(|body| {
-        let paced =
-            futures_util::StreamExt::then(body.into_data_stream(), move |chunk| async move {
-                tokio::time::sleep(pace).await;
-                chunk
-            });
-        axum::body::Body::from_stream(paced)
-    })
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(pace) = pace.filter(|_| !is_head) {
+        return response.map(|body| {
+            let paced =
+                futures_util::StreamExt::then(body.into_data_stream(), move |chunk| async move {
+                    tokio::time::sleep(pace).await;
+                    chunk
+                });
+            axum::body::Body::from_stream(paced)
+        });
+    }
+    response
 }
 
 /// The largest body a satellite may send to join.

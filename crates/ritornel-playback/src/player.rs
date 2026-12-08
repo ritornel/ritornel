@@ -203,9 +203,6 @@ pub struct PlayerSetup {
     /// How long the player wants no sound before it closes the output:
     /// [`CLOSE_OUTPUT_AFTER_MS`], but for a test.
     pub close_output_after_ms: i64,
-    /// For the crash test alone: stop with [`Error::FailPoint`] once the
-    /// track playing passes this position, without saving anything.
-    pub fail_at_position_ms: Option<i64>,
 }
 
 /// The track in an entry, with the copy that was opened for it.
@@ -566,6 +563,8 @@ pub struct Player {
     /// Why saving fails, from the first save that failed until one works:
     /// what the record's sign says. The next save tries again.
     save_failing: Option<String>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    fail_at_position_ms: Option<i64>,
     #[cfg(any(test, feature = "test-support"))]
     fail_saves_after_ms: Option<i64>,
     /// What is wrong with the output, from when it first went or could
@@ -714,6 +713,8 @@ impl Player {
             output_closed: false,
             span: 0,
             save_failing: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            fail_at_position_ms: None,
             #[cfg(any(test, feature = "test-support"))]
             fail_saves_after_ms: None,
             output_failing: None,
@@ -1232,6 +1233,13 @@ impl Player {
             (self.entry_row(), self.position(), self.resume_listen),
             self.setup.timekeeper.mono_ms(),
         )
+    }
+
+    /// Stops with [`Error::FailPoint`] on reaching this playback position.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_crash_at(mut self, position_ms: Option<i64>) -> Self {
+        self.fail_at_position_ms = position_ms;
+        self
     }
 
     /// Makes listen saves fail once playback reaches this position.
@@ -2250,7 +2258,8 @@ impl Player {
             self.display = self.read_display(library);
             self.changed(&mut events);
         }
-        if let Some(limit) = self.setup.fail_at_position_ms
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(limit) = self.fail_at_position_ms
             && matches!(self.phase, Phase::Playing(_))
             && self.position() >= limit
         {
