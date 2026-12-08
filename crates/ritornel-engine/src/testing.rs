@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
+use ritornel_contract::LibraryChange;
+
 use crate::{Clock, Entropy, Error};
 
 /// A clock that says what it was last told.
@@ -182,3 +184,23 @@ pub(crate) fn scanned_library(dir: &std::path::Path) -> std::path::PathBuf {
 
 /// The hub of [`scanned_library`].
 pub(crate) const HUB: crate::Id = crate::Id::from_bytes([0x51; 16]);
+
+/// What each write committed tells library subscribers, by the name the
+/// write gives, in the order they committed: what [`told`] heard.
+pub(crate) struct Told(std::sync::mpsc::Receiver<(&'static str, Vec<LibraryChange>)>);
+
+impl Told {
+    /// What was told since it was last asked.
+    pub(crate) fn since(&self) -> Vec<(&'static str, Vec<LibraryChange>)> {
+        self.0.try_iter().collect()
+    }
+}
+
+/// Listens to every write `library` commits from now on.
+pub(crate) fn told(library: &crate::LibraryStore) -> Told {
+    let (send, commits) = std::sync::mpsc::channel();
+    library.on_commit(std::sync::Arc::new(move |commit: crate::Committed| {
+        let _ = send.send((commit.method, commit.touched.library_changes()));
+    }));
+    Told(commits)
+}

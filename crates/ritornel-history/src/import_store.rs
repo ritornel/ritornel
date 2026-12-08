@@ -472,7 +472,10 @@ fn sync_bound(write: &Write<'_>, items: Vec<i64>, recs: Vec<i64>) -> Result<(), 
         entities: recs,
         ..Default::default()
     };
-    crate::totals::sync_for_catalog_change(write.connection(), write.rev(), Some(&inputs))
+    let moved =
+        crate::totals::sync_for_catalog_change(write.connection(), write.rev(), Some(&inputs))?;
+    write.touch(moved);
+    Ok(())
 }
 
 fn bind_scope(

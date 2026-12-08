@@ -151,9 +151,13 @@ impl HistoryPage {
                         page.load(cx);
                     }
                 }
+                // The page shows plays and the albums' titles, and no stars.
                 LinkEvent::Server(Event::Library(event))
                     if event.library_revision > page.revision
-                        && event.changed.contains(&LibraryChange::Stats)
+                        && event
+                            .changed
+                            .iter()
+                            .any(|change| *change != LibraryChange::Ratings)
                         && page.freshness.heard(true).is_some() =>
                 {
                     page.quiet = Some(cx.spawn(async move |this, cx| {
@@ -920,6 +924,28 @@ mod tests {
                 page.quiet.is_some(),
                 "the plays are heard, to be read once they settle"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn album_titles_changed_are_read_again(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, hub};
+
+        cx.executor().allow_parking();
+        let link = cx.update(crate::link::unlinked);
+        let page = gpui::AppContext::new(cx, |cx| HistoryPage::new(&link, cx));
+        let (net, _) = hub(Vec::new(), Answers::default());
+        link.update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        let titles = LibraryEvent {
+            library_revision: 3,
+            catalog_revision: 3,
+            changed: vec![LibraryChange::Metadata],
+        };
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Library(titles)));
+        });
+        page.read_with(cx, |page, _| {
+            assert!(page.quiet.is_some(), "the titles are read once they settle");
         });
     }
 

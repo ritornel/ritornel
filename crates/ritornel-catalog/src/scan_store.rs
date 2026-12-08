@@ -14,7 +14,7 @@ use crate::library_store::Write;
 use crate::{Catalog, Error, Id, InvalidationSet, WriteRequest, Written};
 
 /// The write that records a scan's sidecars. It changes nothing shown.
-pub const SIDECARS_METHOD: &str = "scan.sidecars";
+pub(crate) const SIDECARS_METHOD: &str = "scan.sidecars";
 
 /// A sidecar the library has for a source, as a walk compares it with what
 /// it finds.

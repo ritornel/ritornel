@@ -464,6 +464,17 @@ fn a_colour_is_kept_with_the_covers_whether_a_cover_was_made_first_or_not() {
 }
 
 #[test]
+fn a_colour_kept_tells_library_subscribers_nothing() {
+    let library = library(5);
+    let covers = covers(&library);
+    let art = arts(&library)[0];
+    let told = crate::testing::told(&library.store);
+    covers.color(&library.store, &library.servers, art).unwrap();
+    // A page shows its cover's colour from its next read.
+    assert_eq!(told.since(), [("image.color", vec![])]);
+}
+
+#[test]
 fn released_library_still_serves_cover_colour() {
     let library = library(5);
     let covers = covers(&library);

@@ -518,13 +518,21 @@ impl Player {
             LinkEvent::Server(ritornel_contract::Event::Progress(event)) => {
                 player.ticked(event, cx);
             }
+            // Up next shows titles, covers and stars, and no plays.
             LinkEvent::Server(ritornel_contract::Event::Library(event))
                 if event.changed.is_empty()
                     || event
                         .changed
-                        .contains(&ritornel_contract::LibraryChange::Ratings) =>
+                        .iter()
+                        .any(|change| *change != ritornel_contract::LibraryChange::Stats) =>
             {
-                player.rated.revision = player.rated.revision.max(event.library_revision);
+                if event.changed.is_empty()
+                    || event
+                        .changed
+                        .contains(&ritornel_contract::LibraryChange::Ratings)
+                {
+                    player.rated.revision = player.rated.revision.max(event.library_revision);
+                }
                 if player.open {
                     player.read_up_next(cx);
                 }
@@ -1980,33 +1988,68 @@ mod tests {
         });
     }
 
+    /// Every read of Up next on `answers` answers `id` alone, from now on.
+    fn next_is(answers: &crate::places::tests::Answers, id: u128) {
+        let window = ritornel_contract::QueueWindow {
+            queue_revision: 1,
+            total: 1,
+            current_index: None,
+            entries: vec![entry(id)],
+        };
+        let window = serde_json::to_value(window)
+            .unwrap_or_else(|error| unreachable!("a window writes: {error}"));
+        let mut answers = answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        answers.clear();
+        answers.extend((0..8).map(|_| ("queue.window".to_owned(), Ok(window.clone()))));
+    }
+
+    /// What Up next shows, by entry.
+    fn shown(rig: &crate::places::tests::Rig, cx: &mut gpui::TestAppContext) -> Option<Vec<u128>> {
+        rig.player.read_with(cx, |player, _| {
+            player.up_next.as_ref().map(|up_next| ids(&up_next.entries))
+        })
+    }
+
+    #[gpui::test]
+    fn up_next_is_read_again_when_what_it_shows_changes(cx: &mut gpui::TestAppContext) {
+        use crate::places::tests::{Answers, hub, rig, until};
+
+        let rig = rig(cx, None);
+        let answers = Answers::default();
+        next_is(&answers, 1);
+        let (net, _) = hub(Vec::new(), answers.clone());
+        rig.link
+            .update(cx, |_, cx| cx.emit(LinkEvent::Connected(Arc::new(net))));
+        until(cx, "read the player", |cx| {
+            rig.player.read_with(cx, |player, _| player.state.is_some())
+        });
+        rig.player
+            .update(cx, |player, cx| player.toggle_card(Some(true), cx));
+        until(cx, "read what is next", |cx| {
+            shown(&rig, cx) == Some(vec![1])
+        });
+
+        next_is(&answers, 3);
+        let titles = ritornel_contract::LibraryEvent {
+            library_revision: 5,
+            catalog_revision: 5,
+            changed: vec![ritornel_contract::LibraryChange::Metadata],
+        };
+        rig.link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(ritornel_contract::Event::Library(titles)))
+        });
+        until(cx, "read what is next again", |cx| {
+            shown(&rig, cx) == Some(vec![3])
+        });
+    }
+
     #[gpui::test]
     fn up_next_is_read_again_in_a_new_session_and_when_its_server_restates(
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::places::tests::{Answers, hub, rig, until};
-
-        /// Every read of Up next on `answers` answers `id` alone, from now on.
-        fn next_is(answers: &Answers, id: u128) {
-            let window = ritornel_contract::QueueWindow {
-                queue_revision: 1,
-                total: 1,
-                current_index: None,
-                entries: vec![entry(id)],
-            };
-            let window = serde_json::to_value(window)
-                .unwrap_or_else(|error| unreachable!("a window writes: {error}"));
-            let mut answers = answers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            answers.clear();
-            answers.extend((0..8).map(|_| ("queue.window".to_owned(), Ok(window.clone()))));
-        }
-        let shown = |rig: &crate::places::tests::Rig, cx: &mut gpui::TestAppContext| {
-            rig.player.read_with(cx, |player, _| {
-                player.up_next.as_ref().map(|up_next| ids(&up_next.entries))
-            })
-        };
 
         let rig = rig(cx, None);
         let first_answers = Answers::default();

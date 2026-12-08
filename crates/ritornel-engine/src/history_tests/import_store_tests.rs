@@ -676,6 +676,51 @@ fn an_imported_play_is_dated_in_the_zone_the_listener_was_in_then() {
 }
 
 #[test]
+fn loves_tell_ratings_alone() {
+    let rig = rig();
+    let loves = [Love {
+        artist: "Moss Arcade".to_owned(),
+        title: "Lanternfish".to_owned(),
+        loved_at_ms: T0 - HOUR,
+    }];
+    let told = crate::testing::told(&rig.library);
+    let replace = || {
+        rig.library
+            .history()
+            .replace_loves(rig.account, &loves)
+            .unwrap();
+        told.since()
+    };
+    let ratings = vec![ritornel_contract::LibraryChange::Ratings];
+    assert_eq!(replace(), [("history.loves", ratings)]);
+    // The same list writes nothing.
+    assert_eq!(replace(), []);
+}
+
+#[test]
+fn time_zones_tell_plays_alone() {
+    let rig = rig();
+    let listener = rig.library.history().default_listener().unwrap().unwrap();
+    let told = crate::testing::told(&rig.library);
+    let home = ZonePeriodRow {
+        zone: "America/New_York".to_owned(),
+        from_ms: None,
+        to_ms: None,
+    };
+    let request = WriteRequest {
+        method: "history.setTimeZones",
+        command: None,
+        client: None,
+    };
+    rig.library
+        .history()
+        .set_zone_periods(request, listener, None, vec![home], |_| String::new())
+        .unwrap();
+    let stats = vec![ritornel_contract::LibraryChange::Stats];
+    assert_eq!(told.since(), [("history.setTimeZones", stats)]);
+}
+
+#[test]
 fn the_loved_tracks_follow_the_list_and_show_on_the_track() {
     let rig = rig();
     let loves = vec![

@@ -89,9 +89,9 @@ pub use history_pages::Today;
 #[cfg(feature = "portable-sync")]
 pub use history_store::rederive_endpoint_plays;
 pub use history_store::{
-    CorrectionTargets, INGEST_METHOD, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, ListenRecord,
-    ListenRow, ListenerZones, Observations, PlayCursor, PlayRow, Rebuilt, SendStamps,
-    ZonePeriodRow, catalog_changed, zone_periods,
+    CorrectionTargets, IngestOutcome, Ingested, LISTEN_RECORD_VERSION, ListenRecord, ListenRow,
+    ListenerZones, Observations, PlayCursor, PlayRow, Rebuilt, SendStamps, ZonePeriodRow,
+    catalog_changed, zone_periods,
 };
 pub use import_store::{
     Doubtful, ImportReport, LOVES_METHOD, LoveRow, MATCH_METHOD, SERVICES, ServiceAccount,

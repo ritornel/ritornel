@@ -302,312 +302,53 @@ mod tests {
         library
     }
 
-    /// A library writer, one set of domains its write can declare, what the
-    /// method-name table that chose `changed` before sent for that method,
-    /// and why the two differ where they do. Commands that write under
-    /// another name: `library.scan` as `scan.*` and `catalog.project`,
-    /// `images.import` as `artists.importPictures`, `imports.run` as
-    /// `imports.apply` and `imports.undo`, `lastfm.sync` as `history.ingest`,
-    /// `history.loves` and `identity.matchScrobbles`, `lastfm.signInFinish`
-    /// as `history.addAccount`, `devices.sync` as `devices.record`, and
-    /// `link.manage` and `server.setSettings` as `link.register`.
-    struct Writer {
-        method: &'static str,
-        declared: InvalidationSet,
-        legacy: &'static [LibraryChange],
-        narrowed: Option<&'static str>,
-    }
-
-    fn same(
-        method: &'static str,
-        declared: InvalidationSet,
-        legacy: &'static [LibraryChange],
-    ) -> Writer {
-        Writer {
+    fn commit(method: &'static str, touched: InvalidationSet) -> Committed {
+        Committed {
+            revision: 9,
+            catalog_revision: 8,
+            projected_catalog_revision: 7,
             method,
-            declared,
-            legacy,
-            narrowed: None,
+            touched,
         }
-    }
-
-    fn narrowed(
-        method: &'static str,
-        declared: InvalidationSet,
-        legacy: &'static [LibraryChange],
-        why: &'static str,
-    ) -> Writer {
-        Writer {
-            method,
-            declared,
-            legacy,
-            narrowed: Some(why),
-        }
-    }
-
-    const ALL: &[LibraryChange] = LibraryChange::ALL;
-    const NONE: InvalidationSet = InvalidationSet::NONE;
-    const MEMBERSHIP: InvalidationSet = InvalidationSet::MEMBERSHIP;
-    const METADATA: InvalidationSet = InvalidationSet::METADATA;
-    const STATS: InvalidationSet = InvalidationSet::STATS;
-    const RATINGS: InvalidationSet = InvalidationSet::RATINGS;
-    const PROJECTED: &str = "a catalog input: the catalog.project write after it declares";
-    const DEVICE_BOOKKEEPING: &str = "device bookkeeping, which the devices topic tells";
-
-    fn writers() -> Vec<Writer> {
-        vec![
-            same("library.create", InvalidationSet::ALL_VISIBLE, ALL),
-            same("invent.create", InvalidationSet::ALL_VISIBLE, ALL),
-            same("sources.add", MEMBERSHIP, &[LibraryChange::Membership]),
-            narrowed("scan.step", NONE, ALL, PROJECTED),
-            narrowed(
-                "scan.step",
-                MEMBERSHIP | METADATA | STATS,
-                ALL,
-                "a reclaimed or missing file changes lists at once; no scan changes ratings",
-            ),
-            same("scan.sidecars", NONE, &[]),
-            narrowed(
-                "scan.replayGain",
-                NONE,
-                ALL,
-                "no list shows ReplayGain, and it is read once at startup",
-            ),
-            narrowed(
-                "image.color",
-                NONE,
-                ALL,
-                "a page shows its cover's color from its next read, not on every page opened",
-            ),
-            narrowed(
-                "catalog.project",
-                MEMBERSHIP | METADATA | STATS,
-                ALL,
-                "it already sent what it touched; a projection changes no rating",
-            ),
-            same(
-                "artists.importPictures",
-                InvalidationSet::PORTRAITS,
-                &[LibraryChange::Metadata],
-            ),
-            same(
-                "artists.refreshPictures",
-                InvalidationSet::PORTRAITS,
-                &[LibraryChange::Metadata],
-            ),
-            narrowed(
-                "artists.refreshPictures",
-                NONE,
-                &[LibraryChange::Metadata],
-                "pictures found as they were change nothing shown",
-            ),
-            narrowed("curation.apply", NONE, ALL, PROJECTED),
-            narrowed("library.editMetadata", NONE, ALL, PROJECTED),
-            same("library.setSettings", NONE, &[]),
-            same("curation.lookup", NONE, &[]),
-            same("library.setRating", RATINGS, &[LibraryChange::Ratings]),
-            same("history.ingest", STATS, &[LibraryChange::Stats]),
-            narrowed(
-                "history.ingest",
-                NONE,
-                &[LibraryChange::Stats],
-                "a listen that stores no new observation derives no play",
-            ),
-            narrowed(
-                "history.loves",
-                RATINGS,
-                ALL,
-                "loves are ratings and nothing else",
-            ),
-            narrowed(
-                "identity.matchScrobbles",
-                STATS | RATINGS,
-                ALL,
-                "matching moves plays and loves, not what the catalog holds or shows",
-            ),
-            narrowed(
-                "history.addAccount",
-                NONE,
-                ALL,
-                "a service account is not shown",
-            ),
-            narrowed(
-                "history.endpoint",
-                NONE,
-                ALL,
-                "only exports read a player's name",
-            ),
-            narrowed(
-                "history.deliver",
-                NONE,
-                ALL,
-                "a scrobble queued or sent is not shown",
-            ),
-            narrowed(
-                "history.deliver",
-                STATS,
-                ALL,
-                "reconciling with an imported play derives plays again, and nothing else",
-            ),
-            narrowed(
-                "history.setTimeZones",
-                STATS,
-                ALL,
-                "zones move when plays were, and nothing else",
-            ),
-            narrowed(
-                "invent.zones",
-                STATS,
-                ALL,
-                "zones move when plays were, and nothing else",
-            ),
-            same("history.rebuild", STATS, &[LibraryChange::Stats]),
-            narrowed(
-                "history.rebuild",
-                NONE,
-                &[LibraryChange::Stats],
-                "its mark and every batch but the last say nothing, so clients read again once",
-            ),
-            same(
-                "history.deviceCounters",
-                STATS | RATINGS,
-                &[LibraryChange::Stats, LibraryChange::Ratings],
-            ),
-            narrowed(
-                "history.deviceCounters",
-                STATS,
-                &[LibraryChange::Stats, LibraryChange::Ratings],
-                "counters that change only plays change no rating",
-            ),
-            narrowed(
-                "history.deviceCounters",
-                RATINGS,
-                &[LibraryChange::Stats, LibraryChange::Ratings],
-                "counters that change only loves change no play",
-            ),
-            narrowed(
-                "history.deviceCounters",
-                NONE,
-                &[LibraryChange::Stats, LibraryChange::Ratings],
-                "a first read only takes a baseline",
-            ),
-            narrowed(
-                "imports.apply",
-                STATS,
-                ALL,
-                "streams in force change plays, and nothing else",
-            ),
-            narrowed(
-                "imports.undo",
-                STATS,
-                ALL,
-                "streams in force change plays, and nothing else",
-            ),
-            narrowed(
-                "imports.apply",
-                NONE,
-                ALL,
-                "a run whose streams were all in force changes nothing",
-            ),
-            same("devices.set", STATS, &[LibraryChange::Stats]),
-            narrowed(
-                "devices.set",
-                NONE,
-                &[LibraryChange::Stats],
-                "only a changed log clock derives plays again; the rest is device bookkeeping",
-            ),
-            same("devices.addFolder", NONE, &[]),
-            same("devices.forget", NONE, &[]),
-            same("devices.record", NONE, &[]),
-            narrowed("devices.resolve", NONE, ALL, DEVICE_BOOKKEEPING),
-            narrowed("devices.eject", NONE, ALL, DEVICE_BOOKKEEPING),
-            narrowed("devices.attach", NONE, ALL, DEVICE_BOOKKEEPING),
-            narrowed(
-                "link.register",
-                NONE,
-                ALL,
-                "a server's name is told on the servers topic",
-            ),
-            narrowed(
-                "invent.seed",
-                MEMBERSHIP | METADATA,
-                ALL,
-                "invented files are catalog only; their plays are ingested",
-            ),
-            narrowed(
-                "invent.showcase",
-                MEMBERSHIP | METADATA,
-                ALL,
-                "invented files are catalog only; their plays are ingested",
-            ),
-            narrowed(
-                "invent.churn",
-                METADATA,
-                ALL,
-                "churning tags changes what is shown",
-            ),
-            narrowed(
-                "invent.churn",
-                MEMBERSHIP | METADATA,
-                ALL,
-                "churning files changes what lists hold and show",
-            ),
-        ]
     }
 
     #[test]
-    fn writers_tell_what_they_declare_and_never_more_than_before() {
+    fn nothing_touched_tells_no_one() {
         let (session, fanout) = watching();
-        for Writer {
-            method,
-            declared,
-            legacy,
-            narrowed,
-        } in writers()
-        {
-            fanout.changed(Committed {
-                revision: 9,
-                catalog_revision: 0,
-                projected_catalog_revision: 0,
-                method,
-                touched: declared,
-            });
-            let changed = declared.library_changes();
-            let told: Vec<_> = told(&session).into_iter().map(|e| e.changed).collect();
-            let expected = if changed.is_empty() {
-                vec![]
-            } else {
-                vec![changed.clone()]
-            };
-            assert_eq!(told, expected, "{method} tells what it declared");
-            assert!(
-                changed.iter().all(|kind| legacy.contains(kind)),
-                "{method} tells more than before"
-            );
+        // Whatever the writer: one that once told every kind, or none.
+        for method in ["library.create", "scan.sidecars", "image.color"] {
+            fanout.changed(commit(method, InvalidationSet::NONE));
+        }
+        assert!(told(&session).is_empty());
+    }
+
+    #[test]
+    fn what_is_touched_is_told_whatever_the_writer() {
+        use LibraryChange::{Membership, Metadata, Ratings, Stats};
+
+        let (session, fanout) = watching();
+        for (touched, changed) in [
+            (InvalidationSet::MEMBERSHIP, vec![Membership]),
+            (InvalidationSet::METADATA, vec![Metadata]),
+            (InvalidationSet::PORTRAITS, vec![Metadata]),
+            (InvalidationSet::STATS, vec![Stats]),
+            (InvalidationSet::RATINGS, vec![Ratings]),
+            (
+                InvalidationSet::STATS | InvalidationSet::RATINGS,
+                vec![Stats, Ratings],
+            ),
+            (InvalidationSet::ALL_VISIBLE, LibraryChange::ALL.to_vec()),
+        ] {
+            // A writer whose name once meant nothing shown.
+            fanout.changed(commit("scan.sidecars", touched));
             assert_eq!(
-                narrowed.is_some(),
-                changed != legacy,
-                "{method} names why it tells less, and only when it does"
+                told(&session),
+                [LibraryEvent {
+                    library_revision: 9,
+                    catalog_revision: 7,
+                    changed,
+                }]
             );
-        }
-    }
-
-    #[test]
-    fn portrait_import_tells_library_subscribers_metadata_changed() {
-        let (session, fanout) = watching();
-        use crate::dispatch::watch::{IMPORT_PICTURES, REFRESH_PICTURES};
-        for method in [IMPORT_PICTURES, REFRESH_PICTURES] {
-            fanout.changed(Committed {
-                revision: 11,
-                catalog_revision: 0,
-                projected_catalog_revision: 11,
-                method,
-                touched: InvalidationSet::PORTRAITS,
-            });
-            let library = told(&session);
-            assert_eq!(library.len(), 1);
-            assert_eq!(library[0].changed, [LibraryChange::Metadata]);
-            assert_eq!(library[0].catalog_revision, 11);
         }
     }
 }

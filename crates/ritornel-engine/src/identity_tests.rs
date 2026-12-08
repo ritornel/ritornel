@@ -1772,8 +1772,16 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         .unwrap();
 
     // Split: retag COPY to a completely different song -> moves COPY to new R2.
+    let told = crate::testing::told(&rig.library);
     rig.put(COPY, "a.retagged.mp3");
     rig.scan();
+    // The love that follows COPY is a rating R2's rows show now.
+    let told = told.since();
+    assert!(
+        told.iter()
+            .any(|(_, changed)| changed.contains(&ritornel_contract::LibraryChange::Ratings)),
+        "{told:?}"
+    );
 
     let (r2, r2_pid): (i64, crate::Id) = rig
         .library
