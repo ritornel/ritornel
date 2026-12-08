@@ -1369,9 +1369,9 @@ impl Player {
     }
 
     /// After a call that failed: pauses a player it left buffering on
-    /// nothing it awaits, and says so. The server does this as every call
-    /// that fails returns, so that no call leaves the player stranded and the
-    /// pause is said at once, whatever comes after.
+    /// nothing it awaits, and says so. The server does this as every command
+    /// or tick that fails returns, so that no call leaves the player stranded
+    /// and the pause is said at once, whatever comes after.
     pub fn settle(&mut self, events: &mut Vec<PlayerEvent>) {
         if self.pause_if_stranded() {
             self.changed(events);

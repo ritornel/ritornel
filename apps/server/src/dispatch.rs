@@ -4425,6 +4425,21 @@ mod tests {
         assert_eq!(last["state"], newest);
     }
 
+    /// The states sent to `session` on the `playback` topic since it last
+    /// looked.
+    fn playback_said(session: &Session) -> Vec<Value> {
+        session
+            .drain()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                Frame::Notification(note) => note.params,
+                _ => None,
+            })
+            .filter(|event| event["topic"] == "playback")
+            .map(|event| event["state"].clone())
+            .collect()
+    }
+
     /// A skip that fails after letting go of the track says at once that
     /// the player paused, and a second call that fails loses none of it.
     #[test]
@@ -4452,22 +4467,43 @@ mod tests {
             "direction": "next",
         });
         assert!(call(&core, &session, "playback.skip", Some(skip)).is_err());
+        let said = playback_said(&session);
+        let paused = said.last().expect("the pause was never said");
+        assert_eq!(paused["status"], json!("paused"));
+
         let resume = Some(key(0xd7));
         assert!(call(&core, &session, "playback.resume", resume).is_err());
-
-        let said: Vec<Value> = session
-            .drain()
-            .into_iter()
-            .filter_map(|frame| match frame {
-                Frame::Notification(note) => note.params,
-                _ => None,
-            })
-            .filter(|event| event["topic"] == "playback")
-            .collect();
-        let last = said.last().expect("the pause was never said");
-        assert_eq!(last["state"]["status"], json!("paused"));
         let state = call(&core, &session, "playback.get", None).unwrap();
-        assert_eq!(last["state"], state);
+        let said = playback_said(&session);
+        assert_eq!(said.last().unwrap_or(paused), &state);
+    }
+
+    /// A call that pauses the player and then fails still says it paused.
+    #[test]
+    fn failed_call_that_paused_says_so() {
+        let (core, scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        playing(&core, &session, scratch.path(), &["a.flac"]);
+        let topics = json!({ "topics": ["playback"] });
+        call(&core, &session, "events.subscribe", Some(topics)).unwrap();
+        let pause = ritornel_playback::Request {
+            command: ritornel_engine::Command {
+                id: Id::from_bytes([0xd8; 16]),
+                fingerprint: ritornel_engine::Fingerprint::of("playback.pause", &[0xd8]),
+            },
+            method: "playback.pause",
+            answer: Box::new(|_| String::new()),
+        };
+        let handles = core.store_handles().unwrap();
+        let guard = core.own.lock_player().unwrap();
+        let failed = core.with_player(guard, &handles, &core.own, |player, server, _| {
+            player.pause(pause, server)?;
+            Err::<((), _), _>(ritornel_engine::Error::Invalid("refused after pausing"))
+        });
+        assert!(failed.is_err());
+        let said = playback_said(&session);
+        let paused = said.last().expect("the pause was never said");
+        assert_eq!(paused["status"], json!("paused"));
     }
 
     #[tokio::test]

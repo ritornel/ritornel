@@ -5821,6 +5821,76 @@ fn unmarkable_file_changed_on_seek_pauses() {
 }
 
 #[test]
+fn removed_playing_entry_with_no_library_pauses() {
+    let mut rig = Rig::new();
+    rig.play_tracks(&[0, 1]);
+    let (request, entry) = (rig.request("queue.remove"), rig.entry());
+    rig.player
+        .remove(request, None, &[entry], &rig.server, None)
+        .unwrap();
+    // Nothing can open the next without a library: it waits paused on it.
+    let state = rig.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 0)
+    );
+    assert_eq!(rig.player.wanted(), None);
+}
+
+#[test]
+fn handoff_start_failing_wrap_settles_paused() {
+    use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let (mut src, mut dst) = (Rig::new(), Rig::new());
+    let last = ALBUM.len() - 1;
+    src.set(None, Some(super::Repeat::All));
+    src.play(last);
+    let movement = PlaybackMoveParams {
+        from: src.player.player_id().into(),
+        to: dst.player.player_id().into(),
+        entry_id: src.entry().into(),
+        command_id: id(0xd5).into(),
+    };
+    let take = LinkHandoffParams::Take { movement };
+    let taken = src.player.handoff(take, &src.server, &mut Vec::new());
+    let Ok(HandoffResult::Taken { snapshot }) = taken else {
+        panic!("expected Taken");
+    };
+    let load = LinkHandoffParams::Load {
+        movement,
+        handoff_id: id(0xd6).into(),
+        snapshot: Some(snapshot),
+    };
+    dst.player
+        .handoff(load, &dst.server, &mut Vec::new())
+        .unwrap();
+    // The last cannot open, and the first it goes round to cannot be read:
+    // the tick that starts the handoff fails, and settling pauses it.
+    dst.fake.broken(file(last), "unreadable");
+    let ticked = {
+        let catalog = FailSecondTrack {
+            inner: &dst.library,
+            fail_appearance: dst.tracks[0],
+            fail: AtomicBool::new(true),
+            refused: AtomicUsize::new(0),
+        };
+        dst.player.tick(&dst.server, Some(&catalog))
+    };
+    assert!(ticked.is_err());
+    assert_eq!(dst.player.status(), Status::Buffering);
+    assert!(dst.settle());
+    let state = dst.player.state();
+    assert_eq!(
+        (state.status, state.current.unwrap().index),
+        (Status::Paused, 0)
+    );
+
+    dst.resume();
+    assert_eq!(dst.player.status(), Status::Playing);
+}
+
+#[test]
 fn playing_handoff_starts_playing_when_lookahead_prepare_fails_once() {
     use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
 
