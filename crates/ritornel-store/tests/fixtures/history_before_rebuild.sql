@@ -6,7 +6,8 @@ INSERT INTO history_endpoint (id, public_uuid, kind, name, rev) VALUES
   (2, randomblob(16), 'manual', 'Corrections', 1),
   (3, randomblob(16), 'service', 'Scrobbles', 1),
   (4, randomblob(16), 'device_log', 'Portable player', 1),
-  (5, randomblob(16), 'device_log', 'Second player', 1);
+  (5, randomblob(16), 'device_log', 'Second player', 1),
+  (6, randomblob(16), 'device_counter', 'Counting player', 1);
 
 INSERT INTO history_observation (
   id, public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms, received_at_ms,
@@ -51,7 +52,7 @@ INSERT INTO device (
 ) VALUES (17, randomblob(16), 'player', 'rockbox', 1, 'Portable', 'ready', 4, 'utc', '{}',
           0, 'artist/album', 'Music', 'ask', 'ask', 1, 0, 1000, 1);
 INSERT INTO device_read (id, kind, endpoint_id, read_at_ms, host_server_id, rev)
-VALUES (18, 'counter', 4, 19000, 1, 4);
+VALUES (18, 'counter', 6, 19000, 1, 4);
 INSERT INTO device_read (
   id, kind, endpoint_id, read_group_uuid, segment_ordinal, log_name, generation, file_hash,
   file_bytes, read_at_ms, host_server_id, rev

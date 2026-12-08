@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  6bf1ef3206a28a7d6ca5c871ce2bec826d05337f9d2261ccedf3966c93dcbbe8
+--   0001_initial  3f2639d06a440b8590352969138ac2293c913ff585e31e4c798afb158b9f83f1
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -27,8 +27,8 @@ CREATE TABLE library_meta (
   hub_server_id     INTEGER REFERENCES server(id),   -- NULL means released: no server may write
   hub_epoch         INTEGER NOT NULL,                -- raised by every release and adopt
   rev               INTEGER NOT NULL,                -- the revision counter itself: this row changes in every write transaction
-  derived_schema_version INTEGER NOT NULL DEFAULT 0 CHECK (derived_schema_version >= 0),
-  normalizer_version INTEGER NOT NULL DEFAULT 1 CHECK (normalizer_version > 0),
+  derived_schema_version INTEGER NOT NULL CHECK (derived_schema_version > 0),
+  normalizer_version INTEGER NOT NULL CHECK (normalizer_version > 0),
   created_at_ms     INTEGER NOT NULL,
   history_input_revision INTEGER NOT NULL DEFAULT 0,
   catalog_revision INTEGER NOT NULL DEFAULT 0,
@@ -857,7 +857,7 @@ CREATE TABLE device (
   icon_key           TEXT,                                                  -- NULL: the family's default for the model
   setup              TEXT NOT NULL CHECK (setup IN ('new', 'ignored', 'ready', 'forgotten')),
   listener_id        INTEGER REFERENCES listener(id),                       -- whose plays its plays are
-  endpoint_id        INTEGER REFERENCES history_endpoint(id),               -- of kind 'device_log': the log its plays are read from
+  endpoint_id        INTEGER REFERENCES history_endpoint(id),               -- 'device_log' with a log_clock, else 'device_counter': where its plays are read from
 
   -- Policy, by value, so that it means the same wherever the library goes.
   format_json        TEXT NOT NULL CHECK (json_valid(format_json)),         -- the encoder's settings themselves, never a profile's name
@@ -891,7 +891,6 @@ CREATE TABLE device (
   CHECK (removable = 0 OR limit_bytes IS NULL),
   CHECK ((removable = 1) = (on_connect IS NOT NULL)),
   CHECK ((removable = 0) = (on_library_change IS NOT NULL)),
-  CHECK (endpoint_id IS NULL OR log_clock IS NOT NULL),
   CHECK ((setup = 'forgotten') = (forgotten_at_ms IS NOT NULL))
 ) STRICT;
 
@@ -1136,17 +1135,19 @@ CREATE INDEX device_read_log ON device_read (endpoint_id, log_name, generation)
 CREATE TRIGGER device_endpoint_kind
 BEFORE INSERT ON device
 WHEN NEW.endpoint_id IS NOT NULL
-  AND (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
+  AND (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id)
+    IS NOT CASE WHEN NEW.log_clock IS NULL THEN 'device_counter' ELSE 'device_log' END
 BEGIN
-  SELECT RAISE(ABORT, 'a device has the endpoint of a device log');
+  SELECT RAISE(ABORT, 'a device with a log clock has a device_log endpoint, and one without a device_counter endpoint');
 END;
 
 CREATE TRIGGER device_endpoint_stays_its_kind
-BEFORE UPDATE OF endpoint_id ON device
+BEFORE UPDATE OF endpoint_id, log_clock ON device
 WHEN NEW.endpoint_id IS NOT NULL
-  AND (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
+  AND (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id)
+    IS NOT CASE WHEN NEW.log_clock IS NULL THEN 'device_counter' ELSE 'device_log' END
 BEGIN
-  SELECT RAISE(ABORT, 'a device has the endpoint of a device log');
+  SELECT RAISE(ABORT, 'a device with a log clock has a device_log endpoint, and one without a device_counter endpoint');
 END;
 
 CREATE TRIGGER device_endpoint_unchanged_after_observation
@@ -1186,7 +1187,7 @@ END;
 
 CREATE TRIGGER history_endpoint_device_stays
 BEFORE UPDATE OF kind ON history_endpoint
-WHEN OLD.kind = 'device_log' AND NEW.kind <> 'device_log'
+WHEN OLD.kind IN ('device_log', 'device_counter') AND NEW.kind <> OLD.kind
   AND (EXISTS (SELECT 1 FROM device WHERE endpoint_id = OLD.id)
        OR EXISTS (SELECT 1 FROM device_read WHERE endpoint_id = OLD.id)
        OR EXISTS (SELECT 1 FROM device_counter_snapshot WHERE endpoint_id = OLD.id))
@@ -1196,7 +1197,7 @@ END;
 
 CREATE TRIGGER history_endpoint_device_no_delete
 BEFORE DELETE ON history_endpoint
-WHEN OLD.kind = 'device_log'
+WHEN OLD.kind IN ('device_log', 'device_counter')
   AND (EXISTS (SELECT 1 FROM device WHERE endpoint_id = OLD.id)
        OR EXISTS (SELECT 1 FROM device_read WHERE endpoint_id = OLD.id)
        OR EXISTS (SELECT 1 FROM device_counter_snapshot WHERE endpoint_id = OLD.id))
@@ -1206,9 +1207,10 @@ END;
 
 CREATE TRIGGER device_read_endpoint_kind
 BEFORE INSERT ON device_read
-WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
+WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id)
+  IS NOT CASE NEW.kind WHEN 'log' THEN 'device_log' ELSE 'device_counter' END
 BEGIN
-  SELECT RAISE(ABORT, 'a device read requires a device_log endpoint');
+  SELECT RAISE(ABORT, 'a log read requires a device_log endpoint, and a counter read a device_counter endpoint');
 END;
 
 CREATE TRIGGER device_read_group_consistent
@@ -1301,9 +1303,9 @@ CREATE UNIQUE INDEX device_counter_snapshot_read_key ON device_counter_snapshot 
 
 CREATE TRIGGER device_counter_snapshot_endpoint_kind
 BEFORE INSERT ON device_counter_snapshot
-WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_log'
+WHEN (SELECT kind FROM history_endpoint WHERE id = NEW.endpoint_id) IS NOT 'device_counter'
 BEGIN
-  SELECT RAISE(ABORT, 'a device counter snapshot requires a device_log endpoint');
+  SELECT RAISE(ABORT, 'a device counter snapshot requires a device_counter endpoint');
 END;
 
 CREATE TRIGGER device_counter_snapshot_of_its_read

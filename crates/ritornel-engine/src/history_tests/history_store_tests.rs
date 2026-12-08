@@ -489,147 +489,8 @@ fn a_listen_sent_again_writes_once_and_one_with_another_payload_is_kept_as_a_con
     assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
 }
 
-fn insert_legacy_listen(at: &Library, record: &ListenRecord) {
-    let payload = serde_json::to_string(record).unwrap();
-    let rec = record.clone();
-    let server_id = at.server.server_id;
-    at.library
-        .write(
-            WriteRequest {
-                method: "test.legacy_listen",
-                command: None,
-                client: None,
-            }
-            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
-            move |write| {
-                let (endpoint, endpoint_uuid): (i64, [u8; 16]) = write.connection().query_row(
-                    "SELECT id, public_uuid FROM history_endpoint
-                     WHERE kind = 'player' AND player_uuid = ?1",
-                    [server_id.as_bytes()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                let obs_uuid =
-                    ritornel_store::observation_uuid(endpoint_uuid, rec.listen_id.as_bytes());
-                write.connection().execute(
-                    "INSERT INTO history_observation
-                       (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
-                        captured_at_ms, received_at_ms, sent_at_ms, sent_mono_ms,
-                        sent_boot_id, clock_skew_ms, zone_basis, played_at_ms,
-                        ingested_at_revision, record_version, record, rev)
-                     VALUES (?1, ?2, ?3, 'capture',
-                             (SELECT id FROM source_item WHERE public_uuid = ?4),
-                             (SELECT id FROM listener WHERE public_uuid = ?5),
-                             ?6, ?6, ?6, 0, ?7, 0, 'none', ?8, ?9, 1, ?10, ?9)",
-                    rusqlite::params![
-                        obs_uuid.as_slice(),
-                        endpoint,
-                        rec.listen_id.as_bytes(),
-                        rec.source_item.as_bytes(),
-                        rec.listener.as_bytes(),
-                        rec.ended_at_ms,
-                        rec.boot.as_bytes(),
-                        rec.started_at_ms,
-                        write.rev(),
-                        payload,
-                    ],
-                )?;
-                Ok(String::new())
-            },
-        )
-        .unwrap();
-}
-
 #[test]
-fn mixed_version_retry_from_pre_upgrade_hub_is_a_duplicate() {
-    use ritornel_contract::Platform;
-    use ritornel_store::history_record::{CaptureHardwareKind, CapturePlayedVia};
-
-    let at = library();
-    let mut listen = at.listen(2, 0, T0, 200_000);
-    listen.device_kind = Some(CaptureHardwareKind::Headphones);
-    listen.via = Some(CapturePlayedVia::Local);
-    listen.output_name = Some("Built-in".to_owned());
-    listen.platform = Some(Platform::Mac);
-
-    let mut pre_upgrade = listen.clone();
-    pre_upgrade.device_kind = Some(CaptureHardwareKind::Other);
-    pre_upgrade.via = Some(CapturePlayedVia::Other);
-    insert_legacy_listen(&at, &pre_upgrade);
-
-    let revision = at.library.meta().unwrap().revision;
-    assert!(!at.library.history().holds_another_record(&listen).unwrap());
-    assert_eq!(at.send(&listen, PlayRule::CURRENT), Ingested::Duplicate);
-    assert_eq!(at.send_unread(&listen), Ingested::Duplicate);
-    assert_eq!(at.library.meta().unwrap().revision, revision);
-    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
-}
-
-#[test]
-fn mixed_version_retry_with_omitted_metadata_is_a_duplicate() {
-    use ritornel_contract::Platform;
-    use ritornel_store::history_record::{CaptureHardwareKind, CapturePlayedVia};
-
-    let at = library();
-    let mut listen = at.listen(5, 0, T0, 200_000);
-    listen.device_kind = Some(CaptureHardwareKind::Headphones);
-    listen.via = Some(CapturePlayedVia::Local);
-    listen.output_name = Some("Built-in".to_owned());
-    listen.platform = Some(Platform::Mac);
-
-    let mut legacy = listen.clone();
-    legacy.device_kind = Some(CaptureHardwareKind::Other);
-    legacy.via = Some(CapturePlayedVia::Other);
-    legacy.output_name = None;
-    legacy.platform = None;
-    insert_legacy_listen(&at, &legacy);
-
-    let revision = at.library.meta().unwrap().revision;
-    assert!(!at.library.history().holds_another_record(&listen).unwrap());
-    assert_eq!(at.send(&listen, PlayRule::CURRENT), Ingested::Duplicate);
-    assert_eq!(at.library.meta().unwrap().revision, revision);
-    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
-}
-
-#[test]
-fn mixed_version_retry_conflicts_on_other_device_or_metadata_mismatch() {
-    use ritornel_contract::Platform;
-    use ritornel_store::history_record::{CaptureHardwareKind, CapturePlayedVia};
-
-    let at = library();
-    let mut pre_upgrade = at.listen(3, 0, T0, 200_000);
-    pre_upgrade.device_kind = Some(CaptureHardwareKind::Other);
-    pre_upgrade.via = Some(CapturePlayedVia::Other);
-    pre_upgrade.output_name = Some("Built-in".to_owned());
-    pre_upgrade.platform = Some(Platform::Mac);
-    insert_legacy_listen(&at, &pre_upgrade);
-
-    let mut non_capture_kind = pre_upgrade.clone();
-    non_capture_kind.device_kind = Some(CaptureHardwareKind::Computer);
-    assert_eq!(
-        at.send(&non_capture_kind, PlayRule::CURRENT),
-        Ingested::Conflict
-    );
-
-    let mut wrong_output = pre_upgrade.clone();
-    wrong_output.via = Some(CapturePlayedVia::Usb);
-    wrong_output.output_name = Some("Other Output".to_owned());
-    assert_eq!(
-        at.send(&wrong_output, PlayRule::CURRENT),
-        Ingested::Conflict
-    );
-
-    let mut wrong_platform = pre_upgrade;
-    wrong_platform.via = Some(CapturePlayedVia::Local);
-    wrong_platform.platform = Some(Platform::Linux);
-    assert_eq!(
-        at.send(&wrong_platform, PlayRule::CURRENT),
-        Ingested::Conflict
-    );
-    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 3);
-}
-
-#[test]
-fn current_capture_record_version_rejects_other_coercion_on_retry() {
+fn retry_with_other_capture_words_conflicts() {
     use ritornel_contract::Platform;
     use ritornel_store::history_record::{CaptureHardwareKind, CapturePlayedVia};
 
@@ -659,6 +520,70 @@ fn current_capture_record_version_rejects_other_coercion_on_retry() {
         Ingested::Conflict
     );
     assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 3);
+}
+
+#[test]
+fn minted_observations_keep_their_own_id_as_public_id() {
+    let at = library();
+    at.send(&at.listen(6, 0, T0, 200_000), PlayRule::CURRENT);
+    let capture = at.count("SELECT id FROM history_observation WHERE kind = 'capture'");
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.exclude",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            move |write| {
+                exclude(write, &[capture], "a test", None, PlayRule::CURRENT)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    let minted = "FROM history_observation WHERE kind IN ('capture', 'correction')";
+    assert_eq!(at.count(&format!("SELECT count(*) {minted}")), 2);
+    assert_eq!(
+        at.count(&format!(
+            "SELECT count(*) {minted} AND public_uuid IS NOT external_key"
+        )),
+        0
+    );
+    // The correction's record says only what it says.
+    let record: String = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT record FROM history_observation WHERE kind = 'correction'",
+                [],
+                ritornel_store::sql_row::scalar,
+            )?)
+        })
+        .unwrap();
+    assert_eq!(record, r#"{"verb":"exclude","note":"a test"}"#);
+}
+
+#[test]
+fn capture_id_held_at_another_endpoint_is_a_command_mismatch() {
+    let at = library();
+    let listen = at.listen(7, 0, T0, 200_000);
+    assert!(matches!(
+        at.send(&listen, PlayRule::CURRENT),
+        Ingested::Stored(_)
+    ));
+    let mut elsewhere = listen.clone();
+    elsewhere.played_on_server = Id::from_bytes([0xab; 16]);
+    at.library
+        .register_server(elsewhere.played_on_server, "Room", None)
+        .unwrap();
+    let stamps = at.stamps(&elsewhere);
+    let refused = ingest_listen_by(&at.library.history(), &elsewhere, stamps, PlayRule::CURRENT);
+    assert!(
+        matches!(refused, Err(Error::CommandMismatch { command }) if command == listen.listen_id),
+        "{refused:?}"
+    );
+    assert_eq!(at.count("SELECT count(*) FROM history_observation"), 1);
+    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
 }
 
 #[test]

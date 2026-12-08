@@ -1819,10 +1819,11 @@ fn cold_restart_after_retirement_clears_departed_rows() {
     reopened.close().unwrap();
 }
 
-/// A library with no files whose derived tables predate this program's is
-/// derived again from scratch when it catches up, ratings included.
+/// A library with no files whose derived tables are of another version than
+/// this program's is derived again from scratch when it catches up, ratings
+/// included.
 #[test]
-fn derived_schema_zero_catches_up_rating_without_files() {
+fn stale_derived_schema_catches_up_rating_without_files() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("library.db");
     let clock = std::sync::Arc::new(crate::testing::FixedClock::at(2_000));
@@ -1859,12 +1860,20 @@ fn derived_schema_zero_catches_up_rating_without_files() {
              FROM library_revision;
              INSERT INTO listener_rating
                (listener_id, recording_id, kind, value, actor_kind, rated_at_ms, rev)
-             SELECT 41, 9, 'rating', 80, 'person', 1000, max(rev) FROM library_revision;
-             UPDATE library_meta SET derived_schema_version = 0 WHERE id = 1;",
+             SELECT 41, 9, 'rating', 80, 'person', 1000, max(rev) FROM library_revision;",
         )
         .unwrap();
 
     let store = crate::LibraryStore::open(&db_path, crate::testing::HUB, clock, entropy).unwrap();
+    // Derived tables of another version than this program's: set once open,
+    // since a newer one is refused at open.
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE library_meta SET derived_schema_version = ?1 WHERE id = 1",
+            [ritornel_store::DERIVED_SCHEMA_VERSION + 1],
+        )
+        .unwrap();
     let before: (i64, i64, i64, i64) = store
         .read(|c| {
             Ok(c.query_row(
@@ -1876,7 +1885,7 @@ fn derived_schema_zero_catches_up_rating_without_files() {
             )?)
         })
         .unwrap();
-    assert_eq!(before.0, 0);
+    assert_eq!(before.0, ritornel_store::DERIVED_SCHEMA_VERSION + 1);
     assert_eq!(before.1, before.2, "the catalog is already projected");
     assert_eq!(before.3, 0, "the library has no files");
     assert!(store.catch_up_catalog_unbounded().unwrap().projected);

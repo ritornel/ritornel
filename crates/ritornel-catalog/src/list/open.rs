@@ -523,9 +523,9 @@ mod tests {
         conn.execute_batch(&ddl).unwrap();
         conn.execute_batch(
             "INSERT INTO library_meta
-               (id, library_uuid, hub_epoch, rev, created_at_ms,
-                catalog_revision, projected_catalog_revision)
-             VALUES (1, X'11111111111111111111111111111111', 1, 1, 1000, 1, 1);
+               (id, library_uuid, hub_epoch, rev, derived_schema_version, normalizer_version,
+                created_at_ms, catalog_revision, projected_catalog_revision)
+             VALUES (1, X'11111111111111111111111111111111', 1, 1, 1, 1, 1000, 1, 1);
              INSERT INTO entity (id, kind, public_uuid, rev) VALUES
                (1, 'artist', X'01010101010101010101010101010101', 1),
                (2, 'release_group', X'02020202020202020202020202020202', 1),

@@ -144,6 +144,26 @@ fn listen_refused(error: RpcError) -> ritornel_engine::Error {
     }
 }
 
+/// What a hub answers a satellite whose listen its library would not take,
+/// which [`listen_refused`] reads on the satellite.
+fn ingest_refused(error: ritornel_engine::Error) -> RpcError {
+    match error {
+        // The satellite's to put right, not the hub's, or this hub's once a
+        // restore brings back what the listen names: `invalid` with no
+        // reason, which the satellite tries again. A hub's own player
+        // quarantines it instead (`outbox::is_permanent`), since no other
+        // hub will take it.
+        ritornel_engine::Error::BadListen(why) => RpcError::new(ErrorCode::Invalid, why),
+        // Its ID is already another observation's: no hub ever takes it,
+        // and the satellite quarantines it.
+        ritornel_engine::Error::CommandMismatch { .. } => RpcError::new(
+            ErrorCode::IdempotencyMismatch,
+            "that listen's ID is already another observation's",
+        ),
+        other => internal(other),
+    }
+}
+
 /// The refusal of a listen record of version `v`, which this hub does not
 /// read: `unsupported` when later, since this hub reads it once updated, and
 /// malformed when older.
@@ -1364,12 +1384,7 @@ impl Core {
                 },
                 session.client(),
             )
-            .map_err(|error| match error {
-                // The satellite's to put right, not the hub's, or this
-                // hub's once a restore brings back what the listen names.
-                ritornel_engine::Error::BadListen(why) => RpcError::new(ErrorCode::Invalid, why),
-                other => internal(other),
-            })?;
+            .map_err(ingest_refused)?;
         let taken = match ingested {
             Ingested::Stored(_) => {
                 // A play that counts may now be scrobbled, here.
@@ -1600,6 +1615,28 @@ mod tests {
         assert_eq!(untrusted_name("  desk\u{7}\n"), "desk");
         assert_eq!(untrusted_name("\u{1b}"), "Ritornel server");
         assert_eq!(untrusted_name(&"x".repeat(500)).len(), MAX_CLIENT_TEXT);
+    }
+
+    #[test]
+    fn listen_id_held_by_another_observation_is_quarantined() {
+        let mismatch = ingest_refused(ritornel_engine::Error::CommandMismatch {
+            command: ritornel_engine::Id::from_bytes([7; 16]),
+        });
+        assert_eq!(mismatch.known_kind(), ErrorCode::IdempotencyMismatch);
+        assert!(matches!(
+            listen_refused(mismatch),
+            ritornel_engine::Error::RejectedListen(_)
+        ));
+    }
+
+    #[test]
+    fn bad_listen_is_retried() {
+        let bad = ingest_refused(ritornel_engine::Error::BadListen("no such listener"));
+        assert_eq!((bad.known_kind(), bad.reason()), (ErrorCode::Invalid, None));
+        assert!(matches!(
+            listen_refused(bad),
+            ritornel_engine::Error::Playback(_)
+        ));
     }
 
     #[test]
