@@ -3,11 +3,13 @@
 # Clippy stops searching at the first clippy.toml (or .clippy.toml) it finds
 # and does not merge it with a workspace-root file. This script verifies:
 #   1. No `.clippy.toml` dotfile exists anywhere (it silently shadows clippy.toml).
-#   2. No Cargo.toml sets `disallowed_methods` or `disallowed_types` to `allow`.
+#   2. No Cargo.toml allows Clippy groups, disallowed methods/types, or Rust warnings.
 #   3. Every strict or newly added crate carries a clippy.toml containing every
 #      ban from clippy.template.toml plus its layer-specific bans.
+#   4. Per-crate lint levels and group priorities preserve the required floors.
 
 import argparse
+from dataclasses import dataclass
 import pathlib
 import sys
 import tomllib
@@ -53,7 +55,20 @@ LAYER_TYPE_BANS: dict[str, set[str]] = {
     },
 }
 
-PROTECTED_CLIPPY_LINTS = ("disallowed_methods", "disallowed_types", "style", "all")
+LINT_GROUPS = {
+    "rust": {"warnings"},
+    "clippy": {
+        "all", "correctness", "suspicious", "style", "complexity", "perf",
+        "pedantic", "restriction", "nursery", "cargo",
+    },
+}
+
+LINT_LEVELS = ("allow", "warn", "deny", "forbid")
+UNSAFE_CODE_MINIMUM = {
+    "apps/desktop": "deny",
+    "crates/ritornel-playback-alloc-test": "deny",
+    "crates/ritornel-windows": "allow",
+}
 
 
 def extract_paths(entries: list[object]) -> set[str]:
@@ -66,21 +81,60 @@ def extract_paths(entries: list[object]) -> set[str]:
     return paths
 
 
-def check_manifest_disallowed_overrides(manifest_path: pathlib.Path, root: pathlib.Path, errors: list[str]) -> None:
-    if not manifest_path.exists():
-        return
-    data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-    for scope_name, clippy_tbl in (
-        ("lints.clippy", data.get("lints", {}).get("clippy", {})),
-        ("workspace.lints.clippy", data.get("workspace", {}).get("lints", {}).get("clippy", {})),
-    ):
-        if not isinstance(clippy_tbl, dict):
+@dataclass(frozen=True)
+class Lint:
+    level: str
+    priority: int = 0
+
+
+def parse_lints(raw: object, location: str, errors: list[str]) -> dict[str, dict[str, Lint]]:
+    if not isinstance(raw, dict):
+        errors.append(f"{location}: lints must be a table")
+        return {}
+    result = {}
+    for tool, tool_tbl in raw.items():
+        if not isinstance(tool_tbl, dict):
+            errors.append(f"{location}: {tool} must be a table")
             continue
-        for lint in PROTECTED_CLIPPY_LINTS:
-            val = clippy_tbl.get(lint)
-            if val == "allow" or (isinstance(val, dict) and val.get("level") == "allow"):
-                rel = manifest_path.relative_to(root).as_posix()
-                errors.append(f"{rel}: [{scope_name}] must not allow `{lint}`")
+        settings = {}
+        for key, value in tool_tbl.items():
+            name = key.replace("-", "_")
+            level = value.get("level") if isinstance(value, dict) else value
+            priority = value.get("priority", 0) if isinstance(value, dict) else 0
+            if level not in LINT_LEVELS or type(priority) is not int:
+                errors.append(f"{location}: {tool}.{key} needs a lint level and an integer priority")
+                continue
+            if name in settings:
+                errors.append(f"{location}: duplicate lint {tool}.{name}")
+            protected = name in LINT_GROUPS.get(tool, ()) or (
+                tool == "clippy" and name in ("disallowed_methods", "disallowed_types")
+            )
+            if protected and level == "allow":
+                errors.append(f"{location}: must not allow `{key}` in {tool} lints")
+            settings[name] = Lint(level, priority)
+        result[tool] = settings
+    return result
+
+
+def check_lint_floors(location: str, effective: dict, baseline: dict, unsafe_minimum: str, errors: list[str]) -> None:
+    # Pin unsafe_code independently of the root declaration, including when it is missing.
+    required = {**baseline, "rust": {**baseline.get("rust", {}), "unsafe_code": Lint(unsafe_minimum)}}
+    for tool, lints in required.items():
+        settings = effective.get(tool, {})
+        groups = sorted(settings.keys() & LINT_GROUPS.get(tool, set()))
+        for name, floor in lints.items():
+            actual = settings.get(name, Lint("allow"))
+            minimum = LINT_LEVELS.index(floor.level)
+            if LINT_LEVELS.index(actual.level) < minimum:
+                errors.append(f"{location}: {tool}.{name} must be at least {floor.level} (got {actual.level})")
+            # Cargo applies higher priorities last. Require weaker groups to come strictly first.
+            for group in groups:
+                rule = settings[group]
+                if rule.priority >= actual.priority and LINT_LEVELS.index(rule.level) < minimum:
+                    errors.append(
+                        f"{location}: {tool}.{group} at priority {rule.priority} can weaken "
+                        f"{tool}.{name} at priority {actual.priority}"
+                    )
 
 
 def main() -> None:
@@ -109,14 +163,24 @@ def main() -> None:
             f"{dotfile.relative_to(root).as_posix()}: forbidden `.clippy.toml` dotfile shadows `clippy.toml`"
         )
 
-    check_manifest_disallowed_overrides(root / "Cargo.toml", root, errors)
+    crates = gl.crate_workspaces(root, use_cargo=not args.skip_cargo)
+    policies = {}
+    for rel in sorted(set(crates.values()) | {"Cargo.toml"}):
+        manifest = tomllib.loads((root / rel).read_text(encoding="utf-8"))
+        raw = manifest.get("workspace", {}).get("lints", {})
+        policies[rel] = parse_lints(raw, rel, errors)
+    baseline = policies["Cargo.toml"]
+    check_lint_floors("Cargo.toml", baseline, baseline, "forbid", errors)
 
     checked = 0
-    crates = gl.discover_crates(root, use_cargo=not args.skip_cargo)
     for stale in sorted(gl.LEGACY_UNMIGRATED_CRATES.difference(crates)):
         errors.append(f"{stale}: remove missing crate from LEGACY_UNMIGRATED_CRATES")
-    for crate in crates:
-        check_manifest_disallowed_overrides(root / crate / "Cargo.toml", root, errors)
+    for crate, owner in sorted(crates.items()):
+        rel = f"{crate}/Cargo.toml"
+        manifest = tomllib.loads((root / rel).read_text(encoding="utf-8"))
+        raw = manifest.get("lints", {})
+        effective = policies[owner] if raw == {"workspace": True} else parse_lints(raw, rel, errors)
+        check_lint_floors(rel, effective, baseline, UNSAFE_CODE_MINIMUM.get(crate, "forbid"), errors)
 
         cfg_path = root / crate / "clippy.toml"
         if not cfg_path.exists():

@@ -587,46 +587,52 @@ jobs:
         run: mise run desktop:check
 
   passed:
-    # The single check for branch protection to require. Fails closed on any
-    # missing/unknown tier, disallowed tier for the event, failure, cancel, or
-    # unrun required job. Skipped on cancelled runs so a superseded push does
-    # not mark a commit failed. Matched by display name in retry-runner-wait.yml.
+    # Branch protection accepts skipped checks, so cancellation must produce a failure
+    # even on superseded commits. The retry workflow identifies this gate by name.
     name: CI passed
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     needs: [plan, checks, linux-lint, linux-test-1, linux-test-2, linux-test-3, linux-hub, linux-desktop, macos, macos-desktop, windows, windows-desktop]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
-      - if: >-
-          needs.plan.result != 'success' ||
-          needs.checks.result != 'success' ||
-          contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') ||
-          (needs.plan.outputs.desktop_changed != 'true' && needs.plan.outputs.desktop_changed != 'false') ||
-          !(
-            (needs.plan.outputs.tier == 'docs-only' && github.event_name == 'pull_request') ||
-            (
-              needs.plan.outputs.tier == 'fast-linux' &&
-              (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') &&
-              needs.linux-lint.result == 'success' &&
-              needs.linux-test-1.result == 'success' &&
-              needs.linux-test-2.result == 'success' &&
-              needs.linux-test-3.result == 'success' &&
-              (needs.plan.outputs.desktop_changed != 'true' || needs.linux-desktop.result == 'success')
-            ) ||
-            (
-              needs.plan.outputs.tier == 'full-matrix' &&
-              needs.linux-lint.result == 'success' &&
-              needs.linux-test-1.result == 'success' &&
-              needs.linux-test-2.result == 'success' &&
-              needs.linux-test-3.result == 'success' &&
-              needs.linux-hub.result == 'success' &&
-              needs.linux-desktop.result == 'success' &&
-              needs.macos.result == 'success' &&
-              needs.macos-desktop.result == 'success' &&
-              needs.windows.result == 'success' &&
-              needs.windows-desktop.result == 'success'
-            )
-          )
+      - name: Check required jobs for the selected tier
+        if: ${{ always() }}
+        env:
+          FAILED: >-
+            ${{
+              needs.plan.result != 'success' ||
+              needs.checks.result != 'success' ||
+              contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') ||
+              (needs.plan.outputs.desktop_changed != 'true' && needs.plan.outputs.desktop_changed != 'false') ||
+              !(
+                (needs.plan.outputs.tier == 'docs-only' && github.event_name == 'pull_request') ||
+                (
+                  needs.plan.outputs.tier == 'fast-linux' &&
+                  (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') &&
+                  needs.linux-lint.result == 'success' &&
+                  needs.linux-test-1.result == 'success' &&
+                  needs.linux-test-2.result == 'success' &&
+                  needs.linux-test-3.result == 'success' &&
+                  (needs.plan.outputs.desktop_changed != 'true' || needs.linux-desktop.result == 'success')
+                ) ||
+                (
+                  needs.plan.outputs.tier == 'full-matrix' &&
+                  needs.linux-lint.result == 'success' &&
+                  needs.linux-test-1.result == 'success' &&
+                  needs.linux-test-2.result == 'success' &&
+                  needs.linux-test-3.result == 'success' &&
+                  needs.linux-hub.result == 'success' &&
+                  needs.linux-desktop.result == 'success' &&
+                  needs.macos.result == 'success' &&
+                  needs.macos-desktop.result == 'success' &&
+                  needs.windows.result == 'success' &&
+                  needs.windows-desktop.result == 'success'
+                )
+              )
+            }}
+        run: test "$FAILED" = false
+      - name: Reject a cancelled run
+        if: ${{ cancelled() }}
         run: exit 1
 
   prune-caches:
