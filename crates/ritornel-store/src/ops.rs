@@ -260,17 +260,22 @@ fn path_carrying_setting_key(key: &str) -> bool {
         || key.ends_with(".scrobbling_place")
 }
 
+/// Whether the stored receipt of a command can name a host path: that of
+/// `sources.add`, kept in `library.db`, names its source's folder. The others
+/// answer with a path, or with settings that may hold one, though what they
+/// store today does not.
 fn path_carrying_receipt_method(method: &str) -> bool {
     matches!(
         method,
-        "sources.add"
-            | "sources.items"
-            | "sources.tracks"
-            | "server.backup"
-            | "history.export"
-            | "server.setSettings"
+        "sources.add" | "server.backup" | "history.export" | "server.setSettings"
     )
 }
+
+/// The receipt column `ops.table` hides from a session without
+/// `folders:manage` whatever the method. A request's fingerprint is a hash of
+/// its params, so it would confirm a guess at any path they name
+/// (`sources.add`, `images.import`, `devices.addFolder`, `history.export`).
+const REQUEST_FINGERPRINT: &str = "request_fingerprint";
 
 /// Truncates a text value to the ops/inspect cell byte cap on a UTF-8 boundary.
 pub fn truncate_text(mut text: String) -> String {
@@ -726,11 +731,11 @@ impl ServerStore {
 
         let position = |name: &str| columns.iter().position(|col| col.name == name);
         let (key_col_idx, method_col_idx) = (position("key"), position("method"));
-        let redacted: Vec<usize> = columns
+        let redacted: Vec<(usize, bool)> = columns
             .iter()
             .enumerate()
             .filter(|(_, col)| manifest.path_redacted_columns.contains(&col.name.as_str()))
-            .map(|(idx, _)| idx)
+            .map(|(idx, col)| (idx, col.name == REQUEST_FINGERPRINT))
             .collect();
         let redact = |cells: &mut [Value]| {
             if show_paths {
@@ -738,18 +743,18 @@ impl ServerStore {
             }
             let cell_at =
                 |idx: Option<usize>| idx.and_then(|idx| cells.get(idx)).and_then(Value::as_str);
-            let redact = match table {
+            let names_path = match table {
                 "server_setting" => cell_at(key_col_idx).is_some_and(path_carrying_setting_key),
                 "command_receipt" => {
                     cell_at(method_col_idx).is_some_and(path_carrying_receipt_method)
                 }
                 _ => true,
             };
-            if redact {
-                for &idx in &redacted {
-                    if let Some(slot) = cells.get_mut(idx) {
-                        *slot = Value::Null;
-                    }
+            for &(idx, always) in &redacted {
+                if (names_path || always)
+                    && let Some(slot) = cells.get_mut(idx)
+                {
+                    *slot = Value::Null;
                 }
             }
         };
@@ -835,8 +840,14 @@ impl LibraryStore {
     }
 
     /// Reads one page of a browsable `library.db` table or view, ordered by its
-    /// primary key (or by every column when it has none).
-    pub fn ops_table(&self, params: &OpsTableParams) -> Result<TablePage, OpsTableError> {
+    /// primary key (or by every column when it has none). When `!show_paths`, it
+    /// hides `request_fingerprint` on every receipt and redacts `result_json` on
+    /// the receipts that can name a host path.
+    pub fn ops_table(
+        &self,
+        params: &OpsTableParams,
+        show_paths: bool,
+    ) -> Result<TablePage, OpsTableError> {
         if params.db != OpsDb::Library {
             return Err(OpsTableError::Invalid(format!(
                 "library ops_table cannot read {}",
@@ -853,6 +864,14 @@ impl LibraryStore {
         if !library_browsable(table) {
             return Err(not_found());
         }
+        let receipts = table == "library_revision" && !show_paths;
+        if receipts
+            && let Some(col @ ("result_json" | REQUEST_FINGERPRINT)) = params.column.as_deref()
+        {
+            return Err(OpsTableError::Forbidden(format!(
+                "filtering '{table}.{col}' requires folders:manage"
+            )));
+        }
         self.read_snapshot(|connection| {
             let exists = connection
                 .query_row(
@@ -866,6 +885,24 @@ impl LibraryStore {
                 return Ok(Err(not_found()));
             }
             let columns = table_columns_schema(connection, table, None)?;
+            let position = |name: &str| columns.iter().position(|col| col.name == name);
+            let (method, result) = (position("method"), position("result_json"));
+            let fingerprint = position(REQUEST_FINGERPRINT);
+            let redact = |cells: &mut [Value]| {
+                if !receipts {
+                    return;
+                }
+                let carries_path = method
+                    .and_then(|idx| cells.get(idx))
+                    .and_then(Value::as_str)
+                    .is_some_and(path_carrying_receipt_method);
+                let result = result.filter(|_| carries_path);
+                for idx in [fingerprint, result].into_iter().flatten() {
+                    if let Some(slot) = cells.get_mut(idx) {
+                        *slot = Value::Null;
+                    }
+                }
+            };
             let pks: Vec<String> = columns
                 .iter()
                 .filter(|col| col.pk)
@@ -886,7 +923,7 @@ impl LibraryStore {
                 library_table_layer(table),
                 columns,
                 &order_by,
-                |_| {},
+                redact,
             ))
         })?
     }
@@ -1391,6 +1428,71 @@ mod tests {
                     .as_str()
                     .is_some_and(|v| v.contains("/srv/private-data"))
             );
+        }
+
+        #[test]
+        fn redacts_receipt_fingerprints_without_folders_manage() {
+            let (store, _) = populated_store();
+            store
+                .transact(|transaction, now_ms, _| {
+                    for (byte, method) in [(1, "history.export"), (2, "test.local")] {
+                        let command = Command {
+                            id: Id::from_bytes([byte; 16]),
+                            fingerprint: Fingerprint::of(method, br#"{"folder":"/srv/out"}"#),
+                        };
+                        let result = r#"{"path":"/srv/out/export"}"#;
+                        crate::jobs::record_receipt(transaction, &command, method, result, now_ms)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let page = |show_paths, column: Option<&str>| {
+                store.ops_table(
+                    &OpsTableParams {
+                        db: OpsDb::Server,
+                        table: "command_receipt".to_owned(),
+                        offset: 0,
+                        limit: Some(20),
+                        order: None,
+                        column: column.map(str::to_owned),
+                        equals: column.map(|_| "00".to_owned()),
+                    },
+                    show_paths,
+                )
+            };
+            let cells = |show_paths| {
+                let page = page(show_paths, None).unwrap();
+                let of = |name: &str| page.columns.iter().position(|c| c.name == name).unwrap();
+                let (method, fingerprint, result) =
+                    (of("method"), of("request_fingerprint"), of("result_json"));
+                page.rows
+                    .iter()
+                    .map(|row| {
+                        let shown = |idx: usize| !row[idx].is_null();
+                        (row[method].clone(), shown(fingerprint), shown(result))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                cells(false),
+                [
+                    (json!("link.join"), false, true),
+                    (json!("history.export"), false, false),
+                    (json!("test.local"), false, true),
+                ]
+            );
+            assert!(
+                cells(true)
+                    .iter()
+                    .all(|&(_, fingerprint, result)| fingerprint && result)
+            );
+            for column in ["request_fingerprint", "result_json"] {
+                assert!(matches!(
+                    page(false, Some(column)),
+                    Err(OpsTableError::Forbidden(_))
+                ));
+                assert!(page(true, Some(column)).is_ok(), "{column}");
+            }
         }
 
         #[test]

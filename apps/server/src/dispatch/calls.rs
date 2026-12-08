@@ -84,7 +84,7 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
 }
 
 /// The kinds of the jobs `transcode.run` starts, as they are stored.
-pub(crate) const ENCODE_JOB: &str = "transcode.start";
+pub(crate) const ENCODE_JOB: &str = "transcode.encode";
 pub(crate) const PRUNE_JOB: &str = "transcode.prune";
 #[cfg(not(feature = "transcode"))]
 pub(crate) const DISABLED_TRANSCODE_REASON: &str = "this server was built without transcoding";
@@ -523,7 +523,7 @@ impl Core {
                 RpcError::new(ErrorCode::Invalid, error.to_string()).with_detail("field", "path")
             })?;
         let request = WriteRequest {
-            method: super::watch::IMPORT_PICTURES,
+            method: ImagesImport::NAME,
             command: Some(command),
             client: session.client(),
         };

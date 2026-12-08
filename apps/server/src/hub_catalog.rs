@@ -1061,12 +1061,12 @@ impl Catalog for LocalHubCatalog {
         )])
     }
 
-    fn could_not_play(&self, source_item: Id, revision_no: i64) {
-        self.index.note_undecodable(source_item, revision_no);
+    fn could_not_play(&self, source_item: Id, revision_number: i64) {
+        self.index.note_undecodable(source_item, revision_number);
     }
 
     fn discard_fetched(&self, copy: &Copy) {
-        self.could_not_play(copy.source_item(), copy.revision_no());
+        self.could_not_play(copy.source_item(), copy.revision_number());
         let path = copy.path(&HashMap::new());
         if let (Some(arriving), Some(path)) = (copy.arriving(), &path) {
             self.masters.let_go_of(arriving, path);

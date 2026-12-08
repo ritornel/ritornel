@@ -237,12 +237,12 @@ impl<'a> Recorder<'a> {
                 connection
                     .prepare_cached(
                         "INSERT INTO source_item_revision
-                           (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
-                            observed_at_ms, rev, container, scan_error_kind, scan_error_message,
-                            opus_output_gain_q8)
-                         VALUES (?1, (SELECT coalesce(max(revision_no), 0) + 1 FROM source_item_revision
-                                      WHERE source_item_id = ?1), ?2, zstd_compress(?3), ?4, ?5, ?6,
-                                 ?7, ?8, ?9, ?10)",
+                           (source_item_id, revision_number, payload_hash, payload_zstd,
+                            audio_asset_id, observed_at_ms, rev, container, scan_error_kind,
+                            scan_error_message, opus_output_gain_q8)
+                         VALUES (?1, (SELECT coalesce(max(revision_number), 0) + 1
+                                      FROM source_item_revision WHERE source_item_id = ?1),
+                                 ?2, zstd_compress(?3), ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     )?
                     .execute((
                         item,
@@ -254,7 +254,10 @@ impl<'a> Recorder<'a> {
                         &payload.container,
                         payload.error.as_ref().map(|error| &error.kind),
                         payload.error.as_ref().map(|error| &error.message),
-                        payload.audio.as_ref().and_then(|audio| audio.opus_output_gain_q8),
+                        payload
+                            .audio
+                            .as_ref()
+                            .and_then(|audio| audio.opus_output_gain_q8),
                     ))?;
                 let revision = connection.last_insert_rowid();
                 // Embedded pictures first, then the folder's own.

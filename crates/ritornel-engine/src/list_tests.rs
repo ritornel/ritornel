@@ -2441,7 +2441,7 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
                 )?;
                 conn.execute(
                     "INSERT INTO source_item_revision
-                       (source_item_id, revision_no, observed_at_ms, payload_hash,
+                       (source_item_id, revision_number, observed_at_ms, payload_hash,
                         payload_zstd, rev)
                      SELECT ?1, 1, 1000, zeroblob(32), payload_zstd, ?2
                      FROM source_item_revision WHERE source_item_id = ?3 LIMIT 1",
@@ -3037,7 +3037,7 @@ fn seed_track_items(
                     let rev_id = next;
                     conn.execute(
                         "INSERT INTO source_item_revision
-                           (id, source_item_id, revision_no, payload_hash, payload_zstd,
+                           (id, source_item_id, revision_number, payload_hash, payload_zstd,
                             audio_asset_id, observed_at_ms, rev, container)
                          VALUES (?1, ?2, 1, ?3, zstd_compress(?4), ?5, ?6, ?7, 'flac')",
                         (
@@ -3539,7 +3539,7 @@ fn retag_guest_track(
                 let rev_id = 965_000 + rev_no;
                 conn.execute(
                     "INSERT INTO source_item_revision
-                       (id, source_item_id, revision_no, payload_hash, payload_zstd,
+                       (id, source_item_id, revision_number, payload_hash, payload_zstd,
                         audio_asset_id, observed_at_ms, rev, container)
                      VALUES (?1, ?2, ?3, ?4, zstd_compress(?5), ?6, 2000, ?7, 'flac')",
                     (rev_id, si_id, rev_no, hash.as_slice(), &json, asset_id, rev),

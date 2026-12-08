@@ -640,7 +640,7 @@ fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppCont
                 path: album_dir.to_string_lossy().into_owned(),
             })
             .await
-            .map_err(|err| format!("sources.tracks: {err}"))?
+            .map_err(|err| format!("sources.items: {err}"))?
             .tracks;
         assert!(!tracks.is_empty(), "scanned wav track missing");
 

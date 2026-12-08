@@ -19,7 +19,7 @@ use crate::{Catalog, Error, Id, WriteRequest, Written};
 
 /// The setting that says whether the library may be asked about. Absent
 /// is off.
-const LOOKUPS_SETTING: &str = "corrections.lookups";
+const LOOKUPS_SETTING: &str = "curation.lookups";
 
 /// One reply to keep: what was asked about, its status and its body.
 #[derive(Debug, Clone, PartialEq, Eq)]

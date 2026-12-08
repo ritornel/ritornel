@@ -18,6 +18,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use ritornel_contract::methods::{ImagesImport, Method as _};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
@@ -326,6 +327,10 @@ pub struct KnownPictureFolder {
     pub portraits: u64,
 }
 
+/// The stored write of a picture folder imported again on its own, which
+/// [`Catalog::picture_folders_and_last_import`] finds beside `images.import`.
+pub const REFRESH_PICTURES: &str = "images.refresh";
+
 /// The last import of a picture folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastPictureImport {
@@ -364,9 +369,9 @@ impl Catalog {
             let last = connection
                 .query_row(
                     "SELECT r.committed_at_ms, r.result_json FROM library_revision r
-                     WHERE r.method IN ('artists.importPictures', 'artists.refreshPictures')
+                     WHERE r.method IN (?1, ?2)
                      ORDER BY r.rev DESC LIMIT 1",
-                    [],
+                    [ImagesImport::NAME, REFRESH_PICTURES],
                     |row| {
                         Ok(LastPictureImport {
                             at_ms: row.get(0)?,

@@ -79,7 +79,7 @@ fn import_checked(
     key: u8,
 ) -> Result<ImagesImported, Error> {
     let request = WriteRequest {
-        method: "artists.importPictures",
+        method: "images.import",
         command: Some(Command {
             id: Id::from_bytes([key; 16]),
             fingerprint: Fingerprint::of("test", &[key]),
@@ -186,7 +186,7 @@ fn a_refresh_writes_only_what_the_folder_changed() {
     let checked = crate::artist_pictures::check_picture_folder(folder.path()).unwrap();
     let refresh = || {
         let request = WriteRequest {
-            method: "artists.refreshPictures",
+            method: "images.refresh",
             command: None,
             client: None,
         };
@@ -284,6 +284,23 @@ fn the_folders_are_listed_with_their_portraits_and_the_last_import() {
     let last = last.unwrap();
     assert!(last.at_ms > 0);
     assert_eq!(last.result_json.as_deref(), Some(""));
+
+    // The folder no longer chooses the portrait, and is imported again on
+    // its own: that is the last import now, and it keeps no receipt.
+    std::fs::remove_dir_all(folder.path().join(MOSS_ARCADE)).unwrap();
+    let checked = crate::artist_pictures::check_picture_folder(folder.path()).unwrap();
+    let request = WriteRequest {
+        method: "images.refresh",
+        command: None,
+        client: None,
+    };
+    let refreshed = rig
+        .library
+        .refresh_artist_pictures(request, "artists", &checked)
+        .unwrap();
+    assert_eq!(refreshed.map(|counts| counts.dropped), Some(1));
+    let (_, last) = rig.library.picture_folders_and_last_import().unwrap();
+    assert_eq!(last.unwrap().result_json, None);
 }
 
 #[test]
@@ -540,7 +557,7 @@ fn a_picture_disk_that_goes_away_mid_import_drops_no_portrait() {
     assert_eq!(held.len(), 1);
     let refresh = |checked: &crate::artist_pictures::ImageFolder| {
         let request = WriteRequest {
-            method: "artists.refreshPictures",
+            method: "images.refresh",
             command: None,
             client: None,
         };

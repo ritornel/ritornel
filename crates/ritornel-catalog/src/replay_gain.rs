@@ -94,16 +94,16 @@ pub fn columns(row: &Row<'_>, first: usize) -> rusqlite::Result<GainTags> {
 pub fn of_revision(
     connection: &Connection,
     item: i64,
-    revision_no: i64,
+    revision_number: i64,
 ) -> Result<Option<GainTags>, Error> {
     Ok(connection
         .prepare_cached(
             "SELECT rg.track_gain_db, rg.track_peak, rg.album_gain_db, rg.album_peak
              FROM source_item_facts rg
              JOIN source_item_revision sr ON sr.id = rg.revision_id
-             WHERE sr.source_item_id = ?1 AND sr.revision_no = ?2 AND rg.gain_read",
+             WHERE sr.source_item_id = ?1 AND sr.revision_number = ?2 AND rg.gain_read",
         )?
-        .query_row((item, revision_no), |row| columns(row, 0))
+        .query_row((item, revision_number), |row| columns(row, 0))
         .optional()?)
 }
 
@@ -167,7 +167,7 @@ impl Catalog {
 
     /// The ReplayGain of one revision of a file, by the item's public ID.
     /// `None` when it has not been read.
-    pub fn replay_gain(&self, item: Id, revision_no: i64) -> Result<Option<GainTags>, Error> {
+    pub fn replay_gain(&self, item: Id, revision_number: i64) -> Result<Option<GainTags>, Error> {
         self.read(|connection| {
             let row: Option<i64> = connection
                 .query_row(
@@ -177,7 +177,7 @@ impl Catalog {
                 )
                 .optional()?;
             match row {
-                Some(row) => of_revision(connection, row, revision_no),
+                Some(row) => of_revision(connection, row, revision_number),
                 None => Ok(None),
             }
         })

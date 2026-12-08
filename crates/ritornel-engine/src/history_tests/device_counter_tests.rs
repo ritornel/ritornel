@@ -590,7 +590,7 @@ impl Rig {
                 let item_b = db.last_insert_rowid();
                 db.execute(
                     "INSERT INTO source_item_revision
-                       (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
+                       (source_item_id, revision_number, payload_hash, payload_zstd, audio_asset_id,
                         observed_at_ms, rev)
                      VALUES (?1, 1, ?2, zstd_compress('{}'), ?3, ?4, ?5)",
                     params![item_b, [0x99_u8; 32].as_slice(), asset_id, T0, write.rev()],

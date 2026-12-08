@@ -665,10 +665,10 @@ fn load_inspected_source_item(
 
     item.revisions = query_vec(
         connection,
-        "SELECT r.revision_no, r.observed_at_ms, r.payload_hash, aa.public_uuid
+        "SELECT r.revision_number, r.observed_at_ms, r.payload_hash, aa.public_uuid
          FROM source_item_revision r
          LEFT JOIN audio_asset aa ON aa.id = r.audio_asset_id
-         WHERE r.source_item_id = ?1 ORDER BY r.revision_no DESC LIMIT ?2",
+         WHERE r.source_item_id = ?1 ORDER BY r.revision_number DESC LIMIT ?2",
         [si_id, MAX_PROVENANCE_CHILDREN],
         |row| {
             let payload_hash: Vec<u8> = row.get(2)?;
@@ -848,20 +848,117 @@ mod tests {
             "artist\" UNION SELECT 1 --",
         ] {
             let err = store
-                .ops_table(&OpsTableParams {
-                    db: OpsDb::Library,
-                    table: hidden.to_owned(),
-                    offset: 0,
-                    limit: None,
-                    order: None,
-                    column: None,
-                    equals: None,
-                })
+                .ops_table(
+                    &OpsTableParams {
+                        db: OpsDb::Library,
+                        table: hidden.to_owned(),
+                        offset: 0,
+                        limit: None,
+                        order: None,
+                        column: None,
+                        equals: None,
+                    },
+                    true,
+                )
                 .unwrap_err();
             assert!(
                 matches!(err, InspectTableError::NotFound(_)),
                 "{hidden}: {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn library_receipts_naming_a_folder_are_redacted_without_folders_manage() {
+        let server =
+            ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+        let (identity, _) = server.ensure_identity("desk").unwrap();
+        let (store, _) = LibraryStore::create_in_memory(
+            &identity,
+            crate::WriteRequest {
+                method: "test.init",
+                command: None,
+                client: None,
+            },
+            |_| "{}".to_owned(),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        let methods = [
+            "sources.add",
+            "images.import",
+            "devices.addFolder",
+            "library.setSettings",
+        ];
+        for (byte, method) in (1..).zip(methods) {
+            let request = crate::WriteRequest {
+                method,
+                command: Some(crate::Command {
+                    id: Id::from_bytes([byte; 16]),
+                    fingerprint: crate::Fingerprint::of(method, &[byte]),
+                }),
+                client: None,
+            };
+            store
+                .write(
+                    request.scoped(
+                        ritornel_store::WriteScope::NonCatalog,
+                        ritornel_store::InvalidationSet::NONE,
+                    ),
+                    |_| Ok(r#"{"path":"/srv/music"}"#.to_owned()),
+                )
+                .unwrap();
+        }
+        let page = |show_paths, column: Option<&str>| {
+            store.ops_table(
+                &OpsTableParams {
+                    db: OpsDb::Library,
+                    table: "library_revision".to_owned(),
+                    offset: 0,
+                    limit: None,
+                    order: None,
+                    column: column.map(str::to_owned),
+                    equals: column.map(|_| "probe".to_owned()),
+                },
+                show_paths,
+            )
+        };
+        let results = |show_paths| {
+            let page = page(show_paths, None).unwrap();
+            let of = |name: &str| page.columns.iter().position(|c| c.name == name).unwrap();
+            let (method, fingerprint) = (of("method"), of("request_fingerprint"));
+            let result = of("result_json");
+            page.rows
+                .iter()
+                .skip(1)
+                .map(|row| {
+                    let shown = !row[fingerprint].is_null();
+                    (row[method].clone(), shown, row[result].clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        let named = json!(r#"{"path":"/srv/music"}"#);
+        assert_eq!(
+            results(false),
+            [
+                (json!("sources.add"), false, Value::Null),
+                (json!("images.import"), false, named.clone()),
+                (json!("devices.addFolder"), false, named.clone()),
+                (json!("library.setSettings"), false, named.clone()),
+            ]
+        );
+        assert!(
+            results(true)
+                .iter()
+                .all(|(_, fingerprint, result)| *fingerprint && *result == named)
+        );
+        for column in ["request_fingerprint", "result_json"] {
+            assert!(matches!(
+                page(false, Some(column)),
+                Err(InspectTableError::Forbidden(_))
+            ));
+            assert!(page(true, Some(column)).is_ok(), "{column}");
         }
     }
 
@@ -937,15 +1034,18 @@ mod tests {
 
         // The rows themselves, as `ops.table` shows them.
         let page = library
-            .ops_table(&OpsTableParams {
-                db: OpsDb::Library,
-                table: "curation_decision".to_owned(),
-                offset: 0,
-                limit: None,
-                order: None,
-                column: Some("actor_kind".to_owned()),
-                equals: Some("server".to_owned()),
-            })
+            .ops_table(
+                &OpsTableParams {
+                    db: OpsDb::Library,
+                    table: "curation_decision".to_owned(),
+                    offset: 0,
+                    limit: None,
+                    order: None,
+                    column: Some("actor_kind".to_owned()),
+                    equals: Some("server".to_owned()),
+                },
+                true,
+            )
             .unwrap();
         assert!(!page.rows.is_empty());
     }

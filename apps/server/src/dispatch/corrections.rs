@@ -1002,6 +1002,16 @@ mod tests {
         );
         switch(&core, &session, 2, true);
         switch(&core, &session, 3, false);
+        // Kept under the namespace of the calls that read it.
+        let kept = call(
+            &core,
+            &session,
+            "ops.table",
+            json!({ "db": "library", "table": "library_setting",
+                    "column": "key", "equals": "curation.lookups" }),
+        )
+        .unwrap();
+        assert_eq!(kept["total"], 1, "{kept}");
         assert_eq!(
             lookup(&core, &session, 4, false).await.unwrap_err().1["reason"],
             "lookups_off"

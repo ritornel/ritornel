@@ -90,7 +90,7 @@ impl Catalog for Away<'_> {
             .map(|copy| {
                 super::Copy::elsewhere(
                     copy.source_item(),
-                    copy.revision_no(),
+                    copy.revision_number(),
                     copy.asset(),
                     copy.duration_ms(),
                 )
@@ -98,8 +98,11 @@ impl Catalog for Away<'_> {
             .collect())
     }
 
-    fn could_not_play(&self, source_item: Id, revision_no: i64) {
-        self.blamed.lock().unwrap().push((source_item, revision_no));
+    fn could_not_play(&self, source_item: Id, revision_number: i64) {
+        self.blamed
+            .lock()
+            .unwrap()
+            .push((source_item, revision_number));
     }
 
     fn first_listener(&self) -> Result<Option<Id>, crate::Error> {
@@ -4078,7 +4081,7 @@ impl Rig {
         let roots = super::player::roots(&self.server).unwrap();
         let copy = super::Copy::fetching(
             whole.source_item(),
-            whole.revision_no(),
+            whole.revision_number(),
             whole.asset(),
             whole.duration_ms(),
             whole.path(&roots).unwrap(),
@@ -4168,7 +4171,7 @@ fn a_copy_that_fails_as_it_plays_is_named_to_the_catalog() {
     rig.player.tick(&rig.server, Some(&catalog)).unwrap();
     assert_eq!(
         *catalog.blamed.lock().unwrap(),
-        [(copy.source_item(), copy.revision_no())]
+        [(copy.source_item(), copy.revision_number())]
     );
     assert_eq!(rig.player.state().current.unwrap().index, 1);
 }
@@ -6101,7 +6104,12 @@ fn fetched_starts_playing_and_stops_cleanly_when_lookahead_prepare_fails() {
                     .copies(appearance, server)?
                     .into_iter()
                     .map(|c| {
-                        super::Copy::elsewhere(c.source_item, c.revision_no, c.asset, c.duration_ms)
+                        super::Copy::elsewhere(
+                            c.source_item,
+                            c.revision_number,
+                            c.asset,
+                            c.duration_ms,
+                        )
                     })
                     .collect());
             }

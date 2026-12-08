@@ -162,7 +162,7 @@ pub fn try_catalog(
             let item = connection.last_insert_rowid();
             connection.execute(
                 "INSERT INTO source_item_revision
-                       (source_item_id, revision_no, payload_hash, payload_zstd, audio_asset_id,
+                       (source_item_id, revision_number, payload_hash, payload_zstd, audio_asset_id,
                         observed_at_ms, rev)
                      VALUES (?1, 1, ?2, zstd_compress('{}'), ?3, 0, ?4)",
                 (item, new()?, asset, rev),

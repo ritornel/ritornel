@@ -16,14 +16,6 @@ use tracing::{info, warn};
 use super::{Core, ServerRole, Stores, lock};
 use crate::watch::{Folder, Rescan, Signal, Watching};
 
-/// The internal write method of a picture folder imported again on its
-/// own.
-const REFRESH_PICTURES: &str = "artists.refreshPictures";
-
-/// The write method `images.import` records, under its earlier name, which
-/// is how the last import of a picture folder is found.
-pub(crate) const IMPORT_PICTURES: &str = "artists.importPictures";
-
 /// The params an automatic scan's job holds: what started it, which is how
 /// the status tells it from one asked for.
 #[derive(Serialize)]
@@ -259,7 +251,7 @@ impl Core {
         let imported = self.with_library(|_, library| {
             let checked = ritornel_engine::check_picture_folder(&folder.path)?;
             let request = WriteRequest {
-                method: REFRESH_PICTURES,
+                method: ritornel_engine::REFRESH_PICTURES,
                 command: None,
                 client: None,
             };

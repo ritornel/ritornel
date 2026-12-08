@@ -3,12 +3,15 @@
 //! quarantined after a restored or rejecting hub refused them).
 //!
 //! Takes the data directory's lock, as `serve` does, so it never races a
-//! running server on `server.db`.
+//! running server on `server.db`. What it writes of a listen is named as the
+//! stored [`ListenRecord`](ritornel_engine::ListenRecord) names it, with
+//! prefixed IDs, and a field with no value is left out.
 
 use std::io::Write;
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
+use ritornel_contract::{ObservationId, TrackId};
 use ritornel_engine::Id;
 use ritornel_playback::{
     OutboxListen, OutboxSelection, discard_outbox_listens, outbox_listens, retry_outbox_listens,
@@ -65,7 +68,7 @@ struct MutateArgs {
     all: bool,
     #[arg(long)]
     json: bool,
-    #[arg(value_name = "LISTEN_ID")]
+    #[arg(value_name = "OBSERVATION_ID")]
     ids: Vec<String>,
 }
 
@@ -73,16 +76,24 @@ struct MutateArgs {
 #[serde(rename_all = "camelCase")]
 struct ListedRow<'a> {
     row_id: i64,
-    listen_id: Option<Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation_id: Option<ObservationId>,
     status: &'static str,
     attempts: i64,
     created_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     next_attempt_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_error: Option<&'a str>,
-    appearance_id: Option<Id>,
-    started_at_utc_ms: Option<i64>,
-    ended_at_utc_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track_id: Option<TrackId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     played_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     end_reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     record_error: Option<&'a str>,
@@ -91,10 +102,11 @@ struct ListedRow<'a> {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportRow<'a> {
-    listen_id: Id,
+    observation_id: ObservationId,
     status: &'static str,
     attempts: i64,
     created_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_error: Option<&'a str>,
     record: &'a ritornel_engine::ListenRecord,
 }
@@ -104,7 +116,7 @@ struct ExportRow<'a> {
 struct MutationSummary {
     action: &'static str,
     affected: usize,
-    listen_ids: Vec<Id>,
+    observation_ids: Vec<ObservationId>,
 }
 
 fn selection_of(args: &MutateArgs) -> Result<OutboxSelection, Error> {
@@ -112,12 +124,12 @@ fn selection_of(args: &MutateArgs) -> Result<OutboxSelection, Error> {
         usize::from(args.quarantined) + usize::from(args.all) + usize::from(!args.ids.is_empty());
     if modes == 0 {
         return Err(Error::Usage(
-            "choose listen IDs, --quarantined, or --all; try `ritornel-server --help`",
+            "choose observation IDs, --quarantined, or --all; try `ritornel-server --help`",
         ));
     }
     if modes > 1 {
         return Err(Error::Usage(
-            "choose only one of listen IDs, --quarantined, or --all",
+            "choose only one of observation IDs, --quarantined, or --all",
         ));
     }
     if args.quarantined {
@@ -128,32 +140,39 @@ fn selection_of(args: &MutateArgs) -> Result<OutboxSelection, Error> {
     }
     let mut ids = Vec::with_capacity(args.ids.len());
     for raw in &args.ids {
+        // As the listing writes it, or as a bare UUID.
         let id = raw
-            .parse::<Id>()
-            .map_err(|_| Error::Usage("each listen ID must be a valid UUID"))?;
+            .parse::<ObservationId>()
+            .map(Id::from)
+            .or_else(|_| raw.parse::<Id>())
+            .map_err(|_| {
+                Error::Usage("each observation ID must be observation_<32 hex digits> or a UUID")
+            })?;
         ids.push(id);
     }
     Ok(OutboxSelection::Ids(ids))
 }
 
 fn display_label(item: &OutboxListen) -> String {
-    item.listen_id
-        .map_or_else(|| format!("row#{}", item.row_id), |id| id.to_string())
+    item.listen_id.map_or_else(
+        || format!("row#{}", item.row_id),
+        |id| ObservationId::from(id).to_string(),
+    )
 }
 
 fn listed_row(item: &OutboxListen) -> ListedRow<'_> {
     let record = item.record.as_ref().ok();
     ListedRow {
         row_id: item.row_id,
-        listen_id: item.listen_id,
+        observation_id: item.listen_id.map(ObservationId::from),
         status: item.status.as_str(),
         attempts: item.attempts,
         created_at_ms: item.created_at_ms,
         next_attempt_at_ms: item.next_attempt_at_ms,
         last_error: item.last_error.as_deref(),
-        appearance_id: record.map(|r| r.track_id.into()),
-        started_at_utc_ms: record.map(|r| r.started_at_ms),
-        ended_at_utc_ms: record.map(|r| r.ended_at_ms),
+        track_id: record.map(|r| r.track_id),
+        started_at_ms: record.map(|r| r.started_at_ms),
+        ended_at_ms: record.map(|r| r.ended_at_ms),
         played_ms: record.map(|r| r.played_ms),
         end_reason: record.map(|r| r.end_reason.as_str()),
         record_error: item.record.as_ref().err().map(String::as_str),
@@ -208,8 +227,8 @@ pub(crate) fn run(
             let items = outbox_listens(&store, export.quarantined)?;
             let mut skipped = 0usize;
             for item in &items {
-                let (listen_id, record) = match (item.listen_id, item.record.as_ref()) {
-                    (Some(listen_id), Ok(record)) => (listen_id, record),
+                let (observation_id, record) = match (item.listen_id, item.record.as_ref()) {
+                    (Some(id), Ok(record)) => (ObservationId::from(id), record),
                     (_, Err(why)) => {
                         skipped += 1;
                         let _ = writeln!(
@@ -231,7 +250,7 @@ pub(crate) fn run(
                     }
                 };
                 let row = ExportRow {
-                    listen_id,
+                    observation_id,
                     status: item.status.as_str(),
                     attempts: item.attempts,
                     created_at_ms: item.created_at_ms,
@@ -239,7 +258,7 @@ pub(crate) fn run(
                     record,
                 };
                 let line = serde_json::to_string(&row).map_err(|error| {
-                    Error::Outbox(format!("cannot encode listen {listen_id}: {error}"))
+                    Error::Outbox(format!("cannot encode listen {observation_id}: {error}"))
                 })?;
                 writeln!(out, "{line}").map_err(Error::Output)?;
             }
@@ -273,12 +292,12 @@ fn write_mutation(
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     let affected = targets.len();
-    let listen_ids: Vec<Id> = targets.into_iter().flatten().collect();
+    let observation_ids = targets.into_iter().flatten().map(Into::into).collect();
     if json {
         let encoded = serde_json::to_string(&MutationSummary {
             action,
             affected,
-            listen_ids,
+            observation_ids,
         })
         .map_err(|error| Error::Output(std::io::Error::other(error)))?;
         writeln!(out, "{encoded}").map_err(Error::Output)?;
@@ -299,6 +318,7 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::Arc;
 
+    use ritornel_contract::ObservationId;
     use ritornel_engine::{Error as EngineError, Id, OsEntropy, ServerStore};
     use ritornel_playback::{Destination, OutboxStatus, deliver_listens_to, outbox_listens};
 
@@ -357,6 +377,10 @@ mod tests {
         drop(store);
 
         let dir = data.to_str().unwrap();
+        let (transient, rejected) = (
+            ObservationId::from(transient_id).to_string(),
+            ObservationId::from(rejected_id).to_string(),
+        );
 
         // List all vs --quarantined.
         let (code, out, err) = cli(&["outbox", "list", "--data-dir", dir, "--json"]);
@@ -365,6 +389,36 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["status"], "retrying");
         assert_eq!(rows[1]["status"], "quarantined");
+        // A listen is named as its stored record names it, with prefixed IDs.
+        let mut keys: Vec<&str> = rows[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "attempts",
+                "createdAtMs",
+                "endReason",
+                "endedAtMs",
+                "lastError",
+                "nextAttemptAtMs",
+                "observationId",
+                "playedMs",
+                "rowId",
+                "startedAtMs",
+                "status",
+                "trackId",
+            ]
+        );
+        assert_eq!(rows[0]["observationId"], transient);
+        assert!(rows[0]["trackId"].as_str().unwrap().starts_with("track_"));
+        let (code, out, err) = cli(&["outbox", "list", "--data-dir", dir]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.starts_with(&format!("{transient}  retrying")), "{out}");
 
         let (code, out, err) = cli(&[
             "outbox",
@@ -377,7 +431,7 @@ mod tests {
         assert_eq!((code, err.as_str()), (0, ""));
         let q_rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(q_rows.len(), 1);
-        assert_eq!(q_rows[0]["listenId"], rejected_id.to_string());
+        assert_eq!(q_rows[0]["observationId"], rejected);
 
         // Export quarantined rows as JSONL.
         let (code, out, err) = cli(&["outbox", "export", "--quarantined", "--data-dir", dir]);
@@ -385,7 +439,8 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 1);
         let exported: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(exported["listenId"], rejected_id.to_string());
+        assert_eq!(exported["observationId"], rejected);
+        assert_eq!(exported["record"]["observationId"], rejected);
         assert_eq!(exported["record"]["playedMs"], 120_000);
 
         // Retry quarantined row resets it to pending.
@@ -400,22 +455,14 @@ mod tests {
         assert_eq!((code, err.as_str()), (0, ""));
         let retried: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(retried["affected"], 1);
-        assert_eq!(retried["listenIds"][0], rejected_id.to_string());
+        assert_eq!(retried["observationIds"], serde_json::json!([rejected]));
         let store = ServerStore::open(&db_path, clock.clone(), Arc::new(OsEntropy)).unwrap();
         let after_retry = outbox_listens(&store, false).unwrap();
         assert_eq!(after_retry[1].status, OutboxStatus::Pending);
         drop(store);
 
-        // Discard by explicit ID removes only that row.
-        let rejected_str = rejected_id.to_string();
-        let (code, out, err) = cli(&[
-            "outbox",
-            "discard",
-            &rejected_str,
-            "--data-dir",
-            dir,
-            "--json",
-        ]);
+        // Discard by explicit ID, as the listing writes it, removes only that row.
+        let (code, out, err) = cli(&["outbox", "discard", &rejected, "--data-dir", dir, "--json"]);
         assert_eq!((code, err.as_str()), (0, ""));
         let discarded: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(discarded["affected"], 1);
@@ -424,7 +471,14 @@ mod tests {
         assert_eq!(code, 0);
         let left: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0]["listenId"], transient_id.to_string());
+        assert_eq!(left[0]["observationId"], transient);
+
+        // A bare UUID names the same listen.
+        let bare = transient_id.to_string();
+        let (code, out, err) = cli(&["outbox", "retry", &bare, "--data-dir", dir, "--json"]);
+        assert_eq!((code, err.as_str()), (0, ""));
+        let retried: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(retried["observationIds"], serde_json::json!([transient]));
 
         // Bad selection combinations exit with usage code.
         let (code, _, _) = cli(&["outbox", "discard", "--data-dir", dir]);
@@ -439,6 +493,9 @@ mod tests {
         ]);
         assert_eq!(code, EXIT_USAGE);
         let (code, _, _) = cli(&["outbox", "discard", "not-a-uuid", "--data-dir", dir]);
+        assert_eq!(code, EXIT_USAGE);
+        let track = format!("track_{}", &transient["observation_".len()..]);
+        let (code, _, _) = cli(&["outbox", "discard", &track, "--data-dir", dir]);
         assert_eq!(code, EXIT_USAGE);
 
         // Holding the directory lock (as a running server does) exits with EXIT_IN_USE.
@@ -536,7 +593,19 @@ mod tests {
         let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows[0]["recordError"].as_str().is_some());
-        assert_eq!(rows[1]["listenId"], valid.to_string());
+        // What a record that does not read would say is left out, not null.
+        for key in [
+            "trackId",
+            "startedAtMs",
+            "endedAtMs",
+            "playedMs",
+            "endReason",
+        ] {
+            assert!(rows[0].get(key).is_none(), "{key}: {}", rows[0]);
+        }
+        let valid = ObservationId::from(valid).to_string();
+        assert_eq!(rows[1]["observationId"], valid);
+        assert!(rows[1].get("recordError").is_none(), "{}", rows[1]);
 
         let (code, out, err) = cli(&["outbox", "export", "--data-dir", dir]);
         assert_ne!(code, 0);
@@ -544,10 +613,14 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 1);
         let exported: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(exported["listenId"], valid.to_string());
+        assert_eq!(exported["observationId"], valid);
+        assert!(exported.get("lastError").is_none(), "{exported}");
         assert_eq!(exported["record"]["playedMs"], 120_000);
         // Corrupt row is reported clearly on stderr without misleading stdout-I/O phrasing.
-        assert!(err.contains(&orphan.to_string()), "err={err}");
+        assert!(
+            err.contains(&ObservationId::from(orphan).to_string()),
+            "err={err}"
+        );
         assert!(
             err.contains("outbox: skipped 1 corrupt listen"),
             "err={err}"
@@ -596,10 +669,11 @@ mod tests {
         assert_eq!((code, err.as_str()), (0, ""));
         let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(rows.len(), 2);
-        assert!(rows[0]["listenId"].is_null());
+        assert!(rows[0].get("observationId").is_none(), "{}", rows[0]);
         assert_eq!(rows[0]["status"], "quarantined");
         assert!(rows[0]["recordError"].as_str().is_some());
-        assert_eq!(rows[1]["listenId"], valid.to_string());
+        let valid = ObservationId::from(valid).to_string();
+        assert_eq!(rows[1]["observationId"], valid);
 
         // `outbox export` emits the valid listen around the malformed row.
         let (code, out, err) = cli(&["outbox", "export", "--data-dir", dir]);
@@ -607,7 +681,7 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 1);
         let exported: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(exported["listenId"], valid.to_string());
+        assert_eq!(exported["observationId"], valid);
         assert!(err.contains("row#"), "err={err}");
 
         // `outbox discard --quarantined` removes the malformed row by integer row ID.
@@ -627,6 +701,6 @@ mod tests {
         assert_eq!((code, err.as_str()), (0, ""));
         let left: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0]["listenId"], valid.to_string());
+        assert_eq!(left[0]["observationId"], valid);
     }
 }

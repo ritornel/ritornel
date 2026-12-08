@@ -1197,7 +1197,8 @@ impl<'a> Statements<'a> {
                     mtime_ms, first_seen_at_ms, rev)
                  VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
             )?,
-            source_item_revision: connection.prepare("INSERT INTO source_item_revision (id, source_item_id, revision_no, payload_hash,
+            source_item_revision: connection.prepare("INSERT INTO source_item_revision
+                    (id, source_item_id, revision_number, payload_hash,
                     payload_zstd, audio_asset_id, observed_at_ms, rev, container)
                  VALUES (?1, ?2, 1, ?3, zstd_compress(?4), ?5, ?6, ?7, ?8)")?,
             source_item_facts: connection.prepare(
@@ -1654,8 +1655,9 @@ impl Churn {
                 (item, item_id, rows.instance, &path, now_ms, write.rev()),
             )?;
             connection.execute(
-                "INSERT INTO source_item_revision (id, source_item_id, revision_no, payload_hash,
-                                                   payload_zstd, observed_at_ms, rev)
+                "INSERT INTO source_item_revision
+                   (id, source_item_id, revision_number, payload_hash, payload_zstd,
+                    observed_at_ms, rev)
                  VALUES (?1, ?2, 1, ?3, zstd_compress('{}'), ?4, ?5)",
                 (revision, item, painted.hash, now_ms, write.rev()),
             )?;

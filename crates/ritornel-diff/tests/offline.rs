@@ -492,7 +492,7 @@ fn restore_compares_claim_multiset() {
                 "INSERT INTO source_item(id,public_uuid,source_id,item_kind,
                     provider_key,first_seen_at_ms,rev)
                 VALUES(20,x'00000000000000000000000000000020',3,'file','a.flac',10,7);
-                INSERT INTO source_item_revision(id,source_item_id,revision_no,payload_hash,
+                INSERT INTO source_item_revision(id,source_item_id,revision_number,payload_hash,
                     payload_zstd,observed_at_ms,rev)
                 VALUES(21,20,1,x'01',x'00',10,7);",
             )

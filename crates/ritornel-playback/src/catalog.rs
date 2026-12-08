@@ -91,9 +91,9 @@ pub trait Catalog: Send + Sync {
     fn copies(&self, appearance: Id, server: Id) -> Result<Vec<Copy>, Error>;
 
     /// A copy that opened could not be played on: its master is `source_item`
-    /// at revision `revision_no`. Another is offered before it from now on,
+    /// at revision `revision_number`. Another is offered before it from now on,
     /// where there is one to choose.
-    fn could_not_play(&self, _source_item: Id, _revision_no: i64) {}
+    fn could_not_play(&self, _source_item: Id, _revision_number: i64) {}
 
     /// Discards the fetched file if the cache still holds that copy and its
     /// bytes could not be opened for playback.
@@ -148,7 +148,7 @@ impl Catalog for LibraryStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Copy {
     pub(crate) source_item: Id,
-    pub(crate) revision_no: i64,
+    pub(crate) revision_number: i64,
     pub(crate) asset: Id,
     pub(crate) duration_ms: i64,
     pub(crate) location: Location,
@@ -205,8 +205,8 @@ impl Copy {
     }
 
     /// The revision of it the scan last read.
-    pub fn revision_no(&self) -> i64 {
-        self.revision_no
+    pub fn revision_number(&self) -> i64 {
+        self.revision_number
     }
 
     /// The audio asset it plays as.
@@ -266,12 +266,12 @@ impl Copy {
         self.location == Location::Elsewhere
     }
 
-    /// A copy of the master `source_item` at revision `revision_no`, which
+    /// A copy of the master `source_item` at revision `revision_number`, which
     /// plays as the asset `asset`, kept at `path`. `facts` are the file's
     /// there, which the player checks before it plays it.
     pub fn fetched(
         source_item: Id,
-        revision_no: i64,
+        revision_number: i64,
         asset: Id,
         duration_ms: i64,
         path: PathBuf,
@@ -279,7 +279,7 @@ impl Copy {
     ) -> Self {
         Self {
             source_item,
-            revision_no,
+            revision_number,
             asset,
             duration_ms,
             location: Location::File(path),
@@ -300,7 +300,7 @@ impl Copy {
     /// be kept at `path`.
     pub fn fetching(
         source_item: Id,
-        revision_no: i64,
+        revision_number: i64,
         asset: Id,
         duration_ms: i64,
         path: PathBuf,
@@ -312,17 +312,17 @@ impl Copy {
                 mtime_ms: 0,
             },
             location: Location::Arriving(path, arriving),
-            ..Self::elsewhere(source_item, revision_no, asset, duration_ms)
+            ..Self::elsewhere(source_item, revision_number, asset, duration_ms)
         }
     }
 
-    /// A copy of the master `source_item` at revision `revision_no`, which
+    /// A copy of the master `source_item` at revision `revision_number`, which
     /// plays as the asset `asset`, that is not here yet and must be fetched
     /// before it plays.
-    pub fn elsewhere(source_item: Id, revision_no: i64, asset: Id, duration_ms: i64) -> Self {
+    pub fn elsewhere(source_item: Id, revision_number: i64, asset: Id, duration_ms: i64) -> Self {
         Self {
             source_item,
-            revision_no,
+            revision_number,
             asset,
             duration_ms,
             location: Location::Elsewhere,
@@ -524,7 +524,7 @@ pub fn ranked_copies(
 ) -> Result<Vec<(Candidate, Copy)>, Error> {
     let found: Vec<(Candidate, Copy)> = library.read(|connection| {
         let mut statement = connection.prepare(
-            "SELECT si.id, si.public_uuid, sr.revision_no, aa.id, aa.public_uuid, aa.lossless,
+            "SELECT si.id, si.public_uuid, sr.revision_number, aa.id, aa.public_uuid, aa.lossless,
                         aa.sample_rate_hz, aa.bit_depth, aa.bitrate_kbps, aa.duration_ms,
                         si.missing_since_ms IS NOT NULL, lr.name, si.provider_key,
                         si.size_bytes, si.mtime_ms, aa.channel_layout, aa.codec
@@ -562,7 +562,7 @@ pub fn ranked_copies(
                 candidate,
                 Copy {
                     source_item: Id::from_bytes(row.get(1)?),
-                    revision_no: row.get(2)?,
+                    revision_number: row.get(2)?,
                     asset: Id::from_bytes(row.get(4)?),
                     duration_ms: row.get(9)?,
                     location: Location::Root {
@@ -756,7 +756,7 @@ mod tests {
         }
         let copy = Copy {
             source_item: Id::from_bytes([1; 16]),
-            revision_no: 1,
+            revision_number: 1,
             asset: Id::from_bytes([2; 16]),
             duration_ms: 0,
             location: Location::Root {

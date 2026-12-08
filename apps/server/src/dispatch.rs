@@ -3233,6 +3233,8 @@ mod tests {
         });
         let started = call(&core, &session, "transcode.run", Some(params.clone())).unwrap();
         let id = &started["job"]["jobId"];
+        // The kind an encode is stored as: what it does, under `transcode`.
+        assert_eq!(started["job"]["kind"], "transcode.encode");
         call(
             &core,
             &session,

@@ -1293,7 +1293,7 @@ impl Player {
             output_name: None,
             platform: self.setup.platform,
             source_item: copy.source_item,
-            source_revision: copy.revision_no,
+            source_revision: copy.revision_number,
             started_at_ms: 0,
             zone_name: self.setup.timekeeper.zone(),
             started_mono_ms: 0,
