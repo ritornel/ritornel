@@ -6770,10 +6770,84 @@ mod failed_call_says {
 
         let events = settled(&mut rig);
         let at = |what: fn(&PlayerEvent) -> bool| events.iter().rposition(what);
-        let began = at(|event| matches!(event, PlayerEvent::Began { .. }));
-        let state = at(|event| event == &PlayerEvent::State);
+        let began = at(|event| matches!(event, PlayerEvent::Began { .. })).unwrap();
+        let state = at(|event| event == &PlayerEvent::State).unwrap();
         assert!(began < state, "{events:?}");
-        assert_eq!(state, events.iter().position(|e| e == &PlayerEvent::State));
+        assert_eq!(
+            Some(state),
+            events.iter().position(|e| e == &PlayerEvent::State)
+        );
+    }
+
+    /// Plays the album, changes the device's volume and lets the first
+    /// frames be heard, all said once the output is next asked.
+    fn heard_after_volume(rig: &mut Rig) {
+        let (request, what) = (rig.request("playback.play"), album(rig));
+        let played = rig
+            .player
+            .play(request, what, &rig.server, Some(&rig.library));
+        played.unwrap();
+        let volume = super::super::Event::RemoteVolume {
+            volume: 0.5,
+            muted: false,
+        };
+        rig.fake.remote(volume);
+        rig.fake.advance(100);
+    }
+
+    /// Where the state and the track that began are said, once each.
+    fn began_then_state(events: &[PlayerEvent]) -> (usize, usize) {
+        let state = |event: &&PlayerEvent| event == &&PlayerEvent::State;
+        assert_eq!(events.iter().filter(state).count(), 1, "{events:?}");
+        let began = events
+            .iter()
+            .position(|event| matches!(event, PlayerEvent::Began { .. }));
+        let state = events.iter().position(|e| e == &PlayerEvent::State);
+        (began.unwrap(), state.unwrap())
+    }
+
+    #[test]
+    fn state_after_track_began_before_failed_leave() {
+        let mut rig = Rig::new();
+        heard_after_volume(&mut rig);
+        rig.break_writes("BEFORE UPDATE ON playback_session");
+
+        let library = Some(rig.library.library_id());
+        assert!(rig.player.leave_library(&rig.server, library).is_err());
+
+        let events = rig.player.settle(true);
+        let (began, state) = began_then_state(&events);
+        assert!(began < state, "{events:?}");
+        let playing =
+            |event: &PlayerEvent| matches!(event, PlayerEvent::Progress { playing: true, .. });
+        assert!(!events.iter().any(playing), "{events:?}");
+    }
+
+    #[test]
+    fn state_after_track_began_before_stale_jump() {
+        let mut rig = Rig::new();
+        heard_after_volume(&mut rig);
+
+        let request = rig.request("playback.jump");
+        let jumped = rig
+            .player
+            .jump(request, id(0xee), &rig.server, Some(&rig.library));
+        assert!(jumped.is_err());
+
+        let events = settled(&mut rig);
+        let (began, state) = began_then_state(&events);
+        assert!(began < state, "{events:?}");
+    }
+
+    #[test]
+    fn no_progress_for_entry_cleared() {
+        let mut rig = Rig::new();
+        heard_after_volume(&mut rig);
+
+        let request = rig.request("queue.clear");
+        let events = rig.player.clear(request, None, &rig.server).unwrap().events;
+        let progress = |event: &PlayerEvent| matches!(event, PlayerEvent::Progress { .. });
+        assert!(!events.iter().any(progress), "{events:?}");
     }
 
     #[test]

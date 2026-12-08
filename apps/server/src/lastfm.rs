@@ -1489,6 +1489,7 @@ mod enabled {
                                 gone = summary.gone,
                                 stored = stored,
                                 lastfm_total = ?summary.source_total,
+                                as_counted = synced.as_counted,
                                 "the Last.fm history is synced"
                             );
                             // A full sync asked for while this one ran: the job

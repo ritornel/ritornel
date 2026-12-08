@@ -1025,10 +1025,10 @@ impl Player {
         // that was come to.
         self.events.retain(|event| event != &PlayerEvent::State);
         self.events.push(PlayerEvent::State);
+        self.events
+            .retain(|event| !matches!(event, PlayerEvent::Progress { .. }));
         if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
             let mono = self.setup.timekeeper.mono_ms();
-            self.events
-                .retain(|event| !matches!(event, PlayerEvent::Progress { .. }));
             self.push_progress(entry, mono);
         } else {
             self.last_progress_sent = None;
@@ -1386,16 +1386,40 @@ impl Player {
     /// returns, so that no call leaves the player stranded and what it did
     /// is said at once, whatever comes after.
     pub fn settle(&mut self, changed: bool) -> Vec<PlayerEvent> {
-        // A call that said its state changed is not said to change it again,
-        // unless it left the player stranded after.
-        if self.pause_if_stranded() || (changed && !self.events.contains(&PlayerEvent::State)) {
+        // Said again even when the call said it, for the state to come after
+        // any track it began and the progress to be where it stopped.
+        if self.pause_if_stranded() || changed {
             self.changed();
         }
         self.take_events()
     }
 
-    /// What the call has said, which it returns as it works.
+    /// What the call has said, which it returns as it works. A state or
+    /// progress said before a track began, as a call's sync may, is said
+    /// again after it, as it now stands.
     fn take_events(&mut self) -> Vec<PlayerEvent> {
+        let began = self
+            .events
+            .iter()
+            .rposition(|event| matches!(event, PlayerEvent::Began { .. }));
+        let early = |event: &PlayerEvent| {
+            matches!(event, PlayerEvent::State | PlayerEvent::Progress { .. })
+        };
+        if let Some(began) = began
+            && self.events.iter().take(began).any(early)
+        {
+            let state = self.events.contains(&PlayerEvent::State);
+            self.events.retain(|event| !early(event));
+            if state {
+                self.events.push(PlayerEvent::State);
+            }
+            if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
+                let mono = self.setup.timekeeper.mono_ms();
+                self.push_progress(entry, mono);
+            } else {
+                self.last_progress_sent = None;
+            }
+        }
         std::mem::take(&mut self.events)
     }
 
