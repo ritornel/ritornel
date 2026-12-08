@@ -239,15 +239,10 @@ impl Core {
             let mut events = Vec::new();
             // Answered as a result, so it is settled here, as a failed call is.
             let result = settled(player, |player| player.handoff(p, server, &mut events));
-            let result = result.map_err(|(error, said)| {
-                for event in said {
-                    if !events.contains(&event) {
-                        events.push(event);
-                    }
-                }
-                refused(error)
-            });
-            Ok((result, events))
+            Ok(match result {
+                Ok(result) => (Ok(result), events),
+                Err((error, said)) => (Err(refused(error)), said),
+            })
         })?
     }
 

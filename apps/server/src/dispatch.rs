@@ -4495,6 +4495,76 @@ mod tests {
         assert_eq!(said.last().unwrap_or(paused), &state);
     }
 
+    /// Leaving the library stops the player and says so, even when the
+    /// player cannot then forget its listener.
+    #[test]
+    fn failed_leave_library_says_stopped() {
+        let (core, scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        playing(&core, &session, scratch.path(), &["a.flac"]);
+        core.with_stores(|stores| {
+            stores.server().transact(|transaction, _, _| {
+                Ok(transaction.execute_batch(
+                    "CREATE TEMP TRIGGER refuse_forget BEFORE UPDATE OF listener_uuid
+                     ON playback_session BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                )?)
+            })
+        })
+        .unwrap()
+        .unwrap();
+        let topics = json!({ "topics": ["playback"] });
+        call(&core, &session, "events.subscribe", Some(topics)).unwrap();
+
+        let left = core.with_stores(|s| core.leave_library(s, Id::from_bytes([1; 16]), || Ok(())));
+        assert!(left.unwrap().is_err());
+
+        let said = playback_said(&session);
+        let stopped = said.last().expect("the stop was never said");
+        assert_eq!(stopped["status"], json!("stopped"));
+        let state = call(&core, &session, "playback.get", None).unwrap();
+        assert_eq!(&state, stopped);
+    }
+
+    /// A resume that finds the output will not open, and then cannot save
+    /// where the player waits, says what is wrong with the output.
+    #[test]
+    fn failed_resume_says_output_problem() {
+        use ritornel_playback::{LocalAudioBackend, Output, OutputOpener, RenderError};
+        let (core, scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        playing(&core, &session, scratch.path(), &["a.flac"]);
+        call(&core, &session, "playback.stop", Some(key(0xd8))).unwrap();
+        let refused = OutputOpener::new(|_, _, _| {
+            let reason = ritornel_contract::OutputProblemReason::Unreachable;
+            Err(RenderError::output(
+                reason,
+                None,
+                "the device does not answer",
+            ))
+        });
+        let output = LocalAudioBackend::new(Output::Null { speed: 1 }).with_opener(Some(refused));
+        crate::testing::with_output(&core, output);
+        core.with_stores(|stores| {
+            stores.server().transact(|transaction, _, _| {
+                Ok(transaction.execute_batch(
+                    "CREATE TEMP TRIGGER refuse_place BEFORE UPDATE OF position_ms
+                     ON playback_session BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                )?)
+            })
+        })
+        .unwrap()
+        .unwrap();
+        let topics = json!({ "topics": ["playback"] });
+        call(&core, &session, "events.subscribe", Some(topics)).unwrap();
+
+        assert!(call(&core, &session, "playback.resume", Some(key(0xd9))).is_err());
+
+        let said = playback_said(&session);
+        let state = said.last().expect("the output problem was never said");
+        assert_eq!(state["status"], json!("paused"));
+        assert!(!state["output"]["problem"].is_null(), "{state}");
+    }
+
     /// A call that pauses the player without saying so and then fails is
     /// said to have paused it, as a new revision that clients take.
     #[test]

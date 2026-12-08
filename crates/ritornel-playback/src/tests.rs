@@ -3913,9 +3913,9 @@ impl Rig {
     /// Settles the player after a call that failed, as the server does:
     /// whether that said the state changed.
     fn settle(&mut self) -> bool {
-        let mut events = Vec::new();
-        self.player.settle(false, &mut events);
-        events.contains(&super::PlayerEvent::State)
+        self.player
+            .settle(false)
+            .contains(&super::PlayerEvent::State)
     }
 
     /// Plays `tracks` with every mark of an entry as failed refused, and
@@ -4653,8 +4653,10 @@ fn a_delayed_handoff_release_closes_at_take_and_replaying_load_keeps_the_same_li
             .as_str(),
         "replaced"
     );
+    // A start that fails settles paused, and play carries the listen on.
     assert!(dst.player.tick(&dst.server, None).is_err());
-    dst.tick();
+    assert!(dst.settle());
+    dst.resume();
     dst.pass(1000);
     let continued = dst.player.open_listen().unwrap();
     let staged = dst
@@ -4731,16 +4733,11 @@ fn a_gapless_join_during_take_reports_the_next_track_and_leaves_it_playing() {
         entry_id: rig.entry().into(),
     };
     rig.busy(2);
-    let mut events = Vec::new();
-    assert!(
-        rig.player
-            .handoff(
-                LinkHandoffParams::Take { movement },
-                &rig.server,
-                &mut events
-            )
-            .is_err()
-    );
+    let take = LinkHandoffParams::Take { movement };
+    let taken = rig.player.handoff(take, &rig.server, &mut Vec::new());
+    assert!(taken.is_err());
+    // What it said before it failed is said as it settles.
+    let events = rig.player.settle(false);
     assert_ne!(rig.entry(), movement.entry_id.into());
     assert_eq!(rig.player.status(), Status::Playing);
     assert!(events.iter().any(|e| matches!(
@@ -5541,14 +5538,18 @@ fn reopen_error_on_missing_file_leaves_player_paused_so_stop_closes_held_listen(
     assert_eq!(rig.player.open_listen(), None);
 }
 
-#[test]
-fn transient_tick_error_keeps_loaded_handoff_retryable() {
+/// A player that has loaded what another handed it, playing or paused as
+/// that one was, and heard by a listener only if `listened`.
+fn handed_over(playing: bool, listened: bool) -> Rig {
     use ritornel_contract::{HandoffResult, LinkHandoffParams, PlaybackMoveParams};
 
     let mut src = Rig::new();
     let mut dst = Rig::new();
     src.play(0);
     src.pass(2_000);
+    if !playing {
+        src.pause();
+    }
     let entry_id = src.player.state().current.unwrap().entry_id;
     let movement = PlaybackMoveParams {
         from_player_id: src.player.player_id().into(),
@@ -5556,7 +5557,7 @@ fn transient_tick_error_keeps_loaded_handoff_retryable() {
         entry_id: entry_id.into(),
         command_id: id(0xd1).into(),
     };
-    let HandoffResult::Taken { snapshot } = src
+    let HandoffResult::Taken { mut snapshot } = src
         .player
         .handoff(
             LinkHandoffParams::Take { movement },
@@ -5567,6 +5568,10 @@ fn transient_tick_error_keeps_loaded_handoff_retryable() {
     else {
         panic!("expected Taken");
     };
+    if !listened {
+        snapshot.listener_id = None;
+        dst.player.leave_library(&dst.server, None).unwrap();
+    }
     dst.player
         .handoff(
             LinkHandoffParams::Load {
@@ -5578,14 +5583,96 @@ fn transient_tick_error_keeps_loaded_handoff_retryable() {
             &mut Vec::new(),
         )
         .unwrap();
+    dst
+}
+
+/// Ticks `player` `times` with `catalog`, settling it after a tick that
+/// fails, as the server does: all that was said.
+fn tick_settling(
+    player: &mut Player,
+    server: &ServerStore,
+    catalog: &dyn Catalog,
+    times: usize,
+) -> Vec<super::PlayerEvent> {
+    let mut events = Vec::new();
+    for _ in 0..times {
+        match player.tick(server, Some(catalog)) {
+            Ok(said) => events.extend(said),
+            Err(_) => events.extend(player.settle(false)),
+        }
+    }
+    events
+}
+
+#[test]
+fn transient_tick_error_keeps_loaded_handoff_retryable() {
+    let mut dst = handed_over(true, true);
     assert_eq!(dst.player.status(), Status::Buffering);
 
-    // First tick without a catalog fails, but must retain start_handoff so the
-    // next tick with the catalog starts playing instead of stranding in Buffering.
+    // A tick without a catalog fails, and the player settles paused where
+    // it was handed over, so that play starts it from there.
     assert!(dst.player.tick(&dst.server, None).is_err());
-    assert_eq!(dst.player.status(), Status::Buffering);
-    dst.tick();
+    assert!(dst.settle());
+    assert_eq!(dst.player.status(), Status::Paused);
+    dst.resume();
     assert_eq!(dst.player.status(), Status::Playing);
+}
+
+mod handoff_start {
+    use super::*;
+
+    #[test]
+    fn failing_is_tried_once_then_pauses() {
+        let mut dst = handed_over(true, true);
+        assert_eq!(dst.player.status(), Status::Buffering);
+        let catalog = FailSecondTrack {
+            inner: &dst.library,
+            fail_appearance: dst.tracks[0],
+            fail: std::sync::atomic::AtomicBool::new(true),
+            refused: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let events = tick_settling(&mut dst.player, &dst.server, &catalog, 5);
+
+        let attempts = catalog.refused.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(attempts, 1);
+        assert_eq!(dst.player.status(), Status::Paused);
+        assert!(!dst.player.needs_tick());
+        assert!(events.contains(&super::super::PlayerEvent::State));
+    }
+
+    #[test]
+    fn paused_is_shown_once() {
+        let mut dst = handed_over(false, true);
+        assert_eq!(dst.player.status(), Status::Paused);
+        assert!(dst.player.needs_tick());
+        let catalog = FailSecondTrack {
+            inner: &dst.library,
+            fail_appearance: dst.tracks[0],
+            fail: std::sync::atomic::AtomicBool::new(true),
+            refused: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let events = tick_settling(&mut dst.player, &dst.server, &catalog, 5);
+
+        let attempts = catalog.refused.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(attempts, 1);
+        assert_eq!(dst.player.status(), Status::Paused);
+        assert!(!dst.player.needs_tick());
+        assert!(events.contains(&super::super::PlayerEvent::State));
+    }
+
+    #[test]
+    fn unheard_resumes_for_library_listener() {
+        let mut dst = handed_over(true, false);
+        assert!(dst.player.tick(&dst.server, None).is_err());
+        assert!(dst.settle());
+        assert_eq!(dst.player.status(), Status::Paused);
+
+        dst.resume();
+
+        assert_eq!(dst.player.status(), Status::Playing);
+    }
 }
 
 struct FailSecondTrack<'a> {
@@ -6603,4 +6690,238 @@ fn close_crashed_keeps_cleared_listener_null() {
         })
         .unwrap();
     assert_eq!(row, (None, 0, None));
+}
+
+/// What a call said before it failed is said by settling the player.
+mod failed_call_says {
+    use super::super::PlayerEvent;
+    use super::*;
+
+    fn refusing(library: &LibraryStore, appearance: Id) -> FailSecondTrack<'_> {
+        FailSecondTrack {
+            inner: library,
+            fail_appearance: appearance,
+            fail: std::sync::atomic::AtomicBool::new(true),
+            refused: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn settled(rig: &mut Rig) -> Vec<PlayerEvent> {
+        rig.player.settle(false)
+    }
+
+    /// The album, to play from its first track.
+    fn album(rig: &Rig) -> PlayTracks {
+        PlayTracks {
+            tracks: rig.tracks.clone(),
+            start: Some(0),
+            context: (ContextKind::Album, Some(id(0xa1))),
+            actor: None,
+            shuffle: None,
+            known: false,
+        }
+    }
+
+    #[test]
+    fn track_began_before_stale_jump() {
+        let mut rig = Rig::new();
+        let (request, what) = (rig.request("playback.play"), album(&rig));
+        let done = rig
+            .player
+            .play(request, what, &rig.server, Some(&rig.library))
+            .unwrap();
+        let first = rig.tracks[0];
+        let began = |event: &PlayerEvent| match event {
+            PlayerEvent::Began { appearance, .. } => *appearance == first,
+            _ => false,
+        };
+        assert!(!done.events.iter().any(began));
+        // Heard now, and said once the output is next asked.
+        rig.fake.advance(100);
+
+        let request = rig.request("playback.jump");
+        let jumped = rig
+            .player
+            .jump(request, id(0xee), &rig.server, Some(&rig.library));
+        assert!(jumped.is_err());
+
+        assert!(settled(&mut rig).iter().any(began));
+    }
+
+    #[test]
+    fn state_after_track_began_before_failed_pause() {
+        let mut rig = Rig::new();
+        let (request, what) = (rig.request("playback.play"), album(&rig));
+        let played = rig
+            .player
+            .play(request, what, &rig.server, Some(&rig.library));
+        played.unwrap();
+        // The device's volume is changed, then the first frames are heard.
+        let volume = super::super::Event::RemoteVolume {
+            volume: 0.5,
+            muted: false,
+        };
+        rig.fake.remote(volume);
+        rig.fake.advance(100);
+        rig.break_writes("BEFORE INSERT ON command_receipt");
+
+        let request = rig.request("playback.pause");
+        assert!(rig.player.pause(request, &rig.server).is_err());
+
+        let events = settled(&mut rig);
+        let at = |what: fn(&PlayerEvent) -> bool| events.iter().rposition(what);
+        let began = at(|event| matches!(event, PlayerEvent::Began { .. })).unwrap();
+        let state = at(|event| event == &PlayerEvent::State).unwrap();
+        assert!(began < state, "{events:?}");
+        assert_eq!(
+            Some(state),
+            events.iter().position(|e| e == &PlayerEvent::State)
+        );
+    }
+
+    /// Plays the album, changes the device's volume and lets the first
+    /// frames be heard, all said once the output is next asked.
+    fn heard_after_volume(rig: &mut Rig) {
+        let (request, what) = (rig.request("playback.play"), album(rig));
+        let played = rig
+            .player
+            .play(request, what, &rig.server, Some(&rig.library));
+        played.unwrap();
+        let volume = super::super::Event::RemoteVolume {
+            volume: 0.5,
+            muted: false,
+        };
+        rig.fake.remote(volume);
+        rig.fake.advance(100);
+    }
+
+    /// Where the state and the track that began are said, once each.
+    fn began_then_state(events: &[PlayerEvent]) -> (usize, usize) {
+        let state = |event: &&PlayerEvent| event == &&PlayerEvent::State;
+        assert_eq!(events.iter().filter(state).count(), 1, "{events:?}");
+        let began = events
+            .iter()
+            .position(|event| matches!(event, PlayerEvent::Began { .. }));
+        let state = events.iter().position(|e| e == &PlayerEvent::State);
+        (began.unwrap(), state.unwrap())
+    }
+
+    #[test]
+    fn state_after_track_began_before_failed_leave() {
+        let mut rig = Rig::new();
+        heard_after_volume(&mut rig);
+        rig.break_writes("BEFORE UPDATE ON playback_session");
+
+        let library = Some(rig.library.library_id());
+        assert!(rig.player.leave_library(&rig.server, library).is_err());
+
+        let events = rig.player.settle(true);
+        let (began, state) = began_then_state(&events);
+        assert!(began < state, "{events:?}");
+        let playing =
+            |event: &PlayerEvent| matches!(event, PlayerEvent::Progress { playing: true, .. });
+        assert!(!events.iter().any(playing), "{events:?}");
+    }
+
+    #[test]
+    fn state_after_track_began_before_stale_jump() {
+        let mut rig = Rig::new();
+        heard_after_volume(&mut rig);
+
+        let request = rig.request("playback.jump");
+        let jumped = rig
+            .player
+            .jump(request, id(0xee), &rig.server, Some(&rig.library));
+        assert!(jumped.is_err());
+
+        let events = settled(&mut rig);
+        let (began, state) = began_then_state(&events);
+        assert!(began < state, "{events:?}");
+    }
+
+    #[test]
+    fn no_progress_for_entry_cleared() {
+        let mut rig = Rig::new();
+        heard_after_volume(&mut rig);
+
+        let request = rig.request("queue.clear");
+        let events = rig.player.clear(request, None, &rig.server).unwrap().events;
+        let progress = |event: &PlayerEvent| matches!(event, PlayerEvent::Progress { .. });
+        assert!(!events.iter().any(progress), "{events:?}");
+    }
+
+    #[test]
+    fn queue_once_for_failed_play() {
+        let mut rig = Rig::new();
+        // The first entry cannot be read, and the second cannot be opened.
+        rig.fake.broken(file(0), "unreadable");
+        let (request, what) = (rig.request("playback.play"), album(&rig));
+        let catalog = refusing(&rig.library, rig.tracks[1]);
+
+        let played = rig.player.play(request, what, &rig.server, Some(&catalog));
+        assert!(played.is_err());
+
+        let events = settled(&mut rig);
+        let queue = |event: &&PlayerEvent| matches!(event, PlayerEvent::Queue(_));
+        assert_eq!(events.iter().filter(queue).count(), 1, "{events:?}");
+    }
+
+    #[test]
+    fn listen_closed_before_jump_that_cannot_start() {
+        let mut rig = Rig::new();
+        rig.play(0);
+        rig.pass(40_000);
+        let next = rig.queue()[1].0;
+        let request = rig.request("playback.jump");
+
+        let catalog = refusing(&rig.library, rig.tracks[1]);
+        let jumped = rig.player.jump(request, next, &rig.server, Some(&catalog));
+        assert!(jumped.is_err());
+
+        assert!(settled(&mut rig).contains(&PlayerEvent::ListenClosed));
+    }
+
+    #[test]
+    fn entry_marked_failed_before_jump_that_cannot_go_on() {
+        let mut rig = Rig::new();
+        rig.play(0);
+        rig.pass(2_000);
+        rig.fake.broken(file(1), "unreadable");
+        let (target, revision) = (rig.queue()[1].0, rig.player.state().queue_revision);
+        let request = rig.request("playback.jump");
+
+        let catalog = refusing(&rig.library, rig.tracks[2]);
+        let jumped = rig
+            .player
+            .jump(request, target, &rig.server, Some(&catalog));
+        assert!(jumped.is_err());
+
+        // Marking an entry is no new revision: only the event says it.
+        assert_eq!(rig.player.state().queue_revision, revision);
+        assert_eq!(rig.queue()[1].2.as_deref(), Some("unreadable"));
+        assert!(settled(&mut rig).contains(&PlayerEvent::Queue(revision)));
+    }
+
+    #[test]
+    fn entry_marked_failed_before_seek_that_cannot_go_on() {
+        let mut rig = Rig::new();
+        rig.play(0);
+        rig.pass(40_000);
+        // The track in hand cannot be moved in, and the next cannot be read.
+        rig.fake.rewrite_loaded();
+        let (entry, revision) = (rig.entry(), rig.player.state().queue_revision);
+        let request = rig.request("playback.seek");
+
+        let catalog = refusing(&rig.library, rig.tracks[1]);
+        let sought = rig
+            .player
+            .seek(request, entry, 10_000, &rig.server, Some(&catalog));
+        assert!(sought.is_err());
+
+        assert_eq!(rig.player.state().queue_revision, revision);
+        let events = settled(&mut rig);
+        assert!(events.contains(&PlayerEvent::Queue(revision)));
+        assert!(events.contains(&PlayerEvent::ListenClosed));
+        assert_eq!(Rig::failed(&events), 1);
+    }
 }

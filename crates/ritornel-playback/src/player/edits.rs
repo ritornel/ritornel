@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use ritornel_domain::history::{ContextKind, EndReason, StartReason};
 
-use super::{Done, Phase, Player, PlayerEvent, Request, Summary, no_library};
+use super::{Done, Phase, Player, Request, Summary, no_library};
 use crate::catalog::Catalog;
 use crate::queue::{Queue, QueueWrite, Random, Repeat, Where};
 use crate::renderer::VolumeAsked;
@@ -189,13 +189,13 @@ impl Player {
 
     /// The answer of a change, or the command's stored answer if it was
     /// carried out before.
-    fn answered(wrote: Wrote, events: &[PlayerEvent]) -> Result<String, Done> {
+    fn answered(&mut self, wrote: Wrote) -> Result<String, Done> {
         match wrote {
             Wrote::Done { answer, .. } => Ok(answer),
             Wrote::Replayed(answer) => Err(Done {
                 answer,
                 replayed: true,
-                events: events.to_vec(),
+                events: self.take_events(),
             }),
         }
     }
@@ -208,7 +208,6 @@ impl Player {
         reason: StartReason,
         server: &ServerStore,
         library: &dyn Catalog,
-        events: &mut Vec<PlayerEvent>,
     ) -> Result<(), Error> {
         if self.queue.shuffled() && self.queue.len() > 1 {
             let mut random = Random::new(&*self.setup.entropy);
@@ -229,10 +228,10 @@ impl Player {
                 place: (opens, 0, None),
             };
             self.commit(server, None, change, None)?;
-            events.push(PlayerEvent::Queue(self.queue_revision));
+            self.queue_changed();
         }
         match self.queue.first() {
-            Some(first) => self.go_to(first, reason, server, library, events),
+            Some(first) => self.go_to(first, reason, server, library),
             None => {
                 self.phase = Phase::Stopped;
                 Ok(())
@@ -304,7 +303,7 @@ impl Player {
         settings: Settings,
         server: &ServerStore,
     ) -> Result<Done, Error> {
-        if let Some(done) = Self::replayed(server, &request)? {
+        if let Some(done) = self.replayed(server, &request)? {
             return Ok(done);
         }
         let Settings {
@@ -316,8 +315,7 @@ impl Player {
         if volume.is_some_and(|volume| !(0.0..=1.0).contains(&volume)) {
             return Err(Error::Invalid("the volume is from 0 to 1"));
         }
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.sync(server);
         let asked = VolumeAsked {
             volume: volume.is_some(),
             muted: muted.is_some(),
@@ -349,7 +347,7 @@ impl Player {
             self.repeat = repeat;
         }
         let wrote = self.commit(server, Some(request), change, entry);
-        let answer = match wrote.map(|wrote| Self::answered(wrote, &events)) {
+        let answer = match wrote.map(|wrote| self.answered(wrote)) {
             Ok(Ok(answer)) => answer,
             Ok(Err(done)) => return Ok(done),
             Err(error) => {
@@ -362,13 +360,13 @@ impl Player {
             self.renderer.set_output_volume(volume as f32, muted, asked);
         }
         if reordered {
-            events.push(PlayerEvent::Queue(self.queue_revision));
+            self.queue_changed();
         }
-        self.changed(&mut events);
+        self.changed();
         Ok(Done {
             answer,
             replayed: false,
-            events,
+            events: self.take_events(),
         })
     }
 
@@ -381,26 +379,25 @@ impl Player {
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<Done, Error> {
-        if let Some(done) = Self::replayed(server, &request)? {
+        if let Some(done) = self.replayed(server, &request)? {
             return Ok(done);
         }
         let library = library.ok_or_else(no_library)?;
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.sync(server);
         let index = self
             .queue
             .index_of(entry)
             .ok_or(Error::NotFound("no such entry in the queue"))?;
         self.fetched.clear();
-        self.leave(server, EndReason::Jump, &mut events);
+        self.leave(server, EndReason::Jump);
         self.current = Some(index);
         self.position_ms = 0;
         self.resume_listen = None;
         self.start_reason = StartReason::UserPick;
         self.failures_in_a_row = 0;
-        self.start(server, library, &mut events)?;
-        self.changed(&mut events);
-        self.receipt(server, request, events)
+        self.start(server, library)?;
+        self.changed();
+        self.receipt(server, request)
     }
 
     /// Adds tracks to the queue. With nothing current, the player waits,
@@ -414,7 +411,7 @@ impl Player {
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<Done, Error> {
-        if let Some(done) = Self::replayed(server, &request)? {
+        if let Some(done) = self.replayed(server, &request)? {
             return Ok(done);
         }
         self.fresh_enough(expected)?;
@@ -425,8 +422,7 @@ impl Player {
         if !what.known && library.unknown_appearance(&what.tracks)?.is_some() {
             return Err(Error::NotFound("no such track"));
         }
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.sync(server);
         let plays = what.play_if_empty && self.queue.len() == 0;
         if plays {
             self.find_listener(server, library)?;
@@ -468,7 +464,7 @@ impl Player {
             place,
         };
         let wrote = self.commit(server, Some(request), change, entry)?;
-        let answer = match Self::answered(wrote, &events) {
+        let answer = match self.answered(wrote) {
             Ok(answer) => answer,
             Err(done) => return Ok(done),
         };
@@ -477,17 +473,17 @@ impl Player {
             self.resume_listen = None;
             self.display = self.read_display(Some(library));
         }
-        events.push(PlayerEvent::Queue(self.queue_revision));
+        self.queue_changed();
         if plays {
             self.start_reason = StartReason::UserPick;
             self.failures_in_a_row = 0;
-            self.start(server, library, &mut events)?;
+            self.start(server, library)?;
         }
-        self.changed(&mut events);
+        self.changed();
         Ok(Done {
             answer,
             replayed: false,
-            events,
+            events: self.take_events(),
         })
     }
 
@@ -503,12 +499,11 @@ impl Player {
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<Done, Error> {
-        if let Some(done) = Self::replayed(server, &request)? {
+        if let Some(done) = self.replayed(server, &request)? {
             return Ok(done);
         }
         self.fresh_enough(expected)?;
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.sync(server);
         let gone: HashSet<usize> = entries
             .iter()
             .filter_map(|entry| self.queue.index_of(*entry))
@@ -529,7 +524,7 @@ impl Player {
             next.map(|entry| entry.entry_id),
         );
         if on_it {
-            self.leave(server, EndReason::Removed, &mut events);
+            self.leave(server, EndReason::Removed);
         }
         let indexes: Vec<usize> = gone.into_iter().collect();
         let change = Change {
@@ -547,7 +542,7 @@ impl Player {
             },
         };
         let wrote = self.commit(server, Some(request), change, next_id)?;
-        let answer = match Self::answered(wrote, &events) {
+        let answer = match self.answered(wrote) {
             Ok(answer) => answer,
             Err(done) => return Ok(done),
         };
@@ -557,7 +552,7 @@ impl Player {
             self.start_reason = StartReason::UserPick;
             match (self.current, library) {
                 (Some(_), Some(library)) if self.status().wants_sound() => {
-                    self.start(server, library, &mut events)?;
+                    self.start(server, library)?;
                 }
                 // With no library to open it, it waits paused.
                 (Some(_), library) => {
@@ -570,12 +565,12 @@ impl Player {
                 }
             }
         }
-        events.push(PlayerEvent::Queue(self.queue_revision));
-        self.changed(&mut events);
+        self.queue_changed();
+        self.changed();
         Ok(Done {
             answer,
             replayed: false,
-            events,
+            events: self.take_events(),
         })
     }
 
@@ -589,12 +584,11 @@ impl Player {
         place: Place,
         server: &ServerStore,
     ) -> Result<Done, Error> {
-        if let Some(done) = Self::replayed(server, &request)? {
+        if let Some(done) = self.replayed(server, &request)? {
             return Ok(done);
         }
         self.fresh_enough(expected)?;
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
+        self.sync(server);
         let mut seen = HashSet::new();
         let moving: Vec<usize> = entries
             .iter()
@@ -628,16 +622,16 @@ impl Player {
         };
         let entry = self.entry().map(|entry| entry.entry_id);
         let wrote = self.commit(server, Some(request), change, entry)?;
-        let answer = match Self::answered(wrote, &events) {
+        let answer = match self.answered(wrote) {
             Ok(answer) => answer,
             Err(done) => return Ok(done),
         };
-        events.push(PlayerEvent::Queue(self.queue_revision));
-        self.changed(&mut events);
+        self.queue_changed();
+        self.changed();
         Ok(Done {
             answer,
             replayed: false,
-            events,
+            events: self.take_events(),
         })
     }
 
@@ -649,28 +643,32 @@ impl Player {
         expected: Option<i64>,
         server: &ServerStore,
     ) -> Result<Done, Error> {
-        if let Some(done) = Self::replayed(server, &request)? {
+        if let Some(done) = self.replayed(server, &request)? {
             return Ok(done);
         }
         self.fresh_enough(expected)?;
-        let mut events = Vec::new();
-        self.sync(server, &mut events);
-        self.empty(request, expected, server, EndReason::Removed, events)
+        self.sync(server);
+        let (answer, replayed) = self.empty_queue(request, expected, server, EndReason::Removed)?;
+        Ok(Done {
+            answer,
+            replayed,
+            events: self.take_events(),
+        })
     }
 
     /// Empties the queue and stops, ending a listen that was open for
-    /// `reason`. The caller has taken in what the output said, in `events`,
-    /// and nothing more is taken in before the track is let go: a decision
-    /// to empty that rests on it still holds.
-    pub(super) fn empty(
+    /// `reason`, and gives the answer and whether it was given before. The
+    /// caller has taken in what the output said, and nothing more is taken
+    /// in before the track is let go: a decision to empty that rests on it
+    /// still holds.
+    pub(super) fn empty_queue(
         &mut self,
         request: Request,
         expected: Option<i64>,
         server: &ServerStore,
         reason: EndReason,
-        mut events: Vec<PlayerEvent>,
-    ) -> Result<Done, Error> {
-        self.leave(server, reason, &mut events);
+    ) -> Result<(String, bool), Error> {
+        self.leave(server, reason);
         let change = Change {
             listener: None,
             command: None,
@@ -684,21 +682,16 @@ impl Player {
             volume: None,
             place: (None, 0, None),
         };
-        let wrote = self.commit(server, Some(request), change, None)?;
-        let answer = match Self::answered(wrote, &events) {
-            Ok(answer) => answer,
-            Err(done) => return Ok(done),
+        let answer = match self.commit(server, Some(request), change, None)? {
+            Wrote::Done { answer, .. } => answer,
+            Wrote::Replayed(answer) => return Ok((answer, true)),
         };
         self.phase = Phase::Stopped;
         self.position_ms = 0;
         self.resume_listen = None;
         self.display = None;
-        events.push(PlayerEvent::Queue(self.queue_revision));
-        self.changed(&mut events);
-        Ok(Done {
-            answer,
-            replayed: false,
-            events,
-        })
+        self.queue_changed();
+        self.changed();
+        Ok((answer, false))
     }
 }
