@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use ritornel_contract::hex;
 use sha1::{Digest, Sha1};
 
 use crate::extract::{PRIMARY_TYPES, parse_date};
@@ -207,10 +208,6 @@ impl Disc<'_> {
             .all(|seen| one(seen) == Some(first))
             .then_some(first)
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A kind as tags name it, if it is a primary kind.
@@ -839,7 +836,7 @@ fn fingerprint(proposal: &Proposal, public_ids: &HashMap<SourceItemKey, [u8; 16]
             None => hash.update([0]),
         }
     }
-    hex(&hash.finalize())
+    hex::encode(&hash.finalize())
 }
 
 /// An album title and a credit: names and IDs.

@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use ritornel_domain::Policy;
 use ritornel_domain::library::Library;
 use ritornel_domain::{CATALOG_VERSION, EXTRACTOR_VERSION, NORMALIZER_VERSION, RESOLVER_VERSION};
+pub(crate) use ritornel_store::ops::unsigned;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -124,10 +125,6 @@ pub(crate) fn artist_mbids(connection: &Connection) -> Result<HashMap<i64, Strin
         mbids.entry(artist).or_insert(mbid);
     }
     Ok(mbids)
-}
-
-pub(crate) fn unsigned(number: i64) -> u64 {
-    u64::try_from(number).unwrap_or(0)
 }
 
 /// The library's current revision (`library_meta.rev`).

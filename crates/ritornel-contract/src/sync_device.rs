@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::transcode::{Mp3, Target, Vbr};
+use crate::transcode::{Mp3, Vbr};
 use crate::{
     CommandId, DeviceId, ImageId, JobId, ServerId, SyncActionId, SyncRuleId, SyncRunId, TrackId,
 };
@@ -566,24 +566,6 @@ pub enum DeviceLossyTarget {
         /// Bitrate control mode.
         vbr: Vbr,
     },
-}
-
-impl DeviceLossyTarget {
-    /// As a transcode [`Target`].
-    pub const fn into_target(self) -> Target {
-        match self {
-            Self::Mp3 { mode } => Target::Mp3 { mode },
-            Self::Opus {
-                bitrate_kbps,
-                complexity,
-                vbr,
-            } => Target::Opus {
-                bitrate_kbps,
-                complexity,
-                vbr,
-            },
-        }
-    }
 }
 
 /// What is done with a lossless master. Lossy masters are always sent as they

@@ -62,7 +62,7 @@ use ritornel_contract::{
 };
 use ritornel_ui::InteractiveExt as _;
 
-use crate::bar::{clock, tabular};
+use crate::bar::tabular;
 use crate::icons::icon;
 use crate::link::{Link, LinkEvent};
 use crate::moves::{arrive_curve, ease, ease_in, ease_out, fly_curve, progress, since};
@@ -70,6 +70,7 @@ use crate::net::Net;
 use crate::player::{Player, stars_of};
 use crate::theme;
 use crate::tracked::{tracked, tracked_runs};
+use crate::words::clock;
 
 /// How long each fact stays before the next.
 pub(crate) const FACT_MS: u64 = 14_000;

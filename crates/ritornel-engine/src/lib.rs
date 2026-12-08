@@ -84,7 +84,7 @@ pub(crate) use ritornel_catalog::media;
 pub(crate) use ritornel_catalog::replay_gain;
 use ritornel_catalog::scan;
 pub(crate) use ritornel_catalog::{
-    artist_pictures, curation_store, list, lookup_store, resolver_task, scan_store, walk,
+    artist_pictures, list, lookup_store, resolver_task, scan_store, walk,
 };
 
 #[cfg(feature = "portable-sync")]
@@ -105,7 +105,6 @@ pub const SERVER_SCHEMA_VERSION: i64 = ritornel_store::SERVER_SCHEMA_VERSION;
 pub use artist_pictures::{
     ImageFolder, ImagesImported, KnownPictureFolder, LastPictureImport, check_picture_folder,
 };
-pub use curation_store::is_policy;
 pub use inspect::{
     InspectTableError, LibraryConflicts, LibraryQueueDepths, ServerOutboxPage, ServerQueueDepths,
 };
@@ -137,6 +136,7 @@ pub use ritornel_history::{
     DeviceLogIngested, DeviceLogInventory, DeviceLogRead, LatestCounter, MAX_PLAUSIBLE_DELTA,
     SendingTo,
 };
+pub use ritornel_store::ops::unsigned;
 pub use ritornel_store::{
     BackupFailed, BackupTaken, Changed, Client, Clock, Command, CommitHook, Committed, Entropy,
     Error, Fingerprint, HubLink, InvalidationSet, Job, JobCancel, JobState, JobStop, LibraryMeta,

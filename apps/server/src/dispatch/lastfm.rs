@@ -130,7 +130,7 @@ mod enabled {
         DeliveryCount, DoubtfulTrack, ErrorCode, ImportSchedule, LastImport, NearlyMatched,
         Receipt, ReceiptStatus,
     };
-    use ritornel_engine::{Command, LibraryStore, NewJob, ServiceSession, SettingChange};
+    use ritornel_engine::{Command, LibraryStore, NewJob, ServiceSession, SettingChange, unsigned};
 
     use super::*;
     use crate::backup::Backups;
@@ -163,10 +163,6 @@ mod enabled {
     fn no_machine_id(error: &ritornel_engine::Error) -> RpcError {
         RpcError::new(ErrorCode::Unavailable, error.to_string())
             .with_detail("reason", "no_machine_id")
-    }
-
-    fn unsigned(number: i64) -> u64 {
-        u64::try_from(number).unwrap_or(0)
     }
 
     /// Whether the listener has a zone for any date, which a sync needs.

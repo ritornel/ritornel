@@ -39,6 +39,7 @@ use ritornel_contract::ScanSummary;
 use ritornel_domain::layout;
 use ritornel_domain::payload::{FolderImage, Payload, Tag};
 use ritornel_domain::{Facts, Policy, Replacement, extract, judge_replacements};
+use ritornel_store::ops::unsigned;
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::{Job, Progress, step_command};
@@ -346,10 +347,6 @@ pub struct ScanRun {
     failed: Vec<(String, &'static str, String)>,
     label: Option<String>,
     cancel: Option<crate::JobCancel>,
-}
-
-fn unsigned(number: i64) -> u64 {
-    u64::try_from(number).unwrap_or(0)
 }
 
 /// Reads files on several threads, and tells `read` of each as it is done.

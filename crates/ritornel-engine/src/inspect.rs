@@ -106,16 +106,9 @@ struct Said {
 }
 
 impl LibraryStore {
-    fn snapshot_read<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Connection) -> Result<T, Error> + Send + 'static,
-    ) -> Result<T, Error> {
-        self.read(move |connection| crate::sqlite::snapshot(connection, f))
-    }
-
     /// Reads queue and conflict counts from `library.db`.
     pub fn queue_depths(&self) -> Result<LibraryQueueDepths, Error> {
-        self.snapshot_read(|connection| {
+        self.read_snapshot(|connection| {
             let (pending, refused, unknown, conflicts): (i64, i64, i64, i64) = connection
                 .query_row(
                     "SELECT count(CASE WHEN state = 'pending' THEN 1 END),
@@ -143,7 +136,7 @@ impl LibraryStore {
     ) -> Result<LibraryRevisionsPage, InspectTableError> {
         let limit = i64::from(clamp_limit(limit)?);
         let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-        self.snapshot_read(move |connection| {
+        self.read_snapshot(move |connection| {
             let (current_rev, total): (i64, i64) = connection.query_row(
                 "SELECT (SELECT rev FROM library_meta WHERE id = 1),
                         (SELECT COUNT(*) FROM library_revision)",
@@ -186,7 +179,7 @@ impl LibraryStore {
     ) -> Result<LibraryConflicts, InspectTableError> {
         let limit = i64::from(clamp_limit(limit)?);
         let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-        self.snapshot_read(move |connection| {
+        self.read_snapshot(move |connection| {
             let stuck_where = concat!(
                 "state IN ('refused', 'unknown', 'sending') ",
                 "OR (state = 'pending' AND attempts > 0)"
@@ -260,7 +253,7 @@ impl LibraryStore {
         this_server_id: Id,
         local_roots: Option<HashMap<String, String>>,
     ) -> Result<Option<EntityProvenance>, Error> {
-        self.snapshot_read(move |connection| {
+        self.read_snapshot(move |connection| {
             let id_slice = id.as_bytes().as_slice();
             let (canonical_id, title, artist, source_item_ids) = match kind {
                 OpsEntityKind::Recording | OpsEntityKind::Track | OpsEntityKind::Release => {
@@ -391,7 +384,7 @@ impl LibraryStore {
 
     /// Reads a derived `play_event` along with its raw observations, deliveries, and corrections.
     pub fn inspect_play(&self, play_id: Id) -> Result<Option<PlayProvenance>, Error> {
-        self.snapshot_read(move |connection| {
+        self.read_snapshot(move |connection| {
             let Some((play_row_id, mut play)) = connection
                 .query_row(
                     "SELECT pe.id, l.public_uuid, l.name,

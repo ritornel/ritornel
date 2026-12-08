@@ -11,7 +11,9 @@ use ritornel_contract::{
     JobsEvent, JobsList, LibraryStats, Receipt, ReviewList, RpcError, ScanStartParams, ScanStarted,
     Source, SourceAdded, SourceId, SourceKind, SourcesAddParams, SourcesList,
 };
-use ritornel_engine::{Command, LibraryStore, NewJob, ServerStore, WriteRequest, scan_summary};
+use ritornel_engine::{
+    Command, LibraryStore, NewJob, ServerStore, WriteRequest, scan_summary, unsigned,
+};
 
 use super::{Core, Stores, failed, fingerprint, lock, revision};
 use crate::Error;
@@ -23,10 +25,6 @@ const LISTED: u32 = 100;
 
 /// The longest a root's name may be, in characters.
 const MAX_ROOT_NAME: usize = 100;
-
-fn unsigned(number: i64) -> u64 {
-    u64::try_from(number).unwrap_or(0)
-}
 
 /// A job's state as the contract carries it.
 pub(crate) fn job_state(state: ritornel_engine::JobState) -> JobState {

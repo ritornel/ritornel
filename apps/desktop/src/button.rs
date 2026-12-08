@@ -1,8 +1,7 @@
 //! The app's buttons, by what each is for ("Buttons" in
 //! docs/internals/desktop.md): a capsule 36 points tall, its label at 14
-//! points and 600, or a compact one, 28 and 13. Play's ink is kept for
-//! starting music and nothing else, so what a page is for wears the accent
-//! instead, and a button is never drawn in a status's colour but to take
+//! points and 600, or a compact one, 28 and 13. What a page is for wears
+//! the accent, and a button is never drawn in a status's colour but to take
 //! something away.
 //!
 //! An icon alone is an `icon_button`. The Settings window's push buttons are
@@ -23,9 +22,6 @@ use crate::theme::{self, Status};
 /// What a button is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
-    /// Starts music on a record, an artist or a playlist: the ink.
-    #[allow(dead_code, reason = "the banner draws its own over its picture")]
-    Play,
     /// What the page is for, at most one in view: the accent.
     Primary,
     /// Anything else, as Not now, Stop or Cancel: a neutral ground.
@@ -50,15 +46,13 @@ struct Look {
 }
 
 fn look(role: Role) -> Look {
-    let solid = |ground, words| Look {
-        ground: Some(ground),
-        words,
-        edge: None,
-        arc: words,
-    };
     match role {
-        Role::Play => solid(theme::ink(), theme::bg()),
-        Role::Primary => solid(theme::acc(), theme::on_accent()),
+        Role::Primary => Look {
+            ground: Some(theme::acc()),
+            words: theme::on_accent(),
+            edge: None,
+            arc: theme::on_accent(),
+        },
         Role::Secondary => Look {
             ground: Some(theme::fill()),
             words: theme::ink(),
@@ -227,7 +221,6 @@ impl RenderOnce for Button {
                         _ => theme::focus_ring(),
                     })
                     .hover(move |style| match role {
-                        Role::Play => theme::hovered_solid(style),
                         // Darker in the light and lighter in the dark, away
                         // from its words, rather than fading toward the page.
                         Role::Primary => style.bg(theme::primary_hover()),
@@ -285,7 +278,6 @@ impl IconButton {
     }
 
     /// Whether what it turns on is on.
-    #[allow(dead_code, reason = "the player bar's own are drawn in `bar.rs`")]
     pub(crate) fn lit(mut self, lit: bool) -> Self {
         self.lit = lit;
         self
@@ -346,22 +338,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn play_and_primary_are_told_apart_and_only_taking_away_is_red() {
+    fn only_taking_away_is_red() {
         let looks = [
-            Role::Play,
             Role::Primary,
             Role::Secondary,
             Role::Quiet,
             Role::Destructive,
         ]
         .map(look);
-        let [play, primary, secondary, quiet, destructive] = looks;
-        assert_ne!(play.ground, primary.ground);
+        let [primary, secondary, quiet, destructive] = looks;
         assert_eq!(primary.ground, Some(theme::acc()));
         assert_eq!(secondary.ground, Some(theme::fill()));
         assert_eq!((quiet.ground, destructive.ground), (None, None));
         assert_eq!(destructive.words, theme::fail_text());
-        for look in [play, primary, secondary, quiet] {
+        for look in [primary, secondary, quiet] {
             assert_eq!(look.edge, None);
             assert!(look.words != theme::fail_text() && look.ground != Some(theme::fail()));
         }
@@ -460,9 +450,7 @@ mod tests {
 
     #[test]
     fn the_arc_shows_on_a_solid_button_and_keeps_its_own_colour_on_the_others() {
-        for role in [Role::Play, Role::Primary] {
-            assert_eq!(look(role).arc, look(role).words);
-        }
+        assert_eq!(look(Role::Primary).arc, look(Role::Primary).words);
         for role in [Role::Secondary, Role::Quiet, Role::Destructive] {
             assert_eq!(look(role).arc, theme::working());
         }

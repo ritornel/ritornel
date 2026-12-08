@@ -205,27 +205,6 @@ pub fn check_folder(
     Ok(real)
 }
 
-/// Whether a folder target is where this machine last had it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BoundRoot {
-    /// It is, and its marker names its root.
-    Here,
-    /// It has no marker yet, and is not adopted.
-    Unmarked,
-    /// It is not there, or it is another's: `devices.addFolder` is given it
-    /// again.
-    Unbound,
-}
-
-/// Whether the folder at `path` is the target's, by its marker.
-pub fn root_here(path: &Path, root: Token, adopted: bool) -> BoundRoot {
-    match (marker_in(path), adopted) {
-        (Some(marker), _) if marker.root == root => BoundRoot::Here,
-        (None, false) if path.is_dir() => BoundRoot::Unmarked,
-        _ => BoundRoot::Unbound,
-    }
-}
-
 /// A removable folder the library knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownFolder {
@@ -390,12 +369,6 @@ mod tests {
         };
         // Moved: where it was has no marker of it any more.
         assert!(check().is_ok());
-        assert_eq!(root_here(&old, ROOT, true), BoundRoot::Unbound);
-        assert_eq!(root_here(&new, ROOT, true), BoundRoot::Here);
-        assert_eq!(root_here(&new, Token([9; 16]), true), BoundRoot::Unbound);
-        assert_eq!(root_here(&old, ROOT, false), BoundRoot::Unmarked);
-        let gone = scratch.path().join("gone");
-        assert_eq!(root_here(&gone, ROOT, false), BoundRoot::Unbound);
         // Copied: both name it.
         mark(&old, TARGET, ROOT);
         assert!(matches!(check(), Err(FolderRefused::Bound(TARGET))));

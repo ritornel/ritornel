@@ -1665,14 +1665,6 @@ fn read_diagnostic(connection: &Connection) -> Result<(Library, Shown, Diagnosti
     Ok((library, shown, rows))
 }
 
-/// Whether a policy of this number exists for a dry run to name.
-pub fn is_policy(version: u64) -> bool {
-    i64::try_from(version)
-        .ok()
-        .and_then(Policy::of_version)
-        .is_some()
-}
-
 fn policy_with(overrides: &PolicyOverrides) -> Policy {
     let base = overrides
         .version
