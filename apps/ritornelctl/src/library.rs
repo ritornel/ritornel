@@ -104,7 +104,7 @@ fn render_stats(stats: &LibraryStats) -> String {
         ("Release groups", stats.release_groups.to_string()),
         ("Releases", stats.releases.to_string()),
         ("Recordings", stats.recordings.to_string()),
-        ("Track appearances", stats.tracks.to_string()),
+        ("Tracks", stats.tracks.to_string()),
         ("Loose tracks", stats.loose_tracks.to_string()),
         ("Need review", share(stats.needs_review, bound)),
         (
@@ -201,7 +201,7 @@ Artists           900
 Release groups    1150
 Releases          1200
 Recordings        13500
-Track appearances 13900
+Tracks            13900
 Loose tracks      40
 Need review       120 (0.9%)
 Groups with kind  115 (10.0%)

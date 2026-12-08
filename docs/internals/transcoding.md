@@ -40,12 +40,12 @@ MP3 accepts `mode = "v0"`, `mode = "v2"` or a CBR setting such as `mode = { cbr 
 `ritornelctl transcode encoders` lists the detected programs. `ritornelctl transcode stats` reports the effective profiles, worker count, used bytes, budget and entry count. With `--json`, settings include the source of each value.
 
 ```text
-ritornelctl transcode run --profile mp3-v2 <appearance-id>
-ritornelctl transcode run --profile opus-160 <appearance-id> <appearance-id>
+ritornelctl transcode run --profile mp3-v2 <track-id>
+ritornelctl transcode run --profile opus-160 <track-id> <track-id>
 ritornelctl transcode prune
 ```
 
-A full session on the hub submits one to 128 track appearance IDs to `transcode.run` (`encode`), which warms the encode cache. The durable job records the resolved profile and chooses a local, present copy of each appearance without opening it. `jobs.get` then says what came of each, in request order:
+A full session on the hub submits one to 128 track IDs to `transcode.run` (`encode`), which warms the encode cache. The durable job records the resolved profile and chooses a local, present copy of each track without opening it. `jobs.get` then says what came of each, in request order:
 
 | Outcome | Meaning |
 |---|---|

@@ -76,7 +76,7 @@ fn scan_adds_the_folder_scans_it_and_the_stats_say_what_came_out() {
         "Release groups    1\n",
         "Releases          1\n",
         "Recordings        2\n",
-        "Track appearances 3\n",
+        "Tracks            3\n",
         "Loose tracks      1\n",
         "Need review       0 (0.0%)\n",
         "Groups with kind  1 (100.0%)\n",

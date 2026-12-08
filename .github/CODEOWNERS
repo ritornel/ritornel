@@ -1,4 +1,4 @@
-# Guardrail, budget, enforcement script, workflow, and contract-floor files
+# Guardrail, budget, enforcement script, workflow, CI tooling, and contract-floor files
 # require maintainer review.
 /budgets.toml @kelchm
 /contract/version.toml @kelchm
@@ -11,3 +11,8 @@
 /.github/CODEOWNERS @kelchm
 /.github/review-tiers.toml @kelchm
 /.github/workflows/ @kelchm
+/mise.toml @kelchm
+/.config/nextest.toml @kelchm
+/.github/actions/ @kelchm
+/scripts/desktop.* @kelchm
+/scripts/build-bin.py @kelchm

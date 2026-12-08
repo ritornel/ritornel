@@ -35,7 +35,7 @@ Each `v0.2` server starts on a new, empty data directory and writes its backups 
 
 Start each server with `ritornel-server serve --data-dir <new-data-dir> --listen <address> --backup-dir <new-backup-dir>`, or, for one run as a service (`ritornel-server service install --data-dir <new-data-dir>`), with the `listen` and `backup_dir` keys in the new data directory's `config.toml`. The backup folder is an absolute path outside the data directory. The server starts without it, but it must exist by the first backup: the server does not create it, and a backup into a folder that is not there fails. Where the new data directory is not the default, each `ritornelctl` command against the `v0.2` hub below needs `--data-dir <new-data-dir>` or `RITORNEL_DATA_DIR`.
 
-A service definition or `config.toml` carried over from `v0.1` takes the renamed cache settings: `--cache-budget` and `--transcode-cache-budget`, `RITORNEL_CACHE_BUDGET` and `RITORNEL_TRANSCODE_CACHE_BUDGET`, and `cache_budget` and `transcode_cache_budget`. A server whose environment still sets `RITORNEL_CACHE_SIZE` or `RITORNEL_TRANSCODE_CACHE_SIZE` refuses to start, and one whose `config.toml` holds `cache_size` or `transcode_cache_size` refuses it as an unknown key.
+A service definition or `config.toml` carried over from `v0.1` takes the renamed cache settings: `--cache-budget` and `--transcode-cache-budget`, `RITORNEL_CACHE_BUDGET` and `RITORNEL_TRANSCODE_CACHE_BUDGET`, and `cache_budget` and `transcode_cache_budget`. A server started with `--cache-size` or `--transcode-cache-size` refuses it as an unknown argument, one whose environment still sets `RITORNEL_CACHE_SIZE` or `RITORNEL_TRANSCODE_CACHE_SIZE` refuses to start, and one whose `config.toml` holds `cache_size` or `transcode_cache_size` refuses it as an unknown key.
 
 The first line of `ritornel-data-dir.txt` records the canonical path of the data directory that claimed the backup folder. A new hub at a different path is refused the folder (`backup_place_foreign`). A new hub at the same path can write there if it inherits the backup setting. Retention counts only validated on-demand backups with matching `serverId` and `libraryId`. A missing or null `serverId`, or a missing `libraryId` key, makes the backup ineligible. An explicit `libraryId: null` matches only a server with no local library. Backups from `v0.1` already lack the required `includesDerivedTables`, `canonicalFrom` and `digests` fields. A fresh `config.toml` and a distinct backup folder keep the `v0.1` archive separate. See "Backups and pre-migration snapshots" in `docs/internals/server.md`.
 
@@ -66,7 +66,7 @@ A player that `v0.1` synced carries `v0.1`'s marker and files, which the new lib
 
 ### Companion clients
 
-Clients are updated to contract v18 with the servers. A reverse proxy in front of the hub that passes cover requests matches `/v1/images/*` (`IMAGES` in `crates/ritornel-contract/src/lib.rs`), which replaces `v0.1`'s `/v1/art/*`.
+Clients are updated to contract v18 with the servers. The browser console cannot sign in to a `v0.2` hub until console sign-in lands ([#439](https://github.com/ritornel/ritornel/issues/439)), so it cannot manage the hub during the cutover. A reverse proxy in front of the hub that passes cover requests matches `/v1/images/*` (`IMAGES` in `crates/ritornel-contract/src/lib.rs`), which replaces `v0.1`'s `/v1/art/*`.
 
 ## Verifying backups and restores
 
