@@ -696,7 +696,7 @@ impl Devices {
     }
 
     /// The device, unless it is forgotten.
-    fn known_still(&self, id: Id) -> Option<Arc<Device>> {
+    pub(crate) fn known_still(&self, id: Id) -> Option<Arc<Device>> {
         let gone = lock(&self.gone);
         (!gone.contains(&id)).then(|| self.known(id))
     }

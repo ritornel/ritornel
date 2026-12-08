@@ -672,7 +672,11 @@ impl Shown<'_> {
     }
 
     fn device(&self, target: &SyncTarget) -> Result<WireDevice, RpcError> {
-        let now = Now::of(&self.core.synced().known(target.id));
+        self.device_of(&self.core.synced().known(target.id), target)
+    }
+
+    fn device_of(&self, held: &Device, target: &SyncTarget) -> Result<WireDevice, RpcError> {
+        let now = Now::of(held);
         let plan = self.plan(target.id)?;
         self.with_plan(&now, target, plan.as_ref())
     }
@@ -1233,7 +1237,13 @@ impl Core {
         let mut devices = Vec::new();
         for (id, target) in at.library.sync_targets_each().map_err(in_library)? {
             match target {
-                Ok(target) => devices.push(at.device(&target)?),
+                // One forgotten since the list was read is left out, not
+                // brought back.
+                Ok(target) => {
+                    if let Some(held) = self.synced().known_still(target.id) {
+                        devices.push(at.device_of(&held, &target)?);
+                    }
+                }
                 Err(error @ ritornel_engine::Error::Corrupt(_)) => {
                     tracing::warn!(device = %id, %error, "leaving out a device it cannot read");
                 }
@@ -1879,6 +1889,10 @@ impl Core {
                 RpcError::new(ErrorCode::Conflict, "the folder is a device already")
                     .with_reason(ErrorReason::FolderTaken),
             );
+        }
+        // Its stored rule is read before anything is written for it.
+        if let Some(known) = known {
+            self.target(at, known.id)?;
         }
         let held = known.map(|known| self.synced().known(known.id));
         if let Some(held) = &held

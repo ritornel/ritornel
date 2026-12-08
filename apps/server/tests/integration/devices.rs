@@ -2708,6 +2708,55 @@ async fn a_folder_that_moved_is_bound_again_by_its_marker() {
     .await;
 }
 
+/// A folder that moved, whose stored rule this server cannot read, is
+/// refused before anything is written: it keeps its place, its name and no
+/// receipt.
+#[tokio::test]
+async fn a_moved_folder_with_an_unreadable_rule_is_not_bound_again() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, path) = rig.set_up("car").await;
+        rig.want_everything(device).await;
+        let data = rig.scratch.data_dir();
+        let db = rusqlite::Connection::open(data.join("library.db")).unwrap();
+        let server = rusqlite::Connection::open(data.join("server.db")).unwrap();
+        let spoil =
+            r#"UPDATE sync_rule SET query_json = replace(query_json, '"album"', '"tempo"')"#;
+        assert_eq!(db.execute(spoil, []).unwrap(), 1);
+        let bound = || -> String {
+            let sql = "SELECT abs_path FROM root WHERE kind = 'sync'";
+            server.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        let before = bound();
+        let moved = rig.scratch.0.join("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        rig.machine.say();
+        let command = key();
+        rig.client
+            .call::<DevicesAddFolder>(&AddDeviceFolderParams {
+                command_id: command.into(),
+                path: moved.to_str().unwrap().to_owned(),
+                name: "Moved".to_owned(),
+                purpose: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bound(), before);
+        let name: String = db
+            .query_row("SELECT name FROM device", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, "car");
+        let uuid = [command.as_bytes().as_slice()];
+        let written = "SELECT count(*) FROM library_revision WHERE command_uuid = ?1";
+        let count: i64 = db.query_row(written, uuid, |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+        let receipts = "SELECT count(*) FROM command_receipt WHERE command_uuid = ?1";
+        let count: i64 = server.query_row(receipts, uuid, |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn forgetting_a_folder_takes_its_marker_and_leaves_its_files() {
     bounded(async {
