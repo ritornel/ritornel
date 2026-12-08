@@ -38,6 +38,14 @@ fn internal(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, error.to_string())
 }
 
+/// A staged run that could not be read, said without the staging path,
+/// which a caller who may only read the library is not told. The server's
+/// log has the whole of it.
+fn unreadable(error: crate::error::Error) -> RpcError {
+    tracing::warn!(%error, "could not read a staged import run");
+    RpcError::new(ErrorCode::Internal, "the staged run could not be read")
+}
+
 /// A run as the contract carries it.
 fn applied(stored: StoredRun) -> AppliedRun {
     AppliedRun {
@@ -272,7 +280,7 @@ impl Core {
         let mut run = self
             .staging
             .run(params.import_run_id.into(), self.clock.now_ms())
-            .map_err(internal)?
+            .map_err(unreadable)?
             .ok_or_else(no_run)?;
         run.applied = Self::library(stores, |library| {
             library
@@ -284,7 +292,9 @@ impl Core {
         // An applied run shows what its apply did, or nothing: never its
         // dry run.
         if run.applied.is_some() {
-            run.report = self.staging.applied_report(params.import_run_id.into());
+            run.report = (self.staging)
+                .applied_report(params.import_run_id.into())
+                .map_err(unreadable)?;
         }
         Ok(run)
     }
@@ -424,6 +434,32 @@ mod tests {
             "importRunId": ImportRunId::from(id(9)),
             "action": action,
         })
+    }
+
+    #[test]
+    fn get_of_an_unreadable_report_does_not_say_where_staging_is() {
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, _scratch, session) = staged(&clock, 1);
+        let path = core
+            .dir
+            .imports()
+            .join(id(9).to_string())
+            .join("report.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let request = Frame::Request(Request {
+            id: RequestId::Number(1),
+            method: "imports.get".to_owned(),
+            params: Some(json!({ "importRunId": ImportRunId::from(id(9)) })),
+        });
+        let Some(Frame::Response(response)) = core.dispatch(&session, request) else {
+            panic!("a request gets a response");
+        };
+        let error = response.outcome.unwrap_err();
+        assert_eq!(error.data.code, ErrorCode::Internal);
+        let said = serde_json::to_string(&error).unwrap();
+        let dir = path.parent().unwrap().to_string_lossy().into_owned();
+        assert!(!said.contains(&dir), "{said}");
+        assert!(!said.contains("report.json"), "{said}");
     }
 
     #[test]
@@ -618,6 +654,7 @@ mod tests {
         assert!(
             core.staging()
                 .applied_report(Id::from_bytes([9; 16]))
+                .unwrap()
                 .is_none()
         );
     }

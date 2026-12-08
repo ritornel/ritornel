@@ -253,7 +253,7 @@ fn word<T: DeserializeOwned>(text: &str, message: &'static str) -> Result<T, Err
 /// A word of the contract's, as it is printed.
 fn said<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
-        Ok(serde_json::Value::String(word)) => word.replace('_', " "),
+        Ok(serde_json::Value::String(word)) => safe_text(&word.replace('_', " ")),
         _ => String::new(),
     }
 }
@@ -760,8 +760,8 @@ fn progress(run: &SyncRun) -> String {
         .steps
         .iter()
         .find(|step| step.state == SyncStepState::Running)
-        .map(|step| step.step);
-    let step = active.map_or_else(|| said(&run.state), |step| said(&step));
+        .map(|step| &step.step);
+    let step = active.map_or_else(|| said(&run.state), said);
     if run.actions_total == 0
         && matches!(
             active,
@@ -1311,7 +1311,15 @@ fn render_unmanaged(files: &DeviceUnmanaged) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ritornel_client::contract::{DeviceId, JobId, SyncRunId};
+    use ritornel_client::contract::{DeviceId, DeviceNotSent, JobId, SyncRunId};
+
+    #[test]
+    fn word_a_newer_server_sends_is_escaped_when_said() {
+        let why = DeviceNotSent::parse("too_big\u{1b}[2J");
+        assert_eq!(said(&why), "too big\\u{1b}[2J");
+        // `--json` passes it on as it came.
+        assert_eq!(serde_json::to_value(&why).unwrap(), "too_big\u{1b}[2J");
+    }
 
     #[tokio::test]
     async fn sync_redraws_the_current_runs_step_from_device_events() {

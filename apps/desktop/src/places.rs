@@ -177,8 +177,9 @@ impl Trouble {
                 kind: PlayerKind::Server,
                 ..
             } => "It plays on by itself".to_owned(),
+            // Of a kind from a newer hub, nothing is claimed of how it plays.
             Self::Away {
-                kind: PlayerKind::External,
+                kind: PlayerKind::External | PlayerKind::Unrecognized(_),
                 ..
             } => "Check it’s on and connected".to_owned(),
             Self::Output { .. } => "Check they’re on, then press Play".to_owned(),
@@ -257,7 +258,7 @@ pub(crate) fn trouble(row: &PlayerInfo, state: Option<&PlaybackState>) -> Option
     if !row.reachable {
         return Some(Trouble::Away {
             since_ms: row.since_at_ms,
-            kind: row.kind,
+            kind: row.kind.clone(),
         });
     }
     let problem = state
@@ -753,10 +754,14 @@ impl Places {
     /// Holds the clock while the place is out of reach, and says so once
     /// it has been away for a while, and again when it is back.
     fn follow_reach(&mut self, cx: &mut Context<Self>) {
-        let away = self
-            .chosen(cx)
-            .filter(|row| !row.reachable)
-            .map(|row| (row.player_id, row.since_at_ms, row.name.clone(), row.kind));
+        let away = self.chosen(cx).filter(|row| !row.reachable).map(|row| {
+            (
+                row.player_id,
+                row.since_at_ms,
+                row.name.clone(),
+                row.kind.clone(),
+            )
+        });
         let out = away.is_some();
         self.player.update(cx, |player, cx| {
             if player.out_of_reach != out {
@@ -781,7 +786,9 @@ impl Places {
                             PlayerKind::Server => {
                                 format!("Can’t reach {name}. It plays on by itself.")
                             }
-                            PlayerKind::External => format!("Can’t reach {name}."),
+                            PlayerKind::External | PlayerKind::Unrecognized(_) => {
+                                format!("Can’t reach {name}.")
+                            }
                         },
                         cx,
                     );
@@ -1316,6 +1323,12 @@ pub(crate) mod tests {
             gone.sentence(&clock()),
             "Out of reach since 9:00 PM. Check it’s on and connected."
         );
+        // Of a kind from a newer hub, nothing is claimed of how it plays.
+        let unknown = Trouble::Away {
+            since_ms: 1_794_776_400_000,
+            kind: PlayerKind::parse("radio"),
+        };
+        assert_eq!(unknown.sentence(&clock()), gone.sentence(&clock()));
     }
 
     /// A network speaker that the hub drives.

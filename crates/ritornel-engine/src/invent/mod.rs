@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ritornel_catalog::list::{discography, fold as list_fold};
-use ritornel_contract::{Id, RecordType, Shelf};
+use ritornel_contract::{Id, RecordType};
 use ritornel_domain::normalize::fold;
 use rusqlite::Connection;
 
@@ -841,13 +841,7 @@ impl Rows {
                     Kind::Single => RecordType::Single,
                 });
                 let marks: Vec<String> = album.marks.iter().map(|m| (*m).to_owned()).collect();
-                let shelf = match discography::shelf(ptype, &marks, true) {
-                    Shelf::Albums => 0_i64,
-                    Shelf::Singles => 1,
-                    Shelf::Live => 2,
-                    Shelf::Collections => 3,
-                    Shelf::AppearsOn => 4,
-                };
+                let shelf = discography::rank(&discography::shelf(ptype, &marks, true));
                 statements.shelf.execute((
                     owner_artist,
                     shelf,

@@ -54,8 +54,8 @@ pub(crate) fn length(ms: u64) -> String {
 }
 
 /// What kind of record an album's page says it is, where that is known.
-pub(crate) fn kind_of(record_type: Option<RecordType>, shelf: Shelf) -> Option<&'static str> {
-    if shelf == Shelf::Live {
+pub(crate) fn kind_of(record_type: Option<RecordType>, shelf: &Shelf) -> Option<&'static str> {
+    if *shelf == Shelf::Live {
         return Some("Live");
     }
     match record_type? {
@@ -71,7 +71,7 @@ pub(crate) fn kind_of(record_type: Option<RecordType>, shelf: Shelf) -> Option<&
 /// tracks and its length.
 pub(crate) fn album_facts(page: &AlbumPage) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(kind) = kind_of(page.record_type, page.shelf) {
+    if let Some(kind) = kind_of(page.record_type, &page.shelf) {
         parts.push(kind.to_owned());
     }
     if let Some(year) = page.tile.year {
@@ -243,17 +243,6 @@ pub(crate) mod artist {
         }
     }
 
-    /// A shelf's heading.
-    pub(crate) fn shelf_heading(shelf: Shelf) -> &'static str {
-        match shelf {
-            Shelf::Albums => "Albums",
-            Shelf::Singles => "Singles",
-            Shelf::Live => "Live",
-            Shelf::Collections => "Collections and rarities",
-            Shelf::AppearsOn => "Appears on",
-        }
-    }
-
     /// The first kind of record has larger covers than the rest.
     pub(crate) const FIRST_CARD: f32 = 172.;
     pub(crate) const CARD: f32 = 132.;
@@ -346,11 +335,11 @@ mod tests {
 
     #[test]
     fn says_an_albums_kind_only_where_it_is_known() {
-        assert_eq!(kind_of(None, Shelf::Albums), None);
-        assert_eq!(kind_of(Some(RecordType::Ep), Shelf::Albums), Some("EP"));
-        assert_eq!(kind_of(Some(RecordType::Album), Shelf::Live), Some("Live"));
+        assert_eq!(kind_of(None, &Shelf::Albums), None);
+        assert_eq!(kind_of(Some(RecordType::Ep), &Shelf::Albums), Some("EP"));
+        assert_eq!(kind_of(Some(RecordType::Album), &Shelf::Live), Some("Live"));
         assert_eq!(
-            kind_of(Some(RecordType::Single), Shelf::Singles),
+            kind_of(Some(RecordType::Single), &Shelf::Singles),
             Some("Single")
         );
     }

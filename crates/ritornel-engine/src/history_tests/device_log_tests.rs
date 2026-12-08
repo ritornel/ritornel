@@ -910,7 +910,10 @@ fn anything_else_is_kept_and_says_why_it_is_not_sent() {
             .history()
             .device_plays(at.target, sending, 0, 9)
             .unwrap();
-        assert_eq!([plays[0].delivery], not(DeviceNotSent::ScrobblingOff));
+        assert_eq!(
+            [plays[0].delivery.clone()],
+            not(DeviceNotSent::ScrobblingOff)
+        );
     }
     // Thirteen days, to the millisecond (checked on the derived start instant).
     let at = rig();

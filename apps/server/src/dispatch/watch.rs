@@ -206,11 +206,17 @@ impl Core {
             Ok(id) => id,
             Err(failed) => return Rescan::Failed(failed.to_string()),
         };
-        let params = serde_json::to_string(&AutoScan {
+        // The job keeps only a trigger this server knows, as it reads back.
+        if !trigger.is_known() {
+            return Rescan::Failed(format!("no rescan is queued for the trigger {trigger}"));
+        }
+        let params = match serde_json::to_string(&AutoScan {
             source_id: source,
             trigger,
-        })
-        .unwrap_or_default();
+        }) {
+            Ok(params) => params,
+            Err(failed) => return Rescan::Failed(failed.to_string()),
+        };
         let command = Command {
             id,
             fingerprint: Fingerprint::of("scan.auto", params.as_bytes()),
@@ -261,7 +267,7 @@ impl Core {
             Some(Ok(Some(counts))) => {
                 info!(
                     folder = %folder.name,
-                    trigger = trigger.as_str(),
+                    %trigger,
                     by_mbid = counts.by_mbid,
                     by_name = counts.by_name,
                     dropped = counts.dropped,
@@ -294,13 +300,17 @@ impl Core {
             .into_iter()
             .map(|shown| {
                 let last_auto = match shown.kind {
-                    WatchedKind::Music => stores
-                        .server()
+                    // One that cannot be read is left out, and the status
+                    // stays whole.
+                    WatchedKind::Music => (stores.server())
                         .last_automatic_job("scan", &shown.name)
-                        .ok()
-                        .flatten()
-                        .and_then(|job| crate::watch::auto_run(&job)),
-                    WatchedKind::Images => shown.imported,
+                        .and_then(|job| job.as_ref().map(crate::watch::auto_run).transpose())
+                        .unwrap_or_else(|error| {
+                            let root = &shown.name;
+                            warn!(%root, %error, "the last automatic rescan is unreadable");
+                            None
+                        }),
+                    WatchedKind::Images | WatchedKind::Unrecognized(_) => shown.imported,
                 };
                 WatchedFolder {
                     name: shown.name,

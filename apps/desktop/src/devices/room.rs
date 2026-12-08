@@ -303,7 +303,7 @@ const BREATH: Duration = Duration::from_millis(1600);
 /// far it has come, each in its own place so that neither moves the other.
 pub(crate) fn progress(run: &SyncRun) -> Div {
     let step = words::step(run);
-    let copying = step == Some(SyncStepName::Copy);
+    let copying = step == Some(&SyncStepName::Copy);
     let stopping = run.state == SyncRunState::Stopping;
     let fill = div()
         .debug_selector(|| "run-bar".into())

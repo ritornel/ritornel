@@ -44,6 +44,12 @@ fn add(
 ) {
     match found {
         Ok(Some(failing)) => problems.push(HealthProblem {
+            failed: matches!(
+                kind,
+                HealthProblemKind::CaptureUnsaved
+                    | HealthProblemKind::ScrobblesRefused
+                    | HealthProblemKind::ImportFailed
+            ),
             kind,
             began_at_ms: failing.since_ms,
             count: failing.count,
@@ -52,7 +58,7 @@ fn add(
         }),
         Ok(None) => {}
         Err(error) => {
-            warn!(%error, kind = kind.as_str(), "what stops the record could not be read");
+            warn!(%error, %kind, "what stops the record could not be read");
             if !unread.contains(&error) {
                 unread.push(error);
             }
@@ -69,6 +75,7 @@ fn unreadable(unread: &[String], since: i64) -> Option<HealthProblem> {
         count: 1,
         detail: Some(unread.join("; ")),
         dismissable: false,
+        failed: true,
     })
 }
 
@@ -313,6 +320,7 @@ mod tests {
                 count: 1,
                 detail: Some("disk I/O error".to_owned()),
                 dismissable: false,
+                failed: true,
             })
         );
     }

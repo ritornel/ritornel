@@ -594,7 +594,7 @@ impl Watch {
                 continue;
             };
             let present = watched.folder.path.is_dir();
-            match (watched.state, present) {
+            match (watched.state.clone(), present) {
                 (WatchState::Offline, true) => {
                     arm(&mut self.registry, watched, false);
                     // A folder that is back may have changed while it was
@@ -639,7 +639,8 @@ impl Watch {
                         watched.mark(now, AutoTrigger::Returned);
                     }
                 }
-                (WatchState::Offline, false) => {}
+                // This server holds only the states it knows.
+                (WatchState::Offline, false) | (WatchState::Unrecognized(_), _) => {}
             }
         }
         if !unwatched_late.is_empty() {
@@ -794,7 +795,7 @@ impl Watch {
             .map(|watched| Shown {
                 name: watched.folder.name.clone(),
                 kind: watched.folder.kind(),
-                state: watched.state,
+                state: watched.state.clone(),
                 detail: watched.detail.clone(),
                 pending_since: watched.first_ms,
                 imported: watched.imported.clone(),
@@ -840,21 +841,23 @@ pub(crate) fn tick(core: &Core, watch: &mut Watch, now: Now) {
         let Some(watched) = watch.folders.get_mut(&key) else {
             continue;
         };
-        let (folder, trigger) = (watched.folder.clone(), watched.trigger);
+        let (folder, trigger) = (watched.folder.clone(), watched.trigger.clone());
         let name = &folder.name;
         match folder.source {
-            Some(source) => match core.auto_scan(name, source, trigger, watched.last_mono_ms) {
-                Rescan::Busy => watched.busy = true,
-                Rescan::Failed(why) => {
-                    // The timer tries again.
-                    warn!(root = %name, error = %why, "a rescan could not be queued");
-                    watched.clear();
+            Some(source) => {
+                match core.auto_scan(name, source, trigger.clone(), watched.last_mono_ms) {
+                    Rescan::Busy => watched.busy = true,
+                    Rescan::Failed(why) => {
+                        // The timer tries again.
+                        warn!(root = %name, error = %why, "a rescan could not be queued");
+                        watched.clear();
+                    }
+                    done => {
+                        log(name, &trigger, &done);
+                        watched.clear();
+                    }
                 }
-                done => {
-                    log(name, trigger, &done);
-                    watched.clear();
-                }
-            },
+            }
             // An import that started before the changes: they wait for it.
             None if watched.importing.is_some() => watched.busy = true,
             None => {
@@ -881,8 +884,8 @@ pub(crate) fn tick(core: &Core, watch: &mut Watch, now: Now) {
         let folder = watched.folder.clone();
         match folder.source {
             Some(source) => {
-                let done = core.scan_if_stale(&folder.name, source, trigger, ms(after));
-                log(&folder.name, trigger, &done);
+                let done = core.scan_if_stale(&folder.name, source, trigger.clone(), ms(after));
+                log(&folder.name, &trigger, &done);
             }
             // An import that changes nothing writes nothing, so a picture
             // folder is looked at when the hub starts whatever its age.
@@ -897,15 +900,15 @@ pub(crate) fn tick(core: &Core, watch: &mut Watch, now: Now) {
         }
     }
     for (key, folder) in due_imports {
-        watch.ask_import(&key, folder, trigger);
+        watch.ask_import(&key, folder, trigger.clone());
     }
 }
 
-fn log(root: &str, trigger: AutoTrigger, done: &Rescan) {
+fn log(root: &str, trigger: &AutoTrigger, done: &Rescan) {
     match done {
         Rescan::Started(job_id) => info!(
             root,
-            trigger = trigger.as_str(),
+            %trigger,
             job_id = %job_id,
             "a rescan starts on its own"
         ),
@@ -1210,7 +1213,7 @@ fn spawn_import(
     folder: Folder,
     trigger: AutoTrigger,
 ) -> ActiveImport {
-    let (key, started_at) = (folder.key(), core.now_ms());
+    let (key, started_at, asked) = (folder.key(), core.now_ms(), trigger.clone());
     let handle = tokio::task::spawn_blocking(move || {
         (!*stop.borrow()
             && epoch.load(Ordering::SeqCst) == id.0
@@ -1218,7 +1221,7 @@ fn spawn_import(
                 .watching()
                 .is_some_and(|w| w.disabled_generation() == expected_disabled)
             && core.watch_off().is_none())
-        .then(|| core.auto_import(&folder, trigger))
+        .then(|| core.auto_import(&folder, asked))
     });
     ActiveImport {
         key,
@@ -1340,14 +1343,23 @@ async fn watch(core: Arc<Core>, mut signals: Receiver<Signal>, mut stop: watch::
     }
 }
 
-/// An automatic run as the status shows it, from the job that is its rescan.
-pub(crate) fn auto_run(job: &ritornel_engine::Job) -> Option<AutoRun> {
+/// An automatic run as the status shows it, from the job that is its
+/// rescan. A trigger this server does not know was never stored by it, and
+/// is refused.
+pub(crate) fn auto_run(job: &ritornel_engine::Job) -> Result<AutoRun, ritornel_engine::Error> {
     #[derive(serde::Deserialize)]
     struct Params {
         trigger: AutoTrigger,
     }
-    let params: Params = serde_json::from_str(&job.params_json).ok()?;
-    Some(AutoRun {
+    let params = serde_json::from_str::<Params>(&job.params_json).map_err(|_| {
+        ritornel_engine::Error::Corrupt("an automatic rescan's params are not a trigger's")
+    })?;
+    if !params.trigger.is_known() {
+        return Err(ritornel_engine::Error::Corrupt(
+            "an automatic rescan's trigger is one this server does not know",
+        ));
+    }
+    Ok(AutoRun {
         trigger: params.trigger,
         started_at_ms: job.started_at_ms.unwrap_or(job.created_at_ms),
         finished_at_ms: job.finished_at_ms,

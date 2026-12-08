@@ -260,7 +260,7 @@ impl Rig {
     fn import(&mut self) -> usize {
         let asked = self.watch.take_imports();
         for (id, folder, trigger) in &asked {
-            let run = self.core.auto_import(folder, *trigger);
+            let run = self.core.auto_import(folder, trigger.clone());
             self.watch.imported(&folder.key(), *id, Some(run));
         }
         self.core.watching().unwrap().show(None, self.watch.shown());
@@ -540,6 +540,84 @@ fn hidden_files_and_other_folders_are_not_changes() {
     rig.at(T0 + 30 * SECOND);
     rig.look();
     assert_eq!(rig.jobs().len(), 2);
+}
+
+#[test]
+fn unknown_trigger_is_neither_kept_nor_read() {
+    let rig = Rig::new();
+    let before = rig.jobs().len();
+    let weekly = AutoTrigger::parse("weekly");
+    let queued = rig.core.auto_scan("music", rig.source, weekly, None);
+    assert!(matches!(queued, super::Rescan::Failed(_)));
+    assert_eq!(rig.jobs().len(), before);
+    let queued = rig
+        .core
+        .auto_scan("music", rig.source, AutoTrigger::Change, None);
+    assert!(matches!(queued, super::Rescan::Started(_)));
+    let mut job = rig.jobs().pop().unwrap();
+    assert_eq!(super::auto_run(&job).unwrap().trigger, AutoTrigger::Change);
+    // Read back, it is an error, never no automatic run.
+    job.params_json = job.params_json.replace("\"change\"", "\"weekly\"");
+    let read = super::auto_run(&job);
+    assert!(matches!(read, Err(ritornel_engine::Error::Corrupt(_))));
+}
+
+/// Keeps an automatic rescan of `music` whose trigger this server does
+/// not know, as a newer server might have.
+fn keep_weekly_scan(rig: &Rig) {
+    use ritornel_engine::{Command, Fingerprint, NewJob};
+    let params = json!({ "sourceId": SourceId::from(rig.source), "trigger": "weekly" });
+    let new = NewJob {
+        kind: "scan",
+        dedupe_key: "music".to_owned(),
+        target_kind: "source",
+        target: rig.source,
+        params_json: params.to_string(),
+        session: None,
+    };
+    let command = Command {
+        id: Id::from_bytes([0xee; 16]),
+        fingerprint: Fingerprint::of("scan.auto", b"weekly"),
+    };
+    let kept = rig
+        .core
+        .with_stores(|stores| stores.server().start_job(command, "scan.auto", new));
+    kept.unwrap().unwrap();
+}
+
+#[test]
+fn status_leaves_out_unreadable_last_auto_and_warns() {
+    let rig = Rig::new();
+    keep_weekly_scan(&rig);
+    let logs = Scratch::new();
+    let mut status = Value::Null;
+    let events = crate::logs::tests::events(logs.path(), || status = rig.status());
+    let folders = status["folders"].as_array().unwrap();
+    let music = folders.iter().find(|f| f["name"] == "music").unwrap();
+    assert!(music["lastAuto"].is_null());
+    let warned = events
+        .iter()
+        .find(|event| event["message"] == "the last automatic rescan is unreadable")
+        .expect("the unreadable rescan is warned of");
+    assert_eq!(warned["level"], "warn");
+    assert_eq!(warned["root"], "music");
+}
+
+#[test]
+fn set_watching_with_unreadable_last_auto_is_kept() {
+    let mut rig = Rig::new();
+    keep_weekly_scan(&rig);
+    let kept = |rig: &Rig| {
+        let watching = rig.core.with_stores(|stores| stores.server().watching());
+        watching.unwrap().unwrap()
+    };
+    for on in [false, true] {
+        let mut params = rig.key();
+        params["on"] = json!(on);
+        let answer = rig.call("sources.setWatching", params);
+        assert_eq!(answer["watch"]["enabled"], json!(on));
+        assert_eq!(kept(&rig), on);
+    }
 }
 
 #[test]
@@ -847,7 +925,7 @@ fn a_picture_folder_with_a_music_roots_name_is_watched_beside_it() {
         .signal(Signal::Lost(vec![rig.music()], "dropped".to_owned()), now);
     rig.look();
     assert!(rig.fake.0.lock().unwrap().watched.is_empty());
-    let states: Vec<WatchState> = rig.watch.shown().iter().map(|s| s.state).collect();
+    let states: Vec<WatchState> = rig.watch.shown().iter().map(|s| s.state.clone()).collect();
     assert_eq!(states, [WatchState::Polling, WatchState::Polling]);
 }
 

@@ -595,6 +595,8 @@ fn normalize_refs(node: &mut Value, visit: &mut impl FnMut(&mut Value)) {
 
 fn local_refs(schema: &Value) -> (Value, BTreeSet<String>) {
     let mut copy = schema.clone();
+    // A member left out is `nil` in Swift, whether or not `null` stands for it.
+    json_schema::without_optional_null(&mut copy);
     let mut refs = BTreeSet::new();
     normalize_refs(&mut copy, &mut |reference| {
         let name = reference

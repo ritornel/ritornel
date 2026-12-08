@@ -3520,7 +3520,7 @@ fn what_is_pending_on_a_row_says_how_many_or_why() {
 fn a_runs_line_says_its_step_and_while_it_copies_how_far_it_has_come() {
     use ritornel_contract::SyncStepName as Step;
     let copying = running(4, true);
-    assert_eq!(words::step(&copying), Some(Step::Copy));
+    assert_eq!(words::step(&copying), Some(&Step::Copy));
     assert_eq!(
         words::progress(&copying),
         "3 of 47 changes · 500 MB of 2.6 GB · 5 MB/s · 7 min left"
@@ -3543,7 +3543,7 @@ fn a_runs_line_says_its_step_and_while_it_copies_how_far_it_has_come() {
     );
 
     let reading = running(4, false);
-    assert_eq!(words::step(&reading), Some(Step::Read));
+    assert_eq!(words::step(&reading), Some(&Step::Read));
     let mut said = std::collections::HashSet::new();
     for step in [
         Step::Read,
@@ -3552,10 +3552,10 @@ fn a_runs_line_says_its_step_and_while_it_copies_how_far_it_has_come() {
         Step::Copy,
         Step::Finish,
     ] {
-        said.insert(words::step_words(Some(step), false));
+        said.insert(words::step_words(Some(&step), false));
     }
     assert_eq!(said.len(), 5);
-    assert_eq!(words::step_words(Some(Step::Copy), true), "Stopping");
+    assert_eq!(words::step_words(Some(&Step::Copy), true), "Stopping");
     // Between two steps it is about to begin the next, and after the last
     // it is finishing.
     let mut between = copying;
@@ -3564,7 +3564,7 @@ fn a_runs_line_says_its_step_and_while_it_copies_how_far_it_has_come() {
             step.state = ritornel_contract::SyncStepState::Done;
         }
     }
-    assert_eq!(words::step(&between), Some(Step::Finish));
+    assert_eq!(words::step(&between), Some(&Step::Finish));
     between.steps.clear();
     assert_eq!(words::step_words(words::step(&between), false), "Finishing");
 }
@@ -4047,7 +4047,7 @@ fn every_typed_code_in_the_contract_has_distinct_plain_text() {
         Attn::LoggingOff,
     ];
     let mut said = std::collections::HashSet::new();
-    for code in attention_codes {
+    for code in &attention_codes {
         let (what, then) = words::attention(code);
         assert!(!then.contains('_') && what.ends_with('.'), "{code:?}");
         said.insert(what);
@@ -4092,7 +4092,7 @@ fn every_typed_code_in_the_contract_has_distinct_plain_text() {
         ErrCode::EpochEnded,
     ];
     let texts: std::collections::HashSet<_> =
-        error_codes.iter().map(|code| words::error(*code)).collect();
+        error_codes.iter().map(|code| words::error(code)).collect();
     assert_eq!(texts.len(), error_codes.len());
 
     // Every refusal word has user-facing copy.
@@ -4392,16 +4392,15 @@ fn each_delivery_of_a_play_is_said_in_words_and_only_a_refusal_in_red() {
             why: Why::Unmatched,
         },
     ];
-    let said: std::collections::HashSet<_> =
-        all.iter().map(|one| words::delivery(*one).0).collect();
+    let said: std::collections::HashSet<_> = all.iter().map(|one| words::delivery(one).0).collect();
     assert_eq!(said.len(), all.len());
     let counted: std::collections::HashSet<_> =
-        all.iter().map(|one| words::delivered(*one, 3)).collect();
+        all.iter().map(|one| words::delivered(one, 3)).collect();
     assert_eq!(counted.len(), all.len());
     assert!(counted.contains("3 refused by Last.fm"));
     for one in all {
         assert_eq!(
-            words::delivery(one).1 == Status::Fail,
+            words::delivery(&one).1 == Status::Fail,
             one == D::Refused,
             "{one:?}"
         );
@@ -4430,7 +4429,7 @@ fn connect_by_is_said_while_a_player_is_away_and_its_plays_are_sent() {
 fn a_connections_problem_says_what_to_do_for_each_reason() {
     let mut said = std::collections::HashSet::new();
     for kind in [DeviceKind::Portable, DeviceKind::Folder] {
-        let (what, then) = words::problem(DeviceProblemReason::RootUnbound, kind);
+        let (what, then) = words::problem(&DeviceProblemReason::RootUnbound, kind);
         assert!(what.ends_with('.') && then.ends_with('.'));
         said.insert(what);
     }
@@ -4485,6 +4484,58 @@ fn what_is_known_of_a_device_is_listed_behind_its_name_by_what_it_is() {
             .iter()
             .all(|(what, _)| *what != "Folder")
     );
+}
+
+#[test]
+fn unknown_family_claims_no_folder_layout() {
+    let mut device = player(1, "Player");
+    device.device.family = ritornel_contract::DeviceFamily::parse("cassette");
+    assert_eq!(words::layout(&device.device.family, "Music"), None);
+    let said = words::about(&device, None);
+    assert!(said.iter().all(|(what, _)| *what != "Layout"), "{said:?}");
+}
+
+#[test]
+fn unknown_speed_and_mode_are_left_out_of_the_connection() {
+    let mut device = player(1, "Player");
+    device.device.connection.speed = Some(ritornel_contract::DeviceSpeed::parse("usb_9"));
+    device.device.connection.mode = Some(ritornel_contract::DeviceMode::parse("warp"));
+    let said = words::about(&device, None);
+    assert!(
+        said.iter().all(|(what, _)| *what != "Connection"),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn unknown_device_words_are_said_generically() {
+    use ritornel_contract::{
+        DeviceAttentionCode as Code, DeviceDelivery, DeviceKind, DeviceNotSent,
+        DeviceProblemReason, SyncActionReason, SyncStepName,
+    };
+    let asleep = DeviceProblemReason::parse("asleep");
+    let said = ("Something keeps it from being reached.", "");
+    assert_eq!(words::problem(&asleep, DeviceKind::Portable), said);
+    let hot = Code::parse("too_hot");
+    assert_eq!(words::attention(&hot).1, "");
+    // Nothing to do, said all the same since when.
+    assert_eq!(
+        words::since(words::attention(&hot).1, "3 May"),
+        "Since 3 May."
+    );
+    assert_eq!(
+        words::since("Plug it in.", "3 May"),
+        "Plug it in. Since 3 May."
+    );
+    let code = SyncActionErrorCode::parse("too_hot");
+    assert_eq!(words::error(&code), "It wasn’t done.");
+    assert_eq!(words::reason(&SyncActionReason::parse("lyrics")), None);
+    assert_eq!(words::note(&DeviceProbeNote::parse("dusty")), None);
+    let defrag = SyncStepName::parse("defrag");
+    assert_eq!(words::step_words(Some(&defrag), false), "Syncing");
+    let why = DeviceNotSent::parse("private");
+    let delivery = DeviceDelivery::NotSent { why };
+    assert_eq!(words::delivery(&delivery).0, "History only");
 }
 
 struct Box_(Status);
@@ -5706,14 +5757,14 @@ fn a_zune_s_words_tiles_retags_and_counter_play_windows_are_said_cleanly() {
         "player.zune"
     );
     assert_eq!(
-        words::layout(ritornel_contract::DeviceFamily::Zune, ""),
-        "Managed by the device"
+        words::layout(&ritornel_contract::DeviceFamily::Zune, "").as_deref(),
+        Some("Managed by the device")
     );
     assert_eq!(words::cover(Some(300), false), "300 px");
     assert_eq!(words::cover(Some(300), true), "Embedded, 300 px");
     assert_eq!(words::cover(None, false), "None");
     assert_eq!(
-        words::error(SyncActionErrorCode::ReadFailed),
+        words::error(&SyncActionErrorCode::ReadFailed),
         "Its play count couldn’t be read, so it was left as it was."
     );
     let about = words::about(&device, Some("Hub"));
@@ -5846,10 +5897,6 @@ fn a_zune_s_words_tiles_retags_and_counter_play_windows_are_said_cleanly() {
     assert_eq!(
         words::state(&blocked.device, &clock()).words,
         "Needs a USB driver"
-    );
-    assert_eq!(
-        words::attention_id(DeviceAttentionCode::UnsupportedDriver),
-        "unsupported_driver"
     );
     assert_eq!(
         words::attention_status(DeviceAttentionLevel::NeedsYou),

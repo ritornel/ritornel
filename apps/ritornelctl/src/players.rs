@@ -44,11 +44,12 @@ fn render(list: &PlayersList) -> String {
         .iter()
         .zip(&list.players)
         .map(|(name, player)| {
-            let kind = match player.kind {
+            let kind = server::safe_text(match &player.kind {
                 PlayerKind::Server if player.is_local => "this server",
                 PlayerKind::Server => "server",
                 PlayerKind::External => "external",
-            };
+                PlayerKind::Unrecognized(word) => word,
+            });
             format!("{name:<width$}  {kind:<11}  {}\n", doing(player))
         })
         .collect()
@@ -150,6 +151,24 @@ mod tests {
 
     fn external() -> PlayerInfo {
         player("Living Room", PlayerKind::External)
+    }
+
+    #[test]
+    fn unknown_kind_is_shown_escaped_and_never_in_use() {
+        let radio = PlayerInfo {
+            external_source: Some("FM".to_owned()),
+            ..player("Radio", PlayerKind::parse("ra\u{1b}dio"))
+        };
+        assert_eq!(in_use_by(&radio), None);
+        let list = PlayersList {
+            players: vec![radio],
+        };
+        let said = render(&list);
+        assert!(said.starts_with("Radio  ra\\u{1b}dio"), "{said}");
+        let mut out = Vec::new();
+        server::write_output(true, &mut out, &list, render).unwrap();
+        let kept: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(kept["players"][0]["kind"], "ra\u{1b}dio");
     }
 
     #[test]

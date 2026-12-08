@@ -3429,12 +3429,33 @@ public struct AnswerList: Codable, Hashable, Sendable {
     }
 }
 
-public enum AnswerVerb: String, Codable, Hashable, Sendable {
-    case confirm = "confirm"
-    case decline = "decline"
-    case stopAsking = "stop_asking"
-    case keepApart = "keep_apart"
-    case undo = "undo"
+public enum AnswerVerb: RawRepresentable, Codable, Hashable, Sendable {
+    case confirm
+    case decline
+    case stopAsking
+    case keepApart
+    case undo
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "confirm": self = .confirm
+        case "decline": self = .decline
+        case "stop_asking": self = .stopAsking
+        case "keep_apart": self = .keepApart
+        case "undo": self = .undo
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .confirm: return "confirm"
+        case .decline: return "decline"
+        case .stopAsking: return "stop_asking"
+        case .keepApart: return "keep_apart"
+        case .undo: return "undo"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct AnswerWritten: Codable, Hashable, Sendable {
@@ -3586,12 +3607,33 @@ public struct AutoRun: Codable, Hashable, Sendable {
     }
 }
 
-public enum AutoTrigger: String, Codable, Hashable, Sendable {
-    case change = "change"
-    case lost = "lost"
-    case returned = "returned"
-    case start = "start"
-    case timer = "timer"
+public enum AutoTrigger: RawRepresentable, Codable, Hashable, Sendable {
+    case change
+    case lost
+    case returned
+    case start
+    case timer
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "change": self = .change
+        case "lost": self = .lost
+        case "returned": self = .returned
+        case "start": self = .start
+        case "timer": self = .timer
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .change: return "change"
+        case .lost: return "lost"
+        case .returned: return "returned"
+        case .start: return "start"
+        case .timer: return "timer"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct BackedUp: Codable, Hashable, Sendable {
@@ -3633,9 +3675,24 @@ public struct BackupMade: Codable, Hashable, Sendable {
     }
 }
 
-public enum BackupReason: String, Codable, Hashable, Sendable {
-    case onDemand = "on_demand"
-    case beforeMigration = "before_migration"
+public enum BackupReason: RawRepresentable, Codable, Hashable, Sendable {
+    case onDemand
+    case beforeMigration
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "on_demand": self = .onDemand
+        case "before_migration": self = .beforeMigration
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .onDemand: return "on_demand"
+        case .beforeMigration: return "before_migration"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct BackupStatus: Codable, Hashable, Sendable {
@@ -3818,26 +3875,75 @@ public struct DeviceAttention: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceAttentionCode: String, Codable, Hashable, Sendable {
-    case doesNotFit = "does_not_fit"
-    case conflict = "conflict"
-    case manyChanges = "many_changes"
-    case pathsBlocked = "paths_blocked"
-    case recordBehind = "record_behind"
-    case storageChanged = "storage_changed"
-    case anotherDevices = "another_devices"
-    case askToSync = "ask_to_sync"
-    case connect = "connect"
-    case rootUnbound = "root_unbound"
-    case unsupportedDriver = "unsupported_driver"
-    case replayGainUnread = "replay_gain_unread"
-    case logTooLong = "log_too_long"
-    case syncFailed = "sync_failed"
-    case syncFailedInPart = "sync_failed_in_part"
-    case syncCutOff = "sync_cut_off"
-    case readFailed = "read_failed"
-    case badRule = "bad_rule"
-    case loggingOff = "logging_off"
+public enum DeviceAttentionCode: RawRepresentable, Codable, Hashable, Sendable {
+    case doesNotFit
+    case conflict
+    case manyChanges
+    case pathsBlocked
+    case recordBehind
+    case storageChanged
+    case anotherDevices
+    case askToSync
+    case connect
+    case rootUnbound
+    case unsupportedDriver
+    case replayGainUnread
+    case logTooLong
+    case syncFailed
+    case syncFailedInPart
+    case syncCutOff
+    case readFailed
+    case badRule
+    case loggingOff
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "does_not_fit": self = .doesNotFit
+        case "conflict": self = .conflict
+        case "many_changes": self = .manyChanges
+        case "paths_blocked": self = .pathsBlocked
+        case "record_behind": self = .recordBehind
+        case "storage_changed": self = .storageChanged
+        case "another_devices": self = .anotherDevices
+        case "ask_to_sync": self = .askToSync
+        case "connect": self = .connect
+        case "root_unbound": self = .rootUnbound
+        case "unsupported_driver": self = .unsupportedDriver
+        case "replay_gain_unread": self = .replayGainUnread
+        case "log_too_long": self = .logTooLong
+        case "sync_failed": self = .syncFailed
+        case "sync_failed_in_part": self = .syncFailedInPart
+        case "sync_cut_off": self = .syncCutOff
+        case "read_failed": self = .readFailed
+        case "bad_rule": self = .badRule
+        case "logging_off": self = .loggingOff
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .doesNotFit: return "does_not_fit"
+        case .conflict: return "conflict"
+        case .manyChanges: return "many_changes"
+        case .pathsBlocked: return "paths_blocked"
+        case .recordBehind: return "record_behind"
+        case .storageChanged: return "storage_changed"
+        case .anotherDevices: return "another_devices"
+        case .askToSync: return "ask_to_sync"
+        case .connect: return "connect"
+        case .rootUnbound: return "root_unbound"
+        case .unsupportedDriver: return "unsupported_driver"
+        case .replayGainUnread: return "replay_gain_unread"
+        case .logTooLong: return "log_too_long"
+        case .syncFailed: return "sync_failed"
+        case .syncFailedInPart: return "sync_failed_in_part"
+        case .syncCutOff: return "sync_cut_off"
+        case .readFailed: return "read_failed"
+        case .badRule: return "bad_rule"
+        case .loggingOff: return "logging_off"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public enum DeviceAttentionLevel: String, Codable, Hashable, Sendable {
@@ -3892,13 +3998,36 @@ public struct DeviceCapabilities: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceChange: String, Codable, Hashable, Sendable {
-    case state = "state"
-    case settings = "settings"
-    case plan = "plan"
-    case actions = "actions"
-    case music = "music"
-    case plays = "plays"
+public enum DeviceChange: RawRepresentable, Codable, Hashable, Sendable {
+    case state
+    case settings
+    case plan
+    case actions
+    case music
+    case plays
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "state": self = .state
+        case "settings": self = .settings
+        case "plan": self = .plan
+        case "actions": self = .actions
+        case "music": self = .music
+        case "plays": self = .plays
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .state: return "state"
+        case .settings: return "settings"
+        case .plan: return "plan"
+        case .actions: return "actions"
+        case .music: return "music"
+        case .plays: return "plays"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct DeviceClock: Codable, Hashable, Sendable {
@@ -4136,10 +4265,27 @@ public struct DeviceFacts: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceFamily: String, Codable, Hashable, Sendable {
-    case folder = "folder"
-    case rockbox = "rockbox"
-    case zune = "zune"
+public enum DeviceFamily: RawRepresentable, Codable, Hashable, Sendable {
+    case folder
+    case rockbox
+    case zune
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "folder": self = .folder
+        case "rockbox": self = .rockbox
+        case "zune": self = .zune
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .folder: return "folder"
+        case .rockbox: return "rockbox"
+        case .zune: return "zune"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct DeviceFigures: Codable, Hashable, Sendable {
@@ -4262,10 +4408,27 @@ public enum DeviceLogging: String, Codable, Hashable, Sendable {
     case unknown = "unknown"
 }
 
-public enum DeviceMode: String, Codable, Hashable, Sendable {
-    case rockboxUsb = "rockbox_usb"
-    case diskMode = "disk_mode"
-    case mtpz = "mtpz"
+public enum DeviceMode: RawRepresentable, Codable, Hashable, Sendable {
+    case rockboxUsb
+    case diskMode
+    case mtpz
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "rockbox_usb": self = .rockboxUsb
+        case "disk_mode": self = .diskMode
+        case "mtpz": self = .mtpz
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .rockboxUsb: return "rockbox_usb"
+        case .diskMode: return "disk_mode"
+        case .mtpz: return "mtpz"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct DeviceMusic: Codable, Hashable, Sendable {
@@ -4405,12 +4568,33 @@ public struct DeviceMusicTrackRow: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceNotSent: String, Codable, Hashable, Sendable {
-    case tooOld = "too_old"
-    case undated = "undated"
-    case clockWrong = "clock_wrong"
-    case scrobblingOff = "scrobbling_off"
-    case unmatched = "unmatched"
+public enum DeviceNotSent: RawRepresentable, Codable, Hashable, Sendable {
+    case tooOld
+    case undated
+    case clockWrong
+    case scrobblingOff
+    case unmatched
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "too_old": self = .tooOld
+        case "undated": self = .undated
+        case "clock_wrong": self = .clockWrong
+        case "scrobbling_off": self = .scrobblingOff
+        case "unmatched": self = .unmatched
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .tooOld: return "too_old"
+        case .undated: return "undated"
+        case .clockWrong: return "clock_wrong"
+        case .scrobblingOff: return "scrobbling_off"
+        case .unmatched: return "unmatched"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public enum DeviceOutcome: String, Codable, Hashable, Sendable {
@@ -4491,9 +4675,24 @@ public struct DeviceProbe: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceProbeNote: String, Codable, Hashable, Sendable {
-    case databaseManual = "database_manual"
-    case sidecarsPresent = "sidecars_present"
+public enum DeviceProbeNote: RawRepresentable, Codable, Hashable, Sendable {
+    case databaseManual
+    case sidecarsPresent
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "database_manual": self = .databaseManual
+        case "sidecars_present": self = .sidecarsPresent
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .databaseManual: return "database_manual"
+        case .sidecarsPresent: return "sidecars_present"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct DeviceProblem: Codable, Hashable, Sendable {
@@ -4503,9 +4702,24 @@ public struct DeviceProblem: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceProblemReason: String, Codable, Hashable, Sendable {
-    case rootUnbound = "root_unbound"
-    case unsupportedDriver = "unsupported_driver"
+public enum DeviceProblemReason: RawRepresentable, Codable, Hashable, Sendable {
+    case rootUnbound
+    case unsupportedDriver
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "root_unbound": self = .rootUnbound
+        case "unsupported_driver": self = .unsupportedDriver
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .rootUnbound: return "root_unbound"
+        case .unsupportedDriver: return "unsupported_driver"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct DeviceReplaceCounts: Codable, Hashable, Sendable {
@@ -4678,10 +4892,27 @@ public struct DeviceSpace: Codable, Hashable, Sendable {
     }
 }
 
-public enum DeviceSpeed: String, Codable, Hashable, Sendable {
-    case full = "full"
-    case high = "high"
-    case `super` = "super"
+public enum DeviceSpeed: RawRepresentable, Codable, Hashable, Sendable {
+    case full
+    case high
+    case `super`
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "full": self = .full
+        case "high": self = .high
+        case "super": self = .`super`
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .full: return "full"
+        case .high: return "high"
+        case .`super`: return "super"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct DeviceStart: Codable, Hashable, Sendable {
@@ -5335,14 +5566,39 @@ public struct Fact: Codable, Hashable, Sendable {
     }
 }
 
-public enum FactKind: String, Codable, Hashable, Sendable {
-    case recordingPlays = "recording_plays"
-    case firstHeard = "first_heard"
-    case itsYear = "its_year"
-    case timeOfDay = "time_of_day"
-    case onThisDay = "on_this_day"
-    case playedMost = "played_most"
-    case notSince = "not_since"
+public enum FactKind: RawRepresentable, Codable, Hashable, Sendable {
+    case recordingPlays
+    case firstHeard
+    case itsYear
+    case timeOfDay
+    case onThisDay
+    case playedMost
+    case notSince
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "recording_plays": self = .recordingPlays
+        case "first_heard": self = .firstHeard
+        case "its_year": self = .itsYear
+        case "time_of_day": self = .timeOfDay
+        case "on_this_day": self = .onThisDay
+        case "played_most": self = .playedMost
+        case "not_since": self = .notSince
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .recordingPlays: return "recording_plays"
+        case .firstHeard: return "first_heard"
+        case .itsYear: return "its_year"
+        case .timeOfDay: return "time_of_day"
+        case .onThisDay: return "on_this_day"
+        case .playedMost: return "played_most"
+        case .notSince: return "not_since"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct FileValue: Codable, Hashable, Sendable {
@@ -5439,25 +5695,54 @@ public struct HealthProblem: Codable, Hashable, Sendable {
     public var count: Int64
     public var detail: String?
     public var dismissable: Bool
+    public var failed: Bool
     public var kind: HealthProblemKind
-    public init(beganAtMs: Int64, count: Int64, detail: String? = nil, dismissable: Bool, kind: HealthProblemKind) {
+    public init(beganAtMs: Int64, count: Int64, detail: String? = nil, dismissable: Bool, failed: Bool, kind: HealthProblemKind) {
         self.beganAtMs = beganAtMs
         self.count = count
         self.detail = detail
         self.dismissable = dismissable
+        self.failed = failed
         self.kind = kind
     }
 }
 
-public enum HealthProblemKind: String, Codable, Hashable, Sendable {
-    case captureUnsaved = "capture_unsaved"
-    case capturesUndelivered = "captures_undelivered"
-    case scrobblesUnknown = "scrobbles_unknown"
-    case scrobblesWithdrawn = "scrobbles_withdrawn"
-    case scrobblesRefused = "scrobbles_refused"
-    case signInNeeded = "sign_in_needed"
-    case importFailed = "import_failed"
-    case unreadable = "unreadable"
+public enum HealthProblemKind: RawRepresentable, Codable, Hashable, Sendable {
+    case captureUnsaved
+    case capturesUndelivered
+    case scrobblesUnknown
+    case scrobblesWithdrawn
+    case scrobblesRefused
+    case signInNeeded
+    case importFailed
+    case unreadable
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "capture_unsaved": self = .captureUnsaved
+        case "captures_undelivered": self = .capturesUndelivered
+        case "scrobbles_unknown": self = .scrobblesUnknown
+        case "scrobbles_withdrawn": self = .scrobblesWithdrawn
+        case "scrobbles_refused": self = .scrobblesRefused
+        case "sign_in_needed": self = .signInNeeded
+        case "import_failed": self = .importFailed
+        case "unreadable": self = .unreadable
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .captureUnsaved: return "capture_unsaved"
+        case .capturesUndelivered: return "captures_undelivered"
+        case .scrobblesUnknown: return "scrobbles_unknown"
+        case .scrobblesWithdrawn: return "scrobbles_withdrawn"
+        case .scrobblesRefused: return "scrobbles_refused"
+        case .signInNeeded: return "sign_in_needed"
+        case .importFailed: return "import_failed"
+        case .unreadable: return "unreadable"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct HealthReport: Codable, Hashable, Sendable {
@@ -5718,8 +6003,21 @@ public struct ImagesImported: Codable, Hashable, Sendable {
     }
 }
 
-public enum ImportProblem: String, Codable, Hashable, Sendable {
-    case noTimeZone = "no_time_zone"
+public enum ImportProblem: RawRepresentable, Codable, Hashable, Sendable {
+    case noTimeZone
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "no_time_zone": self = .noTimeZone
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .noTimeZone: return "no_time_zone"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct ImportReport: Codable, Hashable, Sendable {
@@ -6164,19 +6462,59 @@ public struct LastfmSyncStarted: Codable, Hashable, Sendable {
     }
 }
 
-public enum LayoutMethod: String, Codable, Hashable, Sendable {
-    case log = "log"
-    case cue = "cue"
-    case renamedCue = "renamed_cue"
-    case accuraterip = "accuraterip"
-    case cddb = "cddb"
+public enum LayoutMethod: RawRepresentable, Codable, Hashable, Sendable {
+    case log
+    case cue
+    case renamedCue
+    case accuraterip
+    case cddb
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "log": self = .log
+        case "cue": self = .cue
+        case "renamed_cue": self = .renamedCue
+        case "accuraterip": self = .accuraterip
+        case "cddb": self = .cddb
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .log: return "log"
+        case .cue: return "cue"
+        case .renamedCue: return "renamed_cue"
+        case .accuraterip: return "accuraterip"
+        case .cddb: return "cddb"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
-public enum LibraryChange: String, Codable, Hashable, Sendable {
-    case membership = "membership"
-    case metadata = "metadata"
-    case stats = "stats"
-    case ratings = "ratings"
+public enum LibraryChange: RawRepresentable, Codable, Hashable, Sendable {
+    case membership
+    case metadata
+    case stats
+    case ratings
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "membership": self = .membership
+        case "metadata": self = .metadata
+        case "stats": self = .stats
+        case "ratings": self = .ratings
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .membership: return "membership"
+        case .metadata: return "metadata"
+        case .stats: return "stats"
+        case .ratings: return "ratings"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct LibraryCreated: Codable, Hashable, Sendable {
@@ -6414,9 +6752,24 @@ public struct ListSupport: Codable, Hashable, Sendable {
     }
 }
 
-public enum ListenNetwork: String, Codable, Hashable, Sendable {
-    case loopback = "loopback"
-    case `private` = "private"
+public enum ListenNetwork: RawRepresentable, Codable, Hashable, Sendable {
+    case loopback
+    case `private`
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "loopback": self = .loopback
+        case "private": self = .`private`
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .loopback: return "loopback"
+        case .`private`: return "private"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct ListenOn: Codable, Hashable, Sendable {
@@ -6613,11 +6966,30 @@ public struct Play: Codable, Hashable, Sendable {
     }
 }
 
-public enum PlayOutcome: String, Codable, Hashable, Sendable {
-    case listened = "listened"
-    case skipped = "skipped"
-    case partial = "partial"
-    case unknown = "unknown"
+public enum PlayOutcome: RawRepresentable, Codable, Hashable, Sendable {
+    case listened
+    case skipped
+    case partial
+    case unknown
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "listened": self = .listened
+        case "skipped": self = .skipped
+        case "partial": self = .partial
+        case "unknown": self = .unknown
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .listened: return "listened"
+        case .skipped: return "skipped"
+        case .partial: return "partial"
+        case .unknown: return "unknown"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct PlaybackChanged: Codable, Hashable, Sendable {
@@ -6708,9 +7080,24 @@ public struct PlayerInfo: Codable, Hashable, Sendable {
     }
 }
 
-public enum PlayerKind: String, Codable, Hashable, Sendable {
-    case server = "server"
-    case external = "external"
+public enum PlayerKind: RawRepresentable, Codable, Hashable, Sendable {
+    case server
+    case external
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "server": self = .server
+        case "external": self = .external
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .server: return "server"
+        case .external: return "external"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct PlayersList: Codable, Hashable, Sendable {
@@ -7319,12 +7706,33 @@ public struct Setting_of_uint64: Codable, Hashable, Sendable {
     }
 }
 
-public enum Shelf: String, Codable, Hashable, Sendable {
-    case albums = "albums"
-    case singles = "singles"
-    case live = "live"
-    case collections = "collections"
-    case appearsOn = "appears_on"
+public enum Shelf: RawRepresentable, Codable, Hashable, Sendable {
+    case albums
+    case singles
+    case live
+    case collections
+    case appearsOn
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "albums": self = .albums
+        case "singles": self = .singles
+        case "live": self = .live
+        case "collections": self = .collections
+        case "appears_on": self = .appearsOn
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .albums: return "albums"
+        case .singles: return "singles"
+        case .live: return "live"
+        case .collections: return "collections"
+        case .appearsOn: return "appears_on"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct SignInFinished: Codable, Hashable, Sendable {
@@ -7438,10 +7846,27 @@ public struct StreamLayer: Codable, Hashable, Sendable {
     }
 }
 
-public enum StreamTier: String, Codable, Hashable, Sendable {
-    case start = "start"
-    case during = "during"
-    case renamed = "renamed"
+public enum StreamTier: RawRepresentable, Codable, Hashable, Sendable {
+    case start
+    case during
+    case renamed
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "start": self = .start
+        case "during": self = .during
+        case "renamed": self = .renamed
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .start: return "start"
+        case .during: return "during"
+        case .renamed: return "renamed"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct Subscriptions: Codable, Hashable, Sendable {
@@ -7464,41 +7889,125 @@ public struct SyncActionError: Codable, Hashable, Sendable {
     }
 }
 
-public enum SyncActionErrorCode: String, Codable, Hashable, Sendable {
-    case undecided = "undecided"
-    case blocked = "blocked"
-    case skipRetags = "skip_retags"
-    case noSpace = "no_space"
-    case pathTaken = "path_taken"
-    case changedOnDevice = "changed_on_device"
-    case masterGone = "master_gone"
-    case masterUnavailable = "master_unavailable"
-    case noEncoder = "no_encoder"
-    case coverUnavailable = "cover_unavailable"
-    case prepareFailed = "prepare_failed"
-    case readFailed = "read_failed"
-    case writeFailed = "write_failed"
-    case digestMismatch = "digest_mismatch"
-    case stopped = "stopped"
-    case cutOff = "cut_off"
-    case notAuthorized = "not_authorized"
-    case noTrack = "no_track"
-    case epochEnded = "epoch_ended"
+public enum SyncActionErrorCode: RawRepresentable, Codable, Hashable, Sendable {
+    case undecided
+    case blocked
+    case skipRetags
+    case noSpace
+    case pathTaken
+    case changedOnDevice
+    case masterGone
+    case masterUnavailable
+    case noEncoder
+    case coverUnavailable
+    case prepareFailed
+    case readFailed
+    case writeFailed
+    case digestMismatch
+    case stopped
+    case cutOff
+    case notAuthorized
+    case noTrack
+    case epochEnded
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "undecided": self = .undecided
+        case "blocked": self = .blocked
+        case "skip_retags": self = .skipRetags
+        case "no_space": self = .noSpace
+        case "path_taken": self = .pathTaken
+        case "changed_on_device": self = .changedOnDevice
+        case "master_gone": self = .masterGone
+        case "master_unavailable": self = .masterUnavailable
+        case "no_encoder": self = .noEncoder
+        case "cover_unavailable": self = .coverUnavailable
+        case "prepare_failed": self = .prepareFailed
+        case "read_failed": self = .readFailed
+        case "write_failed": self = .writeFailed
+        case "digest_mismatch": self = .digestMismatch
+        case "stopped": self = .stopped
+        case "cut_off": self = .cutOff
+        case "not_authorized": self = .notAuthorized
+        case "no_track": self = .noTrack
+        case "epoch_ended": self = .epochEnded
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .undecided: return "undecided"
+        case .blocked: return "blocked"
+        case .skipRetags: return "skip_retags"
+        case .noSpace: return "no_space"
+        case .pathTaken: return "path_taken"
+        case .changedOnDevice: return "changed_on_device"
+        case .masterGone: return "master_gone"
+        case .masterUnavailable: return "master_unavailable"
+        case .noEncoder: return "no_encoder"
+        case .coverUnavailable: return "cover_unavailable"
+        case .prepareFailed: return "prepare_failed"
+        case .readFailed: return "read_failed"
+        case .writeFailed: return "write_failed"
+        case .digestMismatch: return "digest_mismatch"
+        case .stopped: return "stopped"
+        case .cutOff: return "cut_off"
+        case .notAuthorized: return "not_authorized"
+        case .noTrack: return "no_track"
+        case .epochEnded: return "epoch_ended"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
-public enum SyncActionReason: String, Codable, Hashable, Sendable {
-    case rule = "rule"
-    case tags = "tags"
-    case cover = "cover"
-    case audio = "audio"
-    case format = "format"
-    case notWanted = "not_wanted"
-    case changedOnDevice = "changed_on_device"
-    case masterGone = "master_gone"
-    case pathTaken = "path_taken"
-    case noMaster = "no_master"
-    case noFormat = "no_format"
-    case masterUnavailable = "master_unavailable"
+public enum SyncActionReason: RawRepresentable, Codable, Hashable, Sendable {
+    case rule
+    case tags
+    case cover
+    case audio
+    case format
+    case notWanted
+    case changedOnDevice
+    case masterGone
+    case pathTaken
+    case noMaster
+    case noFormat
+    case masterUnavailable
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "rule": self = .rule
+        case "tags": self = .tags
+        case "cover": self = .cover
+        case "audio": self = .audio
+        case "format": self = .format
+        case "not_wanted": self = .notWanted
+        case "changed_on_device": self = .changedOnDevice
+        case "master_gone": self = .masterGone
+        case "path_taken": self = .pathTaken
+        case "no_master": self = .noMaster
+        case "no_format": self = .noFormat
+        case "master_unavailable": self = .masterUnavailable
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .rule: return "rule"
+        case .tags: return "tags"
+        case .cover: return "cover"
+        case .audio: return "audio"
+        case .format: return "format"
+        case .notWanted: return "not_wanted"
+        case .changedOnDevice: return "changed_on_device"
+        case .masterGone: return "master_gone"
+        case .pathTaken: return "path_taken"
+        case .noMaster: return "no_master"
+        case .noFormat: return "no_format"
+        case .masterUnavailable: return "master_unavailable"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct SyncActions: Codable, Hashable, Sendable {
@@ -7606,21 +8115,60 @@ public struct SyncRunError: Codable, Hashable, Sendable {
     }
 }
 
-public enum SyncRunErrorCode: String, Codable, Hashable, Sendable {
-    case cutOff = "cut_off"
-    case planStale = "plan_stale"
-    case logTooLong = "log_too_long"
-    case beginAgain = "begin_again"
-    case doesNotFit = "does_not_fit"
-    case badRule = "bad_rule"
-    case replayGainUnread = "replay_gain_unread"
-    case neverRead = "never_read"
-    case forgotten = "forgotten"
-    case readFailed = "read_failed"
-    case device = "device"
-    case notAuthorized = "not_authorized"
-    case writeFailed = "write_failed"
-    case engine = "engine"
+public enum SyncRunErrorCode: RawRepresentable, Codable, Hashable, Sendable {
+    case cutOff
+    case planStale
+    case logTooLong
+    case beginAgain
+    case doesNotFit
+    case badRule
+    case replayGainUnread
+    case neverRead
+    case forgotten
+    case readFailed
+    case device
+    case notAuthorized
+    case writeFailed
+    case engine
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "cut_off": self = .cutOff
+        case "plan_stale": self = .planStale
+        case "log_too_long": self = .logTooLong
+        case "begin_again": self = .beginAgain
+        case "does_not_fit": self = .doesNotFit
+        case "bad_rule": self = .badRule
+        case "replay_gain_unread": self = .replayGainUnread
+        case "never_read": self = .neverRead
+        case "forgotten": self = .forgotten
+        case "read_failed": self = .readFailed
+        case "device": self = .device
+        case "not_authorized": self = .notAuthorized
+        case "write_failed": self = .writeFailed
+        case "engine": self = .engine
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .cutOff: return "cut_off"
+        case .planStale: return "plan_stale"
+        case .logTooLong: return "log_too_long"
+        case .beginAgain: return "begin_again"
+        case .doesNotFit: return "does_not_fit"
+        case .badRule: return "bad_rule"
+        case .replayGainUnread: return "replay_gain_unread"
+        case .neverRead: return "never_read"
+        case .forgotten: return "forgotten"
+        case .readFailed: return "read_failed"
+        case .device: return "device"
+        case .notAuthorized: return "not_authorized"
+        case .writeFailed: return "write_failed"
+        case .engine: return "engine"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public enum SyncRunState: String, Codable, Hashable, Sendable {
@@ -7638,12 +8186,33 @@ public struct SyncStep: Codable, Hashable, Sendable {
     }
 }
 
-public enum SyncStepName: String, Codable, Hashable, Sendable {
-    case read = "read"
-    case plan = "plan"
-    case beginAgain = "begin_again"
-    case `copy` = "copy"
-    case finish = "finish"
+public enum SyncStepName: RawRepresentable, Codable, Hashable, Sendable {
+    case read
+    case plan
+    case beginAgain
+    case `copy`
+    case finish
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "read": self = .read
+        case "plan": self = .plan
+        case "begin_again": self = .beginAgain
+        case "copy": self = .`copy`
+        case "finish": self = .finish
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .read: return "read"
+        case .plan: return "plan"
+        case .beginAgain: return "begin_again"
+        case .`copy`: return "copy"
+        case .finish: return "finish"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public enum SyncStepState: String, Codable, Hashable, Sendable {
@@ -7880,10 +8449,27 @@ public struct TrackRow: Codable, Hashable, Sendable {
     }
 }
 
-public enum TranscodeBlocked: String, Codable, Hashable, Sendable {
-    case noSource = "no_source"
-    case noFormat = "no_format"
-    case noEncoder = "no_encoder"
+public enum TranscodeBlocked: RawRepresentable, Codable, Hashable, Sendable {
+    case noSource
+    case noFormat
+    case noEncoder
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "no_source": self = .noSource
+        case "no_format": self = .noFormat
+        case "no_encoder": self = .noEncoder
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .noSource: return "no_source"
+        case .noFormat: return "no_format"
+        case .noEncoder: return "no_encoder"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public enum TranscodeItem: Codable, Hashable, Sendable {
@@ -7992,10 +8578,27 @@ public struct Versions: Codable, Hashable, Sendable {
     }
 }
 
-public enum WatchState: String, Codable, Hashable, Sendable {
-    case watching = "watching"
-    case polling = "polling"
-    case offline = "offline"
+public enum WatchState: RawRepresentable, Codable, Hashable, Sendable {
+    case watching
+    case polling
+    case offline
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "watching": self = .watching
+        case "polling": self = .polling
+        case "offline": self = .offline
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .watching: return "watching"
+        case .polling: return "polling"
+        case .offline: return "offline"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct WatchStatus: Codable, Hashable, Sendable {
@@ -8028,9 +8631,24 @@ public struct WatchedFolder: Codable, Hashable, Sendable {
     }
 }
 
-public enum WatchedKind: String, Codable, Hashable, Sendable {
-    case music = "music"
-    case images = "images"
+public enum WatchedKind: RawRepresentable, Codable, Hashable, Sendable {
+    case music
+    case images
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "music": self = .music
+        case "images": self = .images
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .music: return "music"
+        case .images: return "images"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct WatchingSet: Codable, Hashable, Sendable {

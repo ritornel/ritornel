@@ -134,7 +134,7 @@ pub(crate) fn track_row(row: &PlanRow, show_paths: bool) -> DeviceTrackRow {
         sync_action_id: row.id.into(),
         parent_key: None,
         kind: row.kind,
-        reason: row.reason,
+        reason: row.reason.clone(),
         sync_rule_id: row.rule.map(Into::into),
         title: row.detail.title.clone(),
         artist: row
@@ -154,7 +154,7 @@ pub(crate) fn track_row(row: &PlanRow, show_paths: bool) -> DeviceTrackRow {
             0
         },
         error: row.error.as_ref().map(|(code, said)| SyncActionError {
-            code: *code,
+            code: code.clone(),
             detail: said.clone().filter(|_| show_paths).unwrap_or_default(),
         }),
         conflict: row.detail.conflict.as_ref().map(|conflict| DeviceConflict {
@@ -282,7 +282,7 @@ fn groups(
                 group_key: group_id,
                 parent_key: None,
                 kind: same_kind.then_some(first.kind),
-                reason: same_reason.then_some(first.reason),
+                reason: same_reason.then(|| first.reason.clone()),
                 title,
                 artist,
                 image_id: art_id.map(Into::into),
@@ -357,7 +357,7 @@ impl LiveOverlay {
             };
             if let Some((code, said)) = &done.error {
                 shown.error = Some(SyncActionError {
-                    code: *code,
+                    code: code.clone(),
                     detail: said.clone().filter(|_| show_paths).unwrap_or_default(),
                 });
             }
@@ -456,7 +456,7 @@ fn summarize_pending(actions: &[&PlanRow]) -> Option<DevicePendingChange> {
     }
     Some(DevicePendingChange {
         kind: same_kind.then_some(first.kind),
-        reason: same_reason.then_some(first.reason),
+        reason: same_reason.then(|| first.reason.clone()),
         tracks,
     })
 }
@@ -615,7 +615,7 @@ impl Now {
             read_state: read.map(|r| r.state),
             logs_read: read.map(|r| r.logs_read),
             since_ms: state.since_ms,
-            problem: state.problem,
+            problem: state.problem.clone(),
             speed: match speed {
                 Some("full") => Some(DeviceSpeed::Full),
                 Some("high") => Some(DeviceSpeed::High),
@@ -623,7 +623,7 @@ impl Now {
                 _ => None,
             },
             activity: state.activity(),
-            trouble: state.trouble,
+            trouble: state.trouble.clone(),
             run: state.run.as_ref().map(crate::devices::Live::wire),
             revision: state.revision(),
         }
@@ -740,8 +740,8 @@ impl Shown<'_> {
                         "mtpz" => Some(DeviceMode::Mtpz),
                         _ => None,
                     }),
-                speed: now.speed,
-                problem: now.problem.map(|reason| DeviceProblem { reason }),
+                speed: now.speed.clone(),
+                problem: now.problem.clone().map(|reason| DeviceProblem { reason }),
             },
             activity: now.activity,
             attention,
@@ -790,7 +790,7 @@ impl Shown<'_> {
             };
             went_wrong.extend(reason.map(|reason| item(reason, Failed, Some(last.at_ms))));
         }
-        if let Some((why, since)) = now.trouble {
+        if let Some((why, since)) = now.trouble.clone() {
             if why == Code::ReplayGainUnread {
                 neutral.push(item(why, Nothing, Some(since)));
             } else {
@@ -1103,14 +1103,14 @@ fn rule(
 /// A run that has ended, as the contract has it.
 fn ended_run(run: &SyncRunRecord, show_paths: bool) -> SyncRun {
     let error = run.error.as_ref().map(|err| SyncRunError {
-        code: err.code,
+        code: err.code.clone(),
         detail: show_paths.then(|| err.detail.clone()).flatten(),
     });
     SyncRun {
         sync_run_id: run.id.into(),
         job_id: run.job.into(),
         state: SyncRunState::Ended,
-        steps: steps(run.begin_again, run.last_step, run.outcome),
+        steps: steps(run.begin_again, run.last_step.as_ref(), run.outcome),
         outcome: run.outcome,
         error,
         actions_done: run.actions_done,

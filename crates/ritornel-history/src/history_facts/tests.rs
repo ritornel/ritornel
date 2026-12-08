@@ -31,7 +31,7 @@ fn said(fact: &Fact) -> (String, String) {
 }
 
 fn kinds(facts: &[Fact]) -> Vec<FactKind> {
-    facts.iter().map(|fact| fact.kind).collect()
+    facts.iter().map(|fact| fact.kind.clone()).collect()
 }
 
 fn of(facts: &[Fact], kind: FactKind) -> Option<(String, String)> {

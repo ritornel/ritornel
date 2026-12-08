@@ -92,8 +92,8 @@ fn changes(open: &Open, detail: &DeviceDetail) -> Tile {
     let tile = |value: String, sub: String| Tile::new(View::Changes, "Changes", value, sub);
     if let Some(run) = open.running() {
         let step = words::step(run);
-        let copying = step == Some(SyncStepName::Copy);
-        let written = copying || step == Some(SyncStepName::Finish);
+        let copying = step == Some(&SyncStepName::Copy);
+        let written = copying || step == Some(&SyncStepName::Finish);
         let (value, of) = if run.bytes_total == 0 && run.actions_total > 0 {
             (
                 if written {

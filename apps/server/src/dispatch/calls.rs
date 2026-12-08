@@ -113,6 +113,13 @@ pub(super) fn transcode_replay(
     Ok((command, started))
 }
 
+/// Whether an outcome holds only words this server knows: a job keeps no
+/// other, and reads no other back.
+pub(super) fn known_transcode(outcome: &ritornel_contract::TranscodeOutcome) -> bool {
+    use ritornel_contract::TranscodeOutcome;
+    !matches!(outcome, TranscodeOutcome::Blocked { reason } if !reason.is_known())
+}
+
 /// What came of each appearance of an encode batch that has ended, as
 /// `job.checkpoint_json` keeps it. Why one failed can name a path.
 fn transcodes(
@@ -123,13 +130,17 @@ fn transcodes(
     if job.kind != ENCODE_JOB || job.state != JobState::Succeeded {
         return Ok(Vec::new());
     }
+    let invalid = || RpcError::new(ErrorCode::Internal, "invalid transcode job result");
     let mut items: Vec<TranscodeItem> = job
         .checkpoint_json
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
-        .map_err(|_| RpcError::new(ErrorCode::Internal, "invalid transcode job result"))?
+        .map_err(|_| invalid())?
         .unwrap_or_default();
+    if !items.iter().all(|item| known_transcode(&item.outcome)) {
+        return Err(invalid());
+    }
     if !show_paths {
         for item in &mut items {
             if let TranscodeOutcome::Failed { reason } = &mut item.outcome {
@@ -749,6 +760,25 @@ mod tests {
         assert!(shown.label.is_some() && shown.error.is_some());
         let hidden = job_for(&scanning, false);
         assert_eq!((hidden.label, hidden.error), (None, None));
+    }
+
+    #[test]
+    fn transcode_outcome_with_unknown_reason_is_neither_kept_nor_read() {
+        use ritornel_contract::{TranscodeBlocked, TranscodeItem, TranscodeOutcome};
+        let blocked = |reason| TranscodeOutcome::Blocked { reason };
+        let unknown = TranscodeBlocked::parse("no_gpu");
+        assert!(known_transcode(&blocked(TranscodeBlocked::NoEncoder)));
+        assert!(!known_transcode(&blocked(unknown)));
+        let items = [TranscodeItem {
+            track_id: ritornel_contract::Id::from_bytes([2; 16]).into(),
+            outcome: blocked(TranscodeBlocked::NoEncoder),
+        }];
+        let kept = serde_json::to_string(&items).unwrap();
+        let mut done = job(ENCODE_JOB, JobState::Succeeded);
+        done.checkpoint_json = Some(kept.clone());
+        assert_eq!(transcodes(&done, true).unwrap(), items);
+        done.checkpoint_json = Some(kept.replace("no_encoder", "no_gpu"));
+        assert!(transcodes(&done, true).is_err());
     }
 
     #[test]

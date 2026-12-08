@@ -8,7 +8,7 @@ use ritornel_contract::DeviceUnmanagedFile;
 use ritornel_contract::{
     DeviceChoice, DeviceFormat, DeviceKind, DeviceLastSync, DeviceLogClock, DeviceLogging,
     DeviceOnConnect, DeviceOnLibraryChange, DeviceOutcome, DevicePurpose, DeviceSettings,
-    DeviceSetup, DeviceWhenFull, SyncActionErrorCode, SyncActionKind as Kind,
+    DeviceSetup, DeviceWhenFull, OpenEnum, SyncActionErrorCode, SyncActionKind as Kind,
     SyncActionReason as Reason, SyncRuleSpec, SyncRunError, SyncRunErrorCode, SyncStepName,
 };
 use ritornel_device::{
@@ -40,6 +40,41 @@ pub(super) fn word<T: Serialize>(value: &T) -> Result<String, Error> {
 /// A stored word, read back.
 pub(super) fn of_word<T: DeserializeOwned>(word: String) -> Result<T, Error> {
     Ok(serde_json::from_value(serde_json::Value::String(word))?)
+}
+
+/// A word of an open list, as it is stored. Only this server writes one, so
+/// one it does not know is refused, never stored.
+pub(super) fn known_word<T: OpenEnum>(value: &T) -> Result<&'static str, Error> {
+    (value.known_str()).ok_or(Error::Corrupt(
+        "a word this server does not know is not stored",
+    ))
+}
+
+/// A stored word of an open list, read back. Only this server writes one,
+/// so one it does not know is refused, never read as `Unrecognized`.
+pub(super) fn of_known_word<T: OpenEnum>(word: &str) -> Result<T, Error> {
+    let read = T::parse(word);
+    match read.known_str() {
+        Some(_) => Ok(read),
+        None => Err(Error::Corrupt(
+            "a stored word is one this server does not know",
+        )),
+    }
+}
+
+/// Refuses the stored error words of the actions `query` selects, before a
+/// write decides by them, where one is a word this server does not know.
+pub(super) fn known_action_codes(
+    connection: &Connection,
+    query: &str,
+    params: impl rusqlite::Params,
+) -> Result<(), Error> {
+    let mut statement = connection.prepare_cached(query)?;
+    let codes = statement.query_map(params, |row| row.get::<_, String>(0))?;
+    for code in codes {
+        of_known_word::<SyncActionErrorCode>(&code?)?;
+    }
+    Ok(())
 }
 
 fn unsigned(number: Option<i64>) -> Option<u64> {
@@ -484,12 +519,12 @@ fn with_outcome(
     run.error = error_code
         .map(|code| -> Result<SyncRunError, Error> {
             Ok(SyncRunError {
-                code: of_word::<SyncRunErrorCode>(code)?,
+                code: of_known_word::<SyncRunErrorCode>(&code)?,
                 detail: error_detail,
             })
         })
         .transpose()?;
-    run.last_step = last_step.map(of_word).transpose()?;
+    run.last_step = last_step.as_deref().map(of_known_word).transpose()?;
     Ok(run)
 }
 
@@ -831,13 +866,13 @@ fn close_run(
         _ => SyncActionErrorCode::CutOff,
     };
     let outcome = word(&outcome)?;
-    let error_code = error.map(|err| word(&err.code)).transpose()?;
+    let error_code = error.map(|err| known_word(&err.code)).transpose()?;
     let error_detail = error.and_then(|err| err.detail.as_deref());
-    let step = last_step.as_ref().map(word).transpose()?;
+    let step = last_step.as_ref().map(known_word).transpose()?;
     connection.execute(
         "UPDATE sync_action SET state = 'skipped', error_code = ?2, ended_at_ms = ?3, rev = ?4
          WHERE run_id = ?1 AND state = 'planned'",
-        params![run, word(&skipped_code)?, write.now_ms(), write.rev()],
+        params![run, known_word(&skipped_code)?, write.now_ms(), write.rev()],
     )?;
     connection.execute(
         "UPDATE sync_run
@@ -1481,14 +1516,14 @@ impl LibraryStore {
             for (ordinal, action) in frozen.actions.iter().enumerate() {
                 let shown = &action.row;
                 let choice = shown.detail.conflict.as_ref().and_then(|one| one.choice);
-                let left_out = action.left_out.as_ref().map(word).transpose()?;
+                let left_out = action.left_out.as_ref().map(known_word).transpose()?;
                 insert.execute(params![
                     run_row_id(run, shown.id).as_bytes(),
                     row,
                     target,
                     sql_bytes(ordinal as u64),
                     word(&shown.kind)?,
-                    word(&shown.reason)?,
+                    known_word(&shown.reason)?,
                     shown.rule.as_ref().map(Id::as_bytes),
                     action.appearance,
                     action.source.map(|(item, _)| item),
@@ -1500,7 +1535,7 @@ impl LibraryStore {
                     action.expect_old.map(|old| old.sampled.0),
                     sql_bytes(shown.bytes),
                     choice.as_ref().map(word).transpose()?,
-                    match (shown.kind, action.left_out) {
+                    match (shown.kind, &action.left_out) {
                         // It is signed again before the next plan.
                         (Kind::Conflict, _) => "conflict",
                         (_, Some(_)) => "skipped",
@@ -1625,7 +1660,7 @@ impl LibraryStore {
                             row,
                             ordinal,
                             state,
-                            word(code)?,
+                            known_word(code)?,
                             detail,
                             write.now_ms(),
                             write.rev()
@@ -1731,6 +1766,12 @@ impl LibraryStore {
                 outcome,
                 DeviceOutcome::Complete | DeviceOutcome::FailedInPart
             ) {
+                known_action_codes(
+                    connection,
+                    "SELECT DISTINCT error_code FROM sync_action
+                     WHERE device_id = ?1 AND error_code IS NOT NULL",
+                    [target],
+                )?;
                 connection.execute(
                     "DELETE FROM sync_action AS earlier
                      WHERE device_id = ?1 AND run_id <> ?2 AND state <> 'issued'
@@ -2238,7 +2279,7 @@ fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {
     for read in rows {
         let (mut one, (kind, reason, state, code, choice), detail, said) = read?;
         one.kind = of_word(kind)?;
-        one.reason = of_word(reason)?;
+        one.reason = of_known_word(&reason)?;
         one.detail = serde_json::from_str(&detail)?;
         if let Some(choice) = choice {
             let choice: DeviceChoice = of_word(choice)?;
@@ -2248,7 +2289,7 @@ fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {
         }
         one.state = Some(state);
         one.error = code
-            .map(|code| Ok::<_, Error>((of_word(code)?, said)))
+            .map(|code| Ok::<_, Error>((of_known_word(&code)?, said)))
             .transpose()?;
         found.push(one);
     }

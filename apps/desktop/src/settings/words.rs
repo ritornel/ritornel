@@ -277,16 +277,19 @@ pub(crate) fn scan_ended(job: &Job, clock: &Clock) -> String {
     }
 }
 
-/// How changes to a folder are noticed: "Watching", "Polling (no events)", "Offline".
-pub(crate) fn watch_state(folder: &WatchedFolder) -> String {
-    match folder.state {
+/// How changes to a folder are noticed: "Watching", "Polling (no events)",
+/// "Offline", or nothing when a newer hub's state comes with no words.
+pub(crate) fn watch_state(folder: &WatchedFolder) -> Option<String> {
+    Some(match &folder.state {
         WatchState::Watching => "Watching".to_owned(),
         WatchState::Offline => "Offline".to_owned(),
         WatchState::Polling => match &folder.detail {
             Some(detail) => format!("Polling ({detail})"),
             None => "Polling".to_owned(),
         },
-    }
+        // From a newer hub: what it says of it, if anything.
+        WatchState::Unrecognized(_) => folder.detail.clone().filter(|d| !d.trim().is_empty())?,
+    })
 }
 
 /// The last rescan or import a folder had on its own: "Rescanned on its own today at 1:40".
@@ -651,18 +654,32 @@ mod tests {
             pending_since_at_ms: None,
             last_auto: None,
         };
-        assert_eq!(watch_state(&folder), "Watching");
+        assert_eq!(watch_state(&folder).as_deref(), Some("Watching"));
         let polling = WatchedFolder {
             state: WatchState::Polling,
             detail: Some("no events".to_owned()),
             ..folder.clone()
         };
-        assert_eq!(watch_state(&polling), "Polling (no events)");
+        assert_eq!(
+            watch_state(&polling).as_deref(),
+            Some("Polling (no events)")
+        );
         let offline = WatchedFolder {
             state: WatchState::Offline,
             ..folder.clone()
         };
-        assert_eq!(watch_state(&offline), "Offline");
+        assert_eq!(watch_state(&offline).as_deref(), Some("Offline"));
+        // A state from a newer hub decides nothing: what it says, or nothing.
+        let unknown = WatchedFolder {
+            state: WatchState::parse("dozing"),
+            ..polling.clone()
+        };
+        assert_eq!(watch_state(&unknown).as_deref(), Some("no events"));
+        let wordless = WatchedFolder {
+            detail: None,
+            ..unknown.clone()
+        };
+        assert_eq!(watch_state(&wordless), None);
         assert_eq!(last_auto(&folder, &clock), None);
         let run = AutoRun {
             trigger: AutoTrigger::Change,

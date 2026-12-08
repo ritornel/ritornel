@@ -142,15 +142,14 @@ pub struct PlayerSummary {
     pub output: Option<crate::OutputInfo>,
 }
 
-/// What drives a player. It does not depend on which server is asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum PlayerKind {
-    /// A Ritornel server, whatever its role, through an output of its own.
-    Server,
-    /// A network device that a hub drives.
-    External,
+open_enum! {
+    /// What drives a player. It does not depend on which server is asked.
+    pub enum PlayerKind {
+        /// A Ritornel server, whatever its role, through an output of its own.
+        Server = "server",
+        /// A network device that a hub drives.
+        External = "external",
+    }
 }
 
 /// One place the library can play.
@@ -548,55 +547,42 @@ pub struct HealthProblem {
     /// Whether it lasts until `health.dismiss` sets it aside. The others
     /// end when what is wrong is put right.
     pub dismissable: bool,
+    /// Whether something failed, said as a failure; otherwise it asks for
+    /// attention. A client reads this, not `kind`, to tell the two apart.
+    /// Never set on a note.
+    pub failed: bool,
 }
 
-/// What a warning or a note is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum HealthProblemKind {
-    /// The player cannot save the capture it is recording.
-    CaptureUnsaved,
-    /// Captures saved on this server have failed to reach history. They
-    /// are tried again.
-    CapturesUndelivered,
-    /// A note: scrobbles were sent and never answered, and no import has
-    /// brought them back since, so the service may not have them. One an
-    /// import brings back stops counting here, as does one an import shows
-    /// the service does not have, which is sent again while it may be.
-    ScrobblesUnknown,
-    /// A note: scrobbles were never sent, because their plays stopped being
-    /// ones to send.
-    ScrobblesWithdrawn,
-    /// The service refuses the requests that carry scrobbles, so none is
-    /// taken: a key it no longer accepts, or a request it cannot read.
-    /// Those refused are not sent again. It ends when one is taken again,
-    /// or on `health.dismiss`. A play the service declines alone, in a
-    /// request it took, is not this: no one can do anything about that.
-    ScrobblesRefused,
-    /// The service no longer accepts this server's sign-in, so nothing is
-    /// scrobbled until someone signs in again.
-    SignInNeeded,
-    /// Importing the service's history failed, and has not worked since.
-    ImportFailed,
-    /// What would say whether the record advances could not be read, so
-    /// that is not known.
-    Unreadable,
-}
-
-impl HealthProblemKind {
-    /// The kind as it is written on the wire.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CaptureUnsaved => "capture_unsaved",
-            Self::CapturesUndelivered => "captures_undelivered",
-            Self::ScrobblesUnknown => "scrobbles_unknown",
-            Self::ScrobblesWithdrawn => "scrobbles_withdrawn",
-            Self::ScrobblesRefused => "scrobbles_refused",
-            Self::SignInNeeded => "sign_in_needed",
-            Self::ImportFailed => "import_failed",
-            Self::Unreadable => "unreadable",
-        }
+open_enum! {
+    /// What a warning or a note is about.
+    pub enum HealthProblemKind {
+        /// The player cannot save the capture it is recording.
+        CaptureUnsaved = "capture_unsaved",
+        /// Captures saved on this server have failed to reach history. They
+        /// are tried again.
+        CapturesUndelivered = "captures_undelivered",
+        /// A note: scrobbles were sent and never answered, and no import has
+        /// brought them back since, so the service may not have them. One an
+        /// import brings back stops counting here, as does one an import shows
+        /// the service does not have, which is sent again while it may be.
+        ScrobblesUnknown = "scrobbles_unknown",
+        /// A note: scrobbles were never sent, because their plays stopped being
+        /// ones to send.
+        ScrobblesWithdrawn = "scrobbles_withdrawn",
+        /// The service refuses the requests that carry scrobbles, so none is
+        /// taken: a key it no longer accepts, or a request it cannot read.
+        /// Those refused are not sent again. It ends when one is taken again,
+        /// or on `health.dismiss`. A play the service declines alone, in a
+        /// request it took, is not this: no one can do anything about that.
+        ScrobblesRefused = "scrobbles_refused",
+        /// The service no longer accepts this server's sign-in, so nothing is
+        /// scrobbled until someone signs in again.
+        SignInNeeded = "sign_in_needed",
+        /// Importing the service's history failed, and has not worked since.
+        ImportFailed = "import_failed",
+        /// What would say whether the record advances could not be read, so
+        /// that is not known.
+        Unreadable = "unreadable",
     }
 }
 
@@ -662,33 +648,13 @@ pub struct BackupMade {
     pub present: bool,
 }
 
-/// Why a backup was taken.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum BackupReason {
-    /// Someone asked for it, with `server.backup`.
-    OnDemand,
-    /// The server took it before migrating a database.
-    BeforeMigration,
-}
-
-impl BackupReason {
-    /// The reason as it is written on the wire.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OnDemand => "on_demand",
-            Self::BeforeMigration => "before_migration",
-        }
-    }
-
-    /// The reason a wire name names.
-    pub fn from_wire(name: &str) -> Option<Self> {
-        match name {
-            "on_demand" => Some(Self::OnDemand),
-            "before_migration" => Some(Self::BeforeMigration),
-            _ => None,
-        }
+open_enum! {
+    /// Why a backup was taken.
+    pub enum BackupReason {
+        /// Someone asked for it, with `server.backup`.
+        OnDemand = "on_demand",
+        /// The server took it before migrating a database.
+        BeforeMigration = "before_migration",
     }
 }
 
@@ -796,49 +762,26 @@ pub struct WatchedFolder {
     pub last_auto: Option<AutoRun>,
 }
 
-/// What a watched folder holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum WatchedKind {
-    /// Music: a source's root, rescanned.
-    Music,
-    /// Artist pictures, imported again.
-    Images,
-}
-
-impl WatchedKind {
-    /// The kind as it is written on the wire.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Music => "music",
-            Self::Images => "images",
-        }
+open_enum! {
+    /// What a watched folder holds.
+    pub enum WatchedKind {
+        /// Music: a source's root, rescanned.
+        Music = "music",
+        /// Artist pictures, imported again.
+        Images = "images",
     }
 }
 
-/// How changes to a watched folder are noticed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum WatchState {
-    /// The system tells the server of changes as they happen.
-    Watching,
-    /// The system cannot: the folder is looked at again on a timer.
-    Polling,
-    /// The folder is not there, as an unmounted disk is not. Nothing in it
-    /// is taken to be gone, and it is looked at again when it is back.
-    Offline,
-}
-
-impl WatchState {
-    /// The state as it is written on the wire.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Watching => "watching",
-            Self::Polling => "polling",
-            Self::Offline => "offline",
-        }
+open_enum! {
+    /// How changes to a watched folder are noticed.
+    pub enum WatchState {
+        /// The system tells the server of changes as they happen.
+        Watching = "watching",
+        /// The system cannot: the folder is looked at again on a timer.
+        Polling = "polling",
+        /// The folder is not there, as an unmounted disk is not. Nothing in it
+        /// is taken to be gone, and it is looked at again when it is back.
+        Offline = "offline",
     }
 }
 
@@ -862,33 +805,19 @@ pub struct AutoRun {
     pub job_id: Option<JobId>,
 }
 
-/// What starts a rescan or an import on its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum AutoTrigger {
-    /// Files changed, and the changes settled.
-    Change,
-    /// The system lost track of changes, so all of them are looked at.
-    Lost,
-    /// A folder that was offline is back.
-    Returned,
-    /// The hub started, and the folder was last looked at too long ago.
-    Start,
-    /// The timer: the folder was last looked at too long ago.
-    Timer,
-}
-
-impl AutoTrigger {
-    /// The trigger as it is written on the wire.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Change => "change",
-            Self::Lost => "lost",
-            Self::Returned => "returned",
-            Self::Start => "start",
-            Self::Timer => "timer",
-        }
+open_enum! {
+    /// What starts a rescan or an import on its own.
+    pub enum AutoTrigger {
+        /// Files changed, and the changes settled.
+        Change = "change",
+        /// The system lost track of changes, so all of them are looked at.
+        Lost = "lost",
+        /// A folder that was offline is back.
+        Returned = "returned",
+        /// The hub started, and the folder was last looked at too long ago.
+        Start = "start",
+        /// The timer: the folder was last looked at too long ago.
+        Timer = "timer",
     }
 }
 

@@ -192,6 +192,8 @@ pub(crate) enum BackupError {
     },
     /// A database could not be copied.
     Copy(&'static str, ritornel_engine::Error),
+    /// A reason this server does not know, which no backup is written for.
+    UnknownReason(String),
 }
 
 impl fmt::Display for BackupError {
@@ -243,6 +245,7 @@ impl fmt::Display for BackupError {
                 source,
             } => write!(f, "cannot {doing} {}: {source}", path.display()),
             Self::Copy(file, error) => write!(f, "cannot copy {file}: {error}"),
+            Self::UnknownReason(word) => write!(f, "no backup is written for the reason {word}"),
         }
     }
 }
@@ -330,7 +333,7 @@ impl Backups {
             let _both = self.both.write().unwrap_or_else(PoisonError::into_inner);
             to_place(dir, place, at_ms, reason, about)?
         };
-        if reason == BackupReason::OnDemand
+        if taken.reason == BackupReason::OnDemand
             && let Err(error) = prune(place, dir.root(), held, DEFAULT_KEEP, Some(&taken.path))
         {
             warn!(%error, "could not prune older backups");
@@ -483,7 +486,7 @@ fn inferred(place: &Path) -> Result<Owner, BackupError> {
         if !is_dir {
             continue;
         }
-        let (at_ms, from) = taken_from(&path)
+        let (at_ms, from, _) = taken_from(&path)
             .map_err(|why| unclear(place, format!("{}: {why}", plain_path(&path).display())))?;
         found.push((at_ms, path, from));
     }
@@ -531,9 +534,9 @@ struct Manifest {
     canonical_from: Option<String>,
 }
 
-/// When the backup in `folder` was taken, and from which data directory,
-/// as its `backup.json` says.
-fn taken_from(folder: &Path) -> Result<(i64, PathBuf), String> {
+/// When the backup in `folder` was taken, from which data directory, and
+/// why, as its `backup.json` says.
+fn taken_from(folder: &Path) -> Result<(i64, PathBuf, BackupReason), String> {
     let bytes = read_regular_in_dir(folder, "backup.json", 1_048_576)
         .map_err(|error| format!("cannot read backup.json: {error}"))?;
     let m: Manifest = serde_json::from_slice(&bytes)
@@ -547,7 +550,7 @@ fn taken_from(folder: &Path) -> Result<(i64, PathBuf), String> {
         .map(PathBuf::from)
         .filter(|from| from.is_absolute())
         .ok_or("backup.json does not name the data directory it was taken from")?;
-    Ok((at_ms, from))
+    Ok((at_ms, from, BackupReason::parse(&m.reason)))
 }
 
 /// Whether `path`, as the system resolves it now, is the data directory
@@ -758,8 +761,11 @@ impl MigrationBackup {
                 .join("backup.json")
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_file())
-            && taken_from(&self.path)
-                .is_ok_and(|(at, from)| at == self.at_ms && same_dir(&from, &resolved(dir.root())))
+            && taken_from(&self.path).is_ok_and(|(at, from, reason)| {
+                at == self.at_ms
+                    && reason == BackupReason::BeforeMigration
+                    && same_dir(&from, &resolved(dir.root()))
+            })
             && ["server.db", "library.db"].into_iter().all(|name| {
                 let live = present(&dir.root().join(name));
                 let copy = self.path.join(name).symlink_metadata();
@@ -803,7 +809,7 @@ fn snapshot_before(
     let reason = BackupReason::BeforeMigration;
     let mut failed = None;
     if let Some(place) = place {
-        match to_place(dir, place, at_ms, reason, about) {
+        match to_place(dir, place, at_ms, reason.clone(), about) {
             Ok((taken, _)) => {
                 info!(path = %taken.path.display(), "backed up before migrating");
                 return Ok((taken, None));
@@ -957,13 +963,16 @@ fn write(
     if !place.is_dir() {
         return Err(BackupError::Missing(place.to_owned()));
     }
-    let suffix = match reason {
+    // Only a reason this server knows is written, in the name and the
+    // manifest, as it is read back.
+    let suffix = match &reason {
         BackupReason::OnDemand => "",
         BackupReason::BeforeMigration => "-before-migration",
+        BackupReason::Unrecognized(word) => return Err(BackupError::UnknownReason(word.clone())),
     };
     let (name, partial) =
         reserve_named(place, &format!("ritornel-backup-{}{suffix}", stamp(at_ms)))?;
-    let about = fill(dir, &partial, at_ms, reason, about).inspect_err(|_| {
+    let about = fill(dir, &partial, at_ms, &reason, about).inspect_err(|_| {
         // What was written of it is no backup.
         let _ = std::fs::remove_dir_all(&partial);
     })?;
@@ -1047,7 +1056,7 @@ fn fill(
     dir: &DataDir,
     into: &Path,
     at_ms: i64,
-    reason: BackupReason,
+    reason: &BackupReason,
     mut about: About,
 ) -> Result<About, BackupError> {
     let mut files = Vec::new();
@@ -1058,7 +1067,7 @@ fn fill(
         ("server.db", dir.server_db()),
         ("library.db", dir.library_db()),
     ] {
-        if reason == BackupReason::OnDemand && name == "library.db" && about.library_id.is_none() {
+        if *reason == BackupReason::OnDemand && name == "library.db" && about.library_id.is_none() {
             continue;
         }
         // A server that holds no library has an empty file, or none. A
@@ -1076,7 +1085,7 @@ fn fill(
         let copy = into.join(name);
         let copy_err = |error| BackupError::Copy(name, error);
         let bad_copy = |msg| copy_err(ritornel_engine::Error::Invalid(msg));
-        if reason == BackupReason::OnDemand {
+        if *reason == BackupReason::OnDemand {
             if name == "library.db" {
                 // Put back, it holds plays Last.fm may have taken since.
                 let OnlineLibraryBackup::Copied(h, ds, nv) =
@@ -1181,7 +1190,7 @@ fn fill(
         "library": about.library_schema,
         "derivedSchema": derived_schema,
         "normalizer": snapshot_normalizer,
-        "producer": (reason == BackupReason::OnDemand && about.library_schema.is_some()).then(|| {
+        "producer": (*reason == BackupReason::OnDemand && about.library_schema.is_some()).then(|| {
             serde_json::json!({
                 "catalog": ritornel_engine::CATALOG_VERSION,
                 "resolver": ritornel_engine::RESOLVER_VERSION,
@@ -1496,8 +1505,24 @@ mod tests {
         };
         let first = take(AT);
         assert_eq!(take(AT + REUSE_MS), first);
+        // A copy whose manifest names another reason, or one this server
+        // does not know, is not taken for one made before migrating: each
+        // case edits the copy marked now, and a new one replaces it.
+        let why = r#""reason": "before_migration""#;
+        let mut marked = first;
+        for reason in ["on_demand", "weekly"] {
+            let manifest = marked.path.join("backup.json");
+            let kept = std::fs::read_to_string(&manifest).unwrap();
+            assert!(kept.contains(why), "{reason}");
+            let other = kept.replace(why, &format!(r#""reason": "{reason}""#));
+            std::fs::write(&manifest, other).unwrap();
+            let replaced = take(AT);
+            assert_ne!(replaced, marked, "{reason}");
+            marked = replaced;
+        }
+        assert_eq!(take(AT), marked);
         let expired = take(AT + REUSE_MS + 1);
-        assert_ne!(expired, first);
+        assert_ne!(expired, marked);
         let earlier = take(AT);
         assert_ne!(earlier, expired);
         rusqlite::Connection::open(dir.library_db())
@@ -1658,6 +1683,18 @@ mod tests {
             [Preparing::Backup, Preparing::Migration]
         );
         assert_eq!(finished(&dir.backups()).len(), 1);
+    }
+
+    #[test]
+    fn unknown_reason_writes_no_backup() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let place = scratch.path().join("elsewhere");
+        std::fs::create_dir(&place).unwrap();
+        let weekly = BackupReason::parse("weekly");
+        let taken = Backups::new(Some(place.clone())).take(&dir, AT, weekly, About::default());
+        assert!(matches!(taken, Err(BackupError::UnknownReason(word)) if word == "weekly"));
+        assert!(finished(&place).is_empty());
     }
 
     #[test]

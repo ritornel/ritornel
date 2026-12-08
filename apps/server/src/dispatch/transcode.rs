@@ -268,6 +268,14 @@ impl Core {
                     outcome,
                 })
                 .collect();
+            if !items
+                .iter()
+                .all(|item| super::calls::known_transcode(&item.outcome))
+            {
+                return Err(
+                    Error::Corrupt("a reason this server does not know is not kept").into(),
+                );
+            }
             progress.step = 1;
             progress.checkpoint_json = Some(serde_json::to_string(&items).map_err(Error::Json)?);
             self.with_stores(|stores| stores.server().save_progress(job.id, progress))

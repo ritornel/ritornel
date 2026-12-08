@@ -1609,8 +1609,8 @@ fn a_dry_run_offers_no_stream_a_scrobble_set_aside_and_writes_nothing() {
     assert_eq!(report.events, 2);
     let start = &report.tiers[0];
     assert_eq!(
-        (start.tier, start.joined),
-        (ritornel_contract::StreamTier::Start, 1)
+        (&start.tier, start.joined),
+        (&ritornel_contract::StreamTier::Start, 1)
     );
     let year = report.years.iter().find(|year| year.streams > 0).unwrap();
     // Lanternfish has no stream and stays a scrobble alone.

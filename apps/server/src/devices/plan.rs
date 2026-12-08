@@ -631,12 +631,12 @@ pub(crate) fn replan(
         let now = core.now_ms();
         let mut state = device.state();
         match trouble {
-            Some(why) if state.trouble.is_none_or(|(was, _)| was != why) => {
+            Some(why) if state.trouble.as_ref().is_none_or(|(was, _)| *was != why) => {
                 state.trouble = Some((why, now));
             }
             Some(_) => {}
             None => {
-                if state.trouble.is_some_and(|(was, _)| {
+                if state.trouble.as_ref().is_some_and(|(was, _)| {
                     matches!(
                         was,
                         DeviceAttentionCode::ReplayGainUnread | DeviceAttentionCode::BadRule

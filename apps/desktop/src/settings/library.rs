@@ -9,8 +9,7 @@ use gpui::{
 };
 use ritornel_client::record;
 use ritornel_contract::{
-    HealthProblem, HealthProblemKind, HealthReport, JobState, WatchState, WatchedFolder,
-    WatchedKind,
+    HealthProblem, HealthReport, JobState, WatchState, WatchedFolder, WatchedKind,
 };
 
 use super::act;
@@ -27,21 +26,29 @@ use crate::marks::{Mark, said};
 use crate::theme::{self, Status};
 use crate::words::thousands;
 
-/// How the server watches a folder, at the right of its row, while it watches.
+/// How the server watches a folder, at the right of its row, while it
+/// watches. Nothing when there is nothing to say, so no empty box adds a gap.
 fn watching(folder: Option<&WatchedFolder>, on: bool, clock: &Clock) -> Option<impl IntoElement> {
     let folder = folder.filter(|_| on)?;
+    let state = watch_state(folder);
+    let last = last_auto(folder, clock);
+    if state.is_none() && last.is_none() {
+        return None;
+    }
     Some(
         div()
             .flex_none()
             .text_color(theme::dim())
             .text_right()
-            .child(if folder.state == WatchState::Offline {
-                // A disk that comes and goes: a ring while it is gone.
-                said(Mark::away(Status::Need), watch_state(folder)).justify_end()
-            } else {
-                div().child(watch_state(folder))
-            })
-            .children(last_auto(folder, clock).map(|said| {
+            .children(state.map(|state| {
+                if folder.state == WatchState::Offline {
+                    // A disk that comes and goes: a ring while it is gone.
+                    said(Mark::away(Status::Need), state).justify_end()
+                } else {
+                    div().child(state)
+                }
+            }))
+            .children(last.map(|said| {
                 let failed = folder
                     .last_auto
                     .as_ref()
@@ -52,19 +59,13 @@ fn watching(folder: Option<&WatchedFolder>, on: bool, clock: &Clock) -> Option<i
 }
 
 /// The colour of a thing that stops the record advancing ("Status" in
-/// docs/internals/desktop.md): amber while it waits on someone and nothing
-/// is lost yet, red while listens or scrobbles are lost or what would say
-/// so cannot be read. The notes are said quietly.
-fn record_status(kind: HealthProblemKind) -> Status {
-    match kind {
-        HealthProblemKind::SignInNeeded | HealthProblemKind::CapturesUndelivered => Status::Need,
-        HealthProblemKind::CaptureUnsaved
-        | HealthProblemKind::ScrobblesRefused
-        | HealthProblemKind::ImportFailed
-        | HealthProblemKind::Unreadable => Status::Fail,
-        HealthProblemKind::ScrobblesUnknown | HealthProblemKind::ScrobblesWithdrawn => {
-            Status::Quiet
-        }
+/// docs/internals/desktop.md): red when the hub says something failed,
+/// amber while it waits on someone. The notes are said quietly.
+fn record_status(problem: &HealthProblem) -> Status {
+    if problem.failed {
+        Status::Fail
+    } else {
+        Status::Need
     }
 }
 
@@ -121,12 +122,12 @@ fn record(
                         .child(
                             div()
                                 .when(*warning, |what| {
-                                    what.text_color(record_status(problem.kind).text())
+                                    what.text_color(record_status(problem).text())
                                 })
                                 .child(record::what(problem)),
                         )
                         .child(sub_wraps(said))
-                        .child(sub_wraps(then)),
+                        .children(then.map(sub_wraps)),
                 )
                 .when(dismiss_at == Some(n), |row| {
                     row.child(actions().child(push(
@@ -427,28 +428,22 @@ pub(super) fn render(
 
 #[cfg(test)]
 mod tests {
+    use ritornel_contract::HealthProblemKind;
+
     use super::*;
 
     #[test]
-    fn what_stops_the_record_is_amber_while_nothing_is_lost_and_red_once_it_is() {
-        assert_eq!(record_status(HealthProblemKind::SignInNeeded), Status::Need);
-        assert_eq!(
-            record_status(HealthProblemKind::CapturesUndelivered),
-            Status::Need
-        );
-        for lost in [
-            HealthProblemKind::CaptureUnsaved,
-            HealthProblemKind::ScrobblesRefused,
-            HealthProblemKind::ImportFailed,
-            HealthProblemKind::Unreadable,
-        ] {
-            assert_eq!(record_status(lost), Status::Fail, "{lost:?}");
-        }
-        for note in [
-            HealthProblemKind::ScrobblesUnknown,
-            HealthProblemKind::ScrobblesWithdrawn,
-        ] {
-            assert_eq!(record_status(note), Status::Quiet, "{note:?}");
-        }
+    fn what_stops_the_record_is_red_when_the_hub_says_it_failed() {
+        let mut problem = HealthProblem {
+            kind: HealthProblemKind::parse("disk_on_fire"),
+            began_at_ms: 0,
+            count: 1,
+            detail: None,
+            dismissable: false,
+            failed: false,
+        };
+        assert_eq!(record_status(&problem), Status::Need);
+        problem.failed = true;
+        assert_eq!(record_status(&problem), Status::Fail);
     }
 }

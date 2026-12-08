@@ -751,7 +751,7 @@ fn reasons(device: &Device) -> Vec<DeviceAttentionCode> {
         .attention
         .reasons
         .iter()
-        .map(|reason| reason.reason)
+        .map(|reason| reason.reason.clone())
         .collect()
 }
 
@@ -1562,7 +1562,7 @@ async fn a_crash_as_a_run_finishes_is_told_by_its_marker() {
                 assert_eq!(run.error, None);
             } else {
                 assert_eq!(
-                    run.error.as_ref().map(|e| e.code),
+                    run.error.as_ref().map(|e| e.code.clone()),
                     Some(SyncRunErrorCode::CutOff)
                 );
                 let step = |name| run.steps.iter().find(|s| s.step == name).map(|s| s.state);
@@ -2013,7 +2013,7 @@ fn states(rows: &[DeviceTrackRow], state: SyncActionState) -> usize {
 
 fn codes(rows: &[DeviceTrackRow]) -> Vec<Option<SyncActionErrorCode>> {
     rows.iter()
-        .map(|row| row.error.as_ref().map(|error| error.code))
+        .map(|row| row.error.as_ref().map(|error| error.code.clone()))
         .collect()
 }
 
@@ -2289,7 +2289,7 @@ async fn a_master_that_goes_as_its_file_is_about_to_be_removed_keeps_it() {
                 .iter()
                 .find(|row| row.title.as_deref() == Some(title))
                 .unwrap();
-            (row.state, row.error.as_ref().map(|one| one.code))
+            (row.state, row.error.as_ref().map(|one| one.code.clone()))
         };
         assert_eq!(of("Paper Kites"), (SyncActionState::Done, None));
         assert_eq!(

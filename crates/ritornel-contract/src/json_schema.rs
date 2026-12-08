@@ -209,6 +209,67 @@ pub(super) fn document(backwards: bool) -> Value {
     document_for(backwards, |_| true)
 }
 
+/// Takes `null` from the schema of each member an object may leave out,
+/// in `node` and in every schema within it. Only such a member's own
+/// schema changes: an array's items that may be `null` stay so.
+pub(super) fn without_optional_null(node: &mut Value) {
+    let Some(fields) = node.as_object_mut() else {
+        return;
+    };
+    let required = fields.get("required").cloned().unwrap_or_default();
+    let required = |name: &str| {
+        required
+            .as_array()
+            .is_some_and(|all| all.contains(&json!(name)))
+    };
+    for (key, value) in fields.iter_mut() {
+        match (key.as_str(), value) {
+            ("properties" | "$defs" | "patternProperties", Value::Object(members)) => {
+                for (name, member) in members {
+                    if key == "properties" && !required(name) {
+                        not_null(member);
+                    }
+                    without_optional_null(member);
+                }
+            }
+            ("oneOf" | "anyOf" | "allOf" | "prefixItems", Value::Array(items)) => {
+                items.iter_mut().for_each(without_optional_null);
+            }
+            (
+                "items" | "additionalProperties" | "not" | "if" | "then" | "else" | "contains",
+                one,
+            ) => {
+                without_optional_null(one);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `schema` without `null`: `type: [T, "null"]` as `type: T`, and
+/// `anyOf: [X, {type: "null"}]` as `X`, keeping what `schema` says beside.
+fn not_null(schema: &mut Value) {
+    let Some(fields) = schema.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(types)) = fields.get_mut("type") {
+        types.retain(|kind| kind != "null");
+        if let [only] = types.as_slice() {
+            fields["type"] = only.clone();
+        }
+    }
+    if let Some(Value::Array(branches)) = fields.get_mut("anyOf") {
+        branches.retain(|branch| *branch != json!({ "type": "null" }));
+        if let [Value::Object(only)] = branches.as_slice() {
+            let only = only.clone();
+            fields.remove("anyOf");
+            for (key, value) in only {
+                fields.entry(key).or_insert(value);
+            }
+        }
+    }
+}
+
 /// Collect only the selected methods' types, alongside the event, error and HTTP roots.
 pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> Value {
     let mut table = Table::default();
@@ -278,6 +339,8 @@ pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> V
     // refuses one it does not know in params.
     let mut output = sides.from_server.take_definitions(true);
     output["Topic"]["x-ritornel-enum-class"] = json!("open");
+    // A server leaves out a member it may, and never writes it as `null`.
+    output.values_mut().for_each(without_optional_null);
     in_name_order(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": DESCRIPTION,

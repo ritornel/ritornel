@@ -138,25 +138,20 @@ impl Event {
     }
 }
 
-/// What kind of change a library write made, for a client deciding what to
-/// read again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum LibraryChange {
-    /// Something was added or taken away.
-    Membership,
-    /// What something says changed: a title, a year, a cover.
-    Metadata,
-    /// Counts changed, such as plays.
-    Stats,
-    /// What the listener says of a song changed: its stars.
-    Ratings,
-}
-
-impl LibraryChange {
-    /// Every kind of change, in order.
-    pub const ALL: &[Self] = &[Self::Membership, Self::Metadata, Self::Stats, Self::Ratings];
+open_enum! {
+    /// What kind of change a library write made, for a client deciding what to
+    /// read again.
+    #[derive(PartialOrd, Ord)]
+    pub enum LibraryChange {
+        /// Something was added or taken away.
+        Membership = "membership",
+        /// What something says changed: a title, a year, a cover.
+        Metadata = "metadata",
+        /// Counts changed, such as plays.
+        Stats = "stats",
+        /// What the listener says of a song changed: its stars.
+        Ratings = "ratings",
+    }
 }
 
 /// What an event on the `library` topic carries. Events that were not yet

@@ -29,24 +29,23 @@ pub struct DiscsParams {
     pub folder: Option<String>,
 }
 
-/// How a disc's layout was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum LayoutMethod {
-    /// A drive's table of sectors in a rip log.
-    Log,
-    /// A CUE sheet, with the exact lengths of the files it names.
-    Cue,
-    /// A CUE sheet whose files were renamed since it was written.
-    RenamedCue,
-    /// The files' lengths in order, checked against an AccurateRip disc ID
-    /// printed beside them.
-    #[serde(rename = "accuraterip")]
-    AccurateRip,
-    /// The files' lengths in order, checked against the CDDB ID a CUE
-    /// sheet prints.
-    Cddb,
+open_enum! {
+    /// How a disc's layout was found.
+    #[derive(PartialOrd, Ord)]
+    pub enum LayoutMethod {
+        /// A drive's table of sectors in a rip log.
+        Log = "log",
+        /// A CUE sheet, with the exact lengths of the files it names.
+        Cue = "cue",
+        /// A CUE sheet whose files were renamed since it was written.
+        RenamedCue = "renamed_cue",
+        /// The files' lengths in order, checked against an AccurateRip disc ID
+        /// printed beside them.
+        AccurateRip = "accuraterip",
+        /// The files' lengths in order, checked against the CDDB ID a CUE
+        /// sheet prints.
+        Cddb = "cddb",
+    }
 }
 
 /// One file at one position of a disc.
@@ -606,21 +605,20 @@ pub struct UndoParams {
     pub decision_ids: Vec<DecisionId>,
 }
 
-/// What an answer said.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum AnswerVerb {
-    /// Yes to a proposal's candidate.
-    Confirm,
-    /// Not this candidate, for a proposal's files.
-    Decline,
-    /// Ask no more about a proposal's files.
-    StopAsking,
-    /// Never put two albums' files on one album.
-    KeepApart,
-    /// The undo of an earlier answer.
-    Undo,
+open_enum! {
+    /// What an answer said.
+    pub enum AnswerVerb {
+        /// Yes to a proposal's candidate.
+        Confirm = "confirm",
+        /// Not this candidate, for a proposal's files.
+        Decline = "decline",
+        /// Ask no more about a proposal's files.
+        StopAsking = "stop_asking",
+        /// Never put two albums' files on one album.
+        KeepApart = "keep_apart",
+        /// The undo of an earlier answer.
+        Undo = "undo",
+    }
 }
 
 /// One answer in the ledger.

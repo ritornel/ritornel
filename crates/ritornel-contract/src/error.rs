@@ -339,7 +339,7 @@ impl RpcError {
     /// newer peer, read as the known code its `retryable` makes it most
     /// like: [`Unavailable`](ErrorCode::Unavailable) when it may pass later,
     /// [`Internal`](ErrorCode::Internal) when it will not. Decide by this,
-    /// and relay by it, so a newer code is never mistaken for a refusal.
+    /// so a newer code is never mistaken for a refusal.
     pub fn known_kind(&self) -> ErrorCode {
         match &self.data.code {
             ErrorCode::Unrecognized(_) if self.data.retryable => ErrorCode::Unavailable,

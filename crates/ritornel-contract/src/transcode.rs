@@ -224,26 +224,16 @@ pub enum TranscodeOutcome {
     },
 }
 
-/// Why no copy of an appearance can be sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum TranscodeBlocked {
-    /// The library has no such track, or no copy of it on this server.
-    NoSource,
-    /// Every copy is lossy, in a format that is not sent as it is, or is deeper than 24 bits where the profile has no ceiling. Lossy audio is never encoded again, and no depth is dropped unsaid.
-    NoFormat,
-    /// The hub has not got the encoder the profile needs.
-    NoEncoder,
-}
-
-impl TranscodeBlocked {
-    /// The reason as it is written on the wire.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NoSource => "no_source",
-            Self::NoFormat => "no_format",
-            Self::NoEncoder => "no_encoder",
-        }
+open_enum! {
+    /// Why no copy of an appearance can be sent.
+    pub enum TranscodeBlocked {
+        /// The library has no such track, or no copy of it on this server.
+        NoSource = "no_source",
+        /// Every copy is lossy, in a format that is not sent as it is, or is
+        /// deeper than 24 bits where the profile has no ceiling. Lossy audio
+        /// is never encoded again, and no depth is dropped unsaid.
+        NoFormat = "no_format",
+        /// The hub has not got the encoder the profile needs.
+        NoEncoder = "no_encoder",
     }
 }
