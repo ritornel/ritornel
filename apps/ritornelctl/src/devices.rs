@@ -1314,7 +1314,7 @@ mod tests {
     use ritornel_client::contract::{DeviceId, DeviceNotSent, JobId, SyncRunId};
 
     #[test]
-    fn a_word_a_newer_server_sends_is_escaped_when_said() {
+    fn word_a_newer_server_sends_is_escaped_when_said() {
         let why = DeviceNotSent::parse("too_big\u{1b}[2J");
         assert_eq!(said(&why), "too big\\u{1b}[2J");
         // `--json` passes it on as it came.

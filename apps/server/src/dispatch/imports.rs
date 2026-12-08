@@ -440,7 +440,11 @@ mod tests {
     fn get_of_an_unreadable_report_does_not_say_where_staging_is() {
         let clock = Arc::new(SetClock::at(T0));
         let (core, _scratch, session) = staged(&clock, 1);
-        let path = core.staging().run_dir(id(9)).join("report.json");
+        let path = core
+            .dir
+            .imports()
+            .join(id(9).to_string())
+            .join("report.json");
         std::fs::write(&path, b"{ not json").unwrap();
         let request = Frame::Request(Request {
             id: RequestId::Number(1),

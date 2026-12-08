@@ -184,7 +184,7 @@ impl Staging {
         })
     }
 
-    pub(crate) fn run_dir(&self, run: Id) -> PathBuf {
+    fn run_dir(&self, run: Id) -> PathBuf {
         self.dir.join(run.to_string())
     }
 

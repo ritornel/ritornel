@@ -149,7 +149,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reason_a_newer_server_sends_is_escaped() {
+    fn reason_a_newer_server_sends_is_escaped() {
         let blocked = TranscodeOutcome::Blocked {
             reason: TranscodeBlocked::parse("drm\u{1b}[2J"),
         };

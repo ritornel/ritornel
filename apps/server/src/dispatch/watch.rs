@@ -340,7 +340,7 @@ impl Core {
         };
         // The answer carries the status, and reading it can fail: it is
         // read first, so a toggle it would refuse has not taken effect.
-        self.watch_status(stores)?;
+        let before = self.watch_status(stores)?;
         let changed = stores
             .server()
             .change_once(
@@ -355,7 +355,18 @@ impl Core {
         }
         Ok(WatchingSet {
             receipt: Receipt::done(params.command_id, None),
-            watch: self.watch_status(stores)?,
+            watch: self.watch_status(stores).unwrap_or_else(|_| {
+                // Once kept, the toggle is answered: the woken thread may show
+                // a folder whose last run cannot be read, so the folders read
+                // before stand in.
+                let off = self.watch_off_in(stores);
+                WatchStatus {
+                    on: off.is_none(),
+                    enabled: stores.server().watching().unwrap_or(params.on),
+                    off,
+                    ..before
+                }
+            }),
         })
     }
 }

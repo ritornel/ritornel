@@ -605,6 +605,64 @@ fn set_watching_refused_for_unreadable_trigger_keeps_setting() {
 }
 
 #[test]
+fn set_watching_from_off_with_unreadable_trigger_is_kept_and_answered() {
+    use ritornel_engine::{Command, Fingerprint, NewJob};
+    let rig = Rig::new();
+    rig.core
+        .with_stores(|stores| {
+            rig.core.set_watching(stores, false).unwrap();
+            let params = json!({ "sourceId": SourceId::from(rig.source), "trigger": "weekly" });
+            let new = NewJob {
+                kind: "scan",
+                dedupe_key: "music".to_owned(),
+                target_kind: "source",
+                target: rig.source,
+                params_json: params.to_string(),
+                session: None,
+            };
+            let command = Command {
+                id: Id::from_bytes([0xee; 16]),
+                fingerprint: Fingerprint::of("scan.auto", b"weekly"),
+            };
+            stores
+                .server()
+                .start_job(command, "scan.auto", new)
+                .unwrap();
+        })
+        .unwrap();
+    let mut kept_before = false;
+    for (n, on) in [(1, true), (2, false)] {
+        let mut params = json!({ "commandId": CommandId::from(Id::from_bytes([n; 16])) });
+        params["on"] = json!(on);
+        let request = Frame::Request(Request {
+            id: RequestId::Number(n.into()),
+            method: "sources.setWatching".to_owned(),
+            params: Some(params),
+        });
+        let Some(Frame::Response(response)) = rig.core.dispatch(&rig.session, request) else {
+            panic!("a request gets a response");
+        };
+        let kept = rig
+            .core
+            .with_stores(|stores| stores.server().watching())
+            .unwrap()
+            .unwrap();
+        // Refused, nothing changed; answered, the toggle was kept.
+        match response.outcome {
+            Ok(answer) => {
+                assert_eq!(kept, on);
+                assert_eq!(answer["watch"]["enabled"], json!(on));
+            }
+            Err(error) => {
+                assert_eq!(error.data.code, ritornel_contract::ErrorCode::Internal);
+                assert_eq!(kept, kept_before);
+            }
+        }
+        kept_before = kept;
+    }
+}
+
+#[test]
 fn a_manual_scan_queued_or_running_since_the_changes_is_joined() {
     let mut rig = Rig::new();
     let boot = Id::from_bytes([0xb1; 16]);
