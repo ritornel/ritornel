@@ -176,8 +176,8 @@ impl Core {
     }
 
     /// Queues a rescan of a root whose last scan ended `after_ms` or more
-    /// ago, or that was never scanned. A failed scan counts, so a root that
-    /// is offline is not tried again until the timer says.
+    /// ago, was never scanned, or finished ahead of the current wall clock.
+    /// A failed scan counts toward the interval too.
     pub(crate) fn scan_if_stale(
         &self,
         root: &str,

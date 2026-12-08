@@ -896,7 +896,7 @@ impl Core {
                 (ritornel_contract::Awake::default(), false)
             }
         };
-        awake.follow_the_rule(self.clock.instant());
+        awake.follow_the_rule(self.clock.now_ms());
     }
 
     /// This server's wake setting, and whether the machine is kept awake
@@ -909,8 +909,8 @@ impl Core {
     /// The linked server `peer` made a call: the machine stays awake for
     /// it, its screen free to sleep.
     pub(crate) fn linked_server_called(&self, peer: Id) {
+        let now = self.clock.now_ms();
         let mut awake = lock(&self.awake);
-        let now = self.clock.instant();
         awake.activity.called(peer, now);
         awake.follow_the_rule(now);
     }
@@ -918,15 +918,16 @@ impl Core {
     /// The linked server `peer` said whether it plays. Says whether the
     /// machine is kept awake now.
     pub(crate) fn linked_server_pinged(&self, peer: Id, playing: bool) -> bool {
+        let now = self.clock.now_ms();
         let mut awake = lock(&self.awake);
-        let now = self.clock.instant();
         awake.activity.pinged(peer, playing, now);
         awake.follow_the_rule(now)
     }
 
     /// Lets the machine sleep again once no linked server is active.
     pub(crate) fn check_awake(&self) {
-        lock(&self.awake).follow_the_rule(self.clock.instant());
+        let now = self.clock.now_ms();
+        lock(&self.awake).follow_the_rule(now);
     }
 
     /// Whether this server's player is playing, or about to, as the last
@@ -2863,22 +2864,28 @@ mod tests {
         session
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn backward_clock_step_does_not_extend_the_hubs_awake_window() {
+    #[test]
+    fn linked_activity_expires_after_sleep_or_a_backward_clock_step() {
         use crate::testing::{SetClock, core_with_clock};
 
-        let clock = Arc::new(SetClock::at(3_600_000));
+        let at = 3_600_000;
+        let clock = Arc::new(SetClock::at(at));
         let (core, _scratch) = core_with_clock(Default::default(), clock.clone());
-        core.linked_server_called(Id::from_bytes([1; 16]));
+        let peer = Id::from_bytes([1; 16]);
         let active = || {
             let awake = lock(&core.awake);
-            crate::awake::keeps_awake(awake.setting, &awake.activity, core.clock.instant())
+            crate::awake::keeps_awake(awake.setting, &awake.activity, core.clock.now_ms())
         };
-        clock.set(0);
-        tokio::time::advance(Duration::from_secs(30 * 60 - 1)).await;
+        core.linked_server_called(peer);
+        core.linked_server_pinged(peer, true);
         assert!(active());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(!active(), "the linked call's thirty-minute window elapsed");
+        clock.set(at + 10 * 3_600_000);
+        assert!(
+            !active(),
+            "the hub was asleep longer than either activity window"
+        );
+        clock.set(at - 1);
+        assert!(!active(), "both activity timestamps are ahead of the clock");
     }
 
     #[test]

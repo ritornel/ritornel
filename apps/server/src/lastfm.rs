@@ -343,7 +343,7 @@ mod enabled {
             Trigger::ClientOpened => IMPORT_ON_OPEN_AFTER,
             Trigger::Timer => IMPORT_EVERY,
         };
-        last_ended_ms.is_none_or(|ended| now_ms.saturating_sub(ended) >= ms(after))
+        last_ended_ms.is_none_or(|ended| !(0..ms(after)).contains(&now_ms.saturating_sub(ended)))
     }
 
     /// One look at whether an import is due, as the scrobbler's thread
@@ -1915,6 +1915,14 @@ mod enabled {
             SETTLE, STALE, ScrobbleClient, ScrobbleState, ScrobbleStore, Sink, Slots, Taken,
             UNANSWERED_WAIT, send_due,
         };
+
+        #[test]
+        fn backward_clock_step_makes_periodic_import_due() {
+            for trigger in [super::Trigger::Timer, super::Trigger::ClientOpened] {
+                assert!(!super::due(trigger, Some(1_000), 1_000));
+                assert!(super::due(trigger, Some(1_000), 999));
+            }
+        }
 
         #[test]
         fn a_read_shows_what_is_missing_only_when_it_listed_all_that_is_held() {

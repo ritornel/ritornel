@@ -1452,14 +1452,15 @@ mod tests {
         let (second, _) = store
             .start_job(command(3, "a"), "scan.start", scan("main"))
             .unwrap();
-        clock.set(T0 + 90);
+        // The second job finishes after the clock has stepped behind the first.
+        clock.set(T0 - 1);
         let succeeded = store
             .finish_job(second.id, JobState::Succeeded, None)
             .unwrap();
         let last = store.last_ended_job("scan", "main").unwrap().unwrap();
         assert_eq!(
             (last.finished_at_ms, last.state),
-            (Some(T0 + 90), JobState::Succeeded)
+            (Some(T0 - 1), JobState::Succeeded)
         );
         assert_eq!(last, succeeded);
         assert_eq!(store.last_ended_job("scan", "other").unwrap(), None);
