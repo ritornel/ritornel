@@ -5,10 +5,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 
-use ritornel_contract::methods::{
-    self, CurationLookup, HistoryRebuild, LibrarySetRating, LibrarySetSettings, Method, SourcesAdd,
-};
-use ritornel_contract::{ErrorCode, Event, Id, LibraryChange, LibraryEvent, MediaToken, RpcError};
+use ritornel_contract::{ErrorCode, Event, Id, LibraryEvent, MediaToken, RpcError};
 use ritornel_engine::covers::{CoverError, Rendered};
 use ritornel_engine::{Committed, LibraryStore, ListError, MAX_PAGE_ROWS};
 use tracing::{debug, error};
@@ -74,16 +71,10 @@ impl Fanout {
     }
 
     /// Tells every subscribed session that the library changed, carrying both
-    /// `libraryRevision` and `catalogRevision` plus the kinds of changes.
+    /// `libraryRevision` and `catalogRevision` plus the kinds of changes the
+    /// write declared. A write that touched nothing shown sends nothing.
     pub(crate) fn changed(&self, committed: Committed) {
-        if committed.touched.is_empty() {
-            return;
-        }
-        let changed = if committed.method == ritornel_engine::CATALOG_PROJECT_METHOD {
-            committed.touched.library_changes()
-        } else {
-            changes(committed.method)
-        };
+        let changed = committed.touched.library_changes();
         if changed.is_empty() {
             return;
         }
@@ -99,61 +90,6 @@ impl Fanout {
                 changed: changed.clone(),
             }));
         }
-    }
-}
-
-/// Whether a write came from device counter ingestion, which can change both
-/// play counts and device loves.
-fn is_counter_ingest(method: &str) -> bool {
-    #[cfg(feature = "portable-sync")]
-    {
-        method == ritornel_engine::COUNTER_INGEST_METHOD
-    }
-    #[cfg(not(feature = "portable-sync"))]
-    {
-        let _ = method;
-        false
-    }
-}
-
-/// What kind of change a write made, by the method that made it: none, for
-/// a write that changes nothing shown, which sends no event. Adding a
-/// source adds a root and nothing in it. Taking in a listen and rebuilding
-/// history change plays and nothing else, and importing portraits changes
-/// what artists show. Any other write does not yet say, so it is taken as
-/// every kind; a write of the resolver that moves a play with its file is
-/// among those.
-fn changes(method: &str) -> Vec<LibraryChange> {
-    // Sidecars and lookups are evidence: nothing shown reads them.
-    let evidence = [
-        ritornel_engine::SIDECARS_METHOD,
-        LibrarySetSettings::NAME,
-        CurationLookup::NAME,
-        // What is synced to a device is no part of the library shown (except
-        // `devices.set` when changing `logClock` re-derives plays; otherwise
-        // the commit has no visible changes).
-        #[cfg(feature = "portable-sync")]
-        ritornel_engine::sync::SYNC_METHOD,
-        methods::DevicesAddFolder::NAME,
-        methods::DevicesForget::NAME,
-    ];
-    if evidence.contains(&method) {
-        Vec::new()
-    } else if method == SourcesAdd::NAME {
-        vec![LibraryChange::Membership]
-    } else if method == super::watch::IMPORT_PICTURES || method == super::watch::REFRESH_PICTURES {
-        vec![LibraryChange::Metadata]
-    } else if is_counter_ingest(method) {
-        vec![LibraryChange::Stats, LibraryChange::Ratings]
-    } else if method == ritornel_engine::INGEST_METHOD
-        || method == HistoryRebuild::NAME
-        || method == methods::DevicesSet::NAME
-    {
-        vec![LibraryChange::Stats]
-    } else if method == LibrarySetRating::NAME {
-        vec![LibraryChange::Ratings]
-    } else {
-        LibraryChange::ALL.to_vec()
     }
 }
 
@@ -366,50 +302,294 @@ mod tests {
         library
     }
 
+    /// A library writer, one set of domains its write can declare, what the
+    /// method-name table that chose `changed` before sent for that method,
+    /// and why the two differ where they do. Commands that write under
+    /// another name: `library.scan` as `scan.*` and `catalog.project`,
+    /// `images.import` as `artists.importPictures`, `imports.run` as
+    /// `imports.apply` and `imports.undo`, `lastfm.sync` as `history.ingest`,
+    /// `history.loves` and `identity.matchScrobbles`, `lastfm.signInFinish`
+    /// as `history.addAccount`, `devices.sync` as `devices.record`, and
+    /// `link.manage` and `server.setSettings` as `link.register`.
+    struct Writer {
+        method: &'static str,
+        declared: InvalidationSet,
+        legacy: &'static [LibraryChange],
+        narrowed: Option<&'static str>,
+    }
+
+    fn same(
+        method: &'static str,
+        declared: InvalidationSet,
+        legacy: &'static [LibraryChange],
+    ) -> Writer {
+        Writer {
+            method,
+            declared,
+            legacy,
+            narrowed: None,
+        }
+    }
+
+    fn narrowed(
+        method: &'static str,
+        declared: InvalidationSet,
+        legacy: &'static [LibraryChange],
+        why: &'static str,
+    ) -> Writer {
+        Writer {
+            method,
+            declared,
+            legacy,
+            narrowed: Some(why),
+        }
+    }
+
+    const ALL: &[LibraryChange] = LibraryChange::ALL;
+    const NONE: InvalidationSet = InvalidationSet::NONE;
+    const MEMBERSHIP: InvalidationSet = InvalidationSet::MEMBERSHIP;
+    const METADATA: InvalidationSet = InvalidationSet::METADATA;
+    const STATS: InvalidationSet = InvalidationSet::STATS;
+    const RATINGS: InvalidationSet = InvalidationSet::RATINGS;
+    const PROJECTED: &str = "a catalog input: the catalog.project write after it declares";
+    const DEVICE_BOOKKEEPING: &str = "device bookkeeping, which the devices topic tells";
+
+    fn writers() -> Vec<Writer> {
+        vec![
+            same("library.create", InvalidationSet::ALL_VISIBLE, ALL),
+            same("invent.create", InvalidationSet::ALL_VISIBLE, ALL),
+            same("sources.add", MEMBERSHIP, &[LibraryChange::Membership]),
+            narrowed("scan.step", NONE, ALL, PROJECTED),
+            narrowed(
+                "scan.step",
+                MEMBERSHIP | METADATA | STATS,
+                ALL,
+                "a reclaimed or missing file changes lists at once; no scan changes ratings",
+            ),
+            same("scan.sidecars", NONE, &[]),
+            narrowed(
+                "scan.replayGain",
+                NONE,
+                ALL,
+                "no list shows ReplayGain, and it is read once at startup",
+            ),
+            narrowed(
+                "image.color",
+                NONE,
+                ALL,
+                "a page shows its cover's color from its next read, not on every page opened",
+            ),
+            narrowed(
+                "catalog.project",
+                MEMBERSHIP | METADATA | STATS,
+                ALL,
+                "it already sent what it touched; a projection changes no rating",
+            ),
+            same(
+                "artists.importPictures",
+                InvalidationSet::PORTRAITS,
+                &[LibraryChange::Metadata],
+            ),
+            same(
+                "artists.refreshPictures",
+                InvalidationSet::PORTRAITS,
+                &[LibraryChange::Metadata],
+            ),
+            narrowed(
+                "artists.refreshPictures",
+                NONE,
+                &[LibraryChange::Metadata],
+                "pictures found as they were change nothing shown",
+            ),
+            narrowed("curation.apply", NONE, ALL, PROJECTED),
+            narrowed("library.editMetadata", NONE, ALL, PROJECTED),
+            same("library.setSettings", NONE, &[]),
+            same("curation.lookup", NONE, &[]),
+            same("library.setRating", RATINGS, &[LibraryChange::Ratings]),
+            same("history.ingest", STATS, &[LibraryChange::Stats]),
+            narrowed(
+                "history.ingest",
+                NONE,
+                &[LibraryChange::Stats],
+                "a listen that stores no new observation derives no play",
+            ),
+            narrowed(
+                "history.loves",
+                RATINGS,
+                ALL,
+                "loves are ratings and nothing else",
+            ),
+            narrowed(
+                "identity.matchScrobbles",
+                STATS | RATINGS,
+                ALL,
+                "matching moves plays and loves, not what the catalog holds or shows",
+            ),
+            narrowed(
+                "history.addAccount",
+                NONE,
+                ALL,
+                "a service account is not shown",
+            ),
+            narrowed(
+                "history.endpoint",
+                NONE,
+                ALL,
+                "only exports read a player's name",
+            ),
+            narrowed(
+                "history.deliver",
+                NONE,
+                ALL,
+                "a scrobble queued or sent is not shown",
+            ),
+            narrowed(
+                "history.deliver",
+                STATS,
+                ALL,
+                "reconciling with an imported play derives plays again, and nothing else",
+            ),
+            narrowed(
+                "history.setTimeZones",
+                STATS,
+                ALL,
+                "zones move when plays were, and nothing else",
+            ),
+            narrowed(
+                "invent.zones",
+                STATS,
+                ALL,
+                "zones move when plays were, and nothing else",
+            ),
+            same("history.rebuild", STATS, &[LibraryChange::Stats]),
+            narrowed(
+                "history.rebuild",
+                NONE,
+                &[LibraryChange::Stats],
+                "its mark and every batch but the last say nothing, so clients read again once",
+            ),
+            same(
+                "history.deviceCounters",
+                STATS | RATINGS,
+                &[LibraryChange::Stats, LibraryChange::Ratings],
+            ),
+            narrowed(
+                "history.deviceCounters",
+                STATS,
+                &[LibraryChange::Stats, LibraryChange::Ratings],
+                "counters that change only plays change no rating",
+            ),
+            narrowed(
+                "history.deviceCounters",
+                RATINGS,
+                &[LibraryChange::Stats, LibraryChange::Ratings],
+                "counters that change only loves change no play",
+            ),
+            narrowed(
+                "history.deviceCounters",
+                NONE,
+                &[LibraryChange::Stats, LibraryChange::Ratings],
+                "a first read only takes a baseline",
+            ),
+            narrowed(
+                "imports.apply",
+                STATS,
+                ALL,
+                "streams in force change plays, and nothing else",
+            ),
+            narrowed(
+                "imports.undo",
+                STATS,
+                ALL,
+                "streams in force change plays, and nothing else",
+            ),
+            narrowed(
+                "imports.apply",
+                NONE,
+                ALL,
+                "a run whose streams were all in force changes nothing",
+            ),
+            same("devices.set", STATS, &[LibraryChange::Stats]),
+            narrowed(
+                "devices.set",
+                NONE,
+                &[LibraryChange::Stats],
+                "only a changed log clock derives plays again; the rest is device bookkeeping",
+            ),
+            same("devices.addFolder", NONE, &[]),
+            same("devices.forget", NONE, &[]),
+            same("devices.record", NONE, &[]),
+            narrowed("devices.resolve", NONE, ALL, DEVICE_BOOKKEEPING),
+            narrowed("devices.eject", NONE, ALL, DEVICE_BOOKKEEPING),
+            narrowed("devices.attach", NONE, ALL, DEVICE_BOOKKEEPING),
+            narrowed(
+                "link.register",
+                NONE,
+                ALL,
+                "a server's name is told on the servers topic",
+            ),
+            narrowed(
+                "invent.seed",
+                MEMBERSHIP | METADATA,
+                ALL,
+                "invented files are catalog only; their plays are ingested",
+            ),
+            narrowed(
+                "invent.showcase",
+                MEMBERSHIP | METADATA,
+                ALL,
+                "invented files are catalog only; their plays are ingested",
+            ),
+            narrowed(
+                "invent.churn",
+                METADATA,
+                ALL,
+                "churning tags changes what is shown",
+            ),
+            narrowed(
+                "invent.churn",
+                MEMBERSHIP | METADATA,
+                ALL,
+                "churning files changes what lists hold and show",
+            ),
+        ]
+    }
+
     #[test]
-    fn listen_and_rating_write_tell_library_subscribers_stats_or_ratings() {
+    fn writers_tell_what_they_declare_and_never_more_than_before() {
         let (session, fanout) = watching();
-        for (method, touched, expected) in [
-            (
-                ritornel_engine::INGEST_METHOD,
-                InvalidationSet::STATS,
-                LibraryChange::Stats,
-            ),
-            (
-                ritornel_contract::methods::LibrarySetRating::NAME,
-                InvalidationSet::RATINGS,
-                LibraryChange::Ratings,
-            ),
-            (
-                ritornel_contract::methods::HistoryRebuild::NAME,
-                InvalidationSet::STATS,
-                LibraryChange::Stats,
-            ),
-        ] {
+        for Writer {
+            method,
+            declared,
+            legacy,
+            narrowed,
+        } in writers()
+        {
             fanout.changed(Committed {
                 revision: 9,
                 catalog_revision: 0,
                 projected_catalog_revision: 0,
                 method,
-                touched,
+                touched: declared,
             });
-            let library = told(&session);
-            assert_eq!(library.len(), 1);
-            assert_eq!(library[0].changed, [expected]);
+            let changed = declared.library_changes();
+            let told: Vec<_> = told(&session).into_iter().map(|e| e.changed).collect();
+            let expected = if changed.is_empty() {
+                vec![]
+            } else {
+                vec![changed.clone()]
+            };
+            assert_eq!(told, expected, "{method} tells what it declared");
+            assert!(
+                changed.iter().all(|kind| legacy.contains(kind)),
+                "{method} tells more than before"
+            );
+            assert_eq!(
+                narrowed.is_some(),
+                changed != legacy,
+                "{method} names why it tells less, and only when it does"
+            );
         }
-    }
-
-    #[test]
-    fn evidence_written_for_corrections_tells_no_one() {
-        let (session, fanout) = watching();
-        fanout.changed(Committed {
-            revision: 9,
-            catalog_revision: 0,
-            projected_catalog_revision: 0,
-            method: ritornel_engine::SIDECARS_METHOD,
-            touched: InvalidationSet::NONE,
-        });
-        assert!(told(&session).is_empty());
     }
 
     #[test]

@@ -132,9 +132,8 @@ pub use ritornel_history::{
 };
 #[cfg(feature = "portable-sync")]
 pub use ritornel_history::{
-    COUNTER_INGEST_METHOD, CounterEntry, DeviceCounterIngested, DeviceCounterRead,
-    DeviceLogIngested, DeviceLogInventory, DeviceLogRead, LatestCounter, MAX_PLAUSIBLE_DELTA,
-    SendingTo,
+    CounterEntry, DeviceCounterIngested, DeviceCounterRead, DeviceLogIngested, DeviceLogInventory,
+    DeviceLogRead, LatestCounter, MAX_PLAUSIBLE_DELTA, SendingTo,
 };
 pub use ritornel_store::ops::unsigned;
 pub use ritornel_store::{
@@ -146,7 +145,7 @@ pub use ritornel_store::{
     step_command, verify_signature,
 };
 pub use scan::{ScanRun, ScanSettings, run_scan, scan_summary};
-pub use scan_store::{SIDECARS_METHOD, Source};
+pub use scan_store::Source;
 pub use store_bridge::{LibraryStore, ServerStore};
 
 /// The version of the play rule in force, which a dry run's report records.

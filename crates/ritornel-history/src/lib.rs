@@ -78,8 +78,8 @@ pub use delivery_store::{
 };
 #[cfg(feature = "portable-sync")]
 pub use device_counter::{
-    COUNTER_INGEST_METHOD, CounterEntry, DeviceCounterIngested, DeviceCounterRead, LatestCounter,
-    MAX_PLAUSIBLE_DELTA, seed_written_snapshot,
+    CounterEntry, DeviceCounterIngested, DeviceCounterRead, LatestCounter, MAX_PLAUSIBLE_DELTA,
+    seed_written_snapshot,
 };
 #[cfg(feature = "portable-sync")]
 pub use device_log::{DeviceLogIngested, DeviceLogInventory, DeviceLogRead, SendingTo};

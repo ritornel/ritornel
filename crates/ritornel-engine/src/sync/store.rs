@@ -40,7 +40,7 @@ use ritornel_playback::FileFacts;
 
 /// What a write of a sync's records is called. It changes nothing the library
 /// shows.
-pub const SYNC_METHOD: &str = "devices.record";
+pub(crate) const SYNC_METHOD: &str = "devices.record";
 
 /// A source's query, as it is stored: what its list is of, its order, and its
 /// filter with the version it was written in.

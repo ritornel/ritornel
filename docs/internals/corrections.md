@@ -149,7 +149,7 @@ Recording a curation decision declares `CurationOnly` and an empty invalidation 
 
 ## Decisions
 
-- **Evidence moves no wall.** No evidence table (`sidecar`, `lookup_response`) is read by the catalog resolver or projector, and the writes that change them (`scan.sidecars`, `library.setSettings`, `curation.lookup`) send no `library` or `list` event (`changes` in `apps/server/src/dispatch/lists.rs`). A scan that finds only sidecars leaves the catalog untouched.
+- **Evidence moves no wall.** No evidence table (`sidecar`, `lookup_response`) is read by the catalog resolver or projector, and the writes that change them (`scan.sidecars`, `library.setSettings`, `curation.lookup`) declare an empty invalidation set, so they send no `library` or `list` event (`Fanout::changed` in `apps/server/src/dispatch/lists.rs` tells only what a write declares). A scan that finds only sidecars leaves the catalog untouched.
 - **Bytes kept, layouts derived.** Sidecar bytes are durable and immutable, and layouts are a versioned pure function of them and the stored lengths, so a better reader is a new `LAYOUT_VERSION` and no rescan.
 - **Lengths from the stored duration.** Sectors are worked out from `duration_ms`, not from a sample count the payload does not carry, because the cut to the millisecond still fixes a whole number of sectors. A wrong layout fails safe: an exact disc lookup finds nothing.
 - **Read-only roots.** A sidecar is read and never written, renamed or removed, as audio is.

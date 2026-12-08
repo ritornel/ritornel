@@ -17,7 +17,7 @@ use ritornel_store::history_record::RECORD_VERSION;
 
 /// Method recorded on `library_revision` when counter reads update plays or
 /// device loves, so list/rating fanout refreshes both stats and ratings.
-pub const COUNTER_INGEST_METHOD: &str = "history.deviceCounters";
+pub(crate) const COUNTER_INGEST_METHOD: &str = "history.deviceCounters";
 
 /// Maximum play-count delta for a single object in one read that will be
 /// expanded into immutable `history_observation` rows. A corrupt counter jump

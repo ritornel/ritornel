@@ -588,9 +588,10 @@ async fn write_notifies_library_subscribers_with_catalog_revision(via: Via) {
         }
     }
     assert_eq!(library.len(), 1);
+    // Churning tags changes what is shown, and nothing else.
     assert_eq!(
         library[0].changed,
-        ritornel_client::contract::LibraryChange::ALL
+        [ritornel_client::contract::LibraryChange::Metadata]
     );
     let after = client
         .call::<AlbumsList>(&list_params(None, Some((0, 10)), None))

@@ -46,8 +46,8 @@ pub use recover::{
     settle,
 };
 pub use store::{
-    Doubt, DoubtFound, DoubtTarget, KnownEncode, SYNC_METHOD, SavedQuery, SettledRun, SyncInputs,
-    SyncSettings, SyncSnapshot, TrackMetadataRecipe,
+    Doubt, DoubtFound, DoubtTarget, KnownEncode, SavedQuery, SettledRun, SyncInputs, SyncSettings,
+    SyncSnapshot, TrackMetadataRecipe,
 };
 pub use subset::{Rule, Unit, claim};
 
