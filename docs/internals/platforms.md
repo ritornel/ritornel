@@ -130,7 +130,7 @@ What differs between systems sits in a `platform` module in each crate that need
 - The background service installs, runs with no console window at normal priority, starts the server again 10 seconds after it is killed, stops for `ritornelctl server stop`, is replaced while running, and uninstalls at once after an install with nothing left running. A real sign-out and sign-in has not been tried.
 - The media controls, driven through Windows' own session manager (`GlobalSystemMediaTransportControlsSessionManager`) on a server playing to `--output null`, show the track, its album, its cover and its length, and clear what the track before had. Play, pause, a position on the bar, and next reach the player, and the controls leave when the server stops. Hardware media keys and the flyout itself have not been tried by hand.
 
-**arm64 Linux** (the headless player in release, on GitHub's Ubuntu 24.04 arm64 runner, measured by `scripts/player-footprint.sh` at [`a73f446d`](https://github.com/ritornel/ritornel/actions/runs/47984669677/job/147202082697)):
+**arm64 Linux** (the headless player in release, on GitHub's Ubuntu 24.04 arm64 runner, measured by `scripts/player-footprint.sh` at `a73f446d`):
 
 - The engine's and the server's tests pass, the decoding ones bit for bit.
 - `ritornel-server` measured 35.5 MiB as built and 25.4 MiB stripped. `ritornelctl` measured 11.6 MiB as built and 7.8 MiB stripped. The stripped size limits in `budgets.toml` are 27 MiB and 8 MiB, respectively.

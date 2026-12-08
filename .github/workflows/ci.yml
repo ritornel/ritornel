@@ -587,7 +587,8 @@ jobs:
         run: mise run desktop:check
 
   passed:
-    # Branch protection requires this verdict. The retry workflow identifies it by name.
+    # Branch protection accepts skipped checks, so cancellation must produce a failure
+    # even on superseded commits. The retry workflow identifies this gate by name.
     name: CI passed
     if: ${{ always() }}
     needs: [plan, checks, linux-lint, linux-test-1, linux-test-2, linux-test-3, linux-hub, linux-desktop, macos, macos-desktop, windows, windows-desktop]

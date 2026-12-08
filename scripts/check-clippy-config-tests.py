@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
     def expect(want: bool, what: str, diagnostic: str = "") -> None:
         global failed
         result = run_check(root)
-        if (result.returncode == 0) != want or diagnostic not in result.stderr:
+        if (result.returncode == 0) != want or diagnostic not in result.stderr or "Traceback" in result.stderr:
             print(f"error: check-clippy-config.py should {'pass' if want else 'fail'} {what}\n{result.stderr}", file=sys.stderr)
             failed = True
 
@@ -123,6 +123,34 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-clippy-") as tmp:
 
     write(root / "Cargo.toml", workspace + 'all = { level = "allow", priority = 1 }\n')
     expect(False, "when the root allows the Clippy all group", "must not allow `all`")
+    write(root / "Cargo.toml", workspace)
+
+    for unsafe in ('unsafe_code = "deny"\n', ''):
+        write(root / "Cargo.toml", workspace.replace('unsafe_code = "forbid"\n', unsafe))
+        expect(False, "when the root unsafe_code floor is weakened or removed", "error: Cargo.toml: rust.unsafe_code")
+        expect(False, "when a crate inherits that weaker floor", "ritornel-domain/Cargo.toml: rust.unsafe_code")
+    write(root / "Cargo.toml", workspace.replace('panic = "warn"', 'panic = "deny"'))
+    for group in ("all", "correctness", "suspicious", "style", "complexity", "perf", "pedantic",
+                  "restriction", "nursery", "cargo"):
+        write_crate(domain, custom + f'{group} = {{ level = "allow", priority = 1 }}\n')
+        expect(False, f"when a crate allows the {group} group", f"must not allow `{group}`")
+    write_crate(domain, custom + 'suspicious = { level = "warn", priority = 1 }\n')
+    expect(False, "when a weaker group has higher priority", "clippy.suspicious")
+    write_crate(domain, custom.replace('level = "deny"', 'level = "deny", priority = -1') + 'suspicious = "warn"\n')
+    expect(False, "when a required lint has lower priority than the group", "clippy.suspicious")
+    write_crate(domain, custom + 'pedantic = "warn"\n')
+    expect(False, "when a weaker group has equal priority", "clippy.pedantic")
+    write_crate(domain, custom + 'pedantic = { level = "warn", priority = -1 }\n')
+    expect(True, "when a weaker group has lower priority")
+    write_crate(domain, custom.replace('[lints.clippy]', 'warnings = "allow"\n[lints.clippy]'))
+    expect(False, "when rust.warnings is allowed", "must not allow `warnings`")
+    write_crate(domain, custom.replace('[lints.clippy]', 'warnings = "deny"\n[lints.clippy]'))
+    expect(False, "when rust.warnings is weaker at equal priority", "rust.warnings")
+    write_crate(domain, custom.replace('level = "deny"', 'priority = 1'))
+    expect(False, "when a lint table lacks its level", "clippy.panic")
+    write_crate(domain, '[lints]\nclippy = "warn"\n')
+    expect(False, "when a tool has no lint table", "clippy must be a table")
+    write_crate(domain, inherited)
     write(root / "Cargo.toml", workspace)
 
     # Dropping a root ban in a crate clippy.toml fails.
