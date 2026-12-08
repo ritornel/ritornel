@@ -15,7 +15,10 @@ use ritornel_contract::{
 use ritornel_engine::{JobState, OsEntropy, ScanSettings, ServerStore, scan_summary};
 use serde_json::{Value, json};
 
-use super::{Backend, Folder, Now, SIGNALS, Signal, Signals, Watch, WatchRun, receive, tick};
+use super::{
+    Backend, Folder, Now, SIGNALS, Signal, Signals, WATCHER_PANIC_STATUS, Watch, WatchRun, receive,
+    tick,
+};
 use crate::data_dir::DataDir;
 use crate::dispatch::{Core, Stores};
 use crate::session::{Session, SessionGrant};
@@ -630,10 +633,10 @@ fn set_watching_from_off_with_unreadable_trigger_is_kept_and_answered() {
                 .unwrap();
         })
         .unwrap();
-    let mut kept_before = false;
-    for (n, on) in [(1, true), (2, false)] {
-        let mut params = json!({ "commandId": CommandId::from(Id::from_bytes([n; 16])) });
-        params["on"] = json!(on);
+    let watching = rig.core.watching().unwrap();
+    watching.show(Some("watching is turned off".to_owned()), Vec::new());
+    let set = |n: u8, on: bool| {
+        let params = json!({ "commandId": CommandId::from(Id::from_bytes([n; 16])), "on": on });
         let request = Frame::Request(Request {
             id: RequestId::Number(n.into()),
             method: "sources.setWatching".to_owned(),
@@ -642,24 +645,29 @@ fn set_watching_from_off_with_unreadable_trigger_is_kept_and_answered() {
         let Some(Frame::Response(response)) = rig.core.dispatch(&rig.session, request) else {
             panic!("a request gets a response");
         };
-        let kept = rig
-            .core
-            .with_stores(|stores| stores.server().watching())
-            .unwrap()
-            .unwrap();
-        // Refused, nothing changed; answered, the toggle was kept.
-        match response.outcome {
-            Ok(answer) => {
-                assert_eq!(kept, on);
-                assert_eq!(answer["watch"]["enabled"], json!(on));
-            }
-            Err(error) => {
-                assert_eq!(error.data.code, ritornel_contract::ErrorCode::Internal);
-                assert_eq!(kept, kept_before);
-            }
-        }
-        kept_before = kept;
-    }
+        response.outcome.expect("the toggle is answered")
+    };
+    let kept = || {
+        let watching = rig.core.with_stores(|stores| stores.server().watching());
+        watching.unwrap().unwrap()
+    };
+    set(0x51, false);
+    let answer = set(0x52, true);
+    assert_eq!(answer["watch"]["enabled"], json!(true));
+    assert_eq!(answer["watch"]["on"], json!(true));
+    assert_eq!(answer["watch"]["off"], json!(null));
+    assert_eq!(answer["watch"]["folders"], json!([]));
+    assert!(kept());
+    // An older command sent again answers with the setting as it is now.
+    let replayed = set(0x51, false);
+    assert_eq!(replayed["watch"]["enabled"], json!(true));
+    assert!(kept());
+    // A watcher that stopped for good stays off whatever the setting.
+    watching.show(Some(WATCHER_PANIC_STATUS.to_owned()), Vec::new());
+    let answer = set(0x53, true);
+    assert_eq!(answer["watch"]["enabled"], json!(true));
+    assert_eq!(answer["watch"]["on"], json!(false));
+    assert_eq!(answer["watch"]["off"], json!(WATCHER_PANIC_STATUS));
 }
 
 #[test]

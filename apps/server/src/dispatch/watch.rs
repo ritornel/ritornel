@@ -79,17 +79,25 @@ impl Core {
     }
 
     fn watch_off_in(&self, stores: &Stores) -> Option<String> {
+        match stores.server().watching() {
+            Ok(enabled) => self.watch_off_for(enabled),
+            Err(failed) => Some(failed.to_string()),
+        }
+    }
+
+    /// Why watching is off with the setting `enabled`, read already: a
+    /// watcher that stopped for good stays off whatever the setting.
+    fn watch_off_for(&self, enabled: bool) -> Option<String> {
+        if let Some(fatal) = self.watching().and_then(Watching::fatal_off) {
+            return Some(fatal);
+        }
         if !self.watching().is_some_and(|watching| watching.run().on) {
             return Some("this run of the server does not watch".to_owned());
         }
         if lock(&self.this).role != ServerRole::Hub {
             return Some("this server is not the library's hub".to_owned());
         }
-        match stores.server().watching() {
-            Ok(true) => None,
-            Ok(false) => Some("watching is turned off".to_owned()),
-            Err(failed) => Some(failed.to_string()),
-        }
+        (!enabled).then(|| "watching is turned off".to_owned())
     }
 
     /// The folders the hub watches: each folder source's root and each
@@ -354,13 +362,14 @@ impl Core {
             self.watching_set(params.on);
         }
         // Once kept, the toggle is answered with the setting as stored, which
-        // a newer command may have changed since this one.
-        let off = self.watch_off_in(stores);
+        // a newer command may have changed since this one, read in the same
+        // transaction.
+        let off = self.watch_off_for(changed.watching);
         Ok(WatchingSet {
             receipt: Receipt::done(params.command_id, None),
             watch: WatchStatus {
                 on: off.is_none(),
-                enabled: stores.server().watching().unwrap_or(params.on),
+                enabled: changed.watching,
                 off,
                 folders: before.folders,
             },

@@ -989,6 +989,14 @@ impl Watching {
         lock(&self.shown).clone()
     }
 
+    /// The watcher's fatal stop, which no setting undoes.
+    pub(crate) fn fatal_off(&self) -> Option<String> {
+        let (off, _) = &*lock(&self.shown);
+        off.as_deref()
+            .filter(|off| *off == WATCHER_PANIC_STATUS)
+            .map(str::to_owned)
+    }
+
     fn show(&self, off: Option<String>, folders: Vec<Shown>) {
         *lock(&self.shown) = (off, folders);
     }
