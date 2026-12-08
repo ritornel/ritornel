@@ -1,10 +1,17 @@
 # Size and surface budgets for Ritornel (protected by .github/CODEOWNERS).
 #
 # Every crate in the root Cargo workspace and apps/desktop must appear under
-# [crates]; an unlisted crate fails CI. Every cap below is locked at or just
-# above the measured v0.2 figures (5a2f7904), so surface area can only shrink
-# from here: raising one is a deliberate, reviewed change to this file. Test code is
-# unbudgeted so caps never reward deleting tests.
+# [crates]; an unlisted crate fails CI. Every cap below is set at or just
+# above the measured v0.2 figures (5a2f7904).
+#
+# These caps are tripwires, not design constraints. No cap justifies shaping
+# code to fit it: never hand-write what a generator should produce, merge
+# types, calls or tables to avoid a count, drop documentation or error text,
+# or move code where a counter cannot see it. Crossing a cap stops the work
+# for a measurement: what crossed, by how much, and why. The fix is then
+# either a real deletion elsewhere or an exact measured raise, reviewed like
+# any change to this file, with its reason recorded beside the cap. Test code
+# is unbudgeted so caps never reward deleting tests.
 #
 # "Code lines" are lines holding code or part of a literal, outside test files,
 # `#[cfg(test)]` modules (inline or in their own files) and `#[cfg(test)]`
