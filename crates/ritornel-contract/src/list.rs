@@ -988,11 +988,11 @@ pub struct TrackRow {
 #[serde(rename_all = "camelCase")]
 pub struct ListSupport {
     /// The kind.
-    #[cfg_attr(test, ts(type = "ListKind | (string & {})"))]
+    #[cfg_attr(test, ts(as = "crate::open::Open<ListKind>"))]
     pub kind: ListKind,
     /// The orders it can be read in, the first being the one it takes
     /// when none is named.
-    #[cfg_attr(test, ts(type = "Array<SortKey | (string & {})>"))]
+    #[cfg_attr(test, ts(as = "Vec<crate::open::Open<SortKey>>"))]
     pub sorts: Vec<SortKey>,
     /// The predicates a filter on it may use.
     pub predicates: Vec<PredicateName>,

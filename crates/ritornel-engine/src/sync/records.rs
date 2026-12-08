@@ -912,34 +912,20 @@ fn end_epoch(write: &Write<'_>, target: i64, reason: &str) -> Result<(), Error> 
     Ok(())
 }
 
-/// A target by its ID, and what reading it alone came to.
-pub type TargetRead = (Id, Result<SyncTarget, Error>);
-
 impl LibraryStore {
     /// Every target that is not forgotten, from the first seen, without its
     /// rules, which are left empty: what each is and where, which a rule this
     /// server cannot read does not hold up for the others.
     pub fn sync_targets_without_rules(&self) -> Result<Vec<SyncTarget>, Error> {
-        let each = self.read_targets(false)?.into_iter();
-        each.map(|(_, target)| target).collect()
-    }
-
-    /// Every target by its ID, each read alone, so that a list of many can
-    /// leave out one whose stored words this server does not know.
-    pub fn sync_targets_each(&self) -> Result<Vec<TargetRead>, Error> {
-        self.read_targets(true)
-    }
-
-    fn read_targets(&self, with_rules: bool) -> Result<Vec<TargetRead>, Error> {
         self.read_snapshot(|connection| {
             let mut statement = connection.prepare_cached(&format!("{TARGET} ORDER BY t.id"))?;
             let found: Vec<Bare> = statement
                 .query_map([], bare)?
                 .collect::<Result<_, rusqlite::Error>>()?;
-            Ok(found
+            found
                 .into_iter()
-                .map(|one| (one.target.id, one.whole(connection, with_rules)))
-                .collect())
+                .map(|one| one.whole(connection, false))
+                .collect()
         })
     }
 

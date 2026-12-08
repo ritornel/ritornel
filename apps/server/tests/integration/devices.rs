@@ -2712,7 +2712,7 @@ async fn a_folder_that_moved_is_bound_again_by_its_marker() {
 /// refused before anything is written: it keeps its place, its name and no
 /// receipt.
 #[tokio::test]
-async fn a_moved_folder_with_an_unreadable_rule_is_not_bound_again() {
+async fn moved_folder_with_unreadable_rule_is_not_bound_again() {
     bounded(async {
         let rig = Rig::new().await;
         let (device, path) = rig.set_up("car").await;

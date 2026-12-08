@@ -185,7 +185,7 @@ pub struct ServersEvent {
     pub capabilities: Vec<String>,
     /// On a satellite whose hub is reachable, the permissions its hub link holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional, type = "Array<Permission | (string & {})>"))]
+    #[cfg_attr(test, ts(as = "Option<Vec<crate::open::Open<Permission>>>"))]
     pub hub_permissions: Option<Vec<Permission>>,
     /// On a satellite whose hub is reachable, the contract version its hub speaks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,7 +232,7 @@ pub struct Subscriptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_id: Option<PlayerId>,
     /// Topics held for the requested player, or local topics when the request omitted the player.
-    #[cfg_attr(test, ts(type = "Array<Topic | (string & {})>"))]
+    #[cfg_attr(test, ts(as = "Vec<crate::open::Open<Topic>>"))]
     pub topics: Vec<Topic>,
     /// Current server and hub snapshot returned when subscribing to the local
     /// `servers` topic, closing any gap between `server.hello` and subscription.

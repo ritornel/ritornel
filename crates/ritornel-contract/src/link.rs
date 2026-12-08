@@ -239,7 +239,7 @@ pub struct SatelliteStatus {
     pub linked_at_ms: i64,
     /// The permissions granted to this satellite's link session.
     #[serde(default)]
-    #[cfg_attr(test, ts(type = "Array<Permission | (string & {})>"))]
+    #[cfg_attr(test, ts(as = "Vec<crate::open::Open<Permission>>"))]
     pub permissions: Vec<Permission>,
     /// The named role matching its permissions, if unchanged from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

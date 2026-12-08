@@ -1745,7 +1745,7 @@ export type Descriptor = {
   /**
    * The permissions this session holds.
    */
-  permissions: Array<Permission | (string & {})>,
+  permissions: Array<Open<Permission>>,
   /**
    * The named role this session's permissions match, when unchanged from it.
    */
@@ -1753,7 +1753,7 @@ export type Descriptor = {
   /**
    * On a satellite, the permissions its hub link holds when known.
    */
-  hubPermissions?: Array<Permission | (string & {})>,
+  hubPermissions?: Array<Open<Permission>>,
   /**
    * On a satellite, the contract version its hub speaks when known.
    */
@@ -6938,12 +6938,12 @@ export type ListSupport = {
   /**
    * The kind.
    */
-  kind: ListKind | (string & {}),
+  kind: Open<ListKind>,
   /**
    * The orders it can be read in, the first being the one it takes
    * when none is named.
    */
-  sorts: Array<SortKey | (string & {})>,
+  sorts: Array<Open<SortKey>>,
   /**
    * The predicates a filter on it may use.
    */
@@ -9482,7 +9482,7 @@ export type SatelliteStatus = {
   /**
    * The permissions granted to this satellite's link session.
    */
-  permissions: Array<Permission | (string & {})>,
+  permissions: Array<Open<Permission>>,
   /**
    * The named role matching its permissions, if unchanged from it.
    */
@@ -9713,7 +9713,7 @@ export type SearchResults = {
    * records before tracks among equals. Return opens it. Omitted when
    * nothing matched.
    */
-  top?: ListKind | (string & {}),
+  top?: Open<ListKind>,
   /**
    * The library revision this was read at.
    */
@@ -9957,7 +9957,7 @@ export type ServersEvent = {
   /**
    * On a satellite whose hub is reachable, the permissions its hub link holds.
    */
-  hubPermissions?: Array<Permission | (string & {})>,
+  hubPermissions?: Array<Open<Permission>>,
   /**
    * On a satellite whose hub is reachable, the contract version its hub speaks.
    */
@@ -10567,7 +10567,7 @@ export type Subscriptions = {
   /**
    * Topics held for the requested player, or local topics when the request omitted the player.
    */
-  topics: Array<Topic | (string & {})>,
+  topics: Array<Open<Topic>>,
   /**
    * Current server and hub snapshot returned when subscribing to the local
    * `servers` topic, closing any gap between `server.hello` and subscription.

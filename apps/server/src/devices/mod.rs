@@ -701,6 +701,15 @@ impl Devices {
         (!gone.contains(&id)).then(|| self.known(id))
     }
 
+    /// The device if it is known and not forgotten. None is made known.
+    pub(crate) fn held(&self, id: Id) -> Option<Arc<Device>> {
+        let gone = lock(&self.gone);
+        if gone.contains(&id) {
+            return None;
+        }
+        self.get(id)
+    }
+
     /// Says that a device is about to be forgotten, before the library is
     /// told: no look finds it from then on, and a player that is attached is
     /// new again only once it has been away.

@@ -1335,14 +1335,11 @@ fn stored_rule_with_unknown_word_fails_reads_of_its_rules_only() {
             matches!(places.as_slice(), [target] if target.id == at.target),
             "{spoil}"
         );
-        let each = at.library.sync_targets_each().unwrap();
-        assert!(matches!(each.as_slice(), [(id, read)] if *id == at.target && read.is_err()));
         at.library.list_albums(&ListParams::default()).unwrap();
         assert!(at.library.sync_run(at.target, run_id(1)).is_ok(), "{spoil}");
         set(mend);
         let mended = at.library.sync_target(at.target).unwrap().unwrap();
         assert_eq!(mended.rules.len(), 1);
-        assert!(at.library.sync_targets_each().unwrap()[0].1.is_ok());
     }
 }
 

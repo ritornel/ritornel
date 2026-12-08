@@ -248,12 +248,29 @@ impl<'a> Schema<'a> {
     }
 }
 
-/// The first word an enum's schema names.
-fn known(schema: &Value) -> Value {
+/// The words an enum's schema names, in order.
+fn words(schema: &Value) -> impl Iterator<Item = &Value> {
     let branches = schema["oneOf"].as_array().into_iter().flatten();
     let constants = branches.filter_map(|branch| branch.get("const"));
-    let words = schema["enum"].as_array().into_iter().flatten();
-    constants.chain(words).next().unwrap().clone()
+    constants.chain(schema["enum"].as_array().into_iter().flatten())
+}
+
+/// The first word an enum's schema names.
+fn known(schema: &Value) -> Value {
+    words(schema).next().unwrap().clone()
+}
+
+/// The words an enum's schema names, as serde says it expected them.
+fn expected(schema: &Value) -> String {
+    let quoted: Vec<_> = words(schema)
+        .map(|word| format!("`{}`", word.as_str().unwrap()))
+        .collect();
+    match quoted.as_slice() {
+        [] => "there are no variants".to_owned(),
+        [one] => format!("expected {one}"),
+        [one, two] => format!("expected {one} or {two}"),
+        all => format!("expected one of {}", all.join(", ")),
+    }
 }
 
 /// Reads a call's params by name, as the server does.
@@ -301,13 +318,12 @@ fn every_open_word_in_params_is_refused_when_unknown() {
             let why = read(with_unknown.clone()).err().unwrap_or_else(|| {
                 panic!("{method} reads {open} {UNKNOWN:?} at {path:?}: {with_unknown}")
             });
-            // The refusal names the word and the words the server knows.
-            let first = known(&schema.defs[open.as_str()]);
+            // The refusal names the word and every word the server knows.
             let expected = format!(
-                "unknown variant `{UNKNOWN}`, expected one of `{}`",
-                first.as_str().unwrap()
+                "unknown variant `{UNKNOWN}`, {}",
+                expected(&schema.defs[open.as_str()])
             );
-            assert!(why.starts_with(&expected), "{method} {path:?}: {why}");
+            assert_eq!(why, expected, "{method} {path:?}");
             tried += 1;
         }
     }

@@ -651,34 +651,40 @@ impl Shown<'_> {
 
     /// The target `id`, with what it does now.
     fn target(&self, id: Id) -> Result<(Now, SyncTarget), RpcError> {
-        let known = self.core.synced().get(id);
-        let now = match &known {
-            Some(device) => Now::of(device),
-            // One that is not there is not known from now on.
+        self.read(id).map_err(in_library)?.ok_or_else(no_device)
+    }
+
+    /// The target `id`, with what it does now, or `None` if it is not stored
+    /// or is forgotten, which is never made known again. What it does is read
+    /// first: a change moves the revision once it is stored, so an answer may
+    /// be older than its revision but never newer.
+    fn read(&self, id: Id) -> Result<Option<(Now, SyncTarget)>, ritornel_engine::Error> {
+        let synced = self.core.synced();
+        let held = match synced.held(id) {
+            Some(held) => held,
+            // One not held is known from now on only once it is found stored.
             None => {
-                self.library
-                    .sync_target(id)
-                    .map_err(in_library)?
-                    .ok_or_else(no_device)?;
-                Now::of(&self.core.synced().known(id))
+                if self.library.sync_target(id)?.is_none() {
+                    return Ok(None);
+                }
+                let Some(held) = synced.known_still(id) else {
+                    return Ok(None);
+                };
+                held
             }
         };
-        let target = self
-            .library
-            .sync_target(id)
-            .map_err(in_library)?
-            .ok_or_else(no_device)?;
-        Ok((now, target))
+        let now = Now::of(&held);
+        Ok(self.library.sync_target(id)?.map(|target| (now, target)))
     }
 
-    fn device(&self, target: &SyncTarget) -> Result<WireDevice, RpcError> {
-        self.device_of(&self.core.synced().known(target.id), target)
+    fn device(&self, id: Id) -> Result<WireDevice, RpcError> {
+        let (now, target) = self.target(id)?;
+        self.shown(&now, &target)
     }
 
-    fn device_of(&self, held: &Device, target: &SyncTarget) -> Result<WireDevice, RpcError> {
-        let now = Now::of(held);
+    fn shown(&self, now: &Now, target: &SyncTarget) -> Result<WireDevice, RpcError> {
         let plan = self.plan(target.id)?;
-        self.with_plan(&now, target, plan.as_ref())
+        self.with_plan(now, target, plan.as_ref())
     }
 
     fn with_plan(
@@ -1231,19 +1237,19 @@ impl Core {
             .ok_or_else(no_device)
     }
 
-    /// Every device. One whose stored words this server does not know is
-    /// left out, and a warning logged, rather than fail the list.
+    /// Every device. One forgotten since the list was read is left out, and
+    /// one whose stored words this server does not know is left out with a
+    /// warning, rather than fail the list.
     fn devices_list(&self, at: &Shown<'_>) -> Result<DeviceList, RpcError> {
         let mut devices = Vec::new();
-        for (id, target) in at.library.sync_targets_each().map_err(in_library)? {
-            match target {
-                // One forgotten since the list was read is left out, not
-                // brought back.
-                Ok(target) => {
-                    if let Some(held) = self.synced().known_still(target.id) {
-                        devices.push(at.device_of(&held, &target)?);
-                    }
-                }
+        let stored = at
+            .library
+            .sync_targets_without_rules()
+            .map_err(in_library)?;
+        for id in stored.into_iter().map(|target| target.id) {
+            match at.read(id) {
+                Ok(Some((now, target))) => devices.push(at.shown(&now, &target)?),
+                Ok(None) => {}
                 Err(error @ ritornel_engine::Error::Corrupt(_)) => {
                     tracing::warn!(device = %id, %error, "leaving out a device it cannot read");
                 }
@@ -1561,7 +1567,7 @@ impl Core {
     ) -> Result<DeviceUpdated, RpcError> {
         Ok(DeviceUpdated {
             receipt: Receipt::done(command.into(), rev.map(revision)),
-            device: at.device(&self.target(at, target)?)?,
+            device: at.device(target)?,
         })
     }
 
@@ -2634,15 +2640,13 @@ mod tests {
         assert_eq!(worst([Skipped, Done].into_iter()), Done);
     }
 
-    /// `devices.set`'s `folderPurpose`, on a folder added as a plain copy.
-    mod folder_purpose {
+    /// A server with a library and a folder device, called as a client does.
+    mod rig {
         use std::sync::Arc;
 
-        use ritornel_contract::Id;
-        use ritornel_contract::transcode::Mp3;
         use ritornel_contract::{
-            CONTRACT_VERSION, CommandId, DeviceDetail, DeviceFormat, DeviceHiRes, DeviceId,
-            DeviceLossyTarget, Frame, MIN_CONTRACT_VERSION, Request, RequestId,
+            CONTRACT_VERSION, CommandId, DeviceDetail, DeviceFormat, DeviceId, Frame, Id,
+            MIN_CONTRACT_VERSION, Request, RequestId, RpcError,
         };
         use serde_json::{Value, json};
 
@@ -2650,7 +2654,12 @@ mod tests {
         use crate::session::{Session, SessionGrant};
         use crate::testing::Scratch;
 
-        fn call(core: &Core, session: &Session, method: &str, params: Value) -> Value {
+        fn outcome(
+            core: &Core,
+            session: &Session,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, RpcError> {
             let request = Frame::Request(Request {
                 id: RequestId::Number(1),
                 method: method.to_owned(),
@@ -2659,8 +2668,11 @@ mod tests {
             let Some(Frame::Response(response)) = core.dispatch(session, request) else {
                 panic!("a request gets a response");
             };
-            response
-                .outcome
+            response.outcome
+        }
+
+        fn call(core: &Core, session: &Session, method: &str, params: Value) -> Value {
+            outcome(core, session, method, params)
                 .unwrap_or_else(|error| panic!("{method}: {error}"))
         }
 
@@ -2668,16 +2680,16 @@ mod tests {
             json!(CommandId::from(Id::from_bytes([byte; 16])))
         }
 
-        struct Folder {
-            core: Arc<Core>,
+        pub(super) struct Folder {
+            pub(super) core: Arc<Core>,
             session: Arc<Session>,
-            device: DeviceId,
-            _scratch: Scratch,
+            pub(super) device: DeviceId,
+            pub(super) scratch: Scratch,
             keys: std::cell::Cell<u8>,
         }
 
         impl Folder {
-            fn new() -> Self {
+            pub(super) fn new() -> Self {
                 let (core, scratch) = crate::testing::core();
                 let session = core.open_session(SessionGrant::OWNER).unwrap();
                 let hello = json!({
@@ -2692,45 +2704,70 @@ mod tests {
                     "library.create",
                     json!({ "commandId": key(1) }),
                 );
-                let path = scratch.path().join("folder");
-                std::fs::create_dir_all(&path).unwrap();
-                let added = call(
-                    &core,
-                    &session,
-                    "devices.addFolder",
-                    json!({
-                        "commandId": key(2), "path": path, "name": "folder",
-                        "purpose": "plain_copy",
-                    }),
-                );
-                let device = serde_json::from_value(added["device"]["deviceId"].clone()).unwrap();
-                Self {
+                let mut folder = Self {
                     core,
                     session,
-                    device,
-                    _scratch: scratch,
-                    keys: std::cell::Cell::new(3),
-                }
+                    device: DeviceId::from(Id::from_bytes([0; 16])),
+                    scratch,
+                    keys: std::cell::Cell::new(2),
+                };
+                folder.device = folder.add("folder");
+                folder
             }
 
-            fn set(&self, mut params: Value) {
-                let at = self.keys.replace(self.keys.get() + 1);
-                params["commandId"] = key(at);
-                params["deviceId"] = json!(self.device);
-                call(&self.core, &self.session, "devices.set", params);
-            }
-
-            fn settings(&self) -> (DeviceFormat, Option<u32>) {
-                let got = call(
-                    &self.core,
-                    &self.session,
-                    "devices.get",
-                    json!({ "deviceId": self.device }),
+            /// Adds another folder device, named `name`.
+            pub(super) fn add(&self, name: &str) -> DeviceId {
+                let path = self.scratch.path().join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                let added = self.call(
+                    "devices.addFolder",
+                    json!({ "commandId": self.key(), "path": path, "name": name,
+                        "purpose": "plain_copy" }),
                 );
+                serde_json::from_value(added["device"]["deviceId"].clone()).unwrap()
+            }
+
+            fn key(&self) -> Value {
+                key(self.keys.replace(self.keys.get() + 1))
+            }
+
+            pub(super) fn outcome(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+                outcome(&self.core, &self.session, method, params)
+            }
+
+            pub(super) fn call(&self, method: &str, params: Value) -> Value {
+                call(&self.core, &self.session, method, params)
+            }
+
+            /// Sets the folder device as `params` say, and gives the params
+            /// it was set with, to replay.
+            pub(super) fn set(&self, params: Value) -> Value {
+                self.set_of(self.device, params)
+            }
+
+            /// Sets `device` as `params` say, as [`Self::set`] does.
+            pub(super) fn set_of(&self, device: DeviceId, mut params: Value) -> Value {
+                params["commandId"] = self.key();
+                params["deviceId"] = json!(device);
+                self.call("devices.set", params.clone());
+                params
+            }
+
+            pub(super) fn settings(&self) -> (DeviceFormat, Option<u32>) {
+                let got = self.call("devices.get", json!({ "deviceId": self.device }));
                 let detail: DeviceDetail = serde_json::from_value(got).unwrap();
                 (detail.settings.format, detail.settings.cover_px)
             }
         }
+    }
+
+    /// `devices.set`'s `folderPurpose`, on a folder added as a plain copy.
+    mod folder_purpose {
+        use ritornel_contract::transcode::Mp3;
+        use ritornel_contract::{DeviceFormat, DeviceHiRes, DeviceLossyTarget};
+        use serde_json::json;
+
+        use super::rig::Folder;
 
         fn mp3(mode: Mp3) -> DeviceFormat {
             DeviceFormat::Encode {
@@ -2772,6 +2809,83 @@ mod tests {
             folder.set(json!({ "coverPx": 300 }));
             folder.set(json!({ "folderPurpose": "plain_copy", "format": mp3(Mp3::V2) }));
             assert_eq!(folder.settings(), (mp3(Mp3::V2), Some(300)));
+        }
+    }
+
+    /// A device forgotten while a read of it is under way: the forget is
+    /// said, and the device let go, before the library is told.
+    mod forgotten {
+        use ritornel_contract::{DeviceId, DeviceList, ErrorCode, Id, SyncRuleId};
+        use serde_json::{Value, json};
+
+        use super::rig::Folder;
+
+        /// Forgets `device` as far as a forget goes before the library is
+        /// told, and gives its ID.
+        fn forgetting(folder: &Folder, device: DeviceId) -> Id {
+            let id = Id::from(device);
+            let read = folder
+                .core
+                .with_library(|_, library| library.sync_target(id));
+            let target = read.unwrap().unwrap().unwrap();
+            let synced = folder.core.synced();
+            synced.forgetting(&target);
+            synced.forget(&synced.get(id).unwrap());
+            id
+        }
+
+        fn not_found(answer: Result<Value, ritornel_contract::RpcError>) -> bool {
+            answer.is_err_and(|error| error.kind() == ErrorCode::NotFound)
+        }
+
+        #[test]
+        fn read_is_not_found_and_device_not_known_again() {
+            let folder = Folder::new();
+            let id = forgetting(&folder, folder.device);
+            let got = folder.outcome("devices.get", json!({ "deviceId": folder.device }));
+            assert!(not_found(got));
+            assert!(folder.core.synced().get(id).is_none());
+        }
+
+        #[test]
+        fn replayed_change_is_not_found_and_device_not_known_again() {
+            let folder = Folder::new();
+            let set = folder.set(json!({ "name": "renamed" }));
+            let id = forgetting(&folder, folder.device);
+            assert!(not_found(folder.outcome("devices.set", set)));
+            assert!(folder.core.synced().get(id).is_none());
+        }
+
+        #[test]
+        fn device_never_stored_is_not_known() {
+            let folder = Folder::new();
+            let never = DeviceId::from(Id::from_bytes([0x77; 16]));
+            let got = folder.outcome("devices.get", json!({ "deviceId": never }));
+            assert!(not_found(got));
+            assert!(folder.core.synced().get(Id::from(never)).is_none());
+        }
+
+        #[test]
+        fn list_leaves_out_forgotten_and_unreadable_devices() {
+            let folder = Folder::new();
+            let gone = folder.add("gone");
+            let spoiled = folder.add("spoiled");
+            let rule = json!({
+                "syncRuleId": SyncRuleId::from(Id::from_bytes([0x51; 16])),
+                "role": "in_order", "list": "albums", "query": {}, "unit": "albums",
+            });
+            folder.set_of(spoiled, json!({ "rules": [rule] }));
+            let db = folder.scratch.path().join("data").join("library.db");
+            let db = rusqlite::Connection::open(db).unwrap();
+            let spoil = r#"UPDATE sync_rule SET query_json =
+                replace(query_json, '"albums"', '"playlists"')"#;
+            assert_eq!(db.execute(spoil, []).unwrap(), 1);
+            forgetting(&folder, gone);
+            let listed: DeviceList =
+                serde_json::from_value(folder.call("devices.list", json!({}))).unwrap();
+            let listed: Vec<_> = listed.devices.iter().map(|d| d.device_id).collect();
+            assert_eq!(listed, [folder.device]);
+            assert!(folder.core.synced().get(Id::from(gone)).is_none());
         }
     }
 }
