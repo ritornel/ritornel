@@ -75,10 +75,10 @@ fn parse_state(text: &str) -> Option<JobState> {
     [
         JobState::Queued,
         JobState::Running,
-        JobState::Cancelling,
+        JobState::Canceling,
         JobState::Succeeded,
         JobState::Failed,
-        JobState::Cancelled,
+        JobState::Canceled,
     ]
     .into_iter()
     .find(|state| state.as_str() == text)
@@ -336,7 +336,7 @@ fn end(
         return Ok(current);
     }
     let (final_state, final_error) = if current.cancel_requested && state == JobState::Succeeded {
-        (JobState::Cancelled, None)
+        (JobState::Canceled, None)
     } else {
         (state, error)
     };
@@ -428,7 +428,7 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
            AND command_uuid NOT IN (SELECT command_uuid FROM handoff WHERE command_uuid IS NOT NULL)
            AND NOT EXISTS (
                SELECT 1 FROM job WHERE public_uuid = unhex(command_receipt.result_json, '-')
-                 AND state IN ('queued', 'running', 'cancelling')
+                 AND state IN ('queued', 'running', 'canceling')
            )",
         (now_ms.saturating_sub(RECEIPT_LIFE_MS), latest_loads_json),
     )?;
@@ -631,7 +631,7 @@ impl ServerStore {
             let running: Option<i64> = transaction
                 .query_row(
                     "SELECT id FROM job WHERE kind = ?1 AND dedupe_key = ?2
-                       AND state IN ('queued', 'running', 'cancelling')",
+                       AND state IN ('queued', 'running', 'canceling')",
                     (new.kind, &new.dedupe_key),
                     sql_row::scalar,
                 )
@@ -645,7 +645,7 @@ impl ServerStore {
                         let current = job_by_row(transaction, row)?;
                         // One being cancelled will do nothing more that is
                         // asked of it, and the command is kept for none.
-                        if current.state == JobState::Cancelling {
+                        if current.state == JobState::Canceling {
                             return Err(Error::JobEnding);
                         }
                         if let Some(params) = upgrade(&current.params_json) {
@@ -698,8 +698,8 @@ impl ServerStore {
     pub fn requeue_jobs_of_other_runs(&self, boot: Id) -> Result<usize, Error> {
         self.transact(move |transaction, now_ms, _| {
             transaction.execute(
-                "UPDATE job SET state = 'cancelled', finished_at_ms = ?2, claimed_boot_uuid = NULL
-                 WHERE state = 'cancelling' AND claimed_boot_uuid IS NOT ?1",
+                "UPDATE job SET state = 'canceled', finished_at_ms = ?2, claimed_boot_uuid = NULL
+                 WHERE state = 'canceling' AND claimed_boot_uuid IS NOT ?1",
                 (boot.as_bytes(), now_ms),
             )?;
             Ok(transaction.execute(
@@ -719,10 +719,10 @@ impl ServerStore {
             Ok(transaction.execute(
                 "UPDATE job
                  SET state = CASE WHEN cancel_requested_at_ms IS NULL THEN 'failed'
-                                  ELSE 'cancelled' END,
+                                  ELSE 'canceled' END,
                      error = CASE WHEN cancel_requested_at_ms IS NULL THEN ?2 END,
                      finished_at_ms = ?3, claimed_boot_uuid = NULL, current_label = NULL
-                 WHERE kind = ?1 AND state IN ('queued', 'running', 'cancelling')",
+                 WHERE kind = ?1 AND state IN ('queued', 'running', 'canceling')",
                 (kind, error, now_ms),
             )?)
         })
@@ -908,10 +908,11 @@ impl ServerStore {
             if receipt(transaction, &command)?.is_none() {
                 transaction.execute(
                     "UPDATE job SET cancel_requested_at_ms = coalesce(cancel_requested_at_ms, ?2),
-                                    state = CASE state WHEN 'queued' THEN 'cancelled'
-                                                       WHEN 'running' THEN 'cancelling' ELSE state END,
+                                    state = CASE state WHEN 'queued' THEN 'canceled'
+                                                       WHEN 'running' THEN 'canceling'
+                                                       ELSE state END,
                                     finished_at_ms = CASE state WHEN 'queued' THEN ?2 ELSE finished_at_ms END
-                     WHERE id = ?1 AND state IN ('queued', 'running', 'cancelling')",
+                     WHERE id = ?1 AND state IN ('queued', 'running', 'canceling')",
                     (found.id, now_ms),
                 )?;
                 record_receipt(transaction, &command, method, &id.to_string(), now_ms)?;
@@ -922,7 +923,7 @@ impl ServerStore {
         // stops a running job, while any acknowledged cancel is visible before
         // the caller or event stream sees it.
         if let Some(job) = &updated
-            && job.state == JobState::Cancelling
+            && job.state == JobState::Canceling
         {
             match self.cancels.lock() {
                 Ok(mut cancels) => {
@@ -976,7 +977,7 @@ impl ServerStore {
             JobRow::query_optional(
                 connection,
                 "FROM job WHERE kind = ?1 AND dedupe_key = ?2
-                   AND state IN ('queued', 'running', 'cancelling')",
+                   AND state IN ('queued', 'running', 'canceling')",
                 (kind, dedupe_key),
             )?
             .map(Job::try_from)
@@ -989,7 +990,8 @@ impl ServerStore {
     pub fn running(&self, kind: &str) -> Result<bool, Error> {
         self.read(|connection| {
             Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM job WHERE kind = ?1 AND state IN ('running', 'cancelling'))",
+                "SELECT EXISTS (SELECT 1 FROM job
+                                WHERE kind = ?1 AND state IN ('running', 'canceling'))",
                 [kind],
                 sql_row::scalar,
             )?)
@@ -1301,7 +1303,7 @@ mod tests {
             .unwrap();
         assert_eq!((found.id, created), (dying.id, false));
         store
-            .finish_job(dying.id, JobState::Cancelled, None)
+            .finish_job(dying.id, JobState::Canceled, None)
             .unwrap();
         let (fresh, created) = ask(11, "{\"full\":true}");
         assert!(created && fresh.id != dying.id);
@@ -1362,7 +1364,7 @@ mod tests {
         assert_eq!(store.fail_jobs_left("devices.sync", "gone").unwrap(), 3);
         for (job, state) in [
             (&running, JobState::Failed),
-            (&stopping, JobState::Cancelled),
+            (&stopping, JobState::Canceled),
             (&queued, JobState::Failed),
             (&other, JobState::Queued),
         ] {
@@ -1530,7 +1532,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (cancelled.state, cancelled.finished_at_ms),
-            (JobState::Cancelled, Some(T0))
+            (JobState::Canceled, Some(T0))
         );
         assert_eq!(
             store
@@ -1549,7 +1551,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (asked.state, asked.cancel_requested),
-            (JobState::Cancelling, true)
+            (JobState::Canceling, true)
         );
         // The worker sees the request when it saves its progress.
         assert!(
@@ -1559,7 +1561,7 @@ mod tests {
                 .cancel_requested
         );
         let ended = store
-            .finish_job(running.id, JobState::Cancelled, None)
+            .finish_job(running.id, JobState::Canceled, None)
             .unwrap();
         assert!(ended.state.ended());
         // A job that was asked to stop, and whose run then died, is
@@ -1574,7 +1576,7 @@ mod tests {
         store.requeue_jobs_of_other_runs(id(0xb2)).unwrap();
         assert_eq!(
             store.job(third.public_id).unwrap().unwrap().state,
-            JobState::Cancelled
+            JobState::Canceled
         );
     }
 
@@ -1599,7 +1601,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (ended.state, ended.error.as_deref(), ended.finished_at_ms),
-            (JobState::Cancelled, None, Some(T0 + 10))
+            (JobState::Canceled, None, Some(T0 + 10))
         );
         // Once ended, a second finish changes neither its state nor its time.
         clock.set(T0 + 20);
@@ -1608,7 +1610,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (again.state, again.finished_at_ms),
-            (JobState::Cancelled, Some(T0 + 10))
+            (JobState::Canceled, Some(T0 + 10))
         );
 
         // A real failure on a cancelling job still records the failure.

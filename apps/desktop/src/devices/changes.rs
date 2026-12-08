@@ -521,7 +521,7 @@ fn error_code_id(code: SyncActionErrorCode) -> &'static str {
         Code::DigestMismatch => "digest_mismatch",
         Code::Stopped => "stopped",
         Code::CutOff => "cut_off",
-        Code::NotAuthorised => "not_authorised",
+        Code::NotAuthorized => "not_authorized",
         Code::NoTrack => "no_track",
         Code::EpochEnded => "epoch_ended",
     }

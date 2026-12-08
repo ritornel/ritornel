@@ -28,11 +28,9 @@ use sha2::{Digest, Sha256};
 use crate::library_store::{OWN_PLAYER, Write, add_player_endpoint};
 use crate::{Client, Error, Id, WriteRequest};
 use ritornel_domain::scrobble::same_track;
-use ritornel_store::history_record::{
-    AdjustmentRecord, CorrectionRecord, RECORD_VERSION, ScrobbleRecord,
-};
+use ritornel_store::history_record::{AdjustmentRecord, RECORD_VERSION, ScrobbleRecord};
+pub use ritornel_store::history_record::{ContextId, LISTEN_RECORD_VERSION, ListenRecord};
 pub(crate) use ritornel_store::history_record::{CounterRecord, LineRecord};
-pub use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
 use ritornel_store::{HistoryInputs, HistorySnapshotToken, SelectSpec, sql_row};
 
 /// What a write that takes in a listen is called, as its [`WriteRequest`]
@@ -144,7 +142,7 @@ pub struct PlayRow {
     pub album: Option<String>,
     /// Audio rendered, where it is known: not for a play another service
     /// reported.
-    pub ms_played: Option<i64>,
+    pub played_ms: Option<i64>,
     /// The track's length.
     pub track_duration_ms: Option<i64>,
     /// What became of it.
@@ -218,7 +216,7 @@ pub struct ListenRow {
     /// See `start_position_ms`.
     pub end_position_ms: i64,
     /// Audio rendered.
-    pub ms_played: i64,
+    pub played_ms: i64,
     /// The listen it continues.
     pub continues: Option<Id>,
     /// The playing server's zone at the start.
@@ -242,7 +240,7 @@ fn play_id(endpoint: &[u8; 16], source_key: &[u8]) -> [u8; 16] {
 }
 
 const LISTEN_COLUMNS: &str = "o.id, o.endpoint_id, o.external_key, o.listener_id, o.source_item_id,
-    o.received_at_ms, o.sent_mono_ms, o.sent_boot_id, o.clock_skew_ms, o.zone_name, o.record
+    o.received_at_ms, o.sent_mono_ms, o.sent_boot_uuid, o.clock_skew_ms, o.zone_name, o.record
     FROM history_observation o WHERE o.kind = 'capture'";
 
 /// The record of an observation, read as its kind's type.
@@ -287,15 +285,17 @@ fn listen(row: &Row<'_>) -> rusqlite::Result<Listen> {
         handoff_mono_ms: record
             .handoff_mono_ms
             .filter(|_| record.end_reason == "shutdown"),
-        boot: *record.boot.as_bytes(),
-        continues: record.continues.map(|key| key.as_bytes().to_vec()),
-        ms_played: record.ms_played,
+        boot: *record.boot_id.as_bytes(),
+        continues: record
+            .continues_observation_id
+            .map(|id| id.as_bytes().to_vec()),
+        played_ms: record.played_ms,
         track_duration_ms: record.track_duration_ms,
         end_reason: EndReason::parse(&record.end_reason)
             .ok_or_else(|| unknown("endReason", &record.end_reason))?,
         context_kind: ContextKind::parse(&record.context_kind)
             .ok_or_else(|| unknown("contextKind", &record.context_kind))?,
-        context_ref: record.context_ref.map(|key| *key.as_bytes()),
+        context_uuid: record.context_id.map(|id| *id.id().as_bytes()),
         shuffle: record.shuffle,
     })
 }
@@ -355,31 +355,31 @@ pub(crate) use endpoint_log_clock_sql;
 const LINE_COLUMNS: &str = concat!(
     "o.id, o.endpoint_id, o.listener_id, held.source_item_id, o.record, held.written_at_ms,
     max(held.written_at_ms, min(r.read_at_ms, coalesce(held.ended_at_ms - 1, r.read_at_ms))),
-    r.device_clock_ms, r.host_clock_ms, ",
+    r.device_clock_at_ms, r.host_clock_at_ms, ",
     endpoint_log_clock_sql!("o.endpoint_id"),
     ", coalesce(r.host_zone, o.host_zone)
     FROM history_observation o
-    JOIN device_read r ON r.id = o.device_read_id AND r.kind = 'log'
+    JOIN device_read r ON r.id = o.device_read_id AND r.kind = 'device_log'
     JOIN device_object held ON held.id = o.device_object_id"
 );
 
 fn device_line(row: &Row<'_>) -> rusqlite::Result<DeviceLine> {
     let record: LineRecord = record_of(row, 4)?;
-    let device_clock_ms: Option<i64> = row.get(7)?;
-    let host_clock_ms: Option<i64> = row.get(8)?;
+    let device_clock_at_ms: Option<i64> = row.get(7)?;
+    let host_clock_at_ms: Option<i64> = row.get(8)?;
     let log_clock: String = row.get(9)?;
     Ok(DeviceLine {
         observation: ObservationKey::from_raw(row.get(0)?),
         endpoint: EndpointKey::from_raw(row.get(1)?),
         listener: ListenerKey::from_raw(row.get(2)?),
         source_item: SourceItemKey::from_raw(row.get(3)?),
-        ended_wall_s: record.ended_at,
+        ended_wall_s: record.device_ended_at_s,
         position_ms: record.position_ms,
-        length_ms: record.track_length_ms,
+        length_ms: record.track_duration_ms,
         written_at_ms: row.get(5)?,
         read_at_ms: row.get(6)?,
         log_clock: derive::LogClock::parse(&log_clock).unwrap_or(derive::LogClock::Local),
-        read_clock: device_clock_ms.zip(host_clock_ms),
+        read_clock: device_clock_at_ms.zip(host_clock_at_ms),
         possible_repeat: record.possible_repeat,
         host_zone: row.get(10)?,
     })
@@ -416,8 +416,8 @@ fn device_counter(row: &Row<'_>) -> rusqlite::Result<DeviceCounter> {
         endpoint: EndpointKey::from_raw(row.get(1)?),
         listener: ListenerKey::from_raw(row.get(2)?),
         source_item: SourceItemKey::from_raw(row.get(3)?),
-        not_before_ms: record.not_before_ms,
-        not_after_ms: record.not_after_ms,
+        not_before_ms: record.not_before_at_ms,
+        not_after_ms: record.not_after_at_ms,
     })
 }
 
@@ -506,7 +506,7 @@ pub(crate) fn bindings(
 
 /// Every correction, with its targets, window and recording override.
 pub(crate) const CORRECTIONS: &str = "SELECT c.observation_id, c.verb, c.target_endpoint_id,
-        c.target_from_ms, c.target_to_ms, c.verb = 'set_recording',
+        c.target_from_at_ms, c.target_to_at_ms, c.verb = 'set_recording',
         coalesce(sr.successor_id, c.recording_id),
         CASE WHEN coalesce(sr_ta.successor_id, ta_canon.recording_id)
                   = coalesce(sr.successor_id, c.recording_id)
@@ -655,7 +655,7 @@ pub(crate) fn echo_candidates(
     let mut sent = connection.prepare_cached(&format!(
         "SELECT observation_id, artist, title, accepted_artist, accepted_title
          FROM history_delivery
-         WHERE endpoint_id = ?1 AND sent_timestamp_s = ?2 AND state IN {MAY_HAVE_ARRIVED}
+         WHERE endpoint_id = ?1 AND sent_at_s = ?2 AND state IN {MAY_HAVE_ARRIVED}
          ORDER BY observation_id"
     ))?;
     let rows = sent.query_map((endpoint, played_at_ms / 1000), |row| {
@@ -688,7 +688,7 @@ pub(crate) fn echo_candidates(
 fn echoes_of(connection: &Connection, listen: i64) -> Result<Vec<i64>, Error> {
     type DeliveryRow = (i64, i64, String, String, Option<String>, Option<String>);
     let mut deliveries = connection.prepare_cached(&format!(
-        "SELECT endpoint_id, sent_timestamp_s, artist, title, accepted_artist, accepted_title
+        "SELECT endpoint_id, sent_at_s, artist, title, accepted_artist, accepted_title
          FROM history_delivery
          WHERE observation_id = ?1 AND state IN {MAY_HAVE_ARRIVED}"
     ))?;
@@ -760,11 +760,15 @@ pub(crate) fn excluded_for(connection: &Connection, reason: &str) -> Result<BTre
     for row in statement.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
-            record_of::<CorrectionRecord>(row, 1)?,
+            record_of::<AdjustmentRecord>(row, 1)?,
         ))
     })? {
         let (id, record) = row?;
-        if record.reason.as_deref() == Some(reason) {
+        if let AdjustmentRecord::Exclude {
+            reason: Some(said), ..
+        } = record
+            && said == reason
+        {
             found.insert(id);
         }
     }
@@ -869,12 +873,12 @@ pub(crate) const CONTINUATION: [&str; 2] = [
     "SELECT p.id FROM history_observation o
      JOIN history_endpoint ep ON ep.kind = 'player'
      JOIN history_observation p ON p.endpoint_id = ep.id
-                               AND p.external_key = o.continues_external_key
+                               AND p.external_key = o.continues_observation_uuid
                                AND +p.kind = 'capture'
                                AND (p.endpoint_id = o.endpoint_id OR p.listener_id = o.listener_id)
      WHERE o.id = ?1",
     "SELECT m.id FROM history_observation o
-     JOIN history_observation m ON m.continues_external_key = o.external_key
+     JOIN history_observation m ON m.continues_observation_uuid = o.external_key
                                AND m.kind = 'capture'
                                AND (m.endpoint_id = o.endpoint_id OR m.listener_id = o.listener_id)
      WHERE o.id = ?1",
@@ -929,7 +933,8 @@ fn neighbours(connection: &Connection, at: i64) -> Result<Vec<i64>, Error> {
             Ok((row.get::<_, i64>(0)?, record_of::<LineRecord>(row, 1)?))
         })? {
             let (other, line) = other?;
-            if line.position_ms == mine.position_ms && line.track_length_ms == mine.track_length_ms
+            if line.position_ms == mine.position_ms
+                && line.track_duration_ms == mine.track_duration_ms
             {
                 near.push(other);
             }
@@ -1030,8 +1035,8 @@ fn keys(connection: &Connection, observation: i64) -> Result<([u8; 16], Vec<u8>)
 pub(crate) const PLAY_COLUMNS: &str = "public_uuid, listener_id, recording_id, track_id,
     source_item_id, event_at_ms, time_anchor, clock_basis, time_precision_ms, zone_name,
     zone_basis, utc_offset_minutes, local_date_ymd, month_day, local_hour, local_dow,
-    calendar_basis, evidence_class, ms_played, track_duration_ms, outcome, counts, count_basis,
-    play_rule_version, grouper_version, excluded, context_kind, context_ref, shuffle,
+    calendar_basis, evidence_class, played_ms, track_duration_ms, outcome, counts, count_basis,
+    play_rule_version, grouper_version, excluded, context_kind, context_uuid, shuffle,
     not_before_ms, not_after_ms, is_ours";
 
 /// A play as its rows are written: [`PLAY_COLUMNS`] and its observations,
@@ -1076,7 +1081,7 @@ pub(crate) fn play_rows_of(connection: &Connection, play: &Play) -> Result<PlayR
         Value::from(local.map(|local| local.weekday)),
         Value::from(time.calendar_basis.as_str().to_owned()),
         Value::from("observed".to_owned()),
-        Value::from(play.ms_played),
+        Value::from(play.played_ms),
         Value::from(play.track_duration_ms),
         Value::from(play.outcome.as_str().to_owned()),
         Value::from(play.counts),
@@ -1085,7 +1090,7 @@ pub(crate) fn play_rows_of(connection: &Connection, play: &Play) -> Result<PlayR
         Value::from(play.grouper_version),
         Value::from(play.excluded),
         Value::from(play.context_kind.map(|kind| kind.as_str().to_owned())),
-        Value::from(play.context_ref.map(|id| id.to_vec())),
+        Value::from(play.context_uuid.map(|id| id.to_vec())),
         Value::from(play.shuffle),
         Value::from(time.bounds_ms.map(|(from, _)| from)),
         Value::from(time.bounds_ms.map(|(_, to)| to)),
@@ -1193,7 +1198,7 @@ pub(crate) fn rederive_delivery_by(
     let connection = write.connection();
     let (listen, endpoint, seconds): (i64, i64, i64) = connection
         .prepare_cached(
-            "SELECT observation_id, endpoint_id, sent_timestamp_s FROM history_delivery
+            "SELECT observation_id, endpoint_id, sent_at_s FROM history_delivery
              WHERE id = ?1",
         )?
         .query_row([delivery], |row| {
@@ -1455,10 +1460,10 @@ pub(crate) fn derived_where(
                 pe.source_item_id, pe.event_at_ms, pe.time_anchor, pe.clock_basis,
                 pe.time_precision_ms, pe.zone_name, pe.zone_basis, pe.utc_offset_minutes,
                 pe.local_date_ymd, pe.month_day, pe.local_hour, pe.local_dow, pe.calendar_basis,
-                pe.not_before_ms, pe.not_after_ms, pe.evidence_class, pe.ms_played,
+                pe.not_before_ms, pe.not_after_ms, pe.evidence_class, pe.played_ms,
                 pe.track_duration_ms, pe.outcome, pe.counts, pe.count_basis,
                 pe.play_rule_version, pe.grouper_version, pe.excluded, pe.context_kind,
-                hex(pe.context_ref), pe.shuffle, pe.is_ours,
+                hex(pe.context_uuid), pe.shuffle, pe.is_ours,
                 (SELECT group_concat(observation_id || ':' || role || ':'
                                      || coalesce(joined_by, ''), ',')
                  FROM (SELECT observation_id, role, joined_by FROM play_event_observation
@@ -1591,7 +1596,7 @@ fn insert_correction(
             "INSERT INTO history_observation
                (public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
                 received_at_ms, zone_basis, ingested_at_revision, record_version, record, rev)
-             VALUES (?1, ?2, ?3, 'correction', ?4, ?5, ?5, 'none', ?6, ?7, ?8, ?6)",
+             VALUES (?1, ?2, ?3, 'adjustment', ?4, ?5, ?5, 'none', ?6, ?7, ?8, ?6)",
         )?
         .execute(rusqlite::params![
             key.as_bytes(),
@@ -1608,7 +1613,7 @@ fn insert_correction(
     connection
         .prepare_cached(
             "INSERT INTO history_adjustment
-               (observation_id, verb, target_endpoint_id, target_from_ms, target_to_ms,
+               (observation_id, verb, target_endpoint_id, target_from_at_ms, target_to_at_ms,
                 recording_id, track_id, source_item_id, note, actor_session_uuid, rev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
@@ -1719,7 +1724,7 @@ fn revoke_by(
     )?;
     let key = write.new_id()?;
     let payload = AdjustmentRecord::Revoke {
-        target: Id::from_bytes(target),
+        target_observation_id: Id::from_bytes(target).into(),
         note: note.map(str::to_owned),
     };
     let adjustment = Adjustment {
@@ -2069,12 +2074,13 @@ fn ingest(
     rule: PlayRule,
 ) -> Result<Ingested, Error> {
     let connection = write.connection();
-    let server = server_row(connection, record.played_on_server)?.ok_or(Error::BadListen(
+    let played_on = Id::from(record.played_on_server_id);
+    let server = server_row(connection, played_on)?.ok_or(Error::BadListen(
         "the server that played it is not in this library",
     ))?;
     let player = record.played_by();
     let endpoint = match player_endpoint(connection, player)? {
-        Some((endpoint, driven_by, _)) if driven_by == record.played_on_server => endpoint,
+        Some((endpoint, driven_by, _)) if driven_by == played_on => endpoint,
         Some(_) => {
             return Err(Error::BadListen(
                 "the player that played it is another server's",
@@ -2082,9 +2088,7 @@ fn ingest(
         }
         // A library restored from a backup older than the endpoint takes the
         // listen all the same, and the player is named when it next plays.
-        None if player != record.played_on_server => {
-            add_player_endpoint(write, server, player, OWN_PLAYER)?
-        }
+        None if player != played_on => add_player_endpoint(write, server, player, OWN_PLAYER)?,
         None => {
             return Err(Error::BadListen(
                 "the server that played it has no player endpoint here",
@@ -2094,7 +2098,7 @@ fn ingest(
     let existing = HeldListen::query_optional(
         connection,
         "FROM history_observation WHERE endpoint_id = ?1 AND external_key = ?2",
-        (endpoint, record.listen_id.as_bytes()),
+        (endpoint, record.observation_id.as_bytes()),
     )?;
     if let Some(HeldListen {
         id: first,
@@ -2111,7 +2115,7 @@ fn ingest(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             (
                 endpoint,
-                record.listen_id.as_bytes(),
+                record.observation_id.as_bytes(),
                 first,
                 payload,
                 received_at_ms,
@@ -2125,12 +2129,12 @@ fn ingest(
     // another listen. The listen is well formed, and never this one.
     let id_taken: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM history_observation WHERE public_uuid = ?1)",
-        [record.listen_id.as_bytes()],
+        [record.observation_id.as_bytes()],
         sql_row::scalar,
     )?;
     if id_taken {
         return Err(Error::CommandMismatch {
-            command: record.listen_id,
+            command: record.observation_id.into(),
         });
     }
     let one = |sql: &str, id: &Id| -> Result<Option<i64>, Error> {
@@ -2140,12 +2144,12 @@ fn ingest(
     };
     let source_item = one(
         "SELECT id FROM source_item WHERE public_uuid = ?1",
-        &record.source_item,
+        &record.source_item_id.into(),
     )?
     .ok_or(Error::BadListen("its source item is not in this library"))?;
     let revision_is_its: bool = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM source_item_revision WHERE source_item_id = ?1 AND revision_no = ?2)",
-        (source_item, record.source_revision),
+        (source_item, record.source_revision_number),
         |row| row.get(0),
     )?;
     if !revision_is_its {
@@ -2155,7 +2159,7 @@ fn ingest(
     }
     let listener = one(
         "SELECT id FROM listener WHERE public_uuid = ?1",
-        &record.listener,
+        &record.listener_id.into(),
     )?
     .ok_or(Error::BadListen("its listener is not in this library"))?;
     if StartReason::parse(&record.start_reason).is_none()
@@ -2172,7 +2176,7 @@ fn ingest(
         record.end_position_ms,
         record.max_position_ms,
         record.track_duration_ms,
-        record.ms_played,
+        record.played_ms,
         record.seek_count,
         record.pause_count,
     ];
@@ -2189,21 +2193,21 @@ fn ingest(
     // and the local date and hour at the start. Kept as evidence; the
     // play's own date comes from the corrected instant.
     let local = record
-        .zone
+        .zone_name
         .as_deref()
         .and_then(|zone| derive::local_time(record.started_at_ms, zone));
     connection.execute(
         "INSERT INTO history_observation
            (public_uuid, endpoint_id, external_key, kind, source_item_id, listener_id,
-            captured_at_ms, received_at_ms, sent_at_ms, sent_mono_ms, sent_boot_id, clock_skew_ms,
+            captured_at_ms, received_at_ms, sent_at_ms, sent_mono_ms, sent_boot_uuid, clock_skew_ms,
             zone_name, zone_basis, utc_offset_minutes, local_date_ymd, local_hour, played_at_ms,
-            continues_external_key, ingested_at_revision, record_version, record, rev)
+            continues_observation_uuid, ingested_at_revision, record_version, record, rev)
          VALUES (?1, ?2, ?3, 'capture', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                  ?17, ?18, ?19, ?20, ?21, ?19)",
         rusqlite::params![
-            record.listen_id.as_bytes(),
+            record.observation_id.as_bytes(),
             endpoint,
-            record.listen_id.as_bytes(),
+            record.observation_id.as_bytes(),
             source_item,
             listener,
             record.ended_at_ms,
@@ -2212,8 +2216,8 @@ fn ingest(
             stamps.sent_mono_ms,
             stamps.sent_boot.as_bytes(),
             stamps.sent_at_ms - received_at_ms,
-            record.zone,
-            if record.zone.is_some() {
+            record.zone_name,
+            if record.zone_name.is_some() {
                 "captured"
             } else {
                 "none"
@@ -2222,9 +2226,12 @@ fn ingest(
             local.map(|local| local.date),
             local.map(|local| local.hour),
             record.started_at_ms,
-            record.continues.as_ref().map(Id::as_bytes),
+            record
+                .continues_observation_id
+                .as_ref()
+                .map(ritornel_contract::ObservationId::as_bytes),
             write.rev(),
-            record.v,
+            record.record_version,
             payload,
         ],
     )?;
@@ -2253,7 +2260,7 @@ fn play_rows(
         "SELECT pe.id, pe.public_uuid, pe.event_at_ms, pe.local_date_ymd, pe.local_hour,
                 pe.zone_name, pe.utc_offset_minutes, pe.clock_basis, ta.public_uuid, r.public_uuid,
                 coalesce(shown.display_title, r.display_title), ac.display_text,
-                rel.display_title, pe.ms_played, pe.track_duration_ms, pe.outcome, pe.counts,
+                rel.display_title, pe.played_ms, pe.track_duration_ms, pe.outcome, pe.counts,
                 pe.excluded, po.kind, po.record
          FROM play_event pe
          LEFT JOIN history_observation po ON po.id = (
@@ -2294,7 +2301,7 @@ fn play_rows(
             title: row.get(10)?,
             artist: row.get(11)?,
             album: row.get(12)?,
-            ms_played: row.get(13)?,
+            played_ms: row.get(13)?,
             track_duration_ms: row.get(14)?,
             outcome: row.get(15)?,
             counts: row.get(16)?,
@@ -2306,7 +2313,7 @@ fn play_rows(
             Some("capture") if play.recording.is_none() && play.title.is_none() => {
                 let record: ListenRecord = record_of(row, 19)?;
                 queued
-                    .query_row([record.appearance.as_bytes()], |row| {
+                    .query_row([record.track_id.as_bytes()], |row| {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })
                     .optional()?
@@ -2338,15 +2345,15 @@ fn play_rows(
                     (!primary, played_at_ms, obs_id),
                     ListenRow {
                         listen_id: <[u8; 16]>::try_from(key)
-                            .map_or(record.listen_id, Id::from_bytes),
+                            .map_or(record.observation_id.into(), Id::from_bytes),
                         started_at_ms: record.started_at_ms,
                         ended_at_ms: record.ended_at_ms,
                         start_reason: record.start_reason,
                         end_reason: record.end_reason,
                         start_position_ms: record.start_position_ms,
                         end_position_ms: record.end_position_ms,
-                        ms_played: record.ms_played,
-                        continues: record.continues,
+                        played_ms: record.played_ms,
+                        continues: record.continues_observation_id.map(Into::into),
                         zone: row.get(1)?,
                     },
                 ))
@@ -2482,7 +2489,7 @@ impl crate::History<'_> {
 
     /// The payload this library holds of the listen `record` is of.
     fn stored_payload(&self, record: &ListenRecord) -> Result<Option<String>, Error> {
-        let (player, key) = (record.played_by(), record.listen_id);
+        let (player, key) = (record.played_by(), record.observation_id);
         self.read(|connection| {
             Ok(connection
                 .query_row(
@@ -2514,6 +2521,13 @@ impl crate::History<'_> {
         cancel: Option<crate::JobCancel>,
         read_first: bool,
     ) -> Result<Ingested, Error> {
+        // A record no hub takes is refused before it is compared with what
+        // is held, whatever is held: never a duplicate, never a conflict.
+        if !record.context_is_named() {
+            return Err(Error::BadListen(
+                "its context ID is not of the entity its context kind names",
+            ));
+        }
         if let Some(cancel) = &cancel {
             cancel.check()?;
         }
@@ -2919,7 +2933,7 @@ impl crate::History<'_> {
                         let Some((obs_id, kind)) = found else {
                             return Err(Error::NotFound("no such observation"));
                         };
-                        if kind == "correction" {
+                        if kind == "adjustment" {
                             return Err(Error::Invalid(
                                 "a recording correction cannot target another correction",
                             ));
@@ -2971,8 +2985,8 @@ impl crate::History<'_> {
 
             let correction_key = write.new_id()?;
             let payload = AdjustmentRecord::SetRecording {
-                recording,
-                appearance,
+                recording_id: recording.map(Into::into),
+                track_id: appearance.map(Into::into),
                 note: note.clone(),
             };
             let adjustment = Adjustment {
@@ -3017,7 +3031,7 @@ impl crate::History<'_> {
                 .query_row(
                     "SELECT o.id FROM history_observation o
                      JOIN history_endpoint e ON e.id = o.endpoint_id
-                     WHERE e.kind = 'manual' AND o.external_key = ?1 AND o.kind = 'correction'",
+                     WHERE e.kind = 'manual' AND o.external_key = ?1 AND o.kind = 'adjustment'",
                     [correction.as_bytes()],
                     |row| row.get(0),
                 )

@@ -2197,7 +2197,7 @@ mod tests {
                     .transact(move |tx, now_ms, _| {
                         tx.execute(
                             "INSERT INTO queue_entry
-                             (id, public_uuid, player_uuid, appearance_uuid, position,
+                             (id, public_uuid, player_uuid, track_uuid, position,
                               context_kind, added_at_ms)
                              VALUES (42, ?1, ?2, ?3, 0, 'manual', ?4)",
                             (
@@ -2390,7 +2390,7 @@ mod tests {
                 .transact(move |tx, now_ms, _| {
                     tx.execute(
                         "INSERT INTO queue_entry
-                         (id, public_uuid, player_uuid, appearance_uuid, position,
+                         (id, public_uuid, player_uuid, track_uuid, position,
                           context_kind, added_at_ms)
                          VALUES (7, ?1, ?2, ?3, 0, 'manual', ?4)",
                         (
@@ -2402,7 +2402,7 @@ mod tests {
                     )?;
                     tx.execute(
                         "UPDATE playback_session
-                         SET current_entry_id = 7, position_ms = 9000, resume_listen_uuid = ?2
+                         SET current_entry_id = 7, position_ms = 9000, resume_observation_uuid = ?2
                          WHERE player_uuid = ?1",
                         (server_id.as_bytes(), listen_id.as_bytes()),
                     )?;
@@ -2421,7 +2421,7 @@ mod tests {
                 s.server
                     .read(|db| {
                         Ok(db.query_row(
-                            "SELECT listener_uuid, position_ms, resume_listen_uuid
+                            "SELECT listener_uuid, position_ms, resume_observation_uuid
                              FROM playback_session WHERE player_uuid = ?1",
                             [server_id.as_bytes()],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

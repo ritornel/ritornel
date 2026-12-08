@@ -11,7 +11,7 @@ CREATE TABLE history_observation_new (
   external_key BLOB NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN (
     'capture', 'scrobble_import', 'stream_import', 'device_log',
-    'device_counter', 'correction', 'test_import'
+    'device_counter', 'adjustment', 'test_import'
   )),
   source_item_id INTEGER REFERENCES source_item(id),
   listener_id INTEGER NOT NULL REFERENCES listener(id),
@@ -19,7 +19,7 @@ CREATE TABLE history_observation_new (
   received_at_ms INTEGER NOT NULL,
   sent_at_ms INTEGER,
   sent_mono_ms INTEGER,
-  sent_boot_id BLOB CHECK (length(sent_boot_id) = 16),
+  sent_boot_uuid BLOB CHECK (length(sent_boot_uuid) = 16),
   clock_skew_ms INTEGER,
   zone_name TEXT,
   zone_basis TEXT NOT NULL CHECK (zone_basis IN ('captured', 'offset_only', 'none')),
@@ -27,7 +27,7 @@ CREATE TABLE history_observation_new (
   local_date_ymd INTEGER,
   local_hour INTEGER,
   played_at_ms INTEGER,
-  continues_external_key BLOB CHECK (length(continues_external_key) = 16),
+  continues_observation_uuid BLOB CHECK (length(continues_observation_uuid) = 16),
   device_read_id INTEGER REFERENCES device_read(id),
   device_object_id INTEGER REFERENCES device_object(id),
   device_ended_at_ms INTEGER,
@@ -38,15 +38,15 @@ CREATE TABLE history_observation_new (
   rev INTEGER NOT NULL,
   UNIQUE (endpoint_id, external_key),
   CHECK (kind <> 'capture' OR source_item_id IS NOT NULL),
-  CHECK (kind <> 'correction' OR source_item_id IS NULL),
-  CHECK (kind = 'capture' OR continues_external_key IS NULL),
+  CHECK (kind <> 'adjustment' OR source_item_id IS NULL),
+  CHECK (kind = 'capture' OR continues_observation_uuid IS NULL),
   CHECK ((kind IN ('device_log', 'device_counter')) = (device_read_id IS NOT NULL)),
   CHECK (kind = 'device_log' OR (device_ended_at_ms IS NULL AND host_zone IS NULL)),
   CHECK (kind <> 'device_counter' OR device_object_id IS NOT NULL),
   CHECK (kind <> 'device_log' OR device_object_id IS NULL OR source_item_id IS NOT NULL),
   CHECK (kind IN ('device_log', 'device_counter') OR device_object_id IS NULL),
   CHECK (kind NOT IN ('capture', 'scrobble_import', 'stream_import') OR played_at_ms IS NOT NULL),
-  CHECK (kind NOT IN ('device_counter', 'correction') OR played_at_ms IS NULL),
+  CHECK (kind NOT IN ('device_counter', 'adjustment') OR played_at_ms IS NULL),
   CHECK ((zone_basis = 'captured') = (zone_name IS NOT NULL)),
   CHECK (zone_basis <> 'offset_only' OR utc_offset_minutes IS NOT NULL)
 ) STRICT;
@@ -57,8 +57,8 @@ ALTER TABLE history_observation_new RENAME TO history_observation;
 
 CREATE INDEX observation_time ON history_observation (kind, endpoint_id, played_at_ms);
 
-CREATE INDEX observation_continuation ON history_observation (continues_external_key)
-  WHERE continues_external_key IS NOT NULL;
+CREATE INDEX observation_continuation ON history_observation (continues_observation_uuid)
+  WHERE continues_observation_uuid IS NOT NULL;
 
 CREATE INDEX observation_device_object ON history_observation (device_object_id)
   WHERE device_object_id IS NOT NULL;
@@ -68,7 +68,7 @@ CREATE INDEX history_observation_source_item ON history_observation (source_item
 CREATE TRIGGER history_observation_no_update
 BEFORE UPDATE ON history_observation
 BEGIN
-  SELECT RAISE(ABORT, 'history_observation is immutable: record a correction instead');
+  SELECT RAISE(ABORT, 'history_observation is immutable: record an adjustment instead');
 END;
 
 CREATE TRIGGER history_observation_no_delete
@@ -79,9 +79,9 @@ END;
 
 CREATE TRIGGER history_adjustment_kind
 BEFORE INSERT ON history_adjustment
-WHEN (SELECT kind FROM history_observation WHERE id = NEW.observation_id) IS NOT 'correction'
+WHEN (SELECT kind FROM history_observation WHERE id = NEW.observation_id) IS NOT 'adjustment'
 BEGIN
-  SELECT RAISE(ABORT, 'history_adjustment holds the detail of a correction and of nothing else');
+  SELECT RAISE(ABORT, 'history_adjustment holds the detail of an adjustment and of nothing else');
 END;
 
 CREATE TRIGGER import_run_stream_kind
@@ -131,7 +131,7 @@ BEFORE INSERT ON history_observation
 WHEN NEW.kind IN ('device_log', 'device_counter') AND NOT EXISTS (
   SELECT 1 FROM device_read r
   WHERE r.id = NEW.device_read_id
-    AND r.kind = CASE NEW.kind WHEN 'device_log' THEN 'log' ELSE 'counter' END
+    AND r.kind = NEW.kind
     AND r.endpoint_id = NEW.endpoint_id
 )
 BEGIN

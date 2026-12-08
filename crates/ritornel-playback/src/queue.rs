@@ -615,7 +615,7 @@ mod tests {
             position,
             shuffle_position: None,
             context_kind: ContextKind::Album,
-            context_ref: None,
+            context_uuid: None,
             added_by: None,
             failed_reason: None,
         }

@@ -154,7 +154,7 @@ pub fn try_catalog(
             let asset = connection.last_insert_rowid();
             connection.execute(
                 "INSERT INTO source_item
-                       (public_uuid, source_instance_id, item_kind, provider_key, size_bytes,
+                       (public_uuid, source_id, item_kind, provider_key, size_bytes,
                         mtime_ms, first_seen_at_ms, rev)
                      VALUES (?1, ?2, 'file', ?3, 1000, 0, 0, ?4)",
                 (new()?, source, file, rev),

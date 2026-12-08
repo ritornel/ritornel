@@ -82,7 +82,7 @@ struct ListedRow<'a> {
     appearance_id: Option<Id>,
     started_at_utc_ms: Option<i64>,
     ended_at_utc_ms: Option<i64>,
-    ms_played: Option<i64>,
+    played_ms: Option<i64>,
     end_reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     record_error: Option<&'a str>,
@@ -151,10 +151,10 @@ fn listed_row(item: &OutboxListen) -> ListedRow<'_> {
         created_at_ms: item.created_at_ms,
         next_attempt_at_ms: item.next_attempt_at_ms,
         last_error: item.last_error.as_deref(),
-        appearance_id: record.map(|r| r.appearance),
+        appearance_id: record.map(|r| r.track_id.into()),
         started_at_utc_ms: record.map(|r| r.started_at_ms),
         ended_at_utc_ms: record.map(|r| r.ended_at_ms),
-        ms_played: record.map(|r| r.ms_played),
+        played_ms: record.map(|r| r.played_ms),
         end_reason: record.map(|r| r.end_reason.as_str()),
         record_error: item.record.as_ref().err().map(String::as_str),
     }
@@ -191,7 +191,7 @@ pub(crate) fn run(
                     write!(out, "{id}  {status}  attempts={}", item.attempts)
                         .map_err(Error::Output)?;
                     match &item.record {
-                        Ok(record) => write!(out, "  played_ms={}", record.ms_played),
+                        Ok(record) => write!(out, "  played_ms={}", record.played_ms),
                         Err(why) => write!(out, "  record_error={why}"),
                     }
                     .map_err(Error::Output)?;
@@ -223,7 +223,8 @@ pub(crate) fn run(
                         skipped += 1;
                         let _ = writeln!(
                             err,
-                            "ritornel-server: skipping corrupt outbox listen {}: corrupt listen_uuid",
+                            "ritornel-server: skipping corrupt outbox listen {}: \
+                             corrupt observation_uuid",
                             display_label(item)
                         );
                         continue;
@@ -336,7 +337,7 @@ mod tests {
             &Destination {
                 library: Id::from_bytes([0x77; 16]),
                 ingest: &|record| {
-                    if record.listen_id == rejected_id {
+                    if Id::from(record.observation_id) == rejected_id {
                         Err(EngineError::RejectedListen(
                             "unknown listener on restored hub".to_owned(),
                         ))
@@ -385,7 +386,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let exported: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(exported["listenId"], rejected_id.to_string());
-        assert_eq!(exported["record"]["msPlayed"], 120_000);
+        assert_eq!(exported["record"]["playedMs"], 120_000);
 
         // Retry quarantined row resets it to pending.
         let (code, out, err) = cli(&[
@@ -512,8 +513,9 @@ mod tests {
             .unwrap();
         conn.execute(
             "INSERT INTO observation_outbox (
-                listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid, asset_uuid,
-                copy_kind, source_item_uuid, source_revision_no, started_at_ms,
+                observation_uuid, listener_uuid, played_on_server_uuid, player_uuid, track_uuid,
+                audio_asset_uuid,
+                copy_kind, source_item_uuid, source_revision_number, started_at_ms,
                 started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
                 context_kind, shuffle, checkpoint_at_ms, checkpoint_position_ms,
                 end_position_ms, end_reason, ended_at_ms, next_attempt_at_ms, queued_at_ms
@@ -543,7 +545,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let exported: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(exported["listenId"], valid.to_string());
-        assert_eq!(exported["record"]["msPlayed"], 120_000);
+        assert_eq!(exported["record"]["playedMs"], 120_000);
         // Corrupt row is reported clearly on stderr without misleading stdout-I/O phrasing.
         assert!(err.contains(&orphan.to_string()), "err={err}");
         assert!(
@@ -570,8 +572,9 @@ mod tests {
             .unwrap();
         conn.execute(
             "INSERT INTO observation_outbox (
-                listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid, asset_uuid,
-                copy_kind, source_item_uuid, source_revision_no, started_at_ms,
+                observation_uuid, listener_uuid, played_on_server_uuid, player_uuid, track_uuid,
+                audio_asset_uuid,
+                copy_kind, source_item_uuid, source_revision_number, started_at_ms,
                 started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
                 context_kind, shuffle, checkpoint_at_ms, checkpoint_position_ms,
                 end_position_ms, end_reason, ended_at_ms, next_attempt_at_ms, queued_at_ms

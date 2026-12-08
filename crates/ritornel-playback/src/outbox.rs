@@ -16,7 +16,7 @@ use crate::store::{
     staged_in, staged_record, staged_resumes,
 };
 use crate::{Clock, Error, ServerStore};
-use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
+use ritornel_store::history_record::{ContextId, LISTEN_RECORD_VERSION, ListenRecord};
 use ritornel_store::sqlite::snapshot;
 
 /// The most deliveries one pass makes.
@@ -36,7 +36,7 @@ pub struct Delivered {
     pub failed: Vec<(crate::Id, String)>,
     /// Deliveries permanently rejected by the hub, or whose staged listen
     /// cannot be read here, quarantined until retried or discarded by an
-    /// operator (`None` when the row's `listen_uuid` itself is malformed on
+    /// operator (`None` when the row's `observation_uuid` itself is malformed on
     /// disk).
     pub quarantined: Vec<(Option<crate::Id>, String)>,
     /// When the next delivery that is not due yet is due.
@@ -73,31 +73,42 @@ pub(crate) fn record(
         .as_ref()
         .ok_or(Error::Corrupt("a listen to deliver that is still open"))?;
     let started = &staged.started;
+    let kind = started.context_kind.as_str();
+    // A context that names nothing never carries an ID: one that does is
+    // malformed, and is quarantined rather than sent without it.
+    let context_id = match started.context_uuid {
+        None => None,
+        Some(id) => Some(ContextId::named(kind, id).ok_or(Error::BadListen(
+            "its context kind names no entity, yet it carries a context ID",
+        ))?),
+    };
     Ok(ListenRecord {
-        v: LISTEN_RECORD_VERSION,
-        listen_id: started.listen_id,
-        listener: started.listener,
-        actor_session: actor,
-        played_on_server: started.played_on_server,
+        record_version: LISTEN_RECORD_VERSION,
+        observation_id: started.listen_id.into(),
+        listener_id: started.listener.into(),
+        actor_session_id: actor.map(Into::into),
+        played_on_server_id: started.played_on_server.into(),
         // A server's own player is the server: left out, as it was before
         // there were others, so a listen sent again is the same record.
-        player: Some(started.player).filter(|player| *player != started.played_on_server),
-        appearance: started.appearance,
-        asset: started.asset,
+        player_id: Some(started.player)
+            .filter(|player| *player != started.played_on_server)
+            .map(Into::into),
+        track_id: started.appearance.into(),
+        audio_asset_id: started.asset.into(),
         copy_kind: started.copy_kind.as_str().to_owned(),
-        device_kind: started.device_kind,
+        hardware_kind: started.hardware_kind,
         via: started.via,
-        source_item: started.source_item,
-        source_revision: started.source_revision,
+        source_item_id: started.source_item.into(),
+        source_revision_number: started.source_revision,
         started_at_ms: started.started_at_ms,
-        zone: started.zone.clone(),
+        zone_name: started.zone.clone(),
         started_mono_ms: started.started_mono_ms,
-        boot: started.boot,
+        boot_id: started.boot.into(),
         start_reason: started.start_reason.as_str().to_owned(),
-        continues: started.continues,
+        continues_observation_id: started.continues.map(Into::into),
         start_position_ms: started.start_position_ms,
         track_duration_ms: started.track_duration_ms,
-        ms_played: staged.heard.ms_played,
+        played_ms: staged.heard.played_ms,
         heard_ranges: Ranges::parse(&staged.heard.ranges_json),
         heard_ranges_approximate: staged.heard.ranges_approximate,
         max_position_ms: staged.heard.max_position_ms,
@@ -108,8 +119,8 @@ pub(crate) fn record(
         ended_at_ms: ended.ended_at_ms,
         ended_mono_ms: ended.ended_mono_ms,
         handoff_mono_ms,
-        context_kind: started.context_kind.as_str().to_owned(),
-        context_ref: started.context_ref,
+        context_kind: kind.to_owned(),
+        context_id,
         shuffle: started.shuffle,
         output_name: started.output_name.clone(),
         platform: started.platform,
@@ -124,10 +135,11 @@ fn record_of(server: &ServerStore, staged: &Staged) -> Result<ListenRecord, Erro
 
 /// The record the staged listen `listen_id` is sent as, read in one
 /// snapshot. The inner error is the row's: [`Error::Corrupt`] where it can
-/// never be sent, because it cannot be read, is gone or is still open, and
-/// any other from reading what it names, which is tried again with the row
-/// alone. The outer one is the read's own, such as the reader pool's, and
-/// says nothing of the row.
+/// never be sent, because it cannot be read, is gone or is still open,
+/// [`Error::BadListen`] where it reads but is malformed, which delivery
+/// quarantines as no destination would take it, and any other from reading
+/// what it names, which is tried again with the row alone. The outer one is
+/// the read's own, such as the reader pool's, and says nothing of the row.
 fn record_to_send(
     server: &ServerStore,
     listen_id: crate::Id,
@@ -160,7 +172,17 @@ pub fn forget_superseded_resumes(
 ) -> Result<Vec<crate::Id>, Error> {
     let mut forgotten = Vec::new();
     for staged in staged_resumes(server)? {
-        if holds_another(&record_of(server, &staged)?)? {
+        // A listen no library would take cannot be held by this one, nor
+        // continued: no resume names it, its row stays for delivery to
+        // quarantine, and the start goes on.
+        let record = match record_of(server, &staged) {
+            Err(Error::BadListen(_)) => {
+                forget_resume(server, staged.started.listen_id)?;
+                continue;
+            }
+            other => other?,
+        };
+        if holds_another(&record)? {
             forget_resume(server, staged.started.listen_id)?;
             forgotten.push(staged.started.listen_id);
         }
@@ -230,7 +252,8 @@ pub fn deliver_listens_to(
             break;
         }
         let Some(listen_id) = delivery.listen_id else {
-            let reason = Error::Corrupt("corrupt listen_uuid in observation_outbox").to_string();
+            let reason =
+                Error::Corrupt("corrupt observation_uuid in observation_outbox").to_string();
             delivery_quarantined(server, delivery.row, reason.clone())?;
             done.quarantined.push((None, reason));
             continue;
@@ -307,9 +330,9 @@ mod tests {
                 tx.execute_batch("PRAGMA ignore_check_constraints = ON")?;
                 tx.execute(
                     "INSERT INTO observation_outbox (
-                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                        start_reason, start_position_ms, track_duration_ms, context_kind,
                        shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        end_position_ms, end_reason, ended_at_ms,
@@ -324,9 +347,9 @@ mod tests {
                 // Row 2: valid closed listen queued right after the corrupt row.
                 tx.execute(
                     "INSERT INTO observation_outbox (
-                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                        start_reason, start_position_ms, track_duration_ms, context_kind,
                        shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        end_position_ms, end_reason, ended_at_ms,
@@ -346,7 +369,7 @@ mod tests {
             &Destination {
                 library: library_id,
                 ingest: &|record| {
-                    assert_eq!(record.listen_id, good_id);
+                    assert_eq!(Id::from(record.observation_id), good_id);
                     Ok(DeliveryOutcome::Stored)
                 },
             },
@@ -379,13 +402,13 @@ mod tests {
 
         server
             .transact(move |tx, _, _| {
-                // Row 1: 15-byte listen_uuid written past CHECK constraints.
+                // Row 1: 15-byte observation_uuid written past CHECK constraints.
                 tx.execute_batch("PRAGMA ignore_check_constraints = ON")?;
                 tx.execute(
                     "INSERT INTO observation_outbox (
-                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                        start_reason, start_position_ms, track_duration_ms, context_kind,
                        shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        end_position_ms, end_reason, ended_at_ms,
@@ -400,9 +423,9 @@ mod tests {
                 // Row 2: valid closed listen queued right after the malformed UUID row.
                 tx.execute(
                     "INSERT INTO observation_outbox (
-                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                        start_reason, start_position_ms, track_duration_ms, context_kind,
                        shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        end_position_ms, end_reason, ended_at_ms,
@@ -422,7 +445,7 @@ mod tests {
             &Destination {
                 library: library_id,
                 ingest: &|record| {
-                    assert_eq!(record.listen_id, good_id);
+                    assert_eq!(Id::from(record.observation_id), good_id);
                     Ok(DeliveryOutcome::Stored)
                 },
             },
@@ -441,5 +464,133 @@ mod tests {
         let depths = outbox_depths(&server, T0).unwrap();
         assert_eq!(depths.pending, 0);
         assert_eq!(depths.quarantined, 1);
+    }
+    #[test]
+    fn delivery_quarantines_context_id_its_kind_does_not_name() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let manual_id = Id::from_bytes([0x24; 16]);
+        let album_id = Id::from_bytes([0x25; 16]);
+        let release = Id::from_bytes([0x26; 16]);
+        server
+            .transact(move |tx, _, _| {
+                for (id, kind) in [(manual_id, "manual"), (album_id, "album")] {
+                    tx.execute(
+                        "INSERT INTO observation_outbox (
+                           observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                           track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                           source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+                           start_reason, start_position_ms, track_duration_ms, context_kind,
+                           context_uuid, shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                           end_position_ms, end_reason, ended_at_ms,
+                           next_attempt_at_ms, queued_at_ms)
+                         VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                           zeroblob(16), 'master', zeroblob(16), 1, ?2, 0, zeroblob(16),
+                           'user_pick', 0, 1000, ?3, ?4, 0, 1000, ?2,
+                           1000, 'finished', ?2, ?2, ?2)",
+                        (id.as_bytes(), T0, kind, release.as_bytes()),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let delivered = deliver_listens_to(
+            &server,
+            &Destination {
+                library: Id::from_bytes([0x35; 16]),
+                ingest: &|record| {
+                    // Only the album's listen is sent, naming its release.
+                    assert_eq!(Id::from(record.observation_id), album_id);
+                    assert_eq!(record.context_id, Some(ContextId::Release(release.into())));
+                    Ok(DeliveryOutcome::Stored)
+                },
+            },
+            &*clock,
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(delivered.delivered, vec![album_id]);
+        let [(quarantined, reason)] = delivered.quarantined.as_slice() else {
+            panic!("{:?}", delivered.quarantined);
+        };
+        assert_eq!(*quarantined, Some(manual_id));
+        assert!(reason.contains("context ID"), "{reason}");
+        assert!(delivered.failed.is_empty());
+    }
+    #[test]
+    fn startup_forgets_resume_of_a_malformed_listen_and_delivery_quarantines_it() {
+        const T0: i64 = 1_763_000_000_000;
+        let clock = Arc::new(FixedClock::at(T0));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let listen = Id::from_bytes([0x27; 16]);
+        server
+            .transact(move |tx, _, _| {
+                // Closed as a crash, its context kind names nothing yet it
+                // carries an ID, and the player would resume it.
+                tx.execute(
+                    "INSERT INTO observation_outbox (
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+                       start_reason, start_position_ms, track_duration_ms, context_kind,
+                       context_uuid, shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                       end_position_ms, end_reason, ended_at_ms,
+                       next_attempt_at_ms, queued_at_ms)
+                     VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                       zeroblob(16), 'master', zeroblob(16), 1, ?2, 0, zeroblob(16),
+                       'user_pick', 0, 1000, 'manual', ?1, 0, 500, ?2,
+                       500, 'crash', ?2, ?2, ?2)",
+                    (listen.as_bytes(), T0),
+                )?;
+                tx.execute(
+                    "INSERT INTO playback_session (player_uuid, resume_observation_uuid,
+                                                   updated_at_ms)
+                     VALUES (zeroblob(16), ?1, ?2)",
+                    (listen.as_bytes(), T0),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let forgotten = forget_superseded_resumes(&server, &|_| {
+            panic!("a listen no library takes is never asked after")
+        })
+        .unwrap();
+        assert!(forgotten.is_empty(), "{forgotten:?}");
+        let (resume, staged): (Option<Vec<u8>>, i64) = server
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT (SELECT resume_observation_uuid FROM playback_session) AS resume,
+                            (SELECT count(*) FROM observation_outbox) AS staged",
+                    [],
+                    |row| Ok((row.get("resume")?, row.get("staged")?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!((resume, staged), (None, 1));
+
+        let delivered = deliver_listens_to(
+            &server,
+            &Destination {
+                library: Id::from_bytes([0x36; 16]),
+                ingest: &|_| panic!("a malformed listen is never sent"),
+            },
+            &*clock,
+            &|| Ok(()),
+            MAX_BACKOFF_MS,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(delivered.quarantined.len(), 1);
+        assert_eq!(delivered.quarantined[0].0, Some(listen));
     }
 }

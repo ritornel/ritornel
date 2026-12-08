@@ -306,7 +306,7 @@ fn a_proposal_a_stopped_scan_changed_the_evidence_of_is_refused_though_not_yet_w
     assert!(matches!(cut_off, Err(Error::FailPoint)), "{cut_off:?}");
     let job = rig.server.jobs(1).unwrap().remove(0);
     rig.server
-        .finish_job(job.id, JobState::Cancelled, None)
+        .finish_job(job.id, JobState::Canceled, None)
         .unwrap();
     let (revision, dump) = (rig.revision(), rig.dump());
     let refused = confirm(&rig, 1, shown);
@@ -650,7 +650,7 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
                             "field": "album",
                             "ordinal": 0,
                             "value": "Tin Weather",
-                            "origin": "catalogue",
+                            "origin": "catalog",
                         })
                     })
                     .collect();
@@ -1751,7 +1751,7 @@ fn a_resolution_a_stopped_scan_still_owes_is_made_before_a_yes_and_is_not_its_ow
     assert!(matches!(cut_off, Err(Error::FailPoint)), "{cut_off:?}");
     let job = rig.server.jobs(1).unwrap().remove(0);
     rig.server
-        .finish_job(job.id, JobState::Cancelled, None)
+        .finish_job(job.id, JobState::Canceled, None)
         .unwrap();
     assert_eq!(
         rig.one(
@@ -1910,7 +1910,7 @@ fn undoing_an_answer_of_a_batch_leaves_what_another_answer_of_it_moved() {
         .keep_replies(
             command(10),
             crate::Asked {
-                catalogue: "musicbrainz",
+                catalog: "musicbrainz",
                 kind: "disc",
                 includes: "artist-credits+release-groups+recordings",
             },
@@ -2032,7 +2032,7 @@ fn an_edition_for_a_disc_added_later_goes_with_the_answers_its_other_discs_rest_
         .keep_replies(
             command(10),
             crate::Asked {
-                catalogue: "musicbrainz",
+                catalog: "musicbrainz",
                 kind: "disc",
                 includes: "artist-credits+release-groups+recordings",
             },
@@ -2112,7 +2112,7 @@ fn a_resolution_owed_that_changes_nothing_is_settled_by_the_answer() {
     assert!(matches!(cut_off, Err(Error::FailPoint)), "{cut_off:?}");
     let job = rig.server.jobs(1).unwrap().remove(0);
     rig.server
-        .finish_job(job.id, JobState::Cancelled, None)
+        .finish_job(job.id, JobState::Canceled, None)
         .unwrap();
     let pending = |rig: &Rig| {
         rig.one(

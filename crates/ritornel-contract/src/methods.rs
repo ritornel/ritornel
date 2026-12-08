@@ -439,7 +439,7 @@ methods! {
     /// `jobs.cancel`: asks a job to stop. It stops after the step in
     /// flight, and what it has committed stays.
     JobsCancel: "jobs.cancel", Command, needs: [LibraryWrite],
-    JobCancelParams => JobCancelled, on_satellite: Forward;
+    JobCancelParams => JobCanceled, on_satellite: Forward;
 
     /// `library.stats`: what the library holds and what the scans made of
     /// it.

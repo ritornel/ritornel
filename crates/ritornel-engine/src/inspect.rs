@@ -98,7 +98,7 @@ fn parse_json_or_string(raw: &str) -> Value {
 #[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Said {
-    ms_played: Option<i64>,
+    played_ms: Option<i64>,
     end_reason: Option<String>,
     artist: Option<String>,
     title: Option<String>,
@@ -220,7 +220,7 @@ impl LibraryStore {
             let stuck_deliveries = query_vec(
                 connection,
                 &format!(
-                    "SELECT d.id, d.observation_id, e.name, d.state, d.sent_timestamp_s,
+                    "SELECT d.id, d.observation_id, e.name, d.state, d.sent_at_s,
                             d.artist, d.title, d.album, d.accepted_artist, d.accepted_title,
                             d.ignored_code, d.detail, d.attempts, d.next_attempt_at_ms,
                             d.updated_at_ms
@@ -392,7 +392,7 @@ impl LibraryStore {
                             rec.display_title, ac.display_text,
                             pe.event_at_ms, pe.time_anchor, pe.clock_basis,
                             pe.zone_name, pe.zone_basis, pe.calendar_basis,
-                            pe.evidence_class, pe.ms_played, pe.track_duration_ms,
+                            pe.evidence_class, pe.played_ms, pe.track_duration_ms,
                             pe.outcome, pe.counts, pe.count_basis,
                             pe.play_rule_version, pe.grouper_version, pe.excluded
                      FROM play_event pe
@@ -479,7 +479,7 @@ impl LibraryStore {
                         captured_at_ms: row.get(7)?,
                         received_at_ms: row.get(8)?,
                         clock_skew_ms: row.get(9)?,
-                        played_ms: said.ms_played.map(unsigned),
+                        played_ms: said.played_ms.map(unsigned),
                         end_reason: said.end_reason,
                         artist: said.artist,
                         title: said.title,
@@ -490,7 +490,7 @@ impl LibraryStore {
             )?;
             play.deliveries = query_vec(
                 connection,
-                "SELECT d.id, d.observation_id, e.name, d.state, d.sent_timestamp_s,
+                "SELECT d.id, d.observation_id, e.name, d.state, d.sent_at_s,
                         d.artist, d.title, d.album, d.accepted_artist, d.accepted_title,
                         d.ignored_code, d.detail, d.attempts, d.next_attempt_at_ms,
                         d.updated_at_ms
@@ -530,14 +530,14 @@ impl LibraryStore {
                           )
                           AND (oc.source_item_id IS NULL
                                OR target_ho.source_item_id = oc.source_item_id)
-                          AND (oc.target_from_ms IS NULL
+                          AND (oc.target_from_at_ms IS NULL
                                OR iif(target_ho.kind = 'device_log',
                                       target_pe.event_at_ms,
-                                      target_ho.played_at_ms) >= oc.target_from_ms)
-                          AND (oc.target_to_ms IS NULL
+                                      target_ho.played_at_ms) >= oc.target_from_at_ms)
+                          AND (oc.target_to_at_ms IS NULL
                                OR iif(target_ho.kind = 'device_log',
                                       target_pe.event_at_ms,
-                                      target_ho.played_at_ms) < oc.target_to_ms)
+                                      target_ho.played_at_ms) < oc.target_to_at_ms)
                     ))
                  ORDER BY oc.observation_id ASC LIMIT ?2",
                 [play_row_id, MAX_PROVENANCE_CHILDREN],
@@ -591,7 +591,7 @@ fn load_inspected_source_item(
                     si.current_revision_id, si.size_bytes, si.mtime_ms,
                     si.missing_since_ms, si.retired_at_ms, si.first_seen_at_ms
              FROM source_item si
-             JOIN source src ON src.id = si.source_instance_id
+             JOIN source src ON src.id = si.source_id
              LEFT JOIN source lr ON lr.id = src.root_id
              LEFT JOIN server srv ON srv.id = lr.server_id
              WHERE si.id = ?1",
@@ -1127,7 +1127,7 @@ mod tests {
                     (SELECT min(id) FROM history_endpoint WHERE kind = 'player'), X'01',
                     'capture', (SELECT min(id) FROM source_item), (SELECT min(id) FROM listener),
                     1000, 1001, 'none', 1000, rev, 1,
-                    '{\"msPlayed\": 180000, \"title\": \"Captured Song\"}', rev
+                    '{\"playedMs\": 180000, \"title\": \"Captured Song\"}', rev
              FROM library_meta
              UNION ALL
              SELECT X'c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2',
@@ -1138,7 +1138,7 @@ mod tests {
              FROM library_meta;
              INSERT INTO play_event
                (public_uuid, listener_id, source_item_id, event_at_ms, time_anchor, clock_basis,
-                zone_basis, calendar_basis, evidence_class, ms_played, outcome, counts,
+                zone_basis, calendar_basis, evidence_class, played_ms, outcome, counts,
                 count_basis, play_rule_version, grouper_version, is_ours, rev)
              SELECT X'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', (SELECT min(id) FROM listener),
                     (SELECT min(id) FROM source_item), 1000, 'start', 'hub_age', 'none', 'none',

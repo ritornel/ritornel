@@ -150,7 +150,7 @@ fn listen_only_write_does_not_stale_plan_while_catalog_write_does() {
 
     let job = rig.server.jobs(1).unwrap().remove(0);
     rig.server
-        .finish_job(job.id, JobState::Cancelled, None)
+        .finish_job(job.id, JobState::Canceled, None)
         .unwrap();
 
     // Now bump `catalog_revision` after computing a plan -> `PlanStale`.
@@ -313,13 +313,13 @@ fn seed_disc_replies_for_invented(store: &crate::LibraryStore, pairs: usize) {
     let folder_tracks: Vec<FolderRow> = store
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT si.source_instance_id, si.provider_key, aa.id,
+                "SELECT si.source_id, si.provider_key, aa.id,
                         aa.lossless, aa.sample_rate_hz, aa.channel_layout, aa.duration_ms
                  FROM source_item si
                  JOIN source_item_revision sr ON sr.id = si.current_revision_id
                  JOIN audio_asset aa ON aa.id = sr.audio_asset_id
                  WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL
-                 ORDER BY si.source_instance_id, si.provider_key",
+                 ORDER BY si.source_id, si.provider_key",
             )?;
             let mut by_folder: BTreeMap<FolderKey, FolderAccum> = BTreeMap::new();
             for row in stmt.query_map([], |r| {
@@ -397,7 +397,7 @@ fn seed_disc_replies_for_invented(store: &crate::LibraryStore, pairs: usize) {
                 let rel_path = format!("{folder}/rip.log");
                 conn.execute(
                     "INSERT INTO sidecar
-                       (source_instance_id, rel_path, size_bytes, mtime_ms, first_seen_at_ms, rev,
+                       (source_id, rel_path, size_bytes, mtime_ms, first_seen_at_ms, rev,
                         current, content_hash, content_zstd, observed_at_ms,
                         content_rev)
                      VALUES (?1, ?2, ?3, 1000, 1000, ?4,
@@ -520,7 +520,7 @@ fn seed_disc_replies_for_invented(store: &crate::LibraryStore, pairs: usize) {
         .keep_replies(
             req("lookup.keep"),
             crate::Asked {
-                catalogue: "musicbrainz",
+                catalog: "musicbrainz",
                 kind: "disc",
                 includes: "artist-credits+release-groups+recordings",
             },
@@ -663,7 +663,7 @@ fn concurrent_decline_during_projection_is_not_skipped() {
         .read(|conn| {
             let mut rows = conn.prepare(
                 "SELECT si.id FROM source_item si
-             JOIN source src ON src.id = si.source_instance_id
+             JOIN source src ON src.id = si.source_id
              WHERE src.name = ?1 AND si.provider_key = ?2 AND si.retired_at_ms IS NULL",
             )?;
             Ok(detail
@@ -5279,7 +5279,7 @@ fn disagreed_retired_release_repair_updates_heard_album_id() {
         .unwrap();
     scan_on_disk(&server, &store, &source, 0x10, 0x11);
 
-    let (item_x, rel_x, grp_x, grp_y, item_uuid, track_uuid, asset_uuid, listener_uuid): (
+    let (item_x, rel_x, grp_x, grp_y, item_uuid, track_uuid, audio_asset_uuid, listener_uuid): (
         i64,
         i64,
         i64,
@@ -5339,40 +5339,40 @@ fn disagreed_retired_release_repair_updates_heard_album_id() {
     assert_ne!(grp_x, grp_y);
 
     let listen = ritornel_store::history_record::ListenRecord {
-        v: ritornel_store::history_record::LISTEN_RECORD_VERSION,
-        listen_id: Id::from_bytes([0xaa; 16]),
-        played_on_server: server_id,
-        actor_session: None,
-        listener: listener_uuid,
-        source_item: item_uuid,
-        source_revision: 1,
-        appearance: track_uuid,
-        asset: asset_uuid,
+        record_version: ritornel_store::history_record::LISTEN_RECORD_VERSION,
+        observation_id: Id::from_bytes([0xaa; 16]).into(),
+        played_on_server_id: server_id.into(),
+        actor_session_id: None,
+        listener_id: listener_uuid.into(),
+        source_item_id: item_uuid.into(),
+        source_revision_number: 1,
+        track_id: track_uuid.into(),
+        audio_asset_id: audio_asset_uuid.into(),
         copy_kind: "master".to_owned(),
         started_at_ms: 1_500_000,
-        zone: None,
+        zone_name: None,
         ended_at_ms: 1_500_500,
         started_mono_ms: 100_000,
         ended_mono_ms: Some(100_500),
         handoff_mono_ms: None,
-        boot: Id::from_bytes([0xb1; 16]),
+        boot_id: Id::from_bytes([0xb1; 16]).into(),
         start_reason: "user_pick".to_owned(),
-        continues: None,
+        continues_observation_id: None,
         start_position_ms: 0,
         end_position_ms: 500,
         max_position_ms: 500,
         track_duration_ms: 500,
-        ms_played: 500,
+        played_ms: 500,
         heard_ranges: vec![[0, 500]],
         heard_ranges_approximate: false,
         seek_count: 0,
         pause_count: 0,
         end_reason: "finished".to_owned(),
         context_kind: "album".to_owned(),
-        context_ref: None,
+        context_id: None,
         shuffle: false,
-        player: None,
-        device_kind: None,
+        player_id: None,
+        hardware_kind: None,
         via: None,
         output_name: None,
         platform: None,

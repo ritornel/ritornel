@@ -1767,28 +1767,33 @@ mod tests {
             h.core
                 .with_library(|server, library| {
                     let record = ritornel_engine::ListenRecord {
-                        v: ritornel_engine::LISTEN_RECORD_VERSION,
-                        listen_id: ritornel_contract::Id::from_bytes([0x72; 16]),
-                        listener: library.history().default_listener().unwrap().unwrap(),
-                        actor_session: None,
-                        played_on_server: h.core.server_id(),
-                        appearance,
-                        asset: asset.into(),
+                        record_version: ritornel_engine::LISTEN_RECORD_VERSION,
+                        observation_id: ritornel_contract::Id::from_bytes([0x72; 16]).into(),
+                        listener_id: library
+                            .history()
+                            .default_listener()
+                            .unwrap()
+                            .unwrap()
+                            .into(),
+                        actor_session_id: None,
+                        played_on_server_id: h.core.server_id().into(),
+                        track_id: appearance.into(),
+                        audio_asset_id: asset,
                         copy_kind: "master".to_owned(),
-                        player: None,
-                        device_kind: None,
+                        player_id: None,
+                        hardware_kind: None,
                         via: None,
-                        source_item: item.into(),
-                        source_revision: copy["revision"].as_i64().unwrap(),
+                        source_item_id: ritornel_contract::Id::from(item).into(),
+                        source_revision_number: copy["revision"].as_i64().unwrap(),
                         started_at_ms: start,
-                        zone: Some("Europe/Helsinki".to_owned()),
+                        zone_name: Some("Europe/Helsinki".to_owned()),
                         started_mono_ms: start - T0,
-                        boot: ritornel_contract::Id::from_bytes([0xb0; 16]),
+                        boot_id: ritornel_contract::Id::from_bytes([0xb0; 16]).into(),
                         start_reason: "user_pick".to_owned(),
-                        continues: None,
+                        continues_observation_id: None,
                         start_position_ms: 0,
                         track_duration_ms: 43_100,
-                        ms_played: 43_000,
+                        played_ms: 43_000,
                         heard_ranges: vec![[0, 43_000]],
                         heard_ranges_approximate: false,
                         max_position_ms: 43_000,
@@ -1800,7 +1805,7 @@ mod tests {
                         handoff_mono_ms: None,
                         ended_mono_ms: Some(start - T0 + 43_000),
                         context_kind: "album".to_owned(),
-                        context_ref: None,
+                        context_id: None,
                         shuffle: false,
                         output_name: None,
                         platform: None,
@@ -2456,7 +2461,7 @@ mod tests {
                 .with_stores(|stores| stores.server().job(public_id).unwrap().unwrap())
                 .unwrap();
             let expected = if cancel_instead_of_shutdown {
-                JobState::Cancelled
+                JobState::Canceled
             } else {
                 JobState::Running
             };

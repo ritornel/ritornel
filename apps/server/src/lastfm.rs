@@ -1310,7 +1310,7 @@ mod enabled {
                 None => return,
             };
             match cancel.stopped() {
-                Some(JobStop::Cancelled) => return finish(JobState::Cancelled, None, None),
+                Some(JobStop::Cancelled) => return finish(JobState::Canceled, None, None),
                 Some(JobStop::Shutdown) => return,
                 None => {}
             }
@@ -1347,7 +1347,7 @@ mod enabled {
             if job.target != Some(session.account) {
                 warn!(job_id = %job_id, "a Last.fm sync for an account no longer signed in is cancelled");
                 return finish(
-                    JobState::Cancelled,
+                    JobState::Canceled,
                     Some(format!(
                         "another account, {}, was signed in after this import was asked for",
                         session.account_name
@@ -1380,7 +1380,7 @@ mod enabled {
             match synced {
                 Ok(synced) if synced.stopped => {
                     if cancel.stopped() == Some(JobStop::Cancelled) {
-                        finish(JobState::Cancelled, None, Some(&summary));
+                        finish(JobState::Canceled, None, Some(&summary));
                     }
                     // Stopped with the server: the next run carries on.
                     return;
@@ -1399,7 +1399,7 @@ mod enabled {
                     });
                     match after {
                         Some(Err(ritornel_engine::Error::JobStopped(JobStop::Cancelled))) => {
-                            return finish(JobState::Cancelled, None, Some(&summary));
+                            return finish(JobState::Canceled, None, Some(&summary));
                         }
                         Some(Err(ritornel_engine::Error::JobStopped(JobStop::Shutdown))) => return,
                         Some(Ok((matched, stored))) => {
@@ -1414,7 +1414,7 @@ mod enabled {
                                 Some(Err(ritornel_engine::Error::JobStopped(
                                     JobStop::Cancelled,
                                 ))) => {
-                                    return finish(JobState::Cancelled, None, Some(&summary));
+                                    return finish(JobState::Canceled, None, Some(&summary));
                                 }
                                 Some(Err(ritornel_engine::Error::JobStopped(
                                     JobStop::Shutdown,
@@ -1437,7 +1437,7 @@ mod enabled {
                                 Some(Err(ritornel_engine::Error::JobStopped(
                                     JobStop::Cancelled,
                                 ))) => {
-                                    return finish(JobState::Cancelled, None, Some(&summary));
+                                    return finish(JobState::Canceled, None, Some(&summary));
                                 }
                                 Some(Err(ritornel_engine::Error::JobStopped(
                                     JobStop::Shutdown,
@@ -1512,7 +1512,7 @@ mod enabled {
                 }
                 Err(failed) => match stopped.or_else(|| cancel.stopped()) {
                     Some(JobStop::Cancelled) => {
-                        return finish(JobState::Cancelled, None, Some(&summary));
+                        return finish(JobState::Canceled, None, Some(&summary));
                     }
                     Some(JobStop::Shutdown) => return,
                     None => {
@@ -2064,7 +2064,7 @@ mod enabled {
             let ended = core
                 .with_stores(|stores| stores.server().job(public_id).unwrap().unwrap())
                 .unwrap();
-            assert_eq!(ended.state, JobState::Cancelled);
+            assert_eq!(ended.state, JobState::Canceled);
             assert!(
                 ended
                     .error
@@ -2145,7 +2145,7 @@ mod enabled {
                         )
                         .unwrap()
                         .unwrap();
-                    assert_eq!(cancelling.state, JobState::Cancelling);
+                    assert_eq!(cancelling.state, JobState::Canceling);
                     claimed
                 })
                 .unwrap();
@@ -2159,7 +2159,7 @@ mod enabled {
             let ended = core
                 .with_stores(|stores| stores.server().job(public_id).unwrap().unwrap())
                 .unwrap();
-            assert_eq!(ended.state, JobState::Cancelled);
+            assert_eq!(ended.state, JobState::Canceled);
             assert!(fake.seen().is_empty(), "{:?}", fake.seen());
         }
 

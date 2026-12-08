@@ -462,7 +462,7 @@ fn apply_in(
         "SELECT id FROM history_observation WHERE endpoint_id = ?1 AND external_key = ?2",
     )?;
     let mut item_by_uri = connection.prepare_cached(
-        "SELECT id FROM source_item WHERE source_instance_id = ?1 AND item_kind = ?2
+        "SELECT id FROM source_item WHERE source_id = ?1 AND item_kind = ?2
            AND provider_key = ?3 AND retired_at_ms IS NULL",
     )?;
     let mut items: HashMap<&str, i64> = HashMap::new();
@@ -489,7 +489,7 @@ fn apply_in(
                         connection
                             .prepare_cached(
                                 "INSERT INTO source_item
-                                   (public_uuid, source_instance_id, item_kind, provider_key,
+                                   (public_uuid, source_id, item_kind, provider_key,
                                     first_seen_at_ms, rev)
                                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                             )?
@@ -562,7 +562,7 @@ fn apply_in(
     // for a stream stored before as for a new one.
     let mut held = connection.prepare_cached(
         "INSERT INTO import_run_stream
-           (run_id, observation_id, platform, device_kind, via, rev)
+           (run_id, observation_id, platform, hardware_kind, via, rev)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for (observation, stream) in observations.iter().zip(streams) {

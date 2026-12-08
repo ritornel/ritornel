@@ -114,7 +114,7 @@ impl Player {
             position: 0,
             shuffle_position: None,
             context_kind: context.0,
-            context_ref: context.1,
+            context_uuid: context.1,
             added_by,
             failed_reason: None,
         };

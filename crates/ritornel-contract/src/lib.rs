@@ -135,7 +135,7 @@ pub use lastfm::{
 };
 pub use library::{
     Count, EditMetadataParams, ImageFolder, ImageFolders, ImagesImported, ImportImagesParams, Job,
-    JobCancelParams, JobCancelled, JobDetail, JobGetParams, JobItem, JobState, JobTarget, JobsList,
+    JobCancelParams, JobCanceled, JobDetail, JobGetParams, JobItem, JobState, JobTarget, JobsList,
     LibraryStats, MetadataField, MetadataTarget, ScanStartParams, ScanStarted, ScanSummary, Source,
     SourceAdded, SourceKind, SourcesAddParams, SourcesList,
 };

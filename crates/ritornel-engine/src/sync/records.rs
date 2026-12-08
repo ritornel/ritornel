@@ -42,24 +42,6 @@ pub(super) fn of_word<T: DeserializeOwned>(word: String) -> Result<T, Error> {
     Ok(serde_json::from_value(serde_json::Value::String(word))?)
 }
 
-/// A device's kind as `sync_target.kind` stores it: a portable player is
-/// still `player` there, as it was before the wire called it `portable`.
-fn kind_word(kind: DeviceKind) -> &'static str {
-    match kind {
-        DeviceKind::Portable => "player",
-        DeviceKind::Folder => "folder",
-    }
-}
-
-/// A stored `sync_target.kind`, read back.
-fn of_kind_word(word: &str) -> Result<DeviceKind, Error> {
-    match word {
-        "player" => Ok(DeviceKind::Portable),
-        "folder" => Ok(DeviceKind::Folder),
-        _ => Err(Error::Corrupt("a stored device kind is not one")),
-    }
-}
-
 fn unsigned(number: Option<i64>) -> Option<u64> {
     number.and_then(|number| u64::try_from(number).ok())
 }
@@ -601,7 +583,7 @@ impl Bare {
             mut target,
             words,
         } = self;
-        target.kind = of_kind_word(&words.kind)?;
+        target.kind = of_word(words.kind)?;
         target.setup = of_word(words.setup)?;
         target.settings.format = serde_json::from_str(&words.format)?;
         target.settings.folder_purpose = words.purpose.and_then(|word| match of_word(word.clone()) {
@@ -935,7 +917,7 @@ impl LibraryStore {
                          ?9, ?10, 'ask', ?11, ?12, ?13, 0, ?14, ?15)",
                 params![
                     id.as_bytes(),
-                    kind_word(new.kind),
+                    word(&new.kind)?,
                     new.family,
                     new.removable,
                     new.name,
@@ -1677,7 +1659,7 @@ impl LibraryStore {
                     "UPDATE sync_action
                      SET state = 'issued', issued_at_ms = ?3, expect_new_bytes = ?4,
                          expect_new_hash = ?5, expect_new_sampled = ?6,
-                         carry_play_count = ?7, carry_rating = ?8,
+                         carry_play_count = ?7, carry_raw_device_rating = ?8,
                          detail_json = coalesce(?9, detail_json), rev = ?10
                      WHERE run_id = ?1 AND ordinal = ?2 AND state = 'planned'",
                     params![

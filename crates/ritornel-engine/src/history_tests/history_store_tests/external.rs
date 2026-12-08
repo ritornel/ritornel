@@ -9,13 +9,13 @@ use super::*;
 const KITCHEN: Id = Id::from_bytes([0xe5; 16]);
 
 /// A listen of track `track` on the external player.
-fn on_device(at: &Library, key: u8, track: usize, start: i64, ms_played: i64) -> ListenRecord {
+fn on_device(at: &Library, key: u8, track: usize, start: i64, played_ms: i64) -> ListenRecord {
     ListenRecord {
-        player: Some(KITCHEN),
+        player_id: Some(KITCHEN.into()),
         copy_kind: "stream_master".to_owned(),
-        device_kind: Some(HardwareKind::Speaker.into()),
+        hardware_kind: Some(HardwareKind::Speaker.into()),
         via: Some(PlayedVia::Upnp.into()),
-        ..at.listen(key, track, start, ms_played)
+        ..at.listen(key, track, start, played_ms)
     }
 }
 
@@ -45,7 +45,7 @@ fn rendered(library: &LibraryStore) -> Vec<String> {
         .read(|connection| {
             let mut statement = connection.prepare(
                 "SELECT e.name || ' ' || json_extract(o.record, '$.copyKind') || ' '
-                        || coalesce(json_extract(o.record, '$.deviceKind'), '-') || ' '
+                        || coalesce(json_extract(o.record, '$.hardwareKind'), '-') || ' '
                         || coalesce(json_extract(o.record, '$.via'), '-')
                  FROM history_observation o
                  JOIN history_endpoint e ON e.id = o.endpoint_id
@@ -64,7 +64,7 @@ fn ingest_from(library: &LibraryStore, record: &ListenRecord) -> Result<Ingested
         SendStamps {
             sent_at_ms: record.ended_at_ms,
             sent_mono_ms: record.ended_mono_ms.unwrap(),
-            sent_boot: record.boot,
+            sent_boot: record.boot_id.into(),
         },
         None,
     )
@@ -166,7 +166,7 @@ fn a_listen_on_an_external_player_is_kept_at_its_endpoint_and_taken_once() {
             )?)
         })
         .unwrap();
-    for word in ["\"player\"", "deviceKind", "via"] {
+    for word in ["\"playerId\"", "hardwareKind", "via"] {
         assert!(!payload.contains(word), "{payload}");
     }
 
@@ -183,17 +183,23 @@ fn a_listen_on_an_external_player_is_kept_at_its_endpoint_and_taken_once() {
         .iter()
         .find(|endpoint| endpoint["name"] == "Kitchen")
         .unwrap();
-    assert_eq!(kitchen["player"], KITCHEN.to_string());
-    assert_eq!(kitchen["server"], own.to_string());
+    assert_eq!(
+        kitchen["playerId"],
+        ritornel_contract::PlayerId::from(KITCHEN).to_string()
+    );
+    assert_eq!(
+        kitchen["serverId"],
+        ritornel_contract::ServerId::from(own).to_string()
+    );
     let listens: Vec<serde_json::Value> = read("observations.jsonl")
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(listens[0]["listen"]["deviceKind"], serde_json::Value::Null);
-    assert_eq!(listens[1]["endpoint"], kitchen["id"]);
-    assert_eq!(listens[1]["listen"]["copy"], "stream_master");
-    assert_eq!(listens[1]["listen"]["deviceKind"], "speaker");
-    assert_eq!(listens[1]["listen"]["playedVia"], "upnp");
+    assert_eq!(listens[0]["capture"].get("hardwareKind"), None);
+    assert_eq!(listens[1]["endpointId"], kitchen["endpointId"]);
+    assert_eq!(listens[1]["capture"]["copyKind"], "stream_master");
+    assert_eq!(listens[1]["capture"]["hardwareKind"], "speaker");
+    assert_eq!(listens[1]["capture"]["via"], "upnp");
 }
 
 #[test]
@@ -223,17 +229,17 @@ fn a_listen_is_refused_at_another_servers_player_and_taken_where_its_endpoint_is
     for wrong in [
         // Another server's external player, and another server itself.
         ListenRecord {
-            played_on_server: desk,
+            played_on_server_id: desk.into(),
             ..on_device(&at, 2, 0, T0, 240_000)
         },
         ListenRecord {
-            player: Some(own),
-            played_on_server: desk,
+            player_id: Some(own.into()),
+            played_on_server_id: desk.into(),
             ..on_device(&at, 3, 0, T0, 240_000)
         },
         // A server this library does not know.
         ListenRecord {
-            played_on_server: Id::from_bytes([0x0f; 16]),
+            played_on_server_id: Id::from_bytes([0x0f; 16]).into(),
             ..on_device(&at, 4, 0, T0, 240_000)
         },
         ListenRecord {
@@ -272,14 +278,14 @@ fn a_listen_carried_on_between_players_is_one_play_whatever_order_they_arrive_in
             ..record
         };
         let mut first = part(at.listen(1, 0, T0, 80_000), 0, 80_000);
-        first.played_on_server = desk;
+        first.played_on_server_id = desk.into();
         first.end_reason = "stopped".to_owned();
         let mut second = part(on_device(&at, 2, 0, T0 + 82_000, 80_000), 80_000, 160_000);
-        second.continues = Some(first.listen_id);
+        second.continues_observation_id = Some(first.observation_id);
         second.start_reason = "resume".to_owned();
         second.end_reason = "stopped".to_owned();
         let mut third = part(at.listen(3, 0, T0 + 164_000, 80_000), 160_000, 240_000);
-        third.continues = Some(second.listen_id);
+        third.continues_observation_id = Some(second.observation_id);
         third.start_reason = "resume".to_owned();
         let records = [first, second, third];
         for at_index in order {
@@ -295,13 +301,13 @@ fn a_listen_carried_on_between_players_is_one_play_whatever_order_they_arrive_in
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(play.ms_played, Some(240_000));
+        assert_eq!(play.played_ms, Some(240_000));
         assert_eq!(
             play.listens
                 .iter()
                 .map(|listen| listen.listen_id)
                 .collect::<Vec<_>>(),
-            records.map(|record| record.listen_id),
+            records.map(|record| Id::from(record.observation_id)),
             "{order:?}"
         );
         assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);

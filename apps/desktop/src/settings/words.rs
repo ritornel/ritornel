@@ -245,7 +245,7 @@ pub(crate) fn scan_found(summary: &ScanSummary) -> String {
 pub(crate) fn scan_progress(job: &Job) -> String {
     match (job.state, job.total) {
         (JobState::Queued, _) => "Waiting to start".to_owned(),
-        (JobState::Cancelling, _) => "Stopping".to_owned(),
+        (JobState::Canceling, _) => "Stopping".to_owned(),
         (_, None) => "Looking for files".to_owned(),
         (_, Some(total)) => format!(
             "Reading {} of {} files",
@@ -267,7 +267,7 @@ pub(crate) fn scan_ended(job: &Job, clock: &Clock) -> String {
                 .as_ref()
                 .map_or(String::new(), |error| format!(": {error}"))
         ),
-        JobState::Cancelled => format!("The last scan was stopped{at}"),
+        JobState::Canceled => format!("The last scan was stopped{at}"),
         _ => format!(
             "Last scanned{at}{}",
             job.scan
@@ -350,7 +350,7 @@ pub(crate) fn last_import(schedule: &ImportSchedule, clock: &Clock) -> String {
                 .as_ref()
                 .map_or(String::new(), |failure| format!(": {failure}"))
         ),
-        JobState::Cancelled => format!("{at}, stopped"),
+        JobState::Canceled => format!("{at}, stopped"),
         _ => at,
     }
 }

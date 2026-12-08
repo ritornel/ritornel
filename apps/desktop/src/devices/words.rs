@@ -519,7 +519,7 @@ pub(crate) fn error(code: SyncActionErrorCode) -> &'static str {
         Code::DigestMismatch => "What was written didn’t match, so it was discarded.",
         Code::Stopped => "The sync was stopped first.",
         Code::CutOff => "The device was disconnected.",
-        Code::NotAuthorised => "The device wasn’t authorised for writing.",
+        Code::NotAuthorized => "The device wasn’t authorized for writing.",
         Code::NoTrack => "That track isn’t available to send.",
         Code::EpochEnded => "The device was started fresh before this finished.",
     }

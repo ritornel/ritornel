@@ -116,7 +116,7 @@ pub(crate) fn scan(args: &ScanArgs, env: local::Env<'_>, out: &mut dyn Write) ->
     )?;
     server::print(&args.server, out, &detail, jobs::render)?;
     match detail.job.state {
-        JobState::Failed | JobState::Cancelled => Err(Error::Job(detail.job.state.as_str())),
+        JobState::Failed | JobState::Canceled => Err(Error::Job(detail.job.state.as_str())),
         _ => Ok(()),
     }
 }

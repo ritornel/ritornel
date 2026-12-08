@@ -806,7 +806,7 @@ mod tests {
             let asset = lib.last_insert_rowid();
             lib.execute(
                 "INSERT INTO source_item
-                   (public_uuid, source_instance_id, item_kind, provider_key, size_bytes, mtime_ms,
+                   (public_uuid, source_id, item_kind, provider_key, size_bytes, mtime_ms,
                     first_seen_at_ms, rev)
                  VALUES (?1, ?2, 'file', '01.flac', 1000, 0, 0, 1)",
                 (item_id.as_bytes(), source),
@@ -844,11 +844,12 @@ mod tests {
             let srv = rusqlite::Connection::open(&server_path).unwrap();
             srv.execute(
                 "INSERT INTO observation_outbox (
-                   listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                   source_revision_no, started_at_ms, zone_name, started_mono_ms,
-                   boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
-                   track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
+                   observation_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid,
+                   player_uuid,
+                   track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_number, started_at_ms, zone_name, started_mono_ms,
+                   boot_uuid, start_reason, continues_observation_uuid, start_position_ms,
+                   track_duration_ms, played_ms, heard_ranges_json, max_position_ms,
                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
                    checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
                    ended_mono_ms)

@@ -371,7 +371,7 @@ mod tests {
             3_000,
             Some("\"Last.fm did not answer\""),
         );
-        job(&store, 4, "cancelled", 3_500, None);
+        job(&store, 4, "canceled", 3_500, None);
         job(
             &store,
             5,
@@ -404,9 +404,9 @@ mod tests {
             .transact(|transaction, _, _| {
                 transaction.execute_batch(
                     "INSERT INTO observation_outbox (
-                       listen_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, started_mono_ms, boot_uuid,
+                       observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
                        start_reason, start_position_ms, track_duration_ms, context_kind,
                        shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        end_position_ms, end_reason, ended_at_ms,

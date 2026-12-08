@@ -586,7 +586,7 @@ mod tests {
         let dated = (Some(0), Some("1970-01-01"), "1970-01-01 00:00");
         let no_local_date = (Some(0), None, "(no local date) ");
         let undated = (None, None, "(undated)       ");
-        for (basis, (at, date, when), ms_played, duration, heard) in [
+        for (basis, (at, date, when), played_ms, duration, heard) in [
             (
                 "hub_age",
                 dated,
@@ -603,7 +603,7 @@ mod tests {
             let play: Play = serde_json::from_value(json!({
                 "playId": PlayId::from(Id::from_bytes([1; 16])),
                 "playedAtMs": at, "localDate": date, "clockBasis": basis,
-                "track": {"title": "Test track"}, "playedMs": ms_played,
+                "track": {"title": "Test track"}, "playedMs": played_ms,
                 "durationMs": duration, "outcome": "listened", "counts": true,
                 "excluded": false, "listens": [],
             }))

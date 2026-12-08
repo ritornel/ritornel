@@ -154,11 +154,11 @@ pub(crate) fn stage_closed(db_path: &Path, listen_id: Id, now_ms: i64) {
     let db = rusqlite::Connection::open(db_path).unwrap();
     db.execute(
         "INSERT INTO observation_outbox (
-            listen_uuid, listener_uuid, played_on_server_uuid, player_uuid, appearance_uuid,
-            asset_uuid,
-            copy_kind, source_item_uuid, source_revision_no, started_at_ms, zone_name,
+            observation_uuid, listener_uuid, played_on_server_uuid, player_uuid, track_uuid,
+            audio_asset_uuid,
+            copy_kind, source_item_uuid, source_revision_number, started_at_ms, zone_name,
             started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
-            ms_played, heard_ranges_json, heard_ranges_approximate, max_position_ms,
+            played_ms, heard_ranges_json, heard_ranges_approximate, max_position_ms,
             seek_count, pause_count, context_kind, shuffle,
             checkpoint_at_ms, checkpoint_position_ms, checkpoint_mono_ms,
             end_position_ms, end_reason, ended_at_ms, ended_mono_ms,

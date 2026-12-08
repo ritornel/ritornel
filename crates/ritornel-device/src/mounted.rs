@@ -436,7 +436,7 @@ impl<F: Family> MountedSession<F> {
         self.inventory
             .as_ref()
             .filter(|taken| taken.complete && taken.scope.inventory == authority.inventory)
-            .ok_or(DeviceError::NotAuthorised)
+            .ok_or(DeviceError::NotAuthorized)
     }
 
     /// Checks all an authority says: the inventory, and the root and epoch
@@ -446,9 +446,9 @@ impl<F: Family> MountedSession<F> {
         let marker = self
             .read_marker(Marker::Root)?
             .and_then(|text| RootMarker::parse(&text).ok())
-            .ok_or(DeviceError::NotAuthorised)?;
+            .ok_or(DeviceError::NotAuthorized)?;
         if marker.root != authority.root || marker.epoch != authority.epoch {
-            return Err(DeviceError::NotAuthorised);
+            return Err(DeviceError::NotAuthorized);
         }
         Ok(())
     }
@@ -467,7 +467,7 @@ impl<F: Family> MountedSession<F> {
             .next()
             .is_some_and(|first| first.eq_ignore_ascii_case(OWN));
         if !inside || own {
-            return Err(DeviceError::NotAuthorised);
+            return Err(DeviceError::NotAuthorized);
         }
         Ok(())
     }
@@ -758,7 +758,7 @@ impl<F: Family> DeviceSession for MountedSession<F> {
             .inventory
             .as_mut()
             .filter(|taken| taken.scope == *scope)
-            .ok_or(DeviceError::NotAuthorised)?;
+            .ok_or(DeviceError::NotAuthorized)?;
         let from = cursor.map_or(Ok(0), usize::try_from).unwrap_or(usize::MAX);
         let objects: Vec<Object> = taken
             .objects
@@ -877,9 +877,9 @@ impl<F: Family> DeviceSession for MountedSession<F> {
         // It says what this authority is for and nothing else. What it
         // takes the place of may be another root's: the core adopted the
         // device knowing so.
-        let says = RootMarker::parse(text).map_err(|_| DeviceError::NotAuthorised)?;
+        let says = RootMarker::parse(text).map_err(|_| DeviceError::NotAuthorized)?;
         if says.root != authority.root || says.epoch != authority.epoch {
-            return Err(DeviceError::NotAuthorised);
+            return Err(DeviceError::NotAuthorized);
         }
         let path = marker_path(marker)?;
         let (_, name) = parts(&self.files.root, &path)?;

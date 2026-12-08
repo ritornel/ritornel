@@ -229,17 +229,17 @@ fn an_export_is_read_back_without_ritornel_and_holds_a_skipped_listen_with_where
         .collect();
     let skipped = lines
         .iter()
-        .find(|line| line["listen"]["endReason"] == "next")
+        .find(|line| line["capture"]["endReason"] == "next")
         .unwrap();
-    assert_eq!(skipped["kind"], "listen");
-    assert_eq!(skipped["listen"]["startReason"], "user_pick");
+    assert_eq!(skipped["kind"], "capture");
+    assert_eq!(skipped["capture"]["startReason"], "user_pick");
     assert_eq!(
-        skipped["listen"]["playedFrom"]["kind"],
+        skipped["capture"]["playedFrom"]["contextKind"],
         skipped["record"]["contextKind"]
     );
-    assert!(skipped["listen"]["msPlayed"].as_u64() > Some(0));
+    assert!(skipped["capture"]["playedMs"].as_u64() > Some(0));
     assert!(
-        skipped["item"]["key"]
+        skipped["item"]["providerKey"]
             .as_str()
             .unwrap()
             .ends_with("01 First.wav")
@@ -249,7 +249,7 @@ fn an_export_is_read_back_without_ritornel_and_holds_a_skipped_listen_with_where
     assert!(
         rows.next()
             .unwrap()
-            .starts_with("play,listener,played_at_utc,")
+            .starts_with("play_id,listener_id,played_at_ms,")
     );
     assert_eq!(rows.count(), 2);
 }

@@ -35,9 +35,9 @@ const MINUTE: i64 = 60_000;
 
 /// A listen of a 4:00 track on endpoint 1, sent in the boot it was heard
 /// in and taken in by a hub whose clock agrees with the sender's.
-fn listen(observation: i64, key: u8, ms_played: i64) -> Listen {
+fn listen(observation: i64, key: u8, played_ms: i64) -> Listen {
     let started_at_ms = T0 + observation * 10 * MINUTE;
-    let ended_at_ms = started_at_ms + ms_played;
+    let ended_at_ms = started_at_ms + played_ms;
     Listen {
         observation: obs(observation),
         endpoint: ep(1),
@@ -58,11 +58,11 @@ fn listen(observation: i64, key: u8, ms_played: i64) -> Listen {
         ended_mono_ms: Some(5_000_000 + (ended_at_ms - T0)),
         boot: BOOT,
         continues: None,
-        ms_played,
+        played_ms,
         track_duration_ms: 240_000,
         end_reason: EndReason::Finished,
         context_kind: ContextKind::Album,
-        context_ref: Some([0xa1; 16]),
+        context_uuid: Some([0xa1; 16]),
         shuffle: false,
     }
 }
@@ -108,11 +108,11 @@ fn a_listen_of_40_percent_is_stored_and_does_not_count_and_one_of_60_percent_cou
     let derived = plays(&[forty, sixty]);
     assert_eq!(derived.len(), 2);
     assert_eq!(
-        (derived[0].counts, derived[0].outcome, derived[0].ms_played),
+        (derived[0].counts, derived[0].outcome, derived[0].played_ms),
         (false, Outcome::Skipped, Some(96_000))
     );
     assert_eq!(
-        (derived[1].counts, derived[1].outcome, derived[1].ms_played),
+        (derived[1].counts, derived[1].outcome, derived[1].played_ms),
         (true, Outcome::Listened, Some(144_000))
     );
     for play in &derived {
@@ -209,7 +209,7 @@ fn the_crash_example_is_one_play_that_counts_dated_at_the_first_listens_start() 
 
     let [play] = plays(&[first.clone(), second.clone()]).try_into().unwrap();
     // The chain has 300 seconds against a threshold of 150.
-    assert_eq!(play.ms_played, Some(300_000));
+    assert_eq!(play.played_ms, Some(300_000));
     assert_eq!((play.counts, play.outcome), (true, Outcome::Listened));
     assert_eq!(
         play.observations,
@@ -293,7 +293,7 @@ fn a_resume_stays_one_play_when_its_senders_wall_clock_was_set_back_an_hour() {
     // not move its date, and must not split the chain either.
     on_a_wrong_wall_clock(&mut second, -60 * MINUTE);
     let [play] = plays(&[first.clone(), second.clone()]).try_into().unwrap();
-    assert_eq!(play.ms_played, Some(240_000));
+    assert_eq!(play.played_ms, Some(240_000));
     assert_eq!(play.time.event_at_ms, Some(first.started_at_ms));
     assert_eq!(plays(&[second, first]), [play]);
 }
@@ -713,7 +713,7 @@ fn an_import_counts_by_its_sources_verdict_and_is_dated_in_the_listeners_zone_th
         .unwrap();
     assert!(play.counts);
     assert_eq!(play.count_basis, CountBasis::SourceVerdict);
-    assert_eq!((play.outcome, play.ms_played), (Outcome::Listened, None));
+    assert_eq!((play.outcome, play.played_ms), (Outcome::Listened, None));
     assert_eq!((play.recording, play.source_item), (None, si(9)));
     assert_eq!(play.time.clock_basis, ClockBasis::SourceUtc);
     assert_eq!(play.time.zone.as_deref(), Some("Europe/Helsinki"));
@@ -797,11 +797,11 @@ fn wall_clock_dating_applies_the_largest_negative_skew() {
 #[test]
 fn played_time_stays_within_the_range_of_a_play() {
     let mut first = listen(1, 1, 100);
-    first.ms_played = i64::MAX;
+    first.played_ms = i64::MAX;
     let mut second = listen(2, 2, 100);
     second.continues = Some(first.source_key.clone());
     let [play] = plays(&[first, second]).try_into().unwrap();
-    assert_eq!(play.ms_played, Some(i64::MAX));
+    assert_eq!(play.played_ms, Some(i64::MAX));
 }
 
 #[test]
@@ -1282,7 +1282,7 @@ fn a_devices_line_is_dated_by_its_own_wall_clock_in_the_listeners_zone() {
     assert_eq!(utc.time.calendar_basis, CalendarBasis::DeviceWall);
     assert_eq!(utc.time.precision_ms, Some(DEVICE_CLOCK_TOLERANCE_MS));
     assert_eq!(
-        (utc.counts, utc.outcome, utc.count_basis, utc.ms_played),
+        (utc.counts, utc.outcome, utc.count_basis, utc.played_ms),
         (true, Outcome::Listened, CountBasis::DevicePosition, None)
     );
     // Five hours behind, the same wall clock is five hours later, which is

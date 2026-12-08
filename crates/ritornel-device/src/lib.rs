@@ -687,7 +687,7 @@ pub enum DeviceError {
     NoSpace,
     /// The inventory is not this session's, or the root or epoch is not the
     /// device's.
-    NotAuthorised,
+    NotAuthorized,
     /// What arrived, or what was written, is not what was declared. Nothing
     /// was published.
     DigestMismatch,
@@ -711,7 +711,7 @@ impl fmt::Display for DeviceError {
             Self::NotFound => f.write_str("the object is not on the device"),
             Self::Conflict(_) => f.write_str("what is on the device is not what was recorded"),
             Self::NoSpace => f.write_str("there is no room on the device"),
-            Self::NotAuthorised => {
+            Self::NotAuthorized => {
                 f.write_str("the write does not stand on this session's inventory")
             }
             Self::DigestMismatch => f.write_str("what was written is not what was declared"),
@@ -852,7 +852,7 @@ pub trait DeviceSession: Send {
     /// depends on (including out-of-band metadata or album references) must be
     /// on the device before `Ok` is returned.
     ///
-    /// [`DeviceError::NotAuthorised`], [`DeviceError::NoSpace`], and
+    /// [`DeviceError::NotAuthorized`], [`DeviceError::NoSpace`], and
     /// [`DeviceError::Unsupported`] are guaranteed to be returned before
     /// anything is published on the device (and before `delete_first` removes
     /// the replaced object). Any other error (such as [`DeviceError::Io`],

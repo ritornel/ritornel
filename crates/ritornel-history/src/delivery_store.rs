@@ -260,10 +260,10 @@ fn withdrawn_plays(
     title: &str,
 ) -> Result<Vec<i64>, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT sent_timestamp_s, artist, title FROM history_delivery
+        "SELECT sent_at_s, artist, title FROM history_delivery
          WHERE endpoint_id = ?1 AND state = 'withdrawn' AND detail = ?2
-           AND sent_timestamp_s BETWEEN ?3 AND ?4
-         ORDER BY sent_timestamp_s, id",
+           AND sent_at_s BETWEEN ?3 AND ?4
+         ORDER BY sent_at_s, id",
     )?;
     let rows = statement.query_map((endpoint, ALREADY_SCROBBLED, lo, hi), |row| {
         Ok((
@@ -352,10 +352,10 @@ enum PendingCheck {
 const ELIGIBLE_COLS: &str = "pe.is_ours, pe.counts, pe.excluded, pe.event_at_ms,
     pe.clock_basis, pe.evidence_class, pe.listener_id, pe.recording_id IS NOT NULL,
     coalesce(target.setup = 'ready' AND target.read_plays = 1 AND target.scrobble_plays = 1, 0),
-    target.setup IS NOT NULL, dr.device_clock_ms, dr.host_clock_ms,
+    target.setup IS NOT NULL, dr.device_clock_at_ms, dr.host_clock_at_ms,
     coalesce(dr.host_zone, o.host_zone), target.log_clock";
 const ELIGIBLE_JOINS: &str =
-    "LEFT JOIN device_read dr ON dr.id = o.device_read_id AND dr.kind = 'log'
+    "LEFT JOIN device_read dr ON dr.id = o.device_read_id AND dr.kind = 'device_log'
     LEFT JOIN device target ON target.endpoint_id = o.endpoint_id AND target.setup = 'ready'";
 
 struct EligiblePlay {
@@ -369,8 +369,8 @@ struct EligiblePlay {
     has_recording: bool,
     device_scrobbles: bool,
     target_ready: bool,
-    device_clock_ms: Option<i64>,
-    host_clock_ms: Option<i64>,
+    device_clock_at_ms: Option<i64>,
+    host_clock_at_ms: Option<i64>,
     host_zone: Option<String>,
     log_clock: Option<String>,
 }
@@ -388,8 +388,8 @@ impl EligiblePlay {
             has_recording: row.get(i + 7)?,
             device_scrobbles: row.get(i + 8)?,
             target_ready: row.get(i + 9)?,
-            device_clock_ms: row.get(i + 10)?,
-            host_clock_ms: row.get(i + 11)?,
+            device_clock_at_ms: row.get(i + 10)?,
+            host_clock_at_ms: row.get(i + 11)?,
             host_zone: row.get(i + 12)?,
             log_clock: row.get(i + 13)?,
         })
@@ -409,7 +409,7 @@ impl EligiblePlay {
             DeviceClockCheck::Ok
         } else if !self.target_ready {
             DeviceClockCheck::Wrong
-        } else if let Some(read_clock) = self.device_clock_ms.zip(self.host_clock_ms) {
+        } else if let Some(read_clock) = self.device_clock_at_ms.zip(self.host_clock_at_ms) {
             let periods = match periods {
                 Some(periods) => periods,
                 None => periods.insert(crate::history_store::zone_periods(connection)?),
@@ -520,7 +520,7 @@ fn check_pending(
     }
     let queued = connection
         .prepare_cached(
-            "SELECT attempts, sent_timestamp_s, artist, title, album, album_artist,
+            "SELECT attempts, sent_at_s, artist, title, album, album_artist,
                     track_number, duration_ms
              FROM history_delivery WHERE id = ?1",
         )?
@@ -685,9 +685,7 @@ fn not_sent_again(
         return Ok(Some(why));
     }
     let (seconds, artist, title): (i64, String, String) = connection
-        .prepare_cached(
-            "SELECT sent_timestamp_s, artist, title FROM history_delivery WHERE id = ?1",
-        )?
+        .prepare_cached("SELECT sent_at_s, artist, title FROM history_delivery WHERE id = ?1")?
         .query_row([delivery], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
@@ -769,9 +767,9 @@ fn recheck(
     }
     let unknown: Vec<Unknown> = connection
         .prepare_cached(
-            "SELECT id, sent_timestamp_s, coalesce(detail, '') = ?2, updated_at_ms
+            "SELECT id, sent_at_s, coalesce(detail, '') = ?2, updated_at_ms
              FROM history_delivery WHERE endpoint_id = ?1 AND state = 'unknown'
-             ORDER BY sent_timestamp_s, id",
+             ORDER BY sent_at_s, id",
         )?
         .query_map((endpoint, SEND_AGAIN), |row| {
             Ok(Unknown {
@@ -851,7 +849,7 @@ fn echo_of(
                  SELECT 1 FROM history_delivery other
                  JOIN play_event_observation y ON y.observation_id = other.observation_id
                  WHERE y.play_event_id = mine.play_event_id AND other.id <> d.id
-                   AND other.endpoint_id = ?2 AND other.sent_timestamp_s = d.sent_timestamp_s
+                   AND other.endpoint_id = ?2 AND other.sent_at_s = d.sent_at_s
                    AND other.state IN ('sending', 'accepted'))
              ORDER BY o.id",
         )?
@@ -1159,7 +1157,7 @@ impl crate::History<'_> {
                     connection
                         .prepare_cached(
                             "INSERT INTO history_delivery
-                               (observation_id, endpoint_id, state, sent_timestamp_s, artist, title,
+                               (observation_id, endpoint_id, state, sent_at_s, artist, title,
                                 album, album_artist, track_number, duration_ms, created_at_ms,
                                 updated_at_ms, rev, detail)
                              VALUES (?1, ?2, ?13, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)",
@@ -1217,7 +1215,7 @@ impl crate::History<'_> {
                  WHERE endpoint_id = ?1
                    AND (state = 'pending' OR (state = 'unknown' AND detail = ?3))
                    AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?2)
-                 ORDER BY sent_timestamp_s, id",
+                 ORDER BY sent_at_s, id",
             )?;
             let rows = statement.query_map((endpoint, now, SEND_AGAIN), |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -1279,7 +1277,7 @@ impl crate::History<'_> {
                                 .prepare_cached(
                                     "UPDATE history_delivery
                                          SET state = 'withdrawn', detail = ?2, updated_at_ms = ?3,
-                                             rev = ?4, sent_timestamp_s = ?5, artist = ?6,
+                                             rev = ?4, sent_at_s = ?5, artist = ?6,
                                              title = ?7
                                          WHERE id = ?1",
                                 )?
@@ -1308,7 +1306,7 @@ impl crate::History<'_> {
                             .prepare_cached(
                                 "UPDATE history_delivery
                                  SET state = 'sending', attempts = attempts + 1,
-                                     sent_timestamp_s = ?2, artist = ?3, title = ?4,
+                                     sent_at_s = ?2, artist = ?3, title = ?4,
                                      album = ?5, album_artist = ?6, track_number = ?7,
                                      duration_ms = ?8, updated_at_ms = ?9, rev = ?10,
                                      sent_by_server_id = (SELECT id FROM server
@@ -2074,7 +2072,7 @@ fn insert_reconciled_delivery(
     connection
         .prepare_cached(
             "INSERT INTO history_delivery
-               (observation_id, endpoint_id, state, sent_timestamp_s, artist,
+               (observation_id, endpoint_id, state, sent_at_s, artist,
                 title, album, album_artist, track_number, duration_ms,
                 accepted_artist, accepted_title, created_at_ms, updated_at_ms,
                 rev, detail)
@@ -2487,7 +2485,7 @@ impl crate::History<'_> {
                 //    equal-second and edited-metadata plays match globally.
                 let waiting: Vec<(i64, i64, i64, String, String)> = connection
                     .prepare(
-                        "SELECT d.id, d.attempts, d.sent_timestamp_s, d.artist, d.title
+                        "SELECT d.id, d.attempts, d.sent_at_s, d.artist, d.title
                          FROM history_delivery d
                          JOIN play_event_observation peo
                            ON peo.observation_id = d.observation_id AND peo.role = 'primary'
@@ -2498,7 +2496,7 @@ impl crate::History<'_> {
                              WHERE x.play_event_id = peo.play_event_id
                                AND xo.endpoint_id = ?1
                            )
-                         ORDER BY d.sent_timestamp_s, d.id",
+                         ORDER BY d.sent_at_s, d.id",
                     )?
                     .query_map([endpoint], |row| {
                         Ok((
@@ -2597,7 +2595,7 @@ impl crate::History<'_> {
                                     connection
                                         .prepare_cached(
                                             "UPDATE history_delivery
-                                             SET state = 'accepted', sent_timestamp_s = ?2,
+                                             SET state = 'accepted', sent_at_s = ?2,
                                                  artist = ?3, title = ?4, album = ?5,
                                                  album_artist = ?6, track_number = ?7,
                                                  duration_ms = ?8, accepted_artist = ?9,
@@ -2625,7 +2623,7 @@ impl crate::History<'_> {
                                     connection
                                         .prepare_cached(
                                             "UPDATE history_delivery
-                                             SET state = 'accepted', sent_timestamp_s = ?2,
+                                             SET state = 'accepted', sent_at_s = ?2,
                                                  accepted_artist = ?3, accepted_title = ?4,
                                                  detail = ?5, next_attempt_at_ms = NULL,
                                                  updated_at_ms = ?6, rev = ?7
@@ -2671,7 +2669,7 @@ impl crate::History<'_> {
 fn due_rows(connection: &Connection, rows: &[i64]) -> Result<Vec<Due>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT id, artist, title, album, album_artist, track_number, duration_ms,
-                sent_timestamp_s
+                sent_at_s
          FROM history_delivery WHERE id = ?1",
     )?;
     rows.iter()

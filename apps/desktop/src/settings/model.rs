@@ -282,7 +282,7 @@ fn scan_progress(job: &Job) -> (u8, bool, u64, u64, u64, u64, u64) {
     let phase = match job.state {
         JobState::Queued => 0,
         JobState::Running => 1,
-        JobState::Cancelling => 2,
+        JobState::Canceling => 2,
         _ => 3,
     };
     (

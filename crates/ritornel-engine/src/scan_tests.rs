@@ -527,7 +527,7 @@ fn a_file_moved_to_another_root_is_a_new_item_bound_by_the_same_audio() {
     // recording, by the same audio, and the asset is one.
     let moved_recording = rig.one(
         "SELECT a.recording_id FROM source_item si
-         JOIN source src ON src.id = si.source_instance_id
+         JOIN source src ON src.id = si.source_id
          JOIN placement a ON a.source_item_id = si.id
          WHERE src.name = 'main' AND si.provider_key LIKE '%02%.flac'",
     );
@@ -535,7 +535,7 @@ fn a_file_moved_to_another_root_is_a_new_item_bound_by_the_same_audio() {
         rig.rows(
             "SELECT src.name, si.missing_since_ms IS NOT NULL, a.method, a.recording_id,
                     sr.audio_asset_id
-             FROM source_item si JOIN source src ON src.id = si.source_instance_id
+             FROM source_item si JOIN source src ON src.id = si.source_id
              JOIN placement a ON a.source_item_id = si.id
              JOIN source_item_revision sr ON sr.id = si.current_revision_id
              WHERE si.provider_key LIKE '%02%.flac' ORDER BY si.id"

@@ -571,7 +571,7 @@ impl Rig {
             .write(scoped, move |write| {
                 let db = write.connection();
                 let (src_inst, asset_id): (i64, i64) = db.query_row(
-                    "SELECT si.source_instance_id, sr.audio_asset_id
+                    "SELECT si.source_id, sr.audio_asset_id
                      FROM source_item si
                      JOIN source_item_revision sr ON sr.id = si.current_revision_id
                      JOIN placement a ON a.source_item_id = si.id
@@ -582,7 +582,7 @@ impl Rig {
                 let pid = write.new_id()?;
                 db.execute(
                     "INSERT INTO source_item
-                       (public_uuid, source_instance_id, item_kind, provider_key,
+                       (public_uuid, source_id, item_kind, provider_key,
                         first_seen_at_ms, rev)
                      VALUES (?1, ?2, 'file', ?3, ?4, ?5)",
                     params![pid.as_bytes(), src_inst, provider_key, T0, write.rev()],
@@ -673,7 +673,7 @@ fn counter_deltas_idle_narrowing_partial_reads_and_unmanaged_filtering() {
     ]);
     assert_eq!(partial, DeviceCounterIngested::default());
     assert_eq!(
-        at.count("SELECT count(*) FROM device_read WHERE kind = 'counter'"),
+        at.count("SELECT count(*) FROM device_read WHERE kind = 'device_counter'"),
         0
     );
     assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 2);
@@ -1380,7 +1380,7 @@ fn counter_export_v5_rebuild_corrections_and_out_of_band_album_key() {
         3
     );
 
-    // Export writes EXPORT_VERSION 5 with deviceCounter observations.
+    // The export gives each counter play with its window.
     let out = Scratch::new();
     let exported = at
         .library
@@ -1399,8 +1399,61 @@ fn counter_export_v5_rebuild_corrections_and_out_of_band_album_key() {
         .filter(|v: &serde_json::Value| v.get("deviceCounter").is_some())
         .collect();
     assert_eq!(counter_obs.len(), 3);
-    assert!(counter_obs[0]["deviceCounter"]["notBefore"].is_string());
-    assert!(counter_obs[0]["deviceCounter"]["notAfter"].is_string());
+    assert!(counter_obs[0]["deviceCounter"]["notBeforeAtMs"].is_i64());
+    assert!(counter_obs[0]["deviceCounter"]["notAfterAtMs"].is_i64());
+    assert_eq!(
+        counter_obs[0],
+        serde_json::json!({
+            "capturedAtMs": 1_794_783_600_000_i64,
+            "deviceCounter": {
+                "file": {
+                    "objectKey": "00000000000000000000000011110001",
+                    "trackId": "track_01a1e1396f007eafb0b1b2b3b4b5b6b7",
+                    "writtenAtMs": 1_794_780_000_000_i64,
+                },
+                "hostServerId": "server_01a1e1396f007021a223242526272829",
+                "notAfterAtMs": 1_794_783_600_000_i64,
+                "notBeforeAtMs": 1_794_780_000_000_i64,
+                "objectKey": "00000000000000000000000011110001",
+                "playCount": 3,
+                "playOrdinal": 0,
+                "rawDeviceRating": 0,
+                "readAtMs": 1_794_783_600_000_i64,
+            },
+            "endpointId": "endpoint_01a1e1396f007e9fa0a1a2a3a4a5a6a7",
+            "externalKey": concat!(
+                "636f756e746572000000000000000001",
+                "3030303030303030303030303030303030303030303030303131313130303031",
+                "0000000000"
+            ),
+            "item": {
+                "itemKind": "file",
+                "providerKey": "Moss Arcade/Tin Weather/01.flac",
+                "sourceId": "source_01a1e1396f00768788898a8b8c8d8e8f",
+                "sourceItemId": "sourceitem_01a1e1396f007ccd8ecfd0d1d2d3d4d5",
+            },
+            "kind": "device_counter",
+            "listenerId": "listener_01a1e1396f007e5fa061626364656667",
+            "now": {
+                "artist": "Moss Arcade",
+                "recordingId": "recording_01a1e1396f0074a5a6a7a8a9aaabacad",
+                "title": "Paper Kites",
+            },
+            "receivedAtMs": 1_794_783_600_000_i64,
+            "record": {
+                "deviceCounterSnapshotId": 2,
+                "deviceReadId": 1,
+                "notAfterAtMs": 1_794_783_600_000_i64,
+                "notBeforeAtMs": 1_794_780_000_000_i64,
+                "objectKey": "00000000000000000000000011110001",
+                "playCount": 3,
+                "playOrdinal": 0,
+                "rawDeviceRating": 0,
+            },
+            "recordVersion": 1,
+            "zoneBasis": "none",
+        })
+    );
 
     // Full rebuild matches incremental derivation identically.
     let diff = at
@@ -1679,8 +1732,8 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
     let bad_key = at.library.write(scoped, move |write| {
         write.connection().execute(
             "INSERT INTO device_counter_snapshot
-               (endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
-                play_count, rating, rev)
+               (endpoint_id, read_id, device_object_id, object_key, kind, taken_at_ms,
+                play_count, raw_device_rating, rev)
              VALUES (?1, NULL, ?2, 'wrong-key', 'written', ?3, 0, 0, ?4)",
             params![endpoint_id, obj1, T0 + 2 * HOUR, write.rev()],
         )?;
@@ -1709,8 +1762,8 @@ fn migration_0013_triggers_reject_mismatched_object_key_endpoint_or_source_item(
                 read_id,
                 obj1,
                 serde_json::json!({
-                    "readId": read_id,
-                    "snapshotId": snapshot_id,
+                    "deviceReadId": read_id,
+                    "deviceCounterSnapshotId": snapshot_id,
                     "objectKey": key1,
                 })
                 .to_string(),

@@ -650,7 +650,7 @@ fn editions(
                             field,
                             ordinal: 0,
                             value: Some(value),
-                            origin: Origin::Catalogue,
+                            origin: Origin::Catalog,
                         });
                     };
                     say("mb_release", release.to_owned());
@@ -919,18 +919,18 @@ fn values_for<'a, 'b>(
         {
             change = Change::Moves;
         }
-        say(*id, "mb_release_group", 0, Some(group), Origin::Catalogue);
+        say(*id, "mb_release_group", 0, Some(group), Origin::Catalog);
         if let Some(kind) = &candidate.primary_type {
             if facts.primary_type.as_ref() != Some(kind) {
                 change = change.max(Change::Gains);
             }
-            say(*id, "primary_type", 0, Some(kind), Origin::Catalogue);
+            say(*id, "primary_type", 0, Some(kind), Origin::Catalog);
         }
         if let Some(date) = &candidate.first_date {
             if year(facts.original_date.as_deref()) != year(Some(date)) {
                 change = change.max(Change::Gains);
             }
-            say(*id, "original_date", 0, Some(date), Origin::Catalogue);
+            say(*id, "original_date", 0, Some(date), Origin::Catalog);
         }
         if joins && let Some(number) = disc.position(group) {
             if facts.disc != Some(i64::from(number)) {
@@ -941,7 +941,7 @@ fn values_for<'a, 'b>(
                 "disc_number",
                 0,
                 Some(&number.to_string()),
-                Origin::Catalogue,
+                Origin::Catalog,
             );
             if let Some(kept) = kept
                 && credit_of(facts) != Some(kept)
@@ -968,7 +968,7 @@ fn values_for<'a, 'b>(
             && let Some(title) = &candidate.title
         {
             change = Change::Moves;
-            say(*id, "album", 0, Some(title), Origin::Catalogue);
+            say(*id, "album", 0, Some(title), Origin::Catalog);
         }
     }
     values.sort();

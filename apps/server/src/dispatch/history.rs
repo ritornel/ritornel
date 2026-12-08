@@ -52,7 +52,7 @@ fn play(row: PlayRow) -> Play {
             artist: row.artist,
             album: row.album,
         },
-        played_ms: row.ms_played.map(unsigned),
+        played_ms: row.played_ms.map(unsigned),
         duration_ms: row.track_duration_ms.map(unsigned),
         outcome: match row.outcome.as_str() {
             "listened" => PlayOutcome::Listened,
@@ -73,7 +73,7 @@ fn play(row: PlayRow) -> Play {
                 end_reason: listen.end_reason,
                 start_position_ms: unsigned(listen.start_position_ms),
                 end_position_ms: unsigned(listen.end_position_ms),
-                played_ms: unsigned(listen.ms_played),
+                played_ms: unsigned(listen.played_ms),
                 continues: listen.continues.map(Into::into),
                 zone: listen.zone,
             })

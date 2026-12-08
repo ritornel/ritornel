@@ -82,7 +82,7 @@ impl Restore {
                     VALUES(4,zeroblob(16),2,zeroblob(16),'scrobble_import',1,10,11,'none',10,7,1,
                            '{"playedAtMs":10,"artist":"Artist","title":"Title"}',7);
                     INSERT INTO history_delivery (id,observation_id,endpoint_id,state,
-                        sent_timestamp_s,artist,title,detail,next_attempt_at_ms,created_at_ms,
+                        sent_at_s,artist,title,detail,next_attempt_at_ms,created_at_ms,
                         updated_at_ms,rev)
                     VALUES(5,4,2,'unknown',1,'Artist','Title',
                         'an import found that the service does not have it',20,10,10,6);
@@ -489,7 +489,7 @@ fn restore_compares_claim_multiset() {
         Connection::open(dir.join("library.db"))
             .unwrap()
             .execute_batch(
-                "INSERT INTO source_item(id,public_uuid,source_instance_id,item_kind,
+                "INSERT INTO source_item(id,public_uuid,source_id,item_kind,
                     provider_key,first_seen_at_ms,rev)
                 VALUES(20,x'00000000000000000000000000000020',3,'file','a.flac',10,7);
                 INSERT INTO source_item_revision(id,source_item_id,revision_no,payload_hash,

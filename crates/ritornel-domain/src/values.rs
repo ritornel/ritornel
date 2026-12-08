@@ -29,8 +29,8 @@ pub fn field(name: &str) -> Option<&'static str> {
 /// Where a value comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Origin {
-    /// What the catalogue said about the album.
-    Catalogue,
+    /// What the catalog said about the album.
+    Catalog,
     /// What another of the library's files says: the first disc's title or
     /// credit, taken by the discs joined to it.
     Library,
@@ -41,7 +41,7 @@ impl Origin {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
-            Self::Catalogue => "catalogue",
+            Self::Catalog => "catalog",
             Self::Library => "library",
         }
     }
@@ -50,7 +50,7 @@ impl Origin {
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
         match name {
-            "catalogue" => Some(Self::Catalogue),
+            "catalog" => Some(Self::Catalog),
             "library" => Some(Self::Library),
             _ => None,
         }

@@ -185,7 +185,7 @@ impl Listen {
     }
 
     /// The played time, with `live` audio of the span playing it.
-    pub(crate) fn ms_played(&self, live: Played) -> i64 {
+    pub(crate) fn played_ms(&self, live: Played) -> i64 {
         let (folded, combined) = self.counted.combine(live);
         self.before_ms
             .saturating_add(folded)
@@ -206,7 +206,7 @@ impl Listen {
         let position = self.position_ms(live);
         let ranges = self.ranges.with(self.range_from, position);
         Heard {
-            ms_played: self.ms_played(live),
+            played_ms: self.played_ms(live),
             ranges_json: ranges.json(),
             ranges_approximate: ranges.approximate(),
             max_position_ms: self.max_position_ms.max(position),
@@ -500,7 +500,7 @@ impl Recorder {
             || self
                 .open
                 .as_ref()
-                .is_some_and(|listen| listen.ms_played(live) - self.saved_ms >= every_ms)
+                .is_some_and(|listen| listen.played_ms(live) - self.saved_ms >= every_ms)
     }
 
     /// What a save writes: each listen closed since the last, oldest first,
@@ -525,7 +525,7 @@ impl Recorder {
     /// any listen.
     pub(crate) fn saved(&mut self, live: Played) -> bool {
         if let Some(open) = self.open.as_ref().filter(|_| !self.fresh) {
-            self.saved_ms = open.ms_played(live);
+            self.saved_ms = open.played_ms(live);
         }
         (self.changed, self.fresh) = (false, false);
         !std::mem::take(&mut self.closed).is_empty()
@@ -577,7 +577,7 @@ mod tests {
             played_on_server: id,
             player: id,
             copy_kind: ritornel_domain::history::CopyKind::Master,
-            device_kind: None,
+            hardware_kind: None,
             via: None,
             output_name: None,
             platform: None,
@@ -594,7 +594,7 @@ mod tests {
             start_position_ms: 0,
             track_duration_ms: 1_000_000,
             context_kind: ritornel_domain::history::ContextKind::Manual,
-            context_ref: None,
+            context_uuid: None,
             shuffle: false,
             library: None,
         }
@@ -632,7 +632,7 @@ mod tests {
                 panic!("expected a completed listen")
             };
             assert_eq!(closed.ended.as_ref().unwrap().end_reason, reason);
-            assert_eq!(closed.ms_played(Played::default()), frames as i64);
+            assert_eq!(closed.played_ms(Played::default()), frames as i64);
         }
     }
 
@@ -806,7 +806,7 @@ mod tests {
                 "seed {seed}: a listen closed twice"
             );
             // At a rate of 1000 a frame is a millisecond.
-            let kept: i64 = closed.iter().map(|saved| saved.heard.ms_played).sum();
+            let kept: i64 = closed.iter().map(|saved| saved.heard.played_ms).sum();
             assert_eq!(
                 kept,
                 i64::try_from(heard).unwrap(),
@@ -819,7 +819,7 @@ mod tests {
                     "seed {seed}"
                 );
                 assert!(
-                    saved.heard.ms_played > 0,
+                    saved.heard.played_ms > 0,
                     "seed {seed}: a listen of nothing"
                 );
                 sought += usize::from(saved.heard.seek_count > 0);
@@ -896,7 +896,7 @@ mod tests {
             assert_eq!(
                 (
                     saved.started.listen_id,
-                    saved.heard.ms_played,
+                    saved.heard.played_ms,
                     saved.heard.seek_count,
                     ended.end_reason,
                 ),
@@ -921,7 +921,7 @@ mod tests {
         let [first, second] = recorder.unsaved(Played::default()).try_into().unwrap();
         let ids = (first.started.listen_id, second.started.listen_id);
         assert_eq!(ids, (started(1).listen_id, started(2).listen_id));
-        let heard = |saved: &Saved| (saved.heard.ms_played, saved.heard.seek_count);
+        let heard = |saved: &Saved| (saved.heard.played_ms, saved.heard.seek_count);
         assert_eq!((heard(&first), heard(&second)), ((1_000, 0), (2_000, 1)));
     }
 
@@ -1026,7 +1026,7 @@ mod tests {
         assert_eq!(saved.started.listen_id, id);
         assert_eq!(
             (
-                saved.heard.ms_played,
+                saved.heard.played_ms,
                 saved.heard.ranges_json.as_str(),
                 saved.heard.seek_count,
                 saved.ended.unwrap().end_reason
@@ -1067,6 +1067,6 @@ mod tests {
             (ended.end_reason, ended.end_position_ms, ended.ended_at_ms),
             (EndReason::Next, 5_000, 9_000)
         );
-        assert_eq!((saved.heard.ms_played, saved.heard.seek_count), (2_000, 1));
+        assert_eq!((saved.heard.played_ms, saved.heard.seek_count), (2_000, 1));
     }
 }

@@ -169,8 +169,8 @@ pub fn seed_written_snapshot(
     let (play_count, rating) = carry.unwrap_or((0, 0));
     connection.execute(
         "INSERT INTO device_counter_snapshot
-           (endpoint_id, read_id, device_object_id, object_key, kind, at_ms, play_count,
-             rating, rev)
+           (endpoint_id, read_id, device_object_id, object_key, kind, taken_at_ms, play_count,
+             raw_device_rating, rev)
          VALUES (?1, NULL, ?2, ?3, 'written', ?4, ?5, ?6, ?7)",
         params![
             endpoint,
@@ -222,7 +222,7 @@ fn previous_snapshot(
     connection
         .prepare_cached(&format!(
             "{OBJECT_LINEAGE_CTE}
-             SELECT s.play_count, s.rating, s.at_ms FROM device_counter_snapshot s
+             SELECT s.play_count, s.raw_device_rating, s.taken_at_ms FROM device_counter_snapshot s
              JOIN lineage l ON l.id = s.device_object_id
              WHERE s.endpoint_id = ?4 AND s.object_key = ?2
              ORDER BY s.id DESC LIMIT 1"
@@ -353,7 +353,7 @@ impl ToIngest {
             });
             connection.execute(
                 "INSERT INTO device_read (kind, endpoint_id, read_at_ms, host_server_id, rev)
-                 VALUES ('counter', ?1, ?2, ?3, ?4)",
+                 VALUES ('device_counter', ?1, ?2, ?3, ?4)",
                 params![endpoint, self.read_at_ms, host, write.rev()],
             )?;
             let read_id = connection.last_insert_rowid();
@@ -491,8 +491,8 @@ impl ToIngest {
         connection
             .prepare_cached(
                 "INSERT INTO device_counter_snapshot
-                   (endpoint_id, read_id, device_object_id, object_key, kind, at_ms,
-                    play_count, rating, rev)
+                   (endpoint_id, read_id, device_object_id, object_key, kind, taken_at_ms,
+                    play_count, raw_device_rating, rev)
                  VALUES (?1, ?2, ?3, ?4, 'read', ?5, ?6, ?7, ?8)",
             )?
             .execute(params![
@@ -559,14 +559,14 @@ impl ToIngest {
             let ext_key = source_key(read_id, entry.object_key, ordinal);
             let obs_id = crate::history_store::obs_uuid(connection, endpoint, &ext_key)?;
             let record = serde_json::to_string(&CounterRecord {
-                read_id,
-                snapshot_id,
+                device_read_id: read_id,
+                device_counter_snapshot_id: snapshot_id,
                 object_key: entry.object_key.to_owned(),
                 play_ordinal: ordinal.into(),
                 play_count: entry.play_count.into(),
-                rating: entry.rating.into(),
-                not_before_ms,
-                not_after_ms,
+                raw_device_rating: entry.rating.into(),
+                not_before_at_ms: not_before_ms,
+                not_after_at_ms: not_after_ms,
             })?;
             connection
                 .prepare_cached(
@@ -707,7 +707,7 @@ fn love_lineage_items(
 
     let mut statement = connection.prepare_cached(
         "SELECT so.source_item_id, so.object_key, so.end_reason,
-                (SELECT dcs.rating FROM device_counter_snapshot dcs
+                (SELECT dcs.raw_device_rating FROM device_counter_snapshot dcs
                  WHERE dcs.device_object_id = so.id
                    AND dcs.endpoint_id = ?4
                    AND dcs.kind = 'written'

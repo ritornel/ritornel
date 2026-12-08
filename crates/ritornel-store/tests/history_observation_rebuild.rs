@@ -102,7 +102,7 @@ fn rebuild_preserves_library_observations() -> Result<(), Box<dyn Error>> {
     for (sql, message) in [
         (
             "UPDATE history_observation SET rev = 6 WHERE id = 21",
-            "record a correction instead",
+            "record an adjustment instead",
         ),
         (
             "DELETE FROM history_observation WHERE id = 21",
@@ -110,7 +110,7 @@ fn rebuild_preserves_library_observations() -> Result<(), Box<dyn Error>> {
         ),
         (
             "INSERT INTO history_adjustment (observation_id, verb, rev) VALUES (21, 'exclude', 6)",
-            "history_adjustment holds the detail of a correction",
+            "history_adjustment holds the detail of an adjustment",
         ),
         (
             "INSERT INTO import_run_stream (run_id, observation_id, rev) VALUES (16, 34, 6)",

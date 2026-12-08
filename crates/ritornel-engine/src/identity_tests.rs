@@ -318,7 +318,7 @@ fn a_retag_recorded_by_a_scan_that_was_cancelled_is_resolved_by_the_next_scan() 
     // library was resolved, and is never taken up again.
     let job = rig.server.jobs(1).unwrap().remove(0);
     rig.server
-        .finish_job(job.id, JobState::Cancelled, None)
+        .finish_job(job.id, JobState::Canceled, None)
         .unwrap();
     assert_eq!(rig.library.dry_run(&detail()).unwrap().would_change, 1);
 
@@ -375,7 +375,7 @@ fn an_earlier_policy_is_updated_at_the_next_scan() {
     assert!(matches!(cut, Err(Error::FailPoint)), "{cut:?}");
     let job = rig.server.jobs(1).unwrap().remove(0);
     rig.server
-        .finish_job(job.id, JobState::Cancelled, None)
+        .finish_job(job.id, JobState::Canceled, None)
         .unwrap();
     let request = || WriteRequest {
         method: "resolve",
@@ -1693,28 +1693,28 @@ fn where_edit_rating_and_play_land_after_recording_split() {
         let start = t0 + idx * 600_000;
         let sent_delay = (2 - idx) * 600_000;
         let record = crate::ListenRecord {
-            v: crate::LISTEN_RECORD_VERSION,
-            listen_id: crate::Id::from_bytes([key_byte; 16]),
-            listener,
-            actor_session: None,
-            played_on_server: server_id,
-            appearance: copy_app_pid,
-            asset: copy_asset_pid,
+            record_version: crate::LISTEN_RECORD_VERSION,
+            observation_id: crate::Id::from_bytes([key_byte; 16]).into(),
+            listener_id: listener.into(),
+            actor_session_id: None,
+            played_on_server_id: server_id.into(),
+            track_id: copy_app_pid.into(),
+            audio_asset_id: copy_asset_pid.into(),
             copy_kind: "master".to_owned(),
-            player: None,
-            device_kind: None,
+            player_id: None,
+            hardware_kind: None,
             via: None,
-            source_item: copy_item_pid,
-            source_revision: 1,
+            source_item_id: copy_item_pid.into(),
+            source_revision_number: 1,
             started_at_ms: start,
-            zone: Some("UTC".to_owned()),
+            zone_name: Some("UTC".to_owned()),
             started_mono_ms: 1_000_000 + idx * 600_000,
-            boot,
+            boot_id: boot.into(),
             start_reason: "user_pick".to_owned(),
-            continues: None,
+            continues_observation_id: None,
             start_position_ms: 0,
             track_duration_ms: 180_000,
-            ms_played: 180_000,
+            played_ms: 180_000,
             heard_ranges: vec![[0, 180_000]],
             heard_ranges_approximate: false,
             max_position_ms: 180_000,
@@ -1726,7 +1726,7 @@ fn where_edit_rating_and_play_land_after_recording_split() {
             handoff_mono_ms: None,
             ended_mono_ms: Some(1_180_000 + idx * 600_000),
             context_kind: "album".to_owned(),
-            context_ref: None,
+            context_id: None,
             shuffle: false,
             output_name: None,
             platform: None,
@@ -2028,28 +2028,28 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
     let boot = crate::Id::from_bytes([0xb1; 16]);
     let start = 1_794_776_400_000_i64;
     let listen = crate::ListenRecord {
-        v: crate::LISTEN_RECORD_VERSION,
-        listen_id: crate::Id::from_bytes([0x81; 16]),
-        listener,
-        actor_session: None,
-        played_on_server: server_id,
-        appearance: app2_pid,
-        asset: asset2_pid,
+        record_version: crate::LISTEN_RECORD_VERSION,
+        observation_id: crate::Id::from_bytes([0x81; 16]).into(),
+        listener_id: listener.into(),
+        actor_session_id: None,
+        played_on_server_id: server_id.into(),
+        track_id: app2_pid.into(),
+        audio_asset_id: asset2_pid.into(),
         copy_kind: "master".to_owned(),
-        player: None,
-        device_kind: None,
+        player_id: None,
+        hardware_kind: None,
         via: None,
-        source_item: item2_pid,
-        source_revision: 1,
+        source_item_id: item2_pid.into(),
+        source_revision_number: 1,
         started_at_ms: start,
-        zone: Some("UTC".to_owned()),
+        zone_name: Some("UTC".to_owned()),
         started_mono_ms: 1_000_000,
-        boot,
+        boot_id: boot.into(),
         start_reason: "user_pick".to_owned(),
-        continues: None,
+        continues_observation_id: None,
         start_position_ms: 0,
         track_duration_ms: 180_000,
-        ms_played: 180_000,
+        played_ms: 180_000,
         heard_ranges: vec![[0, 180_000]],
         heard_ranges_approximate: false,
         max_position_ms: 180_000,
@@ -2061,7 +2061,7 @@ fn where_edit_rating_and_play_land_after_release_split_and_regrouping() {
         handoff_mono_ms: None,
         ended_mono_ms: Some(1_180_000),
         context_kind: "album".to_owned(),
-        context_ref: None,
+        context_id: None,
         shuffle: false,
         output_name: None,
         platform: None,

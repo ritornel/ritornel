@@ -400,7 +400,7 @@ pub(crate) fn lastfm(
             )?;
             server::print(&args.server, out, &job, render_job)?;
             match job.state {
-                JobState::Failed | JobState::Cancelled => Err(Error::Job(job.state.as_str())),
+                JobState::Failed | JobState::Canceled => Err(Error::Job(job.state.as_str())),
                 _ => Ok(()),
             }
         }

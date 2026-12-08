@@ -152,43 +152,43 @@ fn library() -> Library {
 impl Library {
     /// A listen of track `track` (0 to 2), sent in the boot it was heard
     /// in, a minute after it ended.
-    fn listen(&self, key: u8, track: usize, start: i64, ms_played: i64) -> ListenRecord {
+    fn listen(&self, key: u8, track: usize, start: i64, played_ms: i64) -> ListenRecord {
         let (appearance, source_item, asset) = self.tracks[track];
         ListenRecord {
-            v: LISTEN_RECORD_VERSION,
-            listen_id: Id::from_bytes([key; 16]),
-            listener: self.listener,
-            actor_session: None,
-            played_on_server: self.server.server_id,
-            appearance,
-            asset,
+            record_version: LISTEN_RECORD_VERSION,
+            observation_id: Id::from_bytes([key; 16]).into(),
+            listener_id: self.listener.into(),
+            actor_session_id: None,
+            played_on_server_id: self.server.server_id.into(),
+            track_id: appearance.into(),
+            audio_asset_id: asset.into(),
             copy_kind: "master".to_owned(),
-            player: None,
-            device_kind: None,
+            player_id: None,
+            hardware_kind: None,
             via: None,
-            source_item,
-            source_revision: 1,
+            source_item_id: source_item.into(),
+            source_revision_number: 1,
             started_at_ms: start,
-            zone: Some("America/New_York".to_owned()),
+            zone_name: Some("America/New_York".to_owned()),
             started_mono_ms: start - T0 + 1_000_000,
-            boot: BOOT,
+            boot_id: BOOT.into(),
             start_reason: "user_pick".to_owned(),
-            continues: None,
+            continues_observation_id: None,
             start_position_ms: 0,
             track_duration_ms: ALBUM[track].length_ms,
-            ms_played,
-            heard_ranges: vec![[0, ms_played]],
+            played_ms,
+            heard_ranges: vec![[0, played_ms]],
             heard_ranges_approximate: false,
-            max_position_ms: ms_played,
+            max_position_ms: played_ms,
             seek_count: 0,
             pause_count: 0,
-            end_position_ms: ms_played,
+            end_position_ms: played_ms,
             end_reason: "finished".to_owned(),
-            ended_at_ms: start + ms_played,
+            ended_at_ms: start + played_ms,
             handoff_mono_ms: None,
-            ended_mono_ms: Some(start - T0 + 1_000_000 + ms_played),
+            ended_mono_ms: Some(start - T0 + 1_000_000 + played_ms),
             context_kind: "album".to_owned(),
-            context_ref: None,
+            context_id: None,
             shuffle: false,
             output_name: None,
             platform: None,
@@ -258,10 +258,10 @@ fn fixtures(at: &Library) -> Vec<(&'static str, Vec<ListenRecord>)> {
     let mut crashed = at.listen(3, 1, T0 + 10 * MINUTE, 155_000);
     crashed.end_reason = "crash".to_owned();
     let mut resumed = at.listen(4, 1, T0 + 14 * MINUTE, 145_000);
-    resumed.continues = Some(crashed.listen_id);
+    resumed.continues_observation_id = Some(crashed.observation_id);
     resumed.start_reason = "resume".to_owned();
     resumed.start_position_ms = 155_000;
-    resumed.boot = Id::from_bytes([0xb1; 16]);
+    resumed.boot_id = Id::from_bytes([0xb1; 16]).into();
     resumed.started_mono_ms = 50;
 
     let repeats: Vec<ListenRecord> = (0..3)
@@ -278,8 +278,8 @@ fn fixtures(at: &Library) -> Vec<(&'static str, Vec<ListenRecord>)> {
     let short = at.listen(8, 2, T0 + 40 * MINUTE, 25_000);
 
     let mut loose = at.listen(9, 0, T0 + 45 * MINUTE, 200_000);
-    loose.source_item = at.loose.0;
-    loose.asset = at.loose.1;
+    loose.source_item_id = at.loose.0.into();
+    loose.audio_asset_id = at.loose.1.into();
 
     let mut fast = at.listen(10, 0, T0 + 50 * MINUTE + 60 * MINUTE, 200_000);
     fast.started_mono_ms = 2_000_000;
@@ -347,7 +347,7 @@ fn a_full_rebuild_equals_what_ingest_derived_on_every_fixture() {
 fn an_old_derived_zone_is_rebuilt_from_the_original_observation() {
     let at = library();
     let mut listen = at.listen(1, 0, T0, 60_000);
-    listen.zone = Some("Invented/Harbour".into());
+    listen.zone_name = Some("Invented/Harbour".into());
     at.send(&listen, PlayRule::CURRENT);
     let scoped = WriteRequest {
         method: "test.previous_derivation",
@@ -454,7 +454,7 @@ fn a_listen_of_40_percent_is_stored_and_does_not_count_and_one_of_60_percent_cou
         .unwrap();
     let judged: Vec<(i64, bool, &str)> = plays
         .iter()
-        .map(|play| (play.ms_played.unwrap(), play.counts, play.outcome.as_str()))
+        .map(|play| (play.played_ms.unwrap(), play.counts, play.outcome.as_str()))
         .collect();
     assert_eq!(
         judged,
@@ -482,7 +482,7 @@ fn a_listen_sent_again_writes_once_and_one_with_another_payload_is_kept_as_a_con
     assert_eq!(at.send_unread(&listen), Ingested::Duplicate);
     assert_eq!(at.library.meta().unwrap().revision, revision);
     let mut other = listen.clone();
-    other.ms_played = 1;
+    other.played_ms = 1;
     assert_eq!(at.send(&other, PlayRule::CURRENT), Ingested::Conflict);
     assert_eq!(at.count("SELECT count(*) FROM history_observation"), 1);
     assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 1);
@@ -496,7 +496,7 @@ fn retry_with_other_capture_words_conflicts() {
 
     let at = library();
     let mut stored = at.listen(4, 0, T0, 200_000);
-    stored.device_kind = Some(CaptureHardwareKind::Other);
+    stored.hardware_kind = Some(CaptureHardwareKind::Other);
     stored.via = Some(CapturePlayedVia::Other);
     stored.output_name = Some("Built-in".to_owned());
     stored.platform = Some(Platform::Mac);
@@ -514,7 +514,7 @@ fn retry_with_other_capture_words_conflicts() {
     assert_eq!(at.send(&retry_bt, PlayRule::CURRENT), Ingested::Conflict);
 
     let mut retry_headphones = stored;
-    retry_headphones.device_kind = Some(CaptureHardwareKind::Headphones);
+    retry_headphones.hardware_kind = Some(CaptureHardwareKind::Headphones);
     assert_eq!(
         at.send(&retry_headphones, PlayRule::CURRENT),
         Ingested::Conflict
@@ -541,7 +541,7 @@ fn minted_observations_keep_their_own_id_as_public_id() {
             },
         )
         .unwrap();
-    let minted = "FROM history_observation WHERE kind IN ('capture', 'correction')";
+    let minted = "FROM history_observation WHERE kind IN ('capture', 'adjustment')";
     assert_eq!(at.count(&format!("SELECT count(*) {minted}")), 2);
     assert_eq!(
         at.count(&format!(
@@ -549,18 +549,18 @@ fn minted_observations_keep_their_own_id_as_public_id() {
         )),
         0
     );
-    // The correction's record says only what it says.
+    // The adjustment's record says only what it says.
     let record: String = at
         .library
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT record FROM history_observation WHERE kind = 'correction'",
+                "SELECT record FROM history_observation WHERE kind = 'adjustment'",
                 [],
                 ritornel_store::sql_row::scalar,
             )?)
         })
         .unwrap();
-    assert_eq!(record, r#"{"verb":"exclude","note":"a test"}"#);
+    assert_eq!(record, r#"{"type":"exclude","note":"a test"}"#);
 }
 
 #[test]
@@ -572,14 +572,17 @@ fn capture_id_held_at_another_endpoint_is_a_command_mismatch() {
         Ingested::Stored(_)
     ));
     let mut elsewhere = listen.clone();
-    elsewhere.played_on_server = Id::from_bytes([0xab; 16]);
+    elsewhere.played_on_server_id = Id::from_bytes([0xab; 16]).into();
     at.library
-        .register_server(elsewhere.played_on_server, "Room", None)
+        .register_server(elsewhere.played_on_server_id.into(), "Room", None)
         .unwrap();
     let stamps = at.stamps(&elsewhere);
     let refused = ingest_listen_by(&at.library.history(), &elsewhere, stamps, PlayRule::CURRENT);
     assert!(
-        matches!(refused, Err(Error::CommandMismatch { command }) if command == listen.listen_id),
+        matches!(
+            refused,
+            Err(Error::CommandMismatch { command }) if command == listen.observation_id.into()
+        ),
         "{refused:?}"
     );
     assert_eq!(at.count("SELECT count(*) FROM history_observation"), 1);
@@ -590,8 +593,8 @@ fn capture_id_held_at_another_endpoint_is_a_command_mismatch() {
 fn a_listen_whose_source_item_has_no_assignment_gives_an_unbound_play_that_binds_later() {
     let at = library();
     let mut loose = at.listen(1, 0, T0, 200_000);
-    loose.source_item = at.loose.0;
-    loose.asset = at.loose.1;
+    loose.source_item_id = at.loose.0.into();
+    loose.audio_asset_id = at.loose.1.into();
     at.send(&loose, PlayRule::CURRENT);
     let [play] = at
         .library
@@ -648,7 +651,7 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
     let listen = at.listen(1, 0, T0, 200_000);
     at.send(&listen, PlayRule::CURRENT);
     // An exclude correction, written as the correction call will write it.
-    let (server, key) = (at.server.server_id, listen.listen_id);
+    let (server, key) = (at.server.server_id, listen.observation_id);
     at.library
         .write(
             WriteRequest {
@@ -666,7 +669,8 @@ fn an_excluded_play_is_kept_and_marked_and_a_rebuild_keeps_it_excluded() {
                         rev)
                      VALUES (randomblob(16),
                              (SELECT id FROM history_endpoint WHERE kind = 'manual'),
-                             x'0c', 'correction', 1, 0, 0, 'none', 1, '{}', ?1, ?1)",
+                             x'0c', 'adjustment', 1, 0, 0, 'none', 1, '{\"type\":\"exclude\"}',
+                             ?1, ?1)",
                     [write.rev()],
                 )?;
                 let correction = connection.last_insert_rowid();
@@ -724,14 +728,17 @@ fn on_this_day_reads_the_plays_that_count_on_that_month_and_day_of_any_year() {
     let dates: Vec<Option<i64>> = plays.iter().map(|play| play.local_date).collect();
     assert_eq!(dates, [Some(20_261_115), Some(20_251_115)]);
     assert_eq!(plays[0].listens.len(), 1);
-    assert_eq!(plays[0].listens[0].listen_id, today.listen_id);
+    assert_eq!(
+        plays[0].listens[0].listen_id,
+        Id::from(today.observation_id)
+    );
 }
 
 #[test]
 fn a_listen_that_names_what_the_library_does_not_hold_is_refused_and_nothing_is_written() {
     let at = library();
     let mut wrong = at.listen(1, 0, T0, 200_000);
-    wrong.source_revision = 7;
+    wrong.source_revision_number = 7;
     let refused = at.library.history().ingest_listen(
         &wrong,
         SendStamps {
@@ -742,7 +749,7 @@ fn a_listen_that_names_what_the_library_does_not_hold_is_refused_and_nothing_is_
         None,
     );
     assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
-    wrong.source_revision = 1;
+    wrong.source_revision_number = 1;
     wrong.end_reason = "fell asleep".to_owned();
     let refused = at.library.history().ingest_listen(
         &wrong,
@@ -763,7 +770,7 @@ fn listen_with_negative_position_length_or_count_is_refused() {
     let negative: [fn(&mut ListenRecord); 5] = [
         |listen| listen.start_position_ms = -1,
         |listen| listen.track_duration_ms = -1,
-        |listen| listen.ms_played = -1,
+        |listen| listen.played_ms = -1,
         |listen| listen.pause_count = -1,
         |listen| listen.heard_ranges = vec![[-5, 10]],
     ];
@@ -782,6 +789,60 @@ fn listen_with_negative_position_length_or_count_is_refused() {
         assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
     }
     assert_eq!(at.count("SELECT count(*) FROM history_observation"), 0);
+}
+
+#[test]
+fn capture_context_id_of_another_kind_is_refused() {
+    let at = library();
+    let named = Id::from_bytes([0x5c; 16]);
+    for (kind, context_id) in [
+        ("album", crate::ContextId::Artist(named.into())),
+        ("artist", crate::ContextId::Release(named.into())),
+        ("manual", crate::ContextId::Release(named.into())),
+    ] {
+        let mut wrong = at.listen(1, 0, T0, 200_000);
+        wrong.context_kind = kind.to_owned();
+        wrong.context_id = Some(context_id);
+        let refused = at.library.history().ingest_listen(
+            &wrong,
+            SendStamps {
+                sent_at_ms: T0,
+                sent_mono_ms: 1,
+                sent_boot: BOOT,
+            },
+            None,
+        );
+        assert!(
+            matches!(refused, Err(Error::BadListen(_))),
+            "{kind}: {refused:?}"
+        );
+    }
+    assert_eq!(at.count("SELECT count(*) FROM history_observation"), 0);
+}
+
+#[test]
+fn capture_sent_again_with_a_context_id_of_another_kind_is_refused_not_a_conflict() {
+    let at = library();
+    let listen = at.listen(1, 0, T0, 200_000);
+    assert!(matches!(
+        at.send(&listen, PlayRule::CURRENT),
+        Ingested::Stored(_)
+    ));
+    let mut malformed = listen.clone();
+    malformed.context_kind = "manual".to_owned();
+    malformed.context_id = Some(crate::ContextId::Release(Id::from_bytes([0x5c; 16]).into()));
+    let refused = at.library.history().ingest_listen(
+        &malformed,
+        SendStamps {
+            sent_at_ms: T0,
+            sent_mono_ms: 1,
+            sent_boot: BOOT,
+        },
+        None,
+    );
+    assert!(matches!(refused, Err(Error::BadListen(_))), "{refused:?}");
+    assert_eq!(at.count("SELECT count(*) FROM history_ingest_conflict"), 0);
+    assert_eq!(at.count("SELECT count(*) FROM history_observation"), 1);
 }
 
 #[test]
@@ -951,28 +1012,28 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
         .unwrap();
     let listener = library.history().default_listener().unwrap().unwrap();
     let record = ListenRecord {
-        v: LISTEN_RECORD_VERSION,
-        listen_id: Id::from_bytes([0x71; 16]),
-        listener,
-        actor_session: None,
-        played_on_server: hub,
-        appearance,
-        asset,
+        record_version: LISTEN_RECORD_VERSION,
+        observation_id: Id::from_bytes([0x71; 16]).into(),
+        listener_id: listener.into(),
+        actor_session_id: None,
+        played_on_server_id: hub.into(),
+        track_id: appearance.into(),
+        audio_asset_id: asset.into(),
         copy_kind: "master".to_owned(),
-        player: None,
-        device_kind: None,
+        player_id: None,
+        hardware_kind: None,
         via: None,
-        source_item,
-        source_revision: 1,
+        source_item_id: source_item.into(),
+        source_revision_number: 1,
         started_at_ms: T0,
-        zone: Some("America/New_York".to_owned()),
+        zone_name: Some("America/New_York".to_owned()),
         started_mono_ms: 1_000,
-        boot: BOOT,
+        boot_id: BOOT.into(),
         start_reason: "user_pick".to_owned(),
-        continues: None,
+        continues_observation_id: None,
         start_position_ms: 0,
         track_duration_ms: 500,
-        ms_played: 500,
+        played_ms: 500,
         heard_ranges: vec![[0, 500]],
         heard_ranges_approximate: false,
         max_position_ms: 500,
@@ -984,7 +1045,7 @@ fn a_play_follows_its_file_when_a_rescan_binds_the_file_elsewhere() {
         handoff_mono_ms: None,
         ended_mono_ms: Some(1_500),
         context_kind: "album".to_owned(),
-        context_ref: None,
+        context_id: None,
         shuffle: false,
         output_name: None,
         platform: None,
@@ -1199,11 +1260,12 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
                 let ended = old.end_reason.map(|_| (to, last));
                 transaction.execute(
                     "INSERT INTO observation_outbox (
-                       listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                       appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                       source_revision_no, started_at_ms, zone_name, started_mono_ms,
-                       boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
-                       track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
+                       observation_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid,
+                       player_uuid,
+                       track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                       source_revision_number, started_at_ms, zone_name, started_mono_ms,
+                       boot_uuid, start_reason, continues_observation_uuid, start_position_ms,
+                       track_duration_ms, played_ms, heard_ranges_json, max_position_ms,
                        context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
                        ended_mono_ms, next_attempt_at_ms, queued_at_ms)
@@ -1257,7 +1319,7 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
     let checkpoint_mono_ms: Option<i64> = servers
         .read(|connection| {
             Ok(connection.query_row(
-                "SELECT checkpoint_mono_ms FROM observation_outbox WHERE listen_uuid = ?1",
+                "SELECT checkpoint_mono_ms FROM observation_outbox WHERE observation_uuid = ?1",
                 [crash.as_bytes()],
                 |row| row.get(0),
             )?)
@@ -1272,7 +1334,7 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
         ),
         ("crash", 155_000, T0 + 155_000, None)
     );
-    assert_eq!((closed.ms_played, checkpoint_mono_ms), (155_000, None));
+    assert_eq!((closed.played_ms, checkpoint_mono_ms), (155_000, None));
     assert_eq!(undelivered_listens(&servers).unwrap(), 3);
 
     let sent_at = T0 + 900_000;
@@ -1332,7 +1394,7 @@ fn listens_staged_with_no_clock_readings_are_closed_delivered_and_make_the_plays
         .unwrap();
     let shape: Vec<(Option<i64>, usize)> = plays
         .iter()
-        .map(|play| (play.ms_played, play.listens.len()))
+        .map(|play| (play.played_ms, play.listens.len()))
         .collect();
     assert_eq!(shape, [(Some(240_000), 1), (Some(300_000), 2)]);
 
@@ -1645,7 +1707,8 @@ fn exclude_listen(at: &Library, key: Id) {
                         rev)
                      VALUES (randomblob(16),
                              (SELECT id FROM history_endpoint WHERE kind = 'manual'),
-                             ?2, 'correction', 1, 0, 0, 'none', 1, '{}', ?1, ?1)",
+                             ?2, 'adjustment', 1, 0, 0, 'none', 1, '{\"type\":\"exclude\"}',
+                             ?1, ?1)",
                     (write.rev(), key.as_bytes()),
                 )?;
                 let correction = connection.last_insert_rowid();
@@ -1686,7 +1749,7 @@ fn a_queued_play_that_is_no_longer_eligible_is_withdrawn_and_never_sent() {
     }
     assert_eq!(at.library.history().plan_deliveries(account, 0).unwrap(), 2);
     // Excluded after it was queued: it is not sent.
-    exclude_listen(&at, excluded.listen_id);
+    exclude_listen(&at, excluded.observation_id.into());
     let due = at
         .library
         .history()
@@ -2095,7 +2158,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
     let start = T0 + 10 * MINUTE;
     let mut skipped = at.listen(7, 1, start, 20_000);
     skipped.end_reason = "next".to_owned();
-    skipped.context_ref = Some(Id::from_bytes(release));
+    skipped.context_id = crate::ContextId::named("album", Id::from_bytes(release));
     at.send(&skipped, PlayRule::CURRENT);
     let finished = at.listen(8, 0, start + 5 * MINUTE, ALBUM[0].length_ms);
     at.send(&finished, PlayRule::CURRENT);
@@ -2195,7 +2258,7 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
     assert_eq!(
         (exported.observations, exported.ratings),
         (4, 2),
-        "two listens, an import and a correction"
+        "two captures, an import and an adjustment"
     );
 
     // From here on, only what is in the folder.
@@ -2212,10 +2275,10 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
     assert_eq!(
         manifest["zonePeriods"],
         serde_json::json!([{
-            "listener": at.listener.to_string(),
+            "listenerId": ritornel_contract::ListenerId::from(at.listener).to_string(),
             "zone": "Europe/London",
-            "from": "2017-01-01T00:00:00Z",
-            "until": "2024-01-01T00:00:00Z",
+            "fromAtMs": 1_483_228_800_000_i64,
+            "toAtMs": 1_704_067_200_000_i64,
         }])
     );
     assert_eq!(
@@ -2228,61 +2291,70 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
             .as_array()
             .unwrap()
             .iter()
-            .find(|endpoint| endpoint["id"] == *id)
+            .find(|endpoint| endpoint["endpointId"] == *id)
             .unwrap()["kind"]
             .clone()
     };
 
-    // The skipped listen, with what it was played from.
+    // The skipped capture, with what it was played from.
     let listen = observations
         .iter()
-        .find(|line| line["kind"] == "listen" && line["listen"]["endReason"] == "next")
+        .find(|line| line["kind"] == "capture" && line["capture"]["endReason"] == "next")
         .unwrap();
-    assert_eq!(endpoint_kind(&listen["endpoint"]), "player");
+    assert_eq!(endpoint_kind(&listen["endpointId"]), "player");
     // The server it played on is named.
     assert!(
         manifest["servers"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|server| server["id"] == listen["listen"]["playedOn"]),
+            .any(|server| server["serverId"] == listen["capture"]["playedOnServerId"]),
         "{manifest}"
     );
-    assert_eq!(listen["listen"]["msPlayed"], 20_000);
-    assert_eq!(listen["listen"]["playedFrom"]["kind"], "album");
+    assert_eq!(listen["capture"]["playedMs"], 20_000);
+    assert_eq!(listen["capture"]["playedFrom"]["contextKind"], "album");
     assert_eq!(
-        listen["listen"]["playedFrom"]["id"],
-        Id::from_bytes(release).to_string()
+        listen["capture"]["playedFrom"]["contextId"],
+        ritornel_contract::ReleaseId::from(Id::from_bytes(release)).to_string()
     );
     assert_eq!(
-        listen["listen"]["playedFrom"]["title"],
+        listen["capture"]["playedFrom"]["title"],
         release_title.as_str()
     );
-    assert_eq!(listen["sourceKey"], "07".repeat(16));
+    assert_eq!(listen["externalKey"], "07".repeat(16));
     assert_eq!(listen["record"]["endReason"], "next");
     // What its time is worked out from, beside the record.
-    assert_eq!(listen["sentBoot"], BOOT.to_string());
+    assert_eq!(
+        listen["sentBootId"],
+        ritornel_contract::BootId::from(BOOT).to_string()
+    );
     assert!(listen["sentMonoMs"].is_i64(), "{listen}");
 
     // The imported play, as the service gave it.
     let import = observations
         .iter()
-        .find(|line| line["kind"] == "import")
+        .find(|line| line["kind"] == "scrobble_import")
         .unwrap();
-    assert_eq!(endpoint_kind(&import["endpoint"]), "service");
-    assert_eq!(import["import"]["artist"], "Ada Example, \"Quoted\"");
-    assert_eq!(import["import"]["title"], "Tin Roof");
-    assert_eq!(import["import"]["playedAt"], "2017-07-14T02:40:00Z");
+    assert_eq!(endpoint_kind(&import["endpointId"]), "service");
+    assert_eq!(
+        import["scrobbleImport"]["artist"],
+        "Ada Example, \"Quoted\""
+    );
+    assert_eq!(import["scrobbleImport"]["title"], "Tin Roof");
+    assert_eq!(
+        import["scrobbleImport"]["playedAtMs"],
+        1_500_000_000_000_i64
+    );
     assert_eq!(import["item"]["subject"]["title"], "Tin Roof");
 
-    // The correction names what it excludes by endpoint and source key.
+    // The adjustment names what it excludes by endpoint and external key.
     let correction = observations
         .iter()
-        .find(|line| line["kind"] == "correction")
+        .find(|line| line["kind"] == "adjustment")
         .unwrap();
-    assert_eq!(correction["correction"]["verb"], "exclude");
+    assert_eq!(correction["adjustment"]["verb"], "exclude");
     assert_eq!(
-        correction["correction"]["targets"][0]["sourceKey"],
+        correction["adjustment"]["targets"][0]["externalKey"],
         "08".repeat(16)
     );
 
@@ -2290,20 +2362,26 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
     let ratings = reading_an_export::lines(&scratch.path().join("ratings.jsonl"));
     let of_it: Vec<_> = ratings
         .iter()
-        .filter(|line| line["recording"]["id"] == Id::from_bytes(recording).to_string())
+        .filter(|line| {
+            line["recording"]["recordingId"]
+                == ritornel_contract::RecordingId::from(Id::from_bytes(recording)).to_string()
+        })
         .collect();
     assert_eq!(of_it.len(), 2);
     // Said of the recording since merged away, and what that is now.
     for line in &of_it {
-        assert_eq!(line["now"]["recording"], Id::from_bytes(second).to_string());
+        assert_eq!(
+            line["now"]["recordingId"],
+            ritornel_contract::RecordingId::from(Id::from_bytes(second)).to_string()
+        );
     }
     assert_eq!(
         (&of_it[0]["value"], &of_it[0]["cleared"]),
         (&80.into(), &false.into())
     );
     assert_eq!(
-        (&of_it[1]["value"], &of_it[1]["cleared"]),
-        (&serde_json::Value::Null, &true.into())
+        (of_it[1].get("value"), &of_it[1]["cleared"]),
+        (None, &true.into())
     );
 
     // The plays as a table: the import's, the skip's and the excluded one.
@@ -2314,10 +2392,10 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
         .find(|play| play["source"] == "service")
         .unwrap();
     assert_eq!(imported["artist"], "Ada Example, \"Quoted\"");
-    assert_eq!(imported["played_at_utc"], "2017-07-14T02:40:00Z");
+    assert_eq!(imported["played_at_ms"], "1500000000000");
     let skip = plays
         .iter()
-        .find(|play| play["source_key"] == "07".repeat(16))
+        .find(|play| play["external_key"] == "07".repeat(16))
         .unwrap();
     assert_eq!(
         (
@@ -2329,9 +2407,255 @@ fn an_export_gives_a_skipped_listen_with_what_it_was_played_from_an_imported_pla
     );
     let excluded = plays
         .iter()
-        .find(|play| play["source_key"] == "08".repeat(16))
+        .find(|play| play["external_key"] == "08".repeat(16))
         .unwrap();
     assert_eq!(excluded["excluded"], "1");
+
+    // Each kind of line, whole: camelCase, prefixed IDs, numeric instants,
+    // and nothing said as `null`.
+    let manifest_golden = serde_json::json!({
+        "endpoints": [
+            {
+                "endpointId": "endpoint_01a1e10280807869aa6b6c6d6e6f7071",
+                "kind": "player",
+                "name": "player",
+                "playerId": "player_01a1e10280807021a223242526272829",
+                "serverId": "server_01a1e10280807021a223242526272829",
+            },
+            {
+                "endpointId": "endpoint_01a1e10280807273b475767778797a7b",
+                "kind": "manual",
+                "name": "corrections",
+            },
+            {
+                "endpointId": "endpoint_01a1e10280807495969798999a9b9c9d",
+                "kind": "service",
+                "name": "lastfm:someone",
+            },
+        ],
+        "exportedAtMs": 1_794_782_340_000_i64,
+        "files": {
+            "deliveries.jsonl": { "lines": 0 },
+            "observations.jsonl": { "lines": 4 },
+            "plays.csv": {
+                "grouperVersions": [6],
+                "playRuleVersions": [2],
+                "rows": 3,
+            },
+            "ratings.jsonl": { "lines": 2 },
+            "run_streams.jsonl": { "lines": 0 },
+            "runs.jsonl": { "lines": 0 },
+        },
+        "format": "ritornel-record",
+        "libraryId": "01a1e102-8080-7455-9657-58595a5b5c5d",
+        "listeners": [
+            {
+                "listenerId": "listener_01a1e10280807e5fa061626364656667",
+                "name": "owner",
+            },
+        ],
+        "servers": [
+            {
+                "name": "desk",
+                "serverId": "server_01a1e10280807021a223242526272829",
+            },
+        ],
+        "sources": [
+            {
+                "kind": "folder",
+                "name": "music",
+                "sourceId": "source_01a1e1028080768788898a8b8c8d8e8f",
+            },
+            {
+                "kind": "lastfm",
+                "name": "someone",
+                "sourceId": "source_01a1e10280807e9fa0a1a2a3a4a5a6a7",
+            },
+        ],
+        "version": 6,
+        "zonePeriods": [
+            {
+                "fromAtMs": 1_483_228_800_000_i64,
+                "listenerId": "listener_01a1e10280807e5fa061626364656667",
+                "toAtMs": 1_704_067_200_000_i64,
+                "zone": "Europe/London",
+            },
+        ],
+    });
+    let capture_golden = serde_json::json!({
+        "capture": {
+            "copyKind": "master",
+            "endPositionMs": 20000,
+            "endReason": "next",
+            "endedAtMs": 1_794_777_020_000_i64,
+            "heardRanges": [[0, 20000]],
+            "heardRangesApproximate": false,
+            "maxPositionMs": 20000,
+            "pauseCount": 0,
+            "playedFrom": {
+                "contextId": "release_01a1e10280807a9b9c9d9e9fa0a1a2a3",
+                "contextKind": "album",
+                "title": "Tin Weather",
+            },
+            "playedMs": 20000,
+            "playedOnServerId": "server_01a1e10280807021a223242526272829",
+            "queued": { "album": "Tin Weather", "title": "Lanternfish" },
+            "seekCount": 0,
+            "shuffle": false,
+            "startPositionMs": 0,
+            "startReason": "user_pick",
+            "startedAtMs": 1_794_777_000_000_i64,
+            "trackDurationMs": 300_000,
+        },
+        "capturedAtMs": 1_794_777_020_000_i64,
+        "clockSkewMs": 0,
+        "endpointId": "endpoint_01a1e10280807869aa6b6c6d6e6f7071",
+        "externalKey": "07070707070707070707070707070707",
+        "item": {
+            "itemKind": "file",
+            "providerKey": "Moss Arcade/Tin Weather/02.flac",
+            "sourceId": "source_01a1e1028080768788898a8b8c8d8e8f",
+            "sourceItemId": "sourceitem_01a1e102808078098a0b0c0d0e0f1011",
+        },
+        "kind": "capture",
+        "listenerId": "listener_01a1e10280807e5fa061626364656667",
+        "localDate": "2026-11-15",
+        "localHour": 16,
+        "now": {
+            "artist": "Moss Arcade",
+            "recordingId": "recording_01a1e102808070e1a2e3e4e5e6e7e8e9",
+            "title": "Lanternfish",
+        },
+        "receivedAtMs": 1_794_777_080_000_i64,
+        "record": {
+            "audioAssetId": "audioasset_01a1e102808074f5b6f7f8f9fafbfcfd",
+            "bootId": "boot_b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+            "contextId": "release_01a1e10280807a9b9c9d9e9fa0a1a2a3",
+            "contextKind": "album",
+            "copyKind": "master",
+            "endPositionMs": 20000,
+            "endReason": "next",
+            "endedAtMs": 1_794_777_020_000_i64,
+            "endedMonoMs": 1_620_000,
+            "heardRanges": [[0, 20000]],
+            "listenerId": "listener_01a1e10280807e5fa061626364656667",
+            "maxPositionMs": 20000,
+            "observationId": "observation_07070707070707070707070707070707",
+            "pauseCount": 0,
+            "playedMs": 20000,
+            "playedOnServerId": "server_01a1e10280807021a223242526272829",
+            "recordVersion": 1,
+            "seekCount": 0,
+            "shuffle": false,
+            "sourceItemId": "sourceitem_01a1e102808078098a0b0c0d0e0f1011",
+            "sourceRevisionNumber": 1,
+            "startPositionMs": 0,
+            "startReason": "user_pick",
+            "startedAtMs": 1_794_777_000_000_i64,
+            "startedMonoMs": 1_600_000,
+            "trackDurationMs": 300_000,
+            "trackId": "track_01a1e10280807aebacedeeeff0f1f2f3",
+            "zoneName": "America/New_York",
+        },
+        "recordVersion": 1,
+        "sentAtMs": 1_794_777_080_000_i64,
+        "sentBootId": "boot_b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+        "sentMonoMs": 1_680_000,
+        "utcOffsetMinutes": -300,
+        "zoneBasis": "captured",
+        "zoneName": "America/New_York",
+    });
+    let adjustment_golden = serde_json::json!({
+        "adjustment": {
+            "targets": [
+                {
+                    "endpointId": "endpoint_01a1e10280807869aa6b6c6d6e6f7071",
+                    "externalKey": "08080808080808080808080808080808",
+                },
+            ],
+            "verb": "exclude",
+        },
+        "capturedAtMs": 0,
+        "endpointId": "endpoint_01a1e10280807273b475767778797a7b",
+        "externalKey": "08080808080808080808080808080808",
+        "kind": "adjustment",
+        "listenerId": "listener_01a1e10280807e5fa061626364656667",
+        "receivedAtMs": 0,
+        "record": { "type": "exclude" },
+        "recordVersion": 1,
+        "zoneBasis": "none",
+    });
+    let scrobble_golden = serde_json::json!({
+        "capturedAtMs": 1_794_777_600_000_i64,
+        "endpointId": "endpoint_01a1e10280807495969798999a9b9c9d",
+        "externalKey": "6563686f0000000059682f00",
+        "item": {
+            "itemKind": "scrobble_subject",
+            "providerKey": "[\"Ada Example, \\\"Quoted\\\"\",\"Tin Weather\",\"Tin Roof\"]",
+            "sourceId": "source_01a1e10280807e9fa0a1a2a3a4a5a6a7",
+            "sourceItemId": "sourceitem_01a1e114d00072b3b4b5b6b7b8b9babb",
+            "subject": {
+                "album": "Tin Weather",
+                "artist": "Ada Example, \"Quoted\"",
+                "title": "Tin Roof",
+            },
+        },
+        "kind": "scrobble_import",
+        "listenerId": "listener_01a1e10280807e5fa061626364656667",
+        "receivedAtMs": 1_794_777_600_000_i64,
+        "record": {},
+        "recordVersion": 1,
+        "scrobbleImport": {
+            "album": "Tin Weather",
+            "artist": "Ada Example, \"Quoted\"",
+            "playedAtMs": 1_500_000_000_000_i64,
+            "title": "Tin Roof",
+        },
+        "zoneBasis": "none",
+    });
+    let rating_golden = serde_json::json!({
+        "actorKind": "person",
+        "cleared": true,
+        "kind": "rating",
+        "listenerId": "listener_01a1e10280807e5fa061626364656667",
+        "now": {
+            "artist": "Moss Arcade",
+            "recordingId": "recording_01a1e102808070e1a2e3e4e5e6e7e8e9",
+            "title": "Lanternfish",
+        },
+        "ratedAtMs": 1_794_777_600_000_i64,
+        "recording": {
+            "artist": "Moss Arcade",
+            "recordingId": "recording_01a1e102808074a5a6a7a8a9aaabacad",
+            "title": "Paper Kites",
+        },
+    });
+    assert_eq!(manifest, manifest_golden);
+    assert_eq!(*listen, capture_golden);
+    assert_eq!(*correction, adjustment_golden);
+    assert_eq!(*import, scrobble_golden);
+    assert_eq!(*of_it[1], rating_golden);
+    let csv = std::fs::read_to_string(scratch.path().join("plays.csv")).unwrap();
+    let mut rows = csv.lines();
+    assert_eq!(
+        rows.next(),
+        Some(concat!(
+            "play_id,listener_id,played_at_ms,local_date,zone,artist,title,album,",
+            "played_ms,duration_ms,outcome,counts,excluded,played_from,source,",
+            "endpoint_id,external_key,corroborated_by"
+        ))
+    );
+    assert!(
+        rows.any(|row| row
+            == concat!(
+                "play_1c7850ec3a906f3c29976d9781369537,",
+                "listener_01a1e10280807e5fa061626364656667,1794777000000,2026-11-15,",
+                "America/New_York,Moss Arcade,Lanternfish,Tin Weather,20000,300000,",
+                "skipped,0,0,album,player,endpoint_01a1e10280807869aa6b6c6d6e6f7071,",
+                "07070707070707070707070707070707,"
+            )),
+        "{csv}"
+    );
 
     // A play that has lost its primary observation is still a row of the
     // table, with no source.
@@ -2396,7 +2720,7 @@ fn scrobbles_that_ended_unknown_or_withdrawn_are_counted_from_when_they_ended_un
     assert_eq!(at.library.history().abandon_sending().unwrap(), 1);
     let after_unknown = at.library.meta().unwrap().revision;
     at.clock.set(start + 30 * MINUTE);
-    exclude_listen(&at, excluded.listen_id);
+    exclude_listen(&at, excluded.observation_id.into());
     assert!(
         at.library
             .history()
@@ -2707,16 +3031,16 @@ fn of_two_plays_sharing_one_scrobbled_text_one_moves_to_another_recording_and_su
     let exported_obs = reading_an_export::lines(&scratch.path().join("observations.jsonl"));
     let exported_corr = exported_obs
         .iter()
-        .find(|line| line["kind"] == "correction")
+        .find(|line| line["kind"] == "adjustment")
         .unwrap();
-    assert_eq!(exported_corr["correction"]["verb"], "set_recording");
+    assert_eq!(exported_corr["adjustment"]["verb"], "set_recording");
     assert_eq!(
-        exported_corr["correction"]["setRecording"]["recording"],
-        rec_b.to_string()
+        exported_corr["adjustment"]["setRecording"]["recordingId"],
+        ritornel_contract::RecordingId::from(rec_b).to_string()
     );
     assert_eq!(
-        exported_corr["correction"]["setRecording"]["now"]["recording"],
-        rec_c.to_string()
+        exported_corr["adjustment"]["setRecording"]["now"]["recordingId"],
+        ritornel_contract::RecordingId::from(rec_c).to_string()
     );
 
     // Undo the merge: play returns to rec_b.
@@ -3110,15 +3434,50 @@ fn recording_correction_accepts_merged_recording_appearance_and_exports_now_appe
     let corr_line = jsonl
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .find(|row| row["kind"] == "correction")
+        .find(|row| row["kind"] == "adjustment")
         .unwrap();
     assert_eq!(
-        corr_line["correction"]["setRecording"]["now"]["recording"],
-        serde_json::Value::String(rec_2.to_string())
+        corr_line,
+        serde_json::json!({
+            "adjustment": {
+                "setRecording": {
+                    "now": {
+                        "recordingId": "recording_01a1e10280807c1d9e1f202122232425",
+                        "trackId": "track_01a1e10280807627a8292a2b2c2d2e2f",
+                    },
+                    "recordingId": "recording_01a1e102808070e1a2e3e4e5e6e7e8e9",
+                    "trackId": "track_01a1e10280807aebacedeeeff0f1f2f3",
+                },
+                "targets": [
+                    {
+                        "endpointId": "endpoint_01a1e10280807495969798999a9b9c9d",
+                        "externalKey": "6563686f0000000059682f00",
+                    },
+                ],
+                "verb": "set_recording",
+            },
+            "capturedAtMs": 1_794_776_400_000_i64,
+            "endpointId": "endpoint_01a1e10280807273b475767778797a7b",
+            "externalKey": "01a1e10280807cbdbebfc0c1c2c3c4c5",
+            "kind": "adjustment",
+            "listenerId": "listener_01a1e10280807e5fa061626364656667",
+            "receivedAtMs": 1_794_776_400_000_i64,
+            "record": {
+                "recordingId": "recording_01a1e10280807c1d9e1f202122232425",
+                "trackId": "track_01a1e10280807aebacedeeeff0f1f2f3",
+                "type": "set_recording",
+            },
+            "recordVersion": 1,
+            "zoneBasis": "none",
+        })
     );
     assert_eq!(
-        corr_line["correction"]["setRecording"]["now"]["appearance"],
-        serde_json::Value::String(app_2.to_string())
+        corr_line["adjustment"]["setRecording"]["now"]["recordingId"],
+        ritornel_contract::RecordingId::from(rec_2).to_string()
+    );
+    assert_eq!(
+        corr_line["adjustment"]["setRecording"]["now"]["trackId"],
+        ritornel_contract::TrackId::from(app_2).to_string()
     );
 }
 
@@ -3319,7 +3678,7 @@ fn moving_an_echo_between_two_listens_keeps_both_plays_after_incremental_rederiv
             move |write| {
                 write.connection().execute(
                     "INSERT INTO history_delivery
-                       (observation_id, endpoint_id, state, sent_timestamp_s, artist, title,
+                       (observation_id, endpoint_id, state, sent_at_s, artist, title,
                         accepted_artist, accepted_title, created_at_ms, updated_at_ms, rev)
                      VALUES (?1, ?2, 'accepted', ?3, 'Moss Arcade', ?4, 'Moss Arcade', ?4, ?5, ?5, ?6)",
                     rusqlite::params![
@@ -3358,7 +3717,7 @@ fn moving_an_echo_between_two_listens_keeps_both_plays_after_incremental_rederiv
             move |write| {
                 write.connection().execute(
                     "INSERT INTO history_delivery
-                       (observation_id, endpoint_id, state, sent_timestamp_s, artist, title,
+                       (observation_id, endpoint_id, state, sent_at_s, artist, title,
                         accepted_artist, accepted_title, created_at_ms, updated_at_ms, rev)
                      VALUES (?1, ?2, 'accepted', ?3, 'Moss Arcade', ?4, 'Moss Arcade', ?4, ?5, ?5, ?6)",
                     rusqlite::params![
@@ -3453,7 +3812,7 @@ fn rebuild_counts_play_forked_after_its_snapshot_in_its_last_write() {
         let (previous, resumed) = continued_listens(&at, start, false);
         let mut earlier = at.listen(5, 1, start + 3 * MINUTE, 200_000);
         earlier.start_reason = "resume".to_owned();
-        earlier.continues = Some(previous.listen_id);
+        earlier.continues_observation_id = Some(previous.observation_id);
         earlier.start_position_ms = 155_000;
         at.send(&previous, PlayRule::CURRENT);
         at.send(&resumed, PlayRule::CURRENT);
@@ -3500,13 +3859,13 @@ fn continued_listens(at: &Library, start: i64, moved: bool) -> (ListenRecord, Li
     previous.end_reason = if moved { "stopped" } else { "crash" }.to_owned();
     let mut resumed = at.listen(4, 1, start + 4 * MINUTE, 200_000);
     if moved {
-        resumed.played_on_server = Id::from_bytes([0xab; 16]);
+        resumed.played_on_server_id = Id::from_bytes([0xab; 16]).into();
         at.library
-            .register_server(resumed.played_on_server, "Room", None)
+            .register_server(resumed.played_on_server_id.into(), "Room", None)
             .unwrap();
     }
     resumed.start_reason = "resume".to_owned();
-    resumed.continues = Some(previous.listen_id);
+    resumed.continues_observation_id = Some(previous.observation_id);
     resumed.start_position_ms = 155_000;
     (previous, resumed)
 }
@@ -3885,10 +4244,10 @@ fn a_play_joined_by_a_late_middle_listen_is_not_sent_again_from_its_first() {
     first.end_reason = "crash".to_owned();
     let mut middle = at.listen(4, 1, start + 4 * MINUTE, 20_000);
     middle.end_reason = "crash".to_owned();
-    middle.continues = Some(first.listen_id);
+    middle.continues_observation_id = Some(first.observation_id);
     middle.start_position_ms = 160_000;
     let mut last = at.listen(5, 1, start + 6 * MINUTE, 160_000);
-    last.continues = Some(middle.listen_id);
+    last.continues_observation_id = Some(middle.observation_id);
     last.start_position_ms = 140_000;
     at.send(&last, PlayRule::CURRENT);
     assert_eq!(
@@ -4103,7 +4462,7 @@ fn an_outside_reader_joins_an_echo_under_corrected_names_to_its_play_from_the_ex
     // the first joins its play.
     let imports: Vec<&Value> = observations
         .iter()
-        .filter(|line| line["kind"] == "import")
+        .filter(|line| line["kind"] == "scrobble_import")
         .collect();
     assert_eq!(imports.len(), 2);
     let import = imports[0];
@@ -4113,13 +4472,14 @@ fn an_outside_reader_joins_an_echo_under_corrected_names_to_its_play_from_the_ex
             title.as_str().unwrap_or_default().to_lowercase(),
         )
     };
-    let theirs = names(&import["import"]["artist"], &import["import"]["title"]);
+    let said = &import["scrobbleImport"];
+    let theirs = names(&said["artist"], &said["title"]);
     let echoed: Vec<&Value> = deliveries
         .iter()
         .filter(|delivery| {
-            delivery["destination"] == import["endpoint"]
+            delivery["destinationEndpointId"] == import["endpointId"]
                 && ["sending", "accepted", "unknown"].contains(&delivery["state"].as_str().unwrap())
-                && delivery["sentTimestamp"] == import["import"]["playedAt"]
+                && delivery["sentAtS"].as_i64().map(|s| s * 1000) == said["playedAtMs"].as_i64()
                 && (names(&delivery["sent"]["artist"], &delivery["sent"]["title"]) == theirs
                     || names(
                         &delivery["accepted"]["artist"],
@@ -4134,29 +4494,55 @@ fn an_outside_reader_joins_an_echo_under_corrected_names_to_its_play_from_the_ex
         theirs
     );
     let listen = &echoed[0]["observation"];
-    assert!(observations.iter().any(|line| line["kind"] == "listen"
-        && line["endpoint"] == listen["endpoint"]
-        && line["sourceKey"] == listen["sourceKey"]));
+    assert!(observations.iter().any(|line| line["kind"] == "capture"
+        && line["endpointId"] == listen["endpointId"]
+        && line["externalKey"] == listen["externalKey"]));
+    assert_eq!(
+        *echoed[0],
+        serde_json::json!({
+            "accepted": {
+                "artist": "Moss Arcade",
+                "title": "Paper Kites (Live)",
+            },
+            "attempts": 1,
+            "createdAtMs": 1_794_777_260_000_i64,
+            "destinationEndpointId": "endpoint_01a1e10280807495969798999a9b9c9d",
+            "observation": {
+                "endpointId": "endpoint_01a1e10280807869aa6b6c6d6e6f7071",
+                "externalKey": "01010101010101010101010101010101",
+            },
+            "sent": {
+                "album": "Tin Weather",
+                "artist": "Moss Arcade",
+                "durationMs": 240_000,
+                "title": "Paper Kites",
+                "trackNumber": 1,
+            },
+            "sentAtS": 1_794_777_000,
+            "state": "accepted",
+            "updatedAtMs": 1_794_777_260_000_i64,
+        })
+    );
 
     // What the reader derived is what the table says: the listen's play,
     // with the first import beside it, and the repeat as a play of its own.
     let plays = reading_an_export::table(&scratch.path().join("plays.csv"));
     assert_eq!(plays.len(), 2, "{plays:?}");
-    let of = |source_key: &Value| {
+    let of = |external_key: &Value| {
         plays
             .iter()
-            .find(|play| play["source_key"] == source_key.as_str().unwrap())
+            .find(|play| play["external_key"] == external_key.as_str().unwrap())
             .unwrap()
     };
     assert_eq!(
-        of(&listen["sourceKey"])["corroborated_by"],
+        of(&listen["externalKey"])["corroborated_by"],
         format!(
             "{}:{}",
-            import["endpoint"].as_str().unwrap(),
-            import["sourceKey"].as_str().unwrap()
+            import["endpointId"].as_str().unwrap(),
+            import["externalKey"].as_str().unwrap()
         )
     );
-    assert_eq!(of(&imports[1]["sourceKey"])["corroborated_by"], "");
+    assert_eq!(of(&imports[1]["externalKey"])["corroborated_by"], "");
 }
 
 fn scrobble_keyed(
@@ -5043,11 +5429,12 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
         .transact(move |tx, _, _| {
             tx.execute(
                 "INSERT INTO observation_outbox (
-                   listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                   source_revision_no, started_at_ms, zone_name, started_mono_ms,
-                   boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
-                   track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
+                   observation_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid,
+                   player_uuid,
+                   track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_number, started_at_ms, zone_name, started_mono_ms,
+                   boot_uuid, start_reason, continues_observation_uuid, start_position_ms,
+                   track_duration_ms, played_ms, heard_ranges_json, max_position_ms,
                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
                    checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
                    ended_mono_ms)
@@ -5069,11 +5456,12 @@ fn restore_reconciliation_reconciles_staged_and_outbox_listens_even_across_a_reb
             )?;
             tx.execute(
                 "INSERT INTO observation_outbox (
-                   listen_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid, player_uuid,
-                   appearance_uuid, asset_uuid, copy_kind, source_item_uuid,
-                   source_revision_no, started_at_ms, zone_name, started_mono_ms,
-                   boot_uuid, start_reason, continues_listen_uuid, start_position_ms,
-                   track_duration_ms, ms_played, heard_ranges_json, max_position_ms,
+                   observation_uuid, queue_entry_uuid, listener_uuid, played_on_server_uuid,
+                   player_uuid,
+                   track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_number, started_at_ms, zone_name, started_mono_ms,
+                   boot_uuid, start_reason, continues_observation_uuid, start_position_ms,
+                   track_duration_ms, played_ms, heard_ranges_json, max_position_ms,
                    context_kind, shuffle, checkpoint_position_ms, checkpoint_at_ms,
                    checkpoint_mono_ms, end_position_ms, end_reason, ended_at_ms,
                    ended_mono_ms, next_attempt_at_ms, queued_at_ms)

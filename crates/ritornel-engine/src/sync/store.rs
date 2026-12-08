@@ -264,7 +264,7 @@ fn copies(connection: &Connection, server: Id) -> Result<HashMap<i64, Vec<CopyRo
          JOIN source_item si ON si.id = a.source_item_id
          JOIN source_item_revision sr ON sr.id = si.current_revision_id
          JOIN audio_asset aa ON aa.id = sr.audio_asset_id
-         JOIN source src ON src.id = si.source_instance_id
+         JOIN source src ON src.id = si.source_id
          JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
          JOIN server s ON s.id = lr.server_id
          LEFT JOIN source_item_facts rg ON rg.revision_id = sr.id
@@ -1132,7 +1132,7 @@ impl LibraryStore {
                  LEFT JOIN entity_successor sa ON sa.entity_id = a.track_id
                  JOIN source_item si ON si.id = a.source_item_id AND si.item_kind = 'file'
                                     AND si.retired_at_ms IS NULL
-                 JOIN source src ON src.id = si.source_instance_id
+                 JOIN source src ON src.id = si.source_id
                  JOIN source lr ON lr.id = src.root_id AND lr.kind = 'master'
                  JOIN server s ON s.id = lr.server_id
                  WHERE asked.public_uuid = ?1
@@ -1415,7 +1415,7 @@ impl LibraryStore {
             let row = connection
                 .query_row(
                     "SELECT sa.kind, sa.state, sa.error_code,
-                                sa.carry_play_count, sa.carry_rating, so.end_reason
+                                sa.carry_play_count, sa.carry_raw_device_rating, so.end_reason
                          FROM sync_action sa
                          JOIN sync_run sr ON sr.id = sa.run_id
                          JOIN device st ON st.id = sr.device_id
@@ -1635,7 +1635,7 @@ pub(super) fn issued(
                 a.expect_old_bytes, a.expect_old_sampled, a.expect_new_bytes,
                 a.expect_new_sampled, a.expect_new_hash, a.issued_at_ms, a.source_item_id,
                 a.source_revision_id, a.ordinal, a.bytes, a.detail_json,
-                a.carry_play_count, a.carry_rating
+                a.carry_play_count, a.carry_raw_device_rating
          FROM sync_action a
          JOIN sync_run r ON r.id = a.run_id
           AND CASE WHEN ?2 IS NULL THEN r.ended_at_ms IS NOT NULL ELSE r.id = ?2 END
@@ -1658,10 +1658,10 @@ pub(super) fn issued(
         let revision: Option<i64> = row.get(17)?;
         let detail_json: String = row.get(20)?;
         let carry_play_count: Option<i64> = row.get(21)?;
-        let carry_rating: Option<i64> = row.get(22)?;
+        let carry_raw_device_rating: Option<i64> = row.get(22)?;
         let carry = carry_play_count
             .and_then(|count| u32::try_from(count).ok())
-            .zip(carry_rating.and_then(|rating| u16::try_from(rating).ok()));
+            .zip(carry_raw_device_rating.and_then(|rating| u16::try_from(rating).ok()));
         let kind = match kind.as_str() {
             "replace" => IssuedKind::Replace,
             "retag" => IssuedKind::Retag,

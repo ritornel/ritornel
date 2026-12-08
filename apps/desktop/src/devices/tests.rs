@@ -4083,7 +4083,7 @@ fn every_typed_code_in_the_contract_has_distinct_plain_text() {
         ErrCode::DigestMismatch,
         ErrCode::Stopped,
         ErrCode::CutOff,
-        ErrCode::NotAuthorised,
+        ErrCode::NotAuthorized,
         ErrCode::NoTrack,
         ErrCode::EpochEnded,
     ];

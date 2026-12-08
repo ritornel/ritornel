@@ -169,7 +169,7 @@ fn load_items(
     pending_facts: &mut Vec<FactsUpsert>,
 ) -> Result<Vec<Item>, Error> {
     let mut item_stmt = connection.prepare_cached(
-        "SELECT si.id, si.source_instance_id, si.provider_key, si.current_revision_id,
+        "SELECT si.id, si.source_id, si.provider_key, si.current_revision_id,
                 sr.audio_asset_id, coalesce(aa.lossless, 0),
                 si.retired_at_ms IS NOT NULL, si.first_seen_at_ms
          FROM source_item si

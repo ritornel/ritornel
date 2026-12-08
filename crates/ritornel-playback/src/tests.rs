@@ -377,8 +377,8 @@ impl Rig {
         let ids: Vec<[u8; 16]> = self
             .server
             .read(|connection| {
-                let mut statement =
-                    connection.prepare("SELECT listen_uuid FROM observation_outbox ORDER BY id")?;
+                let mut statement = connection
+                    .prepare("SELECT observation_uuid FROM observation_outbox ORDER BY id")?;
                 let rows = statement.query_map([], |row| row.get(0))?;
                 Ok(rows.collect::<Result<_, _>>()?)
             })
@@ -503,7 +503,7 @@ fn a_listen_of_40_percent_is_stored_and_does_not_count_and_one_of_60_percent_cou
     assert_eq!(plays.len(), 2);
     assert_eq!(
         (
-            plays[0].ms_played,
+            plays[0].played_ms,
             plays[0].counts,
             plays[0].outcome.as_str()
         ),
@@ -511,7 +511,7 @@ fn a_listen_of_40_percent_is_stored_and_does_not_count_and_one_of_60_percent_cou
     );
     assert_eq!(
         (
-            plays[1].ms_played,
+            plays[1].played_ms,
             plays[1].counts,
             plays[1].outcome.as_str()
         ),
@@ -536,7 +536,7 @@ fn a_track_of_30_seconds_or_less_played_whole_does_not_count_and_the_album_plays
     assert_eq!(staged.len(), 2);
     let ended = staged[0].ended.as_ref().unwrap();
     assert_eq!(ended.end_reason.as_str(), "finished");
-    assert_eq!(staged[0].heard.ms_played, 25_000);
+    assert_eq!(staged[0].heard.played_ms, 25_000);
     assert_eq!(staged[1].started.start_reason.as_str(), "auto_advance");
     rig.deliver();
     let plays = rig.plays();
@@ -556,10 +556,10 @@ fn the_recording_example_pause_seek_and_next_with_its_checkpoints_and_its_crash(
     // heard by the time the player took it in.
     rig.pass(1_000);
     let [first] = rig.staged().try_into().unwrap();
-    assert_eq!(first.heard.ms_played, 1_000);
+    assert_eq!(first.heard.played_ms, 1_000);
     assert_eq!(first.started.started_at_ms, T0);
     assert_eq!(first.started.context_kind.as_str(), "album");
-    assert_eq!(first.started.context_ref, Some(id(0xa1)));
+    assert_eq!(first.started.context_uuid, Some(id(0xa1)));
     assert_eq!(first.started.zone.as_deref(), Some("America/New_York"));
     // The machine's boot, which its monotonic clock counts from.
     assert_eq!(first.started.boot, MACHINE_BOOT);
@@ -567,38 +567,38 @@ fn the_recording_example_pause_seek_and_next_with_its_checkpoints_and_its_crash(
     assert_eq!(first.started.start_reason.as_str(), "user_pick");
     // Checkpoints every five seconds from the first frame.
     rig.pass(11_000);
-    assert_eq!(rig.staged()[0].heard.ms_played, 10_000);
+    assert_eq!(rig.staged()[0].heard.played_ms, 10_000);
     // 21:00:40 pause.
     rig.pass(28_000);
     rig.pause();
     let paused = &rig.staged()[0];
     assert_eq!(
-        (paused.heard.ms_played, paused.heard.pause_count),
+        (paused.heard.played_ms, paused.heard.pause_count),
         (40_000, 1)
     );
     // Five paused minutes add nothing.
     rig.wait(300_000);
     rig.resume();
-    assert_eq!(rig.staged()[0].heard.ms_played, 40_000);
+    assert_eq!(rig.staged()[0].heard.played_ms, 40_000);
     // 21:06:00: twenty seconds later, seek to 3:00.
     rig.pass(20_000);
     rig.seek(180_000);
     let sought = &rig.staged()[0];
     assert_eq!(
-        (sought.heard.ms_played, sought.heard.seek_count),
+        (sought.heard.played_ms, sought.heard.seek_count),
         (60_000, 1)
     );
     // Had the server died at 21:06:11, the row would hold the checkpoint of
     // 21:06:10: 70,000.
     rig.pass(11_000);
-    assert_eq!(rig.staged()[0].heard.ms_played, 70_000);
+    assert_eq!(rig.staged()[0].heard.played_ms, 70_000);
     assert_eq!(rig.session_position(), 190_000);
     // 21:06:12 next.
     rig.pass(1_000);
     rig.skip(Direction::Next);
     let done = &rig.staged()[0];
     let ended = done.ended.as_ref().unwrap();
-    assert_eq!(done.heard.ms_played, 72_000);
+    assert_eq!(done.heard.played_ms, 72_000);
     assert_eq!(done.heard.max_position_ms, 192_000);
     assert_eq!(ended.end_reason.as_str(), "next");
     assert_eq!(ended.end_position_ms, 192_000);
@@ -614,7 +614,7 @@ fn a_crash_at_2_40_with_a_checkpoint_at_2_35_is_closed_as_a_crash_and_resumed_as
     rig.pass(159_000);
     let started_at = rig.staged()[0].started.started_at_ms;
     assert_eq!(started_at, T0);
-    assert_eq!(rig.staged()[0].heard.ms_played, 155_000);
+    assert_eq!(rig.staged()[0].heard.played_ms, 155_000);
     // The server dies at 2:40, a second later, before its next
     // checkpoint. Nothing is closed.
     rig.fake.advance(1_000);
@@ -636,7 +636,7 @@ fn a_crash_at_2_40_with_a_checkpoint_at_2_35_is_closed_as_a_crash_and_resumed_as
     let closed = &rig.staged()[0];
     let ended = closed.ended.as_ref().unwrap();
     assert_eq!(ended.end_reason.as_str(), "crash");
-    assert_eq!(closed.heard.ms_played, 155_000);
+    assert_eq!(closed.heard.played_ms, 155_000);
     assert_eq!(ended.end_position_ms, 155_000);
     // It ended, as far as anything says, at its last checkpoint.
     assert_eq!(ended.ended_at_ms, T0 + 155_000);
@@ -659,7 +659,7 @@ fn a_crash_at_2_40_with_a_checkpoint_at_2_35_is_closed_as_a_crash_and_resumed_as
         .iter()
         .find(|play| play.listens.len() == 2)
         .expect("one play with both listens");
-    assert_eq!(play.ms_played, Some(300_000));
+    assert_eq!(play.played_ms, Some(300_000));
     assert!(play.counts);
     assert_eq!(play.at_ms, Some(started_at));
     assert_eq!(play.listens[0].end_reason, "crash");
@@ -738,7 +738,7 @@ fn a_listen_finished_between_the_snapshots_of_a_backup_takes_no_play_after_a_res
     assert_eq!(rig.deliver().delivered, [finished]);
     let before = rig.plays();
     assert_eq!(before.len(), 1);
-    assert_eq!(before[0].ms_played, Some(240_000));
+    assert_eq!(before[0].played_ms, Some(240_000));
 
     // Restored, the copy closes the listen as a crash, and no resume
     // continues it. Its entry is resumed and played to its end.
@@ -764,7 +764,7 @@ fn a_listen_finished_between_the_snapshots_of_a_backup_takes_no_play_after_a_res
         .collect();
     assert_eq!(of_the_track.len(), 2);
     assert_eq!(of_the_track[0], &before[0]);
-    assert_eq!(of_the_track[1].ms_played, Some(230_000));
+    assert_eq!(of_the_track[1].played_ms, Some(230_000));
 }
 
 #[test]
@@ -823,7 +823,7 @@ fn a_place_saved_after_the_last_checkpoint_resumes_from_the_checkpoint() {
     let mut rig = Rig::new();
     rig.play(1);
     rig.pass(159_000);
-    assert_eq!(rig.staged()[0].heard.ms_played, 155_000);
+    assert_eq!(rig.staged()[0].heard.played_ms, 155_000);
     let request = rig.request("playback.setVolume");
     rig.player
         .set_volume(request, Some(0.5), None, &rig.server)
@@ -853,7 +853,7 @@ fn a_place_saved_after_the_last_checkpoint_resumes_from_the_checkpoint() {
         .iter()
         .find(|play| play.listens.len() == 2)
         .expect("one play with both listens");
-    assert_eq!(play.ms_played, Some(300_000));
+    assert_eq!(play.played_ms, Some(300_000));
 }
 
 #[test]
@@ -915,7 +915,7 @@ fn a_clean_shutdown_closes_the_listen_as_shutdown_and_a_resume_continues_it() {
         closed.ended.as_ref().unwrap().end_reason.as_str(),
         "shutdown"
     );
-    assert_eq!(closed.heard.ms_played, 30_000);
+    assert_eq!(closed.heard.played_ms, 30_000);
     assert!(rig.restart(0xb1).is_empty());
     assert_eq!(rig.player.state().position_ms, 30_000);
     rig.resume();
@@ -975,7 +975,7 @@ fn next_and_previous_end_a_listen_and_previous_restarts_after_three_seconds() {
     assert_eq!(reasons, ["previous", "next"]);
     // The restart was a seek back inside the first listen.
     assert_eq!(staged[0].heard.seek_count, 1);
-    assert_eq!(staged[0].heard.ms_played, 12_000);
+    assert_eq!(staged[0].heard.played_ms, 12_000);
     assert_eq!(staged[0].heard.ranges_json, "[[0,10000]]");
     // A skip that names an entry the player has left changes nothing.
     let request = rig.request("playback.skip");
@@ -1555,7 +1555,7 @@ fn a_file_written_to_while_it_plays_ends_its_listen_at_the_next_seek_and_the_pla
         (
             ended.end_reason,
             ended.end_position_ms,
-            staged[0].heard.ms_played
+            staged[0].heard.played_ms
         ),
         (ritornel_domain::history::EndReason::Error, 20_000, 20_000)
     );
@@ -1582,7 +1582,7 @@ fn a_close_that_cannot_be_saved_is_kept_whole_and_the_next_save_closes_it_as_it_
     let [first] = rig.staged().try_into().unwrap();
     let ended = first.ended.unwrap();
     assert_eq!(
-        (ended.end_reason, ended.ended_at_ms, first.heard.ms_played),
+        (ended.end_reason, ended.ended_at_ms, first.heard.played_ms),
         (
             ritornel_domain::history::EndReason::Stopped,
             stopped_at,
@@ -1630,7 +1630,7 @@ fn frames_heard_while_the_listen_cannot_be_written_are_kept_with_its_start() {
     // Two seconds were heard, from when the track began.
     let [listen] = rig.staged().try_into().unwrap();
     assert_eq!(
-        (listen.started.started_at_ms, listen.heard.ms_played),
+        (listen.started.started_at_ms, listen.heard.played_ms),
         (T0, 2_000)
     );
     assert_eq!(listen.heard.ranges_json, "[[0,2000]]");
@@ -1651,7 +1651,7 @@ fn a_track_left_while_its_listen_cannot_be_written_keeps_what_it_played() {
     rig.wait(50);
     let [listen] = rig.staged().try_into().unwrap();
     assert_eq!(
-        (listen.started.started_at_ms, listen.heard.ms_played),
+        (listen.started.started_at_ms, listen.heard.played_ms),
         (T0, 1_000)
     );
     assert!(listen.ended.is_some());
@@ -1760,7 +1760,7 @@ fn an_output_that_goes_away_ends_the_listen_as_output_lost_and_play_continues_it
         (
             ended.end_reason,
             ended.end_position_ms,
-            lost.heard.ms_played
+            lost.heard.played_ms
         ),
         (
             ritornel_domain::history::EndReason::OutputLost,
@@ -1783,7 +1783,7 @@ fn an_output_that_goes_away_ends_the_listen_as_output_lost_and_play_continues_it
     rig.skip(Direction::Next);
     rig.deliver();
     let plays = rig.plays();
-    assert_eq!(plays[0].ms_played, Some(150_000));
+    assert_eq!(plays[0].played_ms, Some(150_000));
     assert_eq!(plays[0].listens.len(), 2);
 }
 
@@ -1809,7 +1809,7 @@ fn an_album_plays_gaplessly_and_each_track_is_a_listen_of_its_own_with_nothing_b
     let [first, second] = rig.staged().try_into().unwrap();
     let ended = first.ended.as_ref().unwrap();
     assert_eq!(
-        (ended.end_reason.as_str(), first.heard.ms_played),
+        (ended.end_reason.as_str(), first.heard.played_ms),
         ("finished", 240_000)
     );
     // The second began the instant the first ended.
@@ -1824,7 +1824,7 @@ fn an_album_plays_gaplessly_and_each_track_is_a_listen_of_its_own_with_nothing_b
     assert_eq!(
         staged
             .iter()
-            .map(|staged| staged.heard.ms_played)
+            .map(|staged| staged.heard.played_ms)
             .collect::<Vec<_>>(),
         [240_000, 300_000, 25_000, 200_000]
     );
@@ -1881,7 +1881,7 @@ fn seek_before_first_frame_is_taken_in_carries_its_listen_on() {
     assert_eq!(listen.started.start_position_ms, 0);
     assert_eq!(
         (
-            listen.heard.ms_played,
+            listen.heard.played_ms,
             listen.heard.ranges_json.as_str(),
             listen.heard.seek_count,
         ),
@@ -2077,9 +2077,9 @@ fn a_join_taken_late_saves_what_the_next_track_has_played_so_a_crash_loses_no_mo
     let [_, next] = rig.staged().try_into().unwrap();
     assert_eq!(next.ended.unwrap().end_reason.as_str(), "crash");
     assert!(
-        8_000 - next.heard.ms_played <= 5_000,
+        8_000 - next.heard.played_ms <= 5_000,
         "heard 8000 ms but crash preserved only {} ms",
-        next.heard.ms_played
+        next.heard.played_ms
     );
 }
 
@@ -2092,18 +2092,18 @@ fn pauses_and_seeks_after_a_join_checkpoint_what_was_heard() {
     rig.pass(2_000);
     rig.pause();
     let [_, next] = rig.staged().try_into().unwrap();
-    assert_eq!(next.heard.ms_played, 2_500);
+    assert_eq!(next.heard.played_ms, 2_500);
     rig.wait(60_000);
     rig.resume();
     rig.pass(2_000);
     rig.seek(100_000);
     let [_, next] = rig.staged().try_into().unwrap();
-    assert_eq!(next.heard.ms_played, 4_500);
+    assert_eq!(next.heard.played_ms, 4_500);
     assert_eq!(next.heard.seek_count, 1);
     rig.pass(4_900);
     rig.restart(0xb1);
     let [_, next] = rig.staged().try_into().unwrap();
-    assert!(9_400 - next.heard.ms_played <= 5_000);
+    assert!(9_400 - next.heard.played_ms <= 5_000);
 }
 
 #[test]
@@ -2122,9 +2122,9 @@ fn a_pause_and_resume_before_the_join_is_taken_lose_no_more_than_five_seconds_to
     rig.restart(0xb1);
     let [_, next] = rig.staged().try_into().unwrap();
     assert!(
-        5_100 - next.heard.ms_played <= 5_000,
+        5_100 - next.heard.played_ms <= 5_000,
         "heard 5100 ms around pause/resume but crash preserved only {} ms",
-        next.heard.ms_played
+        next.heard.played_ms
     );
 }
 
@@ -2195,7 +2195,7 @@ fn a_pause_closes_the_output_after_thirty_seconds_and_resume_carries_the_listen_
     assert_eq!(
         (
             ended.end_reason.as_str(),
-            listen.heard.ms_played,
+            listen.heard.played_ms,
             listen.heard.ranges_json.as_str(),
             listen.heard.seek_count,
             listen.heard.pause_count,
@@ -2241,7 +2241,7 @@ fn a_seek_while_the_output_is_closed_is_heard_from_there_as_the_same_listen() {
     assert_eq!(
         (
             listen.ended.unwrap().end_reason.as_str(),
-            listen.heard.ms_played,
+            listen.heard.played_ms,
             listen.heard.ranges_json.as_str(),
             listen.heard.seek_count,
         ),
@@ -2262,7 +2262,7 @@ fn leaving_a_track_whose_output_is_closed_ends_its_listen_then() {
             ended.end_reason.as_str(),
             ended.end_position_ms,
             ended.ended_at_ms,
-            listen.heard.ms_played
+            listen.heard.played_ms
         ),
         ("stopped", 60_000, T0 + 100_000, 60_000)
     );
@@ -2388,7 +2388,7 @@ fn an_output_gone_stale_just_before_a_resume_is_opened_afresh_once_and_plays_on(
     assert_eq!(
         (
             listen.ended.unwrap().end_reason.as_str(),
-            listen.heard.ms_played,
+            listen.heard.played_ms,
             listen.heard.pause_count
         ),
         ("finished", 240_000, 1)
@@ -2467,7 +2467,7 @@ fn a_shutdown_with_the_output_closed_ends_the_listen_where_it_was_moved_to() {
         (
             ended.end_reason.as_str(),
             ended.end_position_ms,
-            listen.heard.ms_played,
+            listen.heard.played_ms,
             listen.heard.seek_count
         ),
         ("shutdown", 100_000, 60_000, 1)
@@ -2541,7 +2541,7 @@ fn a_kept_master_let_go_while_the_output_was_closed_is_fetched_again_and_its_lis
     assert_eq!(
         (
             listen.ended.unwrap().end_reason.as_str(),
-            listen.heard.ms_played
+            listen.heard.played_ms
         ),
         ("finished", 240_000)
     );
@@ -2579,7 +2579,7 @@ fn a_seek_while_a_master_let_go_is_fetched_again_moves_the_listen_it_carries_on(
     assert_eq!(
         (
             listen.ended.unwrap().end_reason.as_str(),
-            listen.heard.ms_played,
+            listen.heard.played_ms,
             listen.heard.ranges_json.as_str(),
             listen.heard.seek_count,
         ),
@@ -3278,7 +3278,7 @@ fn an_edit_after_a_join_has_happened_keeps_the_join_and_the_next_listen_starts_a
         first.ended.as_ref().unwrap().end_reason.as_str(),
         "finished"
     );
-    assert_eq!(first.heard.ms_played, 240_000);
+    assert_eq!(first.heard.played_ms, 240_000);
     assert_eq!(second.started.start_position_ms, 0);
     assert_eq!(second.started.started_at_ms, T0 + 240_000);
     assert_eq!(second.ended, None);
@@ -3521,7 +3521,7 @@ impl Rig {
                 _ => 0,
             })
             .sum();
-        let kept: i64 = staged.iter().map(|listen| listen.heard.ms_played).sum();
+        let kept: i64 = staged.iter().map(|listen| listen.heard.played_ms).sum();
         assert_eq!(kept, heard, "frames heard and kept differ");
         let mono = |at: &u64| i64::try_from(at / 1_000_000).unwrap();
         let mut before = i64::MIN;
@@ -3665,7 +3665,7 @@ fn a_song_taken_out_of_up_next_in_the_last_half_second_is_never_heard() {
     let [first, third] = rig.staged().try_into().unwrap();
     let ended = first.ended.as_ref().unwrap();
     assert_eq!(
-        (ended.end_reason.as_str(), first.heard.ms_played),
+        (ended.end_reason.as_str(), first.heard.played_ms),
         ("finished", 240_000)
     );
     assert_eq!(ended.ended_at_ms, T0 + 240_000);
@@ -4132,7 +4132,7 @@ fn a_track_whose_master_is_elsewhere_buffers_and_plays_once_it_is_fetched() {
     let [listen, second] = rig.staged().try_into().unwrap();
     assert_eq!(listen.started.start_reason.as_str(), "user_pick");
     assert_eq!(listen.ended.unwrap().end_reason.as_str(), "finished");
-    assert_eq!(listen.heard.ms_played, 240_000);
+    assert_eq!(listen.heard.played_ms, 240_000);
     assert_eq!(second.started.start_reason.as_str(), "auto_advance");
     assert_eq!(
         rig.began
@@ -5053,9 +5053,9 @@ fn listen_whose_id_another_player_holds_is_quarantined() {
     let listen_id = staged.started.listen_id;
     // Another server's player reported a listen under the same ID first.
     let mut elsewhere = crate::outbox::record(&staged, None, None).unwrap();
-    elsewhere.played_on_server = id(0xab);
+    elsewhere.played_on_server_id = id(0xab).into();
     rig.library
-        .register_server(elsewhere.played_on_server, "Room", None)
+        .register_server(elsewhere.played_on_server_id.into(), "Room", None)
         .unwrap();
     let taken = History::new(&rig.library)
         .ingest_listen(&elsewhere, rig.stamps(), None)
@@ -5328,7 +5328,7 @@ fn a_seek_past_what_has_arrived_buffers_and_carries_the_listen_on_from_there() {
     assert_eq!(rig.began.len(), before + 1);
     rig.pause();
     let [listen] = rig.staged().try_into().unwrap();
-    assert_eq!(listen.heard.ms_played, 16_000);
+    assert_eq!(listen.heard.played_ms, 16_000);
     assert_eq!(listen.heard.seek_count, 3);
     assert_eq!(listen.ended, None);
     assert_eq!(rig.queue()[0].2, None);
@@ -5350,7 +5350,7 @@ fn a_paused_seek_past_what_has_arrived_waits_for_it_once_played() {
     rig.hand_back_arriving(wanted, 240_000);
     rig.pass(5_000);
     let [listen] = rig.staged().try_into().unwrap();
-    assert_eq!(listen.heard.ms_played, 10_000);
+    assert_eq!(listen.heard.played_ms, 10_000);
     assert_eq!(listen.heard.pause_count, 1);
     assert_eq!(listen.ended, None);
 }
@@ -5374,7 +5374,7 @@ fn a_track_that_outruns_its_arrival_buffers_where_it_is_and_goes_on_by_itself() 
     assert_eq!((state.status, state.position_ms), (Status::Playing, 70_000));
     rig.pause();
     let [listen] = rig.staged().try_into().unwrap();
-    assert_eq!(listen.heard.ms_played, 70_000);
+    assert_eq!(listen.heard.played_ms, 70_000);
     assert_eq!(rig.began.len(), 1);
 }
 
@@ -5413,7 +5413,7 @@ fn a_hub_lost_as_a_track_waits_for_more_pauses_it_there_and_blames_nothing() {
     assert_eq!((state.status, state.position_ms), (Status::Playing, 70_000));
     rig.pause();
     let [listen] = rig.staged().try_into().unwrap();
-    assert_eq!(listen.heard.ms_played, 70_000);
+    assert_eq!(listen.heard.played_ms, 70_000);
     assert_eq!(listen.ended, None);
 }
 
@@ -6459,7 +6459,7 @@ fn local_capture_carries_output_context_to_history() {
     assert_eq!(staged.len(), 3);
     assert_eq!(staged[1].started.continues, None);
     for (listen, expected_name) in staged.iter().zip(expected_names) {
-        assert_eq!(listen.started.device_kind, None);
+        assert_eq!(listen.started.hardware_kind, None);
         assert_eq!(listen.started.via, None);
         assert_eq!(listen.started.platform, Some(crate::current_platform()));
         assert_eq!(listen.started.output_name.as_deref(), Some(expected_name));
@@ -6470,7 +6470,7 @@ fn local_capture_carries_output_context_to_history() {
     assert_eq!(listed.len(), 3);
     for (item, expected_name) in listed.iter().zip(expected_names) {
         let record = item.record.as_ref().unwrap();
-        assert_eq!(record.device_kind, None);
+        assert_eq!(record.hardware_kind, None);
         assert_eq!(record.via, None);
         assert_eq!(record.platform, Some(crate::current_platform()));
         assert_eq!(record.output_name.as_deref(), Some(expected_name));
@@ -6491,7 +6491,7 @@ fn local_capture_carries_output_context_to_history() {
                 Ok(serde_json::from_str(&json)?)
             })
             .unwrap();
-        assert_eq!(saved.device_kind, None);
+        assert_eq!(saved.hardware_kind, None);
         assert_eq!(saved.via, None);
         assert_eq!(saved.platform, Some(crate::current_platform()));
         assert_eq!(saved.output_name.as_deref(), Some(expected_name));
@@ -6565,7 +6565,7 @@ fn all_capture_routes_reach_history_observations() {
                 Ok(serde_json::from_str(&json)?)
             })
             .unwrap();
-        assert_eq!(raw["deviceKind"], "headphones");
+        assert_eq!(raw["hardwareKind"], "headphones");
         assert_eq!(raw["via"], via_word);
         assert_eq!(raw["outputName"], "Studio Phones");
     }
@@ -6592,7 +6592,7 @@ fn close_crashed_keeps_cleared_listener_null() {
         .server
         .read(|db| {
             Ok(db.query_row(
-                "SELECT listener_uuid, position_ms, resume_listen_uuid
+                "SELECT listener_uuid, position_ms, resume_observation_uuid
                  FROM playback_session WHERE player_uuid = ?1",
                 [rig.identity.server_id.as_bytes()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

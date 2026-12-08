@@ -8426,7 +8426,7 @@
               ]
             },
             "kind": {
-              "description": "Observation kind (`listen`, `import`, `device_log`, `correction`).",
+              "description": "Observation kind (`listen`, `import`, `stream_import`, `device_log`, `device_counter`, `adjustment`).",
               "type": "string"
             },
             "payload": {
@@ -8917,7 +8917,7 @@
           ],
           "type": "object"
         },
-        "JobCancelled": {
+        "JobCanceled": {
           "description": "The result of `jobs.cancel`: the receipt, and the job as it then is. Cancel is a request: a running job stops after the step in flight.",
           "properties": {
             "catalogRevision": {
@@ -9079,7 +9079,7 @@
               "type": "string"
             },
             {
-              "const": "cancelling",
+              "const": "canceling",
               "description": "Asked to stop, and stopping after the item in flight.",
               "type": "string"
             },
@@ -9094,7 +9094,7 @@
               "type": "string"
             },
             {
-              "const": "cancelled",
+              "const": "canceled",
               "description": "It ended because it was asked to.",
               "type": "string"
             }
@@ -9281,7 +9281,7 @@
             },
             "state": {
               "$ref": "#/$defs/fromServer/$defs/JobState",
-              "description": "`succeeded`, `failed` or `cancelled`."
+              "description": "`succeeded`, `failed` or `canceled`."
             }
           },
           "required": [
@@ -15666,7 +15666,7 @@
               "type": "string"
             },
             {
-              "const": "not_authorised",
+              "const": "not_authorized",
               "description": "The device session rejected the write authority.",
               "type": "string"
             },
@@ -16196,7 +16196,7 @@
               "type": "string"
             },
             {
-              "const": "not_authorised",
+              "const": "not_authorized",
               "description": "The device session rejected the write authority.",
               "type": "string"
             },
@@ -24761,7 +24761,7 @@
       "requiresCapability": null,
       "requiresHub": false,
       "result": {
-        "$ref": "#/$defs/fromServer/$defs/JobCancelled"
+        "$ref": "#/$defs/fromServer/$defs/JobCanceled"
       },
       "since": 18
     },

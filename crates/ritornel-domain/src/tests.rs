@@ -4080,7 +4080,7 @@ fn a_song_an_undo_parts_again_takes_back_the_recording_it_had() {
         field: "mb_release_group",
         ordinal: 0,
         value: Some("00000000-0000-4000-8000-0000000000b1".to_owned()),
-        origin: crate::values::Origin::Catalogue,
+        origin: crate::values::Origin::Catalog,
     }];
     let tagged = world.item(second).facts.clone();
     crate::values::apply(&mut world.library, &values);
@@ -4172,7 +4172,7 @@ fn a_release_an_answer_gives_another_group_joins_it_though_both_carry_input() {
                 field: "mb_release_group",
                 ordinal: 0,
                 value: Some(group.to_owned()),
-                origin: crate::values::Origin::Catalogue,
+                origin: crate::values::Origin::Catalog,
             }],
         );
     }
@@ -4264,7 +4264,7 @@ fn a_join_an_answer_gave_holds_two_edited_releases_and_a_later_retag_does_not() 
                     field: "disc_number",
                     ordinal: 0,
                     value: Some("1".to_owned()),
-                    origin: crate::values::Origin::Catalogue,
+                    origin: crate::values::Origin::Catalog,
                 }],
             );
         }
@@ -4284,7 +4284,7 @@ fn a_join_an_answer_gave_holds_two_edited_releases_and_a_later_retag_does_not() 
                         field: "disc_number",
                         ordinal: 0,
                         value: Some("2".to_owned()),
-                        origin: crate::values::Origin::Catalogue,
+                        origin: crate::values::Origin::Catalog,
                     },
                 ],
             );

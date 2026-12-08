@@ -1847,7 +1847,7 @@ async fn a_sync_cancelled_before_it_begins_lets_its_device_go() {
                 .await
                 .unwrap();
             let (state, _) = rig.ended(started.job.job_id.into()).await;
-            assert!(matches!(state, JobState::Cancelled | JobState::Succeeded));
+            assert!(matches!(state, JobState::Canceled | JobState::Succeeded));
             let found = rig.ready(device).await;
             if found.device.setup == DeviceSetup::Ready {
                 break;
@@ -1961,7 +1961,7 @@ async fn a_run_that_is_stopped_leaves_nothing_half_written_and_holds_its_device_
         go.store(true, Ordering::SeqCst);
         assert_eq!(
             rig.ended(started.job.job_id.into()).await.0,
-            JobState::Cancelled
+            JobState::Canceled
         );
         let found = rig.ready(device).await;
         assert_eq!(found.run.unwrap().outcome, Some(DeviceOutcome::Stopped));
@@ -2178,7 +2178,7 @@ async fn a_run_stopped_between_two_files_leaves_nothing_of_its_window_in_doubt()
         go.store(true, Ordering::SeqCst);
         assert_eq!(
             rig.ended(started.job.job_id.into()).await.0,
-            JobState::Cancelled
+            JobState::Canceled
         );
         let rows = rig.rows(device, Of::Run(started.sync_run_id.into())).await;
         // As the run wrote it down, and not as the read after it settled it.
@@ -5725,7 +5725,7 @@ async fn artist_group_rows_prefer_portraits_and_fall_back_to_album_art() {
             db.execute(
                 "INSERT INTO source
                    (role, kind, public_uuid, server_id, name, created_at_ms, rev)
-                 VALUES ('pictures', 'pictures', X'11111111111111111111111111111111',
+                 VALUES ('images', 'images', X'11111111111111111111111111111111',
                          (SELECT min(id) FROM server), 'artists', 1, 1)",
                 [],
             )
@@ -6564,7 +6564,7 @@ mod persistent {
     impl Session {
         fn check(&self, authority: &Authority) -> Result<()> {
             if self.inventory != Some(authority.inventory) {
-                return Err(DeviceError::NotAuthorised);
+                return Err(DeviceError::NotAuthorized);
             }
             Ok(())
         }
@@ -7313,7 +7313,7 @@ mod zune_mtp {
     impl Session {
         fn check(&self, authority: &Authority) -> Result<()> {
             if self.inventory != Some(authority.inventory) {
-                return Err(DeviceError::NotAuthorised);
+                return Err(DeviceError::NotAuthorized);
             }
             Ok(())
         }
@@ -8133,7 +8133,8 @@ async fn zune_mtp_crash_during_replace_preserves_carried_counters_on_recovery() 
         rig.stop().await;
 
         // Recover on clean restart: the replacement settled by content MUST carry (5, 8)
-        // from sync_action.carry_play_count/carry_rating so total plays remain 5 (not 10).
+        // from sync_action.carry_play_count/carry_raw_device_rating so total plays remain 5 (not
+        // 10).
         rig.begin_with(make_run(), None).await;
         let recovered = rig.ready(device.into()).await;
         assert_eq!(recovered.run.unwrap().outcome, Some(DeviceOutcome::CutOff));

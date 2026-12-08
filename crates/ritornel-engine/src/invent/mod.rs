@@ -1192,7 +1192,7 @@ impl<'a> Statements<'a> {
             )?,
             source_item: connection.prepare(
                 "INSERT INTO source_item
-                   (id, public_uuid, source_instance_id, item_kind, provider_key,
+                   (id, public_uuid, source_id, item_kind, provider_key,
                     current_revision_id, current_recording_id, size_bytes,
                     mtime_ms, first_seen_at_ms, rev)
                  VALUES (?1, ?2, ?3, 'file', ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
@@ -1648,7 +1648,7 @@ impl Churn {
             let connection = write.connection();
             connection.execute(
                 "INSERT INTO source_item
-                   (id, public_uuid, source_instance_id, item_kind, provider_key,
+                   (id, public_uuid, source_id, item_kind, provider_key,
                     current_revision_id, first_seen_at_ms, rev)
                  VALUES (?1, ?2, ?3, 'file', ?4, NULL, ?5, ?6)",
                 (item, item_id, rows.instance, &path, now_ms, write.rev()),

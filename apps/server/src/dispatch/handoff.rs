@@ -366,16 +366,17 @@ impl Core {
 
     fn forget_pending(&self, pending: PendingMove) -> Result<(), RpcError> {
         self.move_store(|s| forget_move(s, pending))?;
-        self.moves.forget_seen(pending.attempt);
+        self.moves.forget_seen(pending.handoff_id.into());
         Ok(())
     }
 
     fn unaccepted_age_ms(&self, pending: &PendingMove) -> i64 {
         let mut seen = lock(&self.moves.seen);
-        let (first_seen, initial_age_ms) = *seen.entry(pending.attempt).or_insert_with(|| {
-            let prior_age = self.started_at_ms.saturating_sub(pending.created_at_ms);
-            (self.started_at, prior_age.max(0))
-        });
+        let (first_seen, initial_age_ms) =
+            *seen.entry(pending.handoff_id.into()).or_insert_with(|| {
+                let prior_age = self.started_at_ms.saturating_sub(pending.created_at_ms);
+                (self.started_at, prior_age.max(0))
+            });
         let elapsed_ms = i64::try_from(first_seen.elapsed().as_millis()).unwrap_or(i64::MAX);
         initial_age_ms.saturating_add(elapsed_ms)
     }
@@ -473,11 +474,11 @@ impl Core {
         let attempt = ritornel_engine::new_id(now, &*self.entropy).map_err(refused)?;
         let pending = PendingMove {
             movement: m,
-            attempt,
+            handoff_id: attempt.into(),
             created_at_ms: now,
         };
         self.move_store(|s| expect_load(s, pending))?;
-        self.moves.note_created(pending.attempt);
+        self.moves.note_created(attempt);
         let load_wait = match remaining(deadline) {
             Ok(wait) => wait,
             Err(err) => {
@@ -539,7 +540,7 @@ impl Core {
         let m = journal.movement;
         let check = LinkHandoffParams::Load {
             movement: m,
-            handoff_id: journal.attempt.into(),
+            handoff_id: journal.handoff_id,
             snapshot: None,
         };
         match self.handoff_step(m.to.into(), check, within)? {

@@ -541,7 +541,7 @@ impl Core {
         };
         let question = catalogue.disc(first);
         let asked = Asked {
-            catalogue: catalogue.name(),
+            catalog: catalogue.name(),
             kind: question.kind,
             includes: question.includes,
         };

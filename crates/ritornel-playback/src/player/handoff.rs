@@ -169,7 +169,7 @@ impl Player {
                         ContextKind::Query => Kind::Query,
                         ContextKind::Agent => Kind::Agent,
                     },
-                    e.context_ref,
+                    e.context_uuid,
                 ),
             })
             .collect();
@@ -259,7 +259,7 @@ impl Player {
                     appearance: e.track_id.into(),
                     position: nth * GAP,
                     shuffle_position: e.shuffle_position,
-                    context_ref: e.context.reference(),
+                    context_uuid: e.context.reference(),
                     context_kind: match e.context.kind() {
                         Kind::Manual => ContextKind::Manual,
                         Kind::Album => ContextKind::Album,

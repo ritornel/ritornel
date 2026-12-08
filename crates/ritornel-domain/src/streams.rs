@@ -332,7 +332,7 @@ pub fn events(streams: &[Stream]) -> Vec<Event> {
     }
     let mut events: Vec<(&[u8], Event)> = by
         .into_iter()
-        .filter_map(|((end_ms, ms_played, _), mut members)| {
+        .filter_map(|((end_ms, played_ms, _), mut members)| {
             members.sort_by(|(_, a), (_, b)| {
                 repeat_order(&a.record)
                     .cmp(&repeat_order(&b.record))
@@ -343,7 +343,7 @@ pub fn events(streams: &[Stream]) -> Vec<Event> {
                 first,
                 Event {
                     streams: members.iter().map(|(at, _)| *at).collect(),
-                    start_ms: end_ms.saturating_sub(ms_played),
+                    start_ms: end_ms.saturating_sub(played_ms),
                     end_ms,
                 },
             ))
@@ -782,7 +782,7 @@ pub fn moved_on(reason_end: Option<&str>) -> bool {
 /// Judges a stream that has no scrobble: whether it counts, and what
 /// became of it. `length` is its track's length from [`lengths`].
 pub fn judge_alone(
-    ms_played: i64,
+    played_ms: i64,
     length: Option<i64>,
     reason_end: Option<&str>,
 ) -> (bool, Outcome) {
@@ -791,14 +791,14 @@ pub fn judge_alone(
     } else {
         Outcome::Partial
     };
-    if ms_played >= ENOUGH_MS {
+    if played_ms >= ENOUGH_MS {
         return (true, Outcome::Listened);
     }
-    if ms_played <= NEVER_COUNTS_MS {
+    if played_ms <= NEVER_COUNTS_MS {
         return (false, not_counted);
     }
     match length {
-        Some(length) if i128::from(ms_played) * 2 >= i128::from(length) => {
+        Some(length) if i128::from(played_ms) * 2 >= i128::from(length) => {
             (true, Outcome::Listened)
         }
         Some(_) => (false, not_counted),
@@ -832,17 +832,17 @@ mod tests {
     /// seconds after an arbitrary evening and played `played_s` seconds.
     fn stream(title: &str, end_s: i64, played_s: i64) -> Stream {
         let ended_at = 1_552_680_000_000 + end_s * 1000;
-        let ms_played = played_s * 1000;
+        let played_ms = played_s * 1000;
         let track_uri = format!(
             "spotify:track:{:0>22}",
             title.len() * 7 + title.chars().count()
         );
         let track_uri = format!("{track_uri}{}", title.replace(' ', ""));
         Stream {
-            key: format!("sp1:{ended_at}:{ms_played}:{track_uri}:0").into_bytes(),
+            key: format!("sp1:{ended_at}:{played_ms}:{track_uri}:0").into_bytes(),
             record: SpotifyStream {
                 ended_at_ms: ended_at,
-                played_ms: ms_played,
+                played_ms,
                 track_uri,
                 title: title.to_owned(),
                 artist: "Calla Brandt".to_owned(),

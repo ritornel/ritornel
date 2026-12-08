@@ -3243,7 +3243,7 @@ mod tests {
         drop(service);
         let replay = call(&core, &session, "transcode.run", Some(params.clone())).unwrap();
         assert_eq!(&replay["job"]["jobId"], id);
-        assert_eq!(replay["job"]["state"], "cancelled");
+        assert_eq!(replay["job"]["state"], "canceled");
         params["profile"] = json!("missing");
         assert_eq!(
             call(&core, &session, "transcode.run", Some(params))
@@ -4098,7 +4098,7 @@ mod tests {
             .with_stores(|stores| {
                 stores
                     .server
-                    .finish_job(queued.id, ritornel_engine::JobState::Cancelled, None)
+                    .finish_job(queued.id, ritornel_engine::JobState::Canceled, None)
                     .unwrap()
             })
             .unwrap();
@@ -4109,7 +4109,7 @@ mod tests {
 
         core.publish_job(&ended);
         core.publish_job(&queued);
-        assert_eq!(sent(&subscribed), json!("cancelled"));
+        assert_eq!(sent(&subscribed), json!("canceled"));
         core.publish_job(&queued);
         subscribed.reply(marker());
         assert_eq!(now(subscribed.next()), Some(marker()));

@@ -112,7 +112,7 @@ pub(crate) fn paths_of(
 ) -> Result<HashMap<i64, (Id, String, String)>, Error> {
     let mut stmt = connection.prepare_cached(
         "SELECT si.public_uuid, src.name, si.provider_key
-         FROM source_item si JOIN source src ON src.id = si.source_instance_id
+         FROM source_item si JOIN source src ON src.id = si.source_id
          WHERE si.id = ?1",
     )?;
     let mut out = HashMap::new();
@@ -268,7 +268,7 @@ fn current_replies(connection: &Connection) -> Result<(ReplyMap, ReplyMetaMap), 
          FROM lookup_response
          WHERE id IN (
            SELECT max(id) FROM lookup_response
-           WHERE catalogue = 'musicbrainz' AND request_kind = 'disc'
+           WHERE catalog = 'musicbrainz' AND request_kind = 'disc'
            GROUP BY request_key
          )",
         |r| {
@@ -309,14 +309,14 @@ fn load_evidence_snapshot(connection: &Connection) -> Result<EvidenceSnapshot, E
     let mut folders: BTreeMap<i64, BTreeMap<String, Vec<AudioFile>>> = BTreeMap::new();
     for (item, pid, source, path, rev_id, present, duration, rate, channels, lossless) in rows(
         connection,
-        "SELECT si.id, si.public_uuid, si.source_instance_id, si.provider_key,
+        "SELECT si.id, si.public_uuid, si.source_id, si.provider_key,
                             si.current_revision_id, si.missing_since_ms IS NULL,
                             aa.duration_ms, aa.sample_rate_hz, aa.channel_layout, aa.lossless
                      FROM source_item si
                      LEFT JOIN source_item_revision sr ON sr.id = si.current_revision_id
                      LEFT JOIN audio_asset aa ON aa.id = sr.audio_asset_id
                      WHERE si.item_kind = 'file' AND si.retired_at_ms IS NULL
-                     ORDER BY si.source_instance_id, si.provider_key",
+                     ORDER BY si.source_id, si.provider_key",
         |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -408,10 +408,10 @@ fn load_evidence_snapshot(connection: &Connection) -> Result<EvidenceSnapshot, E
     let mut sidecars: BTreeMap<i64, BTreeMap<String, Vec<Sidecar>>> = BTreeMap::new();
     for (source, path, rev_id, bytes) in rows(
         connection,
-        "SELECT s.source_instance_id, s.rel_path, s.id, zstd_decompress(s.content_zstd)
+        "SELECT s.source_id, s.rel_path, s.id, zstd_decompress(s.content_zstd)
                  FROM sidecar s
                  WHERE s.current = 1 AND s.missing_since_ms IS NULL
-                 ORDER BY s.source_instance_id, s.rel_path",
+                 ORDER BY s.source_id, s.rel_path",
         |r| {
             Ok((
                 r.get::<_, i64>(0)?,

@@ -340,7 +340,7 @@ fn a_scan_that_stops_before_the_layouts_leaves_them_due_for_the_next_scan() {
     assert!(matches!(cut_off, Err(Error::FailPoint)), "{cut_off:?}");
     let job = rig.server.jobs(1).unwrap().remove(0);
     rig.server
-        .finish_job(job.id, JobState::Cancelled, None)
+        .finish_job(job.id, JobState::Canceled, None)
         .unwrap();
     // Layouts are derived in RAM directly from the recorded sidecar.
     assert_eq!(
@@ -447,11 +447,11 @@ fn a_kept_sidecar_revision_is_not_replaced_by_its_id_or_its_bytes() {
     for sql in [
         "INSERT OR REPLACE INTO sidecar SELECT * FROM sidecar WHERE current = 0",
         "INSERT OR REPLACE INTO sidecar
-           SELECT id + 100, source_instance_id, rel_path, current, content_hash,
+           SELECT id + 100, source_id, rel_path, current, content_hash,
                   x'00', observed_at_ms, content_rev, size_bytes, mtime_ms, missing_since_ms,
                   first_seen_at_ms, rev FROM sidecar WHERE current = 0",
         "INSERT OR REPLACE INTO sidecar
-           SELECT id + 100, source_instance_id, rel_path, 1, randomblob(32),
+           SELECT id + 100, source_id, rel_path, 1, randomblob(32),
                   x'00', observed_at_ms, content_rev, size_bytes, mtime_ms, missing_since_ms,
                   first_seen_at_ms, rev FROM sidecar WHERE current = 0",
     ] {
@@ -471,7 +471,7 @@ fn a_kept_sidecar_revision_is_not_replaced_by_its_id_or_its_bytes() {
 }
 
 const ASKED: crate::Asked<'static> = crate::Asked {
-    catalogue: "musicbrainz",
+    catalog: "musicbrainz",
     kind: "disc",
     includes: "artist-credits+release-groups+recordings",
 };

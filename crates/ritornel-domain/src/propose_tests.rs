@@ -541,7 +541,7 @@ fn a_disc_answered_as_another_album_is_not_joined_to_this_one() {
                 field: "mb_release_group",
                 ordinal: 0,
                 value: Some("00000000-0000-4000-8000-0000000000b9".to_owned()),
-                origin: Origin::Catalogue,
+                origin: Origin::Catalog,
             }],
         );
     }
@@ -610,7 +610,7 @@ fn the_preview_counts_the_songs_two_editions_would_hold_as_one() {
             field: "mb_release_group",
             ordinal: 0,
             value: Some(GROUP.to_owned()),
-            origin: Origin::Catalogue,
+            origin: Origin::Catalog,
         })
         .collect();
     let shown = preview(&library, &values, &[], &crate::Policy::current());
@@ -625,7 +625,7 @@ fn the_preview_counts_the_songs_two_editions_would_hold_as_one() {
             field: "mb_release_group",
             ordinal: 0,
             value: None,
-            origin: Origin::Catalogue,
+            origin: Origin::Catalog,
         })
         .collect();
     let parted = preview(&joined, &undone, &[], &crate::Policy::current());

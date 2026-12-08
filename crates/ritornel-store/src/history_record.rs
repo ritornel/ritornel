@@ -7,14 +7,17 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use ritornel_contract::{HardwareKind, Id, Platform, PlayedVia};
+use ritornel_contract::{
+    ArtistId, AudioAssetId, BootId, HardwareKind, Id, ListenerId, ObservationId, Platform,
+    PlayedVia, PlayerId, RecordingId, ReleaseId, ServerId, SessionId, SourceItemId, TrackId,
+};
 
 use crate::{Error, cold};
 
 /// Deterministic 16-byte `history_observation.public_uuid` of an imported or
 /// device observation, derived from its immutable `(endpoint_uuid,
 /// external_key)` identity. An observation Ritornel mints itself, a capture
-/// or a correction, keeps its own UUID, its `external_key`, as its
+/// or an adjustment, keeps its own UUID, its `external_key`, as its
 /// `public_uuid` instead.
 pub fn observation_uuid(endpoint_uuid: [u8; 16], external_key: &[u8]) -> [u8; 16] {
     let mut hash = Sha256::new();
@@ -151,21 +154,17 @@ capture_words! {
 }
 
 /// The `record_version` of every observation record but a capture's, whose
-/// row keeps its record's own version, [`ListenRecord::v`].
+/// row keeps its record's own version, [`ListenRecord::record_version`].
 pub const RECORD_VERSION: i64 = 1;
 
-/// What a correction's record says: why an exclusion was made, if it says.
-/// It reads what [`AdjustmentRecord`] writes.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct CorrectionRecord {
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-/// A correction's record as it is written, by its `verb`. What it does not
+/// An adjustment's record as it is written, by its `type`. What it does not
 /// say is left out rather than written as `null`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "verb", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum AdjustmentRecord {
     /// Sets an observation aside.
     Exclude {
@@ -176,30 +175,30 @@ pub enum AdjustmentRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
-    /// Undoes another correction.
+    /// Undoes another adjustment.
     Revoke {
-        /// The correction undone, by its ID.
-        target: Id,
+        /// The adjustment undone.
+        target_observation_id: ObservationId,
         /// See `Exclude::note`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
-    /// Says which recording, or which appearance of it, plays were of.
+    /// Says which recording, or which track of it, plays were of.
     SetRecording {
         /// The recording, or none to unbind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        recording: Option<Id>,
-        /// The appearance, where one is named.
+        recording_id: Option<RecordingId>,
+        /// The track, where one is named.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        appearance: Option<Id>,
+        track_id: Option<TrackId>,
         /// See `Exclude::note`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
 }
 
-/// What a history service said of one play, as the `record` of an `import`
-/// observation. The reply it came in is kept apart, in
+/// What a history service said of one play, as the `record` of a
+/// `scrobble_import` observation. The reply it came in is kept apart, in
 /// `history_observation_raw`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -213,16 +212,17 @@ pub struct ScrobbleRecord {
     pub album: Option<String>,
     /// The title, as the service spells it.
     pub title: String,
-    /// The identifiers the service attached, which support a match and never
-    /// make one alone.
+    /// The MusicBrainz IDs the service attached, kept as it sent them:
+    /// Last.fm's own claim, never checked, which supports a match and never
+    /// makes one alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artist_mbid: Option<String>,
-    /// See `artist_mbid`.
+    pub mb_artist_id: Option<String>,
+    /// See `mb_artist_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub album_mbid: Option<String>,
-    /// See `artist_mbid`.
+    pub mb_release_id: Option<String>,
+    /// See `mb_artist_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub track_mbid: Option<String>,
+    pub mb_recording_id: Option<String>,
 }
 
 /// The version of a listen record's shape. A hub reads a word it does not
@@ -233,65 +233,134 @@ pub struct ScrobbleRecord {
 /// the words of each version.
 pub const LISTEN_RECORD_VERSION: u32 = 1;
 
+/// What a listen was queued from, as the entity its context kind names:
+///
+/// | `contextKind` | entity  | `contextId` prefix |
+/// |---------------|---------|--------------------|
+/// | `album`       | release | `release_`         |
+/// | `artist`      | artist  | `artist_`          |
+///
+/// `manual`, `playlist`, `query` and `agent` name nothing, so a listen of
+/// one carries no `contextId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContextId {
+    /// The release an `album` context plays.
+    Release(ReleaseId),
+    /// The artist an `artist` context plays.
+    Artist(ArtistId),
+}
+
+impl ContextId {
+    /// What a context of `kind` names by `id`, or `None` when that kind
+    /// names nothing.
+    #[must_use]
+    pub fn named(kind: &str, id: Id) -> Option<Self> {
+        match kind {
+            "album" => Some(Self::Release(id.into())),
+            "artist" => Some(Self::Artist(id.into())),
+            _ => None,
+        }
+    }
+
+    /// The context kind that names this entity.
+    #[must_use]
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::Release(_) => "album",
+            Self::Artist(_) => "artist",
+        }
+    }
+
+    /// The entity's ID, as it is stored.
+    #[must_use]
+    pub fn id(self) -> Id {
+        match self {
+            Self::Release(id) => id.into(),
+            Self::Artist(id) => id.into(),
+        }
+    }
+}
+
+impl Serialize for ContextId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Release(id) => id.serialize(serializer),
+            Self::Artist(id) => id.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if let Ok(id) = text.parse() {
+            return Ok(Self::Release(id));
+        }
+        text.parse()
+            .map(Self::Artist)
+            .map_err(|_| serde::de::Error::custom("a context ID names a release or an artist"))
+    }
+}
+
 /// One finished listen, as the playing server sends it to the hub: every
-/// field `observation_outbox` holds, with public IDs. It is stored verbatim as
-/// the observation's payload. See "Recording a listen" in
+/// field `observation_outbox` holds, with prefixed IDs. It is stored verbatim
+/// as the capture's record. See "Recording a listen" in
 /// docs/internals/playback.md.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListenRecord {
     /// [`LISTEN_RECORD_VERSION`].
-    pub v: u32,
-    /// The listen's ID, a UUIDv7: its source key at the playing server's
-    /// endpoint.
-    pub listen_id: Id,
+    pub record_version: u32,
+    /// The capture's own ID, minted by the playing server as a UUIDv7: its
+    /// external key at that server's endpoint.
+    pub observation_id: ObservationId,
     /// The listener set on the player.
-    pub listener: Id,
+    pub listener_id: ListenerId,
     /// The client session that queued the track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor_session: Option<Id>,
+    pub actor_session_id: Option<SessionId>,
     /// The server whose player made the sound.
-    pub played_on_server: Id,
+    pub played_on_server_id: ServerId,
     /// The player that made it, where it is not that server's own, whose ID
     /// is the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub player: Option<Id>,
-    /// The track appearance that was queued: a hint for display.
-    pub appearance: Id,
-    /// The asset that played.
-    pub asset: Id,
+    pub player_id: Option<PlayerId>,
+    /// The track that was queued: a hint for display.
+    pub track_id: TrackId,
+    /// The audio asset that played.
+    pub audio_asset_id: AudioAssetId,
     /// The kind of copy that played.
     pub copy_kind: String,
     /// The hardware the sound came out of, where the player says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_kind: Option<CaptureHardwareKind>,
+    pub hardware_kind: Option<CaptureHardwareKind>,
     /// How that hardware played it, where the player says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<CapturePlayedVia>,
     /// The source item of the master behind the copy.
-    pub source_item: Id,
+    pub source_item_id: SourceItemId,
     /// Which of its revisions was heard.
-    pub source_revision: i64,
+    pub source_revision_number: i64,
     /// The playing server's wall clock at the first frame heard.
     pub started_at_ms: i64,
     /// The playing server's zone then, by its IANA name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zone: Option<String>,
+    pub zone_name: Option<String>,
     /// The playing server's monotonic clock then.
     pub started_mono_ms: i64,
     /// The playing server's boot then.
-    pub boot: Id,
+    pub boot_id: BootId,
     /// Why it began.
     pub start_reason: String,
-    /// The previous listen after a restart or a move between players.
+    /// The previous capture after a restart or a move between players.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continues: Option<Id>,
+    pub continues_observation_id: Option<ObservationId>,
     /// Where in the track it began.
     pub start_position_ms: i64,
     /// The track's length.
     pub track_duration_ms: i64,
     /// Audio actually rendered.
-    pub ms_played: i64,
+    pub played_ms: i64,
     /// The ranges of the track that were heard, merged.
     pub heard_ranges: Vec<[i64; 2]>,
     /// Whether neighbouring ranges were joined to keep them under the cap.
@@ -318,9 +387,10 @@ pub struct ListenRecord {
     pub handoff_mono_ms: Option<i64>,
     /// Why the track was queued.
     pub context_kind: String,
-    /// What it was queued from.
+    /// What it was queued from, of the entity [`ContextId`] says
+    /// `context_kind` names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_ref: Option<Id>,
+    pub context_id: Option<ContextId>,
     /// Whether it was played in a shuffled order.
     pub shuffle: bool,
     /// The output it played through, as the player names it, where it says.
@@ -335,27 +405,36 @@ pub struct ListenRecord {
 impl ListenRecord {
     /// The player that made the sound.
     pub fn played_by(&self) -> Id {
-        self.player.unwrap_or(self.played_on_server)
+        self.player_id
+            .map_or_else(|| self.played_on_server_id.into(), Id::from)
+    }
+
+    /// Whether its `context_id`, if any, is of the entity its
+    /// `context_kind` names, as [`ContextId`] lists them. A record that is
+    /// not is malformed, whoever sends it.
+    pub fn context_is_named(&self) -> bool {
+        self.context_id
+            .is_none_or(|id| id.kind() == self.context_kind)
     }
 }
 
 /// What a play log's line says, as its observation's record keeps it: the
 /// line as it was read, and what was read from it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LineRecord {
-    pub log: String,
+    pub log_name: String,
     pub generation: i64,
-    pub offset: i64,
+    pub byte_offset: i64,
     pub line: String,
     pub order: i64,
-    /// When the play ended, as the device wrote it, in seconds.
+    /// When the play ended, as the device's wall clock wrote it, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_at: Option<i64>,
+    pub device_ended_at_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub track_length_ms: Option<i64>,
+    pub track_duration_ms: Option<i64>,
     pub path: String,
     /// A line held before, whose time cannot tell a copy from a second play.
     pub possible_repeat: bool,
@@ -367,16 +446,16 @@ pub struct LineRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CounterRecord {
-    pub read_id: i64,
-    pub snapshot_id: i64,
+    pub device_read_id: i64,
+    pub device_counter_snapshot_id: i64,
     pub object_key: String,
     pub play_ordinal: i64,
     /// The object's play count the read reported.
     pub play_count: i64,
-    /// The object's raw rating the read reported.
-    pub rating: i64,
-    pub not_before_ms: i64,
-    pub not_after_ms: i64,
+    /// The object's rating as the device keeps it, which the read reported.
+    pub raw_device_rating: i64,
+    pub not_before_at_ms: i64,
+    pub not_after_at_ms: i64,
 }
 
 /// `raw` as `history_observation_raw.raw_zstd` keeps it. More than
@@ -440,28 +519,28 @@ mod tests {
     fn listen_record_shape() {
         let id = |byte| Id::from_bytes([byte; 16]);
         let mut listen = ListenRecord {
-            v: LISTEN_RECORD_VERSION,
-            listen_id: id(1),
-            listener: id(2),
-            actor_session: None,
-            played_on_server: id(3),
-            player: None,
-            appearance: id(4),
-            asset: id(5),
+            record_version: LISTEN_RECORD_VERSION,
+            observation_id: id(1).into(),
+            listener_id: id(2).into(),
+            actor_session_id: None,
+            played_on_server_id: id(3).into(),
+            player_id: None,
+            track_id: id(4).into(),
+            audio_asset_id: id(5).into(),
             copy_kind: "master".into(),
-            device_kind: None,
+            hardware_kind: None,
             via: None,
-            source_item: id(6),
-            source_revision: 3,
+            source_item_id: id(6).into(),
+            source_revision_number: 3,
             started_at_ms: 2000,
-            zone: None,
+            zone_name: None,
             started_mono_ms: 100,
-            boot: id(7),
+            boot_id: id(7).into(),
             start_reason: "queued".into(),
-            continues: None,
+            continues_observation_id: None,
             start_position_ms: 20,
             track_duration_ms: 1000,
-            ms_played: 250,
+            played_ms: 250,
             heard_ranges: vec![[20, 220], [500, 550]],
             heard_ranges_approximate: false,
             max_position_ms: 550,
@@ -472,49 +551,52 @@ mod tests {
             ended_at_ms: 2400,
             ended_mono_ms: None,
             handoff_mono_ms: None,
-            context_kind: "album".into(),
-            context_ref: None,
+            context_kind: "manual".into(),
+            context_id: None,
             shuffle: true,
             output_name: None,
             platform: None,
         };
         let mut golden = json!({
-            "v": 1,
-            "listenId": "01010101-0101-0101-0101-010101010101",
-            "listener": "02020202-0202-0202-0202-020202020202",
-            "playedOnServer": "03030303-0303-0303-0303-030303030303",
-            "appearance": "04040404-0404-0404-0404-040404040404",
-            "asset": "05050505-0505-0505-0505-050505050505",
+            "recordVersion": 1,
+            "observationId": "observation_01010101010101010101010101010101",
+            "listenerId": "listener_02020202020202020202020202020202",
+            "playedOnServerId": "server_03030303030303030303030303030303",
+            "trackId": "track_04040404040404040404040404040404",
+            "audioAssetId": "audioasset_05050505050505050505050505050505",
             "copyKind": "master",
-            "sourceItem": "06060606-0606-0606-0606-060606060606",
-            "sourceRevision": 3, "startedAtMs": 2000, "startedMonoMs": 100,
-            "boot": "07070707-0707-0707-0707-070707070707",
+            "sourceItemId": "sourceitem_06060606060606060606060606060606",
+            "sourceRevisionNumber": 3, "startedAtMs": 2000, "startedMonoMs": 100,
+            "bootId": "boot_07070707070707070707070707070707",
             "startReason": "queued", "startPositionMs": 20, "trackDurationMs": 1000,
-            "msPlayed": 250, "heardRanges": [[20, 220], [500, 550]], "maxPositionMs": 550,
+            "playedMs": 250, "heardRanges": [[20, 220], [500, 550]], "maxPositionMs": 550,
             "seekCount": 1, "pauseCount": 2, "endPositionMs": 550, "endReason": "stopped",
-            "endedAtMs": 2400, "contextKind": "album", "shuffle": true
+            "endedAtMs": 2400, "contextKind": "manual", "shuffle": true
         });
         assert_stored_record(&listen, golden.clone());
+        assert!(listen.context_is_named());
 
-        listen.actor_session = Some(id(8));
-        listen.player = Some(id(9));
-        listen.device_kind = Some(CaptureHardwareKind::Headphones);
+        listen.actor_session_id = Some(id(8).into());
+        listen.player_id = Some(id(9).into());
+        listen.hardware_kind = Some(CaptureHardwareKind::Headphones);
         listen.via = Some(CapturePlayedVia::Bluetooth);
-        listen.zone = Some("UTC".into());
-        listen.continues = Some(id(10));
+        listen.zone_name = Some("UTC".into());
+        listen.continues_observation_id = Some(id(10).into());
         listen.heard_ranges_approximate = true;
         listen.ended_mono_ms = Some(500);
         listen.handoff_mono_ms = Some(480);
-        listen.context_ref = Some(id(11));
+        listen.context_kind = "album".into();
+        listen.context_id = ContextId::named("album", id(11));
         listen.output_name = Some("Desk".into());
         listen.platform = Some(Platform::Linux);
         let context = json!({
-            "actorSession": "08080808-0808-0808-0808-080808080808",
-            "player": "09090909-0909-0909-0909-090909090909",
-            "deviceKind": "headphones", "via": "bluetooth", "zone": "UTC",
-            "continues": "0a0a0a0a-0a0a-0a0a-0a0a-0a0a0a0a0a0a", "heardRangesApproximate": true,
-            "endedMonoMs": 500, "handoffMonoMs": 480,
-            "contextRef": "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+            "actorSessionId": "session_08080808080808080808080808080808",
+            "playerId": "player_09090909090909090909090909090909",
+            "hardwareKind": "headphones", "via": "bluetooth", "zoneName": "UTC",
+            "continuesObservationId": "observation_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            "heardRangesApproximate": true, "endedMonoMs": 500, "handoffMonoMs": 480,
+            "contextKind": "album",
+            "contextId": "release_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
             "outputName": "Desk", "platform": "linux"
         });
         golden
@@ -522,13 +604,87 @@ mod tests {
             .unwrap()
             .extend(context.as_object().unwrap().clone());
         assert_stored_record(&listen, golden.clone());
+        assert!(listen.context_is_named());
         // A platform a newer server kept reads as `other`.
         golden["platform"] = json!("future");
         listen.platform = Some(Platform::Other);
         assert_eq!(
-            serde_json::from_value::<ListenRecord>(golden).unwrap(),
+            serde_json::from_value::<ListenRecord>(golden.clone()).unwrap(),
             listen
         );
+        // An ID of another kind than its field's does not read.
+        golden["trackId"] = json!("recording_04040404040404040404040404040404");
+        assert!(serde_json::from_value::<ListenRecord>(golden.clone()).is_err());
+        golden["trackId"] = json!("04040404-0404-0404-0404-040404040404");
+        assert!(serde_json::from_value::<ListenRecord>(golden).is_err());
+    }
+
+    #[test]
+    fn context_id_is_of_the_entity_its_kind_names() {
+        let id = Id::from_bytes([0x0b; 16]);
+        assert_eq!(
+            ContextId::named("album", id),
+            Some(ContextId::Release(id.into()))
+        );
+        assert_eq!(
+            ContextId::named("artist", id),
+            Some(ContextId::Artist(id.into()))
+        );
+        for kind in ["manual", "playlist", "query", "agent"] {
+            assert_eq!(ContextId::named(kind, id), None, "{kind}");
+        }
+        let artist = json!("artist_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+        let read: ContextId = serde_json::from_value(artist.clone()).unwrap();
+        assert_eq!(
+            (read, serde_json::to_value(read).unwrap()),
+            (ContextId::Artist(id.into()), artist)
+        );
+        // Only a release or an artist is a context.
+        for other in [
+            "track_0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+            "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b",
+        ] {
+            assert!(
+                serde_json::from_value::<ContextId>(json!(other)).is_err(),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_id_of_another_kind_is_not_named() {
+        let id = Id::from_bytes([0x0b; 16]);
+        let named = |kind: &str, context_id| {
+            let golden = json!({
+                "recordVersion": 1,
+                "observationId": "observation_01010101010101010101010101010101",
+                "listenerId": "listener_02020202020202020202020202020202",
+                "playedOnServerId": "server_03030303030303030303030303030303",
+                "trackId": "track_04040404040404040404040404040404",
+                "audioAssetId": "audioasset_05050505050505050505050505050505",
+                "copyKind": "master",
+                "sourceItemId": "sourceitem_06060606060606060606060606060606",
+                "sourceRevisionNumber": 3, "startedAtMs": 2000, "startedMonoMs": 100,
+                "bootId": "boot_07070707070707070707070707070707",
+                "startReason": "queued", "startPositionMs": 0, "trackDurationMs": 1000,
+                "playedMs": 250, "heardRanges": [], "maxPositionMs": 0, "seekCount": 0,
+                "pauseCount": 0, "endPositionMs": 0, "endReason": "stopped",
+                "endedAtMs": 2400, "contextKind": kind, "shuffle": false,
+                "contextId": context_id,
+            });
+            serde_json::from_value::<ListenRecord>(golden)
+                .unwrap()
+                .context_is_named()
+        };
+        let release = ContextId::Release(id.into());
+        let artist = ContextId::Artist(id.into());
+        assert!(named("album", release));
+        assert!(named("artist", artist));
+        assert!(!named("album", artist));
+        assert!(!named("artist", release));
+        for kind in ["manual", "playlist", "query", "agent", "later"] {
+            assert!(!named(kind, release), "{kind}");
+        }
     }
 
     #[test]
@@ -588,9 +744,9 @@ mod tests {
             artist: "Field Notes".into(),
             album: None,
             title: "First Light".into(),
-            artist_mbid: None,
-            album_mbid: None,
-            track_mbid: None,
+            mb_artist_id: None,
+            mb_release_id: None,
+            mb_recording_id: None,
         };
         assert_stored_record(
             &scrobble,
@@ -600,15 +756,101 @@ mod tests {
         );
 
         scrobble.album = Some("Daybreak".into());
-        scrobble.artist_mbid = Some("artist-id".into());
-        scrobble.album_mbid = Some("album-id".into());
-        scrobble.track_mbid = Some("track-id".into());
+        scrobble.mb_artist_id = Some("artist-id".into());
+        scrobble.mb_release_id = Some("release-id".into());
+        scrobble.mb_recording_id = Some("recording-id".into());
         assert_stored_record(
             &scrobble,
             json!({
                 "playedAtMs": 2000, "artist": "Field Notes", "album": "Daybreak",
-                "title": "First Light",
-                "artistMbid": "artist-id", "albumMbid": "album-id", "trackMbid": "track-id"
+                "title": "First Light", "mbArtistId": "artist-id",
+                "mbReleaseId": "release-id", "mbRecordingId": "recording-id"
+            }),
+        );
+    }
+
+    #[test]
+    fn stream_record_shape() {
+        use ritornel_contract::SpotifyStream;
+        let mut stream = SpotifyStream {
+            ended_at_ms: 1_700_000_000_000,
+            played_ms: 180_000,
+            track_uri: "spotify:track:0000000000000000000001".into(),
+            title: "First Light".into(),
+            artist: "Field Notes".into(),
+            album: None,
+            reason_start: None,
+            reason_end: None,
+            shuffle: None,
+            skipped: None,
+            offline: None,
+            offline_timestamp: None,
+            incognito: None,
+            platform: None,
+            hardware_kind: None,
+            via: None,
+        };
+        let bare = json!({
+            "endedAtMs": 1_700_000_000_000_i64, "playedMs": 180_000,
+            "trackUri": "spotify:track:0000000000000000000001",
+            "title": "First Light", "artist": "Field Notes"
+        });
+        assert_eq!(serde_json::to_value(&stream).unwrap(), bare);
+        stream.album = Some("Daybreak".into());
+        stream.reason_start = Some("clickrow".into());
+        stream.reason_end = Some("trackdone".into());
+        stream.shuffle = Some(false);
+        stream.skipped = Some(false);
+        stream.offline = Some(true);
+        stream.offline_timestamp = Some(1_699_999_000);
+        stream.incognito = Some(false);
+        stream.platform = Some(Platform::Ios);
+        stream.hardware_kind = Some(HardwareKind::Phone);
+        stream.via = Some(PlayedVia::App);
+        assert_eq!(
+            serde_json::to_value(&stream).unwrap(),
+            json!({
+                "endedAtMs": 1_700_000_000_000_i64, "playedMs": 180_000,
+                "trackUri": "spotify:track:0000000000000000000001",
+                "title": "First Light", "artist": "Field Notes", "album": "Daybreak",
+                "reasonStart": "clickrow", "reasonEnd": "trackdone", "shuffle": false,
+                "skipped": false, "offline": true, "offlineTimestamp": 1_699_999_000,
+                "incognito": false, "platform": "ios", "hardwareKind": "phone", "via": "app"
+            })
+        );
+    }
+
+    #[test]
+    fn line_record_shape() {
+        let mut line = LineRecord {
+            log_name: "playback.log".into(),
+            generation: 2,
+            byte_offset: 40,
+            line: "A;B".into(),
+            order: 3,
+            device_ended_at_s: None,
+            position_ms: None,
+            track_duration_ms: None,
+            path: "/Music/a.flac".into(),
+            possible_repeat: false,
+        };
+        assert_stored_record(
+            &line,
+            json!({
+                "logName": "playback.log", "generation": 2, "byteOffset": 40, "line": "A;B",
+                "order": 3, "path": "/Music/a.flac", "possibleRepeat": false
+            }),
+        );
+        line.device_ended_at_s = Some(1_700_000_000);
+        line.position_ms = Some(9000);
+        line.track_duration_ms = Some(10_000);
+        line.possible_repeat = true;
+        assert_stored_record(
+            &line,
+            json!({
+                "logName": "playback.log", "generation": 2, "byteOffset": 40, "line": "A;B",
+                "order": 3, "deviceEndedAtS": 1_700_000_000_i64, "positionMs": 9000,
+                "trackDurationMs": 10_000, "path": "/Music/a.flac", "possibleRepeat": true
             }),
         );
     }
@@ -616,20 +858,21 @@ mod tests {
     #[test]
     fn counter_record_shape() {
         let counter = CounterRecord {
-            read_id: 4,
-            snapshot_id: 9,
+            device_read_id: 4,
+            device_counter_snapshot_id: 9,
             object_key: "Music/a.wma".into(),
             play_ordinal: 2,
             play_count: 3,
-            rating: 8,
-            not_before_ms: 1000,
-            not_after_ms: 2000,
+            raw_device_rating: 8,
+            not_before_at_ms: 1000,
+            not_after_at_ms: 2000,
         };
         assert_stored_record(
             &counter,
             json!({
-                "readId": 4, "snapshotId": 9, "objectKey": "Music/a.wma", "playOrdinal": 2,
-                "playCount": 3, "rating": 8, "notBeforeMs": 1000, "notAfterMs": 2000
+                "deviceReadId": 4, "deviceCounterSnapshotId": 9, "objectKey": "Music/a.wma",
+                "playOrdinal": 2, "playCount": 3, "rawDeviceRating": 8,
+                "notBeforeAtMs": 1000, "notAfterAtMs": 2000
             }),
         );
     }
@@ -643,22 +886,25 @@ mod tests {
                     reason: None,
                     note: None,
                 },
-                json!({ "verb": "exclude" }),
+                json!({ "type": "exclude" }),
             ),
             (
                 AdjustmentRecord::Revoke {
-                    target: id(1),
+                    target_observation_id: id(1).into(),
                     note: None,
                 },
-                json!({ "verb": "revoke", "target": "01010101-0101-0101-0101-010101010101" }),
+                json!({
+                    "type": "revoke",
+                    "targetObservationId": "observation_01010101010101010101010101010101"
+                }),
             ),
             (
                 AdjustmentRecord::SetRecording {
-                    recording: None,
-                    appearance: None,
+                    recording_id: None,
+                    track_id: None,
                     note: None,
                 },
-                json!({ "verb": "set_recording" }),
+                json!({ "type": "set_recording" }),
             ),
         ];
         for (record, golden) in bare {
@@ -668,23 +914,32 @@ mod tests {
             reason: Some("shifted_read".into()),
             note: Some("a copy".into()),
         };
-        let golden = json!({ "verb": "exclude", "reason": "shifted_read", "note": "a copy" });
-        assert_stored_record(&exclude, golden.clone());
-        let read: CorrectionRecord = serde_json::from_value(golden).unwrap();
-        assert_eq!(read.reason.as_deref(), Some("shifted_read"));
+        let golden = json!({ "type": "exclude", "reason": "shifted_read", "note": "a copy" });
+        assert_stored_record(&exclude, golden);
         assert_stored_record(
             &AdjustmentRecord::SetRecording {
-                recording: Some(id(2)),
-                appearance: Some(id(3)),
+                recording_id: Some(id(2).into()),
+                track_id: Some(id(3).into()),
                 note: Some("fixed".into()),
             },
             json!({
-                "verb": "set_recording",
-                "recording": "02020202-0202-0202-0202-020202020202",
-                "appearance": "03030303-0303-0303-0303-030303030303",
+                "type": "set_recording",
+                "recordingId": "recording_02020202020202020202020202020202",
+                "trackId": "track_03030303030303030303030303030303",
                 "note": "fixed"
             }),
         );
+        // A bare UUID, or another entity's ID, does not read as a target.
+        for target in [
+            "01010101-0101-0101-0101-010101010101",
+            "recording_01010101010101010101010101010101",
+        ] {
+            let record = json!({ "type": "revoke", "targetObservationId": target });
+            assert!(
+                serde_json::from_value::<AdjustmentRecord>(record).is_err(),
+                "{target}"
+            );
+        }
     }
 
     #[test]

@@ -125,11 +125,11 @@ impl PlayRule {
     /// The rule in force.
     pub const CURRENT: Self = Self::V2;
 
-    /// Whether `ms_played` of a track `track_ms` long counts.
-    pub fn counts(&self, ms_played: i64, track_ms: i64) -> bool {
-        let share = i128::from(ms_played) * i128::from(self.share_denominator)
+    /// Whether `played_ms` of a track `track_ms` long counts.
+    pub fn counts(&self, played_ms: i64, track_ms: i64) -> bool {
+        let share = i128::from(played_ms) * i128::from(self.share_denominator)
             >= i128::from(track_ms) * i128::from(self.share_numerator);
-        track_ms > self.longer_than_ms && (share || ms_played >= self.enough_ms)
+        track_ms > self.longer_than_ms && (share || played_ms >= self.enough_ms)
     }
 }
 
@@ -438,7 +438,7 @@ pub struct Listen {
     /// The key of the listen this one resumes, possibly on another player.
     pub continues: Option<Vec<u8>>,
     /// Audio actually rendered.
-    pub ms_played: i64,
+    pub played_ms: i64,
     /// The track's length.
     pub track_duration_ms: i64,
     /// How it ended.
@@ -446,7 +446,7 @@ pub struct Listen {
     /// Why it was queued.
     pub context_kind: ContextKind,
     /// What it was queued from, by public ID.
-    pub context_ref: Option<[u8; 16]>,
+    pub context_uuid: Option<[u8; 16]>,
     /// Whether it was played in a shuffled order.
     pub shuffle: bool,
 }
@@ -551,7 +551,7 @@ pub struct DeviceLine {
     pub read_at_ms: i64,
     /// Which clock this player's log is written in.
     pub log_clock: LogClock,
-    /// The raw `(device_clock_ms, host_clock_ms)` observed when the read ran,
+    /// The raw `(device_clock_at_ms, host_clock_at_ms)` observed when the read ran,
     /// where the device reported a clock.
     pub read_clock: Option<(i64, i64)>,
     /// Whether the log held the same line before, and its time cannot say
@@ -801,7 +801,7 @@ pub struct Play {
     /// When.
     pub time: PlayTime,
     /// Audio rendered, over the whole chain. Unknown for an import.
-    pub ms_played: Option<i64>,
+    pub played_ms: Option<i64>,
     /// The track's length, where it is known.
     pub track_duration_ms: Option<i64>,
     /// What became of it.
@@ -822,7 +822,7 @@ pub struct Play {
     /// Why its first listen was queued. Unknown for an import.
     pub context_kind: Option<ContextKind>,
     /// What it was queued from.
-    pub context_ref: Option<[u8; 16]>,
+    pub context_uuid: Option<[u8; 16]>,
     /// Whether it was played in a shuffled order. Unknown for a scrobble.
     pub shuffle: Option<bool>,
     /// How each observation that is not the primary joined it.
@@ -1242,7 +1242,7 @@ pub struct DeviceReadClock<'a> {
     pub listener: ListenerKey,
     /// Whether the device writes `utc` or `local` log timestamps.
     pub log_clock: LogClock,
-    /// `(device_clock_ms, host_clock_ms)` observed when the log was read.
+    /// `(device_clock_at_ms, host_clock_at_ms)` observed when the log was read.
     pub read_clock: Option<(i64, i64)>,
     /// The host's IANA time zone when read, if known.
     pub host_zone: Option<&'a str>,
@@ -1870,10 +1870,10 @@ pub fn chains(listens: &[Listen]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// Judges a chain whose listens played `ms_played` of a track `track_ms`
+/// Judges a chain whose listens played `played_ms` of a track `track_ms`
 /// long, and whose last listen ended for `ended`.
-pub fn judge(rule: &PlayRule, ms_played: i64, track_ms: i64, ended: EndReason) -> (bool, Outcome) {
-    let counts = rule.counts(ms_played, track_ms);
+pub fn judge(rule: &PlayRule, played_ms: i64, track_ms: i64, ended: EndReason) -> (bool, Outcome) {
+    let counts = rule.counts(played_ms, track_ms);
     let outcome = if counts {
         Outcome::Listened
     } else if ended.moved_on() {
@@ -2047,7 +2047,7 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
                 TimeAnchor::Start,
                 inputs.zone_periods,
             ),
-            ms_played: None,
+            played_ms: None,
             track_duration_ms: None,
             outcome: Outcome::Listened,
             counts: true,
@@ -2057,7 +2057,7 @@ pub fn derive(inputs: &Inputs<'_>) -> Vec<Play> {
             excluded: excluded.contains(&import.observation),
             is_ours: false,
             context_kind: None,
-            context_ref: None,
+            context_uuid: None,
             shuffle: None,
             joined: Vec::new(),
         });
@@ -2246,7 +2246,7 @@ fn derive_streams_of(
             // Its end less the time played, marked as dated from its end,
             // since a pause would make the start it gives late.
             time: source_time(head.listener, start, TimeAnchor::End, inputs.zone_periods),
-            ms_played: Some(record.played_ms),
+            played_ms: Some(record.played_ms),
             track_duration_ms: None,
             outcome,
             counts,
@@ -2255,7 +2255,7 @@ fn derive_streams_of(
             grouper_version: GROUPER_VERSION,
             is_ours: false,
             context_kind: None,
-            context_ref: None,
+            context_uuid: None,
             shuffle: record.shuffle,
             joined,
         });
@@ -2340,7 +2340,7 @@ fn derive_lines(
             appearance: binding.and_then(|binding| binding.appearance),
             source_item: line.source_item,
             time,
-            ms_played: None,
+            played_ms: None,
             track_duration_ms: line.length_ms,
             outcome,
             counts,
@@ -2350,7 +2350,7 @@ fn derive_lines(
             excluded: excluded.contains(&line.observation),
             is_ours: true,
             context_kind: None,
-            context_ref: None,
+            context_uuid: None,
             shuffle: None,
             joined: Vec::new(),
         });
@@ -2399,7 +2399,7 @@ fn derive_counters(
                 calendar_basis: CalendarBasis::None,
                 bounds_ms: Some((counter.not_before_ms, end)),
             },
-            ms_played: None,
+            played_ms: None,
             track_duration_ms: None,
             outcome: Outcome::Listened,
             counts: true,
@@ -2409,7 +2409,7 @@ fn derive_counters(
             excluded: excluded.contains(&counter.observation),
             is_ours: true,
             context_kind: None,
-            context_ref: None,
+            context_uuid: None,
             shuffle: None,
             joined: Vec::new(),
         });
@@ -2434,12 +2434,12 @@ fn derive_listens(
         let (Some(&head), Some(&last)) = (listens.first(), listens.last()) else {
             continue;
         };
-        let ms_played = listens.iter().fold(0_i64, |total, listen| {
-            total.saturating_add(listen.ms_played.max(0))
+        let played_ms = listens.iter().fold(0_i64, |total, listen| {
+            total.saturating_add(listen.played_ms.max(0))
         });
         let (counts, outcome) = judge(
             &inputs.rule,
-            ms_played,
+            played_ms,
             head.track_duration_ms,
             last.end_reason,
         );
@@ -2476,7 +2476,7 @@ fn derive_listens(
             appearance: binding.and_then(|binding| binding.appearance),
             source_item: head.source_item,
             time: play_time(head, inputs.zone_periods),
-            ms_played: Some(ms_played),
+            played_ms: Some(played_ms),
             track_duration_ms: Some(head.track_duration_ms),
             outcome,
             counts,
@@ -2488,7 +2488,7 @@ fn derive_listens(
                 .any(|listen| excluded.contains(&listen.observation)),
             is_ours: true,
             context_kind: Some(head.context_kind),
-            context_ref: head.context_ref,
+            context_uuid: head.context_uuid,
             shuffle: Some(head.shuffle),
             joined: listens
                 .iter()

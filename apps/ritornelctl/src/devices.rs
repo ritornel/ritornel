@@ -986,10 +986,10 @@ fn line(device: &Device) -> String {
         );
     }
     format!(
-        "{}  {:<7}{}  {}\n",
+        "{}  {:<9}{}  {}\n",
         device.device_id,
         match device.kind {
-            DeviceKind::Portable => "player",
+            DeviceKind::Portable => "portable",
             DeviceKind::Folder => "folder",
         },
         safe_text(&device.name),

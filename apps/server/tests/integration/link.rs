@@ -1722,8 +1722,8 @@ async fn a_satellites_listens_reach_the_hubs_record_once() {
                 .unwrap()
                 .map(|record| {
                     let record: serde_json::Value = serde_json::from_str(&record.unwrap()).unwrap();
-                    let session: ritornel_client::contract::Id =
-                        record["actorSession"].as_str().unwrap().parse().unwrap();
+                    let session: ritornel_client::contract::SessionId =
+                        record["actorSessionId"].as_str().unwrap().parse().unwrap();
                     session.as_bytes().to_vec()
                 })
                 .collect();
@@ -1856,8 +1856,9 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
             )
             .unwrap();
         let record: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        let listen_id: ritornel_client::contract::Id =
-            record["listenId"].as_str().unwrap().parse().unwrap();
+        let listen_id: ritornel_client::contract::ObservationId =
+            record["observationId"].as_str().unwrap().parse().unwrap();
+        let listen_id = Id::from(listen_id);
 
         let token = {
             let db =
@@ -1896,10 +1897,14 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
         // A listen of another server's player is not this satellite's to
         // report.
         let mut forged = record.clone();
-        forged["playedOnServer"] = serde_json::json!(hub.server_id().to_string());
+        forged["playedOnServerId"] = serde_json::json!(
+            ritornel_client::contract::ServerId::from(hub.server_id()).to_string()
+        );
         // Nor is one of any player but its own, whoever drives it.
         let mut external = record.clone();
-        external["player"] = serde_json::json!(hub.server_id().to_string());
+        external["playerId"] = serde_json::json!(
+            ritornel_client::contract::PlayerId::from(hub.server_id()).to_string()
+        );
         for forged in [forged, external] {
             let refused = linked
                 .call::<LinkObservation>(&send(forged, listen_id.into()))
@@ -1921,27 +1926,56 @@ async fn a_listen_sent_again_is_taken_once_and_only_from_its_own_player() {
             _ => None,
         };
         assert_eq!(reason(&refused), Some(ErrorReason::MalformedRecord));
+        // A context ID is of the entity its context kind names, a release
+        // for an album and an artist for an artist, and of no other kind:
+        // one that is not is malformed, however often it is sent.
+        let release = format!("release_{}", "5c".repeat(16));
+        let artist = format!("artist_{}", "5c".repeat(16));
+        let track = format!("track_{}", "5c".repeat(16));
+        for (kind, context_id) in [
+            ("album", &artist),
+            ("artist", &release),
+            ("manual", &release),
+            ("query", &artist),
+            ("album", &track),
+        ] {
+            let mut mismatched = record.clone();
+            mismatched["contextKind"] = serde_json::json!(kind);
+            mismatched["contextId"] = serde_json::json!(context_id);
+            let refused = linked
+                .call::<LinkObservation>(&send(mismatched, listen_id.into()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                code(&refused),
+                Some(ErrorCode::Invalid),
+                "{kind}: {refused}"
+            );
+            assert_eq!(
+                reason(&refused),
+                Some(ErrorReason::MalformedRecord),
+                "{kind} {context_id}: {refused}"
+            );
+        }
         // A record of a later version is unsupported, and one naming what
         // this hub lacks, as after a restore, is refused but not called
         // malformed: the satellite keeps both to send again.
         let fresh = Id::from_bytes([0x5e; 16]);
         let mut later = record.clone();
-        later["v"] = serde_json::json!(record["v"].as_u64().unwrap() + 1);
+        later["recordVersion"] = serde_json::json!(record["recordVersion"].as_u64().unwrap() + 1);
         // A later version need not keep this one's shape.
         let mut reshaped = later.clone();
-        reshaped
-            .as_object_mut()
-            .unwrap()
-            .remove("appearance")
-            .unwrap();
+        reshaped.as_object_mut().unwrap().remove("trackId").unwrap();
         let mut elsewhere = record.clone();
-        elsewhere["sourceRevision"] = serde_json::json!(999_999);
+        elsewhere["sourceRevisionNumber"] = serde_json::json!(999_999);
         for (mut odd, refusal) in [
             (later, ErrorCode::Unsupported),
             (reshaped, ErrorCode::Unsupported),
             (elsewhere, ErrorCode::Invalid),
         ] {
-            odd["listenId"] = serde_json::json!(fresh.to_string());
+            odd["observationId"] = serde_json::json!(
+                ritornel_client::contract::ObservationId::from(fresh).to_string()
+            );
             let refused = linked
                 .call::<LinkObservation>(&send(odd, fresh.into()))
                 .await
@@ -3379,8 +3413,8 @@ fn add_view_rows(scratch: &Scratch, count: u64) {
                   'A fixture ' || e.id, 1, 'a fixture ' || e.id, 1
            FROM entity e JOIN added a ON a.id = e.id;
          INSERT INTO source_item
-           (id, public_uuid, source_instance_id, item_kind, provider_key, first_seen_at_ms, rev)
-           SELECT id, randomblob(16), (SELECT min(source_instance_id) FROM source_item),
+           (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
+           SELECT id, randomblob(16), (SELECT min(source_id) FROM source_item),
                   'file', 'row-' || id, 1, 1 FROM added;
          INSERT INTO placement (source_item_id, recording_id, track_id, method, rev)
            SELECT id, (SELECT min(id) FROM recording), id, 'new', 1 FROM added;",
@@ -3997,13 +4031,14 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
         .unwrap();
         let queue = |order| json!({"order":order});
         let ordered = h.call_raw("queue.window", queue("play")).await.unwrap()["entries"].clone();
-        let move_to =
-            |from, to, entry| json!({
+        let move_to = |from, to, entry| {
+            json!({
                 "commandId":CommandId::from(key()),
                 "from":PlayerId::from(from),
                 "to":PlayerId::from(to),
                 "entryId":entry,
-            });
+            })
+        };
         let stale = move_to(hub.server_id(), desk.server_id(), json!(key()));
         assert_eq!(
             code(&h.call_raw("playback.move", stale).await.unwrap_err()),
@@ -4033,8 +4068,8 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
             rusqlite::Connection::open(scratch.data_dir("desk").join("server.db")).unwrap();
         while !desk_db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM observation_outbox WHERE continues_listen_uuid IS NOT NULL
-             AND ended_at_ms IS NULL)",
+                "SELECT EXISTS(SELECT 1 FROM observation_outbox
+                 WHERE continues_observation_uuid IS NOT NULL AND ended_at_ms IS NULL)",
                 [],
                 |r| r.get::<_, bool>(0),
             )
@@ -4042,9 +4077,12 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
         {
             tokio::task::yield_now().await;
         }
-        d.call_raw("playback.pause", json!({"commandId":CommandId::from(key())}))
-            .await
-            .unwrap();
+        d.call_raw(
+            "playback.pause",
+            json!({"commandId":CommandId::from(key())}),
+        )
+        .await
+        .unwrap();
         // Seeking while paused gives the source a known position after the
         // last output callback has given up the playing span.
         d.call_raw(
@@ -5626,7 +5664,7 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
         };
         let stale_journal = ritornel_playback::PendingMove {
             movement: stale_move,
-            attempt: key(),
+            handoff_id: key().into(),
             created_at_ms: 1_000,
         };
         {
