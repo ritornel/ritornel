@@ -1675,10 +1675,14 @@ mod tests {
                     "value": "x" }),
         );
         assert_eq!(wrong.unwrap_err().0, ErrorCode::Invalid);
-        let withdrawn = edit(0x63, json!({})).unwrap();
+        // A forgotten value is refused, never read as a withdrawal.
+        assert_eq!(edit(0x65, json!({})).unwrap_err().0, ErrorCode::Invalid);
+        assert_eq!(title(&track), "Edited");
+        let withdrawn = edit(0x63, json!({ "value": null })).unwrap();
         assert_eq!(withdrawn["status"], "done");
         assert_eq!(title(&track), "A Song");
-        assert_eq!(edit(0x64, json!({})).unwrap_err().0, ErrorCode::NotFound);
+        let again = edit(0x64, json!({ "value": null })).unwrap_err();
+        assert_eq!(again.0, ErrorCode::NotFound);
     }
 
     #[test]

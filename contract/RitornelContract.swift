@@ -1189,11 +1189,26 @@ public struct EditMetadataParams: Codable, Hashable, Sendable {
     public var field: MetadataField
     public var target: MetadataTarget
     public var value: String?
-    public init(commandId: RitornelID<IDKinds.command>, field: MetadataField, target: MetadataTarget, value: String? = nil) {
+    public init(commandId: RitornelID<IDKinds.command>, field: MetadataField, target: MetadataTarget, value: String?) {
         self.commandId = commandId
         self.field = field
         self.target = target
         self.value = value
+    }
+    private enum CodingKeys: String, CodingKey { case commandId, field, target, value }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.commandId = try c.decode(RitornelID<IDKinds.command>.self, forKey: .commandId)
+        self.field = try c.decode(MetadataField.self, forKey: .field)
+        self.target = try c.decode(MetadataTarget.self, forKey: .target)
+        self.value = try c.decode(String?.self, forKey: .value)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.commandId, forKey: .commandId)
+        try c.encode(self.field, forKey: .field)
+        try c.encode(self.target, forKey: .target)
+        try c.encode(self.value, forKey: .value)
     }
 }
 
