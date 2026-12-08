@@ -161,7 +161,7 @@ struct ContractChecks {
         let locatedJson = #"{"index":null,"total":0,"catalogRevision":3,"libraryRevision":5}"#
         let located = try read(Located.self, locatedJson)
         precondition(located.catalogRevision == 3 && located.libraryRevision == 5)
-        let searchJson = #"{"artists":[],"albums":[],"songs":[],"top":null,"libraryRevision":5,"catalogRevision":3}"#
+        let searchJson = #"{"artists":[],"albums":[],"tracks":[],"top":null,"libraryRevision":5,"catalogRevision":3}"#
         let search = try read(SearchResults.self, searchJson)
         precondition(search.catalogRevision == 3 && search.libraryRevision == 5)
         let artistJson = #"{"artistId":"artist_\#(raw)","name":"N","sortName":null,"albumCount":0,"trackCount":0,"imageId":null,"portrait":false,"dominantColor":null,"libraryRevision":5,"catalogRevision":3}"#

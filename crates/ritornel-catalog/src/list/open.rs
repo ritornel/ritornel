@@ -144,7 +144,7 @@ fn list_sql(kind: ListKind, sort: SortKey, appears: bool, filtered: bool) -> (St
             "artist_tile_shelf WHERE artist_id = ? AND shelf < 4",
         ),
         (ListKind::Albums, _) => ("tile_key", "release WHERE likely(listed = 1)"),
-        (ListKind::Songs, _) => ("id", "track WHERE likely(listed = 1)"),
+        (ListKind::Tracks, _) => ("id", "track WHERE likely(listed = 1)"),
     };
     let (section, order) = match (kind, sort) {
         (ListKind::Artists, _) => ("filed_name", "filed_name, id"),
@@ -172,10 +172,10 @@ fn list_sql(kind: ListKind, sort: SortKey, appears: bool, filtered: bool) -> (St
             "filed_artist",
             "filed_artist, (sort_year IS NULL), sort_year, plain_title, tile_key",
         ),
-        (ListKind::Songs, SortKey::Plays) => {
+        (ListKind::Tracks, SortKey::Plays) => {
             ("plays", "(plays IS NULL), plays DESC, filed_title, id")
         }
-        (ListKind::Songs, SortKey::Album) => (
+        (ListKind::Tracks, SortKey::Album) => (
             "filed_album_artist",
             "(release_id IS NULL), filed_album_artist, (album_year IS NULL), album_year,
              album_title, release_id,
@@ -185,7 +185,7 @@ fn list_sql(kind: ListKind, sort: SortKey, appears: bool, filtered: bool) -> (St
              (CASE WHEN release_id IS NOT NULL THEN display_track_number END),
              (CASE WHEN release_id IS NULL THEN filed_title END), id",
         ),
-        (ListKind::Songs, _) => ("filed_title", "filed_title, id"),
+        (ListKind::Tracks, _) => ("filed_title", "filed_title, id"),
     };
     let membership = if filtered {
         format!(" AND {key} IN (SELECT value FROM json_each(?))")
@@ -201,7 +201,7 @@ fn list_sql(kind: ListKind, sort: SortKey, appears: bool, filtered: bool) -> (St
 /// Production list queries paired with the minimal index each must use.
 #[cfg(feature = "test-helpers")]
 pub fn hot_list_queries() -> [(&'static str, String); 10] {
-    use ListKind::{Albums, Artists, Songs};
+    use ListKind::{Albums, Artists, Tracks};
     use SortKey::{Added, Album, Artist, Discography, Name, Plays, Title, Year};
     [
         ("artist_name", Artists, Name),
@@ -211,9 +211,9 @@ pub fn hot_list_queries() -> [(&'static str, String); 10] {
         ("album_added", Albums, Added),
         ("album_plays", Albums, Plays),
         ("discography", Albums, Discography),
-        ("track_title", Songs, Title),
-        ("track_album", Songs, Album),
-        ("track_plays", Songs, Plays),
+        ("track_title", Tracks, Title),
+        ("track_album", Tracks, Album),
+        ("track_plays", Tracks, Plays),
     ]
     .map(|(index, kind, sort)| (index, list_sql(kind, sort, true, false).0))
 }
@@ -431,7 +431,7 @@ pub(super) fn key_of(
             Ok(super::canonical_id(connection, "release", id)?.map(|r| -r))
         }
         (ListKind::Albums, _) => super::canonical_id(connection, "release_group", id),
-        (ListKind::Songs, _) => super::canonical_id(connection, "track", id),
+        (ListKind::Tracks, _) => super::canonical_id(connection, "track", id),
     }
 }
 

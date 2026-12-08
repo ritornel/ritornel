@@ -431,7 +431,7 @@ pub fn dry_run(input: &DryRunInput<'_>) -> ImportReport {
         let row = row(&mut years, year(event.start_ms));
         row.streams += 1;
         if assumed_zone(input.listener, event.start_ms, input.zone_periods).is_none() {
-            row.no_zone += 1;
+            row.no_time_zone += 1;
         }
         match joined_tier.get(&index) {
             Some(Some(Tier::Start)) => row.joined_start += 1,
@@ -560,8 +560,8 @@ pub fn dry_run(input: &DryRunInput<'_>) -> ImportReport {
     let paused = paused(input, &matched, &alone, &taken);
 
     let mut problems = Vec::new();
-    if years.values().any(|row| row.no_zone > 0) {
-        problems.push(ImportProblem::NoZone);
+    if years.values().any(|row| row.no_time_zone > 0) {
+        problems.push(ImportProblem::NoTimeZone);
     }
 
     ImportReport {
@@ -1256,8 +1256,8 @@ mod tests {
         );
         assert_eq!(year.scrobbles_alone, 0);
         assert_eq!((year.plays_after, year.counted_after), (13, 9));
-        assert_eq!(year.no_zone, 5);
-        assert_eq!(report.problems, [ImportProblem::NoZone]);
+        assert_eq!(year.no_time_zone, 5);
+        assert_eq!(report.problems, [ImportProblem::NoTimeZone]);
         let during = report
             .tiers
             .iter()
@@ -1291,7 +1291,7 @@ mod tests {
             set_aside: &NONE,
             made_at: 7,
         });
-        assert_eq!(report.years[0].no_zone, 0);
+        assert_eq!(report.years[0].no_time_zone, 0);
         assert!(report.problems.is_empty());
     }
 }

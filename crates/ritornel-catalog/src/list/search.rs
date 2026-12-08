@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use ritornel_contract::{Id, ListKind, SearchResults, SongFound};
+use ritornel_contract::{Id, ListKind, SearchResults, TrackFound};
 use rusqlite::Connection;
 
 use super::{CHUNK, fold, for_each_in, placeholders, rows};
@@ -606,7 +606,7 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
     let mut results = SearchResults {
         artists: Vec::new(),
         albums: Vec::new(),
-        songs: Vec::new(),
+        tracks: Vec::new(),
         top: None,
         library_revision,
         catalog_revision,
@@ -621,7 +621,7 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
     results.top = [
         (artists.best, ListKind::Artists),
         (albums.best, ListKind::Albums),
-        (songs.best, ListKind::Songs),
+        (songs.best, ListKind::Tracks),
     ]
     .into_iter()
     .filter_map(|(best, kind)| Some((best?, kind)))
@@ -650,8 +650,8 @@ fn search(connection: &Connection, typed: &Typed, limit: usize) -> Result<Search
     )?;
     for (key, maybe_song) in songs.keys.iter().zip(rows::songs(connection, &songs.keys)?) {
         let Some(song) = maybe_song else { continue };
-        results.songs.push(SongFound {
-            song,
+        results.tracks.push(TrackFound {
+            track: song,
             image_id: covers.get(key).copied().map(Into::into),
         });
     }

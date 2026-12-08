@@ -1489,7 +1489,10 @@ mod tests {
         let (id, _, _) = sent(&mut from_client).await;
         let refused = Frame::Response(Response {
             id: Some(RequestId::Number(id)),
-            outcome: Err(RpcError::new(ErrorCode::Forbidden, "needs a full session")),
+            outcome: Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "server.status requires status:read",
+            )),
         });
         to_client.send(refused.encode()).await.unwrap();
         let (answer, _client) = call.await.unwrap();
@@ -2298,7 +2301,7 @@ mod tests {
         #[tokio::test]
         async fn read_all_pages_retries_when_rated_at_least_library_revision_drifts() {
             use ritornel_contract::methods::TracksList;
-            use ritornel_contract::{FILTER_VERSION, Filter, Predicate, SongRow};
+            use ritornel_contract::{FILTER_VERSION, Filter, Predicate, TrackRow};
 
             let (client_tx, mut server_rx) = mpsc::channel::<String>(16);
             let (server_tx, client_rx) = mpsc::channel::<String>(16);
@@ -2314,7 +2317,7 @@ mod tests {
                     calls += 1;
                     let song = |b: u8| {
                         let id = Id::from_bytes([b; 16]);
-                        SongRow {
+                        TrackRow {
                             track_id: id.into(),
                             recording_id: id.into(),
                             release_id: None,
@@ -2366,7 +2369,7 @@ mod tests {
             });
 
             let whole = client
-                .read_all_pages::<TracksList, SongRow>(&ListParams {
+                .read_all_pages::<TracksList, TrackRow>(&ListParams {
                     filter: Some(Filter {
                         version: FILTER_VERSION,
                         predicate: Predicate::RatedAtLeast { rating: 80 },
@@ -2385,7 +2388,7 @@ mod tests {
         #[tokio::test]
         async fn read_all_pages_retries_when_tracks_list_title_sort_library_revision_drifts() {
             use ritornel_contract::methods::TracksList;
-            use ritornel_contract::{SongRow, SortKey};
+            use ritornel_contract::{SortKey, TrackRow};
 
             let (client_tx, mut server_rx) = mpsc::channel::<String>(16);
             let (server_tx, client_rx) = mpsc::channel::<String>(16);
@@ -2401,7 +2404,7 @@ mod tests {
                     calls += 1;
                     let song = |b: u8, plays: u64| {
                         let id = Id::from_bytes([b; 16]);
-                        SongRow {
+                        TrackRow {
                             track_id: id.into(),
                             recording_id: Id::from_bytes([0xaa; 16]).into(),
                             release_id: None,
@@ -2451,7 +2454,7 @@ mod tests {
             });
 
             let whole = client
-                .read_all_pages::<TracksList, SongRow>(&ListParams {
+                .read_all_pages::<TracksList, TrackRow>(&ListParams {
                     sort: Some(SortKey::Title),
                     limit: Some(1),
                     ..ListParams::default()
@@ -2468,7 +2471,7 @@ mod tests {
         #[tokio::test]
         async fn read_all_pages_pins_as_of_ms_once_for_relative_time_filters() {
             use ritornel_contract::{
-                FILTER_VERSION, Filter, ListParams, Page, Predicate, SongRow, TrackId,
+                FILTER_VERSION, Filter, ListParams, Page, Predicate, TrackId, TrackRow,
                 methods::TracksList,
             };
 
@@ -2485,7 +2488,7 @@ mod tests {
                     let params: ListParams = serde_json::from_value(req.params.unwrap()).unwrap();
                     seen_as_of.push(params.as_of_at_ms);
                     let id = Id::from_bytes([calls as u8; 16]);
-                    let song = SongRow {
+                    let song = TrackRow {
                         track_id: TrackId::from(id),
                         recording_id: id.into(),
                         release_id: None,
@@ -2527,7 +2530,7 @@ mod tests {
             });
 
             let whole = client
-                .read_all_pages::<TracksList, SongRow>(&ListParams {
+                .read_all_pages::<TracksList, TrackRow>(&ListParams {
                     filter: Some(Filter {
                         version: FILTER_VERSION,
                         predicate: Predicate::PlayedWithin { days: 7 },

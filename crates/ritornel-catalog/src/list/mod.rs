@@ -27,7 +27,7 @@ use std::fmt;
 use ritornel_contract::{
     AlbumLocateTarget, AlbumPage, AlbumRef, AlbumTile, AlbumsLocateParams, ArtistLocateTarget,
     ArtistRow, ArtistsLocateParams, Filter, Id, ListKind, ListParams, Located, Page, Query,
-    QueryCollection, Section, SongRow, SortKey, TrackId, TrackLocateTarget, TracksLocateParams,
+    QueryCollection, Section, SortKey, TrackId, TrackLocateTarget, TrackRow, TracksLocateParams,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -152,8 +152,8 @@ impl Catalog {
     }
 
     /// Reads one stateless page of track appearances matching `params`.
-    pub fn list_tracks(&self, params: &ListParams) -> Result<Page<SongRow>, ListError> {
-        self.list_page(ListKind::Songs, params, rows::songs)
+    pub fn list_tracks(&self, params: &ListParams) -> Result<Page<TrackRow>, ListError> {
+        self.list_page(ListKind::Tracks, params, rows::songs)
     }
 
     fn locate_in(
@@ -215,7 +215,7 @@ impl Catalog {
             TrackLocateTarget::Prefix { text } => open::LocateTarget::Prefix(text.clone()),
         };
         self.locate_in(
-            ListKind::Songs,
+            ListKind::Tracks,
             (&p.text, &p.filter, p.sort, p.as_of_at_ms),
             target,
         )
@@ -232,12 +232,12 @@ impl Catalog {
         start_track_id: Option<TrackId>,
     ) -> Result<(Vec<Id>, Option<usize>), ListError> {
         let QueryCollection::Tracks = collection;
-        let plan = open::Plan::from_parts(ListKind::Songs, text, filter, sort)?;
+        let plan = open::Plan::from_parts(ListKind::Tracks, text, filter, sort)?;
         let now_ms = self.now_ms();
         self.read_snapshot(move |connection| {
             let resolved = open::resolve(connection, &plan, now_ms, None, false)?;
             let start = match start_track_id {
-                Some(tid) => match open::key_of(connection, ListKind::Songs, tid.into(), None)? {
+                Some(tid) => match open::key_of(connection, ListKind::Tracks, tid.into(), None)? {
                     None => return Ok(Err("that song is gone".to_owned())),
                     Some(k) => match resolved.ids.iter().position(|id| *id == k) {
                         None => return Ok(Err("that song is not in the query".to_owned())),
@@ -341,7 +341,7 @@ pub fn row_tracks(
     let tracks: RowTracks = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    if kind == ListKind::Songs {
+    if kind == ListKind::Tracks {
         let releases: HashMap<i64, Option<i64>> = tracks.into_iter().collect();
         return Ok(ids
             .into_iter()
@@ -534,7 +534,7 @@ mod tests {
             }]),
             ..Query::default()
         };
-        let song_plan = open::Plan::of(ListKind::Songs, &q).unwrap();
+        let song_plan = open::Plan::of(ListKind::Tracks, &q).unwrap();
         let song_view = open::resolve(&replica, &song_plan, 0, None, false).unwrap();
         assert_eq!(song_view.ids, [30, 31]);
         let song_rows = rows::songs(&replica, &song_view.ids).unwrap();

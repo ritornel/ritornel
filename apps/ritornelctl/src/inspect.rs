@@ -137,7 +137,7 @@ fn format_storage(storage: &StorageStatus) -> String {
     ));
     parts.push(format!(
         "cache {}",
-        crate::status::size(storage.cache_bytes)
+        crate::status::size(storage.cache_used_bytes)
     ));
     parts.push(format!(
         "local backups {}",
@@ -286,7 +286,7 @@ mod tests {
                 total_bytes: Some(100_000_000_000),
                 library_db_bytes: None,
                 server_db_bytes: 128_000,
-                cache_bytes: 15_000_000,
+                cache_used_bytes: 15_000_000,
                 local_backups_bytes: 0,
                 logs_bytes: 4_000,
                 truncated: false,
@@ -375,7 +375,7 @@ mod tests {
                 total_bytes: None,
                 library_db_bytes: None,
                 server_db_bytes: 0,
-                cache_bytes: 0,
+                cache_used_bytes: 0,
                 local_backups_bytes: 0,
                 logs_bytes: 0,
                 truncated: true,

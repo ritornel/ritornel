@@ -610,8 +610,8 @@ async fn run_move(
     client
         .call::<PlaybackMove>(&PlaybackMoveParams {
             command_id: (key()?).into(),
-            from: from.into(),
-            to: to.into(),
+            from_player_id: from.into(),
+            to_player_id: to.into(),
             entry_id,
         })
         .await?;
@@ -1047,8 +1047,8 @@ mod tests {
             .await;
 
             assert_eq!(seen[1]["params"], json!({ "playerId": desk_id }));
-            assert_eq!(seen[2]["params"]["from"], json!(desk_id));
-            assert_eq!(seen[2]["params"]["to"], json!(living_id));
+            assert_eq!(seen[2]["params"]["fromPlayerId"], json!(desk_id));
+            assert_eq!(seen[2]["params"]["toPlayerId"], json!(living_id));
             assert_eq!(seen[2]["params"]["entryId"], json!(entry));
             assert!(
                 seen[2]["params"]["commandId"]
@@ -1087,8 +1087,8 @@ mod tests {
             .await;
 
             assert_eq!(seen[1]["params"], json!({ "playerId": porch_id }));
-            assert_eq!(seen[2]["params"]["from"], json!(porch_id));
-            assert_eq!(seen[2]["params"]["to"], json!(desk_id));
+            assert_eq!(seen[2]["params"]["fromPlayerId"], json!(porch_id));
+            assert_eq!(seen[2]["params"]["toPlayerId"], json!(desk_id));
             assert_eq!(seen[3]["params"], json!({ "playerId": desk_id }));
             assert_eq!(result.unwrap().unwrap().status, PlaybackStatus::Paused);
         }

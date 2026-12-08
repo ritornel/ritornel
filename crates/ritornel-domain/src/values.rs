@@ -170,8 +170,8 @@ pub struct AlbumShape {
     pub releases: u32,
     /// How many discs its fullest release has.
     pub discs: u32,
-    /// How many songs are on it, on all its releases.
-    pub songs: u32,
+    /// How many tracks are on it, on all its releases.
+    pub tracks: u32,
 }
 
 /// What a set of values would change: the albums the files they touch are
@@ -185,10 +185,10 @@ pub struct Preview {
     pub after: Vec<AlbumShape>,
     /// How many songs would be joined into another: two editions' copies of
     /// one song that the library holds as two, and would hold as one.
-    pub songs_joined: u32,
+    pub recordings_joined: u32,
     /// How many songs would be parted from one they are now: copies the
     /// library holds as one song, and would hold as two.
-    pub songs_parted: u32,
+    pub recordings_parted: u32,
 }
 
 /// Previews values: the projector run on the library as it is and with the
@@ -239,8 +239,8 @@ pub fn preview_between(
     Preview {
         now: shapes(&before, &files),
         after: shapes(&after, &files),
-        songs_joined: songs_merged(&before, &after),
-        songs_parted: songs_merged(&after, &before),
+        recordings_joined: songs_merged(&before, &after),
+        recordings_parted: songs_merged(&after, &before),
     }
 }
 
@@ -403,7 +403,7 @@ fn shapes(resolution: &Resolution, files: &BTreeSet<SourceItemKey>) -> Vec<Album
                     .map(|(_, (discs, _))| discs.len())
                     .max()
                     .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
-                songs: of_group.iter().map(|(_, (_, songs))| *songs).sum(),
+                tracks: of_group.iter().map(|(_, (_, songs))| *songs).sum(),
             })
         })
         .collect()

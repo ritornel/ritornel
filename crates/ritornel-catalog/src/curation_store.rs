@@ -547,7 +547,7 @@ fn chosen_from_cache(cache: &EvidenceCache, confirmation: &Confirmation) -> Resu
     if prop.fingerprint != confirmation.fingerprint {
         return Err(Error::PlanStale);
     }
-    if (prop.kind == "edition") != confirmation.release.is_some() {
+    if (prop.kind == "edition") != confirmation.mb_release_id.is_some() {
         return Err(Error::Invalid(
             "a yes to an edition names its release, and a yes to an album none",
         ));
@@ -556,13 +556,14 @@ fn chosen_from_cache(cache: &EvidenceCache, confirmation: &Confirmation) -> Resu
         .candidates
         .iter()
         .find(|c| {
-            c.release_group == confirmation.release_group && c.release == confirmation.release
+            c.release_group == confirmation.mb_release_group_id
+                && c.release == confirmation.mb_release_id
         })
         .ok_or(Error::NotFound("no such candidate"))?;
     let values: Vec<StoredValue> = cand.values.iter().map(StoredValue::from_value).collect();
     let candidate_json = serde_json::json!({
-        "releaseGroup": confirmation.release_group,
-        "release": confirmation.release,
+        "mbReleaseGroupId": confirmation.mb_release_group_id,
+        "mbReleaseId": confirmation.mb_release_id,
         "title": cand.title,
         "artist": cand.artist,
         "primaryType": cand.primary_type,
@@ -608,9 +609,9 @@ fn chosen_from_cache(cache: &EvidenceCache, confirmation: &Confirmation) -> Resu
         .iter()
         .map(|c| {
             serde_json::json!({
-                "releaseGroup": c.release_group,
+                "mbReleaseGroupId": c.release_group,
                 "title": c.title,
-                "release": c.release,
+                "mbReleaseId": c.release,
             })
         })
         .collect();
@@ -626,8 +627,8 @@ fn chosen_from_cache(cache: &EvidenceCache, confirmation: &Confirmation) -> Resu
         proposal: *confirmation.proposal_id.as_bytes(),
         kind: prop.kind.to_owned(),
         fingerprint: prop.fingerprint.clone(),
-        candidate: confirmation.release_group.clone(),
-        release: confirmation.release.clone(),
+        candidate: confirmation.mb_release_group_id.clone(),
+        release: confirmation.mb_release_id.clone(),
         items: prop.items.iter().copied().map(SourceItemKey::raw).collect(),
         onto: cand.onto.iter().copied().map(SourceItemKey::raw).collect(),
         values,
@@ -691,12 +692,12 @@ fn decode_answer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Answer, serde
         decision_id: public_id.into(),
         verb,
         proposal_id: rec.proposal_id.as_deref().and_then(kept_id),
-        release_group: said("/candidate/releaseGroup").or(rec.candidate),
+        mb_release_group_id: said("/candidate/mbReleaseGroupId").or(rec.candidate),
         kind: rec.proposal_kind,
-        release: said("/candidate/release"),
+        mb_release_id: said("/candidate/mbReleaseId"),
         title: said("/candidate/title"),
-        undoes: undoes.map(Into::into),
-        undone_by: undone_by.map(Into::into),
+        undoes_decision_id: undoes.map(Into::into),
+        undone_by_decision_id: undone_by.map(Into::into),
         files: u32::try_from(files).unwrap_or(u32::MAX),
         answered_at_ms,
     };
@@ -1205,14 +1206,14 @@ impl Catalog {
         let items: Vec<i64> = prop.items.iter().copied().map(SourceItemKey::raw).collect();
         let mut shown: Option<(Option<String>, String, String)> = None;
         let candidate = if params.stop_asking {
-            if params.release_group.is_some() || params.release.is_some() {
+            if params.mb_release_group_id.is_some() || params.mb_release_id.is_some() {
                 return Err(Error::Invalid(
                     "say no to a candidate, or stop asking, not both",
                 ));
             }
             None
         } else {
-            if params.release_group.is_none() && params.release.is_none() {
+            if params.mb_release_group_id.is_none() && params.mb_release_id.is_none() {
                 return Err(Error::Invalid("name the candidate to say no to"));
             }
             let cand = prop
@@ -1220,10 +1221,10 @@ impl Catalog {
                 .iter()
                 .find(|c| {
                     params
-                        .release_group
+                        .mb_release_group_id
                         .as_deref()
                         .is_none_or(|rg| c.release_group == rg)
-                        && c.release == params.release
+                        && c.release == params.mb_release_id
                 })
                 .ok_or(Error::NotFound("no such candidate"))?;
             shown = Some((
@@ -1233,7 +1234,7 @@ impl Catalog {
             ));
             Some(
                 params
-                    .release
+                    .mb_release_id
                     .clone()
                     .unwrap_or_else(|| cand.release_group.clone()),
             )
@@ -1241,8 +1242,8 @@ impl Catalog {
         let evidence = serde_json::json!({
             "kind": kind,
             "candidate": shown.map(|(title, artist, group)| serde_json::json!({
-                "releaseGroup": group,
-                "release": params.release,
+                "mbReleaseGroupId": group,
+                "mbReleaseId": params.mb_release_id,
                 "title": title,
                 "artist": artist,
             })),
@@ -1384,7 +1385,7 @@ impl Catalog {
     pub fn answers(&self, params: AnswersParams) -> Result<AnswerList, Error> {
         self.read_snapshot(move |connection| {
             let revision = revision(connection)?;
-            let before: Option<i64> = match params.before {
+            let before: Option<i64> = match params.before_decision_id {
                 Some(answer) => Some(
                     connection
                         .query_row(
@@ -1421,7 +1422,7 @@ impl Catalog {
             Ok(AnswerList {
                 library_revision: revision,
                 answers: listed.into_iter().map(|(answer, _)| answer).collect(),
-                next,
+                next_decision_id: next,
             })
         })
     }
@@ -1486,7 +1487,7 @@ impl Catalog {
                             )
                         })
                         .collect(),
-                    rests_on: evidence
+                    rests_on_decision_ids: evidence
                         .rests_on_answers
                         .iter()
                         .filter_map(|text| kept_id(text))

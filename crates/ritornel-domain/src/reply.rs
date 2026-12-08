@@ -8,6 +8,8 @@
 
 use serde_json::Value;
 
+use crate::extract::mbid;
+
 /// The version of how a reply is read into facts.
 pub const READER_VERSION: u32 = 1;
 
@@ -35,6 +37,10 @@ pub struct Unreadable(pub String);
 /// credited to, and which of its media the disc is. A disc MusicBrainz
 /// does not know (404, with its JSON error) states nothing. Anything else,
 /// or a reply about another disc, is unreadable, and is not a reply.
+///
+/// A release or a release group is named by its MusicBrainz ID in lower
+/// case: one whose ID is not shaped like a UUID is not read, so that what
+/// the contract carries as `mb…Id` always is one.
 pub fn read_disc_reply(disc_id: &str, status: u16, body: &str) -> Result<Vec<Fact>, Unreadable> {
     let reply: Value =
         serde_json::from_str(body).map_err(|error| Unreadable(format!("not JSON: {error}")))?;
@@ -56,7 +62,7 @@ pub fn read_disc_reply(disc_id: &str, status: u16, body: &str) -> Result<Vec<Fac
         .ok_or_else(|| Unreadable("no releases".to_owned()))?;
     let mut facts = Vec::new();
     for release in releases {
-        let Some(id) = text(release, "id") else {
+        let Some(id) = text(release, "id").as_deref().and_then(mbid) else {
             continue;
         };
         let mut say = |field: &'static str, value: Option<String>, ordinal: u32| {
@@ -80,7 +86,11 @@ pub fn read_disc_reply(disc_id: &str, status: u16, body: &str) -> Result<Vec<Fac
             &mut say,
         );
         if let Some(group) = release.get("release-group") {
-            say("mb_release_group", text(group, "id"), 0);
+            say(
+                "mb_release_group",
+                text(group, "id").as_deref().and_then(mbid),
+                0,
+            );
             say("release_group_title", text(group, "title"), 0);
             // The album's own credit, which an edition's may differ from.
             say_credits(
@@ -165,6 +175,8 @@ fn text(value: &Value, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     const DISC: &str = "YuBQA_w4y7cbiR1haQP4UVic4Ko-";
@@ -242,11 +254,13 @@ mod tests {
 
     #[test]
     fn the_albums_own_credit_is_read_with_each_join_at_its_place() {
-        let body = r#"{"id":"YuBQA_w4y7cbiR1haQP4UVic4Ko-","releases":[{"id":"r",
+        let body = r#"{"id":"YuBQA_w4y7cbiR1haQP4UVic4Ko-","releases":[
+          {"id":"00000000-0000-4000-8000-0000000000c1",
           "artist-credit":[{"name":"A","joinphrase":"","artist":{"id":"a"}},
                            {"name":"B","joinphrase":" feat. ","artist":{"id":"b"}},
                            {"name":"C","artist":{"id":"c"}}],
-          "release-group":{"id":"g","artist-credit":[{"name":"A","artist":{"id":"a"}}]}}]}"#;
+          "release-group":{"id":"00000000-0000-4000-8000-0000000000b1",
+                           "artist-credit":[{"name":"A","artist":{"id":"a"}}]}}]}"#;
         let facts = read_disc_reply(DISC, 200, body).unwrap();
         let of = |field: &str| -> Vec<(u32, &str)> {
             facts
@@ -259,5 +273,26 @@ mod tests {
         assert_eq!(of("album_artist_join"), [(1, " feat. ")]);
         assert_eq!(of("group_artist"), [(0, "A")]);
         assert_eq!(of("mb_group_artist"), [(0, "a")]);
+    }
+
+    #[test]
+    fn release_and_group_ids_are_read_only_as_lower_case_uuids() {
+        let body = r#"{"id":"YuBQA_w4y7cbiR1haQP4UVic4Ko-","releases":[
+          {"id":"r","title":"Not a UUID","release-group":{"id":"g0"}},
+          {"id":"00000000-0000-4000-8000-0000000000C1","title":"Upper case",
+           "release-group":{"id":"g1","title":"A group not a UUID"}},
+          {"id":"00000000-0000-4000-8000-0000000000c2","title":"Both",
+           "release-group":{"id":"00000000-0000-4000-8000-0000000000B2"}}]}"#;
+        let facts = read_disc_reply(DISC, 200, body).unwrap();
+        let releases: BTreeSet<&str> = facts.iter().map(|fact| fact.release.as_str()).collect();
+        assert_eq!(releases, BTreeSet::from([ONE, DELUXE]));
+        assert_eq!(
+            facts_of(&facts, ONE, "mb_release_group"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            facts_of(&facts, DELUXE, "mb_release_group"),
+            ["00000000-0000-4000-8000-0000000000b2"]
+        );
     }
 }

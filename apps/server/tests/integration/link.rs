@@ -22,8 +22,8 @@ use ritornel_client::contract::{
     Permission, PermissionSet, PlaySource, PlaybackCommandParams, PlaybackGetParams,
     PlaybackPlayParams, PlaybackStatus, PlayerKind, QueryCollection, QueueOrder, QueueWindowParams,
     RatingSetParams, ScanStartParams, SecretString, SecretUrl, ServerRole, SetBy,
-    SetServerSettingsParams, SongRow, SourcesAddParams, TokenRole, Topic, TrackId, capability, hex,
-    link_request_proof, route,
+    SetServerSettingsParams, SourcesAddParams, TokenRole, Topic, TrackId, TrackRow, capability,
+    hex, link_request_proof, route,
 };
 use ritornel_client::{Client, Credential};
 use ritornel_engine::{OsEntropy, SystemClock};
@@ -1678,7 +1678,7 @@ async fn delivered(scratch: &Scratch) {
     }
 }
 
-fn song_ids(rows: &[SongRow]) -> Vec<ritornel_client::contract::TrackId> {
+fn song_ids(rows: &[TrackRow]) -> Vec<ritornel_client::contract::TrackId> {
     rows.iter().map(|song| song.track_id).collect()
 }
 
@@ -4034,8 +4034,8 @@ async fn moving_music_between_three_players_keeps_queue_order_position_and_one_r
         let move_to = |from, to, entry| {
             json!({
                 "commandId":CommandId::from(key()),
-                "from":PlayerId::from(from),
-                "to":PlayerId::from(to),
+                "fromPlayerId": PlayerId::from(from),
+                "toPlayerId": PlayerId::from(to),
                 "entryId":entry,
             })
         };
@@ -4213,8 +4213,8 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
         let outbound = json!({
             "commandId":CommandId::from(key()),
             "entryId":entry,
-            "from":PlayerId::from(hub.server_id()),
-            "to":PlayerId::from(id),
+            "fromPlayerId": PlayerId::from(hub.server_id()),
+            "toPlayerId": PlayerId::from(id),
         });
         let respond = async |c: &Client, r: Request, outcome| {
             c.respond(Response {
@@ -4253,8 +4253,8 @@ async fn refused_load_preserves_the_source_and_an_unanswered_release_retries_on_
         let inbound = json!({
             "commandId":CommandId::from(key()),
             "entryId":entry,
-            "from":PlayerId::from(id),
-            "to":PlayerId::from(hub.server_id()),
+            "fromPlayerId": PlayerId::from(id),
+            "toPlayerId": PlayerId::from(hub.server_id()),
         });
         let (receipt, ()) = tokio::join!(h.call_raw("playback.move", inbound.clone()), async {
             loop {
@@ -4322,7 +4322,7 @@ async fn recover_lost_load(destination_kept_queue: bool) {
         let state = move_track(&controller, tone).await;
         let movement = json!({
             "commandId": CommandId::from(key()), "entryId": state["entryId"],
-            "from": PlayerId::from(hub.server_id()), "to": PlayerId::from(id),
+            "fromPlayerId": PlayerId::from(hub.server_id()), "toPlayerId": PlayerId::from(id),
         });
         let (lost, attempt) = tokio::join!(
             controller.call_raw("playback.move", movement.clone()),
@@ -4482,8 +4482,8 @@ async fn a_move_to_a_satellite_and_repeat_one_each_show_a_new_now_playing() {
         shown(&fake, 1).await;
         let movement = json!({
             "commandId": CommandId::from(key()),
-            "from": PlayerId::from(hub.server_id()),
-            "to": PlayerId::from(desk.server_id()),
+            "fromPlayerId": PlayerId::from(hub.server_id()),
+            "toPlayerId": PlayerId::from(desk.server_id()),
             "entryId": state["entryId"]
         });
         h.call_raw("playback.move", movement).await.unwrap();
@@ -5550,8 +5550,8 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
         let movement = json!({
             "commandId": CommandId::from(key()),
             "entryId": state["entryId"],
-            "from": PlayerId::from(hub.server_id()),
-            "to": PlayerId::from(id),
+            "fromPlayerId": PlayerId::from(hub.server_id()),
+            "toPlayerId": PlayerId::from(id),
         });
         let (moved, ()) = tokio::join!(controller.call_raw("playback.move", movement), async {
             let load = requests.recv().await.unwrap();
@@ -5577,8 +5577,8 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
         let movement2 = json!({
             "commandId": CommandId::from(key()),
             "entryId": state2["entryId"],
-            "from": PlayerId::from(hub.server_id()),
-            "to": PlayerId::from(id),
+            "fromPlayerId": PlayerId::from(hub.server_id()),
+            "toPlayerId": PlayerId::from(id),
         });
         let (failed, ()) = tokio::join!(controller.call_raw("playback.move", movement2), async {
             let load = requests.recv().await.unwrap();
@@ -5658,8 +5658,8 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
         let stale_key = key();
         let stale_move = ritornel_contract::PlaybackMoveParams {
             command_id: stale_key.into(),
-            from: hub.server_id().into(),
-            to: away_id.into(),
+            from_player_id: hub.server_id().into(),
+            to_player_id: away_id.into(),
             entry_id: key().into(),
         };
         let stale_journal = ritornel_playback::PendingMove {
@@ -5701,8 +5701,8 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
         let fresh = json!({
             "commandId": CommandId::from(key()),
             "entryId": state["entryId"],
-            "from": PlayerId::from(hub.server_id()),
-            "to": PlayerId::from(desk.server_id()),
+            "fromPlayerId": PlayerId::from(hub.server_id()),
+            "toPlayerId": PlayerId::from(desk.server_id()),
         });
         let receipt = controller.call_raw("playback.move", fresh).await.unwrap();
         assert_eq!(receipt["status"], "done");
@@ -5758,8 +5758,8 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
         let outbound = json!({
             "commandId": CommandId::from(key()),
             "entryId": entry_id,
-            "from": PlayerId::from(hub_id),
-            "to": PlayerId::from(desk_id),
+            "fromPlayerId": PlayerId::from(hub_id),
+            "toPlayerId": PlayerId::from(desk_id),
         });
         let (refused, snapshot) =
             tokio::join!(controller.call_raw("playback.move", outbound), async {
@@ -5781,8 +5781,8 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
         let inbound = json!({
             "commandId": CommandId::from(move_key),
             "entryId": entry_id,
-            "from": PlayerId::from(desk_id),
-            "to": PlayerId::from(hub_id),
+            "fromPlayerId": PlayerId::from(desk_id),
+            "toPlayerId": PlayerId::from(hub_id),
         });
         let (moved, ()) = tokio::join!(controller.call_raw("playback.move", inbound), async {
             loop {
@@ -5839,8 +5839,8 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
                 "playback.move",
                 json!({
                     "commandId": CommandId::from(key()),
-                    "from": PlayerId::from(hub_id),
-                    "to": PlayerId::from(desk_id),
+                    "fromPlayerId": PlayerId::from(hub_id),
+                    "toPlayerId": PlayerId::from(desk_id),
                     "entryId": entry_id,
                 }),
             )
@@ -5970,7 +5970,7 @@ async fn a_satellite_hands_every_devices_call_to_its_hub_but_the_one_that_names_
         let set = serde_json::from_value(serde_json::json!({
             "commandId": CommandId::from(key()), "deviceId": DeviceId::from(device_id),
             "rules": [{
-                "syncRuleId": SyncRuleId::from(key()), "role": "in_order", "list": "songs",
+                "syncRuleId": SyncRuleId::from(key()), "role": "in_order", "list": "tracks",
                 "query": {},
                 "unit": "tracks",
             }],

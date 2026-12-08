@@ -22,8 +22,8 @@ use ritornel_contract::{
     PlaybackStatus, PlayerLoadTracksParams, ProgressEvent, QueryCollection, QueueAddParams,
     QueueClearParams, QueueEditParams, QueueEntry, QueueEvent, QueueMoveParams, QueueOrder,
     QueuePlace, QueueRemoveParams, QueueWindow, QueueWindowParams, Receipt, Repeat, RpcError,
-    SkipDirection, SongRow, SortKey, Source, SourceItems, SourcesItemsParams, TrackId,
-    TrackLocateTarget, TrackSummary, TracksLocateParams,
+    SkipDirection, SortKey, Source, SourceItems, SourcesItemsParams, TrackId, TrackLocateTarget,
+    TrackRow, TrackSummary, TracksLocateParams,
 };
 use ritornel_engine::{Command, Fingerprint, LibraryStore, MAX_PAGE_ROWS, ServerStore, unsigned};
 use ritornel_playback::{
@@ -1034,7 +1034,7 @@ impl Core {
             loop {
                 let rem = MAX_QUERY_FROM_HUB.saturating_sub(offset);
                 let limit = rem.clamp(1, MAX_PAGE_ROWS as usize);
-                let page: Page<SongRow> = forward_typed::<TracksList>(
+                let page: Page<TrackRow> = forward_typed::<TracksList>(
                     &uplink,
                     &session,
                     &ListParams {

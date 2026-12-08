@@ -7,7 +7,7 @@ use std::path::Path;
 use ritornel_contract::{
     EntityProvenance, Id, InspectedAudioAsset, InspectedDelivery, InspectedIdentifierClaim,
     InspectedIdentityExclusion, InspectedIngestConflict, InspectedMetadataClaim,
-    InspectedObservation, InspectedPlayCorrection, InspectedSourceItem, InspectedSourceRevision,
+    InspectedObservation, InspectedPlayAdjustment, InspectedSourceItem, InspectedSourceRevision,
     LibraryRevisionEntry, LibraryRevisionsPage, OpsEntityKind, OpsEntityParams, PlayProvenance,
     hex,
 };
@@ -29,8 +29,8 @@ const MAX_PARSED_JSON_BYTES: usize = 8192;
 /// Maximum source items loaded by one `ops.entity` call.
 const MAX_ENTITY_SOURCE_ITEMS: i64 = 64;
 
-/// Maximum child rows per provenance list (`revisions`, `claims`, `assignments`,
-/// `decisions`, `exclusions`, `observations`, `deliveries`, `corrections`).
+/// Maximum child rows per provenance list (`revisions`, `claims`, `exclusions`,
+/// `observations`, `deliveries`, `adjustments`).
 const MAX_PROVENANCE_CHILDREN: i64 = 64;
 
 /// Queue and conflict counts from `library.db`.
@@ -73,6 +73,33 @@ fn id_from_column(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Id> {
 fn opt_id<T: From<Id>>(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<T>> {
     let bytes: Option<Vec<u8>> = row.get(idx)?;
     Ok(bytes.as_deref().and_then(id_from_blob).map(Into::into))
+}
+
+/// A stored word in column `idx`, as the wire enum that spells it the same,
+/// or `None` for `NULL`. One this server does not know is refused.
+fn opt_word<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<T>> {
+    use serde::de::IntoDeserializer;
+    let Some(word) = row.get_ref(idx)?.as_str_or_null()? else {
+        return Ok(None);
+    };
+    let read: Result<T, serde::de::value::Error> = T::deserialize(word.into_deserializer());
+    read.map(Some).map_err(|_| {
+        let column = row.as_ref().column_name(idx).unwrap_or("a column");
+        ritornel_store::sql_row::unknown_word(idx, column, word)
+    })
+}
+
+/// As [`opt_word`], for a column that is never `NULL`.
+fn word<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<T> {
+    opt_word(row, idx)?.ok_or_else(|| {
+        rusqlite::Error::InvalidColumnType(idx, "a word".to_owned(), rusqlite::types::Type::Null)
+    })
 }
 
 fn query_vec<T, P: rusqlite::Params>(
@@ -156,8 +183,8 @@ impl LibraryStore {
                         rev: unsigned(row.get(0)?),
                         command_id: opt_id(row, 1)?,
                         method: row.get(2)?,
-                        client_session_id: opt_id(row, 3)?,
-                        client_kind: row.get(4)?,
+                        actor_session_id: opt_id(row, 3)?,
+                        actor_kind: opt_word(row, 4)?,
                         committed_at_ms: row.get(5)?,
                     })
                 },
@@ -208,7 +235,7 @@ impl LibraryStore {
                         row_id: row.get(0)?,
                         endpoint_name: row.get(1)?,
                         endpoint_kind: row.get(2)?,
-                        source_key: format_key(&source_key),
+                        external_key: format_key(&source_key),
                         existing_observation_row_id: row.get(4)?,
                         payload: parse_json_or_string(&payload_json),
                         received_at_ms: row.get(6)?,
@@ -377,12 +404,11 @@ impl LibraryStore {
                 title,
                 artist,
                 source_items,
-                entity_decisions: Vec::new(),
             }))
         })
     }
 
-    /// Reads a derived `play_event` along with its raw observations, deliveries, and corrections.
+    /// Reads a derived `play_event` along with its raw observations, deliveries, and adjustments.
     pub fn inspect_play(&self, play_id: Id) -> Result<Option<PlayProvenance>, Error> {
         self.read_snapshot(move |connection| {
             let Some((play_row_id, mut play)) = connection
@@ -424,7 +450,7 @@ impl LibraryStore {
                                 evidence_class: row.get(14)?,
                                 played_ms: row.get::<_, Option<i64>>(15)?.map(unsigned),
                                 track_duration_ms: row.get::<_, Option<i64>>(16)?.map(unsigned),
-                                outcome: row.get(17)?,
+                                outcome: word(row, 17)?,
                                 counts: row.get::<_, i64>(18)? != 0,
                                 count_basis: row.get(19)?,
                                 play_rule_version: unsigned_u32(row.get(20)?),
@@ -432,7 +458,7 @@ impl LibraryStore {
                                 excluded: row.get::<_, i64>(22)? != 0,
                                 observations: Vec::new(),
                                 deliveries: Vec::new(),
-                                corrections: Vec::new(),
+                                adjustments: Vec::new(),
                             },
                         ))
                     },
@@ -455,27 +481,22 @@ impl LibraryStore {
                 [play_row_id, MAX_PROVENANCE_CHILDREN],
                 |row| {
                     let source_key: Vec<u8> = row.get(6)?;
-                    let raw_kind: String = row.get(3)?;
+                    let kind: String = row.get(3)?;
                     let payload_json: String = row.get(10)?;
                     let said: Said = matches!(
-                        raw_kind.as_str(),
+                        kind.as_str(),
                         "capture" | "scrobble_import" | "stream_import"
                     )
                     .then(|| serde_json::from_str(&payload_json).unwrap_or_default())
                     .unwrap_or_default();
-                    let kind = match raw_kind.as_str() {
-                        "capture" => "listen",
-                        "scrobble_import" => "import",
-                        other => other,
-                    };
                     Ok(InspectedObservation {
                         row_id: row.get(0)?,
                         endpoint_name: row.get(1)?,
                         endpoint_kind: row.get(2)?,
-                        kind: kind.to_owned(),
+                        kind,
                         role: row.get(4)?,
                         joined_by: row.get(5)?,
-                        source_key: format_key(&source_key),
+                        external_key: format_key(&source_key),
                         captured_at_ms: row.get(7)?,
                         received_at_ms: row.get(8)?,
                         clock_skew_ms: row.get(9)?,
@@ -503,7 +524,7 @@ impl LibraryStore {
                 [play_row_id, MAX_PROVENANCE_CHILDREN],
                 map_delivery_row,
             )?;
-            play.corrections = query_vec(
+            play.adjustments = query_vec(
                 connection,
                 "SELECT DISTINCT oc.observation_id, oc.verb, oc.note,
                         ct.target_observation_id, rec.public_uuid, ho.received_at_ms,
@@ -542,7 +563,7 @@ impl LibraryStore {
                  ORDER BY oc.observation_id ASC LIMIT ?2",
                 [play_row_id, MAX_PROVENANCE_CHILDREN],
                 |row| {
-                    Ok(InspectedPlayCorrection {
+                    Ok(InspectedPlayAdjustment {
                         observation_row_id: row.get(0)?,
                         verb: row.get(1)?,
                         note: row.get(2)?,
@@ -632,8 +653,6 @@ fn load_inspected_source_item(
                         revisions: Vec::new(),
                         identifier_claims: Vec::new(),
                         metadata_claims: Vec::new(),
-                        assignments: Vec::new(),
-                        decisions: Vec::new(),
                         exclusions: Vec::new(),
                     },
                 ))
@@ -654,7 +673,7 @@ fn load_inspected_source_item(
         |row| {
             let payload_hash: Vec<u8> = row.get(2)?;
             Ok(InspectedSourceRevision {
-                revision_no: unsigned_u32(row.get(0)?),
+                revision_number: unsigned_u32(row.get(0)?),
                 observed_at_ms: row.get(1)?,
                 payload_hash: hex::encode(&payload_hash),
                 audio_asset_id: opt_id(row, 3)?,
@@ -718,8 +737,8 @@ fn load_inspected_source_item(
     }
 
     let mut stmt = connection.prepare(
-        "SELECT d.id, coalesce(d.actor_kind, d.decision_origin), d.record,
-                d.decided_at_ms, d.actor_session_uuid
+        "SELECT d.id, d.decision_origin, d.record, d.decided_at_ms,
+                d.actor_session_uuid, d.actor_kind
          FROM curation_decision d
          WHERE d.kind = 'exclude'
            AND NOT EXISTS (SELECT 1 FROM curation_decision w WHERE w.withdraws_id = d.id)
@@ -743,7 +762,8 @@ fn load_inspected_source_item(
             item.exclusions.push(InspectedIdentityExclusion {
                 row_id: row.get(0)?,
                 recording_id: Id::from_bytes(rec_pid).into(),
-                actor_kind: row.get(1)?,
+                decision_origin: word(row, 1)?,
+                actor_kind: opt_word(row, 5)?,
                 actor_session_id: opt_id(row, 4)?,
                 reason: dec.get("reason").and_then(Value::as_str).map(str::to_owned),
                 created_at_ms: row.get(3)?,
@@ -761,7 +781,7 @@ fn load_inspected_source_item(
 mod tests {
     use std::sync::Arc;
 
-    use ritornel_contract::{OpsDb, OpsTableParams};
+    use ritornel_contract::{ActorKind, DecisionOrigin, OpsDb, OpsTableParams};
 
     use super::*;
     use crate::{OsEntropy, ServerStore, SystemClock};
@@ -898,11 +918,22 @@ mod tests {
         let exclusions: Vec<_> = item
             .exclusions
             .iter()
-            .map(|one| (one.actor_kind.as_str(), one.actor_session_id.map(Id::from)))
+            .map(|one| {
+                (
+                    one.decision_origin,
+                    one.actor_kind,
+                    one.actor_session_id.map(Id::from),
+                )
+            })
             .collect();
-        assert_eq!(exclusions, [("server", linked), ("agent", None)]);
-        assert!(item.assignments.is_empty());
-        assert!(item.decisions.is_empty());
+        let actor = DecisionOrigin::Actor;
+        assert_eq!(
+            exclusions,
+            [
+                (actor, Some(ActorKind::Server), linked),
+                (actor, Some(ActorKind::Agent), None)
+            ]
+        );
 
         // The rows themselves, as `ops.table` shows them.
         let page = library
@@ -1110,7 +1141,7 @@ mod tests {
     }
 
     #[test]
-    fn ops_play_maps_observation_kinds_to_wire_names() {
+    fn ops_play_shows_observation_kinds_as_stored() {
         let at = crate::invent::testing::library(1);
         let library = &at.store;
         let play_uuid = Id::from_bytes([0xaa; 16]);
@@ -1167,8 +1198,8 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                ("listen", Some("Captured Song"), Some(180_000)),
-                ("import", Some("Imported Song"), None),
+                ("capture", Some("Captured Song"), Some(180_000)),
+                ("scrobble_import", Some("Imported Song"), None),
             ]
         );
     }

@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumRef, AlbumTile, ArtistRow, Quality, Shelf, SongRow};
+use crate::{AlbumRef, AlbumTile, ArtistRow, Quality, Shelf, TrackRow};
 use crate::{ArtistId, ReleaseGroupId, ReleaseId};
 
 /// The colour a picture is mostly made of: the hue it has most of,
@@ -132,7 +132,7 @@ pub struct AlbumPage {
     /// The shelf its artist's discography files it on.
     pub shelf: Shelf,
     /// Its tracks, in disc and track order.
-    pub tracks: Vec<SongRow>,
+    pub tracks: Vec<TrackRow>,
     /// The other versions of the record: every other release of its group,
     /// oldest first.
     pub versions: Vec<AlbumVersion>,

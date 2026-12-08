@@ -154,9 +154,8 @@ impl Core {
             library,
             library_revision,
             queues: QueueDepths {
-                outbox: srv_queues.outbox,
-                listen_staging_open: srv_queues.listen_staging_open,
-                listen_staging_closed: srv_queues.listen_staging_closed,
+                observation_outbox_pending: srv_queues.pending,
+                observation_outbox_open: srv_queues.open,
                 history_delivery_pending: lib_queues.history_delivery_pending,
                 history_delivery_refused: lib_queues.history_delivery_refused,
                 history_delivery_unknown: lib_queues.history_delivery_unknown,
@@ -185,7 +184,7 @@ impl Core {
                             ErrorCode::Unsupported,
                             "the library database lives on the hub",
                         )
-                        .with_reason(ErrorReason::OnTheHub));
+                        .with_reason(ErrorReason::HubOnly));
                     }
                     return Err(no_library());
                 };
@@ -441,7 +440,7 @@ impl Core {
             total_bytes,
             library_db_bytes,
             server_db_bytes: db_total_bytes(&self.dir.server_db()),
-            cache_bytes,
+            cache_used_bytes: cache_bytes,
             local_backups_bytes,
             logs_bytes,
             truncated: cache_truncated || backups_truncated || logs_truncated,

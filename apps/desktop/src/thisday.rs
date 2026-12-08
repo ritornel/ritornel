@@ -224,7 +224,7 @@ mod tests {
             outcome: PlayOutcome::Listened,
             counts: true,
             excluded: false,
-            listens: Vec::new(),
+            captures: Vec::new(),
         }
     }
 

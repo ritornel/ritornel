@@ -335,7 +335,7 @@ impl Descriptor {
     /// capabilities for `Forward` methods). For single-player `playback.*` /
     /// `queue.*` calls (`M::PLAYER_ROUTED`), this checks local playback
     /// capability (`Capability::Playback`); callers targeting a remote player
-    /// via `params.player` gate on [`can_feature`](Self::can_feature) with
+    /// via `params.playerId` gate on [`can_feature`](Self::can_feature) with
     /// [`Capability::Players`]. `link_only` methods return `false` for ordinary
     /// clients.
     pub fn can<M: Method>(&self) -> bool {
@@ -555,11 +555,11 @@ pub struct HealthProblem {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum HealthProblemKind {
-    /// The player cannot save the listen it is recording.
-    ListenUnsaved,
-    /// Listens saved on this server have failed to reach history. They are
-    /// tried again.
-    ListensUndelivered,
+    /// The player cannot save the capture it is recording.
+    CaptureUnsaved,
+    /// Captures saved on this server have failed to reach history. They
+    /// are tried again.
+    CapturesUndelivered,
     /// A note: scrobbles were sent and never answered, and no import has
     /// brought them back since, so the service may not have them. One an
     /// import brings back stops counting here, as does one an import shows
@@ -588,8 +588,8 @@ impl HealthProblemKind {
     /// The kind as it is written on the wire.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ListenUnsaved => "listen_unsaved",
-            Self::ListensUndelivered => "listens_undelivered",
+            Self::CaptureUnsaved => "capture_unsaved",
+            Self::CapturesUndelivered => "captures_undelivered",
             Self::ScrobblesUnknown => "scrobbles_unknown",
             Self::ScrobblesWithdrawn => "scrobbles_withdrawn",
             Self::ScrobblesRefused => "scrobbles_refused",

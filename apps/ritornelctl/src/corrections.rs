@@ -196,7 +196,7 @@ pub(crate) fn preview(
             client
                 .call::<CurationPreview>(&PreviewParams {
                     choices: Vec::new(),
-                    undo,
+                    undo_decision_ids: undo,
                 })
                 .await
         })?;
@@ -210,8 +210,8 @@ pub(crate) fn preview(
                 proposal_id: (text
                     .parse::<ProposalId>()
                     .map_err(|_| Error::Usage("preview needs proposal IDs"))?),
-                release_group: args.candidate.clone(),
-                release: args.release.clone(),
+                mb_release_group_id: args.candidate.clone(),
+                mb_release_id: args.release.clone(),
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -219,7 +219,7 @@ pub(crate) fn preview(
         client
             .call::<CurationPreview>(&PreviewParams {
                 choices,
-                undo: Vec::new(),
+                undo_decision_ids: Vec::new(),
             })
             .await
     })?;
@@ -281,19 +281,19 @@ pub(crate) fn confirm(
             let chosen = got.proposal.candidates.iter().find(|one| {
                 candidate
                     .as_ref()
-                    .is_none_or(|group| *group == one.release_group)
+                    .is_none_or(|group| *group == one.mb_release_group_id)
                     && release
                         .as_ref()
-                        .is_none_or(|release| one.release.as_ref() == Some(release))
+                        .is_none_or(|release| one.mb_release_id.as_ref() == Some(release))
             });
             answers.push(Confirmation {
                 proposal_id,
-                release_group: chosen
-                    .map(|one| one.release_group.clone())
+                mb_release_group_id: chosen
+                    .map(|one| one.mb_release_group_id.clone())
                     .or_else(|| candidate.clone())
                     .ok_or_else(|| no_matching_candidate(proposal_id.into()))?,
-                release: chosen
-                    .and_then(|one| one.release.clone())
+                mb_release_id: chosen
+                    .and_then(|one| one.mb_release_id.clone())
                     .or_else(|| release.clone()),
                 fingerprint: fingerprint.clone().unwrap_or(got.proposal.fingerprint),
             });
@@ -344,7 +344,7 @@ pub(crate) fn undo(args: &UndoArgs, env: local::Env<'_>, out: &mut dyn Write) ->
     let resting: Vec<DecisionId> = done
         .answers
         .iter()
-        .filter_map(|written| written.undoes)
+        .filter_map(|written| written.undoes_decision_id)
         .filter(|answer| !asked.contains(answer))
         .collect();
     if !args.server.json && !resting.is_empty() {
@@ -376,21 +376,21 @@ pub(crate) fn decline(
         let chosen = got.proposal.candidates.iter().find(|one| {
             candidate
                 .as_ref()
-                .is_none_or(|group| *group == one.release_group)
+                .is_none_or(|group| *group == one.mb_release_group_id)
                 && release
                     .as_ref()
-                    .is_none_or(|release| one.release.as_ref() == Some(release))
+                    .is_none_or(|release| one.mb_release_id.as_ref() == Some(release))
         });
         client
             .call::<CurationApply>(&CurationApplyParams::Decline(DeclineParams {
                 command_id: (ritornel_client::idempotency_key()?).into(),
                 proposal_id,
                 fingerprint: got.proposal.fingerprint,
-                release_group: chosen
-                    .map(|one| one.release_group.clone())
+                mb_release_group_id: chosen
+                    .map(|one| one.mb_release_group_id.clone())
                     .or_else(|| candidate.clone()),
-                release: chosen
-                    .and_then(|one| one.release.clone())
+                mb_release_id: chosen
+                    .and_then(|one| one.mb_release_id.clone())
                     .or_else(|| release.clone()),
                 stop_asking: false,
             }))
@@ -420,8 +420,8 @@ pub(crate) fn stop(
                 command_id: (ritornel_client::idempotency_key()?).into(),
                 proposal_id,
                 fingerprint: got.proposal.fingerprint,
-                release_group: None,
-                release: None,
+                mb_release_group_id: None,
+                mb_release_id: None,
                 stop_asking: true,
             }))
             .await
@@ -472,7 +472,7 @@ pub(crate) fn answers(
         })
         .transpose()?;
     let params = AnswersParams {
-        before,
+        before_decision_id: before,
         limit: args.limit,
     };
     let list = server::ask(&args.server, env, async |client| {
@@ -517,7 +517,7 @@ fn render_no(done: &Answered, said: &str) -> String {
 fn render_answered(done: &Answered) -> String {
     let mut text = String::new();
     for answer in &done.answers {
-        match (answer.proposal_id, answer.undoes) {
+        match (answer.proposal_id, answer.undoes_decision_id) {
             (Some(proposal), _) => {
                 text.push_str(&format!("{}  yes to {proposal}\n", answer.decision_id))
             }
@@ -543,7 +543,7 @@ fn render_answers(list: &AnswerList) -> String {
     for answer in &list.answers {
         text.push_str(&answer_line(answer));
     }
-    if let Some(next) = list.next {
+    if let Some(next) = list.next_decision_id {
         text.push_str(&format!("\nMore with --before {next}\n"));
     }
     text
@@ -563,9 +563,9 @@ fn render_answer(got: &AnswerGot) -> String {
             candidate.title.as_deref().unwrap_or("an untitled album"),
             candidate.artist.as_deref().unwrap_or("?"),
             candidate
-                .release
+                .mb_release_id
                 .as_ref()
-                .unwrap_or(&candidate.release_group)
+                .unwrap_or(&candidate.mb_release_group_id)
         ));
     }
     if evidence.candidates.len() > 1 {
@@ -574,7 +574,10 @@ fn render_answer(got: &AnswerGot) -> String {
             text.push_str(&format!(
                 "  {} ({})\n",
                 shown.title.as_deref().unwrap_or("an untitled album"),
-                shown.release.as_ref().unwrap_or(&shown.release_group)
+                shown
+                    .mb_release_id
+                    .as_ref()
+                    .unwrap_or(&shown.mb_release_group_id)
             ));
         }
     }
@@ -604,9 +607,9 @@ fn render_answer(got: &AnswerGot) -> String {
             ));
         }
     }
-    if !evidence.rests_on.is_empty() {
+    if !evidence.rests_on_decision_ids.is_empty() {
         text.push_str("Undone with:\n");
-        for answer in &evidence.rests_on {
+        for answer in &evidence.rests_on_decision_ids {
             text.push_str(&format!("  {answer}\n"));
         }
     }
@@ -615,7 +618,7 @@ fn render_answer(got: &AnswerGot) -> String {
 
 fn answer_line(answer: &Answer) -> String {
     let said = match answer.verb {
-        AnswerVerb::Confirm => match &answer.release {
+        AnswerVerb::Confirm => match &answer.mb_release_id {
             Some(release) => format!(
                 "yes: edition {} (release {release}), {}",
                 answer.title.as_deref().unwrap_or("an untitled release"),
@@ -624,7 +627,7 @@ fn answer_line(answer: &Answer) -> String {
             None => format!(
                 "yes: {} ({}), {}",
                 answer.title.as_deref().unwrap_or("an album"),
-                answer.release_group.as_deref().unwrap_or("?"),
+                answer.mb_release_group_id.as_deref().unwrap_or("?"),
                 plural(answer.files, "file", "files")
             ),
         },
@@ -632,9 +635,9 @@ fn answer_line(answer: &Answer) -> String {
             "no: not {} ({}), {}",
             answer.title.as_deref().unwrap_or("that album"),
             answer
-                .release
+                .mb_release_id
                 .as_deref()
-                .or(answer.release_group.as_deref())
+                .or(answer.mb_release_group_id.as_deref())
                 .unwrap_or("?"),
             plural(answer.files, "file", "files")
         ),
@@ -642,11 +645,14 @@ fn answer_line(answer: &Answer) -> String {
         AnswerVerb::KeepApart => "no: keep two albums apart".to_owned(),
         AnswerVerb::Undo => format!(
             "undid {}",
-            answer.undoes.map(|id| id.to_string()).unwrap_or_default()
+            answer
+                .undoes_decision_id
+                .map(|id| id.to_string())
+                .unwrap_or_default()
         ),
     };
     let undone = answer
-        .undone_by
+        .undone_by_decision_id
         .map_or_else(String::new, |by| format!(", undone by {by}"));
     format!("{}  {said}{undone}\n", answer.decision_id)
 }
@@ -660,7 +666,7 @@ fn change(change: ProposalChange) -> &'static str {
 }
 
 fn candidate(candidate: &ProposalCandidate) -> String {
-    if let Some(release) = &candidate.release {
+    if let Some(release) = &candidate.mb_release_id {
         let title = candidate.title.as_deref().unwrap_or("an untitled release");
         let mut about = vec![format!("release {release}")];
         about.extend(candidate.country.clone());
@@ -749,7 +755,7 @@ fn render_proposal(proposal: &Proposal) -> String {
     for (number, option) in (1..).zip(&proposal.candidates) {
         text.push_str(&format!(
             "\nCandidate {number}: {}\n  {}\n",
-            option.release_group,
+            option.mb_release_group_id,
             candidate(option)
         ));
         for value in &option.values {
@@ -776,7 +782,7 @@ fn shape(album: &AlbumShape) -> String {
     format!(
         "  {title}{artist}{year}: {}, {}{editions}\n",
         plural(album.discs, "disc", "discs"),
-        plural(album.songs, "song", "songs")
+        plural(album.tracks, "song", "songs")
     )
 }
 
@@ -795,9 +801,9 @@ fn change_of(value: &FileValue) -> String {
 
 fn render_preview(shown: &PreviewShown) -> String {
     let mut text = String::new();
-    if !shown.undoes.is_empty() {
+    if !shown.undoes_decision_ids.is_empty() {
         text.push_str("Undoes:\n");
-        for answer in &shown.undoes {
+        for answer in &shown.undoes_decision_ids {
             text.push_str(&format!("  {answer}\n"));
         }
         text.push('\n');
@@ -812,16 +818,16 @@ fn render_preview(shown: &PreviewShown) -> String {
     }
     // Songs that would be joined or parted are said first, as they move
     // what a song's plays and ratings are counted on.
-    if shown.songs_joined > 0 {
+    if shown.recordings_joined > 0 {
         text.push_str(&format!(
             "\nJoins {} into others, as one song each.\n",
-            plural(shown.songs_joined, "song", "songs")
+            plural(shown.recordings_joined, "song", "songs")
         ));
     }
-    if shown.songs_parted > 0 {
+    if shown.recordings_parted > 0 {
         text.push_str(&format!(
             "\nParts {} from the one each is now.\n",
-            plural(shown.songs_parted, "song", "songs")
+            plural(shown.recordings_parted, "song", "songs")
         ));
     }
     // What would change on each file, leaving out what it says already.

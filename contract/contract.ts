@@ -239,7 +239,7 @@ export type MethodMap = {
   "ops.identityReview": { params: NoParams; result: ReviewList };
   "artists.list": { params: ListParams; result: Page<ArtistRow> };
   "albums.list": { params: ListParams; result: Page<AlbumTile> };
-  "tracks.list": { params: ListParams; result: Page<SongRow> };
+  "tracks.list": { params: ListParams; result: Page<TrackRow> };
   "artists.locate": { params: ArtistsLocateParams; result: Located };
   "albums.locate": { params: AlbumsLocateParams; result: Located };
   "tracks.locate": { params: TracksLocateParams; result: Located };
@@ -426,6 +426,11 @@ export type ActiveOutputRuntime = {
 };
 
 /**
+ * What holds the session a change was made through.
+ */
+export type ActorKind = "person" | "agent" | "server";
+
+/**
  * The params of `devices.addFolder`. The folder is on the server called.
  */
 export type AddDeviceFolderParams = {
@@ -496,7 +501,7 @@ export type AlbumPage = {
   /**
    * Its tracks, in disc and track order.
    */
-  tracks: Array<SongRow>,
+  tracks: Array<TrackRow>,
   /**
    * The other versions of the record: every other release of its group,
    * oldest first.
@@ -598,9 +603,9 @@ export type AlbumShape = {
    */
   discs: number,
   /**
-   * How many songs are on it.
+   * How many tracks are on it, on all its releases.
    */
-  songs: number,
+  tracks: number,
 };
 
 /**
@@ -722,18 +727,18 @@ export type Answer = {
    */
   proposalId?: `proposal_${string}`,
   /**
-   * For a yes, or a no to a candidate: the album, by its release group
-   * ID.
+   * For a yes, or a no to a candidate: the album, by its MusicBrainz
+   * release group ID.
    */
-  releaseGroup?: string,
+  mbReleaseGroupId?: string,
   /**
    * What a yes or a no to a proposal was about: `album` or `edition`.
    */
   kind?: string,
   /**
-   * For a yes or a no to an edition: the release, by its ID.
+   * For a yes or a no to an edition: the release, by its MusicBrainz ID.
    */
-  release?: string,
+  mbReleaseId?: string,
   /**
    * For a yes or a no to a candidate: the album's title, as it was
    * shown.
@@ -742,11 +747,11 @@ export type Answer = {
   /**
    * For an undo: the answer it undid.
    */
-  undoes?: `decision_${string}`,
+  undoesDecisionId?: `decision_${string}`,
   /**
    * For an answer that was undone: the undo.
    */
-  undoneBy?: `decision_${string}`,
+  undoneByDecisionId?: `decision_${string}`,
   /**
    * How many files it is about: those it put values on, or a no's.
    */
@@ -786,7 +791,7 @@ export type AnswerEvidence = {
    * For an undo of an answer that rested on others: the answers it was
    * undone with.
    */
-  restsOn: Array<`decision_${string}`>,
+  restsOnDecisionIds: Array<`decision_${string}`>,
 };
 
 /**
@@ -821,9 +826,9 @@ export type AnswerList = {
    */
   answers: Array<Answer>,
   /**
-   * The `before` that reads the next page, while there is one.
+   * The `beforeDecisionId` that reads the next page, while there is one.
    */
-  next?: `decision_${string}`,
+  nextDecisionId?: `decision_${string}`,
 };
 
 /**
@@ -856,7 +861,7 @@ export type AnswerWritten = {
   /**
    * The answer an undo undid.
    */
-  undoes?: `decision_${string}`,
+  undoesDecisionId?: `decision_${string}`,
 };
 
 /**
@@ -903,13 +908,13 @@ export type Answered = {
  */
 export type AnsweredCandidate = {
   /**
-   * Its release group ID.
+   * Its MusicBrainz release group ID.
    */
-  releaseGroup: string,
+  mbReleaseGroupId: string,
   /**
-   * For an edition: the release, by its ID.
+   * For an edition: the release, by its MusicBrainz ID.
    */
-  release?: string,
+  mbReleaseId?: string,
   /**
    * Its title.
    */
@@ -976,7 +981,7 @@ export type AnswersParams = {
   /**
    * The answers older than this one; from the newest when left out.
    */
-  before?: `decision_${string}`,
+  beforeDecisionId?: `decision_${string}`,
   /**
    * How many at most: 50 when left out, and never more than 500.
    */
@@ -1358,7 +1363,7 @@ export type CatalogAlbum = {
   /**
    * Its MusicBrainz release group ID.
    */
-  releaseGroup: string,
+  mbReleaseGroupId: string,
   /**
    * Its title.
    */
@@ -1386,14 +1391,15 @@ export type Choice = {
    */
   proposalId: `proposal_${string}`,
   /**
-   * The candidate, by its release group ID. Left out, the likeliest.
+   * The candidate, by its MusicBrainz release group ID. Left out, the
+   * likeliest.
    */
-  releaseGroup?: string,
+  mbReleaseGroupId?: string,
   /**
-   * For an edition: the candidate release, by its ID. Left out, the
-   * likeliest of the album's.
+   * For an edition: the candidate release, by its MusicBrainz ID. Left
+   * out, the likeliest of the album's.
    */
-  release?: string,
+  mbReleaseId?: string,
 };
 
 /**
@@ -1459,13 +1465,14 @@ export type Confirmation = {
    */
   proposalId: `proposal_${string}`,
   /**
-   * The candidate, by its release group ID: for an edition, the album's.
+   * The candidate, by its MusicBrainz release group ID: for an
+   * edition, the album's.
    */
-  releaseGroup: string,
+  mbReleaseGroupId: string,
   /**
-   * For an edition: the candidate release, by its ID.
+   * For an edition: the candidate release, by its MusicBrainz ID.
    */
-  release?: string,
+  mbReleaseId?: string,
   /**
    * The proposal's fingerprint as it was shown. A proposal that has
    * changed since is refused, and nothing is written.
@@ -1675,6 +1682,11 @@ export type DbSummary = {
 };
 
 /**
+ * What made a curation decision.
+ */
+export type DecisionOrigin = "actor" | "resolver" | "rule";
+
+/**
  * The params of a `curation.apply` that declines: no to a proposal, as it was shown.
  */
 export type DeclineParams = {
@@ -1692,14 +1704,14 @@ export type DeclineParams = {
    */
   fingerprint: string,
   /**
-   * The candidate not to offer these files again, by its release group
-   * ID; with `stop_asking`, none.
+   * The candidate not to offer these files again, by its MusicBrainz
+   * release group ID; with `stop_asking`, none.
    */
-  releaseGroup?: string,
+  mbReleaseGroupId?: string,
   /**
    * For an edition: the release not to offer them again.
    */
-  release?: string,
+  mbReleaseId?: string,
   /**
    * Ask no more about these files, by any proposal of this one's kind
    * (and, for an album, its editions), in place of naming a candidate.
@@ -3741,11 +3753,6 @@ export type EntityProvenance = {
    * Underlying source items and their provenance chains.
    */
   sourceItems: Array<InspectedSourceItem>,
-  /**
-   * Entity-level merge/unmerge `identity_decision` rows naming this entity or
-   * its canonical target, newest first.
-   */
-  entityDecisions: Array<InspectedIdentityDecision>,
 };
 
 /**
@@ -3786,7 +3793,7 @@ export type ErrorData = {
  * is read as one this side does not know, which a client treats as
  * an error with no reason it can act on.
  */
-export type ErrorReason = "not_built" | "hello_required" | "too_many_calls" | "on_the_hub" | "no_library" | "no_player" | "player_busy" | "player_unreachable" | "server_unreachable" | "unknown_server" | "hub_unreachable" | "query_session_closed" | "fixed_volume" | "not_a_hub" | "not_linked" | "loopback_only" | "another_key" | "another_hub" | "another_library" | "refused" | "link_changed" | "rotation_unconfirmed" | "attempt_used" | "bad_send_stamps" | "malformed_record" | "export_folder_inside" | "export_folder_missing" | "export_failed" | "applied" | "dry_run" | "no_credentials" | "not_signed_in" | "no_machine_id" | "no_zones" | "scan_running" | "lookups_off" | "no_discs" | "no_devices" | "busy" | "not_attached" | "rules_stale" | "actions_expired" | "folder_taken" | "signature" | "ignored" | "not_read" | "never_read" | "forgotten" | "unknown_family" | "syncing" | "replay_gain_unread" | "log_too_long" | "not_removable" | "not_ejectable" | "disk_unknown" | "attached_again" | "eject_failed" | "no_backup_place" | "backup_place_missing" | "backup_place_inside" | "backup_place_foreign" | "backup_place_unclear" | "backup_running" | "library_settling" | "backup_failed" | (string & {});
+export type ErrorReason = "not_built" | "hello_required" | "too_many_calls" | "hub_only" | "no_library" | "no_player" | "player_busy" | "player_unreachable" | "server_unreachable" | "unknown_server" | "hub_unreachable" | "query_session_closed" | "fixed_volume" | "not_a_hub" | "not_linked" | "loopback_only" | "another_key" | "another_hub" | "another_library" | "refused" | "link_changed" | "rotation_unconfirmed" | "attempt_used" | "bad_send_stamps" | "malformed_record" | "export_folder_inside" | "export_folder_missing" | "export_failed" | "applied" | "dry_run" | "no_credentials" | "not_signed_in" | "no_machine_id" | "no_time_zones" | "scan_running" | "lookups_off" | "no_discs" | "no_devices" | "busy" | "not_attached" | "rules_stale" | "actions_expired" | "folder_taken" | "signature" | "ignored" | "not_read" | "never_read" | "forgotten" | "unknown_family" | "syncing" | "replay_gain_unread" | "log_too_long" | "not_removable" | "not_ejectable" | "disk_unknown" | "attached_again" | "eject_failed" | "no_backup_place" | "backup_place_missing" | "backup_place_inside" | "backup_place_foreign" | "backup_place_unclear" | "backup_running" | "library_settling" | "backup_failed" | (string & {});
 
 /**
  * The params of an event notification: the topic, and what it carries.
@@ -3816,7 +3823,7 @@ export type Fact = {
  * What a fact Lean back shows is about, so that a client can tell them
  * apart.
  */
-export type FactKind = "song_plays" | "first_heard" | "its_year" | "time_of_day" | "on_this_day" | "played_most" | "not_since";
+export type FactKind = "recording_plays" | "first_heard" | "its_year" | "time_of_day" | "on_this_day" | "played_most" | "not_since";
 
 /**
  * A file as the owner judges it: where it is and what its tags say.
@@ -3956,7 +3963,7 @@ export type HandoffEntry = {
    */
   entryId: `queueentry_${string}`,
   /**
-   * Track appearance to play.
+   * Track to play.
    */
   trackId: `track_${string}`,
   /**
@@ -4059,7 +4066,7 @@ export type HealthProblem = { kind: HealthProblemKind,
 /**
  * What a warning or a note is about.
  */
-export type HealthProblemKind = "listen_unsaved" | "listens_undelivered" | "scrobbles_unknown" | "scrobbles_withdrawn" | "scrobbles_refused" | "sign_in_needed" | "import_failed" | "unreadable";
+export type HealthProblemKind = "capture_unsaved" | "captures_undelivered" | "scrobbles_unknown" | "scrobbles_withdrawn" | "scrobbles_refused" | "sign_in_needed" | "import_failed" | "unreadable";
 
 /**
  * Whether the listening record is advancing: each listen saved and taken
@@ -4741,7 +4748,7 @@ export type ImportImagesParams = {
 /**
  * What stands in the way of applying a run, and what to do about it.
  */
-export type ImportProblem = "no_zone";
+export type ImportProblem = "no_time_zone";
 
 /**
  * What a dry run found: what the run holds, and what applying it would
@@ -4979,10 +4986,10 @@ export type ImportYear = {
    */
   countedAfter: number,
   /**
-   * Streams that start where no zone the listener was in covers, so
-   * that their local date is unknown.
+   * Streams that start where no time zone the listener was in covers,
+   * so that their local date is unknown.
    */
-  noZone: number,
+  noTimeZone: number,
 };
 
 /**
@@ -5136,40 +5143,6 @@ export type IndexSchema = {
    * Indexed column names in index order.
    */
   columns: Array<string>,
-};
-
-/**
- * One insert-only binding row from `assignment`.
- */
-export type InspectedAssignment = {
-  /**
-   * Internal assignment row ID.
-   */
-  rowId: number,
-  /**
-   * Bound recording's public ID.
-   */
-  recordingId: `recording_${string}`,
-  /**
-   * Bound track appearance's public ID, when present.
-   */
-  trackId?: `track_${string}`,
-  /**
-   * `identity_decision.id` that created this assignment.
-   */
-  decisionRowId: number,
-  /**
-   * When this assignment took effect.
-   */
-  effectiveFromAtMs: number,
-  /**
-   * When a later assignment superseded this row, if superseded.
-   */
-  supersededAtMs?: number,
-  /**
-   * Whether this row is the active assignment.
-   */
-  current: boolean,
 };
 
 /**
@@ -5338,60 +5311,6 @@ export type InspectedIdentifierClaim = {
 };
 
 /**
- * One immutable audit row from `identity_decision`.
- */
-export type InspectedIdentityDecision = {
-  /**
-   * Internal decision row ID.
-   */
-  rowId: number,
-  /**
-   * Decision action (`bind`, `unbind`, `merge`, `unmerge`).
-   */
-  action: string,
-  /**
-   * Resolution method (`same_audio`, `identifier`, `tags_duration`, `new`, `user`, ...).
-   */
-  method: string,
-  /**
-   * Resolver version that made this decision.
-   */
-  resolverVersion: number,
-  /**
-   * Distance score in `0..=1`, when applicable.
-   */
-  score?: number,
-  /**
-   * Gap to runner-up candidate, when applicable.
-   */
-  runnerUpGap?: number,
-  /**
-   * Whether the decision was flagged for review.
-   */
-  needsReview: boolean,
-  /**
-   * Who made the decision (`resolver`, `person`, `agent`, `server`).
-   */
-  actorKind: string,
-  /**
-   * Public ID of the session it was made through, when made through one.
-   */
-  actorSessionId?: `session_${string}`,
-  /**
-   * Optional human/resolver rationale.
-   */
-  rationale?: string,
-  /**
-   * Unix timestamp in milliseconds when decided.
-   */
-  decidedAtMs: number,
-  /**
-   * Parsed structured evidence payload.
-   */
-  evidence: JsonValue,
-};
-
-/**
  * One exclusion preventing a source item from binding to a recording.
  */
 export type InspectedIdentityExclusion = {
@@ -5404,9 +5323,13 @@ export type InspectedIdentityExclusion = {
    */
   recordingId: `recording_${string}`,
   /**
-   * Who recorded the exclusion (`person`, `agent`, `server`).
+   * What made the exclusion.
    */
-  actorKind: string,
+  decisionOrigin: DecisionOrigin,
+  /**
+   * Who recorded it, for one an actor made.
+   */
+  actorKind?: ActorKind,
   /**
    * Public ID of the session it was recorded through, when recorded
    * through one.
@@ -5439,11 +5362,11 @@ export type InspectedIngestConflict = {
    */
   endpointKind: string,
   /**
-   * Conflicting source key (UUID string when 16 bytes, otherwise hex).
+   * Conflicting external key (UUID string when 16 bytes, otherwise hex).
    */
-  sourceKey: string,
+  externalKey: string,
   /**
-   * Existing observation row ID that already claimed `(endpoint, source_key)`.
+   * Existing observation row ID that already claimed `(endpoint, external_key)`.
    */
   existingObservationRowId: number,
   /**
@@ -5499,7 +5422,8 @@ export type InspectedObservation = {
    */
   endpointKind: string,
   /**
-   * Observation kind (`listen`, `import`, `stream_import`, `device_log`, `device_counter`,
+   * Observation kind, as `history_observation.kind` holds it (`capture`,
+   * `scrobble_import`, `stream_import`, `device_log`, `device_counter`,
    * `adjustment`).
    */
   kind: string,
@@ -5512,9 +5436,10 @@ export type InspectedObservation = {
    */
   joinedBy?: string,
   /**
-   * Source key (UUID string when 16 bytes, otherwise lowercase hex).
+   * The key its reporter gave it (UUID string when 16 bytes, otherwise
+   * lowercase hex).
    */
-  sourceKey: string,
+  externalKey: string,
   /**
    * Reporter wall clock timestamp in milliseconds.
    */
@@ -5532,7 +5457,7 @@ export type InspectedObservation = {
    */
   playedMs?: number,
   /**
-   * End reason (`finished`, `next`, `crash`, ...), for listens.
+   * End reason (`finished`, `next`, `crash`, ...), for captures.
    */
   endReason?: string,
   /**
@@ -5588,19 +5513,20 @@ export type InspectedOutboxItem = {
 };
 
 /**
- * One correction targeting an observation of a play.
+ * One adjustment targeting an observation of a play.
  */
-export type InspectedPlayCorrection = {
+export type InspectedPlayAdjustment = {
   /**
-   * Correction's `history_observation.id`.
+   * The adjustment's `history_observation.id`.
    */
   observationRowId: number,
   /**
-   * Correction verb (`exclude`, `set_listener`, `split`, `join`, `set_clock_offset`, `set_recording`, `revoke`).
+   * Adjustment verb (`exclude`, `set_listener`, `split`, `join`,
+   * `set_clock_offset`, `set_recording`, `revoke`).
    */
   verb: string,
   /**
-   * Optional note attached to the correction.
+   * Optional note attached to the adjustment.
    */
   note?: string,
   /**
@@ -5616,7 +5542,7 @@ export type InspectedPlayCorrection = {
    */
   actorSessionId?: `session_${string}`,
   /**
-   * When the correction observation was recorded.
+   * When the adjustment was recorded.
    */
   createdAtMs: number,
 };
@@ -5699,14 +5625,6 @@ export type InspectedSourceItem = {
    */
   metadataClaims: Array<InspectedMetadataClaim>,
   /**
-   * Insert-only assignment history, newest first.
-   */
-  assignments: Array<InspectedAssignment>,
-  /**
-   * Identity decisions naming this source item, newest first.
-   */
-  decisions: Array<InspectedIdentityDecision>,
-  /**
    * Identity exclusions on this source item.
    */
   exclusions: Array<InspectedIdentityExclusion>,
@@ -5719,7 +5637,7 @@ export type InspectedSourceRevision = {
   /**
    * Monotonic revision number within the source item.
    */
-  revisionNo: number,
+  revisionNumber: number,
   /**
    * Unix timestamp in milliseconds when the revision was observed.
    */
@@ -6192,10 +6110,10 @@ export type LastfmStatus = {
    */
   imported: number,
   /**
-   * Whether the listener has a zone for any date, without which an
+   * Whether the listener has a time zone for any date, without which an
    * imported play has no local date. A sync is refused until they have.
    */
-  zonesSet: boolean,
+  timeZonesSet: boolean,
   /**
    * When the history was last imported, and when it next is.
    */
@@ -6347,13 +6265,14 @@ export type LibraryRevisionEntry = {
    */
   method: string,
   /**
-   * Handling session's public ID, when initiated by a session.
+   * Public ID of the session the write was made through, when made
+   * through one.
    */
-  clientSessionId?: `session_${string}`,
+  actorSessionId?: `session_${string}`,
   /**
-   * Handling session's subject kind (`person`, `agent`, `server`).
+   * What holds that session.
    */
-  clientKind?: string,
+  actorKind?: ActorKind,
   /**
    * Unix timestamp in milliseconds when committed.
    */
@@ -6582,7 +6501,7 @@ export type LinkCopies = {
  */
 export type LinkCopiesParams = {
   /**
-   * The track appearance.
+   * The track.
    */
   trackId: `track_${string}`,
 };
@@ -6977,7 +6896,7 @@ export type LinkTracks = {
  */
 export type LinkTracksParams = {
   /**
-   * Track appearances, each answered in its place.
+   * Tracks, each answered in its place.
    */
   trackIds?: Array<`track_${string}`>,
   /**
@@ -6990,7 +6909,7 @@ export type LinkTracksParams = {
 /**
  * What a list holds.
  */
-export type ListKind = "artists" | "albums" | "songs";
+export type ListKind = "artists" | "albums" | "tracks";
 
 /**
  * The params of `artists.list`, `albums.list`, and `tracks.list`.
@@ -7788,9 +7707,9 @@ export type Play = {
    */
   excluded: boolean,
   /**
-   * The listens behind it, the first first.
+   * The captures behind it, the first first.
    */
-  listens: Array<PlayedListen>,
+  captures: Array<PlayedCapture>,
 };
 
 /**
@@ -7848,7 +7767,7 @@ export type PlayProvenance = {
    */
   recordingId?: `recording_${string}`,
   /**
-   * Bound track appearance public ID, if any.
+   * Bound track public ID, if any.
    */
   trackId?: `track_${string}`,
   /**
@@ -7900,9 +7819,9 @@ export type PlayProvenance = {
    */
   trackDurationMs?: number,
   /**
-   * Derived outcome (`listened`, `skipped`, `partial`, `unknown`).
+   * Derived outcome.
    */
-  outcome: string,
+  outcome: PlayOutcome,
   /**
    * Whether this play counts toward play totals.
    */
@@ -7920,7 +7839,7 @@ export type PlayProvenance = {
    */
   grouperVersion: number,
   /**
-   * Whether an active `exclude` correction hides this play.
+   * Whether an active `exclude` adjustment hides this play.
    */
   excluded: boolean,
   /**
@@ -7932,9 +7851,9 @@ export type PlayProvenance = {
    */
   deliveries: Array<InspectedDelivery>,
   /**
-   * Corrections targeting any of this play's observations.
+   * Adjustments targeting any of this play's observations.
    */
-  corrections: Array<InspectedPlayCorrection>,
+  adjustments: Array<InspectedPlayAdjustment>,
 };
 
 /**
@@ -7966,7 +7885,7 @@ export type PlaySource = { "type": "tracks",
    */
   text?: string,
   /**
-   * Track appearance in the resolved list to start playback from.
+   * Track in the resolved list to start playback from.
    */
   startTrackId?: `track_${string}`,
 };
@@ -8080,11 +7999,11 @@ export type PlaybackMoveParams = {
   /**
    * Player currently holding the queue.
    */
-  from: `player_${string}`,
+  fromPlayerId: `player_${string}`,
   /**
    * Player that should receive the queue.
    */
-  to: `player_${string}`,
+  toPlayerId: `player_${string}`,
   /**
    * Stable ID of the current entry.
    */
@@ -8109,7 +8028,8 @@ export type PlaybackPlayParams = {
   source: PlaySource,
   /**
    * The track to start at, from 0. The default is the first, or with
-   * shuffle on, any.
+   * shuffle on, any. Refused as `invalid` together with a query's
+   * `startTrackId`, which names the track to start at instead.
    */
   start?: number,
   /**
@@ -8275,11 +8195,11 @@ export type PlaybackState = {
 export type PlaybackStatus = "stopped" | "playing" | "paused" | "buffering";
 
 /**
- * One listen behind a play.
+ * One capture behind a play: a listen this or another server recorded.
  */
-export type PlayedListen = {
+export type PlayedCapture = {
   /**
-   * The listen.
+   * The capture.
    */
   observationId: `observation_${string}`,
   /**
@@ -8312,9 +8232,9 @@ export type PlayedListen = {
    */
   playedMs: number,
   /**
-   * The listen it continues after a restart.
+   * The capture it continues after a restart.
    */
-  continues?: `observation_${string}`,
+  continuesObservationId?: `observation_${string}`,
   /**
    * The zone the playing server was in at its start.
    */
@@ -8425,7 +8345,7 @@ export type PlayerLoadTracksParams = {
    */
   commandId: `command_${string}`,
   /**
-   * The resolved track appearances in order.
+   * The resolved tracks in order.
    */
   trackIds: Array<`track_${string}`>,
   /**
@@ -8508,7 +8428,7 @@ export type Predicate = { "type": "by_artist",
    */
   albums: Array<AlbumRef>, } | { "type": "tracks",
   /**
-   * The track appearances, at most 1000.
+   * The tracks, at most 1000.
    */
   trackIds: Array<`track_${string}`>, } | { "type": "all",
   /**
@@ -8559,7 +8479,7 @@ export type PreviewParams = {
    * which answers resting on them it would undo too. Not with
    * `choices`.
    */
-  undo?: Array<`decision_${string}`>,
+  undoDecisionIds?: Array<`decision_${string}`>,
 };
 
 /**
@@ -8584,17 +8504,18 @@ export type PreviewShown = {
    * For an undo: every answer it would undo, those asked for and those
    * resting on them, oldest first. Empty for choices.
    */
-  undoes: Array<`decision_${string}`>,
+  undoesDecisionIds: Array<`decision_${string}`>,
   /**
-   * How many songs would be joined into another: copies of one song,
-   * such as two editions' of it, that are two songs now and would be one.
+   * How many recordings would be joined into another: copies of one
+   * recording, such as two editions' of it, that are two recordings now
+   * and would be one.
    */
-  songsJoined: number,
+  recordingsJoined: number,
   /**
-   * How many songs would be parted from one they are now: copies that
-   * are one song now and would be two.
+   * How many recordings would be parted from one they are now: copies
+   * that are one recording now and would be two.
    */
-  songsParted: number,
+  recordingsParted: number,
   /**
    * The values the choices would put on the files.
    */
@@ -8694,12 +8615,12 @@ export type ProposalCandidate = {
   /**
    * Its MusicBrainz release group ID: the album.
    */
-  releaseGroup: string,
+  mbReleaseGroupId: string,
   /**
    * For an edition: the release's MusicBrainz ID. Its title and first
    * year are then the release's own.
    */
-  release?: string,
+  mbReleaseId?: string,
   /**
    * For an edition: where the release came out.
    */
@@ -8962,17 +8883,17 @@ export type QueueClearParams = {
  */
 export type QueueDepths = {
   /**
-   * Rows waiting in `server.db`'s `outbox`.
+   * Every ended capture in `server.db`'s `observation_outbox` not yet
+   * delivered to history, quarantined ones included: this equals
+   * `ops.runtime`'s `outbox.pending + outbox.quarantined` (`ready` is a
+   * subset of `pending`).
    */
-  outbox: number,
+  observationOutboxPending: number,
   /**
-   * Open listens currently staged in `server.db`'s `listen_staging`.
+   * Captures still being recorded in `server.db`'s `observation_outbox`,
+   * at most one for each player.
    */
-  listenStagingOpen: number,
-  /**
-   * Closed listens still staged in `server.db`'s `listen_staging`.
-   */
-  listenStagingClosed: number,
+  observationOutboxOpen: number,
   /**
    * Pending rows in `library.db`'s `history_delivery`.
    */
@@ -9772,12 +9693,12 @@ export type SearchResults = {
    */
   albums: Array<AlbumTile>,
   /**
-   * Songs, as the Songs list has them, with their record's cover.
+   * Tracks, as the Tracks list has them, with their record's cover.
    */
-  songs: Array<SongFound>,
+  tracks: Array<TrackFound>,
   /**
    * The kind whose first row is the best match of all: artists before
-   * records before songs among equals. Return opens it. `null` when
+   * records before tracks among equals. Return opens it. `null` when
    * nothing matched.
    */
   top: ListKind | null,
@@ -9882,7 +9803,7 @@ export type ServerSettings = {
    * The most a satellite's cache of masters pulled from its hub holds,
    * in bytes. 2 GiB by default.
    */
-  cacheBytes: Setting<number>,
+  cacheBudgetBytes: Setting<number>,
   /**
    * Where it is set to listen. By default on loopback, port 4747, and
    * on a port the system picks when that one is taken.
@@ -10346,156 +10267,6 @@ export type SocketTicket = {
 };
 
 /**
- * A song that search found: its row, and the cover of the record it is
- * on, which a Songs row does not carry.
- */
-export type SongFound = {
-  /**
-   * Its record's cover, for `GET /v1/images/{imageId}/{size}`. `null` when it
-   * has none, or the song is on no record.
-   */
-  imageId: `image_${string}` | null,
-  /**
-   * The track appearance.
-   */
-  trackId: `track_${string}`,
-  /**
-   * The recording it is of.
-   */
-  recordingId: `recording_${string}`,
-  /**
-   * The release it is on. `null` for a loose file.
-   */
-  releaseId: `release_${string}` | null,
-  /**
-   * Its title.
-   */
-  title: string | null,
-  /**
-   * Who it is by.
-   */
-  artistCredit: Credit | null,
-  /**
-   * The title of its release.
-   */
-  albumTitle: string | null,
-  /**
-   * Its disc number.
-   */
-  disc: number | null,
-  /**
-   * Its track number.
-   */
-  track: number | null,
-  /**
-   * The year of its release.
-   */
-  year: number | null,
-  /**
-   * How long it is.
-   */
-  durationMs: number | null,
-  /**
-   * How many times its recording has been played, by the current rule.
-   */
-  playCount: number,
-  /**
-   * When its recording was last played, or `null` when no dated play
-   * exists.
-   */
-  lastPlayedAtMs: number | null,
-  /**
-   * When it came into the library.
-   */
-  addedAtMs: number | null,
-  /**
-   * The copies of it that exist, and where.
-   */
-  copies: Array<TrackCopy>,
-  /**
-   * The listener's stars for its recording, 0 to 100, ten to the half
-   * star, or `null` when it has none.
-   */
-  rating: number | null,
-  /**
-   * Whether its recording is loved, here or at a service.
-   */
-  loved: boolean,
-};
-
-/**
- * One row of the Songs list: a track appearance.
- */
-export type SongRow = {
-  /**
-   * The track appearance.
-   */
-  trackId: `track_${string}`,
-  /**
-   * The recording it is of.
-   */
-  recordingId: `recording_${string}`,
-  /**
-   * The release it is on. `null` for a loose file.
-   */
-  releaseId: `release_${string}` | null,
-  /**
-   * Its title.
-   */
-  title: string | null,
-  /**
-   * Who it is by.
-   */
-  artistCredit: Credit | null,
-  /**
-   * The title of its release.
-   */
-  albumTitle: string | null,
-  /**
-   * Its disc number.
-   */
-  disc: number | null,
-  /**
-   * Its track number.
-   */
-  track: number | null,
-  /**
-   * The year of its release.
-   */
-  year: number | null,
-  /**
-   * How long it is.
-   */
-  durationMs: number | null,
-  /**
-   * How many times its recording has been played, by the current rule.
-   */
-  playCount: number,
-  /**
-   * When its recording was last played, or `null` when no dated play
-   * exists.
-   */
-  lastPlayedAtMs: number | null,
-  /**
-   * When it came into the library.
-   */
-  addedAtMs: number | null,
-  /**
-   * The copies of it that exist, and where.
-   */
-  copies: Array<TrackCopy>,
-  /**
-   * The listener's stars for its recording, 0 to 100, ten to the half
-   * star, or `null` when it has none.
-   */
-  rating: number | null,
-  /**
-   * Whether its recording is loved, here or at a service.
-   */
-  loved: boolean,
-};
-
-/**
  * One key of a query's order.
  */
 export type Sort = {
@@ -10729,7 +10500,7 @@ export type StorageStatus = {
   /**
    * Bytes used under `<data-dir>/cache/`.
    */
-  cacheBytes: number,
+  cacheUsedBytes: number,
   /**
    * Bytes used under `<data-dir>/backups/` (local pre-migration fallback
    * backups only; does not inspect an external `backup_dir`).
@@ -10972,7 +10743,7 @@ export type SyncRule = {
    */
   role: DeviceRole,
   /**
-   * What its query is over: albums or songs.
+   * What its query is over: albums or tracks.
    */
   list: ListKind,
   /**
@@ -11014,7 +10785,7 @@ export type SyncRuleSpec = {
    */
   role: DeviceRole,
   /**
-   * What its query is over: albums or songs.
+   * What its query is over: albums or tracks.
    */
   list: ListKind,
   /**
@@ -11479,6 +11250,84 @@ export type TrackDetail = {
 };
 
 /**
+ * A track that search found: its row, and the cover of the record it is
+ * on, which a Tracks row does not carry.
+ */
+export type TrackFound = {
+  /**
+   * Its record's cover, for `GET /v1/images/{imageId}/{size}`. `null` when it
+   * has none, or the track is on no record.
+   */
+  imageId: `image_${string}` | null,
+  /**
+   * The track.
+   */
+  trackId: `track_${string}`,
+  /**
+   * The recording it is of.
+   */
+  recordingId: `recording_${string}`,
+  /**
+   * The release it is on. `null` for a loose file.
+   */
+  releaseId: `release_${string}` | null,
+  /**
+   * Its title.
+   */
+  title: string | null,
+  /**
+   * Who it is by.
+   */
+  artistCredit: Credit | null,
+  /**
+   * The title of its release.
+   */
+  albumTitle: string | null,
+  /**
+   * Its disc number.
+   */
+  disc: number | null,
+  /**
+   * Its track number.
+   */
+  track: number | null,
+  /**
+   * The year of its release.
+   */
+  year: number | null,
+  /**
+   * How long it is.
+   */
+  durationMs: number | null,
+  /**
+   * How many times its recording has been played, by the current rule.
+   */
+  playCount: number,
+  /**
+   * When its recording was last played, or `null` when no dated play
+   * exists.
+   */
+  lastPlayedAtMs: number | null,
+  /**
+   * When it came into the library.
+   */
+  addedAtMs: number | null,
+  /**
+   * The copies of it that exist, and where.
+   */
+  copies: Array<TrackCopy>,
+  /**
+   * The listener's stars for its recording, 0 to 100, ten to the half
+   * star, or `null` when it has none.
+   */
+  rating: number | null,
+  /**
+   * Whether its recording is loved, here or at a service.
+   */
+  loved: boolean,
+};
+
+/**
  * The params of `tracks.get`.
  */
 export type TrackGetParams = {
@@ -11517,11 +11366,83 @@ export type TrackLove = {
 };
 
 /**
+ * One row of the Tracks list: a track.
+ */
+export type TrackRow = {
+  /**
+   * The track.
+   */
+  trackId: `track_${string}`,
+  /**
+   * The recording it is of.
+   */
+  recordingId: `recording_${string}`,
+  /**
+   * The release it is on. `null` for a loose file.
+   */
+  releaseId: `release_${string}` | null,
+  /**
+   * Its title.
+   */
+  title: string | null,
+  /**
+   * Who it is by.
+   */
+  artistCredit: Credit | null,
+  /**
+   * The title of its release.
+   */
+  albumTitle: string | null,
+  /**
+   * Its disc number.
+   */
+  disc: number | null,
+  /**
+   * Its track number.
+   */
+  track: number | null,
+  /**
+   * The year of its release.
+   */
+  year: number | null,
+  /**
+   * How long it is.
+   */
+  durationMs: number | null,
+  /**
+   * How many times its recording has been played, by the current rule.
+   */
+  playCount: number,
+  /**
+   * When its recording was last played, or `null` when no dated play
+   * exists.
+   */
+  lastPlayedAtMs: number | null,
+  /**
+   * When it came into the library.
+   */
+  addedAtMs: number | null,
+  /**
+   * The copies of it that exist, and where.
+   */
+  copies: Array<TrackCopy>,
+  /**
+   * The listener's stars for its recording, 0 to 100, ten to the half
+   * star, or `null` when it has none.
+   */
+  rating: number | null,
+  /**
+   * Whether its recording is loved, here or at a service.
+   */
+  loved: boolean,
+};
+
+/**
  * What a track shows: one appearance's displayed fields.
  */
 export type TrackSummary = {
   /**
-   * The track appearance.
+   * The track.
    */
   trackId: `track_${string}`,
   /**
@@ -11645,7 +11566,7 @@ export type TranscodeParams = {
    */
   commandId: `command_${string}`,
   /**
-   * One to 128 track appearance IDs, in result order.
+   * One to 128 track IDs, in result order.
    */
   trackIds: Array<`track_${string}`>,
   /**
@@ -11923,7 +11844,7 @@ export function contractsCompatible(
  *
  * For single-player `playback.*` and `queue.*` calls (`playerRouted: true`),
  * this checks local playback capability (`"playback"`); callers targeting a
- * remote player via `params.player` gate on `canFeature(descriptor, "players")`.
+ * remote player via `params.playerId` gate on `canFeature(descriptor, "players")`.
  */
 export function can(descriptor: Descriptor, method: MethodName, link = false): boolean {
   const row = METHODS[method];

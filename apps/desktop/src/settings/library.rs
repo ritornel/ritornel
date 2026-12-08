@@ -57,8 +57,8 @@ fn watching(folder: Option<&WatchedFolder>, on: bool, clock: &Clock) -> Option<i
 /// so cannot be read. The notes are said quietly.
 fn record_status(kind: HealthProblemKind) -> Status {
     match kind {
-        HealthProblemKind::SignInNeeded | HealthProblemKind::ListensUndelivered => Status::Need,
-        HealthProblemKind::ListenUnsaved
+        HealthProblemKind::SignInNeeded | HealthProblemKind::CapturesUndelivered => Status::Need,
+        HealthProblemKind::CaptureUnsaved
         | HealthProblemKind::ScrobblesRefused
         | HealthProblemKind::ImportFailed
         | HealthProblemKind::Unreadable => Status::Fail,
@@ -433,11 +433,11 @@ mod tests {
     fn what_stops_the_record_is_amber_while_nothing_is_lost_and_red_once_it_is() {
         assert_eq!(record_status(HealthProblemKind::SignInNeeded), Status::Need);
         assert_eq!(
-            record_status(HealthProblemKind::ListensUndelivered),
+            record_status(HealthProblemKind::CapturesUndelivered),
             Status::Need
         );
         for lost in [
-            HealthProblemKind::ListenUnsaved,
+            HealthProblemKind::CaptureUnsaved,
             HealthProblemKind::ScrobblesRefused,
             HealthProblemKind::ImportFailed,
             HealthProblemKind::Unreadable,

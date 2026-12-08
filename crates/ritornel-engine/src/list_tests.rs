@@ -4,7 +4,7 @@
 use ritornel_contract::{
     AlbumLocateTarget, AlbumRef, AlbumTile, AlbumsLocateParams, ArtistLocateTarget, ArtistRow,
     ArtistsLocateParams, FILTER_VERSION, Filter, Id, ListKind, ListParams, Page, Predicate, Query,
-    Section, SongRow, Sort, SortKey, TrackLocateTarget, TracksLocateParams,
+    Section, Sort, SortKey, TrackLocateTarget, TrackRow, TracksLocateParams,
 };
 use ritornel_domain::normalize::fold;
 use ritornel_playback::Catalog as _;
@@ -38,7 +38,7 @@ fn albums_page(library: &Library, p: &ListParams) -> Page<AlbumTile> {
     library.store.list_albums(p).unwrap()
 }
 
-fn tracks_page(library: &Library, p: &ListParams) -> Page<SongRow> {
+fn tracks_page(library: &Library, p: &ListParams) -> Page<TrackRow> {
     library.store.list_tracks(p).unwrap()
 }
 
@@ -690,7 +690,7 @@ fn a_scanned_root_is_listed_as_the_scan_made_it() {
 
     // Every song, filed by title, and found by what was typed.
     let songs_page = rig.library.list_tracks(&list_params(None)).unwrap();
-    let song_titles = |songs: &[SongRow]| -> Vec<String> {
+    let song_titles = |songs: &[TrackRow]| -> Vec<String> {
         songs
             .iter()
             .map(|s| s.title.clone().unwrap_or_default())
@@ -864,7 +864,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
             .map(|a| a.name.clone().unwrap_or_default())
             .collect()
     };
-    let song_titles = |rows: &[SongRow]| -> Vec<String> {
+    let song_titles = |rows: &[TrackRow]| -> Vec<String> {
         rows.iter()
             .map(|s| s.title.clone().unwrap_or_default())
             .collect()
@@ -931,7 +931,7 @@ fn a_record_whose_files_joined_another_is_on_no_wall() {
             "{typed}: {:?}",
             found.albums
         );
-        assert!(found.songs.len() <= 1, "{typed}: {:?}", found.songs);
+        assert!(found.tracks.len() <= 1, "{typed}: {:?}", found.tracks);
     }
     let group_bytes: Vec<u8> = (0..group.len())
         .step_by(2)
@@ -1117,9 +1117,9 @@ fn a_scanned_song_is_found_with_either_spelling_of_a_folded_letter() {
             })
             .unwrap();
         assert_eq!(page.items.len(), 1, "{typed}");
-        let songs = rig.library.search(typed, 10).unwrap().songs;
+        let songs = rig.library.search(typed, 10).unwrap().tracks;
         assert_eq!(songs.len(), 1, "{typed}");
-        assert_eq!(songs[0].song.title.as_deref(), Some("Quæł Søl"));
+        assert_eq!(songs[0].track.title.as_deref(), Some("Quæł Søl"));
     }
 }
 
@@ -1156,11 +1156,11 @@ fn indexed_search_files_a_song_by_its_display_title() {
             },
         )
         .unwrap();
-    let songs = lib.store.search("harbor", 10).unwrap().songs;
+    let songs = lib.store.search("harbor", 10).unwrap().tracks;
     assert_eq!(
         songs
             .iter()
-            .filter_map(|hit| hit.song.title.as_deref())
+            .filter_map(|hit| hit.track.title.as_deref())
             .collect::<Vec<_>>(),
         ["Å Harbor Frost", "The Harbor Dusk"]
     );
@@ -1181,7 +1181,7 @@ fn a_nul_in_typed_text_is_ignored_by_both_song_searches() {
         })
         .unwrap();
     assert_eq!(page.items.len(), 1);
-    assert_eq!(rig.library.search(typed, 10).unwrap().songs.len(), 1);
+    assert_eq!(rig.library.search(typed, 10).unwrap().tracks.len(), 1);
 }
 
 #[test]
@@ -1277,7 +1277,7 @@ fn narrowed(predicate: Predicate) -> ListParams {
     }
 }
 
-fn song_rows(library: &Library, params: &ListParams) -> Vec<SongRow> {
+fn song_rows(library: &Library, params: &ListParams) -> Vec<TrackRow> {
     tracks_page(library, params).items
 }
 
@@ -1295,7 +1295,7 @@ fn songs_are_narrowed_by_what_is_said_of_them_and_when_they_came_and_were_played
     let mut added: Vec<i64> = all.iter().filter_map(|song| song.added_at_ms).collect();
     added.sort_unstable();
     let days = u32::try_from((now - added[added.len() / 2]) / day + 1).unwrap();
-    type Holds<'a> = Box<dyn Fn(&ritornel_contract::SongRow) -> bool + 'a>;
+    type Holds<'a> = Box<dyn Fn(&ritornel_contract::TrackRow) -> bool + 'a>;
     let cases: Vec<(Predicate, Holds<'_>)> = vec![
         (
             Predicate::RatedAtLeast { rating: 70 },
@@ -1695,7 +1695,7 @@ fn searching_by_joined_words_returns_a_merged_recording_once() {
         .unwrap();
     for typed in ["ti", "field", "tinfield"] {
         assert_eq!(
-            rig.library.search(typed, 10).unwrap().songs.len(),
+            rig.library.search(typed, 10).unwrap().tracks.len(),
             1,
             "{typed}"
         );
@@ -2190,20 +2190,20 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         let mut hub = library.store.search(query_text, 10).unwrap();
         let rep = ritornel_catalog::Catalog::search_connection(&replica, query_text, 10).unwrap();
         // A satellite `catalog.db` replica intentionally omits `placement`/`source_item`,
-        // so `AlbumTile::quality` and `SongRow::copies` are hub-only; everything else
+        // so `AlbumTile::quality` and `TrackRow::copies` are hub-only; everything else
         // (IDs, ordering, tiering, counts, plays, ratings, loved) must match identically.
         for album in &mut hub.albums {
             album.quality = None;
         }
-        for found in &mut hub.songs {
-            found.song.copies.clear();
+        for found in &mut hub.tracks {
+            found.track.copies.clear();
         }
         assert_eq!(
             hub, rep,
             "hub vs catalog.db replica mismatch for {query_text:?}"
         );
         assert!(
-            !hub.artists.is_empty() || !hub.albums.is_empty() || !hub.songs.is_empty(),
+            !hub.artists.is_empty() || !hub.albums.is_empty() || !hub.tracks.is_empty(),
             "expected matches for {query_text:?}"
         );
     }
@@ -2211,25 +2211,25 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
         let h = library.store.search(q, 100).unwrap();
         let r = ritornel_catalog::Catalog::search_connection(&replica, q, 100).unwrap();
         assert!(
-            h.songs
+            h.tracks
                 .iter()
-                .any(|s| s.song.title.as_deref() == Some(wanted)),
+                .any(|s| s.track.title.as_deref() == Some(wanted)),
             "hub {q:?} missing {wanted:?}: {:?}",
-            h.songs
+            h.tracks
         );
         assert!(
-            r.songs
+            r.tracks
                 .iter()
-                .any(|s| s.song.title.as_deref() == Some(wanted)),
+                .any(|s| s.track.title.as_deref() == Some(wanted)),
             "replica {q:?} missing {wanted:?}: {:?}",
-            r.songs
+            r.tracks
         );
     };
     has_song("u2", "Live at U2");
     has_song("u2", "U.2");
     assert_eq!(
-        library.store.search("u2", 1).unwrap().songs[0]
-            .song
+        library.store.search("u2", 1).unwrap().tracks[0]
+            .track
             .title
             .as_deref(),
         Some("U.2")
@@ -2237,8 +2237,8 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     assert_eq!(
         ritornel_catalog::Catalog::search_connection(&replica, "u2", 1)
             .unwrap()
-            .songs[0]
-            .song
+            .tracks[0]
+            .track
             .title
             .as_deref(),
         Some("U.2")
@@ -2269,7 +2269,7 @@ fn hub_and_catalog_replica_answer_short_and_folded_searches_identically() {
     query_only.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
     assert!(query_only.unchecked_transaction().is_err());
     let qo_res = ritornel_catalog::Catalog::search_connection(&query_only, "AC/DC", 10).unwrap();
-    assert!(!qo_res.songs.is_empty());
+    assert!(!qo_res.tracks.is_empty());
     has_song("!!!", "!!! Hello");
     let abcd = ritornel_catalog::Catalog::search_connection(&replica, "abcd", 10).unwrap();
     assert_eq!(abcd.artists[0].name.as_deref(), Some("AB/CD"));
@@ -2304,7 +2304,7 @@ fn hub_and_catalog_replica_answer_rated_at_least_identically() {
         .store
         .read_snapshot(|conn| {
             Ok(
-                ritornel_catalog::list::row_tracks(conn, ListKind::Songs, &rated_query, None, 0)
+                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &rated_query, None, 0)
                     .unwrap(),
             )
         })
@@ -2313,7 +2313,7 @@ fn hub_and_catalog_replica_answer_rated_at_least_identically() {
         .map(|tracks| tracks[0].0)
         .collect();
     let rep_songs: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Songs, &rated_query, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &rated_query, None, 0)
             .unwrap()
             .into_iter()
             .map(|tracks| tracks[0].0)
@@ -3799,7 +3799,10 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
     let hub_all_ids: Vec<i64> = library
         .store
         .read_snapshot(|conn| {
-            Ok(ritornel_catalog::list::row_tracks(conn, ListKind::Songs, &all_q, None, 0).unwrap())
+            Ok(
+                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &all_q, None, 0)
+                    .unwrap(),
+            )
         })
         .unwrap()
         .into_iter()
@@ -3809,7 +3812,7 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
         .store
         .read_snapshot(|conn| {
             Ok(
-                ritornel_catalog::list::row_tracks(conn, ListKind::Songs, &artist_q, None, 0)
+                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &artist_q, None, 0)
                     .unwrap(),
             )
         })
@@ -3818,13 +3821,13 @@ fn songs_sort_year_respects_expanded_edition_on_hub_and_replica() {
         .map(|v| v[0].0)
         .collect();
     let rep_all_ids: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Songs, &all_q, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &all_q, None, 0)
             .unwrap()
             .into_iter()
             .map(|v| v[0].0)
             .collect();
     let rep_artist_ids: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Songs, &artist_q, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &artist_q, None, 0)
             .unwrap()
             .into_iter()
             .map(|v| v[0].0)
@@ -3976,7 +3979,10 @@ fn no_record_loose_tracks_sort_by_title_on_hub_and_replica() {
     let hub_all_ids: Vec<i64> = library
         .store
         .read_snapshot(|conn| {
-            Ok(ritornel_catalog::list::row_tracks(conn, ListKind::Songs, &all_q, None, 0).unwrap())
+            Ok(
+                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &all_q, None, 0)
+                    .unwrap(),
+            )
         })
         .unwrap()
         .into_iter()
@@ -3986,7 +3992,7 @@ fn no_record_loose_tracks_sort_by_title_on_hub_and_replica() {
         .store
         .read_snapshot(|conn| {
             Ok(
-                ritornel_catalog::list::row_tracks(conn, ListKind::Songs, &no_record_q, None, 0)
+                ritornel_catalog::list::row_tracks(conn, ListKind::Tracks, &no_record_q, None, 0)
                     .unwrap(),
             )
         })
@@ -3995,13 +4001,13 @@ fn no_record_loose_tracks_sort_by_title_on_hub_and_replica() {
         .map(|v| v[0].0)
         .collect();
     let rep_all_ids: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Songs, &all_q, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &all_q, None, 0)
             .unwrap()
             .into_iter()
             .map(|v| v[0].0)
             .collect();
     let rep_loose_ids: Vec<i64> =
-        ritornel_catalog::list::row_tracks(&replica, ListKind::Songs, &no_record_q, None, 0)
+        ritornel_catalog::list::row_tracks(&replica, ListKind::Tracks, &no_record_q, None, 0)
             .unwrap()
             .into_iter()
             .map(|v| v[0].0)
@@ -4720,7 +4726,13 @@ fn sort_by_plays_refuses_while_history_rebuild_pending() {
     ));
 }
 
-fn resolver_two_track_rig() -> (crate::scan_tests::Rig, SongRow, SongRow, AlbumRef, AlbumRef) {
+fn resolver_two_track_rig() -> (
+    crate::scan_tests::Rig,
+    TrackRow,
+    TrackRow,
+    AlbumRef,
+    AlbumRef,
+) {
     use crate::history_tests::import_store_tests::stream;
     use crate::scan_tests::Rig;
 
@@ -5431,11 +5443,11 @@ fn named_duplicate_resolves_to_the_listed_edition() {
     assert_eq!((ids, start), (vec![shown], Some(0)));
     let results = library.store.search(&title, 100).unwrap();
     let found = results
-        .songs
+        .tracks
         .iter()
-        .find(|hit| hit.song.recording_id == page.items[0].recording_id)
+        .find(|hit| hit.track.recording_id == page.items[0].recording_id)
         .unwrap();
-    assert_eq!(found.song.track_id, shown.into());
+    assert_eq!(found.track.track_id, shown.into());
 }
 
 #[test]

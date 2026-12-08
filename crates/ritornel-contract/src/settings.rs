@@ -156,7 +156,7 @@ pub struct ServerSettings {
     pub awake: Setting<Awake>,
     /// The most a satellite's cache of masters pulled from its hub holds,
     /// in bytes. 2 GiB by default.
-    pub cache_bytes: Setting<u64>,
+    pub cache_budget_bytes: Setting<u64>,
     /// Where it is set to listen. By default on loopback, port 4747, and
     /// on a port the system picks when that one is taken.
     pub listen: Setting<ListenOn>,

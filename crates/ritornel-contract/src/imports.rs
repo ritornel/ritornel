@@ -316,9 +316,9 @@ pub struct ImportYear {
     pub counted_before: u64,
     /// Of the plays once applied, the ones that count.
     pub counted_after: u64,
-    /// Streams that start where no zone the listener was in covers, so
-    /// that their local date is unknown.
-    pub no_zone: u64,
+    /// Streams that start where no time zone the listener was in covers,
+    /// so that their local date is unknown.
+    pub no_time_zone: u64,
 }
 
 /// One join a dry run shows for judging a tier: both records' names and how
@@ -350,9 +350,10 @@ pub struct JoinSample {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ImportProblem {
-    /// Streams fall where no zone covers: they would have no local date.
+    /// Streams fall where no time zone covers: they would have no local
+    /// date.
     /// Say where the listener was then (`history.setTimeZones`).
-    NoZone,
+    NoTimeZone,
 }
 
 /// What a dry run found: what the run holds, and what applying it would

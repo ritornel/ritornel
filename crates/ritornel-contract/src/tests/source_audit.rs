@@ -463,7 +463,7 @@ fn split_outside(text: &str, separator: char) -> Vec<&str> {
 }
 
 /// What uncommented `typescript` declares the type `name` as. A generic
-/// type is declared once, whatever it is given: `Page<SongRow>` is `Page`.
+/// type is declared once, whatever it is given: `Page<TrackRow>` is `Page`.
 fn declared<'a>(typescript: &'a str, name: &str) -> Option<&'a str> {
     let name = name.split('<').next()?.trim();
     let rest = match typescript.split_once(&format!("\nexport type {name} = ")) {
@@ -576,7 +576,7 @@ fn presence_errors(document: &Value, typescript: &str) -> Vec<String> {
         .iter()
         .chain(read.iter().filter(|(n, _)| !written.contains_key(*n)))
     {
-        // A generic type's instances, `Page_of_SongRow`, share its one
+        // A generic type's instances, `Page_of_TrackRow`, share its one
         // declaration.
         let generic = name.split("_of_").next().unwrap();
         let declaration = declared(&typescript, generic)
@@ -732,7 +732,7 @@ fn presence_audit_catches_a_dropped_intersection_swapped_tags_and_a_loosened_gen
     let loosened = changed("  items: Array<T>,", "  items?: Array<T>,");
     caught(
         &loosened,
-        "Page_of_SongRow.items is always there, so TypeScript must require it",
+        "Page_of_TrackRow.items is always there, so TypeScript must require it",
     );
 }
 

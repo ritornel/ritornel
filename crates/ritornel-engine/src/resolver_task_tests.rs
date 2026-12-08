@@ -702,9 +702,9 @@ fn concurrent_decline_during_projection_is_not_skipped() {
         // Commit a `decline` at r1 > synced_rev (curation-only, no catalog_revision bump)
         // while projection is in flight so commit_catalog_projection lands at r2 > r1.
         let candidate_id = cand
-            .release
+            .mb_release_id
             .clone()
-            .unwrap_or_else(|| cand.release_group.clone());
+            .unwrap_or_else(|| cand.mb_release_group_id.clone());
         let record = serde_json::json!({
             "proposalKind": prop.kind,
             "proposalId": ProposalId::from(prop.proposal_id),
@@ -734,9 +734,10 @@ fn concurrent_decline_during_projection_is_not_skipped() {
     let after = store.curation_list().unwrap();
     let still_offered = after.proposals.iter().any(|p| {
         p.proposal_id == prop.proposal_id
-            && p.candidates
-                .iter()
-                .any(|c| c.release_group == cand.release_group && c.release == cand.release)
+            && p.candidates.iter().any(|c| {
+                c.mb_release_group_id == cand.mb_release_group_id
+                    && c.mb_release_id == cand.mb_release_id
+            })
     });
     assert!(
         !still_offered,
@@ -768,8 +769,8 @@ fn confirm_rejects_stale_evidence_after_replacement_lookup_or_stop_asking() {
                 command_id: (Id::new_v7(20_000, [2; 10])).into(),
                 proposal_id: prop.proposal_id,
                 fingerprint: prop.fingerprint.clone(),
-                release_group: None,
-                release: None,
+                mb_release_group_id: None,
+                mb_release_id: None,
                 stop_asking: true,
             },
             |_, _, _| String::new(),
@@ -779,8 +780,8 @@ fn confirm_rejects_stale_evidence_after_replacement_lookup_or_stop_asking() {
         req("corrections.confirm"),
         vec![Confirmation {
             proposal_id: prop.proposal_id,
-            release_group: cand.release_group,
-            release: cand.release,
+            mb_release_group_id: cand.mb_release_group_id,
+            mb_release_id: cand.mb_release_id,
             fingerprint: prop.fingerprint,
         }],
         |_, _, _| String::new(),
@@ -813,8 +814,8 @@ fn decline_command_replay_returns_original_receipt_after_proposal_vanishes() {
         command_id: cmd_id.into(),
         proposal_id: prop.proposal_id,
         fingerprint: prop.fingerprint.clone(),
-        release_group: Some(cand.release_group.clone()),
-        release: cand.release.clone(),
+        mb_release_group_id: Some(cand.mb_release_group_id.clone()),
+        mb_release_id: cand.mb_release_id.clone(),
         stop_asking: false,
     };
     let first = store
@@ -865,8 +866,8 @@ fn replayed_confirm_preserves_original_catalog_revision() {
     };
     let conf = vec![Confirmation {
         proposal_id: prop.proposal_id,
-        release_group: cand.release_group,
-        release: cand.release,
+        mb_release_group_id: cand.mb_release_group_id,
+        mb_release_id: cand.mb_release_id,
         fingerprint: prop.fingerprint,
     }];
     let first = store
@@ -1298,8 +1299,8 @@ fn replayed_confirm_recovers_from_paused_transient_projection_failure() {
     };
     let conf = vec![Confirmation {
         proposal_id: prop.proposal_id,
-        release_group: cand.release_group,
-        release: cand.release,
+        mb_release_group_id: cand.mb_release_group_id,
+        mb_release_id: cand.mb_release_id,
         fingerprint: prop.fingerprint,
     }];
 
@@ -1584,8 +1585,8 @@ fn confirm_rejects_stale_projection_without_writing_decision() {
             req("corrections.confirm"),
             vec![Confirmation {
                 proposal_id: prop.proposal_id,
-                release_group: cand.release_group,
-                release: cand.release,
+                mb_release_group_id: cand.mb_release_group_id,
+                mb_release_id: cand.mb_release_id,
                 fingerprint: prop.fingerprint,
             }],
             |_, _, _| String::new(),

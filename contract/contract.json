@@ -52,6 +52,26 @@
           ],
           "type": "object"
         },
+        "ActorKind": {
+          "description": "What holds the session a change was made through.",
+          "oneOf": [
+            {
+              "const": "person",
+              "description": "A person's client.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "An agent.",
+              "type": "string"
+            },
+            {
+              "const": "server",
+              "description": "Another server.",
+              "type": "string"
+            }
+          ]
+        },
         "AlbumPage": {
           "description": "The result of `albums.get`: one release, with what an album's page shows of it.",
           "properties": {
@@ -162,7 +182,7 @@
             "tracks": {
               "description": "Its tracks, in disc and track order.",
               "items": {
-                "$ref": "#/$defs/fromServer/$defs/SongRow"
+                "$ref": "#/$defs/fromServer/$defs/TrackRow"
               },
               "type": "array"
             },
@@ -293,24 +313,24 @@
               "minimum": 0,
               "type": "integer"
             },
-            "songs": {
-              "description": "How many songs are on it.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
             "title": {
               "description": "The title its tile shows.",
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "tracks": {
+              "description": "How many tracks are on it, on all its releases.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
             }
           },
           "required": [
             "releases",
             "discs",
-            "songs"
+            "tracks"
           ],
           "type": "object"
         },
@@ -483,6 +503,22 @@
                 "null"
               ]
             },
+            "mbReleaseGroupId": {
+              "description": "For a yes, or a no to a candidate: the album, by its MusicBrainz release group ID.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mbReleaseId": {
+              "description": "For a yes or a no to an edition: the release, by its MusicBrainz ID.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "proposalId": {
               "description": "For a yes or a no to a proposal: the proposal it answered.",
               "pattern": "^proposal_[0-9a-f]{32}$",
@@ -492,20 +528,6 @@
               ],
               "x-ritornel-id-prefix": "proposal"
             },
-            "release": {
-              "description": "For a yes or a no to an edition: the release, by its ID.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "releaseGroup": {
-              "description": "For a yes, or a no to a candidate: the album, by its release group ID.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "title": {
               "description": "For a yes or a no to a candidate: the album's title, as it was shown.",
               "type": [
@@ -513,7 +535,7 @@
                 "null"
               ]
             },
-            "undoes": {
+            "undoesDecisionId": {
               "description": "For an undo: the answer it undid.",
               "pattern": "^decision_[0-9a-f]{32}$",
               "type": [
@@ -522,7 +544,7 @@
               ],
               "x-ritornel-id-prefix": "decision"
             },
-            "undoneBy": {
+            "undoneByDecisionId": {
               "description": "For an answer that was undone: the undo.",
               "pattern": "^decision_[0-9a-f]{32}$",
               "type": [
@@ -579,7 +601,7 @@
               },
               "type": "array"
             },
-            "restsOn": {
+            "restsOnDecisionIds": {
               "description": "For an undo of an answer that rested on others: the answers it was undone with.",
               "items": {
                 "pattern": "^decision_[0-9a-f]{32}$",
@@ -601,7 +623,7 @@
             "replies",
             "layouts",
             "values",
-            "restsOn"
+            "restsOnDecisionIds"
           ],
           "type": "object"
         },
@@ -646,8 +668,8 @@
               "minimum": 0,
               "type": "integer"
             },
-            "next": {
-              "description": "The `before` that reads the next page, while there is one.",
+            "nextDecisionId": {
+              "description": "The `beforeDecisionId` that reads the next page, while there is one.",
               "pattern": "^decision_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -710,7 +732,7 @@
               ],
               "x-ritornel-id-prefix": "proposal"
             },
-            "undoes": {
+            "undoesDecisionId": {
               "description": "The answer an undo undid.",
               "pattern": "^decision_[0-9a-f]{32}$",
               "type": [
@@ -800,23 +822,25 @@
                 "null"
               ]
             },
+            "mbReleaseGroupId": {
+              "description": "Its MusicBrainz release group ID.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "mbReleaseId": {
+              "description": "For an edition: the release, by its MusicBrainz ID.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "primaryType": {
               "description": "Its kind: `album`, `single`, `ep`.",
               "type": [
                 "string",
                 "null"
               ]
-            },
-            "release": {
-              "description": "For an edition: the release, by its ID.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "releaseGroup": {
-              "description": "Its release group ID.",
-              "type": "string"
             },
             "releases": {
               "description": "How many of the replies' releases were of it.",
@@ -836,7 +860,7 @@
             }
           },
           "required": [
-            "releaseGroup"
+            "mbReleaseGroupId"
           ],
           "type": "object"
         },
@@ -1440,8 +1464,9 @@
                 "null"
               ]
             },
-            "releaseGroup": {
+            "mbReleaseGroupId": {
               "description": "Its MusicBrainz release group ID.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
               "type": "string"
             },
             "releases": {
@@ -1456,7 +1481,7 @@
             }
           },
           "required": [
-            "releaseGroup",
+            "mbReleaseGroupId",
             "title",
             "artist",
             "releases"
@@ -1846,6 +1871,26 @@
             "tables"
           ],
           "type": "object"
+        },
+        "DecisionOrigin": {
+          "description": "What made a curation decision.",
+          "oneOf": [
+            {
+              "const": "actor",
+              "description": "Someone, through a session: its actor kind says who.",
+              "type": "string"
+            },
+            {
+              "const": "resolver",
+              "description": "The resolver.",
+              "type": "string"
+            },
+            {
+              "const": "rule",
+              "description": "A rule.",
+              "type": "string"
+            }
+          ]
         },
         "DeliveryCount": {
           "description": "How many scrobbles are in one state.",
@@ -5406,13 +5451,6 @@
               "$ref": "#/$defs/fromServer/$defs/InspectedEntity",
               "description": "The requested entity."
             },
-            "entityDecisions": {
-              "description": "Entity-level merge/unmerge `identity_decision` rows naming this entity or its canonical target, newest first.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/InspectedIdentityDecision"
-              },
-              "type": "array"
-            },
             "sourceItems": {
               "description": "Underlying source items and their provenance chains.",
               "items": {
@@ -5430,8 +5468,7 @@
           },
           "required": [
             "entity",
-            "sourceItems",
-            "entityDecisions"
+            "sourceItems"
           ],
           "type": "object"
         },
@@ -5450,7 +5487,7 @@
             },
             {
               "const": "conflict",
-              "description": "`expectedRevision` did not match, and `details` has the current one. The client reads again and decides again.",
+              "description": "The call conflicts with what the server holds now: a stale `expectedRevision`, say, or something that already exists. `details` says what it holds where it can. The client reads again and decides again.",
               "type": "string"
             },
             {
@@ -5465,7 +5502,7 @@
             },
             {
               "const": "forbidden",
-              "description": "The call needs a `full` session. The client hides or explains.",
+              "description": "The session lacks a permission the call needs. The client hides or explains.",
               "type": "string"
             },
             {
@@ -5475,7 +5512,7 @@
             },
             {
               "const": "idempotency_mismatch",
-              "description": "A key was reused with different params: a bug in the client.",
+              "description": "A `commandId` was reused with different params, or `link.observation` was sent a listen whose `observationId` another observation already holds: a bug in the client.",
               "type": "string"
             },
             {
@@ -5534,7 +5571,7 @@
               "type": "string"
             },
             {
-              "const": "on_the_hub",
+              "const": "hub_only",
               "description": "A satellite leaves the call to its hub.",
               "type": "string"
             },
@@ -5684,7 +5721,7 @@
               "type": "string"
             },
             {
-              "const": "no_zones",
+              "const": "no_time_zones",
               "description": "No time zones are set.",
               "type": "string"
             },
@@ -5994,8 +6031,8 @@
           "description": "What a fact Lean back shows is about, so that a client can tell them apart.",
           "oneOf": [
             {
-              "const": "song_plays",
-              "description": "How many times the song was played, and when last.",
+              "const": "recording_plays",
+              "description": "How many times the recording was played, wherever it was heard, and when last.",
               "type": "string"
             },
             {
@@ -6251,7 +6288,7 @@
               ]
             },
             "trackId": {
-              "description": "Track appearance to play.",
+              "description": "Track to play.",
               "pattern": "^track_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "track"
@@ -6452,13 +6489,13 @@
           "description": "What a warning or a note is about.",
           "oneOf": [
             {
-              "const": "listen_unsaved",
-              "description": "The player cannot save the listen it is recording.",
+              "const": "capture_unsaved",
+              "description": "The player cannot save the capture it is recording.",
               "type": "string"
             },
             {
-              "const": "listens_undelivered",
-              "description": "Listens saved on this server have failed to reach history. They are tried again.",
+              "const": "captures_undelivered",
+              "description": "Captures saved on this server have failed to reach history. They are tried again.",
               "type": "string"
             },
             {
@@ -7271,8 +7308,8 @@
           "description": "What stands in the way of applying a run, and what to do about it.",
           "oneOf": [
             {
-              "const": "no_zone",
-              "description": "Streams fall where no zone covers: they would have no local date. Say where the listener was then (`history.setTimeZones`).",
+              "const": "no_time_zone",
+              "description": "Streams fall where no time zone covers: they would have no local date. Say where the listener was then (`history.setTimeZones`).",
               "type": "string"
             }
           ]
@@ -7603,8 +7640,8 @@
               "minimum": 0,
               "type": "integer"
             },
-            "noZone": {
-              "description": "Streams that start where no zone the listener was in covers, so that their local date is unknown.",
+            "noTimeZone": {
+              "description": "Streams that start where no time zone the listener was in covers, so that their local date is unknown.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -7655,7 +7692,7 @@
             "playsAfter",
             "countedBefore",
             "countedAfter",
-            "noZone"
+            "noTimeZone"
           ],
           "type": "object"
         },
@@ -7787,61 +7824,6 @@
             "unique",
             "partial",
             "columns"
-          ],
-          "type": "object"
-        },
-        "InspectedAssignment": {
-          "description": "One insert-only binding row from `assignment`.",
-          "properties": {
-            "current": {
-              "description": "Whether this row is the active assignment.",
-              "type": "boolean"
-            },
-            "decisionRowId": {
-              "description": "`identity_decision.id` that created this assignment.",
-              "format": "int64",
-              "type": "integer"
-            },
-            "effectiveFromAtMs": {
-              "description": "When this assignment took effect.",
-              "format": "int64",
-              "type": "integer"
-            },
-            "recordingId": {
-              "description": "Bound recording's public ID.",
-              "pattern": "^recording_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "recording"
-            },
-            "rowId": {
-              "description": "Internal assignment row ID.",
-              "format": "int64",
-              "type": "integer"
-            },
-            "supersededAtMs": {
-              "description": "When a later assignment superseded this row, if superseded.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "trackId": {
-              "description": "Bound track appearance's public ID, when present.",
-              "pattern": "^track_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "track"
-            }
-          },
-          "required": [
-            "rowId",
-            "recordingId",
-            "decisionRowId",
-            "effectiveFromAtMs",
-            "current"
           ],
           "type": "object"
         },
@@ -8162,95 +8144,19 @@
           ],
           "type": "object"
         },
-        "InspectedIdentityDecision": {
-          "description": "One immutable audit row from `identity_decision`.",
-          "properties": {
-            "action": {
-              "description": "Decision action (`bind`, `unbind`, `merge`, `unmerge`).",
-              "type": "string"
-            },
-            "actorKind": {
-              "description": "Who made the decision (`resolver`, `person`, `agent`, `server`).",
-              "type": "string"
-            },
-            "actorSessionId": {
-              "description": "Public ID of the session it was made through, when made through one.",
-              "pattern": "^session_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "session"
-            },
-            "decidedAtMs": {
-              "description": "Unix timestamp in milliseconds when decided.",
-              "format": "int64",
-              "type": "integer"
-            },
-            "evidence": {
-              "description": "Parsed structured evidence payload."
-            },
-            "method": {
-              "description": "Resolution method (`same_audio`, `identifier`, `tags_duration`, `new`, `user`, ...).",
-              "type": "string"
-            },
-            "needsReview": {
-              "description": "Whether the decision was flagged for review.",
-              "type": "boolean"
-            },
-            "rationale": {
-              "description": "Optional human/resolver rationale.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "resolverVersion": {
-              "description": "Resolver version that made this decision.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "rowId": {
-              "description": "Internal decision row ID.",
-              "format": "int64",
-              "type": "integer"
-            },
-            "runnerUpGap": {
-              "description": "Gap to runner-up candidate, when applicable.",
-              "format": "double",
-              "type": [
-                "number",
-                "null"
-              ]
-            },
-            "score": {
-              "description": "Distance score in `0..=1`, when applicable.",
-              "format": "double",
-              "type": [
-                "number",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "rowId",
-            "action",
-            "method",
-            "resolverVersion",
-            "needsReview",
-            "actorKind",
-            "decidedAtMs",
-            "evidence"
-          ],
-          "type": "object"
-        },
         "InspectedIdentityExclusion": {
           "description": "One exclusion preventing a source item from binding to a recording.",
           "properties": {
             "actorKind": {
-              "description": "Who recorded the exclusion (`person`, `agent`, `server`).",
-              "type": "string"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/ActorKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Who recorded it, for one an actor made."
             },
             "actorSessionId": {
               "description": "Public ID of the session it was recorded through, when recorded through one.",
@@ -8265,6 +8171,10 @@
               "description": "Unix timestamp in milliseconds when created.",
               "format": "int64",
               "type": "integer"
+            },
+            "decisionOrigin": {
+              "$ref": "#/$defs/fromServer/$defs/DecisionOrigin",
+              "description": "What made the exclusion."
             },
             "reason": {
               "description": "Optional reason text.",
@@ -8288,7 +8198,7 @@
           "required": [
             "rowId",
             "recordingId",
-            "actorKind",
+            "decisionOrigin",
             "createdAtMs"
           ],
           "type": "object"
@@ -8305,9 +8215,13 @@
               "type": "string"
             },
             "existingObservationRowId": {
-              "description": "Existing observation row ID that already claimed `(endpoint, source_key)`.",
+              "description": "Existing observation row ID that already claimed `(endpoint, external_key)`.",
               "format": "int64",
               "type": "integer"
+            },
+            "externalKey": {
+              "description": "Conflicting external key (UUID string when 16 bytes, otherwise hex).",
+              "type": "string"
             },
             "payload": {
               "description": "Received conflicting payload."
@@ -8327,17 +8241,13 @@
               "description": "Internal conflict row ID.",
               "format": "int64",
               "type": "integer"
-            },
-            "sourceKey": {
-              "description": "Conflicting source key (UUID string when 16 bytes, otherwise hex).",
-              "type": "string"
             }
           },
           "required": [
             "rowId",
             "endpointName",
             "endpointKind",
-            "sourceKey",
+            "externalKey",
             "existingObservationRowId",
             "payload",
             "receivedAtMs",
@@ -8404,7 +8314,7 @@
               ]
             },
             "endReason": {
-              "description": "End reason (`finished`, `next`, `crash`, ...), for listens.",
+              "description": "End reason (`finished`, `next`, `crash`, ...), for captures.",
               "type": [
                 "string",
                 "null"
@@ -8418,6 +8328,10 @@
               "description": "Reporting endpoint display name.",
               "type": "string"
             },
+            "externalKey": {
+              "description": "The key its reporter gave it (UUID string when 16 bytes, otherwise lowercase hex).",
+              "type": "string"
+            },
             "joinedBy": {
               "description": "Join/dedupe reason (`chain`, `echo`, `repeat`, `start`, `during`, `renamed`, `pin`).",
               "type": [
@@ -8426,7 +8340,7 @@
               ]
             },
             "kind": {
-              "description": "Observation kind (`listen`, `import`, `stream_import`, `device_log`, `device_counter`, `adjustment`).",
+              "description": "Observation kind, as `history_observation.kind` holds it (`capture`, `scrobble_import`, `stream_import`, `device_log`, `device_counter`, `adjustment`).",
               "type": "string"
             },
             "payload": {
@@ -8455,10 +8369,6 @@
               "format": "int64",
               "type": "integer"
             },
-            "sourceKey": {
-              "description": "Source key (UUID string when 16 bytes, otherwise lowercase hex).",
-              "type": "string"
-            },
             "title": {
               "description": "Reported title spelling, for imports.",
               "type": [
@@ -8473,7 +8383,7 @@
             "endpointKind",
             "kind",
             "role",
-            "sourceKey",
+            "externalKey",
             "capturedAtMs",
             "receivedAtMs",
             "payload"
@@ -8530,8 +8440,8 @@
           ],
           "type": "object"
         },
-        "InspectedPlayCorrection": {
-          "description": "One correction targeting an observation of a play.",
+        "InspectedPlayAdjustment": {
+          "description": "One adjustment targeting an observation of a play.",
           "properties": {
             "actorSessionId": {
               "description": "Public ID of the session it was made through, when made through one.",
@@ -8543,19 +8453,19 @@
               "x-ritornel-id-prefix": "session"
             },
             "createdAtMs": {
-              "description": "When the correction observation was recorded.",
+              "description": "When the adjustment was recorded.",
               "format": "int64",
               "type": "integer"
             },
             "note": {
-              "description": "Optional note attached to the correction.",
+              "description": "Optional note attached to the adjustment.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "observationRowId": {
-              "description": "Correction's `history_observation.id`.",
+              "description": "The adjustment's `history_observation.id`.",
               "format": "int64",
               "type": "integer"
             },
@@ -8577,7 +8487,7 @@
               ]
             },
             "verb": {
-              "description": "Correction verb (`exclude`, `set_listener`, `split`, `join`, `set_clock_offset`, `set_recording`, `revoke`).",
+              "description": "Adjustment verb (`exclude`, `set_listener`, `split`, `join`, `set_clock_offset`, `set_recording`, `revoke`).",
               "type": "string"
             }
           },
@@ -8598,13 +8508,6 @@
                 "null"
               ]
             },
-            "assignments": {
-              "description": "Insert-only assignment history, newest first.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/InspectedAssignment"
-              },
-              "type": "array"
-            },
             "audioAsset": {
               "anyOf": [
                 {
@@ -8615,13 +8518,6 @@
                 }
               ],
               "description": "Current revision's hashed audio stream, if any."
-            },
-            "decisions": {
-              "description": "Identity decisions naming this source item, newest first.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/InspectedIdentityDecision"
-              },
-              "type": "array"
             },
             "exclusions": {
               "description": "Identity exclusions on this source item.",
@@ -8745,8 +8641,6 @@
             "revisions",
             "identifierClaims",
             "metadataClaims",
-            "assignments",
-            "decisions",
             "exclusions"
           ],
           "type": "object"
@@ -8772,7 +8666,7 @@
               "description": "Lowercase hex digest of `payload_hash`.",
               "type": "string"
             },
-            "revisionNo": {
+            "revisionNumber": {
               "description": "Monotonic revision number within the source item.",
               "format": "uint32",
               "minimum": 0,
@@ -8780,7 +8674,7 @@
             }
           },
           "required": [
-            "revisionNo",
+            "revisionNumber",
             "observedAtMs",
             "payloadHash"
           ],
@@ -9471,6 +9365,11 @@
               "description": "Last.fm refused the session: sign in again.",
               "type": "boolean"
             },
+            "timeZonesSet": {
+              "default": false,
+              "description": "Whether the listener has a time zone for any date, without which an imported play has no local date. A sync is refused until they have.",
+              "type": "boolean"
+            },
             "waitingForImportSinceAtMs": {
               "description": "Since when nothing is scrobbled until an import from Last.fm has run, because the library was restored from a backup and Last.fm may already have plays it holds waiting. The hub imports by itself; the plays waiting go once it has. Left out when nothing waits for that.",
               "format": "int64",
@@ -9478,11 +9377,6 @@
                 "integer",
                 "null"
               ]
-            },
-            "zonesSet": {
-              "default": false,
-              "description": "Whether the listener has a zone for any date, without which an imported play has no local date. A sync is refused until they have.",
-              "type": "boolean"
             }
           },
           "required": [
@@ -9491,7 +9385,7 @@
             "signInAgain",
             "deliveries",
             "imported",
-            "zonesSet",
+            "timeZonesSet",
             "import"
           ],
           "type": "object"
@@ -9686,15 +9580,19 @@
         "LibraryRevisionEntry": {
           "description": "One row from `library_revision`.",
           "properties": {
-            "clientKind": {
-              "description": "Handling session's subject kind (`person`, `agent`, `server`).",
-              "type": [
-                "string",
-                "null"
-              ]
+            "actorKind": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/ActorKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What holds that session."
             },
-            "clientSessionId": {
-              "description": "Handling session's public ID, when initiated by a session.",
+            "actorSessionId": {
+              "description": "Public ID of the session the write was made through, when made through one.",
               "pattern": "^session_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -10415,8 +10313,8 @@
               "type": "string"
             },
             {
-              "const": "songs",
-              "description": "Track appearances: one [`SongRow`] each.",
+              "const": "tracks",
+              "description": "Tracks: one [`TrackRow`] each.",
               "type": "string"
             }
           ]
@@ -11214,7 +11112,7 @@
           ],
           "type": "object"
         },
-        "Page_of_SongRow": {
+        "Page_of_TrackRow": {
           "description": "One stateless page of list items, stamped with the `catalogRevision` of the snapshot in which the items were read.",
           "properties": {
             "catalogRevision": {
@@ -11226,7 +11124,7 @@
             "items": {
               "description": "The items in this page, in order.",
               "items": {
-                "$ref": "#/$defs/fromServer/$defs/SongRow"
+                "$ref": "#/$defs/fromServer/$defs/TrackRow"
               },
               "type": "array"
             },
@@ -11371,6 +11269,13 @@
         "Play": {
           "description": "One play.",
           "properties": {
+            "captures": {
+              "description": "The captures behind it, the first first.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/PlayedCapture"
+              },
+              "type": "array"
+            },
             "clockBasis": {
               "description": "Which clock its time rests on: `hub_age` or `server_wall` for a listen, `source_utc` for a play another service reported, `device_wall` or `device_offset` for a player's log, or `none` for an undated play.",
               "type": "string"
@@ -11391,13 +11296,6 @@
             "excluded": {
               "description": "Whether it is excluded.",
               "type": "boolean"
-            },
-            "listens": {
-              "description": "The listens behind it, the first first.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/PlayedListen"
-              },
-              "type": "array"
             },
             "localDate": {
               "description": "Its local date, as `YYYY-MM-DD`, in `zone`.",
@@ -11469,7 +11367,7 @@
             "outcome",
             "counts",
             "excluded",
-            "listens"
+            "captures"
           ],
           "type": "object"
         },
@@ -11621,6 +11519,13 @@
         "PlayProvenance": {
           "description": "The result of `ops.play`.",
           "properties": {
+            "adjustments": {
+              "description": "Adjustments targeting any of this play's observations.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/InspectedPlayAdjustment"
+              },
+              "type": "array"
+            },
             "artist": {
               "description": "Display artist of the bound recording, if bound.",
               "type": [
@@ -11635,13 +11540,6 @@
             "clockBasis": {
               "description": "Clock basis (`hub_age`, `server_wall`, `device_wall`, `device_offset`, `source_utc`, `none`).",
               "type": "string"
-            },
-            "corrections": {
-              "description": "Corrections targeting any of this play's observations.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/InspectedPlayCorrection"
-              },
-              "type": "array"
             },
             "countBasis": {
               "description": "How `counts` was decided (`play_rule`, `source_verdict`, `device_position`).",
@@ -11671,7 +11569,7 @@
               "type": "string"
             },
             "excluded": {
-              "description": "Whether an active `exclude` correction hides this play.",
+              "description": "Whether an active `exclude` adjustment hides this play.",
               "type": "boolean"
             },
             "grouperVersion": {
@@ -11698,8 +11596,8 @@
               "type": "array"
             },
             "outcome": {
-              "description": "Derived outcome (`listened`, `skipped`, `partial`, `unknown`).",
-              "type": "string"
+              "$ref": "#/$defs/fromServer/$defs/PlayOutcome",
+              "description": "Derived outcome."
             },
             "playId": {
               "description": "Public ID of the derived `play_event`.",
@@ -11761,7 +11659,7 @@
               ]
             },
             "trackId": {
-              "description": "Bound track appearance public ID, if any.",
+              "description": "Bound track public ID, if any.",
               "pattern": "^track_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -11798,7 +11696,7 @@
             "excluded",
             "observations",
             "deliveries",
-            "corrections"
+            "adjustments"
           ],
           "type": "object"
         },
@@ -12026,11 +11924,11 @@
             }
           ]
         },
-        "PlayedListen": {
-          "description": "One listen behind a play.",
+        "PlayedCapture": {
+          "description": "One capture behind a play: a listen this or another server recorded.",
           "properties": {
-            "continues": {
-              "description": "The listen it continues after a restart.",
+            "continuesObservationId": {
+              "description": "The capture it continues after a restart.",
               "pattern": "^observation_[0-9a-f]{32}$",
               "type": [
                 "string",
@@ -12054,7 +11952,7 @@
               "type": "integer"
             },
             "observationId": {
-              "description": "The listen.",
+              "description": "The capture.",
               "pattern": "^observation_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "observation"
@@ -12268,7 +12166,7 @@
           "description": "A condition on a row.",
           "oneOf": [
             {
-              "description": "Records whose artist credit names this artist, or songs whose credit does: an artist's records and songs.",
+              "description": "Records whose artist credit names this artist, or tracks whose credit does: an artist's records and tracks.",
               "properties": {
                 "artistId": {
                   "description": "The artist.",
@@ -12288,7 +12186,7 @@
               "type": "object"
             },
             {
-              "description": "Records whose artist credit names this artist, or that have a song whose credit does: everything of theirs, and the records of others they appear on. Records only.",
+              "description": "Records whose artist credit names this artist, or that have a track whose credit does: everything of theirs, and the records of others they appear on. Records only.",
               "properties": {
                 "artistId": {
                   "description": "The artist.",
@@ -12308,7 +12206,7 @@
               "type": "object"
             },
             {
-              "description": "Songs on no record: files that name no album. Songs only.",
+              "description": "Tracks on no record: files that name no album. Tracks only.",
               "properties": {
                 "type": {
                   "const": "no_record",
@@ -12321,7 +12219,7 @@
               "type": "object"
             },
             {
-              "description": "Songs rated at least so, and records with such a song.",
+              "description": "Tracks rated at least so, and records with such a track.",
               "properties": {
                 "rating": {
                   "description": "The rating, from 1 to 100.",
@@ -12342,7 +12240,7 @@
               "type": "object"
             },
             {
-              "description": "Songs and records that came into the library in the last so many days. A record came in when the oldest of its songs did.",
+              "description": "Tracks and records that came into the library in the last so many days. A record came in when the oldest of its tracks did.",
               "properties": {
                 "days": {
                   "description": "How many days, at least 1.",
@@ -12362,7 +12260,7 @@
               "type": "object"
             },
             {
-              "description": "Songs with a play that counts in the last so many days, and records with such a song.",
+              "description": "Tracks with a play that counts in the last so many days, and records with such a track.",
               "properties": {
                 "days": {
                   "description": "How many days, at least 1.",
@@ -12382,7 +12280,7 @@
               "type": "object"
             },
             {
-              "description": "Records of this kind, or the songs on them. A record whose kind is not known is of none.",
+              "description": "Records of this kind, or the tracks on them. A record whose kind is not known is of none.",
               "properties": {
                 "kind": {
                   "$ref": "#/$defs/fromServer/$defs/RecordType",
@@ -12400,7 +12298,7 @@
               "type": "object"
             },
             {
-              "description": "Records whose artist credit names any of these artists, or songs whose credit or record's does. It is a set, and so may stand beside another predicate that names an artist.",
+              "description": "Records whose artist credit names any of these artists, or tracks whose credit or record's does. It is a set, and so may stand beside another predicate that names an artist.",
               "properties": {
                 "artistIds": {
                   "description": "The artists, at most 1000.",
@@ -12423,7 +12321,7 @@
               "type": "object"
             },
             {
-              "description": "These records, or the songs on them.",
+              "description": "These records, or the tracks on them.",
               "properties": {
                 "albums": {
                   "description": "The records, at most 1000: release groups or releases.",
@@ -12444,10 +12342,10 @@
               "type": "object"
             },
             {
-              "description": "These songs. Songs only.",
+              "description": "These tracks. Tracks only.",
               "properties": {
                 "trackIds": {
-                  "description": "The track appearances, at most 1000.",
+                  "description": "The tracks, at most 1000.",
                   "items": {
                     "pattern": "^track_[0-9a-f]{32}$",
                     "type": "string",
@@ -12572,19 +12470,19 @@
               },
               "type": "array"
             },
-            "songsJoined": {
-              "description": "How many songs would be joined into another: copies of one song, such as two editions' of it, that are two songs now and would be one.",
+            "recordingsJoined": {
+              "description": "How many recordings would be joined into another: copies of one recording, such as two editions' of it, that are two recordings now and would be one.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
             },
-            "songsParted": {
-              "description": "How many songs would be parted from one they are now: copies that are one song now and would be two.",
+            "recordingsParted": {
+              "description": "How many recordings would be parted from one they are now: copies that are one recording now and would be two.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
             },
-            "undoes": {
+            "undoesDecisionIds": {
               "description": "For an undo: every answer it would undo, those asked for and those resting on them, oldest first. Empty for choices.",
               "items": {
                 "pattern": "^decision_[0-9a-f]{32}$",
@@ -12605,9 +12503,9 @@
             "libraryRevision",
             "now",
             "after",
-            "undoes",
-            "songsJoined",
-            "songsParted",
+            "undoesDecisionIds",
+            "recordingsJoined",
+            "recordingsParted",
             "values"
           ],
           "type": "object"
@@ -12771,6 +12669,19 @@
                 "null"
               ]
             },
+            "mbReleaseGroupId": {
+              "description": "Its MusicBrainz release group ID: the album.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "mbReleaseId": {
+              "description": "For an edition: the release's MusicBrainz ID. Its title and first year are then the release's own.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "media": {
               "description": "For an edition: how many media the release has.",
               "format": "uint32",
@@ -12786,17 +12697,6 @@
                 "string",
                 "null"
               ]
-            },
-            "release": {
-              "description": "For an edition: the release's MusicBrainz ID. Its title and first year are then the release's own.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "releaseGroup": {
-              "description": "Its MusicBrainz release group ID: the album.",
-              "type": "string"
             },
             "releases": {
               "description": "How many of the replies' releases are of it.",
@@ -12820,7 +12720,7 @@
             }
           },
           "required": [
-            "releaseGroup",
+            "mbReleaseGroupId",
             "artist",
             "releases",
             "change",
@@ -13076,29 +12976,22 @@
               "minimum": 0,
               "type": "integer"
             },
-            "listenStagingClosed": {
-              "description": "Closed listens still staged in `server.db`'s `listen_staging`.",
+            "observationOutboxOpen": {
+              "description": "Captures still being recorded in `server.db`'s `observation_outbox`, at most one for each player.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
-            "listenStagingOpen": {
-              "description": "Open listens currently staged in `server.db`'s `listen_staging`.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "outbox": {
-              "description": "Rows waiting in `server.db`'s `outbox`.",
+            "observationOutboxPending": {
+              "description": "Every ended capture in `server.db`'s `observation_outbox` not yet delivered to history, quarantined ones included: this equals `ops.runtime`'s `outbox.pending + outbox.quarantined` (`ready` is a subset of `pending`).",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             }
           },
           "required": [
-            "outbox",
-            "listenStagingOpen",
-            "listenStagingClosed",
+            "observationOutboxPending",
+            "observationOutboxOpen",
             "historyDeliveryPending",
             "historyDeliveryRefused",
             "historyDeliveryUnknown",
@@ -14125,13 +14018,6 @@
               "minimum": 0,
               "type": "integer"
             },
-            "songs": {
-              "description": "Songs, as the Songs list has them, with their record's cover.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/SongFound"
-              },
-              "type": "array"
-            },
             "top": {
               "anyOf": [
                 {
@@ -14141,13 +14027,20 @@
                   "type": "null"
                 }
               ],
-              "description": "The kind whose first row is the best match of all: artists before records before songs among equals. Return opens it. `null` when nothing matched."
+              "description": "The kind whose first row is the best match of all: artists before records before tracks among equals. Return opens it. `null` when nothing matched."
+            },
+            "tracks": {
+              "description": "Tracks, as the Tracks list has them, with their record's cover.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/TrackFound"
+              },
+              "type": "array"
             }
           },
           "required": [
             "artists",
             "albums",
-            "songs",
+            "tracks",
             "top",
             "libraryRevision",
             "catalogRevision"
@@ -14258,7 +14151,7 @@
               "$ref": "#/$defs/fromServer/$defs/Setting_of_Nullable_string",
               "description": "The folder backups are written to, outside the data directory. With none there is no backup."
             },
-            "cacheBytes": {
+            "cacheBudgetBytes": {
               "$ref": "#/$defs/fromServer/$defs/Setting_of_uint64",
               "description": "The most a satellite's cache of masters pulled from its hub holds, in bytes. 2 GiB by default."
             },
@@ -14289,7 +14182,7 @@
           "required": [
             "name",
             "awake",
-            "cacheBytes",
+            "cacheBudgetBytes",
             "listen",
             "logLevel",
             "backupDir"
@@ -14923,304 +14816,6 @@
           ],
           "type": "object"
         },
-        "SongFound": {
-          "description": "A song that search found: its row, and the cover of the record it is on, which a Songs row does not carry.",
-          "properties": {
-            "addedAtMs": {
-              "description": "When it came into the library.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "albumTitle": {
-              "description": "The title of its release.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "artistCredit": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/fromServer/$defs/Credit"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Who it is by."
-            },
-            "copies": {
-              "description": "The copies of it that exist, and where.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/TrackCopy"
-              },
-              "type": "array"
-            },
-            "disc": {
-              "description": "Its disc number.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "durationMs": {
-              "description": "How long it is.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "imageId": {
-              "description": "Its record's cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none, or the song is on no record.",
-              "pattern": "^image_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "image"
-            },
-            "lastPlayedAtMs": {
-              "description": "When its recording was last played, or `null` when no dated play exists.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "loved": {
-              "description": "Whether its recording is loved, here or at a service.",
-              "type": "boolean"
-            },
-            "playCount": {
-              "description": "How many times its recording has been played, by the current rule.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "rating": {
-              "description": "The listener's stars for its recording, 0 to 100, ten to the half star, or `null` when it has none.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "recordingId": {
-              "description": "The recording it is of.",
-              "pattern": "^recording_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "recording"
-            },
-            "releaseId": {
-              "description": "The release it is on. `null` for a loose file.",
-              "pattern": "^release_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "release"
-            },
-            "title": {
-              "description": "Its title.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "track": {
-              "description": "Its track number.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "trackId": {
-              "description": "The track appearance.",
-              "pattern": "^track_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "track"
-            },
-            "year": {
-              "description": "The year of its release.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "trackId",
-            "recordingId",
-            "releaseId",
-            "title",
-            "artistCredit",
-            "albumTitle",
-            "disc",
-            "track",
-            "year",
-            "durationMs",
-            "playCount",
-            "lastPlayedAtMs",
-            "addedAtMs",
-            "copies",
-            "rating",
-            "loved",
-            "imageId"
-          ],
-          "type": "object"
-        },
-        "SongRow": {
-          "description": "One row of the Songs list: a track appearance.",
-          "properties": {
-            "addedAtMs": {
-              "description": "When it came into the library.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "albumTitle": {
-              "description": "The title of its release.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "artistCredit": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/fromServer/$defs/Credit"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Who it is by."
-            },
-            "copies": {
-              "description": "The copies of it that exist, and where.",
-              "items": {
-                "$ref": "#/$defs/fromServer/$defs/TrackCopy"
-              },
-              "type": "array"
-            },
-            "disc": {
-              "description": "Its disc number.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "durationMs": {
-              "description": "How long it is.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "lastPlayedAtMs": {
-              "description": "When its recording was last played, or `null` when no dated play exists.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "loved": {
-              "description": "Whether its recording is loved, here or at a service.",
-              "type": "boolean"
-            },
-            "playCount": {
-              "description": "How many times its recording has been played, by the current rule.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "rating": {
-              "description": "The listener's stars for its recording, 0 to 100, ten to the half star, or `null` when it has none.",
-              "format": "uint32",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "recordingId": {
-              "description": "The recording it is of.",
-              "pattern": "^recording_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "recording"
-            },
-            "releaseId": {
-              "description": "The release it is on. `null` for a loose file.",
-              "pattern": "^release_[0-9a-f]{32}$",
-              "type": [
-                "string",
-                "null"
-              ],
-              "x-ritornel-id-prefix": "release"
-            },
-            "title": {
-              "description": "Its title.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "track": {
-              "description": "Its track number.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "trackId": {
-              "description": "The track appearance.",
-              "pattern": "^track_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "track"
-            },
-            "year": {
-              "description": "The year of its release.",
-              "format": "int64",
-              "type": [
-                "integer",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "trackId",
-            "recordingId",
-            "releaseId",
-            "title",
-            "artistCredit",
-            "albumTitle",
-            "disc",
-            "track",
-            "year",
-            "durationMs",
-            "playCount",
-            "lastPlayedAtMs",
-            "addedAtMs",
-            "copies",
-            "rating",
-            "loved"
-          ],
-          "type": "object"
-        },
         "Sort": {
           "description": "One key of a query's order.",
           "properties": {
@@ -15249,7 +14844,7 @@
             },
             {
               "const": "title",
-              "description": "Records and songs: by title, A to Z, by the same rule as names.",
+              "description": "Records and tracks: by title, A to Z, by the same rule as names.",
               "type": "string"
             },
             {
@@ -15264,7 +14859,7 @@
             },
             {
               "const": "album",
-              "description": "Songs: by record, as [`SortKey::Artist`] orders records, then by disc and track number.",
+              "description": "Tracks: by record, as [`SortKey::Artist`] orders records, then by disc and track number.",
               "type": "string"
             },
             {
@@ -15274,7 +14869,7 @@
             },
             {
               "const": "plays",
-              "description": "Records and songs: by plays that count, most first. A song has its recording's, and a record all its songs'.",
+              "description": "Records and tracks: by plays that count, most first. A track has its recording's, and a record all its tracks'.",
               "type": "string"
             }
           ]
@@ -15415,7 +15010,7 @@
                 "null"
               ]
             },
-            "cacheBytes": {
+            "cacheUsedBytes": {
               "description": "Bytes used under `<data-dir>/cache/`.",
               "format": "uint64",
               "minimum": 0,
@@ -15464,7 +15059,7 @@
           },
           "required": [
             "serverDbBytes",
-            "cacheBytes",
+            "cacheUsedBytes",
             "localBackupsBytes",
             "logsBytes",
             "truncated"
@@ -15959,7 +15554,7 @@
             },
             "list": {
               "$ref": "#/$defs/fromServer/$defs/ListKind",
-              "description": "What its query is over: albums or songs."
+              "description": "What its query is over: albums or tracks."
             },
             "query": {
               "$ref": "#/$defs/fromServer/$defs/Query",
@@ -16926,6 +16521,160 @@
           ],
           "type": "object"
         },
+        "TrackFound": {
+          "description": "A track that search found: its row, and the cover of the record it is on, which a Tracks row does not carry.",
+          "properties": {
+            "addedAtMs": {
+              "description": "When it came into the library.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "albumTitle": {
+              "description": "The title of its release.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "artistCredit": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/Credit"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Who it is by."
+            },
+            "copies": {
+              "description": "The copies of it that exist, and where.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/TrackCopy"
+              },
+              "type": "array"
+            },
+            "disc": {
+              "description": "Its disc number.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "durationMs": {
+              "description": "How long it is.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "imageId": {
+              "description": "Its record's cover, for `GET /v1/images/{imageId}/{size}`. `null` when it has none, or the track is on no record.",
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-id-prefix": "image"
+            },
+            "lastPlayedAtMs": {
+              "description": "When its recording was last played, or `null` when no dated play exists.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "loved": {
+              "description": "Whether its recording is loved, here or at a service.",
+              "type": "boolean"
+            },
+            "playCount": {
+              "description": "How many times its recording has been played, by the current rule.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rating": {
+              "description": "The listener's stars for its recording, 0 to 100, ten to the half star, or `null` when it has none.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "recordingId": {
+              "description": "The recording it is of.",
+              "pattern": "^recording_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "recording"
+            },
+            "releaseId": {
+              "description": "The release it is on. `null` for a loose file.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-id-prefix": "release"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "track": {
+              "description": "Its track number.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "trackId": {
+              "description": "The track.",
+              "pattern": "^track_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "track"
+            },
+            "year": {
+              "description": "The year of its release.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "trackId",
+            "recordingId",
+            "releaseId",
+            "title",
+            "artistCredit",
+            "albumTitle",
+            "disc",
+            "track",
+            "year",
+            "durationMs",
+            "playCount",
+            "lastPlayedAtMs",
+            "addedAtMs",
+            "copies",
+            "rating",
+            "loved",
+            "imageId"
+          ],
+          "type": "object"
+        },
         "TrackLove": {
           "description": "A love that reaches a track.",
           "properties": {
@@ -16942,6 +16691,150 @@
           "required": [
             "by",
             "lovedAtMs"
+          ],
+          "type": "object"
+        },
+        "TrackRow": {
+          "description": "One row of the Tracks list: a track.",
+          "properties": {
+            "addedAtMs": {
+              "description": "When it came into the library.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "albumTitle": {
+              "description": "The title of its release.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "artistCredit": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/Credit"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Who it is by."
+            },
+            "copies": {
+              "description": "The copies of it that exist, and where.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/TrackCopy"
+              },
+              "type": "array"
+            },
+            "disc": {
+              "description": "Its disc number.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "durationMs": {
+              "description": "How long it is.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "lastPlayedAtMs": {
+              "description": "When its recording was last played, or `null` when no dated play exists.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "loved": {
+              "description": "Whether its recording is loved, here or at a service.",
+              "type": "boolean"
+            },
+            "playCount": {
+              "description": "How many times its recording has been played, by the current rule.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rating": {
+              "description": "The listener's stars for its recording, 0 to 100, ten to the half star, or `null` when it has none.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "recordingId": {
+              "description": "The recording it is of.",
+              "pattern": "^recording_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "recording"
+            },
+            "releaseId": {
+              "description": "The release it is on. `null` for a loose file.",
+              "pattern": "^release_[0-9a-f]{32}$",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-ritornel-id-prefix": "release"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "track": {
+              "description": "Its track number.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "trackId": {
+              "description": "The track.",
+              "pattern": "^track_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "track"
+            },
+            "year": {
+              "description": "The year of its release.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "trackId",
+            "recordingId",
+            "releaseId",
+            "title",
+            "artistCredit",
+            "albumTitle",
+            "disc",
+            "track",
+            "year",
+            "durationMs",
+            "playCount",
+            "lastPlayedAtMs",
+            "addedAtMs",
+            "copies",
+            "rating",
+            "loved"
           ],
           "type": "object"
         },
@@ -17029,7 +16922,7 @@
               ]
             },
             "trackId": {
-              "description": "The track appearance.",
+              "description": "The track.",
               "pattern": "^track_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "track"
@@ -17688,7 +17581,7 @@
           "additionalProperties": false,
           "description": "The params of `curation.answers`: one page of the ledger.",
           "properties": {
-            "before": {
+            "beforeDecisionId": {
               "description": "The answers older than this one; from the newest when left out.",
               "pattern": "^decision_[0-9a-f]{32}$",
               "type": [
@@ -17892,25 +17785,27 @@
           "additionalProperties": false,
           "description": "One proposal with the candidate to preview it with.",
           "properties": {
+            "mbReleaseGroupId": {
+              "description": "The candidate, by its MusicBrainz release group ID. Left out, the likeliest.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mbReleaseId": {
+              "description": "For an edition: the candidate release, by its MusicBrainz ID. Left out, the likeliest of the album's.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "proposalId": {
               "description": "The proposal.",
               "pattern": "^proposal_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "proposal"
-            },
-            "release": {
-              "description": "For an edition: the candidate release, by its ID. Left out, the likeliest of the album's.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "releaseGroup": {
-              "description": "The candidate, by its release group ID. Left out, the likeliest.",
-              "type": [
-                "string",
-                "null"
-              ]
             }
           },
           "required": [
@@ -17961,27 +17856,29 @@
               "description": "The proposal's fingerprint as it was shown. A proposal that has changed since is refused, and nothing is written.",
               "type": "string"
             },
-            "proposalId": {
-              "description": "The proposal.",
-              "pattern": "^proposal_[0-9a-f]{32}$",
-              "type": "string",
-              "x-ritornel-id-prefix": "proposal"
+            "mbReleaseGroupId": {
+              "description": "The candidate, by its MusicBrainz release group ID: for an edition, the album's.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
             },
-            "release": {
-              "description": "For an edition: the candidate release, by its ID.",
+            "mbReleaseId": {
+              "description": "For an edition: the candidate release, by its MusicBrainz ID.",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
               "type": [
                 "string",
                 "null"
               ]
             },
-            "releaseGroup": {
-              "description": "The candidate, by its release group ID: for an edition, the album's.",
-              "type": "string"
+            "proposalId": {
+              "description": "The proposal.",
+              "pattern": "^proposal_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "proposal"
             }
           },
           "required": [
             "proposalId",
-            "releaseGroup",
+            "mbReleaseGroupId",
             "fingerprint"
           ],
           "type": "object"
@@ -18080,25 +17977,27 @@
                   "description": "Its fingerprint as it was shown. A proposal that has changed since is refused, and nothing is written.",
                   "type": "string"
                 },
+                "mbReleaseGroupId": {
+                  "description": "The candidate not to offer these files again, by its MusicBrainz release group ID; with `stop_asking`, none.",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "mbReleaseId": {
+                  "description": "For an edition: the release not to offer them again.",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "proposalId": {
                   "description": "The proposal.",
                   "pattern": "^proposal_[0-9a-f]{32}$",
                   "type": "string",
                   "x-ritornel-id-prefix": "proposal"
-                },
-                "release": {
-                  "description": "For an edition: the release not to offer them again.",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "releaseGroup": {
-                  "description": "The candidate not to offer these files again, by its release group ID; with `stop_asking`, none.",
-                  "type": [
-                    "string",
-                    "null"
-                  ]
                 },
                 "stopAsking": {
                   "default": false,
@@ -18761,7 +18660,7 @@
               ]
             },
             "trackId": {
-              "description": "Track appearance to play.",
+              "description": "Track to play.",
               "pattern": "^track_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "track"
@@ -19381,7 +19280,7 @@
           "description": "The params of `link.copies`.",
           "properties": {
             "trackId": {
-              "description": "The track appearance.",
+              "description": "The track.",
               "pattern": "^track_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "track"
@@ -19816,7 +19715,7 @@
             },
             "trackIds": {
               "default": [],
-              "description": "Track appearances, each answered in its place.",
+              "description": "Tracks, each answered in its place.",
               "items": {
                 "pattern": "^track_[0-9a-f]{32}$",
                 "type": "string",
@@ -19841,8 +19740,8 @@
               "type": "string"
             },
             {
-              "const": "songs",
-              "description": "Track appearances: one [`SongRow`] each.",
+              "const": "tracks",
+              "description": "Tracks: one [`TrackRow`] each.",
               "type": "string"
             }
           ]
@@ -20917,7 +20816,7 @@
           "oneOf": [
             {
               "additionalProperties": false,
-              "description": "These track appearances, in this order.",
+              "description": "These tracks, in this order.",
               "properties": {
                 "trackIds": {
                   "description": "The tracks.",
@@ -20991,7 +20890,7 @@
                   "description": "The sort order. Defaults to the collection's default when omitted."
                 },
                 "startTrackId": {
-                  "description": "Track appearance in the resolved list to start playback from.",
+                  "description": "Track in the resolved list to start playback from.",
                   "pattern": "^track_[0-9a-f]{32}$",
                   "type": [
                     "string",
@@ -21130,13 +21029,13 @@
               "type": "string",
               "x-ritornel-id-prefix": "queueentry"
             },
-            "from": {
+            "fromPlayerId": {
               "description": "Player currently holding the queue.",
               "pattern": "^player_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "player"
             },
-            "to": {
+            "toPlayerId": {
               "description": "Player that should receive the queue.",
               "pattern": "^player_[0-9a-f]{32}$",
               "type": "string",
@@ -21145,8 +21044,8 @@
           },
           "required": [
             "commandId",
-            "from",
-            "to",
+            "fromPlayerId",
+            "toPlayerId",
             "entryId"
           ],
           "type": "object"
@@ -21193,7 +21092,7 @@
               "description": "What to play. It replaces the queue."
             },
             "start": {
-              "description": "The track to start at, from 0. The default is the first, or with shuffle on, any.",
+              "description": "The track to start at, from 0. The default is the first, or with shuffle on, any. Refused as `invalid` together with a query's `startTrackId`, which names the track to start at instead.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -21546,7 +21445,7 @@
               "description": "Why they are played or queued, resolved by the hub."
             },
             "trackIds": {
-              "description": "The resolved track appearances in order.",
+              "description": "The resolved tracks in order.",
               "items": {
                 "pattern": "^track_[0-9a-f]{32}$",
                 "type": "string",
@@ -21600,7 +21499,7 @@
           "oneOf": [
             {
               "additionalProperties": false,
-              "description": "Records whose artist credit names this artist, or songs whose credit does: an artist's records and songs.",
+              "description": "Records whose artist credit names this artist, or tracks whose credit does: an artist's records and tracks.",
               "properties": {
                 "artistId": {
                   "description": "The artist.",
@@ -21621,7 +21520,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Records whose artist credit names this artist, or that have a song whose credit does: everything of theirs, and the records of others they appear on. Records only.",
+              "description": "Records whose artist credit names this artist, or that have a track whose credit does: everything of theirs, and the records of others they appear on. Records only.",
               "properties": {
                 "artistId": {
                   "description": "The artist.",
@@ -21642,7 +21541,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Songs on no record: files that name no album. Songs only.",
+              "description": "Tracks on no record: files that name no album. Tracks only.",
               "properties": {
                 "type": {
                   "const": "no_record",
@@ -21656,7 +21555,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Songs rated at least so, and records with such a song.",
+              "description": "Tracks rated at least so, and records with such a track.",
               "properties": {
                 "rating": {
                   "description": "The rating, from 1 to 100.",
@@ -21678,7 +21577,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Songs and records that came into the library in the last so many days. A record came in when the oldest of its songs did.",
+              "description": "Tracks and records that came into the library in the last so many days. A record came in when the oldest of its tracks did.",
               "properties": {
                 "days": {
                   "description": "How many days, at least 1.",
@@ -21699,7 +21598,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Songs with a play that counts in the last so many days, and records with such a song.",
+              "description": "Tracks with a play that counts in the last so many days, and records with such a track.",
               "properties": {
                 "days": {
                   "description": "How many days, at least 1.",
@@ -21720,7 +21619,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Records of this kind, or the songs on them. A record whose kind is not known is of none.",
+              "description": "Records of this kind, or the tracks on them. A record whose kind is not known is of none.",
               "properties": {
                 "kind": {
                   "$ref": "#/$defs/toServer/$defs/RecordType",
@@ -21739,7 +21638,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Records whose artist credit names any of these artists, or songs whose credit or record's does. It is a set, and so may stand beside another predicate that names an artist.",
+              "description": "Records whose artist credit names any of these artists, or tracks whose credit or record's does. It is a set, and so may stand beside another predicate that names an artist.",
               "properties": {
                 "artistIds": {
                   "description": "The artists, at most 1000.",
@@ -21763,7 +21662,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "These records, or the songs on them.",
+              "description": "These records, or the tracks on them.",
               "properties": {
                 "albums": {
                   "description": "The records, at most 1000: release groups or releases.",
@@ -21785,10 +21684,10 @@
             },
             {
               "additionalProperties": false,
-              "description": "These songs. Songs only.",
+              "description": "These tracks. Tracks only.",
               "properties": {
                 "trackIds": {
-                  "description": "The track appearances, at most 1000.",
+                  "description": "The tracks, at most 1000.",
                   "items": {
                     "pattern": "^track_[0-9a-f]{32}$",
                     "type": "string",
@@ -21879,7 +21778,7 @@
               },
               "type": "array"
             },
-            "undo": {
+            "undoDecisionIds": {
               "default": [],
               "description": "Or answers, to preview their undo: what it would give back, and which answers resting on them it would undo too. Not with `choices`.",
               "items": {
@@ -22916,7 +22815,7 @@
             },
             {
               "const": "title",
-              "description": "Records and songs: by title, A to Z, by the same rule as names.",
+              "description": "Records and tracks: by title, A to Z, by the same rule as names.",
               "type": "string"
             },
             {
@@ -22931,7 +22830,7 @@
             },
             {
               "const": "album",
-              "description": "Songs: by record, as [`SortKey::Artist`] orders records, then by disc and track number.",
+              "description": "Tracks: by record, as [`SortKey::Artist`] orders records, then by disc and track number.",
               "type": "string"
             },
             {
@@ -22941,7 +22840,7 @@
             },
             {
               "const": "plays",
-              "description": "Records and songs: by plays that count, most first. A song has its recording's, and a record all its songs'.",
+              "description": "Records and tracks: by plays that count, most first. A track has its recording's, and a record all its tracks'.",
               "type": "string"
             }
           ]
@@ -23309,7 +23208,7 @@
             },
             "list": {
               "$ref": "#/$defs/toServer/$defs/ListKind",
-              "description": "What its query is over: albums or songs."
+              "description": "What its query is over: albums or tracks."
             },
             "query": {
               "$ref": "#/$defs/toServer/$defs/Query",
@@ -23488,7 +23387,7 @@
           "oneOf": [
             {
               "additionalProperties": false,
-              "description": "Locate a specific track appearance by ID.",
+              "description": "Locate a specific track by ID.",
               "properties": {
                 "trackId": {
                   "description": "The track ID.",
@@ -23612,7 +23511,7 @@
               ]
             },
             "trackId": {
-              "description": "The track appearance.",
+              "description": "The track.",
               "pattern": "^track_[0-9a-f]{32}$",
               "type": "string",
               "x-ritornel-id-prefix": "track"
@@ -23701,7 +23600,7 @@
                   "type": "string"
                 },
                 "trackIds": {
-                  "description": "One to 128 track appearance IDs, in result order.",
+                  "description": "One to 128 track IDs, in result order.",
                   "items": {
                     "pattern": "^track_[0-9a-f]{32}$",
                     "type": "string",
@@ -25994,7 +25893,7 @@
       "requiresCapability": null,
       "requiresHub": false,
       "result": {
-        "$ref": "#/$defs/fromServer/$defs/Page_of_SongRow"
+        "$ref": "#/$defs/fromServer/$defs/Page_of_TrackRow"
       },
       "since": 18
     },

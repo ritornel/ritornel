@@ -47,10 +47,10 @@ pub struct LastfmStatus {
     /// Plays imported from the account.
     #[serde(default)]
     pub imported: u64,
-    /// Whether the listener has a zone for any date, without which an
+    /// Whether the listener has a time zone for any date, without which an
     /// imported play has no local date. A sync is refused until they have.
     #[serde(default)]
-    pub zones_set: bool,
+    pub time_zones_set: bool,
     /// When the history was last imported, and when it next is.
     #[serde(default)]
     pub import: ImportSchedule,

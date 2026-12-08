@@ -377,8 +377,8 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
     let queue = rig.queue();
     let movement = PlaybackMoveParams {
         command_id: id(0xd0).into(),
-        from: own.into(),
-        to: KITCHEN.into(),
+        from_player_id: own.into(),
+        to_player_id: KITCHEN.into(),
         entry_id: entry.into(),
     };
     let take = LinkHandoffParams::Take { movement };
@@ -436,8 +436,8 @@ fn a_move_between_two_players_of_one_server_carries_the_queue_and_the_listen_on(
     // And back, to the player it came from.
     let back = PlaybackMoveParams {
         command_id: id(0xd1).into(),
-        from: KITCHEN.into(),
-        to: own.into(),
+        from_player_id: KITCHEN.into(),
+        to_player_id: own.into(),
         entry_id: entry.into(),
     };
     let HandoffResult::Taken { snapshot } =
@@ -642,8 +642,8 @@ fn a_device_played_on_after_its_queue_was_taken_keeps_its_queue() {
     device.pass(&mut rig, 10_000);
     let movement = PlaybackMoveParams {
         command_id: id(0xd0).into(),
-        from: KITCHEN.into(),
-        to: rig.identity.server_id.into(),
+        from_player_id: KITCHEN.into(),
+        to_player_id: rig.identity.server_id.into(),
         entry_id: device.player.state().current.unwrap().entry_id.into(),
     };
     device.handoff(&rig, LinkHandoffParams::Take { movement });
@@ -671,8 +671,8 @@ fn a_device_played_on_as_its_release_arrives_is_left_playing() {
         let listen = device.player.open_listen().unwrap();
         let movement = PlaybackMoveParams {
             command_id: (id(0xc0 + u8::try_from(drains).unwrap())).into(),
-            from: KITCHEN.into(),
-            to: rig.identity.server_id.into(),
+            from_player_id: KITCHEN.into(),
+            to_player_id: rig.identity.server_id.into(),
             entry_id: device.player.state().current.unwrap().entry_id.into(),
         };
         device.handoff(&rig, LinkHandoffParams::Take { movement });

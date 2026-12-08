@@ -26,11 +26,11 @@ pub enum MethodKind {
     Session,
     /// It reads and changes nothing.
     Query,
-    /// It changes something lasting. Its params carry an `idempotencyKey`
-    /// and its result is a [`Receipt`](crate::Receipt). Sent again with the
-    /// same key, as a client does when it lost the reply, it is not carried
-    /// out twice, and never undoes a command that came after it; the same
-    /// key with other params is refused. A method that says otherwise is
+    /// It changes something lasting. Its params carry a `commandId` and
+    /// its result is a [`Receipt`](crate::Receipt). Sent again with the
+    /// same `commandId`, as a client does when it lost the reply, it is not
+    /// carried out twice, and never undoes a command that came after it; the
+    /// same `commandId` with other params is refused. A method that says otherwise is
     /// carried out again: a backup and an export each write another folder.
     Command,
 }
@@ -461,9 +461,9 @@ methods! {
     AlbumsList: "albums.list", Query, needs: [LibraryRead],
     ListParams => Page<AlbumTile>, on_satellite: Forward;
 
-    /// `tracks.list`: stateless page of track appearances matching a query.
+    /// `tracks.list`: stateless page of tracks matching a query.
     TracksList: "tracks.list", Query, needs: [LibraryRead],
-    ListParams => Page<SongRow>, on_satellite: Forward;
+    ListParams => Page<TrackRow>, on_satellite: Forward;
 
     /// `artists.locate`: locates an artist by ID or prefix in `artists.list` order.
     ArtistsLocate: "artists.locate", Query, needs: [LibraryRead],
@@ -787,7 +787,8 @@ methods! {
     /// `link.observation`: on a hub, takes in one listen a satellite's player
     /// recorded, from the satellite's link session alone and only for its
     /// own player. Keyed on the listen's ID, so sent again it changes
-    /// nothing.
+    /// nothing. A listen whose `observationId` another observation already
+    /// holds is refused as `idempotency_mismatch`.
     LinkObservation: "link.observation", Command, needs: [LibraryRead, StatusRead],
     LinkObservationParams => LinkObserved, on_satellite: Local, link_only: true;
 
@@ -889,9 +890,9 @@ methods! {
     OpsTable: "ops.table", Query, needs: [ServerManage, LibraryRead],
     OpsTableParams => TablePage, on_satellite: Local;
 
-    /// `ops.entity`: full provenance chain for a recording, appearance,
-    /// release, source item, or audio asset across source items, revisions,
-    /// audio assets, claims, assignments, identity decisions, and exclusions.
+    /// `ops.entity`: full provenance chain for a recording, track, release,
+    /// source item, or audio asset across source items, revisions, audio
+    /// assets, claims, and exclusions.
     /// Absolute paths are included only when the caller holds `folders:manage`.
     OpsEntity: "ops.entity", Query, needs: [LibraryRead],
     OpsEntityParams => EntityProvenance, on_satellite: Forward;

@@ -219,7 +219,7 @@ impl Rig {
             }]),
             ..Query::default()
         };
-        self.rule(1, "in_order", "tracks", ListKind::Songs, query, "NULL");
+        self.rule(1, "in_order", "tracks", ListKind::Tracks, query, "NULL");
     }
 
     fn inputs(&self) -> Result<SyncInputs, ListError> {
@@ -1017,7 +1017,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
         1,
         "in_order",
         "tracks",
-        ListKind::Songs,
+        ListKind::Tracks,
         by(SortKey::Album),
         "2",
     );
@@ -1026,7 +1026,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
         2,
         "always",
         "tracks",
-        ListKind::Songs,
+        ListKind::Tracks,
         only(tracks(&[3])),
         "NULL",
     );
@@ -1034,7 +1034,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
         3,
         "exclude",
         "tracks",
-        ListKind::Songs,
+        ListKind::Tracks,
         only(tracks(&[1])),
         "NULL",
     );
@@ -1053,7 +1053,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
     // What its filter names now, not when it was saved.
     at.sql("DELETE FROM sync_rule");
     let rated = only(Predicate::RatedAtLeast { rating: 60 });
-    at.rule(1, "in_order", "tracks", ListKind::Songs, rated, "NULL");
+    at.rule(1, "in_order", "tracks", ListKind::Tracks, rated, "NULL");
     assert!(at.wanted().is_empty());
     // An album the library no longer has names nothing.
     at.sql("DELETE FROM sync_rule");
@@ -1090,7 +1090,7 @@ fn sources_are_asked_afresh_in_their_order_and_take_so_many() {
         }),
         ..Query::default()
     };
-    at.rule(1, "in_order", "tracks", ListKind::Songs, later, "NULL");
+    at.rule(1, "in_order", "tracks", ListKind::Tracks, later, "NULL");
     assert!(matches!(at.inputs(), Err(ListError::Unsupported(_))));
 }
 
@@ -1101,7 +1101,7 @@ fn plan_from_plays_waits_while_they_are_rebuilt() {
         1,
         "in_order",
         "tracks",
-        ListKind::Songs,
+        ListKind::Tracks,
         only_albums(Predicate::PlayedWithin { days: 30 }),
         "NULL",
     );

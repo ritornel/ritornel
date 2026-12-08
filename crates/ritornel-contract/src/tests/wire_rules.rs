@@ -3,8 +3,10 @@
 //!
 //! - an instant, a duration and a date say their unit in their name, and a
 //!   size in bytes ends in `Bytes`;
-//! - an entity ID names its kind with a one-word prefix, and a bare row
-//!   number never takes an entity ID's name;
+//! - an entity ID names its kind with a one-word prefix, is named `id` or
+//!   ends in `Id` or `Ids`, and a bare row number never takes an entity
+//!   ID's name; a MusicBrainz ID is a string named `mb…Id`, with the
+//!   pattern of one;
 //! - a tagged enum's tag is `type`, but for an enum of events, whose tag
 //!   is their `topic`;
 //! - every call's params refuse a field they do not know, as each variant
@@ -100,7 +102,6 @@ const ID_EXCEPTIONS: &[Exception] = &[
     foreign("AnsweredReply.discId", MUSICBRAINZ_DISC_ID),
     foreign("Disc.discId", MUSICBRAINZ_DISC_ID),
     foreign("DiscLookup.discId", MUSICBRAINZ_DISC_ID),
-    misread("HistoryRebuilt.before", "a count of plays, not a cursor"),
     misread("LibraryStats.filesWithMusicbrainzId", "a count of files"),
     foreign("ProposalEvidence.discId", MUSICBRAINZ_DISC_ID),
 ];
@@ -298,11 +299,51 @@ fn kinds(schema: &Value) -> BTreeSet<&str> {
     kinds
 }
 
-/// The entity prefix of an ID field, or of the IDs in a list of them.
-fn prefix(schema: &Value) -> Option<&str> {
-    alternatives(schema)
-        .flat_map(|alternative| [alternative, &alternative["items"]])
-        .find_map(|schema| schema["x-ritornel-id-prefix"].as_str())
+/// Each schema a field's value may be, through its alternatives and into
+/// what any list, tuple or map holds, however deep, each with whether it is
+/// held in one. A `$ref` is not followed.
+fn held(schema: &Value) -> Vec<(&Value, bool)> {
+    fn walk<'a>(schema: &'a Value, within: bool, out: &mut Vec<(&'a Value, bool)>) {
+        out.push((schema, within));
+        for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+            let inside = within || key == "prefixItems";
+            for each in schema[key].as_array().into_iter().flatten() {
+                walk(each, inside, out);
+            }
+        }
+        for key in ["items", "additionalProperties"] {
+            if schema[key].is_object() {
+                walk(&schema[key], true, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(schema, false, &mut out);
+    out
+}
+
+/// Whether a field holds any entity ID (through its alternatives, lists,
+/// tuples or maps).
+fn has_entity_id(schema: &Value) -> bool {
+    held(schema)
+        .iter()
+        .any(|(schema, _)| schema["x-ritornel-id-prefix"].is_string())
+}
+
+/// Whether `name` names an ID, or IDs when there are `many`: `id`, else
+/// ending in `Id`, or in `Ids` for many.
+fn names_ids(name: &str, many: bool) -> bool {
+    if many {
+        name.ends_with("Ids")
+    } else {
+        name == "id" || name.ends_with("Id")
+    }
+}
+
+/// Whether `name` is in the `mb…` form a MusicBrainz ID takes.
+fn mb_named(name: &str) -> bool {
+    name.strip_prefix("mb")
+        .is_some_and(|rest| rest.starts_with(char::is_uppercase))
 }
 
 /// Whether `name` is `word`, or ends in it as its last camelCase word.
@@ -397,7 +438,7 @@ fn unit_problem(name: &str, kinds: &BTreeSet<&str>) -> Option<&'static str> {
 fn units(document: &Value) -> Found {
     let mut found = Found::default();
     for field in fields(document) {
-        if prefix(field.schema).is_some() {
+        if has_entity_id(field.schema) {
             continue;
         }
         if let Some(problem) = unit_problem(field.name, &kinds(field.schema)) {
@@ -420,12 +461,40 @@ fn ids(document: &Value) -> Found {
     let fields = fields(document);
     let entity_ids: BTreeSet<&str> = fields
         .iter()
-        .filter(|field| prefix(field.schema).is_some())
+        .filter(|field| has_entity_id(field.schema))
         .map(|field| field.name)
         .collect();
     for field in &fields {
-        let name = field.name;
-        if prefix(field.schema).is_some() {
+        let (name, path) = (field.name, field.path());
+        let mut had_typed_id = false;
+        for (schema, many) in held(field.schema) {
+            if schema["x-ritornel-id-prefix"].is_string() {
+                had_typed_id = true;
+                if !names_ids(name, many) {
+                    let problem = if many {
+                        "entity IDs are named for them, ending in `Ids`"
+                    } else {
+                        "an entity ID is named `id` or ends in `Id`"
+                    };
+                    found.check(path.clone(), ID_EXCEPTIONS, problem);
+                }
+                if mb_named(name) {
+                    found.check(
+                        path.clone(),
+                        ID_EXCEPTIONS,
+                        "an entity ID takes a MusicBrainz ID's name",
+                    );
+                }
+            }
+            if schema["pattern"] == crate::corrections::MUSICBRAINZ_ID {
+                had_typed_id = true;
+                if !(mb_named(name) && name != "mbId" && name != "mbIds" && names_ids(name, many)) {
+                    let problem = "a MusicBrainz ID is named `mb…Id`, and MusicBrainz IDs `mb…Ids`";
+                    found.check(path.clone(), ID_EXCEPTIONS, problem);
+                }
+            }
+        }
+        if had_typed_id {
             continue;
         }
         let row = kinds(field.schema).contains("integer");
@@ -434,23 +503,15 @@ fn ids(document: &Value) -> Found {
             let problem = "a row number takes an entity ID's name";
             if id {
                 // No exception covers this: a client would read one for the other.
-                found
-                    .problems
-                    .insert(format!("{}: {problem}", field.path()));
+                found.problems.insert(format!("{path}: {problem}"));
             } else {
                 // A plain word, such as `before`, may be a count instead.
-                found.check(field.path(), ID_EXCEPTIONS, problem);
+                found.check(path, ID_EXCEPTIONS, problem);
             }
-        } else if !id {
-            continue;
-        } else if row && !ends_in(name, "rowId") {
-            found.check(field.path(), ID_EXCEPTIONS, "a row number ends in `RowId`");
-        } else if !row {
-            found.check(
-                field.path(),
-                ID_EXCEPTIONS,
-                "an ID without an entity prefix",
-            );
+        } else if row && id && !ends_in(name, "rowId") {
+            found.check(path, ID_EXCEPTIONS, "a row number ends in `RowId`");
+        } else if !row && id {
+            found.check(path, ID_EXCEPTIONS, "an ID without an entity prefix");
         }
     }
     found
@@ -662,6 +723,7 @@ fn every_calls_params_refuse_unknown_fields() {
 fn every_enums_class_is_what_its_rust_reader_does() {
     // A new enum is listed here, and an open one reads what it does not know.
     let rust = readers![
+        ActorKind,
         AlbumLocateTarget,
         AlbumRef,
         AnswerVerb,
@@ -672,6 +734,7 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         ClientKind,
         CopyRole,
         CurationApplyParams,
+        DecisionOrigin,
         DeviceActivity,
         DeviceAttentionCode,
         DeviceAttentionLevel,
@@ -1083,6 +1146,7 @@ fn id_rule_rejects_unscoped_exceptions_and_collisions() {
     assert_eq!(
         found.problems,
         BTreeSet::from([
+            "Answer.undoes: an entity ID is named `id` or ends in `Id`".to_owned(),
             "Disc.discId: a row number takes an entity ID's name".to_owned(),
             "Other.undoes: a row number takes an entity ID's name".to_owned(),
             "Wire.discId: an ID without an entity prefix".to_owned(),
@@ -1091,6 +1155,74 @@ fn id_rule_rejects_unscoped_exceptions_and_collisions() {
         ])
     );
     assert!(found.used.is_empty(), "{:?}", found.used);
+}
+
+#[test]
+fn id_rule_names_every_entity_id_and_musicbrainz_id_by_its_kind() {
+    let id = |prefix: &str| json!({ "type": "string", "x-ritornel-id-prefix": prefix });
+    let list = |of: Value| json!({ "type": "array", "items": of });
+    let mb = json!({ "type": "string", "pattern": crate::corrections::MUSICBRAINZ_ID });
+    let nullable_mb =
+        json!({ "type": ["string", "null"], "pattern": crate::corrections::MUSICBRAINZ_ID });
+    let document = json!({ "$defs": { FROM_SERVER: { "$defs": {
+        "Wire": { "properties": {
+            // Named as they should be.
+            "id": id("track"),
+            "fromPlayerId": id("player"),
+            "nextDecisionId": { "anyOf": [id("decision"), { "type": "null" }] },
+            "trackIds": list(id("track")),
+            "byNameTrackIds": { "type": "object", "additionalProperties": list(id("track")) },
+            "editionReleaseIds": { "type": "array", "prefixItems": [id("release"), id("release")] },
+            "mbReleaseGroupId": nullable_mb,
+            "mbRecordingIds": list(mb.clone()),
+            // Named wrong.
+            "from": id("player"),
+            "ids": id("track"),
+            "barePluralIds": { "anyOf": [list(id("track")), id("track")] },
+            "mixedTrackId": { "anyOf": [id("track"), mb.clone()] },
+            "trackId": list(id("track")),
+            "trackIdsOne": id("track"),
+            "byName": { "type": "object", "additionalProperties": list(id("track")) },
+            "tracks": list(list(id("track"))),
+            "pair": { "type": "array", "prefixItems": [id("release"), id("release")] },
+            "mbReleaseId": id("track"),
+            "mbReleaseIdList": list(mb.clone()),
+            "mbRecordingId": list(mb.clone()),
+            "release": mb.clone(),
+            "mbfooId": mb.clone(),
+            "mbId": mb.clone(),
+            "mbIds": list(mb),
+        } },
+        "PluralBare": { "properties": {
+            "ids": list(id("track")),
+        } },
+    } } } });
+    let found = ids(&document);
+    let one = "an entity ID is named `id` or ends in `Id`";
+    let many = "entity IDs are named for them, ending in `Ids`";
+    let mb = "a MusicBrainz ID is named `mb…Id`, and MusicBrainz IDs `mb…Ids`";
+    assert_eq!(
+        found.problems,
+        BTreeSet::from([
+            format!("PluralBare.ids: {many}"),
+            format!("Wire.barePluralIds: {one}"),
+            format!("Wire.byName: {many}"),
+            format!("Wire.from: {one}"),
+            format!("Wire.ids: {one}"),
+            format!("Wire.mbId: {mb}"),
+            format!("Wire.mbIds: {mb}"),
+            format!("Wire.mbRecordingId: {mb}"),
+            "Wire.mbReleaseId: an entity ID takes a MusicBrainz ID's name".to_owned(),
+            format!("Wire.mbReleaseIdList: {mb}"),
+            format!("Wire.mbfooId: {mb}"),
+            format!("Wire.mixedTrackId: {mb}"),
+            format!("Wire.pair: {many}"),
+            format!("Wire.release: {mb}"),
+            format!("Wire.trackId: {many}"),
+            format!("Wire.trackIdsOne: {one}"),
+            format!("Wire.tracks: {many}"),
+        ])
+    );
 }
 
 #[test]

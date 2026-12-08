@@ -98,7 +98,7 @@ fn everything() -> SyncRuleSpec {
     SyncRuleSpec {
         sync_rule_id: (Id::from_bytes([0x50; 16])).into(),
         role: DeviceRole::InOrder,
-        list: ListKind::Songs,
+        list: ListKind::Tracks,
         query: Query {
             sort: Some(vec![Sort {
                 key: SortKey::Album,

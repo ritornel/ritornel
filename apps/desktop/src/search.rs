@@ -24,7 +24,7 @@ use gpui::{
 };
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
-    AlbumTile, ArtistRow, Id, ListKind, SearchParams, SearchResults, SongFound,
+    AlbumTile, ArtistRow, Id, ListKind, SearchParams, SearchResults, TrackFound,
 };
 
 use crate::icons::icon;
@@ -49,7 +49,7 @@ const THUMB_PX: u32 = 72;
 pub(crate) enum Hit {
     Artist(ArtistRow),
     Album(AlbumTile),
-    Song(SongFound),
+    Song(TrackFound),
 }
 
 /// The results as they drop down: artists, then records, then songs.
@@ -61,7 +61,7 @@ pub(crate) fn hits_of(results: &SearchResults) -> Vec<Hit> {
         .cloned()
         .map(Hit::Artist);
     let albums = results.albums.iter().take(ALBUMS).cloned().map(Hit::Album);
-    let songs = results.songs.iter().take(SONGS).cloned().map(Hit::Song);
+    let songs = results.tracks.iter().take(SONGS).cloned().map(Hit::Song);
     artists.chain(albums).chain(songs).collect()
 }
 
@@ -72,7 +72,7 @@ pub(crate) fn top_of(hits: &[Hit], results: &SearchResults) -> usize {
             (hit, results.top),
             (Hit::Artist(_), Some(ListKind::Artists))
                 | (Hit::Album(_), Some(ListKind::Albums))
-                | (Hit::Song(_), Some(ListKind::Songs))
+                | (Hit::Song(_), Some(ListKind::Tracks))
         )
     });
     found.unwrap_or(0)
@@ -378,14 +378,14 @@ impl SearchBox {
                     mark: None,
                 }
             }
-            Hit::Song(found) => match found.song.release_id {
-                None => SearchEvent::Play(found.song.track_id.into()),
+            Hit::Song(found) => match found.track.release_id {
+                None => SearchEvent::Play(found.track.track_id.into()),
                 Some(release) => SearchEvent::OpenAlbum {
                     row: Arc::new(TileRow::of_album(AlbumTile {
                         album: ritornel_contract::AlbumRef::Release { id: release },
-                        title: found.song.album_title.clone(),
-                        artist_credit: found.song.artist_credit.clone(),
-                        year: found.song.year,
+                        title: found.track.album_title.clone(),
+                        artist_credit: found.track.artist_credit.clone(),
+                        year: found.track.year,
                         track_count: 0,
                         duration_ms: 0,
                         version_count: 0,
@@ -393,7 +393,7 @@ impl SearchBox {
                         quality: None,
                     })),
                     lift: None,
-                    mark: Some(found.song.track_id.into()),
+                    mark: Some(found.track.track_id.into()),
                 },
             },
         };
@@ -477,26 +477,26 @@ impl SearchBox {
             ),
             Hit::Song(found) => (
                 found
-                    .song
+                    .track
                     .title
                     .clone()
                     .unwrap_or_else(|| "Untitled".to_owned()),
                 [
                     Some(
                         found
-                            .song
+                            .track
                             .artist_credit
                             .as_ref()
                             .map_or_else(|| "Unknown artist".to_owned(), |c| c.text.clone()),
                     ),
-                    found.song.album_title.clone(),
+                    found.track.album_title.clone(),
                 ]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · "),
                 found.image_id.map(Into::into),
-                found.song.track_id.into(),
+                found.track.track_id.into(),
                 false,
             ),
         }
@@ -647,7 +647,7 @@ impl SearchBox {
         }
         // Play over a song's cover, while the pointer is on its row.
         if playing && let Hit::Song(found) = hit {
-            let appearance = found.song.track_id;
+            let appearance = found.track.track_id;
             face = face.child(
                 div()
                     .id(("search-play", index))

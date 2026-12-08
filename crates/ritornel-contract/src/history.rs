@@ -63,13 +63,13 @@ pub struct PlayedTrack {
     pub album: Option<String>,
 }
 
-/// One listen behind a play.
+/// One capture behind a play: a listen this or another server recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
-pub struct PlayedListen {
-    /// The listen.
+pub struct PlayedCapture {
+    /// The capture.
     pub observation_id: ObservationId,
     /// When it began, by the playing server's clock.
     pub started_at_ms: i64,
@@ -86,9 +86,9 @@ pub struct PlayedListen {
     pub end_position_ms: u64,
     /// Audio actually rendered.
     pub played_ms: u64,
-    /// The listen it continues after a restart.
+    /// The capture it continues after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continues: Option<ObservationId>,
+    pub continues_observation_id: Option<ObservationId>,
     /// The zone the playing server was in at its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
@@ -138,8 +138,8 @@ pub struct Play {
     pub counts: bool,
     /// Whether it is excluded.
     pub excluded: bool,
-    /// The listens behind it, the first first.
-    pub listens: Vec<PlayedListen>,
+    /// The captures behind it, the first first.
+    pub captures: Vec<PlayedCapture>,
 }
 
 /// Where a page of `history.recent` ended: its last play's instant and
@@ -556,8 +556,9 @@ pub struct RecordingHistoryParams {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FactKind {
-    /// How many times the song was played, and when last.
-    SongPlays,
+    /// How many times the recording was played, wherever it was heard, and
+    /// when last.
+    RecordingPlays,
     /// When the record was first heard.
     FirstHeard,
     /// The year that held most of the record's plays.

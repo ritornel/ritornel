@@ -24,13 +24,13 @@ pub enum ListKind {
     /// shown as one tile, and one for each release of a group shown
     /// expanded.
     Albums,
-    /// Track appearances: one [`SongRow`] each.
-    Songs,
+    /// Tracks: one [`TrackRow`] each.
+    Tracks,
 }
 
 impl ListKind {
     /// Every kind.
-    pub const ALL: &[Self] = &[Self::Artists, Self::Albums, Self::Songs];
+    pub const ALL: &[Self] = &[Self::Artists, Self::Albums, Self::Tracks];
 
     /// The sort keys a list of this kind takes, the first being the one it
     /// takes when none is named.
@@ -45,7 +45,7 @@ impl ListKind {
                 SortKey::Discography,
                 SortKey::Plays,
             ],
-            Self::Songs => &[SortKey::Title, SortKey::Album, SortKey::Plays],
+            Self::Tracks => &[SortKey::Title, SortKey::Album, SortKey::Plays],
         }
     }
 
@@ -64,7 +64,7 @@ impl ListKind {
                 PredicateName::Albums,
                 PredicateName::All,
             ],
-            Self::Songs => &[
+            Self::Tracks => &[
                 PredicateName::ByArtist,
                 PredicateName::NoRecord,
                 PredicateName::RatedAtLeast,
@@ -94,14 +94,14 @@ pub enum SortKey {
     /// Records: by artist, as [`SortKey::Name`] orders them, then by the
     /// year each first came out, oldest first, then by title.
     Artist,
-    /// Records and songs: by title, A to Z, by the same rule as names.
+    /// Records and tracks: by title, A to Z, by the same rule as names.
     Title,
     /// Records: by the year each first came out, newest first, then by
     /// artist and title. Records with no year come last.
     Year,
     /// Records: by when they came into the library, newest first.
     Added,
-    /// Songs: by record, as [`SortKey::Artist`] orders records, then by
+    /// Tracks: by record, as [`SortKey::Artist`] orders records, then by
     /// disc and track number.
     Album,
     /// Records of one artist, filed as a discography the way a person who
@@ -114,8 +114,8 @@ pub enum SortKey {
     /// [`Predicate::ByArtist`] or [`Predicate::WithArtist`]; without one it
     /// is refused as `invalid`.
     Discography,
-    /// Records and songs: by plays that count, most first. A song has its
-    /// recording's, and a record all its songs'.
+    /// Records and tracks: by plays that count, most first. A track has its
+    /// recording's, and a record all its tracks'.
     Plays,
 }
 
@@ -155,14 +155,14 @@ pub struct Filter {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Predicate {
-    /// Records whose artist credit names this artist, or songs whose
-    /// credit does: an artist's records and songs.
+    /// Records whose artist credit names this artist, or tracks whose
+    /// credit does: an artist's records and tracks.
     ByArtist {
         /// The artist.
         #[serde(rename = "artistId")]
         artist_id: ArtistId,
     },
-    /// Records whose artist credit names this artist, or that have a song
+    /// Records whose artist credit names this artist, or that have a track
     /// whose credit does: everything of theirs, and the records of others
     /// they appear on. Records only.
     WithArtist {
@@ -170,32 +170,32 @@ pub enum Predicate {
         #[serde(rename = "artistId")]
         artist_id: ArtistId,
     },
-    /// Songs on no record: files that name no album. Songs only.
+    /// Tracks on no record: files that name no album. Tracks only.
     NoRecord,
-    /// Songs rated at least so, and records with such a song.
+    /// Tracks rated at least so, and records with such a track.
     RatedAtLeast {
         /// The rating, from 1 to 100.
         rating: u8,
     },
-    /// Songs and records that came into the library in the last so many
-    /// days. A record came in when the oldest of its songs did.
+    /// Tracks and records that came into the library in the last so many
+    /// days. A record came in when the oldest of its tracks did.
     AddedWithin {
         /// How many days, at least 1.
         days: u32,
     },
-    /// Songs with a play that counts in the last so many days, and records
-    /// with such a song.
+    /// Tracks with a play that counts in the last so many days, and records
+    /// with such a track.
     PlayedWithin {
         /// How many days, at least 1.
         days: u32,
     },
-    /// Records of this kind, or the songs on them. A record whose kind is
+    /// Records of this kind, or the tracks on them. A record whose kind is
     /// not known is of none.
     OfKind {
         /// The kind.
         kind: RecordType,
     },
-    /// Records whose artist credit names any of these artists, or songs
+    /// Records whose artist credit names any of these artists, or tracks
     /// whose credit or record's does. It is a set, and so may stand beside
     /// another predicate that names an artist.
     Artists {
@@ -203,14 +203,14 @@ pub enum Predicate {
         #[serde(rename = "artistIds")]
         artist_ids: Vec<ArtistId>,
     },
-    /// These records, or the songs on them.
+    /// These records, or the tracks on them.
     Albums {
         /// The records, at most 1000: release groups or releases.
         albums: Vec<AlbumRef>,
     },
-    /// These songs. Songs only.
+    /// These tracks. Tracks only.
     Tracks {
-        /// The track appearances, at most 1000.
+        /// The tracks, at most 1000.
         #[serde(rename = "trackIds")]
         track_ids: Vec<TrackId>,
     },
@@ -611,7 +611,7 @@ pub struct AlbumsLocateParams {
     deny_unknown_fields
 )]
 pub enum TrackLocateTarget {
-    /// Locate a specific track appearance by ID.
+    /// Locate a specific track by ID.
     Track {
         /// The track ID.
         track_id: TrackId,
@@ -886,12 +886,12 @@ pub struct TrackCopy {
     pub format: Format,
 }
 
-/// One row of the Songs list: a track appearance.
+/// One row of the Tracks list: a track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct SongRow {
-    /// The track appearance.
+pub struct TrackRow {
+    /// The track.
     pub track_id: TrackId,
     /// The recording it is of.
     pub recording_id: RecordingId,

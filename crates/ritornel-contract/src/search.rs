@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ImageId;
-use crate::{AlbumTile, ArtistRow, ListKind, SongRow};
+use crate::{AlbumTile, ArtistRow, ListKind, TrackRow};
 
 /// The most of each kind `library.search` answers with.
 pub const MAX_SEARCH_RESULTS: u32 = 20;
@@ -50,10 +50,10 @@ pub struct SearchResults {
     pub artists: Vec<ArtistRow>,
     /// Records, as the Albums list has them.
     pub albums: Vec<AlbumTile>,
-    /// Songs, as the Songs list has them, with their record's cover.
-    pub songs: Vec<SongFound>,
+    /// Tracks, as the Tracks list has them, with their record's cover.
+    pub tracks: Vec<TrackFound>,
     /// The kind whose first row is the best match of all: artists before
-    /// records before songs among equals. Return opens it. `null` when
+    /// records before tracks among equals. Return opens it. `null` when
     /// nothing matched.
     pub top: Option<ListKind>,
     /// The library revision this was read at.
@@ -62,16 +62,16 @@ pub struct SearchResults {
     pub catalog_revision: u64,
 }
 
-/// A song that search found: its row, and the cover of the record it is
-/// on, which a Songs row does not carry.
+/// A track that search found: its row, and the cover of the record it is
+/// on, which a Tracks row does not carry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct SongFound {
-    /// The song's row.
+pub struct TrackFound {
+    /// The track's row.
     #[serde(flatten)]
-    pub song: SongRow,
+    pub track: TrackRow,
     /// Its record's cover, for `GET /v1/images/{imageId}/{size}`. `null` when it
-    /// has none, or the song is on no record.
+    /// has none, or the track is on no record.
     pub image_id: Option<ImageId>,
 }

@@ -885,8 +885,8 @@ mod tests {
                 .unwrap()
                 .clone();
             (
-                found.get("clientSessionId").cloned(),
-                found.get("clientKind").cloned(),
+                found.get("actorSessionId").cloned(),
+                found.get("actorKind").cloned(),
             )
         };
         let legacy = || json!({ "runId": run, "session": owner });

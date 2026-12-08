@@ -23,20 +23,25 @@ pub enum ErrorCode {
     Invalid,
     /// No such ID. The client drops it.
     NotFound,
-    /// `expectedRevision` did not match, and `details` has the current one.
-    /// The client reads again and decides again.
+    /// The call conflicts with what the server holds now: a stale
+    /// `expectedRevision`, say, or something that already exists. `details`
+    /// says what it holds where it can. The client reads again and decides
+    /// again.
     Conflict,
     /// The plan is no longer valid. The client plans again.
     PlanStale,
     /// The thing exists but cannot be reached now. The client shows a calm
     /// state and tries later.
     Unavailable,
-    /// The call needs a `full` session. The client hides or explains.
+    /// The session lacks a permission the call needs. The client hides or
+    /// explains.
     Forbidden,
     /// This server lacks the method or the capability. The client hides the
     /// feature.
     Unsupported,
-    /// A key was reused with different params: a bug in the client.
+    /// A `commandId` was reused with different params, or `link.observation`
+    /// was sent a listen whose `observationId` another observation already
+    /// holds: a bug in the client.
     IdempotencyMismatch,
     /// A bug in the server.
     Internal,
@@ -167,7 +172,7 @@ reasons! {
     /// The session has as many slow calls running as it may.
     TooManyCalls = "too_many_calls",
     /// A satellite leaves the call to its hub.
-    OnTheHub = "on_the_hub",
+    HubOnly = "hub_only",
     /// The server holds no library yet.
     NoLibrary = "no_library",
     /// No player answers to the call.
@@ -229,7 +234,7 @@ reasons! {
     /// The machine has no ID to sign in with.
     NoMachineId = "no_machine_id",
     /// No time zones are set.
-    NoZones = "no_zones",
+    NoTimeZones = "no_time_zones",
     /// A scan is running.
     ScanRunning = "scan_running",
     /// MusicBrainz lookups are turned off.

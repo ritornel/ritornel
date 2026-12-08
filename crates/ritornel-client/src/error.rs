@@ -256,8 +256,12 @@ mod tests {
             "the server refused the connection (HTTP 403)"
         );
         assert_eq!(
-            Error::Call(RpcError::new(ErrorCode::Forbidden, "needs a full session")).to_string(),
-            "the server answered with an error: forbidden: needs a full session"
+            Error::Call(RpcError::new(
+                ErrorCode::Forbidden,
+                "server.status requires status:read"
+            ))
+            .to_string(),
+            "the server answered with an error: forbidden: server.status requires status:read"
         );
         assert_eq!(
             Error::Timeout {

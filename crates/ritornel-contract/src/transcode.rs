@@ -130,7 +130,7 @@ pub struct TranscodeStatus {
 pub struct TranscodeParams {
     /// Client-generated command ID, reused on retry.
     pub command_id: CommandId,
-    /// One to 128 track appearance IDs, in result order.
+    /// One to 128 track IDs, in result order.
     pub track_ids: Vec<TrackId>,
     /// Name of the configured profile.
     pub profile: String,

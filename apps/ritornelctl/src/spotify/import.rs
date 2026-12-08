@@ -375,14 +375,14 @@ fn report_text(report: &ImportReport, heading: &str, samples: bool) -> String {
             year.plays_after,
             year.counted_before,
             year.counted_after,
-            year.no_zone
+            year.no_time_zone
         );
     }
     if !report.problems.is_empty() {
         text.push_str("\nIn the way\n");
         for problem in &report.problems {
             text.push_str(match problem {
-                ImportProblem::NoZone => {
+                ImportProblem::NoTimeZone => {
                     "  Some streams fall where no zone covers, so they would have no local date: \
                      say where you were then, with `ritornelctl history zone add`.\n"
                 }

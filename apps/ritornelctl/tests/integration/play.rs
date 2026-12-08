@@ -117,12 +117,12 @@ fn ritornelctl_play_plays_a_folder_start_to_finish_and_every_listen_reaches_hist
         assert_eq!(play["outcome"], "listened");
         assert_eq!(play["clockBasis"], "hub_age");
         assert_eq!(play["zone"], zone.as_str());
-        assert_eq!(play["listens"][0]["endReason"], "finished");
+        assert_eq!(play["captures"][0]["endReason"], "finished");
     }
     // Newest first: the second track began on its own when the first
     // ended.
-    assert_eq!(plays[1]["listens"][0]["startReason"], "user_pick");
-    assert_eq!(plays[0]["listens"][0]["startReason"], "auto_advance");
+    assert_eq!(plays[1]["captures"][0]["startReason"], "user_pick");
+    assert_eq!(plays[0]["captures"][0]["startReason"], "auto_advance");
     assert!(plays[0]["playedAtMs"].as_i64() > plays[1]["playedAtMs"].as_i64());
     // "On this day" has both, under today.
     let today = json(&data_dir, &["history", "on-this-day"]);
@@ -191,7 +191,7 @@ fn a_server_killed_mid_track_comes_back_paused_and_its_listen_reaches_history_on
     let [play] = recent["plays"].as_array().unwrap().as_slice() else {
         panic!("one play: {recent}");
     };
-    let [listen] = play["listens"].as_array().unwrap().as_slice() else {
+    let [listen] = play["captures"].as_array().unwrap().as_slice() else {
         panic!("one listen: {play}");
     };
     assert_eq!(listen["endReason"], "crash");
@@ -224,20 +224,23 @@ fn a_server_killed_mid_track_comes_back_paused_and_its_listen_reaches_history_on
     json(&data_dir, &["stop"]);
     let recent = until(&data_dir, &["history"], |recent| {
         recent["undelivered"] == 0
-            && recent["plays"][0]["listens"]
+            && recent["plays"][0]["captures"]
                 .as_array()
                 .is_some_and(|all| all.len() == 2)
     });
     let play = &recent["plays"][0];
-    assert_eq!(play["listens"][1]["startReason"], "resume");
-    assert_eq!(play["listens"][1]["continues"], listen["observationId"]);
+    assert_eq!(play["captures"][1]["startReason"], "resume");
     assert_eq!(
-        play["listens"][1]["startPositionMs"].as_u64(),
+        play["captures"][1]["continuesObservationId"],
+        listen["observationId"]
+    );
+    assert_eq!(
+        play["captures"][1]["startPositionMs"].as_u64(),
         Some(position)
     );
-    assert_eq!(play["listens"][1]["endReason"], "stopped");
+    assert_eq!(play["captures"][1]["endReason"], "stopped");
     // The resumed play is dated where the first listen began.
-    assert_eq!(play["listens"][0]["startedAtMs"], listen["startedAtMs"]);
+    assert_eq!(play["captures"][0]["startedAtMs"], listen["startedAtMs"]);
     assert_ne!(
         json(&data_dir, &["status"])["library"]["revision"],
         revision
@@ -275,8 +278,8 @@ fn a_server_killed_just_after_a_join_keeps_both_listens_and_the_boundary_between
         panic!("two plays: {recent}");
     };
     let ([first], [second]) = (
-        first["listens"].as_array().unwrap().as_slice(),
-        second["listens"].as_array().unwrap().as_slice(),
+        first["captures"].as_array().unwrap().as_slice(),
+        second["captures"].as_array().unwrap().as_slice(),
     ) else {
         panic!("a listen each: {recent}");
     };

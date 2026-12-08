@@ -410,7 +410,7 @@ async fn server_status_stays_lean_while_inspect_runtime_reports_data_dir_storage
             .unwrap();
         let storage = rt_after.storage;
         assert!(storage.library_db_bytes.is_some_and(|b| b > 0));
-        assert!(storage.cache_bytes >= 4096);
+        assert!(storage.cache_used_bytes >= 4096);
         assert!(storage.local_backups_bytes >= 2048);
         assert!(storage.logs_bytes >= 1024);
         assert!(!storage.truncated);

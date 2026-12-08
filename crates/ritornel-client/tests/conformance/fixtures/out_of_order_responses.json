@@ -82,7 +82,7 @@
                   ]
                 },
                 {
-                  "kind": "songs",
+                  "kind": "tracks",
                   "predicates": [
                     "by_artist",
                     "no_record",

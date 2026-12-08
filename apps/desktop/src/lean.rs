@@ -120,7 +120,7 @@ fn line(height: f32) -> f32 {
 /// What a song with no history shows: its title in large type, and its artist.
 pub(crate) fn plain_fact(track: &TrackSummary) -> Fact {
     Fact {
-        kind: FactKind::SongPlays,
+        kind: FactKind::RecordingPlays,
         head: vec![Phrase {
             text: track.title.clone().unwrap_or_else(|| "Untitled".to_owned()),
             strong: true,
@@ -2165,7 +2165,7 @@ mod tests {
     fn says_the_servers_facts_or_the_songs_title_and_artist_when_there_are_none() {
         assert_eq!(facts_for(&song(), Some(&[found()])), vec![found()]);
         let plain = vec![Fact {
-            kind: FactKind::SongPlays,
+            kind: FactKind::RecordingPlays,
             head: vec![Phrase {
                 text: "Paper Weather".to_owned(),
                 strong: true,

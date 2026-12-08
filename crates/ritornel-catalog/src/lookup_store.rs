@@ -211,12 +211,15 @@ fn albums(
         let (releases, _) = parse_disc_reply(reply_id, key, status, &body);
         let mut found: Vec<CatalogAlbum> = Vec::new();
         for rel in releases {
-            if let Some(album) = found.iter_mut().find(|a| a.release_group == rel.group) {
+            if let Some(album) = found
+                .iter_mut()
+                .find(|a| a.mb_release_group_id == rel.group)
+            {
                 album.releases += 1;
                 continue;
             }
             found.push(CatalogAlbum {
-                release_group: rel.group,
+                mb_release_group_id: rel.group,
                 title: rel.group_title.or(rel.title).unwrap_or_default(),
                 artist: rel.artist,
                 first_year: rel

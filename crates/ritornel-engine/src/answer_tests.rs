@@ -32,8 +32,8 @@ fn group(rig: &Rig) -> Vec<Confirmation> {
         .filter(|proposal| proposal.kind == "album")
         .map(|proposal| Confirmation {
             proposal_id: proposal.proposal_id,
-            release_group: GROUP.to_owned(),
-            release: None,
+            mb_release_group_id: GROUP.to_owned(),
+            mb_release_id: None,
             fingerprint: proposal.fingerprint,
         })
         .collect()
@@ -53,8 +53,8 @@ fn edition(rig: &Rig) -> Option<Confirmation> {
     let whole = rig.library.proposal(id.into()).unwrap().1;
     Some(Confirmation {
         proposal_id: id,
-        release_group: GROUP.to_owned(),
-        release: whole.candidates.first()?.release.clone(),
+        mb_release_group_id: GROUP.to_owned(),
+        mb_release_id: whole.candidates.first()?.mb_release_id.clone(),
         fingerprint: whole.fingerprint,
     })
 }
@@ -231,7 +231,7 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
         .answers;
     let an_undo = ledger
         .iter()
-        .find(|answer| answer.undoes.is_some())
+        .find(|answer| answer.undoes_decision_id.is_some())
         .unwrap()
         .decision_id;
     assert!(matches!(
@@ -242,8 +242,8 @@ fn a_yes_to_the_group_joins_the_bonus_disc_in_one_revision_and_its_undo_gives_ev
     assert!(
         ledger
             .iter()
-            .filter(|answer| answer.undoes.is_none())
-            .all(|answer| answer.undone_by.is_some())
+            .filter(|answer| answer.undoes_decision_id.is_none())
+            .all(|answer| answer.undone_by_decision_id.is_some())
     );
 }
 
@@ -688,7 +688,7 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
     let (revision, dump) = (rig.revision(), rig.dump());
     let shown = rig.library.preview_undo(&main_answer).unwrap();
     assert_eq!(
-        shown.undoes,
+        shown.undoes_decision_ids,
         [main_answer[0].into(), bonus_answer[0].into()]
     );
     // Each value the undo withdraws, once.
@@ -703,7 +703,7 @@ fn a_yes_that_took_its_title_from_another_answer_goes_with_it() {
     let shapes: Vec<(Option<String>, u32, u32)> = shown
         .after
         .iter()
-        .map(|album| (album.title.clone(), album.discs, album.songs))
+        .map(|album| (album.title.clone(), album.discs, album.tracks))
         .collect();
     assert_eq!(
         shapes,
@@ -943,22 +943,25 @@ fn the_ledger_is_read_a_page_at_a_time_and_an_answer_opens_to_what_it_rested_on(
     undo(&rig, 2, vec![answers[0]]).unwrap();
     let page = |before, limit| {
         rig.library
-            .answers(ritornel_contract::AnswersParams { before, limit })
+            .answers(ritornel_contract::AnswersParams {
+                before_decision_id: before,
+                limit,
+            })
             .unwrap()
     };
     // Three answers: two yeses, then an undo.
     let first = page(None, Some(2));
     assert_eq!(first.answers.len(), 2);
     assert_eq!(first.answers[0].verb, ritornel_contract::AnswerVerb::Undo);
-    let rest = page(first.next, Some(2));
+    let rest = page(first.next_decision_id, Some(2));
     assert_eq!(rest.answers.len(), 1);
-    assert_eq!(rest.next, None);
+    assert_eq!(rest.next_decision_id, None);
     assert_eq!(page(None, None).answers.len(), 3);
 
     let got = rig.library.answer(answers[1]).unwrap();
     let evidence = &got.evidence;
     let candidate = evidence.candidate.as_ref().unwrap();
-    assert_eq!(candidate.release_group, GROUP);
+    assert_eq!(candidate.mb_release_group_id, GROUP);
     assert_eq!(candidate.title.as_deref(), Some("Tin Weather"));
     assert!(!evidence.candidates.is_empty());
     assert!(!evidence.replies.is_empty());
@@ -978,7 +981,10 @@ fn the_ledger_is_read_a_page_at_a_time_and_an_answer_opens_to_what_it_rested_on(
         .library
         .answer(first.answers[0].decision_id.into())
         .unwrap();
-    assert_eq!(undid.answer.undoes, Some(Into::into(answers[0])));
+    assert_eq!(
+        undid.answer.undoes_decision_id,
+        Some(Into::into(answers[0]))
+    );
     assert!(undid.evidence.candidate.is_none());
 }
 
@@ -1202,7 +1208,7 @@ fn the_album_and_its_edition_together_make_one_release_of_two_discs_and_each_und
     let rig = album();
     let (before, lost) = (reachable(&rig), stranded(&rig));
     let edition_yes = edition(&rig).expect("the two discs are proposed as one release");
-    assert!(edition_yes.release.is_some());
+    assert!(edition_yes.mb_release_id.is_some());
     // An edition is said with or after the album of its discs.
     assert!(matches!(
         confirm(&rig, 1, vec![edition_yes.clone()]),
@@ -1240,7 +1246,7 @@ fn undoing_an_album_undoes_the_edition_that_rests_on_it() {
     let answers = confirm(&rig, 1, all).unwrap();
     let shown = rig.library.preview_undo(&answers[..1]).unwrap();
     assert!(
-        shown.undoes.contains(&answers[2].into()),
+        shown.undoes_decision_ids.contains(&answers[2].into()),
         "the edition goes too"
     );
     undo(&rig, 2, answers[..2].to_vec()).unwrap();
@@ -1260,11 +1266,11 @@ fn decline(rig: &Rig, byte: u8, proposal: &Confirmation, stop_asking: bool) -> V
                 command_id: (Id::from_bytes([0xe0 + byte; 16])).into(),
                 proposal_id: proposal.proposal_id,
                 fingerprint: proposal.fingerprint.clone(),
-                release_group: (!stop_asking).then(|| proposal.release_group.clone()),
-                release: if stop_asking {
+                mb_release_group_id: (!stop_asking).then(|| proposal.mb_release_group_id.clone()),
+                mb_release_id: if stop_asking {
                     None
                 } else {
-                    proposal.release.clone()
+                    proposal.mb_release_id.clone()
                 },
                 stop_asking,
             },
@@ -1935,20 +1941,20 @@ fn undoing_an_answer_of_a_batch_leaves_what_another_answer_of_it_moved() {
         })
         .map(|proposal| Confirmation {
             proposal_id: proposal.proposal_id,
-            release_group: if proposal.folder.ends_with("/Signals") {
+            mb_release_group_id: if proposal.folder.ends_with("/Signals") {
                 signals
             } else {
                 GROUP
             }
             .to_owned(),
-            release: None,
+            mb_release_id: None,
             fingerprint: proposal.fingerprint,
         })
         .collect();
     assert_eq!(batch.len(), 2);
     let other = batch
         .iter()
-        .position(|yes| yes.release_group == signals)
+        .position(|yes| yes.mb_release_group_id == signals)
         .unwrap();
     let answers = confirm(&rig, 11, batch).unwrap();
     // Retitled since, it has rows of its own; undoing the other artist's
@@ -2053,7 +2059,10 @@ fn an_edition_for_a_disc_added_later_goes_with_the_answers_its_other_discs_rest_
     // that put the third disc with it.
     undo(&rig, 4, vec![albums[bonus]]).unwrap();
     let continued = rig.library.answer(later[1]).unwrap();
-    assert!(continued.answer.undone_by.is_some(), "{continued:?}");
+    assert!(
+        continued.answer.undone_by_decision_id.is_some(),
+        "{continued:?}"
+    );
 }
 
 #[test]
@@ -2250,7 +2259,7 @@ fn an_edition_said_first_in_a_batch_and_undone_alone_gives_its_discs_their_relea
 fn an_edition_s_candidate_is_said_no_to_by_its_release_alone() {
     let rig = album();
     let shown = edition(&rig).unwrap();
-    let release = shown.release.clone();
+    let release = shown.mb_release_id.clone();
     rig.library
         .decline(
             command(1),
@@ -2258,8 +2267,8 @@ fn an_edition_s_candidate_is_said_no_to_by_its_release_alone() {
                 command_id: (Id::from_bytes([0xe1; 16])).into(),
                 proposal_id: shown.proposal_id,
                 fingerprint: shown.fingerprint.clone(),
-                release_group: None,
-                release: release.clone(),
+                mb_release_group_id: None,
+                mb_release_id: release.clone(),
                 stop_asking: false,
             },
             |_, _, _| String::new(),
@@ -2341,12 +2350,12 @@ fn confirmation_batch_dependencies_do_not_depend_on_request_order() {
 
         let preview = rig.library.preview_undo(&[main_answer]).unwrap();
         assert_eq!(
-            preview.undoes.len(),
+            preview.undoes_decision_ids.len(),
             2,
             "reverse={reverse}: undoing main must also pull in bonus"
         );
-        assert!(preview.undoes.contains(&main_answer.into()));
-        assert!(preview.undoes.contains(&bonus_answer.into()));
+        assert!(preview.undoes_decision_ids.contains(&main_answer.into()));
+        assert!(preview.undoes_decision_ids.contains(&bonus_answer.into()));
     }
 }
 

@@ -109,7 +109,7 @@ impl Core {
         add(
             &mut problems,
             &mut unread,
-            HealthProblemKind::ListenUnsaved,
+            HealthProblemKind::CaptureUnsaved,
             Ok(unsaved.map(|(since_ms, detail, count)| Failing {
                 since_ms,
                 count,
@@ -122,7 +122,7 @@ impl Core {
         add(
             &mut problems,
             &mut unread,
-            HealthProblemKind::ListensUndelivered,
+            HealthProblemKind::CapturesUndelivered,
             failing_deliveries(server).map_err(text),
             false,
         );
@@ -293,7 +293,7 @@ mod tests {
         );
         assert!(unreadable(&unread, 5).is_none());
         for kind in [
-            HealthProblemKind::ListensUndelivered,
+            HealthProblemKind::CapturesUndelivered,
             HealthProblemKind::ImportFailed,
         ] {
             add(

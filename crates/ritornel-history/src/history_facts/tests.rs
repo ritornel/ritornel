@@ -95,7 +95,7 @@ fn the_song_says_how_often_and_when_last() {
         ..Gathered::default()
     };
     assert_eq!(
-        of(&facts(&gathered, TODAY), FactKind::SongPlays).unwrap(),
+        of(&facts(&gathered, TODAY), FactKind::RecordingPlays).unwrap(),
         (
             "You have played this song *1,234 times*.".to_owned(),
             "One of your five-star songs. The last time was in March 2025.".to_owned()
@@ -104,13 +104,17 @@ fn the_song_says_how_often_and_when_last() {
     gathered.song.last = Some((NOW - 60_000, Some(TODAY.date)));
     gathered.song.five_stars = false;
     assert_eq!(
-        of(&facts(&gathered, TODAY), FactKind::SongPlays).unwrap().1,
+        of(&facts(&gathered, TODAY), FactKind::RecordingPlays)
+            .unwrap()
+            .1,
         "The last time was earlier today."
     );
     // With no local date: the month of its instant in UTC.
     gathered.song.last = Some((NOW - 500 * DAY, None));
     assert_eq!(
-        of(&facts(&gathered, TODAY), FactKind::SongPlays).unwrap().1,
+        of(&facts(&gathered, TODAY), FactKind::RecordingPlays)
+            .unwrap()
+            .1,
         "The last time was in July 2025."
     );
 }
