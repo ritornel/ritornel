@@ -240,9 +240,9 @@ async fn music_root_is_byte_identical_after_every_operation() {
 
         // A folder sync, whose copies carry the edits the masters do not.
         let (_, car) = rig.set_up("car").await;
-        let copied = files(&car);
+        let copied = names(&car);
         assert_eq!(copied.len(), 4);
-        assert!(copied.keys().any(|name| name.contains("Kites, Edited")));
+        assert!(copied.iter().any(|name| name.contains("Kites, Edited")));
         rig.stop().await;
 
         let after = snapshot(&rig.music());
@@ -250,18 +250,21 @@ async fn music_root_is_byte_identical_after_every_operation() {
         assert!(changed.is_empty(), "the music root changed: {changed:#?}");
 
         // A byte changed under the same size and time is seen, and only it.
-        let master = rig.music().join("Tin Weather/01.mp3");
+        let name = "Tin Weather/01.mp3";
+        let master = rig.music().join(name);
         let mut bytes = std::fs::read(&master).unwrap();
         let last = bytes.last_mut().unwrap();
         *last = !*last;
         std::fs::write(&master, bytes).unwrap();
         let file = std::fs::File::options().write(true).open(&master).unwrap();
-        file.set_modified(before["Tin Weather/01.mp3"].modified)
-            .unwrap();
+        file.set_modified(before[name].modified).unwrap();
         drop(file);
         let after = snapshot(&rig.music());
         let changed: Vec<_> = changes(&before, &after).into_iter().map(|c| c.0).collect();
-        assert_eq!(changed, ["Tin Weather/01.mp3"]);
+        assert_eq!(changed, [name]);
+        let (was, is) = (&before[name], &after[name]);
+        assert_eq!((was.len, was.modified), (is.len, is.modified));
+        assert_ne!(was.sha256, is.sha256);
     })
     .await;
 }

@@ -434,7 +434,8 @@ impl Rig {
             .unwrap()
             .job
             .job_id;
-        self.ended(job.into()).await;
+        let (state, error) = self.ended(job.into()).await;
+        assert_eq!(state, JobState::Succeeded, "the scan ended: {error:?}");
     }
 
     async fn ended(&self, job: Id) -> (JobState, Option<String>) {
