@@ -1037,25 +1037,23 @@ pub(crate) fn staged_listen(server: &ServerStore, listen_id: Id) -> Result<Optio
 /// The staged listen `listen_id`, or [`Error::Corrupt`] where its row cannot
 /// be read.
 pub(crate) fn staged_in(connection: &Connection, listen_id: Id) -> Result<Option<Staged>, Error> {
+    match connection
+        .query_row(
+            &format!("SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE listen_uuid = ?1"),
+            [listen_id.as_bytes()],
+            staged,
+        )
+        .optional()
     {
-        match connection
-            .query_row(
-                &format!("SELECT {STAGED_COLUMNS} FROM observation_outbox WHERE listen_uuid = ?1"),
-                [listen_id.as_bytes()],
-                staged,
-            )
-            .optional()
-        {
-            Ok(found) => Ok(found),
-            Err(
-                rusqlite::Error::FromSqlConversionFailure(..)
-                | rusqlite::Error::InvalidColumnType(..)
-                | rusqlite::Error::Utf8Error(..),
-            ) => Err(Error::Corrupt(
-                "corrupt staged listen in observation_outbox",
-            )),
-            Err(other) => Err(Error::from(other)),
-        }
+        Ok(found) => Ok(found),
+        Err(
+            rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..),
+        ) => Err(Error::Corrupt(
+            "corrupt staged listen in observation_outbox",
+        )),
+        Err(other) => Err(Error::from(other)),
     }
 }
 

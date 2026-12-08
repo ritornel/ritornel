@@ -17,6 +17,7 @@ use crate::store::{
 };
 use crate::{Clock, Error, ServerStore};
 use ritornel_store::history_record::{LISTEN_RECORD_VERSION, ListenRecord};
+use ritornel_store::sqlite::snapshot;
 
 /// The most deliveries one pass makes.
 const PER_PASS: u32 = 100;
@@ -111,20 +112,23 @@ fn record_of(server: &ServerStore, staged: &Staged) -> Result<ListenRecord, Erro
 
 /// The record the staged listen `listen_id` is sent as, read in one
 /// snapshot. The inner error is the row's: [`Error::Corrupt`] where it can
-/// never be sent, because it cannot be read, is gone or is still open. The
-/// outer one is the read's own, such as the reader pool's, and says nothing
-/// of the row.
+/// never be sent, because it cannot be read, is gone or is still open, and
+/// any other from reading what it names, which is tried again with the row
+/// alone. The outer one is the read's own, such as the reader pool's, and
+/// says nothing of the row.
 fn record_to_send(
     server: &ServerStore,
     listen_id: crate::Id,
 ) -> Result<Result<ListenRecord, Error>, Error> {
-    server.read(|db| match staged_in(db, listen_id) {
-        Ok(Some(staged)) => Ok(staged_record(db, &staged)),
-        Ok(None) => Ok(Err(Error::Corrupt(
-            "an outbox row for a listen that is not staged",
-        ))),
-        Err(error @ Error::Corrupt(_)) => Ok(Err(error)),
-        Err(error) => Err(error),
+    server.read(|db| {
+        snapshot(db, |db| match staged_in(db, listen_id) {
+            Ok(Some(staged)) => Ok(staged_record(db, &staged)),
+            Ok(None) => Ok(Err(Error::Corrupt(
+                "an outbox row for a listen that is not staged",
+            ))),
+            Err(error @ Error::Corrupt(_)) => Ok(Err(error)),
+            Err(error) => Err(error),
+        })
     })
 }
 
