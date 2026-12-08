@@ -43,6 +43,15 @@ Changes touching these paths require two independent reviews and explicit verifi
 - **Do not weaken tests or accumulate exemptions.** `scripts/pr-summary.py` flags net-removed tests/assertions and newly added `#[ignore]` attributes; follow the test-hygiene rules in [`AGENTS.md`](../../../AGENTS.md) and the budget/Clippy caps in [`ARCHITECTURE.md`](../../../ARCHITECTURE.md).
 - **Invented test data only.** Verify fixtures and examples contain only invented artists, albums, tracks, and listening histories, with zero personal file paths.
 
+## Budgets are tripwires
+
+The caps in [`budgets.toml`](../../../budgets.toml) (shipped lines, wire types, RPC methods, tables, lint exemptions, and dependencies) exist to make growth visible, not to decide design. The same rules apply to every one of them:
+
+1. **No cap justifies a shape.** Never hand-write what a generator should produce, merge two types, calls, or tables to avoid a count, drop documentation or error text, or move code to where a counter cannot see it.
+2. **Crossing a cap is a report, not a failure.** Stop and measure, then report what crossed, by how much, and why. Choose between a real deletion elsewhere and an exact measured raise, with the reason recorded beside the cap in `budgets.toml`.
+3. **Near any cap, ask "would this be written this way with no cap?"** Code shaped to fit a budget is a blocking finding.
+4. **A PR at or near a cap reports it.** Give the before and after figures, and name anything shaped to fit, or confirm that nothing was.
+
 ## Threat model
 
 Ritornel is a single-user music player running on a non-hostile local machine and private LAN/tailnet links, not a multi-tenant internet service.
