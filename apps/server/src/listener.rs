@@ -551,9 +551,9 @@ async fn ticket(
             .into_response();
     }
     // A program asks for a ticket, and a program names no origin. A page
-    // does, and no page is given one. A browser would not get this far in
-    // any case, since a request with an `Authorization` header is
-    // preflighted and no preflight is answered.
+    // does, and no page is given one. A cross-origin request with an
+    // `Authorization` header is preflighted and no preflight is answered,
+    // but a same-origin one arrives here, so this check is what refuses it.
     if headers.contains_key(header::ORIGIN) {
         return (StatusCode::FORBIDDEN, "a page may not ask for a ticket\n").into_response();
     }

@@ -11,8 +11,8 @@
 //! - [`RpcError`] is the error model: a code from the open set
 //!   [`ErrorCode`], `retryable`, and `details`.
 //! - [`route`] is the HTTP side: the socket, the public descriptor, the
-//!   health check, and the [ticket](SocketTicket) a page opens the socket
-//!   with.
+//!   health check, and the [ticket](SocketTicket) a client that sends no
+//!   `Origin` may open the socket with.
 //! - [`local`] is what a server and the clients on its machine agree on
 //!   outside the socket.
 //!

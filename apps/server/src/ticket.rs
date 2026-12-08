@@ -1,5 +1,5 @@
-//! Socket tickets: what a page opens the socket with, since it cannot put
-//! the credential in a header. See "Query-string credentials and origin
+//! Socket tickets: what a client that sends no `Origin` opens the socket
+//! with when it cannot put the credential in a header. See "Query-string credentials and origin
 //! checks" in docs/internals/contract.md and `ritornel_contract::SocketTicket`.
 //!
 //! A ticket is 32 random bytes, written as 64 hex digits. It is never the
