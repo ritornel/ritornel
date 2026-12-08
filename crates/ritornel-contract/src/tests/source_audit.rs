@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use syn::ext::IdentExt;
 use syn::visit::Visit;
 
@@ -207,8 +207,8 @@ impl OptionalFieldsAudit {
                 "skipped field must be optional in TypeScript"
             } else if skips_none && optional == TsOptional::Nullable && path != NULLABLE_INPUT {
                 "omitted Option must drop null from its TypeScript type"
-            } else if option && skip.is_none() && optional != TsOptional::Required {
-                "always-present Option must be required in TypeScript"
+            } else if option && skip.is_none() && optional == TsOptional::Optional {
+                "always-present Option must keep null in TypeScript"
             } else if !option && optional != TsOptional::Required && !default && skip.is_none() {
                 "optional TypeScript field needs a serde default or skip_serializing_if"
             } else {
@@ -395,7 +395,104 @@ fn field_presence_matches_serde_across_variant_overrides() {
             "Event::Set.name: omitted Option must drop null from its TypeScript type",
             "Event::Set.plain: optional_fields requires skip_serializing_if = \"Option::is_none\"",
             "Event::Other.skipped: skipped field must be optional in TypeScript",
-            "Event::Other.required: always-present Option must be required in TypeScript",
+            "Event::Other.required: always-present Option must keep null in TypeScript",
+        ]
+    );
+}
+
+/// Each property of a `toServer` type whose presence TypeScript states
+/// otherwise than serde reads it: one serde may be sent without is optional
+/// in `contract.ts`, and one it needs is required.
+fn input_presence_errors(to_server: &Map<String, Value>, typescript: &str) -> Vec<String> {
+    fn objects<'a>(schema: &'a Value, found: &mut Vec<&'a Map<String, Value>>) {
+        found.extend(schema.as_object().filter(|o| o.contains_key("properties")));
+        for key in ["oneOf", "anyOf", "allOf"] {
+            for variant in schema[key].as_array().into_iter().flatten() {
+                objects(variant, found);
+            }
+        }
+    }
+    // Whether `text` declares `name` as a member: `name:`, or `name?:` when optional.
+    let declares = |text: &str, name: &str, optional: bool| {
+        let member = format!("{name}{}:", if optional { "?" } else { "" });
+        text.match_indices(&member).any(|(at, _)| {
+            !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '"')
+        })
+    };
+    let mut errors = Vec::new();
+    for (name, schema) in to_server {
+        let declaration = typescript
+            .split("export type ")
+            .find(|d| d.strip_prefix(name.as_str()).is_some_and(|r| r.starts_with([' ', '<'])))
+            .unwrap_or_else(|| panic!("contract.ts declares no {name}"));
+        // Leave out the comments, which may name a member.
+        let code: String = declaration
+            .lines()
+            .filter(|l| !l.trim_start().starts_with(['/', '*']))
+            .collect();
+        let mut found = Vec::new();
+        objects(schema, &mut found);
+        let (mut needed, mut omitted) = (BTreeSet::new(), BTreeSet::new());
+        for object in found {
+            let required = object.get("required").and_then(Value::as_array);
+            for property in object["properties"].as_object().unwrap().keys() {
+                let set = if required.is_some_and(|r| r.contains(&property.as_str().into())) {
+                    &mut needed
+                } else {
+                    &mut omitted
+                };
+                set.insert(property.clone());
+            }
+        }
+        for property in omitted.difference(&needed) {
+            if declares(&code, property, false) {
+                errors.push(format!("{name}.{property}: serde may omit it, so TypeScript must too"));
+            }
+        }
+        for property in needed.difference(&omitted) {
+            if declares(&code, property, true) {
+                errors.push(format!("{name}.{property}: serde needs it, so TypeScript must too"));
+            }
+        }
+    }
+    errors
+}
+
+#[test]
+fn input_fields_are_optional_in_typescript_exactly_where_serde_may_omit_them() {
+    let document = super::document(false);
+    let to_server = document["$defs"]["toServer"]["$defs"].as_object().unwrap();
+    let errors = input_presence_errors(to_server, &crate::typescript::generate());
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn input_presence_audit_catches_both_directions() {
+    let to_server = serde_json::json!({
+        "Params": {
+            "properties": { "offset": {}, "limit": {}, "commandId": {} },
+            "required": ["commandId"],
+        },
+        "Load": { "oneOf": [{
+            "properties": { "type": {}, "snapshot": {}, "player": {} },
+            "required": ["type", "player"],
+        }] },
+    });
+    let typescript = "\
+export type Params = {
+  /** offset: the first. */
+  offset?: number,
+  limit: number,
+  commandId?: string,
+};
+export type Load = { \"type\": \"load\", snapshot: Snapshot | null, player: string, };
+";
+    assert_eq!(
+        input_presence_errors(to_server.as_object().unwrap(), typescript),
+        [
+            "Load.snapshot: serde may omit it, so TypeScript must too",
+            "Params.limit: serde may omit it, so TypeScript must too",
+            "Params.commandId: serde needs it, so TypeScript must too",
         ]
     );
 }

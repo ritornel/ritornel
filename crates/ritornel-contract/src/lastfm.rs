@@ -181,6 +181,7 @@ pub struct LastfmSyncParams {
     /// Read the whole history again rather than what is new. What is
     /// stored already writes nothing.
     #[serde(default)]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
     pub full: bool,
 }
 

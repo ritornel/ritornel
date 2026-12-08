@@ -4082,7 +4082,7 @@ export type HandoffEntry = {
   /**
    * Position in the shuffled play order, when enabled.
    */
-  shufflePosition: number | null,
+  shufflePosition?: number | null,
 };
 
 /**
@@ -4121,11 +4121,11 @@ export type HandoffSnapshot = {
   /**
    * Source listen to continue when audio starts.
    */
-  observationId: `observation_${string}` | null,
+  observationId?: `observation_${string}` | null,
   /**
    * Library listener for the continued listen.
    */
-  listenerId: `listener_${string}` | null,
+  listenerId?: `listener_${string}` | null,
   /**
    * Source revision used to guard a delayed release.
    */
@@ -4540,7 +4540,7 @@ export type HistoryRebuildParams = {
   /**
    * Say what would change, and change nothing.
    */
-  dryRun: boolean,
+  dryRun?: boolean,
 };
 
 /**
@@ -6329,7 +6329,7 @@ export type LastfmSyncParams = {
    * Read the whole history again rather than what is new. What is
    * stored already writes nothing.
    */
-  full: boolean,
+  full?: boolean,
 };
 
 /**
@@ -6751,7 +6751,7 @@ export type LinkInviteParams = {
    * satellite resolves at each dial. Left empty, the hub offers its
    * multicast DNS name and the addresses it finds it has.
    */
-  routes: Array<string>,
+  routes?: Array<string>,
   /**
    * The named role to grant the joining satellite. Defaults to `satellite`
    * when neither `role` nor `permissions` is set.
@@ -7094,7 +7094,7 @@ export type LinkTracksParams = {
   /**
    * Track appearances, each answered in its place.
    */
-  trackIds: Array<`track_${string}`>,
+  trackIds?: Array<`track_${string}`>,
   /**
    * A release, whose tracks are answered after them, in disc and track
    * order.
@@ -7330,7 +7330,7 @@ export type LookupParams = {
   /**
    * Ask again about a disc that has a reply already.
    */
-  again: boolean,
+  again?: boolean,
 };
 
 /**
@@ -7515,7 +7515,7 @@ export type OpsConflictsParams = {
   /**
    * Offset into each list (defaults to 0).
    */
-  offset: number,
+  offset?: number,
   /**
    * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
    */
@@ -7626,7 +7626,7 @@ export type OpsRevisionsParams = {
   /**
    * Offset from the newest revision (defaults to 0).
    */
-  offset: number,
+  offset?: number,
   /**
    * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
    */
@@ -7659,7 +7659,7 @@ export type OpsTableParams = {
   /**
    * Row offset (defaults to 0).
    */
-  offset: number,
+  offset?: number,
   /**
    * Page size (1..=[`MAX_INSPECT_ROWS`], defaults to 50).
    */
@@ -8668,13 +8668,13 @@ export type PreviewParams = {
    * one. Choices whose values disagree for one field of one file are
    * refused.
    */
-  choices: Array<Choice>,
+  choices?: Array<Choice>,
   /**
    * Or answers, to preview their undo: what it would give back, and
    * which answers resting on them it would undo too. Not with
    * `choices`.
    */
-  undo: Array<`decision_${string}`>,
+  undo?: Array<`decision_${string}`>,
 };
 
 /**
@@ -9244,7 +9244,7 @@ export type QueueWindowParams = {
   /**
    * The first entry, from 0.
    */
-  offset: number,
+  offset?: number,
   /**
    * How many entries, at most 500. The default is 100.
    */
@@ -9309,7 +9309,7 @@ export type RatingSetParams = {
   /**
    * Its stars, 0 to 100, ten to the half star; `null` takes them away.
    */
-  rating: number | null,
+  rating?: number | null,
 };
 
 /**
@@ -11682,7 +11682,7 @@ export type TrackSummary = {
   /**
    * Whether its recording is loved, here or at a service.
    */
-  loved: boolean,
+  loved?: boolean,
 };
 
 /**

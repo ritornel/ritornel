@@ -20,6 +20,7 @@ pub struct RatingSetParams {
     /// The recording.
     pub recording_id: RecordingId,
     /// Its stars, 0 to 100, ten to the half star; `null` takes them away.
+    #[cfg_attr(test, ts(optional = nullable))]
     pub rating: Option<u32>,
 }
 

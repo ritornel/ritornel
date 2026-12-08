@@ -19,7 +19,8 @@
 //!   in TypeScript. The wire types mark it with `ts(optional)` on the field
 //!   or `ts(optional_fields)` on a container whose options all omit `None`.
 //! - A frame is written by hand in `frame.rs`, so its types and the runtime
-//!   compatibility helpers live in [`SUPPORT`] (`ts-support.ts`).
+//!   compatibility helpers live in [`SUPPORT`] (`ts-support.ts`). They are
+//!   a client's code, not the wire, and are left out of [`wire_digest`].
 
 use std::any::TypeId;
 use std::collections::{BTreeMap, HashSet};
@@ -203,7 +204,12 @@ impl MethodVisitor for Table {
 /// The same contract gives the same bytes on every machine: the methods
 /// are in the table's order, the types are in the order of their names,
 /// and nothing depends on the time or the place.
-fn generate() -> String {
+pub(super) fn generate() -> String {
+    generate_with(&support())
+}
+
+/// `contract/contract.ts` with `support` in place of [`SUPPORT`].
+fn generate_with(support: &str) -> String {
     let mut table = Table {
         declarations: Declarations {
             config: config(),
@@ -432,7 +438,6 @@ export type EventMap = {{
             .collect::<Vec<_>>()
             .join(", "),
         topics = topics.join(", "),
-        support = support(),
     );
     for declaration in declarations.by_name.values() {
         text.push('\n');
@@ -476,10 +481,11 @@ fn the_committed_typescript_is_what_the_contract_generates() {
 /// with main's: a wire that differs from main's is one version above it.
 const VERSION_FILE: &str = "contract/contract.version";
 
-/// A digest of the wire as `contract.ts` writes it: FNV-1a, 64 bits, of
-/// its words, leaving out the version's line and the comments. It only has
-/// to change when the wire does, and neither a comment nor where a comment
-/// moves the line breaks is the wire.
+/// A digest of the wire as `contract.ts` writes it, given without
+/// [`SUPPORT`]: FNV-1a, 64 bits, of its words, leaving out the version's
+/// line and the comments. It only has to change when the wire does, and
+/// neither a comment, nor where a comment moves the line breaks, nor a
+/// client's helper code is the wire.
 fn wire_digest(text: &str) -> String {
     let comment = |line: &str| {
         let line = line.trim_start();
@@ -516,7 +522,7 @@ fn the_version_file_is_this_builds_version_and_wire() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(VERSION_FILE);
-    let digest = wire_digest(&generate());
+    let digest = wire_digest(&generate_with(""));
     let committed = std::fs::read_to_string(&path).unwrap_or_default();
     let field = |name: &str| {
         committed
@@ -539,7 +545,7 @@ fn the_version_file_is_this_builds_version_and_wire() {
 
 #[test]
 fn the_wire_digest_follows_the_text_and_not_the_version() {
-    let text = generate();
+    let text = generate_with("");
     assert_eq!(wire_digest(&text), wire_digest(&text));
     assert_ne!(
         wire_digest(&text),
