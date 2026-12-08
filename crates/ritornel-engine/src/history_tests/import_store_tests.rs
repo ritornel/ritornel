@@ -925,6 +925,7 @@ fn a_bound_track_is_judged_again_at_each_sync() {
         ["Paper Kites -> Paper Kites", "Salt Road -> Lanternfish"]
     );
     // Judged again, the one is released and the other moved.
+    let told = crate::testing::told(&rig.library);
     assert_eq!(
         rig.library
             .history()
@@ -932,6 +933,8 @@ fn a_bound_track_is_judged_again_at_each_sync() {
             .unwrap(),
         2
     );
+    let stats = vec![ritornel_contract::LibraryChange::Stats];
+    assert_eq!(told.since(), [("identity.matchScrobbles", stats)]);
     assert_eq!(rig.bound(), ["Paper Kites -> -", "Salt Road -> Salt Road"]);
     assert_eq!(
         rig.one(
@@ -1070,10 +1073,7 @@ impl Rig {
                     command: None,
                     client: None,
                 }
-                .scoped(
-                    WriteScope::NonCatalog,
-                    InvalidationSet::STATS | InvalidationSet::RATINGS,
-                ),
+                .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
                 move |write| Ok(match_account_in_write(write, account)?.to_string()),
             )
             .unwrap()
@@ -1176,8 +1176,11 @@ fn a_binding_through_a_merge_is_kept_so_that_undoing_the_merge_is_exact() {
     );
     assert_eq!(rig.revision(), before);
     assert_eq!(rig.one(bound), "900 -");
-    // The write, given it, agrees.
+    // The write, given it, agrees, and says nothing changed shown: as a
+    // second matcher past the same read would.
+    let told = crate::testing::told(&rig.library);
     assert_eq!(rig.rematch(), "0");
+    assert_eq!(told.since(), [("test.match", vec![])]);
     assert_eq!(rig.one(bound), "900 -");
 
     // So too a binding to an appearance merged into another.

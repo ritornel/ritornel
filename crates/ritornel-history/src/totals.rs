@@ -35,7 +35,7 @@ pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<Invalidation
             &live_tiles,
         )?;
     }
-    if let Some(active_id) = active {
+    let reset = if let Some(active_id) = active {
         connection.execute(
             "UPDATE track SET plays = 0, rev = ?2
              WHERE plays > 0
@@ -50,12 +50,15 @@ pub(crate) fn sync_all(connection: &Connection, rev: i64) -> Result<Invalidation
                    AND lrs.plays > 0
                )",
             (active_id, rev),
-        )?;
+        )?
     } else {
         connection.execute(
             "UPDATE track SET plays = 0, rev = ?1 WHERE plays > 0",
             [rev],
-        )?;
+        )?
+    };
+    if reset > 0 {
+        changed |= InvalidationSet::STATS;
     }
     Ok(changed)
 }
@@ -300,7 +303,7 @@ fn sync_listener_with(
         if scoped_recs.is_none() {
             tiles.extend(albums.keys().chain(existing.keys()).copied());
         }
-        apply_album_rows(
+        changed |= apply_album_rows(
             connection, rev, listener, is_active, &tiles, &albums, &existing,
         )?;
     }
@@ -427,8 +430,8 @@ fn apply_recording_rows(
                 rev,
             ))?;
         }
-        if is_active {
-            upd_track.execute((rec, count, rev))?;
+        if is_active && upd_track.execute((rec, count, rev))? > 0 {
+            changed |= InvalidationSet::STATS;
         }
     }
     Ok(changed)
@@ -502,7 +505,8 @@ fn apply_album_rows(
     tiles: &BTreeSet<i64>,
     albums: &HashMap<i64, PlayAgg>,
     existing: &HashMap<i64, ExistingAlbum>,
-) -> Result<(), Error> {
+) -> Result<InvalidationSet, Error> {
+    let mut changed = InvalidationSet::NONE;
     let mut upsert = connection.prepare_cached(
         "INSERT INTO album_play_totals
            (listener_id, tile_key, plays, last_played_at_ms, last_played_date_ymd,
@@ -520,8 +524,8 @@ fn apply_album_rows(
     )?;
     for &tk in tiles {
         let desired = albums.get(&tk).copied().unwrap_or((0, None, None));
-        if is_active {
-            upd_release.execute((tk, desired.0, rev))?;
+        if is_active && upd_release.execute((tk, desired.0, rev))? > 0 {
+            changed |= InvalidationSet::STATS;
         }
         let prev = existing.get(&tk).copied();
         if prev.is_none() && desired == (0, None, None) {
@@ -529,9 +533,10 @@ fn apply_album_rows(
         }
         if prev != Some(desired) {
             upsert.execute((listener, tk, desired.0, desired.1, desired.2, rev))?;
+            changed |= InvalidationSet::STATS;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -644,13 +649,15 @@ mod tests {
             [],
         )
         .unwrap();
-        sync_all(&conn, 3).unwrap();
+        // The recording keeps its plays; the track shown loses them.
+        assert_eq!(sync_all(&conn, 3).unwrap(), InvalidationSet::STATS);
         let after: (i64, i64) = conn
             .query_row("SELECT plays, rev FROM track WHERE id = 31", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
         assert_eq!(after, (0, 3));
+        assert_eq!(sync_all(&conn, 4).unwrap(), InvalidationSet::NONE);
     }
 
     #[test]

@@ -369,6 +369,37 @@ fn an_old_derived_zone_is_rebuilt_from_the_original_observation() {
 }
 
 #[test]
+fn rebuild_that_mends_a_rating_tells_ratings() {
+    use ritornel_contract::LibraryChange::{Ratings, Stats};
+
+    let at = library();
+    at.send(&at.listen(1, 0, T0, 180_000), PlayRule::CURRENT);
+    let stray = WriteRequest {
+        method: "test.stray_rating",
+        command: None,
+        client: None,
+    }
+    .scoped(WriteScope::NonCatalog, InvalidationSet::RATINGS);
+    let strayed = at
+        .library
+        .write(stray, |write| {
+            let rows = write
+                .connection()
+                .execute("UPDATE listener_recording_state SET rating = 60", [])?;
+            Ok(rows.to_string())
+        })
+        .unwrap();
+    assert_eq!(strayed.result_json, "1");
+    let told = crate::testing::told(&at.library);
+    at.rebuild(PlayRule::CURRENT, false);
+    let told = told.since();
+    assert_eq!(
+        told.last(),
+        Some(&("history.rebuild", vec![Stats, Ratings]))
+    );
+}
+
+#[test]
 fn after_the_rule_is_bumped_a_rebuild_equals_ingest_under_the_new_rule() {
     // A stricter rule, for the test: three quarters of the track.
     let v2 = PlayRule {

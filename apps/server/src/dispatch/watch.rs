@@ -18,7 +18,7 @@ use crate::watch::{Folder, Rescan, Signal, Watching};
 
 /// The internal write method of a picture folder imported again on its
 /// own.
-pub(crate) const REFRESH_PICTURES: &str = "artists.refreshPictures";
+const REFRESH_PICTURES: &str = "artists.refreshPictures";
 
 /// The write method `images.import` records, under its earlier name, which
 /// is how the last import of a picture folder is found.

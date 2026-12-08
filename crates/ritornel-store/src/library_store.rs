@@ -408,6 +408,7 @@ pub struct HistoryProjection<'a> {
     connection: &'a Connection,
     rev: i64,
     now_ms: i64,
+    touched: Cell<InvalidationSet>,
 }
 
 impl HistoryProjection<'_> {
@@ -425,6 +426,11 @@ impl HistoryProjection<'_> {
     /// The hub wall-clock timestamp for this write transaction.
     pub fn now_ms(&self) -> i64 {
         self.now_ms
+    }
+
+    /// Marks `domains` as touched, beside those the commit declared.
+    pub fn touch(&self, domains: InvalidationSet) {
+        self.touched.set(self.touched.get() | domains);
     }
 }
 
@@ -1208,14 +1214,15 @@ impl LibraryStore {
             }
             let (rev, catalog_revision, projected_catalog_revision) = take_revision(tx.conn, hub)?;
             let now_ms = clock.now_ms();
-            let result_json = {
+            let (result_json, touched) = {
                 let guard = AuthorizerGuard::install(tx.conn, history_projection_authorizer)?;
                 let projection = HistoryProjection {
                     connection: guard.connection,
                     rev,
                     now_ms,
+                    touched: Cell::new(touched),
                 };
-                work(&projection)?
+                (work(&projection)?, projection.touched.get())
             };
             if clear_pending {
                 tx.conn.execute(

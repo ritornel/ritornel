@@ -1525,10 +1525,9 @@ impl crate::History<'_> {
                 command: None,
                 client: None,
             }
-            .scoped(
-                WriteScope::NonCatalog,
-                InvalidationSet::STATS | InvalidationSet::RATINGS,
-            ),
+            // Bindings moved mark what they move: a second matcher past the
+            // same read moves none.
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
             cancel,
             move |write| Ok(serde_json::to_string(&match_in(write, scope)?)?),
         )?;
