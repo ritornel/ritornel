@@ -162,9 +162,10 @@ const MIXED_OPTIONS: [&str; 5] = [
     "DeviceMusicTrackRow",
     "DeviceMusicGroupRow",
 ];
-/// The fields that may be left out and may be `null` too, in TypeScript
-/// `ts(optional = nullable)`, each with why. Anywhere else a field is one or
-/// the other, so that leaving one out never stands for `null`.
+/// The plain `Option<T>` fields that may be left out and may be `null` too,
+/// in TypeScript `ts(optional = nullable)`, each with why. Every other such
+/// field is one or the other, so that leaving one out never stands for
+/// `null`. A three-state `Patch<T>` field is apart from this rule.
 const NULLABLE_INPUT: &[&str] = &[
     // A probe for a handoff's load names no snapshot, by `null` or not at all.
     "LinkHandoffParams::Load.snapshot",
