@@ -635,6 +635,7 @@ async fn audio(
         return response.map(|body| {
             let paced =
                 futures_util::StreamExt::then(body.into_data_stream(), move |chunk| async move {
+                    // sleep: Pace response chunks to hold a satellite audio pull open.
                     tokio::time::sleep(pace).await;
                     chunk
                 });

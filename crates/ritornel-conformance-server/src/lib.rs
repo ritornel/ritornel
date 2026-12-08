@@ -14,7 +14,7 @@
 //! satellite upgrade pass land; until then `scripts/contract_replica.py` gates
 //! additive replica DDL rules in CI.
 
-#![cfg(any(test, feature = "test-hooks"))]
+#![cfg(feature = "test-hooks")]
 
 use std::collections::BTreeSet;
 use std::fmt;

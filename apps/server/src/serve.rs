@@ -96,7 +96,14 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
                 .then(|| Arc::new(crate::SystemMtp) as Arc<dyn crate::MtpHost>),
             ..crate::DevicesRun::default()
         },
-        ..Run::default()
+        scan: Default::default(),
+        playback: Default::default(),
+        lastfm: Default::default(),
+        computer_name: None,
+        #[cfg(any(test, feature = "test-hooks"))]
+        musicbrainz_url: None,
+        #[cfg(any(test, feature = "test-hooks"))]
+        audio_pace: None,
     };
     jobs.playback.output = match args.output.as_deref() {
         Some("default") => Some(Output::Default),

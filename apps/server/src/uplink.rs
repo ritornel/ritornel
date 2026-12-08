@@ -302,6 +302,7 @@ impl Uplink {
         self.runtime.block_on(self.wait_async(wait, work))
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn renamed(&self, name: &str) {
         self.name.send_if_modified(|held| {
             if held == name {

@@ -563,7 +563,7 @@ pub struct Player {
     /// Why saving fails, from the first save that failed until one works:
     /// what the record's sign says. The next save tries again.
     save_failing: Option<String>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "test-support"))]
     fail_at_position_ms: Option<i64>,
     #[cfg(any(test, feature = "test-support"))]
     fail_saves_after_ms: Option<i64>,
@@ -713,7 +713,7 @@ impl Player {
             output_closed: false,
             span: 0,
             save_failing: None,
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(any(test, feature = "test-support"))]
             fail_at_position_ms: None,
             #[cfg(any(test, feature = "test-support"))]
             fail_saves_after_ms: None,
@@ -1236,7 +1236,7 @@ impl Player {
     }
 
     /// Stops with [`Error::FailPoint`] on reaching this playback position.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_crash_at(mut self, position_ms: Option<i64>) -> Self {
         self.fail_at_position_ms = position_ms;
         self
@@ -2258,7 +2258,7 @@ impl Player {
             self.display = self.read_display(library);
             self.changed(&mut events);
         }
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(limit) = self.fail_at_position_ms
             && matches!(self.phase, Phase::Playing(_))
             && self.position() >= limit

@@ -550,6 +550,7 @@ impl Server {
     ///
     /// No call of the contract does this yet; it is exposed so tests can
     /// change a server's status and exercise the `servers` topic.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn rename(&self, name: &str) -> Result<(), Error> {
         self.core.rename(name)
     }

@@ -1308,6 +1308,7 @@ impl Core {
     ///
     /// No call of the contract reaches this yet; it is used by tests to
     /// change a server's status and exercise the `servers` topic.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn rename(&self, name: &str) -> Result<(), Error> {
         // The databases before the name, as a call takes them: the other
         // order could wait on a call while that call waits on this.

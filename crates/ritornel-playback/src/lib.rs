@@ -32,14 +32,12 @@ pub(crate) mod tests;
 mod timekeeping;
 
 pub use arriving::Arriving;
-#[cfg(any(test, feature = "test-hooks"))]
-pub use audio::OutputOpener;
-#[cfg(any(test, feature = "test-support"))]
-pub use audio::StepDriver;
 pub use audio::{
     AudioDiagnostic, AudioRenderer, CallbackGlitches, LocalAudioBackend, Output, Readied,
     VolumeCurve, ready,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use audio::{OutputOpener, StepDriver};
 pub use catalog::{
     Catalog, Copy, TrackDisplay, folder_tracks, ranked_copies, release_tracks, track_art,
 };

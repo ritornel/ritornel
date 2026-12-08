@@ -52,23 +52,23 @@ use crate::renderer::{
 ))]
 pub(super) const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "test-support"))]
 type OpenerFn =
     dyn Fn(Output, VolumeCurve, &OpenScope<'_>) -> Result<AudioRenderer, RenderError> + Send + Sync;
 
 /// Custom audio output opener hook (used by stalled-open integration tests).
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct OutputOpener(Arc<OpenerFn>);
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "test-support"))]
 impl std::fmt::Debug for OutputOpener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("OutputOpener")
     }
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "test-support"))]
 impl OutputOpener {
     /// Wraps a closure that opens an [`AudioRenderer`] and observes `OpenScope`.
     pub fn new(
@@ -1507,7 +1507,7 @@ pub struct LocalAudioBackend {
     report: Report,
     output: Output,
     volume_curve: VolumeCurve,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "test-support"))]
     opener: Option<OutputOpener>,
     cancel: Arc<OpenCancel>,
     opened: Option<AudioRenderer>,
@@ -1527,7 +1527,7 @@ impl LocalAudioBackend {
             output,
             report: Report::default(),
             volume_curve: VolumeCurve::default(),
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(any(test, feature = "test-support"))]
             opener: None,
             cancel: Arc::new(OpenCancel::default()),
             opened: None,
@@ -1539,7 +1539,7 @@ impl LocalAudioBackend {
     }
 
     /// Installs a custom output opener (for stalled-open isolation tests).
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_opener(mut self, opener: Option<OutputOpener>) -> Self {
         self.opener = opener;
         self
@@ -1600,7 +1600,7 @@ impl LocalAudioBackend {
     }
 
     fn open_output(&self, scope: &OpenScope<'_>) -> Result<AudioRenderer, RenderError> {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(opener) = &self.opener {
             return (opener.0)(self.output, self.volume_curve, scope);
         }
