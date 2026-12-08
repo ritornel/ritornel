@@ -66,8 +66,8 @@ pub fn pending_migrations(path: &Path, database: Database) -> Result<Option<Pend
 /// Nothing on disk is made or changed, beside the database or beside the
 /// file a link names. A database with no write-ahead log to replay is read
 /// as immutable; one with a log, or with a path SQLite cannot be given as
-/// text, is read from a copy in a scratch folder that has the permissions
-/// of the folder the database is in.
+/// text, is read from a copy in a scratch folder only the OS user can
+/// enter (`0700` on Unix).
 pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
     let file = match path.canonicalize() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -111,11 +111,10 @@ pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
                 .and_then(read)
         }
         _ => {
-            // The copies are no easier to reach than the folder they came
-            // from: a data directory is `0700` on Unix.
+            // Only the OS user can enter the folder the copies are in.
             let mut builder = tempfile::Builder::new();
-            if let Some(folder) = path.parent() {
-                builder.permissions(std::fs::metadata(folder).map_err(Error::Io)?.permissions());
+            if let Some(private) = ritornel_store::platform::private_folder() {
+                builder.permissions(private);
             }
             let scratch = builder
                 .prefix("ritornel-ledger-")

@@ -19,7 +19,7 @@ pub mod library_store;
 pub mod link_store;
 pub mod migrate;
 pub mod ops;
-mod platform;
+pub mod platform;
 pub mod ratings;
 pub mod replica;
 mod secret;
