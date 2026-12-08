@@ -8,7 +8,7 @@
 //! either, and it is one file with no write-ahead log beside it, so it can
 //! be carried anywhere and opened as it is.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -56,6 +56,41 @@ pub fn pending_migrations(path: &Path, database: Database) -> Result<Option<Pend
         return Ok(None);
     };
     pending_in(&connection, database.migrations())
+}
+
+/// Refuses the database at `path` when its migration ledger is not one
+/// this program can open, such as one from another release, as opening it
+/// would. A file that is missing or empty is accepted, and one that cannot
+/// be read is left for opening it to report.
+///
+/// The file is only read. Reading a database in WAL mode makes the `-wal`
+/// and `-shm` files beside it, and those this call made are removed again.
+pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
+    let made: Vec<PathBuf> = ["-wal", "-shm"]
+        .map(|suffix| {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            PathBuf::from(file)
+        })
+        .into_iter()
+        .filter(|file| file.symlink_metadata().is_err())
+        .collect();
+    let checked = open_existing(path).and_then(|connection| match connection {
+        Some(connection) => migrate::check_compatible(&connection, database.migrations()).map(drop),
+        None => Ok(()),
+    });
+    for file in made {
+        let _ = std::fs::remove_file(file);
+    }
+    match checked {
+        Err(
+            refused @ (Error::NewerSchema { .. }
+            | Error::ChangedMigration { .. }
+            | Error::MigrationGap { .. }
+            | Error::ForeignDatabase),
+        ) => Err(refused),
+        _ => Ok(()),
+    }
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, Error> {

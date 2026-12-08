@@ -627,4 +627,89 @@ mod tests {
             "ritornel-server: no data directory: give --data-dir or set RITORNEL_DATA_DIR\n"
         );
     }
+
+    /// Every path under `root`, with each file's SHA-256 and each entry's
+    /// mode (on Windows, whether it is read-only).
+    fn snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<String>, u32)> {
+        let mut found = Vec::new();
+        let mut folders = vec![root.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                #[cfg(unix)]
+                let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+                #[cfg(not(unix))]
+                let mode = u32::from(meta.permissions().readonly());
+                let digest = if meta.is_dir() {
+                    folders.push(path.clone());
+                    None
+                } else {
+                    Some(ritornel_engine::backup::sha256_file(&path).unwrap())
+                };
+                found.push((path, digest, mode));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn serve_refuses_an_unknown_ledger_before_changing_the_data_directory() {
+        let scratch = crate::testing::Scratch::new();
+        let (data, backups) = (scratch.path().join("data"), scratch.path().join("backups"));
+        for folder in [data.join("backups/old"), data.join("logs"), backups.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        // A ledger with migrations this build never shipped, as another
+        // release writes.
+        let db = rusqlite::Connection::open(data.join("server.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+               checksum BLOB NOT NULL, applied_at_ms INTEGER NOT NULL);
+             INSERT INTO schema_migration VALUES
+               (1, 'first', zeroblob(32), 1), (2, 'second', zeroblob(32), 2),
+               (40, 'later', zeroblob(32), 3);",
+        )
+        .unwrap();
+        drop(db);
+        for (name, text) in [
+            ("server.json", "left behind"),
+            ("preparing.json", "left behind"),
+            ("config.toml", "name = \"Den\"\n"),
+            ("backups/old/server.db", "an old copy"),
+            ("logs/2026-01-01.jsonl", "{}\n"),
+        ] {
+            std::fs::write(data.join(name), text).unwrap();
+        }
+        std::fs::write(backups.join("kept"), "an old backup").unwrap();
+        let lock = data.join(ritornel_contract::local::SERVER_LOCK);
+        let before = snapshot(scratch.path());
+
+        let (code, out, err) = program(
+            &[
+                "serve",
+                "--data-dir",
+                data.to_str().unwrap(),
+                "--backup-dir",
+                backups.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1:0",
+                "--output",
+                "null",
+            ],
+            &[],
+        );
+        assert_eq!((code, out.as_str()), (EXIT_FAILED, ""), "{err}");
+        assert!(
+            err.contains("server.db: the database is at schema version 40"),
+            "{err}"
+        );
+        let after: Vec<_> = snapshot(scratch.path())
+            .into_iter()
+            .filter(|(path, ..)| *path != lock)
+            .collect();
+        assert_eq!(after, before);
+    }
 }

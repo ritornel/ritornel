@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ritornel_contract::local;
+use ritornel_engine::backup::{Database, check_schema};
 use ritornel_engine::{OsEntropy, ScrobblingPlace, ServerStore, SystemClock};
 
 use crate::error::io_error;
@@ -224,9 +225,15 @@ pub struct HeldDir {
 
 impl HeldDir {
     /// Makes sure the directory exists and takes its lock. It fails with
-    /// [`Error::InUse`] if another server has it.
+    /// [`Error::InUse`] if another server has it, and refuses a database
+    /// whose migration ledger this program does not know, such as one from
+    /// another release, leaving the directory as it was but for the lock
+    /// file.
     pub fn take(root: PathBuf) -> Result<Self, Error> {
-        Self::take_if(root, |_| Ok(()))
+        Self::take_if(root, |dir| {
+            check_schema(&dir.server_db(), Database::Server).map_err(Error::Store)?;
+            check_schema(&dir.library_db(), Database::Library).map_err(Error::Library)
+        })
     }
 
     /// As [`HeldDir::take`], but runs `check` once the lock is held and

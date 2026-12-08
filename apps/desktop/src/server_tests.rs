@@ -454,6 +454,73 @@ fn link_recovers_when_real_server_restarts(cx: &mut gpui::TestAppContext) {
     owner.stop();
 }
 
+/// A launch that failed is not tried again until "Look again", while the
+/// link keeps finding: a server started apart from it is still found. The
+/// server that fails is a shell script that counts its starts.
+#[cfg(unix)]
+#[gpui::test]
+fn failed_launch_waits_for_look_again_while_finding_continues(cx: &mut gpui::TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+
+    cx.executor().allow_parking();
+    let owner = must(RealServerRig::new(), "real server rig setup");
+    let (script, starts) = (owner.root.join("failing-server"), owner.root.join("starts"));
+    let text =
+        "#!/bin/sh\necho start >> \"$STARTS\"\necho 'ritornel-server: no luck' >&2\nexit 1\n";
+    must(std::fs::write(&script, text), "write the failing server");
+    let runnable = std::fs::Permissions::from_mode(0o755);
+    must(
+        std::fs::set_permissions(&script, runnable),
+        "make it runnable",
+    );
+    let mut failing = Program::new(&script);
+    failing.env = vec![("STARTS".into(), starts.clone().into_os_string())];
+    let launcher = Arc::new(Launcher::new(owner.data_dir(), Some(failing)));
+    let started = || std::fs::read_to_string(&starts).map_or(0, |text| text.lines().count());
+
+    let away = Rc::new(Cell::new(0usize));
+    let away_flag = Rc::clone(&away);
+    let link = cx.update(|cx| crate::link::with_launcher(launcher, cx));
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&link, move |_, event, _| {
+            if matches!(event, LinkEvent::Away) {
+                away_flag.set(away_flag.get() + 1);
+            }
+        })
+    });
+    let looks_after = |cx: &mut gpui::TestAppContext, seen: usize| {
+        wait_until(cx, "the link looked again after a failed launch", |cx| {
+            cx.executor().advance_clock(Duration::from_secs(2));
+            away.get() >= seen + 4
+        });
+    };
+
+    looks_after(cx, 0);
+    assert_eq!(started(), 1);
+    let says_why = |link: &Link| {
+        matches!(&link.state, State::Away { why: Why::Failed, message: Some(said), .. }
+            if said.contains("no luck"))
+    };
+    assert!(link.read_with(cx, |link, _| says_why(link)));
+
+    let seen = away.get();
+    link.update(cx, |link, cx| link.look_again(cx));
+    looks_after(cx, seen);
+    assert_eq!(started(), 2);
+    assert!(link.read_with(cx, |link, _| says_why(link)));
+
+    must(
+        rt().block_on(owner.launcher.find_or_start()),
+        "start a server apart",
+    );
+    wait_until(cx, "the link found the server started apart", |cx| {
+        cx.executor().advance_clock(Duration::from_secs(2));
+        link.read_with(cx, |link, _| link.net().is_some())
+    });
+    assert_eq!(started(), 2);
+    owner.stop();
+}
+
 #[gpui::test]
 fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppContext) {
     cx.executor().allow_parking();

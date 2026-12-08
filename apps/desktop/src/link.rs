@@ -9,10 +9,12 @@
 //! Elsewhere the launcher holds it, and it
 //! stops when the app ends. While there is no server it keeps looking, a
 //! little less often each time up to every two seconds, and explains why;
-//! "Look again" looks at once. A session that ends is "lost", and looked
-//! for again. Until there is a session it also watches for what a server
-//! that holds the directory says it is preparing (`preparing.json`), such
-//! as updating the library after an upgrade, so that the window can say so.
+//! "Look again" looks at once. A server that fails to start is not started
+//! again until "Look again": until then the app only finds one, such as one
+//! started by hand. A session that ends is "lost", and looked for again.
+//! Until there is a session it also watches for what a server that holds
+//! the directory says it is preparing (`preparing.json`), such as updating
+//! the library after an upgrade, so that the window can say so.
 
 use std::path::Path;
 use std::process::Child;
@@ -368,12 +370,19 @@ impl Link {
         self.attempt = Some(cx.spawn(async move |link, cx| {
             let mut tries = 0usize;
             let mut last_failure = None;
+            // After a start fails, this look only finds: a server that
+            // fails once would fail again every two seconds.
+            let mut launch = true;
             loop {
                 let (launched, apart) = (Arc::clone(&launcher), apart.clone());
                 let pending = Arc::clone(&pending);
                 let found = rt()
                     .spawn(async move {
-                        let server = find_or_start(&launched, apart.as_deref(), &pending).await?;
+                        let server = if launch {
+                            find_or_start(&launched, apart.as_deref(), &pending).await?
+                        } else {
+                            local::find(launched.data_dir()).await?
+                        };
                         let (net, events) = Net::open(&server).await?;
                         let pid = server.pid();
                         let stops_on_quit =
@@ -393,16 +402,21 @@ impl Link {
                 };
                 logs::connection_failure(&failed, &mut last_failure);
                 let data_dir = launcher.data_dir().display().to_string();
+                let why = Why::of(&failed);
+                // Why the start failed stays said while no server is found.
+                let said = !launch && why == Why::NotRunning;
+                launch &= !matches!(failed, Error::Start(_));
                 let away = link.update(cx, |link, cx| {
                     link.looking = false;
-                    let why = Why::of(&failed);
-                    link.state = State::Away {
-                        why,
-                        // Show the error detail only when it is none of the
-                        // known reasons; otherwise show where we looked.
-                        message: (why == Why::Failed).then(|| failed.to_string()),
-                        data_dir: Some(data_dir),
-                    };
+                    if !said {
+                        link.state = State::Away {
+                            why,
+                            // Show the error detail only when it is none of the
+                            // known reasons; otherwise show where we looked.
+                            message: (why == Why::Failed).then(|| failed.to_string()),
+                            data_dir: Some(data_dir),
+                        };
+                    }
                     cx.emit(LinkEvent::Away);
                     cx.notify();
                 });
