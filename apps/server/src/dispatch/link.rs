@@ -10,13 +10,12 @@ use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{LinkManage, LinkObservation, LinkRenew, Method};
 use ritornel_contract::{
-    CONTRACT_VERSION, ContractRange, ErrorCode, ErrorReason, HubCopy, HubOnly, HubStatus, Id,
-    InviteLink, LinkCopies, LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams,
-    LinkManageParams, LinkManaged, LinkObservationParams, LinkObserved, LinkPingParams, LinkPinged,
-    LinkRenewParams, LinkRenewed, LinkRequest, LinkStatus, LinkTracks, LinkTracksParams,
-    MAX_CLIENT_TEXT, MIN_CONTRACT_VERSION, MethodInfo, ObservationTaken, Receipt, ReceiptStatus,
-    RpcError, SatelliteStatus, SecretString, SecretUrl, ServerRole, hex, link_renew_proof,
-    link_request_proof,
+    ErrorCode, ErrorReason, HubCopy, HubOnly, HubStatus, Id, InviteLink, LinkCopies,
+    LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams, LinkManageParams, LinkManaged,
+    LinkObservationParams, LinkObserved, LinkPingParams, LinkPinged, LinkRenewParams, LinkRenewed,
+    LinkRequest, LinkStatus, LinkTracks, LinkTracksParams, MAX_CLIENT_TEXT, MethodInfo,
+    ObservationTaken, Receipt, ReceiptStatus, RpcError, SatelliteStatus, SecretString, SecretUrl,
+    ServerRole, hex, link_renew_proof, link_request_proof,
 };
 use ritornel_engine::{
     Clock, Command, Fingerprint, HubLink, Ingested, LISTEN_RECORD_VERSION, ListenRecord,
@@ -462,30 +461,12 @@ impl Core {
         self.invites.redeem(secret).is_some()
     }
 
-    /// The hub's side of `POST /v1/link`: checks the satellite's contract
-    /// compatibility and proof before redeeming the invite, registers it in the
+    /// The hub's side of a compatible `POST /v1/link`: checks the satellite's
+    /// proof before redeeming the invite, registers it in the
     /// library, and issues its link session. It writes both databases, so it
     /// runs where waiting is allowed.
     pub(crate) fn grant_link(&self, asked: &LinkRequest) -> Result<LinkGranted, Refusal> {
         let refused = |status: u16, why: &str| (status, format!("{why}\n"));
-        let peer_range = ContractRange::new(asked.contract_version, asked.min_contract_version);
-        if !peer_range.is_valid() {
-            return Err(refused(
-                400,
-                "the satellite advertised an invalid contract version range",
-            ));
-        }
-        if !ContractRange::CURRENT.overlaps(peer_range) {
-            return Err(refused(
-                409,
-                &link::versions_incompatible(
-                    CONTRACT_VERSION,
-                    MIN_CONTRACT_VERSION,
-                    asked.contract_version,
-                    asked.min_contract_version,
-                ),
-            ));
-        }
         let secret = hex::decode(asked.secret.expose()).unwrap_or_default();
         // The satellite proves it holds the key it names, for this hub, its
         // contract range, and this invite, before the invite is spent.

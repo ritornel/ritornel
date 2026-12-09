@@ -239,8 +239,8 @@ pub(crate) fn check_tagged<E: serde::de::Error>(
     if !val.is_object() {
         return Err(E::custom("expected an object"));
     }
-    // Only a tag named as a string: serde would read a number as a
-    // variant's index, which the fields below would then not be checked by.
+    // Params also deserialize directly, without RPC dispatch. Require a string here
+    // so those readers still check the fields of the selected variant.
     let name = match val.get(tag) {
         None => return Err(E::missing_field(tag)),
         Some(serde_json::Value::String(name)) => name,

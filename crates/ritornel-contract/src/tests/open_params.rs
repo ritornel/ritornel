@@ -1,14 +1,7 @@
-//! Every call's params refuse a word of an open enum the server does not
-//! know, wherever the enum sits in them.
-//!
-//! An `in_params` open enum is open where a server writes it and closed in
-//! `toServer`. Which ones those are, and which params take them, is read
-//! from the committed `contract/contract.json`, not from a list kept here:
-//! a new open enum in params, or new params that take one, is held to the
-//! rule when it lands. For each place an enum can sit in a call's params,
-//! the test builds the least params that hold it there, and reads them as
-//! the server does, through the method's params type: with a word the
-//! server knows they are read, and with one it does not they are refused.
+//! Schema-driven checks of the Rust request readers. One probe follows every
+//! open enum to the places where a request must refuse an unknown word.
+//! The object probes populate optional fields, array items and tagged arms
+//! from the committed receiving schema, then exercise shape and field checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -83,6 +76,7 @@ fn committed() -> Value {
 
 struct Schema<'a> {
     defs: &'a Map<String, Value>,
+    all_fields: bool,
     /// The open enums params take: open where a server writes them, and
     /// defined in `toServer` too.
     open: BTreeSet<&'a str>,
@@ -99,7 +93,11 @@ impl<'a> Schema<'a> {
             })
             .map(|(name, _)| name.as_str())
             .collect();
-        Self { defs, open }
+        Self {
+            defs,
+            open,
+            all_fields: false,
+        }
     }
 
     fn named(&self, reference: &str) -> (&'a str, &'a Value) {
@@ -195,14 +193,17 @@ impl<'a> Schema<'a> {
             Value::Array(types) => types.iter().filter_map(Value::as_str).collect(),
             kind => kind.as_str().into_iter().collect(),
         };
-        if path.is_empty() && types.contains(&"null") {
+        if !self.all_fields && path.is_empty() && types.contains(&"null") {
             return Value::Null;
         }
         match types.iter().find(|kind| **kind != "null").copied() {
             Some("object") => self.members(schema, path, word),
             Some("array") => {
                 let items = &schema["items"];
-                let least = schema["minItems"].as_u64().unwrap_or(0);
+                let least = schema["minItems"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .max(if self.all_fields { 2 } else { 0 });
                 let mut array: Vec<_> = (0..least).map(|_| self.value(items, &[], word)).collect();
                 if let [Step::Item, rest @ ..] = path {
                     array.push(self.value(items, rest, word));
@@ -211,12 +212,26 @@ impl<'a> Schema<'a> {
             }
             Some("string") => match schema["x-ritornel-id-prefix"].as_str() {
                 Some(prefix) => json!(format!("{prefix}_0123456789abcdef0123456789abcdef")),
-                None if schema.get("pattern").is_none() => json!("x"),
+                None if schema.get("pattern").is_none() => json!("2000-01-01"),
+                None if schema["pattern"]
+                    == "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" =>
+                {
+                    json!("00000000-0000-0000-0000-000000000000")
+                }
                 None => panic!("no value is made for a string of a pattern: {schema}"),
             },
             Some("integer") => schema.get("minimum").cloned().unwrap_or(json!(0)),
+            None if types == ["null"] => Value::Null,
             Some("number") => json!(0),
             Some("boolean") => json!(false),
+            None if schema
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| key == "description") =>
+            {
+                json!([{"type": 0, "extra": []}])
+            }
             _ => panic!("no value is made for {schema}"),
         }
     }
@@ -232,6 +247,13 @@ impl<'a> Schema<'a> {
                 (name.to_owned(), self.value(member, &[], word))
             })
             .collect();
+        if self.all_fields {
+            for (name, member) in properties.into_iter().flatten() {
+                members
+                    .entry(name)
+                    .or_insert_with(|| self.value(member, &[], word));
+            }
+        }
         match path {
             [Step::Member(name), rest @ ..] => {
                 let member = &properties.unwrap()[name];
@@ -334,4 +356,170 @@ fn every_open_word_in_params_is_refused_when_unknown() {
         !types.is_empty() && tried >= types.len(),
         "{tried} in {types:?}"
     );
+}
+
+/// Visit every object in its enclosing request, varying one union arm at a time.
+/// At a recursive reference, check the populated leaf once and stop descending.
+fn visit_objects(
+    schema: &Schema<'_>,
+    node: &Value,
+    root: &Value,
+    pointer: &str,
+    refs: &mut Vec<String>,
+    visit: &mut impl FnMut(&Value, &str, &Value),
+) {
+    if let Some(reference) = node["$ref"].as_str() {
+        let (_, def) = schema.named(reference);
+        if refs.iter().any(|r| r == reference) {
+            // Re-enter the recursive type through its finite sample's selected branch.
+            let leaf = def["oneOf"].as_array().unwrap().first().unwrap();
+            visit(root, pointer, leaf);
+            return;
+        }
+        refs.push(reference.to_owned());
+        visit_objects(schema, def, root, pointer, refs, visit);
+        refs.pop();
+    }
+    if let Some(branches) = node["oneOf"].as_array().or(node["anyOf"].as_array()) {
+        for branch in branches {
+            let mut sample = root.clone();
+            *sample.pointer_mut(pointer).unwrap() = schema.value(branch, &[], &known);
+            if branch["type"] != "object" && branch.get("$ref").is_none() {
+                visit(&sample, pointer, branch);
+            }
+            visit_objects(schema, branch, &sample, pointer, refs, visit);
+        }
+    }
+    if node["type"] == "object" {
+        visit(root, pointer, node);
+        for (name, member) in node["properties"].as_object().into_iter().flatten() {
+            let child = format!("{pointer}/{name}");
+            visit_objects(schema, member, root, &child, refs, visit);
+        }
+    }
+    if let Some(item) = node.get("items") {
+        // Leave the first item valid to catch a reader that only checks that item.
+        visit_objects(schema, item, root, &format!("{pointer}/1"), refs, visit);
+    }
+}
+
+fn for_each_request(mut visit: impl FnMut(&str, &Value, &str, &Value, Read)) {
+    let doc = committed();
+    let mut schema = Schema::new(&doc);
+    schema.all_fields = true;
+    let mut readers = Readers::default();
+    visit_methods(&mut readers);
+    let mut walk = |method: &str, params: &Value, read: Read| {
+        let sample = schema.value(params, &[], &known);
+        visit_objects(
+            &schema,
+            params,
+            &sample,
+            "",
+            &mut vec![],
+            &mut |root, path, node| {
+                visit(method, root, path, node, read);
+            },
+        );
+    };
+    for (method, row) in doc["methods"].as_object().unwrap() {
+        walk(method, &row["params"], readers.0[method.as_str()]);
+    }
+    walk(
+        "POST /v1/link",
+        &json!({"$ref": "#/$defs/toServer/$defs/LinkRequest"}),
+        |p| {
+            serde_json::from_value::<crate::LinkRequest>(p)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        },
+    );
+}
+
+fn check_shape(method: &str, root: &Value) -> Result<(), String> {
+    if method == "POST /v1/link" {
+        return crate::request_shape::check_link_shape(root);
+    }
+    crate::request_shape::params(method, root)
+}
+
+#[test]
+fn populated_request_objects_agree_with_both_readers() {
+    for_each_request(|method, root, path, _, read| {
+        check_shape(method, root)
+            .and_then(|()| read(root.clone()))
+            .unwrap_or_else(|why| panic!("{method} at {path}: {why}\n{root}"));
+    });
+}
+
+#[test]
+fn closed_fields_object_shapes_and_discriminators_are_checked_at_depth() {
+    for_each_request(|method, root, path, node, read| {
+        if node["type"] != "object" {
+            return;
+        }
+        if node["additionalProperties"] == false {
+            let mut sample = root.clone();
+            sample.pointer_mut(path).unwrap()[UNKNOWN] = json!(true);
+            assert!(check_shape(method, &sample).is_ok(), "{method} {path}");
+            let why = read(sample).expect_err("typed reader accepted an extra field");
+            assert!(why.contains(UNKNOWN), "{method} {path}: {why}");
+        }
+        let mut sample = root.clone();
+        let value = sample.pointer_mut(path).unwrap();
+        *value = Value::Array(value.as_object().unwrap().values().cloned().collect());
+        let why =
+            check_shape(method, &sample).expect_err("shape reader accepted a positional array");
+        let location = path.replace("/1", "[1]").replace('/', ".");
+        assert!(
+            why.ends_with(&format!("{location}: expected an object")),
+            "{method}: {why}"
+        );
+        for (tag, member) in node["properties"].as_object().into_iter().flatten() {
+            if !member["const"].is_string() {
+                continue;
+            }
+            for index in [0, 1] {
+                let mut sample = root.clone();
+                sample.pointer_mut(path).unwrap()[tag] = json!(index);
+                let why =
+                    check_shape(method, &sample).expect_err("shape reader accepted a numeric tag");
+                assert!(
+                    why.ends_with(&format!("{location}.{tag}: expected a string")),
+                    "{method}: {why}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn a_positional_link_request_keeps_its_version_error_before_its_shape_error() {
+    use crate::ContractRange;
+    use crate::request_shape::{LinkBodyError, link_body};
+    let body = |version, min| {
+        serde_json::to_vec(&json!([
+            "secret",
+            "server_0123456789abcdef0123456789abcdef",
+            "Satellite",
+            "key",
+            "proof",
+            version,
+            min
+        ]))
+        .unwrap()
+    };
+    let own = ContractRange::new(20, 18);
+    assert!(matches!(
+        link_body(&body(17, 17), own),
+        Err(LinkBodyError::Incompatible(peer)) if peer == ContractRange::new(17, 17)
+    ));
+    assert!(matches!(
+        link_body(&body(17, 18), own),
+        Err(LinkBodyError::Invalid(why)) if why.contains("invalid contract version range")
+    ));
+    assert!(matches!(
+        link_body(&body(19, 18), own),
+        Err(LinkBodyError::Invalid(why)) if why == "body: expected an object"
+    ));
 }
