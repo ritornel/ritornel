@@ -2809,18 +2809,21 @@ fn read_params<M: Method>(params: Option<Value>) -> Result<M::Params, RpcError> 
             ));
         }
     };
+    let invalid = |why: String| {
+        RpcError::new(
+            ErrorCode::Invalid,
+            format!("the params of {} are wrong: {why}", M::NAME),
+        )
+    };
+    ritornel_contract::request_shape::params(M::NAME, &params).map_err(&invalid)?;
     serde_json::from_value(params).map_err(|error| {
-        // A staged stream's values are a listener's history, and serde's
-        // message can quote one: that call is told only that one is wrong.
+        // Shape errors contain only schema paths. Serde can quote a staged history value.
         let why = if M::NAME == ImportsStage::NAME {
             "a field is unknown or holds a value of another kind".to_owned()
         } else {
             error.to_string()
         };
-        RpcError::new(
-            ErrorCode::Invalid,
-            format!("the params of {} are wrong: {why}", M::NAME),
-        )
+        invalid(why)
     })
 }
 

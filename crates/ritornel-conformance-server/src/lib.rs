@@ -619,28 +619,14 @@ async fn handle_link(
             .into_response();
     }
     let own = core.config.contract_range;
-    let Ok(asked) = serde_json::from_slice::<LinkRequest>(&body) else {
-        // As a hub does: a satellite of another contract version may send
-        // what this one cannot read, and is told which side to update first.
-        let raw = serde_json::from_slice::<Value>(&body).ok();
-        if let Some(peer_range) = raw.as_ref().and_then(ContractRange::advertised)
-            && !own.overlaps(peer_range)
-        {
-            return incompatible(own, peer_range);
+    use ritornel_contract::request_shape::{LinkBodyError, link_body};
+    let asked = match link_body(&body, own) {
+        Ok(asked) => asked,
+        Err(LinkBodyError::Incompatible(peer)) => return incompatible(own, peer),
+        Err(LinkBodyError::Invalid(why)) => {
+            return (StatusCode::BAD_REQUEST, format!("{why}\n")).into_response();
         }
-        return (StatusCode::BAD_REQUEST, "that is not a request to link\n").into_response();
     };
-    let peer_range = ContractRange::new(asked.contract_version, asked.min_contract_version);
-    if !peer_range.is_valid() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "the satellite advertised an invalid contract version range\n",
-        )
-            .into_response();
-    }
-    if !own.overlaps(peer_range) {
-        return incompatible(own, peer_range);
-    }
     let secret = hex::decode(asked.secret.expose()).unwrap_or_default();
     let proved = hex::decode_array::<32>(&asked.public_key)
         .zip(hex::decode_array::<64>(&asked.proof))
@@ -819,6 +805,10 @@ async fn dispatch_rpc(
             .with_reason(ErrorReason::HelloRequired));
     }
     let raw = params.unwrap_or_else(|| json!({}));
+    let check_shape = || {
+        ritornel_contract::request_shape::params(method, &raw)
+            .map_err(|err| bad_params(method, err))
+    };
     match method {
         "server.hello" => {
             let own = core.config.contract_range;
@@ -826,6 +816,7 @@ async fn dispatch_rpc(
                 core.state.lock().await.stats.rejected_hellos += 1;
                 return Err(incompatible_error(own));
             }
+            check_shape()?;
             let parsed: HelloParams =
                 serde_json::from_value(raw).map_err(|err| bad_params(method, err))?;
             let peer_range =
@@ -841,6 +832,7 @@ async fn dispatch_rpc(
             Ok(core.descriptor_value(&state, is_link))
         }
         "events.subscribe" | "events.unsubscribe" => {
+            check_shape()?;
             let parsed: TopicsParams =
                 serde_json::from_value(raw).map_err(|err| bad_params(method, err))?;
             let is_sub = method == "events.subscribe";
@@ -869,6 +861,7 @@ async fn dispatch_rpc(
         "library.stats" => Ok(core.library_stats_value()),
         "link.confirm" | "link.event" => Ok(json!({})),
         "link.ping" => {
+            check_shape()?;
             let _: LinkPingParams =
                 serde_json::from_value(raw).map_err(|err| bad_params(method, err))?;
             serde_json::to_value(LinkPinged { kept_awake: false })

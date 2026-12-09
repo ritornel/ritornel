@@ -33,6 +33,9 @@ mod source_audit;
 #[path = "tests/wire_rules.rs"]
 mod wire_rules;
 
+#[path = "tests/generate_shapes.rs"]
+mod generate_shapes;
+
 #[path = "tests/open_params.rs"]
 mod open_params;
 
@@ -386,7 +389,12 @@ pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> V
 
 #[test]
 fn the_committed_json_schema_is_what_the_contract_generates() {
-    let doc = serde_json::to_string_pretty(&document(false)).unwrap();
+    let document = document(false);
+    committed_is(
+        "crates/ritornel-contract/src/request_shape_table.rs",
+        &generate_shapes::generate(&document),
+    );
+    let doc = serde_json::to_string_pretty(&document).unwrap();
     committed_is(FILE, &format!("{doc}\n"));
 }
 

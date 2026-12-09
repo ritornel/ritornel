@@ -722,12 +722,10 @@ async fn join(State(core): State<Arc<Core>>, transport: Transport, request: Requ
         // older release shows this rather than calling the invite spent.
         return (StatusCode::CONFLICT, why).into_response();
     }
-    let Ok(asked) = serde_json::from_slice::<ritornel_contract::LinkRequest>(&body) else {
-        // A satellite of another contract version may send what this hub
-        // cannot read, and is told which side to update before anything else.
-        if let Some(satellite) = crate::link::advertised_range(&body)
-            && !ContractRange::CURRENT.overlaps(satellite)
-        {
+    use ritornel_contract::request_shape::{LinkBodyError, link_body};
+    let asked = match link_body(&body, ContractRange::CURRENT) {
+        Ok(asked) => asked,
+        Err(LinkBodyError::Incompatible(satellite)) => {
             let why = crate::link::versions_incompatible(
                 CONTRACT_VERSION,
                 MIN_CONTRACT_VERSION,
@@ -736,7 +734,9 @@ async fn join(State(core): State<Arc<Core>>, transport: Transport, request: Requ
             );
             return (StatusCode::CONFLICT, format!("{why}\n")).into_response();
         }
-        return (StatusCode::BAD_REQUEST, "that is not a request to link\n").into_response();
+        Err(LinkBodyError::Invalid(why)) => {
+            return (StatusCode::BAD_REQUEST, format!("{why}\n")).into_response();
+        }
     };
     // It writes both databases.
     let granted = tokio::task::spawn_blocking(move || core.grant_link(&asked)).await;

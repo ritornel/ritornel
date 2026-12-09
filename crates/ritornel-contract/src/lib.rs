@@ -65,6 +65,7 @@ pub use handoff::{
 mod json_schema;
 mod playback;
 mod rating;
+pub mod request_shape;
 mod search;
 mod secret;
 mod server;
