@@ -26,11 +26,11 @@ use ritornel_contract::{
     DeviceChange, DeviceChoice, DeviceCommandParams, DeviceDetail, DeviceFigures,
     DeviceFormatOffer, DeviceGroupBy, DeviceIcon, DeviceKind, DeviceMusicParams, DeviceMusicRow,
     DeviceMusicTrackRow, DeviceOutcome, DevicePageParams, DeviceParams, DevicePlay, DevicePurpose,
-    DeviceResolution, DeviceRow, DeviceSettings, DeviceSetup, DeviceSpace, DeviceSyncParams,
-    DeviceTrackRow, DeviceUnmanagedFile, DevicesEvent, ErrorCode, ErrorReason, Event, Id,
-    JobCancelParams, ListKind, ListParams, NoParams, Patch, Predicate, ResolveDeviceParams,
-    SetDeviceParams, SyncActionKind, SyncActionState, SyncActionsParams, SyncPlan, SyncRule,
-    SyncRuleSpec, SyncRun, SyncRunState, SyncStepName, SyncStepState, Topic,
+    DeviceResolution, DeviceRole, DeviceRow, DeviceSettings, DeviceSetup, DeviceSpace,
+    DeviceSyncParams, DeviceTrackRow, DeviceUnmanagedFile, DevicesEvent, ErrorCode, ErrorReason,
+    Event, Id, JobCancelParams, ListKind, ListParams, NoParams, OpenValue, Patch, Predicate,
+    ResolveDeviceParams, SetDeviceParams, SyncActionKind, SyncActionState, SyncActionsParams,
+    SyncPlan, SyncRule, SyncRuleSpec, SyncRun, SyncRunState, SyncStepName, SyncStepState, Topic,
 };
 
 use super::words;
@@ -75,6 +75,46 @@ impl Reading {
     fn ends(&mut self) -> bool {
         self.under_way = None;
         std::mem::take(&mut self.again)
+    }
+}
+
+/// A rule as it is shown.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ShownRule<'a> {
+    /// One this version reads, as it is set or was just changed to, with
+    /// what it comes to where that is known.
+    Read(SyncRuleSpec, Option<&'a SyncRule>),
+    /// One a newer hub holds that this version cannot read, with what it
+    /// does where this version knows that.
+    Unreadable(Option<DeviceRole>),
+}
+
+impl<'a> ShownRule<'a> {
+    /// A rule as the hub holds it.
+    pub(crate) fn of(rule: &'a OpenValue<SyncRule>) -> Self {
+        match rule {
+            OpenValue::Known(rule) => Self::Read(rule.spec.clone(), Some(rule)),
+            OpenValue::Unrecognized(rule) => {
+                let role = rule.get("role").cloned().map(serde_json::from_value);
+                Self::Unreadable(role.and_then(Result::ok))
+            }
+        }
+    }
+
+    /// What it does, where this version knows that.
+    pub(crate) fn role(&self) -> Option<DeviceRole> {
+        match self {
+            Self::Read(spec, _) => Some(spec.role),
+            Self::Unreadable(role) => *role,
+        }
+    }
+
+    /// The rule as it is set, where this version reads it.
+    pub(crate) fn into_spec(self) -> Option<SyncRuleSpec> {
+        match self {
+            Self::Read(spec, _) => Some(spec),
+            Self::Unreadable(_) => None,
+        }
     }
 }
 
@@ -1017,9 +1057,8 @@ impl Devices {
             .or(open.detail.as_ref().map(|detail| &detail.settings))
     }
 
-    /// Its rules as they are shown, with what each comes to where that is
-    /// known.
-    pub(crate) fn rules(&self) -> Vec<(SyncRuleSpec, Option<&SyncRule>)> {
+    /// Its rules as they are shown, in order.
+    pub(crate) fn rules(&self) -> Vec<ShownRule<'_>> {
         let Some((id, detail)) = self
             .open
             .as_ref()
@@ -1029,20 +1068,39 @@ impl Devices {
         };
         let changed = self.sets.get(&id).and_then(|sets| sets.rules.as_ref());
         let Some(specs) = changed else {
-            return detail
-                .rules
-                .iter()
-                .map(|rule| (rule.spec.clone(), Some(rule)))
-                .collect();
+            return detail.rules.iter().map(ShownRule::of).collect();
         };
         // What a rule came to is not what it comes to once it is changed.
         specs
             .iter()
             .map(|spec| {
-                let read = detail.rules.iter().find(|rule| rule.spec == *spec);
-                (spec.clone(), read)
+                let mut read = detail.rules.iter().filter_map(OpenValue::known);
+                ShownRule::Read(spec.clone(), read.find(|rule| rule.spec == *spec))
             })
             .collect()
+    }
+
+    /// Its rules as they are shown, to change and send back whole, or `None`
+    /// while it holds one this version cannot read: the list is sent whole,
+    /// so it is not changed over one.
+    pub(crate) fn rule_specs(&self) -> Option<Vec<SyncRuleSpec>> {
+        let open = self.open.as_ref()?;
+        let changed = self.sets.get(&open.id).and_then(|sets| sets.rules.clone());
+        changed.or_else(|| open.detail.as_ref()?.rule_specs())
+    }
+
+    /// Whether [`Self::rule_specs`] has the rules to change: it holds none
+    /// this version cannot read.
+    pub(crate) fn rules_readable(&self) -> bool {
+        let Some(open) = &self.open else {
+            return false;
+        };
+        let changed = self
+            .sets
+            .get(&open.id)
+            .is_some_and(|sets| sets.rules.is_some());
+        let read = |detail: &DeviceDetail| detail.rules.iter().all(|rule| rule.known().is_some());
+        changed || open.detail.as_ref().is_some_and(read)
     }
 
     /// A device's name as it is shown.
@@ -1468,13 +1526,17 @@ impl Devices {
                 open.rows.clear_list();
             }
         }
+        let same_spec = |a: &OpenValue<SyncRule>, b: &OpenValue<SyncRule>| match (a, b) {
+            (OpenValue::Known(a), OpenValue::Known(b)) => a.spec == b.spec,
+            (a, b) => a == b,
+        };
         if open.detail.as_ref().is_some_and(|prev| {
             prev.rules.len() != detail.rules.len()
                 || prev
                     .rules
                     .iter()
                     .zip(&detail.rules)
-                    .any(|(a, b)| a.spec != b.spec)
+                    .any(|(a, b)| !same_spec(a, b))
         }) {
             open.formats_epoch = open.formats_epoch.wrapping_add(1);
         }
@@ -2388,7 +2450,9 @@ impl Devices {
         let Some(id) = self.changeable().filter(|_| self.detail().is_some()) else {
             return;
         };
-        let before: Vec<SyncRuleSpec> = self.rules().into_iter().map(|(spec, _)| spec).collect();
+        let Some(before) = self.rule_specs() else {
+            return;
+        };
         let mut rules = before.clone();
         change(&mut rules);
         if rules == before {
@@ -2720,7 +2784,7 @@ impl Devices {
         let id = open.id;
         let unnamed: Vec<SyncRuleSpec> = rules
             .into_iter()
-            .map(|(spec, _)| spec)
+            .filter_map(ShownRule::into_spec)
             .filter(|spec| {
                 names_things(spec)
                     && !open.names.contains_key(&Id::from(spec.sync_rule_id))

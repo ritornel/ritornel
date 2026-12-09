@@ -30,9 +30,9 @@ use ritornel_contract::{
     DeviceLossyTarget, DeviceMusicTrackRow, DeviceNotSent, DeviceProbeNote, DeviceProblem,
     DeviceProblemReason, DevicePurpose, DeviceRole, DeviceRow, DeviceSetup, DeviceTrackRow,
     DeviceUnit, DeviceWhenFull, DevicesEvent, ErrorCode, ErrorReason, Event, Filter, Frame, Id,
-    ListKind, Patch, Predicate, Query, RecordType, Request, Response, RpcError, ServerRole, Sort,
-    SortKey, SyncActionErrorCode, SyncActionKind, SyncActionReason, SyncActionState, SyncRule,
-    SyncRuleSpec, SyncRun, SyncRunError, SyncRunErrorCode, SyncRunState,
+    ListKind, OpenValue, Patch, Predicate, Query, RecordType, Request, Response, RpcError,
+    ServerRole, Sort, SortKey, SyncActionErrorCode, SyncActionKind, SyncActionReason,
+    SyncActionState, SyncRule, SyncRuleSpec, SyncRun, SyncRunError, SyncRunErrorCode, SyncRunState,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -1391,7 +1391,7 @@ fn a_session_that_may_not_choose_a_format_has_none_read(cx: &mut TestAppContext)
 
 fn offer(format: DeviceFormat, fits: bool) -> DeviceFormatOffer {
     DeviceFormatOffer {
-        format,
+        format: format.into(),
         encoder: None,
         estimated_bytes: 40_000_000_000,
         fits,
@@ -1419,24 +1419,25 @@ fn a_format_that_does_not_fit_is_listed_and_cannot_be_chosen_unless_none_does() 
         some,
         [
             (
+                LOSSLESS_CD,
                 "Lossless, up to 16-bit 44.1 kHz · 40 GB, 8 GB too much".to_owned(),
                 false,
                 false
             ),
-            ("MP3 V0 · 40 GB".to_owned(), true, false),
+            (V0, "MP3 V0 · 40 GB".to_owned(), true, false),
         ]
     );
     let none = super::rules::offered(&[offer(LOSSLESS_CD, false), offer(V0, false)], None);
-    assert!(none.iter().all(|(_, enabled, _)| *enabled));
+    assert!(none.iter().all(|(_, _, enabled, _)| *enabled));
 }
 
 #[test]
 fn both_ways_of_sending_lossless_as_it_is_are_told_apart_and_one_of_them_is_checked() {
     let offers = [offer(LOSSLESS_AS_IS, true), offer(LOSSLESS_CD, true)];
     let names = |offers: &[DeviceFormatOffer], now| {
-        super::rules::offered(offers, Some(&now))
+        super::rules::offered(offers, Some(&OpenValue::from(now)))
             .into_iter()
-            .map(|(text, _, checked)| (text, checked))
+            .map(|(_, text, _, checked)| (text, checked))
             .collect::<Vec<_>>()
     };
     for (now, checked) in [
@@ -2058,6 +2059,129 @@ fn spec(n: u8, role: DeviceRole, is: Option<Predicate>) -> SyncRuleSpec {
 }
 
 #[gpui::test]
+fn unreadable_rule_shown_in_place_locks_only_the_rules(cx: &mut TestAppContext) {
+    let object = |value: Value| value.as_object().cloned().unwrap_or_default();
+    let readable = |n, role| -> OpenValue<SyncRule> {
+        let (amount, cut) = (DeviceAmount::default(), DeviceAmount::default());
+        SyncRule {
+            spec: spec(n, role, None),
+            amount,
+            cut,
+        }
+        .into()
+    };
+    // A rule of a role, and a format of a codec, a newer hub adds.
+    let later = object(json!({
+        "syncRuleId": SyncRuleId::from(id(12)), "role": "shuffle", "list": "albums",
+        "query": {}, "unit": "albums", "albums": 1, "tracks": 9, "bytes": 90,
+        "cut": { "albums": 0, "tracks": 0, "bytes": 0 },
+    }));
+    let aac = object(json!({ "type": "encode", "target": { "type": "aac", "bitrateKbps": 256 } }));
+    let mut device = player(1, "Player");
+    device.rules = vec![
+        readable(11, DeviceRole::InOrder),
+        OpenValue::Unrecognized(later),
+        readable(13, DeviceRole::Exclude),
+    ];
+    device.settings.format = OpenValue::Unrecognized(aac.clone());
+    let fake = Fake::with(vec![device]);
+    fake.there().formats = vec![
+        offer(V0, true),
+        DeviceFormatOffer {
+            format: OpenValue::Unrecognized(aac.clone()),
+            ..offer(V0, true)
+        },
+    ];
+    let net = hub(&fake);
+    let mut open = open(fake, net, cx);
+    open.click("tile-Rules");
+
+    // The page loads, and the rule it cannot read is in its place.
+    let roles = open.look(|devices| {
+        let rules = devices.rules();
+        rules
+            .iter()
+            .map(super::model::ShownRule::role)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        roles,
+        [Some(DeviceRole::InOrder), None, Some(DeviceRole::Exclude)]
+    );
+    let down: &'static str = Box::leak(format!("down-{}", SyncRuleId::from(id(11))).into());
+    let (first, unreadable) = (open.place(down), open.place("rule-unreadable"));
+    assert!(
+        first
+            .zip(unreadable)
+            .is_some_and(|(first, then)| first.0 < then.0)
+    );
+    assert!(open.drawn("rules-locked"));
+
+    // The rules are locked: nothing would send them without it.
+    assert_eq!(open.look(Devices::rule_specs), None);
+    assert!(!open.look(Devices::rules_readable));
+    open.click(down);
+    open.act(|devices, cx| devices.set_rules(cx, Vec::clear));
+    open.settle();
+    assert!(open.fake.asked("devices.set").is_empty());
+
+    // Its name still changes.
+    open.act(|devices, cx| devices.rename("Pocket", cx));
+    open.settle();
+    let renamed = open.fake.last("devices.set");
+    assert_eq!(renamed["name"], json!("Pocket"));
+    assert!(renamed.get("rules").is_none());
+
+    // Its format reads as unknown; one it reads replaces it, chosen from a
+    // menu that leaves out the one it cannot.
+    let now = open.look(|devices| Some(devices.settings()?.format.clone()));
+    let shown = now.as_ref().map(super::words::open_format);
+    assert_eq!(shown.as_deref(), Some("Not known to this version"));
+    let offers = open.look(|devices| Some(devices.open.as_ref()?.formats()?.to_vec()));
+    let offers = offers.unwrap_or_default();
+    assert_eq!(offers.len(), 2);
+    let entries = super::rules::format_entries(&open.devices, &offers, now.as_ref());
+    assert_eq!(entries.len(), 1);
+    assert!(
+        choose(&mut open, entries, "MP3 V0 · 40 GB"),
+        "MP3 V0 is offered"
+    );
+    open.settle();
+    let set = open.fake.last("devices.set");
+    assert_eq!((&set["format"], set.get("rules")), (&json!(V0), None));
+}
+
+#[test]
+fn rows_of_each_rule_grouped_under_it() {
+    let mut device = player(1, "Player");
+    let later = |id: Value| json!({ "syncRuleId": id, "role": "shuffle" });
+    let object =
+        |value: Value| OpenValue::Unrecognized(value.as_object().cloned().unwrap_or_default());
+    let readable = SyncRule {
+        spec: spec(11, DeviceRole::InOrder, None),
+        amount: DeviceAmount::default(),
+        cut: DeviceAmount::default(),
+    };
+    device.rules = vec![
+        readable.into(),
+        object(later(json!(SyncRuleId::from(id(12))))),
+        object(later(json!(""))),
+    ];
+    let open = super::model::Open::for_tests(device.clone());
+    let title =
+        |group: &str| super::changes::group_title(&open, &device, DeviceGroupBy::Rule, group, None);
+    // The hub names a rule's group by the rule's ID.
+    assert_eq!(title(&format!("rule:{}", id(11))), "Everything");
+    assert_eq!(
+        title(&format!("rule:{}", id(12))),
+        super::words::UNREADABLE_RULE
+    );
+    // An empty ID names no group, nor does a rule's ID elsewhere in one.
+    assert_eq!(title("rule:none"), "Not in a rule");
+    assert_eq!(title(&format!("album:{}", id(12))), "Not in a rule");
+}
+
+#[gpui::test]
 fn rules_are_edited_whole_and_one_made_elsewhere_goes_back_as_it_came(cx: &mut TestAppContext) {
     let mut device = player(1, "Player");
     // A filter of another version, which this client cannot read.
@@ -2074,10 +2198,13 @@ fn rules_are_edited_whole_and_one_made_elsewhere_goes_back_as_it_came(cx: &mut T
         ),
         spec(13, DeviceRole::Exclude, None),
     ]
-    .map(|spec| SyncRule {
-        spec,
-        amount: DeviceAmount::default(),
-        cut: DeviceAmount::default(),
+    .map(|spec| {
+        SyncRule {
+            spec,
+            amount: DeviceAmount::default(),
+            cut: DeviceAmount::default(),
+        }
+        .into()
     })
     .to_vec();
     let fake = Fake::with(vec![device]);
@@ -2734,17 +2861,20 @@ fn what_is_typed_for_one_device_is_not_taken_for_another(cx: &mut TestAppContext
 fn a_question_that_failed_is_asked_again_with_the_next_read(cx: &mut TestAppContext) {
     let mut device = player(1, "Player");
     ended_as(&mut device, 4, "failed_in_part", 45, 47);
-    device.rules = vec![SyncRule {
-        spec: spec(
-            11,
-            DeviceRole::InOrder,
-            Some(Predicate::Artists {
-                artist_ids: vec![id(20).into()],
-            }),
-        ),
-        amount: DeviceAmount::default(),
-        cut: DeviceAmount::default(),
-    }];
+    device.rules = vec![
+        SyncRule {
+            spec: spec(
+                11,
+                DeviceRole::InOrder,
+                Some(Predicate::Artists {
+                    artist_ids: vec![id(20).into()],
+                }),
+            ),
+            amount: DeviceAmount::default(),
+            cut: DeviceAmount::default(),
+        }
+        .into(),
+    ];
     let fake = Fake::with(vec![device]);
     fake.there().run_rows = vec![failed(2, "no_space")];
     for method in ["devices.actions", "albums.list"] {
@@ -3026,7 +3156,11 @@ fn tiles_of(device: &DeviceDetail, run: Option<SyncRun>) -> Vec<Tile> {
         detail.run = Some(run);
     }
     let detail = open.detail.as_ref().unwrap_or(device);
-    let rules: Vec<SyncRuleSpec> = device.rules.iter().map(|one| one.spec.clone()).collect();
+    let rules: Vec<_> = device
+        .rules
+        .iter()
+        .map(super::model::ShownRule::of)
+        .collect();
     tiles::of(&open, detail, &device.settings, &rules, &clock())
 }
 
@@ -3212,10 +3346,13 @@ fn the_tiles_say_how_each_part_stands_in_a_figure_and_a_few_words() {
         spec(12, DeviceRole::Always, None),
         spec(13, DeviceRole::Exclude, None),
     ]
-    .map(|spec| SyncRule {
-        spec,
-        amount: DeviceAmount::default(),
-        cut: DeviceAmount::default(),
+    .map(|spec| {
+        SyncRule {
+            spec,
+            amount: DeviceAmount::default(),
+            cut: DeviceAmount::default(),
+        }
+        .into()
     })
     .to_vec();
     assert_eq!(said_by(&tiles_of(&ruled, None), View::Rules).0, "2 rules");
@@ -4970,11 +5107,14 @@ fn a_file_that_changed_on_the_device_is_not_said_by_its_signature() {
 #[gpui::test]
 fn the_tiles_are_tabs_and_changes_says_what_waits_whichever_is_shown(cx: &mut TestAppContext) {
     let mut device = player(1, "Player");
-    device.rules = vec![ritornel_contract::SyncRule {
-        spec: spec(11, DeviceRole::InOrder, None),
-        amount: DeviceAmount::default(),
-        cut: DeviceAmount::default(),
-    }];
+    device.rules = vec![
+        ritornel_contract::SyncRule {
+            spec: spec(11, DeviceRole::InOrder, None),
+            amount: DeviceAmount::default(),
+            cut: DeviceAmount::default(),
+        }
+        .into(),
+    ];
     let fake = Fake::with(vec![device.clone()]);
     fake.there().rows = vec![track(1, SyncActionKind::Add)];
     let net = hub(&fake);
@@ -5618,11 +5758,14 @@ fn moving_a_limited_rule_to_exclude_keeps_its_limit(cx: &mut TestAppContext) {
     let mut device = player(1, "Player");
     let mut limited = spec(11, DeviceRole::InOrder, None);
     limited.limit = Some(50);
-    device.rules = vec![SyncRule {
-        spec: limited.clone(),
-        amount: DeviceAmount::default(),
-        cut: DeviceAmount::default(),
-    }];
+    device.rules = vec![
+        SyncRule {
+            spec: limited.clone(),
+            amount: DeviceAmount::default(),
+            cut: DeviceAmount::default(),
+        }
+        .into(),
+    ];
     let fake = Fake::with(vec![device]);
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
@@ -5639,11 +5782,14 @@ fn moving_a_limited_rule_to_exclude_keeps_its_limit(cx: &mut TestAppContext) {
 fn rule_edit_queued_behind_in_flight_set_pins_its_original_rules_revision(cx: &mut TestAppContext) {
     let mut device = player(1, "Player");
     device.rules_revision = 3;
-    device.rules = vec![SyncRule {
-        spec: spec(11, DeviceRole::InOrder, None),
-        amount: DeviceAmount::default(),
-        cut: DeviceAmount::default(),
-    }];
+    device.rules = vec![
+        SyncRule {
+            spec: spec(11, DeviceRole::InOrder, None),
+            amount: DeviceAmount::default(),
+            cut: DeviceAmount::default(),
+        }
+        .into(),
+    ];
     let fake = Fake::with(vec![device]);
     let net = hub(&fake);
     let mut open = open(fake, net, cx);
@@ -5726,7 +5872,8 @@ fn zune(n: u8, name: &str) -> DeviceDetail {
     device.capabilities.eject = false;
     device.settings.format = DeviceFormat::Encode {
         target: DeviceLossyTarget::Mp3 { mode: Mp3::V0 },
-    };
+    }
+    .into();
     device.settings.cover_px = Some(300);
     device.settings.id3v1 = false;
     device.settings.scrobble_plays = false;

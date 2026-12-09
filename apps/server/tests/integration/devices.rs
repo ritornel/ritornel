@@ -5106,7 +5106,10 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         assert!(detail_after.plan.is_none());
         assert_eq!(detail_after.device.to_copy_bytes, None);
         assert_eq!(detail_after.device.counts, None);
-        assert_eq!(detail_after.rules[0].cut, DeviceAmount::default());
+        assert_eq!(
+            detail_after.rules[0].known().unwrap().cut,
+            DeviceAmount::default()
+        );
         assert_eq!(
             detail_after
                 .room
@@ -5173,7 +5176,10 @@ async fn music_shows_no_stale_pending_during_or_after_failed_post_run_read() {
         assert!(after_restart.plan.is_none());
         assert_eq!(after_restart.device.to_copy_bytes, None);
         assert_eq!(after_restart.device.counts, None);
-        assert_eq!(after_restart.rules[0].cut, DeviceAmount::default());
+        assert_eq!(
+            after_restart.rules[0].known().unwrap().cut,
+            DeviceAmount::default()
+        );
         assert!(after_restart.room.is_none());
         let actions_after_restart = rig
             .client
@@ -6018,7 +6024,10 @@ async fn spent_plan_is_hidden_during_post_run_read() {
         assert_eq!(during_read.device.to_copy_bytes, None);
         assert_eq!(during_read.device.counts, None);
         assert!(during_read.plan.is_none());
-        assert_eq!(during_read.rules[0].cut, DeviceAmount::default());
+        assert_eq!(
+            during_read.rules[0].known().unwrap().cut,
+            DeviceAmount::default()
+        );
         let room = during_read
             .room
             .expect("room stays present without jumping");
@@ -7004,7 +7013,7 @@ async fn sync_target_cache_keeps_room_and_rule_amounts_steady_while_plan_is_abse
         rig.want_everything(device).await;
         let before = rig.ready(device).await;
         assert!(before.plan.is_some());
-        assert!(before.rules[0].amount.tracks > 0);
+        assert!(before.rules[0].known().unwrap().amount.tracks > 0);
 
         let started = rig
             .sync(device, |ask| ask.begin_again = true)
@@ -7023,7 +7032,10 @@ async fn sync_target_cache_keeps_room_and_rule_amounts_steady_while_plan_is_abse
         assert_eq!(room.basis, DeviceBasis::LastSeen);
         assert!(room.after.is_none());
         assert!(room.over_bytes.is_none());
-        assert_eq!(during.rules[0].amount, before.rules[0].amount);
+        assert_eq!(
+            during.rules[0].known().unwrap().amount,
+            before.rules[0].known().unwrap().amount
+        );
 
         let _ = resume_tx.send(());
         let (state, _) = rig.ended(started.job.job_id.into()).await;

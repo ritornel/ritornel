@@ -2241,9 +2241,10 @@ export type DeviceDetail = {
    */
   settings: DeviceSettings,
   /**
-   * What it holds, in order.
+   * What it holds, in order, each rule this side cannot read kept whole
+   * in its place.
    */
-  rules: Array<SyncRule>,
+  rules: Array<OpenValue<SyncRule>>,
   /**
    * Moves whenever `rules` changes; pass as `expectedRulesRevision` on
    * `devices.set` when editing the rule list.
@@ -2427,9 +2428,10 @@ export type DeviceFormat = { "type": "lossless",
  */
 export type DeviceFormatOffer = {
   /**
-   * The format.
+   * The format, kept whole when it is one a newer server names that this
+   * side cannot read.
    */
-  format: DeviceFormat,
+  format: OpenValue<DeviceFormat>,
   /**
    * The encoder it needs, where it needs one.
    */
@@ -3080,9 +3082,10 @@ export type DeviceRow = { "type": "group" } & DeviceGroupRow | { "type": "track"
  */
 export type DeviceSettings = {
   /**
-   * Its format.
+   * Its format, kept whole when it is one a newer server names that this
+   * side cannot read.
    */
-  format: DeviceFormat,
+  format: OpenValue<DeviceFormat>,
   /**
    * What a folder is for.
    */
@@ -5657,9 +5660,10 @@ export type Job = {
    */
   kind: string,
   /**
-   * What it works on.
+   * What it works on, kept whole when it is something a newer server
+   * names that this side cannot read.
    */
-  target?: JobTarget,
+  target?: OpenValue<JobTarget>,
   /**
    * Where it is in its life.
    */
@@ -7312,6 +7316,20 @@ export type OnThisDayParams = {
 export type Open<T> = T | (string & {});
 
 /**
+ * A value of `T` where a server writes it whole as one answer's part: one
+ * this side reads, or an object a newer server writes that it cannot. `T`
+ * stays closed in params and at rest; only the place it sits in an answer is
+ * open.
+ *
+ * Read from a JSON object: as `T` when `T` reads it, and otherwise kept
+ * whole as `Unrecognized`, whether its tag is one this side does not know
+ * or its body is one it cannot read. Anything but an object is refused.
+ * Written back as it came, so a value printed (`ritornelctl --json`) or
+ * relayed loses nothing.
+ */
+export type OpenValue<T> = T | { readonly [member: string]: unknown };
+
+/**
  * The params of `ops.conflicts`.
  */
 export type OpsConflictsParams = {
@@ -8547,9 +8565,10 @@ export type PreviewShown = {
  */
 export type Profile = {
   /**
-   * Output codec and encoder options.
+   * Output codec and encoder options, kept whole when they are ones a
+   * newer server names that this side cannot read.
    */
-  target: Target,
+  target: OpenValue<Target>,
   /**
    * Sample processing for this profile.
    */
@@ -11846,6 +11865,22 @@ export type YearSpan = {
   toYear: number,
 };
 
+/**
+ * What this version reads of each tagged union a server writes as an
+ * `OpenValue`: each `type` it knows, with what it knows of each required
+ * member that is itself a tagged union, or a closed list of words. What
+ * `known` checks a value against.
+ */
+export const OPEN_TAGS = {
+  DeviceFormat: { "lossless": { hiRes: ["as_is", "cd"] }, "encode": { target: { "mp3": { mode: { "v0": {}, "v2": {}, "cbr": {} } }, "opus": { vbr: ["variable", "constrained", "hard_cbr"] } } } },
+  JobTarget: { "server": {}, "source": {}, "service_account": {}, "import_run": {} },
+  Target: { "mp3": { mode: { "v0": {}, "v2": {}, "cbr": {} } }, "opus": { vbr: ["variable", "constrained", "hard_cbr"] }, "flac": {} },
+} as const satisfies {
+  readonly DeviceFormat: { readonly [K in DeviceFormat["type"]]: object };
+  readonly JobTarget: { readonly [K in JobTarget["type"]]: object };
+  readonly Target: { readonly [K in Target["type"]]: object };
+};
+
 // The helpers a client runs, on the wire above. They are not the wire.
 
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
@@ -11963,6 +11998,37 @@ export function knownEvent(params: EventFrame["params"]): params is Event {
     typeof params.topic === "string" &&
     (TOPICS as readonly string[]).includes(params.topic)
   );
+}
+
+/** What this version reads of a tagged union, as `OPEN_TAGS` writes it. */
+type TagTree = { readonly [tag: string]: { readonly [member: string]: TagTree | readonly string[] } };
+
+/**
+ * Whether `value`, a tagged union a server writes as an `OpenValue`, is one
+ * this client reads, by its entry in `OPEN_TAGS`, narrowing it:
+ * `known(settings.format, OPEN_TAGS.DeviceFormat)`. Its `type` is one this
+ * version knows, and so is that of each required member that is itself a
+ * tagged union, however deep, as is each required member that is a closed
+ * list of words. Other members are not checked.
+ */
+export function known<T extends { readonly type: string }>(
+  value: OpenValue<T>,
+  tags: { readonly [K in T["type"]]: object },
+): value is T {
+  return readable(value, tags as TagTree);
+}
+
+function readable(value: unknown, tags: TagTree): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const tag = (value as { readonly type?: unknown }).type;
+  const members = typeof tag === "string" && Object.hasOwn(tags, tag) ? tags[tag] : undefined;
+  if (members === undefined) return false;
+  return Object.entries(members).every(([member, inner]) => {
+    const held = (value as { readonly [member: string]: unknown })[member];
+    return Array.isArray(inner)
+      ? typeof held === "string" && inner.includes(held)
+      : readable(held, inner as TagTree);
+  });
 }
 
 /** Applies a `servers` event for this server, returning an updated descriptor. */

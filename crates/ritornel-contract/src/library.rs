@@ -354,9 +354,10 @@ pub struct Job {
     pub job_id: JobId,
     /// What kind of work it is, such as `scan`.
     pub kind: String,
-    /// What it works on.
+    /// What it works on, kept whole when it is something a newer server
+    /// names that this side cannot read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<JobTarget>,
+    pub target: Option<crate::OpenValue<JobTarget>>,
     /// Where it is in its life.
     pub state: JobState,
     /// Items done. For a scan, files read.
@@ -576,9 +577,12 @@ mod tests {
         let job = Job {
             job_id: (Id::from_bytes([0x10; 16])).into(),
             kind: "scan".to_owned(),
-            target: Some(JobTarget::Source {
-                source_id: Id::from_bytes([0x50; 16]).into(),
-            }),
+            target: Some(
+                JobTarget::Source {
+                    source_id: Id::from_bytes([0x50; 16]).into(),
+                }
+                .into(),
+            ),
             state: JobState::Running,
             done: 3,
             total: None,

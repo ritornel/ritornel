@@ -1012,7 +1012,7 @@ impl Shown<'_> {
         let rules = target
             .rules
             .iter()
-            .map(|spec| rule(spec, wanted, plan.as_ref().map(|(_, summary)| summary)))
+            .map(|spec| rule(spec, wanted, plan.as_ref().map(|(_, summary)| summary)).into())
             .collect();
         let requires_begin_again = target.setup == DeviceSetup::New
             || now.read_state.is_some_and(MarkerState::needs_adopting);
@@ -2750,7 +2750,10 @@ mod tests {
             pub(super) fn settings(&self) -> (DeviceFormat, Option<u32>) {
                 let got = self.call("devices.get", json!({ "deviceId": self.device }));
                 let detail: DeviceDetail = serde_json::from_value(got).unwrap();
-                (detail.settings.format, detail.settings.cover_px)
+                (
+                    *detail.settings.format.known().unwrap(),
+                    detail.settings.cover_px,
+                )
             }
         }
     }

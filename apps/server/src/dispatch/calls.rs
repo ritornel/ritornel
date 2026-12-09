@@ -63,6 +63,7 @@ pub(crate) fn job_for(job: &ritornel_engine::Job, show_paths: bool) -> Job {
                         source_id: id.into(),
                     }
                 }
+                .into()
             }),
         state: job.state,
         done: unsigned(job.done),

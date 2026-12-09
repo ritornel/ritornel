@@ -211,6 +211,82 @@ class Compatibility(unittest.TestCase):
         self.assertTrue(list(schemas.Comparison(schemas.wire(old), schemas.wire(bad),
                                                 old["contractVersion"], version).changes()))
 
+    def test_definition_held_only_open_takes_a_branch(self):
+        ref = {"$ref": schemas.definition_ref("fromServer", "Inner")}
+        wrapped = {"anyOf": [ref, {"type": "object"}], **OPEN}
+        a, b = {"const": "a", "type": "string"}, {"const": "b", "type": "string"}
+        for held, ok in ((wrapped, True), ({**wrapped, "x-ritornel-enum-class": "closed"}, False),
+                         ({"anyOf": [ref, {"type": "string"}], **OPEN}, False), (ref, False)):
+            with self.subTest(held=held):
+                old = fixture()
+                old["$defs"]["fromServer"]["$defs"]["Inner"] = {"oneOf": [a]}
+                old["methods"]["a.get"] = {"kind": "query", "needs": [], "params": {},
+                                           "result": fieldset(inner=held)}
+                new = copy.deepcopy(old)
+                new["$defs"]["fromServer"]["$defs"]["Inner"]["oneOf"].append(b)
+                self.assertEqual(not problems(old, new), ok)
+                # Held open, a definition still keeps what it had.
+                for change in ({"oneOf": [b]}, {"type": "string"}, {"oneOf": [a], "required": ["x"]}):
+                    new["$defs"]["fromServer"]["$defs"]["Inner"] = change
+                    self.assertTrue(problems(old, new), change)
+                # One an answer also reaches outside it stays closed.
+                old["methods"]["b.get"] = {**old["methods"]["a.get"], "result": ref}
+                new = copy.deepcopy(old)
+                new["$defs"]["fromServer"]["$defs"]["Inner"]["oneOf"].append(b)
+                self.assertTrue(problems(old, new))
+
+    def test_later_contract_adds_to_what_answers_hold_open(self):
+        """A codec, an MP3 mode, a predicate and a rule's role are additive; an album kind is not.
+
+        contract-swift.swift and later_answers_read_and_written_back_whole in
+        crates/ritornel-contract/src/tests/open_values.rs read answers holding each of the four.
+        """
+        old = json.loads((pathlib.Path(__file__).resolve().parents[1] / "contract/contract.json").read_bytes())
+        version = old["contractVersion"] + 1
+
+        def later(additions):
+            new = copy.deepcopy(old)
+            for name, branch in additions:
+                for side, stamp in (("fromServer", {}), ("toServer", {"x-ritornel-since": version})):
+                    if name in new["$defs"][side]["$defs"]:
+                        new["$defs"][side]["$defs"][name]["oneOf"].append({**branch, **stamp})
+            diff = schemas.Comparison(schemas.wire(old), schemas.wire(new), old["contractVersion"], version)
+            return list(diff.changes())
+
+        def tagged(tag, **members):
+            properties = {"type": {"const": tag, "type": "string"}, **members}
+            return {"type": "object", "properties": properties, "required": list(properties)}
+
+        number = {"type": "integer", "minimum": 0}
+        self.assertEqual(later([
+            ("DeviceLossyTarget", tagged("aac", bitrateKbps=number)),
+            ("Target", tagged("aac", bitrateKbps=number)),
+            ("Mp3", tagged("abr", bitrateKbps=number)),
+            ("Predicate", tagged("mood", mood={"type": "string"})),
+            ("DeviceRole", {"const": "shuffle", "type": "string"}),
+        ]), [])
+        album = tagged("box_set", id={"type": "string"})
+        self.assertTrue(later([("AlbumRef", album)]))
+        self.assertTrue(later([("RecordType", {"const": "box_set", "type": "string"})]))
+
+    def test_support_body_also_held_open_stays_closed(self):
+        """A route's body a later field holds open is still a root of its own."""
+        contract = pathlib.Path(__file__).resolve().parents[1] / "contract/contract.json"
+        old = json.loads(contract.read_bytes())
+        defs = old["$defs"]["fromServer"]["$defs"]
+        health = {"$ref": schemas.definition_ref("fromServer", "Health")}
+        defs["JobTarget"]["oneOf"][0]["properties"]["health"] = health
+        new = copy.deepcopy(old)
+        degraded = {"const": "degraded", "type": "string"}
+        new["$defs"]["fromServer"]["$defs"]["HealthStatus"]["oneOf"].append(degraded)
+        version = old["contractVersion"] + 1
+        diff = schemas.Comparison(schemas.wire(old), schemas.wire(new), old["contractVersion"], version)
+        self.assertTrue(list(diff.changes()))
+
+    def test_open_value_of_no_definition_is_none(self):
+        twice = {"anyOf": [{"type": "object"}, {"type": "object"}], **OPEN}
+        self.assertIsNone(schemas.open_value(twice))
+
     def test_enum_beside_a_union_is_not_written_as_one(self):
         old = {"enum": ["a", "b"], "oneOf": [{"const": "a"}]}
         self.assertNotEqual(schemas.schema(old), schemas.schema({**old, "oneOf": [{"const": "b"}]}))

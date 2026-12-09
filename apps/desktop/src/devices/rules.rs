@@ -6,20 +6,20 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
-    Point, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
+    ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use ritornel_client::idempotency_key;
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
     AlbumRef, DeviceDetail, DeviceFormat, DeviceFormatOffer, DeviceKind, DeviceOnLibraryChange,
-    DeviceRole, DeviceUnit, DeviceWhenFull, FILTER_VERSION, Filter, Id, ListKind, Patch, Predicate,
-    Query, RecordType, SearchParams, SearchResults, Sort, SortKey, SyncPlan, SyncRule,
+    DeviceRole, DeviceUnit, DeviceWhenFull, FILTER_VERSION, Filter, Id, ListKind, OpenValue, Patch,
+    Predicate, Query, RecordType, SearchParams, SearchResults, Sort, SortKey, SyncPlan,
     SyncRuleSpec,
 };
 use ritornel_ui::InteractiveExt as _;
 
-use super::model::{Devices, Open, View};
+use super::model::{Devices, Open, ShownRule, View};
 use super::rows::{self, Row};
 use super::{DevicesPage, PURPOSES, Typing, choice, heading, label, setting_entries, words};
 use crate::button::{Button, Role, icon_button};
@@ -230,21 +230,26 @@ fn offer_label(name: impl std::fmt::Display, offer: &DeviceFormatOffer) -> Strin
     }
 }
 
-/// A format in its menu: its name and what it would come to, whether it can
-/// be chosen, and whether it is the one now. One that does not fit cannot
-/// be, unless none does: a person may then still make what is cut the
-/// smaller.
+/// A format in its menu: the format, its name and what it would come to,
+/// whether it can be chosen, and whether it is the one now. One that does
+/// not fit cannot be, unless none does: a person may then still make what is
+/// cut the smaller. One a newer hub offers that this version cannot read is
+/// left out.
 pub(super) fn offered(
     offers: &[DeviceFormatOffer],
-    now: Option<&DeviceFormat>,
-) -> Vec<(String, bool, bool)> {
-    let any = offers.iter().any(|offer| offer.fits);
-    offers
+    now: Option<&OpenValue<DeviceFormat>>,
+) -> Vec<(DeviceFormat, String, bool, bool)> {
+    let readable: Vec<_> = offers
         .iter()
-        .map(|offer| {
-            let text = offer_label(words::format(&offer.format), offer);
-            let checked = now == Some(&offer.format);
-            (text, offer.fits || !any, checked)
+        .filter_map(|offer| Some((*offer.format.known()?, offer)))
+        .collect();
+    let any = readable.iter().any(|(_, offer)| offer.fits);
+    readable
+        .into_iter()
+        .map(|(format, offer)| {
+            let text = offer_label(words::format(&format), offer);
+            let checked = now.and_then(OpenValue::known) == Some(&format);
+            (format, text, offer.fits || !any, checked)
         })
         .collect()
 }
@@ -259,12 +264,16 @@ impl DevicesPage {
         cx: &Context<Self>,
     ) -> Div {
         let may_change = model.may_change();
+        // The rules are sent whole, so none is changed over one this version
+        // cannot read.
+        let may_change_rules = may_change && model.rules_readable();
         let mut view = div().flex().flex_col();
         let all_rules = model.rules();
+        // One whose role this version does not know is shown in order.
         let of = |role| {
             all_rules
                 .iter()
-                .filter(move |(spec, _)| spec.role == role)
+                .filter(move |rule| rule.role().unwrap_or(DeviceRole::InOrder) == role)
                 .collect::<Vec<_>>()
         };
         let in_order = of(DeviceRole::InOrder);
@@ -284,20 +293,20 @@ impl DevicesPage {
                     DeviceRole::InOrder,
                     "Add",
                     Role::Secondary,
-                    may_change,
+                    may_change_rules,
                     cx,
                 )),
         );
+        if may_change && !may_change_rules {
+            view = view.child(
+                rows::line("Rules can’t be changed here until the app is updated.")
+                    .debug_selector(|| "rules-locked".into()),
+            );
+        }
         view = view.children(self.finder(DeviceRole::InOrder, width, cx));
-        for (at, (spec, read)) in in_order.iter().enumerate() {
-            view = view.child(self.rule_row(
-                open,
-                spec,
-                *read,
-                Some((at, in_order.len())),
-                may_change,
-                cx,
-            ));
+        for (at, rule) in in_order.iter().enumerate() {
+            let place = Some((at, in_order.len()));
+            view = view.child(self.rule_row(open, rule, place, may_change_rules, cx));
         }
         // A role with nothing in it is a quiet button to add to it.
         let mut empty = Vec::new();
@@ -312,7 +321,7 @@ impl DevicesPage {
             let rows = of(role);
             let typing = self.finder(role, width, cx);
             if rows.is_empty() && typing.is_none() {
-                empty.push(self.add_button(role, text, Role::Quiet, may_change, cx));
+                empty.push(self.add_button(role, text, Role::Quiet, may_change_rules, cx));
                 continue;
             }
             view = view.child(
@@ -330,11 +339,11 @@ impl DevicesPage {
                     )
                     .child(label(what))
                     .child(div().flex_1())
-                    .child(self.add_button(role, "Add", Role::Secondary, may_change, cx)),
+                    .child(self.add_button(role, "Add", Role::Secondary, may_change_rules, cx)),
             );
             view = view.children(typing);
-            for (spec, read) in rows {
-                view = view.child(self.rule_row(open, spec, *read, None, may_change, cx));
+            for rule in rows {
+                view = view.child(self.rule_row(open, rule, None, may_change_rules, cx));
             }
         }
         if !empty.is_empty() && !all_rules.is_empty() {
@@ -426,16 +435,21 @@ impl DevicesPage {
     }
 
     /// One rule: its place, what it is, what it comes to, and what can be
-    /// done with it.
+    /// done with it. One this version cannot read is only its place.
     fn rule_row(
         &self,
         open: &Open,
-        spec: &SyncRuleSpec,
-        read: Option<&SyncRule>,
+        rule: &ShownRule<'_>,
         place: Option<(usize, usize)>,
         may_change: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let ShownRule::Read(spec, read) = rule else {
+            return numbered(Row::new(words::UNREADABLE_RULE), place)
+                .draw()
+                .debug_selector(|| "rule-unreadable".into());
+        };
+        let read = *read;
         let id = spec.sync_rule_id;
         let name = open.names.get(&Id::from(id)).map(String::as_str);
         let amount = read.map(|read| words::amount(&read.amount, spec.unit));
@@ -479,21 +493,7 @@ impl DevicesPage {
             .in_pill_column(div().flex().children(step(true)).children(step(false)))
             .size(bytes.unwrap_or_default())
             .end(dots, DOTS);
-        let row = match place {
-            Some((at, _)) => row.lead(
-                div()
-                    .size(px(20.))
-                    .rounded_full()
-                    .bg(theme::fill())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(600.))
-                    .child((at + 1).to_string()),
-            ),
-            None => row,
-        };
+        let row = numbered(row, place);
         match cut {
             Some(cut) => row.about_with(div().truncate().text_color(theme::need_text()).child(cut)),
             None => row,
@@ -757,7 +757,7 @@ impl DevicesPage {
         let Some(settings) = model.settings() else {
             return div();
         };
-        let format = settings.format;
+        let format = settings.format.clone();
         let cover = settings.cover_px;
         let full = settings.when_full;
         let id3v1 = settings.id3v1;
@@ -775,7 +775,7 @@ impl DevicesPage {
             if open.formats_awaited() {
                 "Working out sizes…".to_owned()
             } else {
-                words::format(&format)
+                words::open_format(&format)
             },
             244.,
             cx.listener(move |page, event: &ClickEvent, window, cx| {
@@ -909,7 +909,8 @@ impl DevicesPage {
                 cx,
             )
         });
-        let id3 = (detail.capabilities.id3v1 && (id3v1 || words::makes_mp3(&format))).then(|| {
+        let mp3 = format.known().is_some_and(words::makes_mp3);
+        let id3 = (detail.capabilities.id3v1 && (id3v1 || mp3)).then(|| {
             self.setting_toggle(
                 "device-id3v1",
                 "ID3v1 tags too, for older players",
@@ -1051,35 +1052,63 @@ impl DevicesPage {
         self.devices.update(cx, |model, cx| {
             model.with_formats(cx, move |offers, cx| {
                 let now = devices.read_with(cx, |model, _| {
-                    model.settings().map(|settings| settings.format)
+                    model.settings().map(|settings| settings.format.clone())
                 });
-                let entries: Vec<Option<Entry>> = offered(&offers, now.as_ref())
-                    .into_iter()
-                    .zip(&offers)
-                    .map(|((text, enabled, checked), offer)| {
-                        let (devices, format) = (devices.clone(), offer.format);
-                        Some(Entry::Action {
-                            text,
-                            enabled,
-                            checked,
-                            run: Box::new(move |_, cx| {
-                                devices.update(cx, |devices, cx| {
-                                    devices.set(
-                                        cx,
-                                        |settings| settings.format = format,
-                                        |params| params.format = Some(format),
-                                    );
-                                });
-                            }),
-                        })
-                    })
-                    .collect();
+                let entries = format_entries(&devices, &offers, now.as_ref());
                 let _ = handle.update(cx, |_, window, cx| {
                     crate::menu::popup("device-format".to_owned(), entries, at, window, cx);
                 });
             });
         });
     }
+}
+
+/// The menu of formats: each that this version reads, which sets it when
+/// chosen.
+pub(super) fn format_entries(
+    devices: &Entity<Devices>,
+    offers: &[DeviceFormatOffer],
+    now: Option<&OpenValue<DeviceFormat>>,
+) -> Vec<Option<Entry>> {
+    offered(offers, now)
+        .into_iter()
+        .map(|(format, text, enabled, checked)| {
+            let devices = devices.clone();
+            Some(Entry::Action {
+                text,
+                enabled,
+                checked,
+                run: Box::new(move |_, cx| {
+                    devices.update(cx, |devices, cx| {
+                        devices.set(
+                            cx,
+                            |settings| settings.format = format.into(),
+                            |params| params.format = Some(format),
+                        );
+                    });
+                }),
+            })
+        })
+        .collect()
+}
+
+/// A rule's row with its place in order, where it has one.
+fn numbered(row: Row, place: Option<(usize, usize)>) -> Row {
+    let Some((at, _)) = place else {
+        return row;
+    };
+    row.lead(
+        div()
+            .size(px(20.))
+            .rounded_full()
+            .bg(theme::fill())
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.))
+            .font_weight(FontWeight(600.))
+            .child((at + 1).to_string()),
+    )
 }
 
 /// How wide a rule's dots are, at its row's end.

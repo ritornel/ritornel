@@ -25,9 +25,9 @@ use ritornel_contract::methods::{
 use ritornel_contract::{
     DismissParams, ErrorCode, Event, Id, ImageFolders, ImportImagesParams, Job, JobCancelParams,
     JobState, JobTarget, KeyParams, LastfmStatus, LastfmSyncParams, LibraryCreateParams,
-    LibraryCreated, Method, NoParams, ReceiptStatus, ScanStartParams, ScrobblingParams, SecretUrl,
-    ServerRole, ServerStatus, SetTimeZonesParams, SignInFinishParams, Source, SourceAdded,
-    SourcesAddParams, TimeZonePeriod, TimeZonePeriods, WatchingParams,
+    LibraryCreated, Method, NoParams, OpenValue, ReceiptStatus, ScanStartParams, ScrobblingParams,
+    SecretUrl, ServerRole, ServerStatus, SetTimeZonesParams, SignInFinishParams, Source,
+    SourceAdded, SourcesAddParams, TimeZonePeriod, TimeZonePeriods, WatchingParams,
 };
 
 use crate::input::{Field, FieldEvent};
@@ -281,8 +281,11 @@ const SET_ZONES_TIMEOUT: Duration = Duration::from_secs(125);
 
 /// The source a scan job is of, or `None` for any other job.
 fn scanned(job: &Job) -> Option<Id> {
-    match (job.kind.as_str(), job.target) {
-        ("scan", Some(JobTarget::Source { source_id })) => Some(source_id.into()),
+    match (
+        job.kind.as_str(),
+        job.target.as_ref().and_then(OpenValue::known),
+    ) {
+        ("scan", Some(JobTarget::Source { source_id })) => Some((*source_id).into()),
         _ => None,
     }
 }
@@ -1330,6 +1333,22 @@ mod tests {
     }
 
     #[test]
+    fn job_of_newer_target_is_read_and_is_no_scan_of_a_folder() {
+        let job = |target| {
+            serde_json::from_value::<Job>(json!({
+                "jobId": JobId::from(Id::from_bytes([0x60; 16])), "kind": "scan",
+                "target": target, "state": "running", "done": 0, "bytes": 0, "failed": 0,
+                "skipped": 0, "createdAtMs": 1,
+            }))
+        };
+        let source = SourceId::from(Id::from_bytes([0x40; 16]));
+        let known = job(json!({ "type": "source", "sourceId": source })).ok();
+        assert_eq!(known.as_ref().and_then(scanned), Some(source.into()));
+        let later = job(json!({ "type": "share", "shareId": "share_1" })).ok();
+        assert!(later.is_some_and(|later| scanned(&later).is_none()));
+    }
+
+    #[test]
     fn the_first_folder_makes_the_library_and_is_sent_again_as_it_was() -> Result<(), Error> {
         let library = Cell::new(false);
         let sent = RefCell::new(Vec::new());
@@ -1885,7 +1904,7 @@ mod tests {
                         let job = Job {
                             job_id: (Id::from_bytes([0x60; 16])).into(),
                             kind: "scan".to_owned(),
-                            target: Some(JobTarget::Source { source_id }),
+                            target: Some(JobTarget::Source { source_id }.into()),
                             state: JobState::Running,
                             done: 0,
                             total: None,

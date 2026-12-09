@@ -160,7 +160,7 @@ impl From<Profile> for ritornel_contract::transcode::Profile {
             },
         };
         Self {
-            target,
+            target: target.into(),
             dsp: wire::Dsp {
                 max_rate_hz: profile.dsp.max_rate_hz,
                 max_bits: profile.dsp.max_bits,

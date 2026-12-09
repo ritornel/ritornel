@@ -22,7 +22,7 @@ use ritornel_client::contract::{
     DeviceLogging, DeviceLossyTarget, DeviceOnConnect, DeviceOnLibraryChange, DeviceOutcome,
     DevicePageParams, DeviceParams, DevicePlays, DevicePurpose, DeviceResolution, DeviceRow,
     DeviceSetup, DeviceSyncParams, DeviceUnmanaged, DeviceUpdated, DeviceWhenFull, ErrorCode, Id,
-    JobState, NoParams, Patch, Receipt, ResolveDeviceParams, RpcError, SetDeviceParams,
+    JobState, NoParams, OpenValue, Patch, Receipt, ResolveDeviceParams, RpcError, SetDeviceParams,
     SyncActionId, SyncActionKind, SyncActionState, SyncActions, SyncActionsParams, SyncRuleSpec,
     SyncRun, SyncRunState, SyncStepName, SyncStepState, Topic,
 };
@@ -322,6 +322,13 @@ fn format_name(format: &DeviceFormat) -> String {
             DeviceLossyTarget::Opus { bitrate_kbps, .. } => format!("opus-{bitrate_kbps}"),
         },
     }
+}
+
+/// A format as the server says it, which a newer server may name in a way
+/// this version cannot read.
+fn open_format_name(format: &OpenValue<DeviceFormat>) -> String {
+    let unknown = || "not known to this version".to_owned();
+    format.known().map_or_else(unknown, format_name)
 }
 
 /// The rules a file holds: the list as `devices get --json` prints it, or
@@ -662,10 +669,16 @@ fn set(args: &SetArgs, env: local::Env<'_>, out: &mut dyn Write) -> Result<(), E
                     device_id: params.device_id,
                 })
                 .await?;
+            // The list replaces every rule, so it is not sent over one this
+            // version cannot show.
+            if current.rule_specs().is_none() {
+                return Ok(None);
+            }
             params.expected_rules_revision = Some(current.rules_revision);
         }
-        client.call::<DevicesSet>(&params).await
+        client.call::<DevicesSet>(&params).await.map(Some)
     })?;
+    let changed = changed.ok_or(Error::UnreadableRule)?;
     print_changed(&args.server, out, &changed)
 }
 
@@ -1028,7 +1041,7 @@ fn render(detail: &DeviceDetail) -> String {
             detail.facts.tracks, detail.facts.albums
         ),
     ));
-    lines.push(("Format", format_name(&detail.settings.format)));
+    lines.push(("Format", open_format_name(&detail.settings.format)));
     if let Some(room) = &detail.room {
         lines.push((
             "Room",
@@ -1179,8 +1192,8 @@ fn render_formats(formats: &DeviceFormats) -> String {
                 .map(|over| format!(", {} too much", size(over)))
                 .unwrap_or_default();
             format!(
-                "{:<10}{}{over}, about {}\n",
-                format_name(&offer.format),
+                "{:<8}  {}{over}, about {}\n",
+                open_format_name(&offer.format),
                 size(offer.estimated_bytes),
                 took(offer.estimated_ms)
             )
@@ -1365,6 +1378,25 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "read...\nbegin again...\nplan...\n"
         );
+    }
+
+    #[test]
+    fn newer_format_shown_as_unknown_and_passed_on_whole() {
+        let offers = serde_json::json!({ "formats": [
+            { "format": { "type": "lossless", "hiRes": "as_is" },
+              "estimatedBytes": 1000, "fits": true, "estimatedMs": 10 },
+            { "format": { "type": "encode", "target": { "type": "aac", "bitrateKbps": 256 } },
+              "estimatedBytes": 500, "fits": true, "estimatedMs": 20 },
+        ] });
+        let formats: DeviceFormats = serde_json::from_value(offers.clone()).unwrap();
+        let shown = render_formats(&formats);
+        assert!(shown.starts_with("flac      1000 bytes, "), "{shown}");
+        assert!(
+            shown.contains("\nnot known to this version  500 bytes, "),
+            "{shown}"
+        );
+        // `--json` passes it on as it came.
+        assert_eq!(serde_json::to_value(&formats).unwrap(), offers);
     }
 
     #[test]

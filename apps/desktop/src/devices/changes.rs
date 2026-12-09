@@ -9,8 +9,8 @@ use gpui::{
 };
 use ritornel_contract::{
     DeviceChoice, DeviceConflict, DeviceConflictSide, DeviceCounts, DeviceDetail, DeviceGroupBy,
-    DeviceGroupRow, DeviceMode, DeviceRow, DeviceTrackRow, Id, SyncActionError,
-    SyncActionErrorCode, SyncActionKind, SyncActionState,
+    DeviceGroupRow, DeviceMode, DeviceRow, DeviceTrackRow, Id, OpenValue, SyncActionError,
+    SyncActionErrorCode, SyncActionKind, SyncActionState, SyncRuleId,
 };
 use ritornel_ui::InteractiveExt as _;
 
@@ -638,17 +638,22 @@ fn stated(state: SyncActionState, words: String) -> Div {
     said(words::action_status(state).into(), words).debug_selector(|| "row-state".into())
 }
 
-/// The rule a group of rows is of. Its ID ends in the rule's.
+/// The rule a group of rows is of: the hub names the group `rule:` and the
+/// rule's ID.
 pub(super) fn rule_of(open: &Open, detail: &DeviceDetail, group: &str) -> Option<String> {
-    let rule = detail
-        .rules
-        .iter()
-        .find(|rule| group.ends_with(&rule.spec.sync_rule_id.to_string()))?;
-    let name = open
-        .names
-        .get(&Id::from(rule.spec.sync_rule_id))
-        .map(String::as_str);
-    Some(words::rule(&rule.spec, name))
+    let id: Id = group.strip_prefix("rule:")?.parse().ok()?;
+    detail.rules.iter().find_map(|rule| match rule {
+        OpenValue::Known(rule) => {
+            let name = open.names.get(&id).map(String::as_str);
+            (Id::from(rule.spec.sync_rule_id) == id).then(|| words::rule(&rule.spec, name))
+        }
+        // One a newer hub holds is still a rule, whatever else it is.
+        OpenValue::Unrecognized(rule) => {
+            let named = rule.get("syncRuleId").and_then(serde_json::Value::as_str);
+            let named = named.and_then(|named| named.parse::<SyncRuleId>().ok());
+            (named.map(Id::from) == Some(id)).then(|| words::UNREADABLE_RULE.to_owned())
+        }
+    })
 }
 
 /// Anything the device said of itself that is worth knowing.

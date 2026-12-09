@@ -62,8 +62,10 @@ public extension KeyedEncodingContainer {
     }
 }
 
+// A whole number above `Int64.max` is kept as `unsigned`, never as a `Double`
+// that would round it.
 public enum JSONValue: Hashable, Codable, Sendable {
-    case null, bool(Bool), integer(Int64), number(Double), string(String)
+    case null, bool(Bool), integer(Int64), unsigned(UInt64), number(Double), string(String)
     case array([JSONValue]), object([String: JSONValue])
 
     public init(from decoder: Decoder) throws {
@@ -71,6 +73,7 @@ public enum JSONValue: Hashable, Codable, Sendable {
         if c.decodeNil() { self = .null }
         else if let v = try? c.decode(Bool.self) { self = .bool(v) }
         else if let v = try? c.decode(Int64.self) { self = .integer(v) }
+        else if let v = try? c.decode(UInt64.self) { self = .unsigned(v) }
         else if let v = try? c.decode(Double.self) { self = .number(v) }
         else if let v = try? c.decode(String.self) { self = .string(v) }
         else if let v = try? c.decode([JSONValue].self) { self = .array(v) }
@@ -83,11 +86,40 @@ public enum JSONValue: Hashable, Codable, Sendable {
         case .null: try c.encodeNil()
         case let .bool(v): try c.encode(v)
         case let .integer(v): try c.encode(v)
+        case let .unsigned(v): try c.encode(v)
         case let .number(v): try c.encode(v)
         case let .string(v): try c.encode(v)
         case let .array(v): try c.encode(v)
         case let .object(v): try c.encode(v)
         }
+    }
+}
+
+// A value a server writes whole as one part of an answer: one this client
+// reads, or an object a newer server writes that it cannot, whether its tag
+// or its body is new. Anything but an object is refused. Written back as it
+// came.
+public enum OpenValue<Known: Codable & Hashable & Sendable>: Codable, Hashable, Sendable {
+    case known(Known)
+    case unrecognized([String: JSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let object = try [String: JSONValue](from: decoder)
+        if let known = try? Known(from: decoder) { self = .known(known) }
+        else { self = .unrecognized(object) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .known(value): try value.encode(to: encoder)
+        case let .unrecognized(object): try object.encode(to: encoder)
+        }
+    }
+
+    /// The value, if this client reads it.
+    public var value: Known? {
+        if case let .known(value) = self { return value }
+        return nil
     }
 }
 
@@ -4341,14 +4373,14 @@ public struct DeviceDetail: Codable, Hashable, Sendable {
     public var plays: DevicePlayCounts?
     public var probe: DeviceProbe?
     public var room: DeviceRoom?
-    public var rules: [SyncRule]
+    public var rules: [OpenValue<SyncRule>]
     public var rulesRevision: Int64
     public var run: SyncRun?
     public var settings: DeviceSettings
     public var setup: DeviceSetup
     public var start: DeviceStart
     public var toCopyBytes: Int64?
-    public init(activity: DeviceActivity, attention: DeviceAttention, capabilities: DeviceCapabilities, connectByAtMs: Int64? = nil, connection: DeviceConnection, counts: DeviceCounts? = nil, deviceId: RitornelID<IDKinds.device>, deviceRevision: Int64, facts: DeviceFacts, family: DeviceFamily, icon: DeviceIcon, kind: DeviceKind, lastSync: DeviceLastSync? = nil, name: String, plan: SyncPlan? = nil, plays: DevicePlayCounts? = nil, probe: DeviceProbe? = nil, room: DeviceRoom? = nil, rules: [SyncRule], rulesRevision: Int64, run: SyncRun? = nil, settings: DeviceSettings, setup: DeviceSetup, start: DeviceStart, toCopyBytes: Int64? = nil) {
+    public init(activity: DeviceActivity, attention: DeviceAttention, capabilities: DeviceCapabilities, connectByAtMs: Int64? = nil, connection: DeviceConnection, counts: DeviceCounts? = nil, deviceId: RitornelID<IDKinds.device>, deviceRevision: Int64, facts: DeviceFacts, family: DeviceFamily, icon: DeviceIcon, kind: DeviceKind, lastSync: DeviceLastSync? = nil, name: String, plan: SyncPlan? = nil, plays: DevicePlayCounts? = nil, probe: DeviceProbe? = nil, room: DeviceRoom? = nil, rules: [OpenValue<SyncRule>], rulesRevision: Int64, run: SyncRun? = nil, settings: DeviceSettings, setup: DeviceSetup, start: DeviceStart, toCopyBytes: Int64? = nil) {
         self.activity = activity
         self.attention = attention
         self.capabilities = capabilities
@@ -4450,9 +4482,9 @@ public struct DeviceFormatOffer: Codable, Hashable, Sendable {
     public var estimatedBytes: Int64
     public var estimatedMs: Int64
     public var fits: Bool
-    public var format: DeviceFormat
+    public var format: OpenValue<DeviceFormat>
     public var overBytes: Int64?
-    public init(encoder: DeviceEncoder? = nil, estimatedBytes: Int64, estimatedMs: Int64, fits: Bool, format: DeviceFormat, overBytes: Int64? = nil) {
+    public init(encoder: DeviceEncoder? = nil, estimatedBytes: Int64, estimatedMs: Int64, fits: Bool, format: OpenValue<DeviceFormat>, overBytes: Int64? = nil) {
         self.encoder = encoder
         self.estimatedBytes = estimatedBytes
         self.estimatedMs = estimatedMs
@@ -4989,7 +5021,7 @@ public enum DeviceRow: Codable, Hashable, Sendable {
 public struct DeviceSettings: Codable, Hashable, Sendable {
     public var coverPx: Int64?
     public var folderPurpose: DevicePurpose?
-    public var format: DeviceFormat
+    public var format: OpenValue<DeviceFormat>
     public var id3v1: Bool
     public var limitBytes: Int64?
     public var logClock: DeviceLogClock?
@@ -5000,7 +5032,7 @@ public struct DeviceSettings: Codable, Hashable, Sendable {
     public var reserveBytes: Int64?
     public var scrobblePlays: Bool
     public var whenFull: DeviceWhenFull
-    public init(coverPx: Int64? = nil, folderPurpose: DevicePurpose? = nil, format: DeviceFormat, id3v1: Bool, limitBytes: Int64? = nil, logClock: DeviceLogClock? = nil, onConnect: DeviceOnConnect? = nil, onLibraryChange: DeviceOnLibraryChange? = nil, readPlays: Bool, remindAfterDays: Int64? = nil, reserveBytes: Int64? = nil, scrobblePlays: Bool, whenFull: DeviceWhenFull) {
+    public init(coverPx: Int64? = nil, folderPurpose: DevicePurpose? = nil, format: OpenValue<DeviceFormat>, id3v1: Bool, limitBytes: Int64? = nil, logClock: DeviceLogClock? = nil, onConnect: DeviceOnConnect? = nil, onLibraryChange: DeviceOnLibraryChange? = nil, readPlays: Bool, remindAfterDays: Int64? = nil, reserveBytes: Int64? = nil, scrobblePlays: Bool, whenFull: DeviceWhenFull) {
         self.coverPx = coverPx
         self.folderPurpose = folderPurpose
         self.format = format
@@ -6330,9 +6362,9 @@ public struct Job: Codable, Hashable, Sendable {
     public var startedAtMs: Int64?
     public var state: JobState
     public var sync: SyncSummary?
-    public var target: JobTarget?
+    public var target: OpenValue<JobTarget>?
     public var total: Int64?
-    public init(bytes: Int64, createdAtMs: Int64, done: Int64, error: String? = nil, failed: Int64, finishedAtMs: Int64? = nil, jobId: RitornelID<IDKinds.job>, kind: String, label: String? = nil, scan: ScanSummary? = nil, skipped: Int64, startedAtMs: Int64? = nil, state: JobState, sync: SyncSummary? = nil, target: JobTarget? = nil, total: Int64? = nil) {
+    public init(bytes: Int64, createdAtMs: Int64, done: Int64, error: String? = nil, failed: Int64, finishedAtMs: Int64? = nil, jobId: RitornelID<IDKinds.job>, kind: String, label: String? = nil, scan: ScanSummary? = nil, skipped: Int64, startedAtMs: Int64? = nil, state: JobState, sync: SyncSummary? = nil, target: OpenValue<JobTarget>? = nil, total: Int64? = nil) {
         self.bytes = bytes
         self.createdAtMs = createdAtMs
         self.done = done
@@ -7317,8 +7349,8 @@ public struct PreviewShown: Codable, Hashable, Sendable {
 
 public struct Profile: Codable, Hashable, Sendable {
     public var dsp: Dsp
-    public var target: Target
-    public init(dsp: Dsp, target: Target) {
+    public var target: OpenValue<Target>
+    public init(dsp: Dsp, target: OpenValue<Target>) {
         self.dsp = dsp
         self.target = target
     }

@@ -61,6 +61,9 @@ pub(crate) enum Error {
     DeviceFolder(std::io::Error),
     /// The file a device's rules are in could not be read.
     RulesFile(std::io::Error),
+    /// The device holds a rule this version cannot read, so its rules are
+    /// not replaced.
+    UnreadableRule,
     /// A sync ended with some of it not done.
     SyncInPart,
     /// There was nothing to do it to.
@@ -103,6 +106,10 @@ impl fmt::Display for Error {
             Self::Transcodes(count) => write!(f, "{count} tracks were blocked or failed"),
             Self::DeviceFolder(error) => write!(f, "cannot sync to that folder: {error}"),
             Self::RulesFile(error) => write!(f, "cannot read the rules: {error}"),
+            Self::UnreadableRule => f.write_str(concat!(
+                "the device holds a rule this version cannot read; ",
+                "set its rules with a newer version",
+            )),
             Self::SyncInPart => f.write_str("some of it was not done"),
             Self::Nothing(what) => f.write_str(what),
             Self::Target(why) => write!(f, "target player: {why}"),

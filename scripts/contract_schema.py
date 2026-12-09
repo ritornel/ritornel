@@ -215,6 +215,15 @@ def definition_ref(side, name):
     return f"#/$defs/{side}/$defs/{token}"
 
 
+# The support and HTTP bodies json_schema.rs registers apart from any RPC: each is a root of
+# its own, whatever else names it. Keep in sync with `SUPPORT_ROOTS` there.
+SUPPORT = {
+    "toServer": {"LinkRequest"},
+    "fromServer": {"Receipt", "Topic", "Permission", "TokenRole", "PublicDescriptor",
+                   "Health", "SocketTicket", "LinkGranted"},
+}
+
+
 def is_ops(name):
     return name.startswith("ops.")
 
@@ -236,21 +245,64 @@ def ops_only_refs(doc):
         roots = ops if is_ops(name) else listener
         roots.extend((row["params"], row["result"]))
     inspection = reachable(ops)
-    # json_schema.rs also registers these support and HTTP bodies independently
-    # of any RPC. A reference from ops cannot make one inspection-only.
-    support = {
-        "toServer": {"LinkRequest"},
-        "fromServer": {"Receipt", "Topic", "Permission", "TokenRole", "PublicDescriptor",
-                       "Health", "SocketTicket", "LinkGranted"},
-    }
+    # A reference from ops cannot make a support or HTTP body inspection-only.
     for side, group in doc["$defs"].items():
         for name, node in group["$defs"].items():
             ref = definition_ref(side, name)
-            if name in support.get(side, ()):
+            if name in SUPPORT.get(side, ()):
                 listener.append({"$ref": ref})
             elif ref not in inspection:
                 listener.append(node)
     return inspection - reachable(listener)
+
+
+def open_value(node):
+    """The reference an OpenValue position holds: `anyOf` it or any object, marked open."""
+    if not isinstance(node, dict) or node.get("x-ritornel-enum-class") != "open":
+        return None
+    branches = node.get("anyOf")
+    if not isinstance(branches, list) or len(branches) != 2 or {"type": "object"} not in branches:
+        return None
+    held = next((b for b in branches if b != {"type": "object"}), None)
+    return held["$ref"] if isinstance(held, dict) and held.keys() == {"$ref"} else None
+
+
+def open_only_refs(doc):
+    """Find the fromServer definitions an answer reaches only through an OpenValue position.
+
+    An older client keeps a value it cannot read there whole, so such a definition takes
+    an added branch or word as an open one does. One an answer also reaches elsewhere
+    stays as it is marked.
+    """
+    defs = doc["$defs"].get("fromServer", {}).get("$defs", {})
+    roots = [row["result"] for row in doc["methods"].values()] + [doc.get("event"), doc.get("error")]
+    referenced = {ref for node in [*defs.values(), *roots] for ref in references(node)}
+    # A support or HTTP body is a root, and so is every definition nothing names.
+    roots += [{"$ref": definition_ref("fromServer", name)} for name in defs
+              if name in SUPPORT["fromServer"] or definition_ref("fromServer", name) not in referenced]
+
+    def held(node, found):
+        ref = open_value(node)
+        if ref:
+            found.append((ref, True))
+            return
+        if isinstance(node, dict) and "$ref" in node:
+            found.append((node["$ref"], False))
+        for child in children(node):
+            held(child, found)
+
+    outside, through = set(), set()
+    pending = [(root, False) for root in roots]
+    while pending:
+        node, opened = pending.pop()
+        found = []
+        held(node, found)
+        for ref, wrapped in found:
+            seen = through if opened or wrapped else outside
+            if ref not in seen:
+                seen.add(ref)
+                pending.append((resolve(doc, ref), opened or wrapped))
+    return through - outside
 
 
 class Comparison:
@@ -259,6 +311,7 @@ class Comparison:
         self.new = new
         self.base_version = base_version
         self.version = version
+        self.open_only = open_only_refs(old)
 
     def unchanged(self, a, b):
         if canonical(a) != canonical(b):
@@ -284,7 +337,9 @@ class Comparison:
         stamp = row.get(key)
         return type(stamp) is int and self.base_version < stamp <= self.version
 
-    def compare(self, a, b, side, path, seen=frozenset()):
+    def compare(self, a, b, side, path, seen=frozenset(), opened=False):
+        """Compare old `a` with new `b`. `opened` holds for a definition an answer reaches
+        only through an OpenValue position (`open_only_refs`)."""
         if self.unchanged(a, b):
             return None
         if not isinstance(a, dict) or not isinstance(b, dict):
@@ -305,7 +360,8 @@ class Comparison:
             if a["$ref"] != b["$ref"]:
                 if isinstance(left, dict) and isinstance(right, dict) and enum_class(left) != enum_class(right):
                     return path + ".$ref enum class"
-                issue = self.compare(left, right, side, path + "." + b["$ref"].rsplit("/", 1)[-1], seen)
+                issue = self.compare(left, right, side, path + "." + b["$ref"].rsplit("/", 1)[-1], seen,
+                                     a["$ref"] in self.open_only)
                 if issue:
                     return issue
             # Draft 2020-12 applies siblings of $ref as constraints too.
@@ -316,22 +372,23 @@ class Comparison:
         for key in props:
             if key not in new_props:
                 return f"{path}.{key} removed"
-            issue = self.compare(props[key], new_props[key], side, f"{path}.{key}", seen)
+            issue = self.compare(props[key], new_props[key], side, f"{path}.{key}", seen, opened)
             if issue:
                 return issue
         if side == "toServer":
             for key in new_props.keys() - props.keys():
                 if not self.stamped(new_props[key], "x-ritornel-since"):
                     return f"{path}.{key} needs x-ritornel-since"
-        closed = enum_class(b) != "open"
+        closed = enum_class(b) != "open" and not opened
         for keyword in ("oneOf", "anyOf"):
             if keyword in a or keyword in b:
-                issue = self.union(a.get(keyword, []), b.get(keyword, []), side, path, seen, closed, keyword)
+                issue = self.union(a.get(keyword, []), b.get(keyword, []), side, path, seen, closed, keyword,
+                                   opened)
                 if issue:
                     return issue
         for key in ("items", "additionalProperties"):
             if key in a and key in b:
-                issue = self.compare(a[key], b[key], side, f"{path}.{key}", seen)
+                issue = self.compare(a[key], b[key], side, f"{path}.{key}", seen, opened)
                 if issue:
                     return issue
         handled = ["properties", "required", "anyOf", "oneOf"]
@@ -340,14 +397,14 @@ class Comparison:
             return path
         return None
 
-    def union(self, old, new, side, path, seen, closed, keyword):
+    def union(self, old, new, side, path, seen, closed, keyword, opened=False):
         """Match alternatives independent of order. Preserve tag and payload."""
         if not old or not new:
             return path + "." + keyword
         remaining = list(new)
         for branch in old:
             for i, candidate in enumerate(remaining):
-                if not self.compare(branch, candidate, side, path + "." + keyword, seen):
+                if not self.compare(branch, candidate, side, path + "." + keyword, seen, opened):
                     if keyword == "oneOf" and not self.unchanged(branch, candidate):
                         doc, choices, match = ((self.new, new, candidate) if side == "toServer"
                                                else (self.old, old, branch))
@@ -397,7 +454,8 @@ class Comparison:
                 if name not in current:
                     yield path + " removed"
                 else:
-                    issue = self.compare(definition, current[name], side, path)
+                    opened = definition_ref(side, name) in self.open_only
+                    issue = self.compare(definition, current[name], side, path, opened=opened)
                     if issue:
                         yield issue
         for key in ("methods", "topics", "routes", "capabilities", "capabilityInfo", "tokenRoles"):

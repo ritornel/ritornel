@@ -62,8 +62,10 @@ public extension KeyedEncodingContainer {
     }
 }
 
+// A whole number above `Int64.max` is kept as `unsigned`, never as a `Double`
+// that would round it.
 public enum JSONValue: Hashable, Codable, Sendable {
-    case null, bool(Bool), integer(Int64), number(Double), string(String)
+    case null, bool(Bool), integer(Int64), unsigned(UInt64), number(Double), string(String)
     case array([JSONValue]), object([String: JSONValue])
 
     public init(from decoder: Decoder) throws {
@@ -71,6 +73,7 @@ public enum JSONValue: Hashable, Codable, Sendable {
         if c.decodeNil() { self = .null }
         else if let v = try? c.decode(Bool.self) { self = .bool(v) }
         else if let v = try? c.decode(Int64.self) { self = .integer(v) }
+        else if let v = try? c.decode(UInt64.self) { self = .unsigned(v) }
         else if let v = try? c.decode(Double.self) { self = .number(v) }
         else if let v = try? c.decode(String.self) { self = .string(v) }
         else if let v = try? c.decode([JSONValue].self) { self = .array(v) }
@@ -83,11 +86,40 @@ public enum JSONValue: Hashable, Codable, Sendable {
         case .null: try c.encodeNil()
         case let .bool(v): try c.encode(v)
         case let .integer(v): try c.encode(v)
+        case let .unsigned(v): try c.encode(v)
         case let .number(v): try c.encode(v)
         case let .string(v): try c.encode(v)
         case let .array(v): try c.encode(v)
         case let .object(v): try c.encode(v)
         }
+    }
+}
+
+// A value a server writes whole as one part of an answer: one this client
+// reads, or an object a newer server writes that it cannot, whether its tag
+// or its body is new. Anything but an object is refused. Written back as it
+// came.
+public enum OpenValue<Known: Codable & Hashable & Sendable>: Codable, Hashable, Sendable {
+    case known(Known)
+    case unrecognized([String: JSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let object = try [String: JSONValue](from: decoder)
+        if let known = try? Known(from: decoder) { self = .known(known) }
+        else { self = .unrecognized(object) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .known(value): try value.encode(to: encoder)
+        case let .unrecognized(object): try object.encode(to: encoder)
+        }
+    }
+
+    /// The value, if this client reads it.
+    public var value: Known? {
+        if case let .known(value) = self { return value }
+        return nil
     }
 }
 

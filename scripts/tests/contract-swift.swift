@@ -161,6 +161,46 @@ struct ContractChecks {
         let original = try read(JSONValue.self, text)
         precondition(encoded == original)
 
+        // What a later server answers holds a codec, an MP3 mode, a predicate,
+        // a rule's role and a job's target this client does not know. Each is
+        // kept whole in its place, the rest is read, and every answer is
+        // written back as it came.
+        let laterPath = "crates/ritornel-contract/src/tests/later-answers.json"
+        let laterAnswers = try read([String: JSONValue].self, try String(contentsOfFile: laterPath, encoding: .utf8))
+        func answer<T: Codable>(_ type: T.Type, _ method: String) throws -> T {
+            let sent = laterAnswers[method]!
+            let answered = try decoder.decode(type, from: encoder.encode(sent))
+            let written = try json(answered)
+            precondition(written == sent, "\(method) is written back whole")
+            return answered
+        }
+        let device = try answer(DeviceDetail.self, "devices.get")
+        precondition(device.settings.format.value == nil)
+        precondition(device.rules.map { $0.value != nil } == [true, false, false])
+        let jobs = try answer(JobsList.self, "jobs.list")
+        precondition(jobs.jobs.map { $0.target?.value != nil } == [true, false])
+        let settings = try answer(ServerSettings.self, "server.settings")
+        precondition(settings.transcode?.profiles.value["car"]?.target.value == nil)
+        precondition(settings.transcode?.profiles.value["lossless"]?.target.value == .flac)
+        let serverStatus = try answer(ServerStatus.self, "server.status")
+        precondition(serverStatus.transcode?.profiles.value["phone"]?.target.value == nil)
+        precondition(serverStatus.transcode?.profiles.value["portable"]?.target.value != nil)
+        // A whole number past Int64 is kept exactly in a value kept whole.
+        let counted = #"{"type":"aac","counter":9223372036854775809}"#
+        guard case .unrecognized(let aac) = try read(OpenValue<DeviceFormat>.self, counted) else {
+            preconditionFailure("an unknown format is kept whole")
+        }
+        precondition(aac["counter"] == .unsigned(9_223_372_036_854_775_809))
+        let rewrittenCounter = try json(OpenValue<DeviceFormat>.unrecognized(aac))
+        let sentCounter = try read(JSONValue.self, counted)
+        precondition(rewrittenCounter == sentCounter)
+        let counter = try decoder.decode(UInt64.self, from: encoder.encode(aac["counter"]))
+        precondition(counter == 9_223_372_036_854_775_809)
+        // Only an object is read at an open position.
+        for text in ["42", #""lossless""#, "[]", "null", "true"] {
+            precondition((try? read(OpenValue<DeviceFormat>.self, text)) == nil)
+        }
+
         let peer = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,
                                 capabilities: ["playback"], permissions: Set(PERMISSIONS))
         let headless = ContractPeer(version: CONTRACT_VERSION, minVersion: MIN_CONTRACT_VERSION,

@@ -24,9 +24,10 @@
 //!   client's code, not the wire, and [`wire_digest`] stops before them.
 
 use std::any::TypeId;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
+use serde_json::Value;
 use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::methods::{Method, MethodKind, MethodVisitor, OnSatellite, visit_methods};
@@ -85,7 +86,7 @@ const HEADER: &str = "\
 const FRAMES: &str = include_str!("ts-frames.ts");
 
 /// The hand-written helpers a client runs: `contractsCompatible`, `can`,
-/// `canFeature`, `knownEvent` and `applyServersEvent`.
+/// `canFeature`, `knownEvent`, `known` and `applyServersEvent`.
 const SUPPORT: &str = include_str!("ts-support.ts");
 
 /// The line [`SUPPORT`] follows, where the wire ends.
@@ -451,11 +452,110 @@ export type EventMap = {{
         text.push('\n');
         text.push_str(declaration);
     }
+    text.push_str(&open_tags());
     text.push('\n');
     text.push_str(HELPERS);
     text.push('\n');
     text.push_str(&lf(SUPPORT));
     text
+}
+
+/// What this version reads of each tagged union a server writes as an
+/// `OpenValue`, by the union's name: what `known` in [`SUPPORT`] checks a
+/// value against.
+fn open_tags() -> String {
+    fn held<'a>(node: &'a Value, found: &mut BTreeSet<&'a str>) {
+        let known = crate::json_schema::open_value(node).and_then(|known| known["$ref"].as_str());
+        found.extend(known.and_then(|reference| reference.rsplit('/').next()));
+        match node {
+            Value::Object(members) => members.values().for_each(|member| held(member, found)),
+            Value::Array(items) => items.iter().for_each(|item| held(item, found)),
+            _ => {}
+        }
+    }
+    let document = crate::json_schema::document(false);
+    let answers = &document["$defs"]["fromServer"]["$defs"];
+    let mut names = BTreeSet::new();
+    held(answers, &mut names);
+    let tagged: Vec<(&str, String)> = names
+        .into_iter()
+        .filter_map(|name| Some((name, tag_tree(answers, name, &mut Vec::new())?)))
+        .collect();
+    let trees: String = tagged
+        .iter()
+        .map(|(name, tree)| format!("  {name}: {tree},\n"))
+        .collect();
+    let types: String = tagged
+        .iter()
+        .map(|(name, _)| {
+            format!("  readonly {name}: {{ readonly [K in {name}[\"type\"]]: object }};\n")
+        })
+        .collect();
+    format!(
+        "
+/**
+ * What this version reads of each tagged union a server writes as an
+ * `OpenValue`: each `type` it knows, with what it knows of each required
+ * member that is itself a tagged union, or a closed list of words. What
+ * `known` checks a value against.
+ */
+export const OPEN_TAGS = {{
+{trees}}} as const satisfies {{
+{types}}};
+"
+    )
+}
+
+/// A tagged union of `answers` as `known` checks it: `{ tag: { member: … } }`
+/// for each of its tags, where each required member that is itself a tagged
+/// union is the same again, and one that is a closed list of words is the
+/// list. `None` for a schema that is no tagged union, or one already being
+/// written above it.
+fn tag_tree(answers: &Value, name: &str, within: &mut Vec<String>) -> Option<String> {
+    let variants = answers[name]["oneOf"].as_array()?;
+    if within.iter().any(|outer| outer == name) {
+        return None;
+    }
+    within.push(name.to_owned());
+    let arms: Option<Vec<String>> = variants
+        .iter()
+        .map(|variant| {
+            let tag = variant["properties"]["type"]["const"].as_str()?;
+            let required = variant["required"].as_array().into_iter().flatten();
+            let members: Vec<String> = required
+                .filter_map(Value::as_str)
+                .filter_map(|member| {
+                    let reference = variant["properties"][member]["$ref"].as_str()?;
+                    let held = reference.rsplit('/').next()?;
+                    let inner =
+                        closed_words(&answers[held]).or_else(|| tag_tree(answers, held, within))?;
+                    Some(format!("{member}: {inner}"))
+                })
+                .collect();
+            Some(match members.as_slice() {
+                [] => format!("{}: {{}}", quoted(tag)),
+                _ => format!("{}: {{ {} }}", quoted(tag), members.join(", ")),
+            })
+        })
+        .collect();
+    within.pop();
+    Some(format!("{{ {} }}", arms?.join(", ")))
+}
+
+/// A closed list of words as TypeScript, or `None` for any other schema.
+fn closed_words(schema: &Value) -> Option<String> {
+    if schema["x-ritornel-enum-class"] == "open" {
+        return None;
+    }
+    let words: Option<Vec<String>> = match schema["enum"].as_array() {
+        Some(words) => words.iter().map(|word| word.as_str().map(quoted)).collect(),
+        None => schema["oneOf"]
+            .as_array()?
+            .iter()
+            .map(|arm| arm["const"].as_str().map(quoted))
+            .collect(),
+    };
+    Some(format!("[{}]", words?.join(", ")))
 }
 
 /// Holds the committed `file`, from the repository root, to what the

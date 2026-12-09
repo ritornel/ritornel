@@ -628,9 +628,12 @@ async fn a_scan_runs_as_a_job_and_the_stats_say_what_came_out(via: Via) {
     assert_eq!(started.job.kind, "scan");
     assert_eq!(
         started.job.target,
-        Some(JobTarget::Source {
-            source_id: source.source_id
-        })
+        Some(
+            JobTarget::Source {
+                source_id: source.source_id
+            }
+            .into()
+        )
     );
     // The command sent again names the same job, whatever has become of it.
     assert_eq!(
