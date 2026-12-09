@@ -387,7 +387,7 @@ impl Core {
             (None, None) => {
                 crate::session::SessionGrant::for_role(ritornel_contract::TokenRole::Satellite)
             }
-            (Some(role), None) => crate::session::SessionGrant::for_role(*role),
+            (Some(role), None) => crate::session::SessionGrant::for_role(role.clone()),
             (None, Some(perms)) => {
                 if perms.is_empty() {
                     return Err(
@@ -408,7 +408,7 @@ impl Core {
         // A satellite link cannot hold hub-machine administration permissions
         // (folders:manage, server:manage, services:connect, access:manage).
         let link_max =
-            ritornel_contract::PermissionSet::for_role(ritornel_contract::TokenRole::Personal);
+            ritornel_contract::PermissionSet::for_role(&ritornel_contract::TokenRole::Personal);
         if !link_max.is_superset_of(grant.permissions) {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
@@ -542,7 +542,7 @@ impl Core {
             asked.server_id.into(),
             key,
             &name,
-            grant.role,
+            grant.role.clone(),
             grant.permissions,
         ) {
             Ok(issued) => issued,
@@ -945,7 +945,7 @@ impl Core {
             // Here first: whatever becomes of the write, the token opens
             // nothing more on this run.
             self.end_link_sessions(&[peer.session]);
-            unfinished.push(peer);
+            unfinished.push(peer.clone());
             if let Some(stores) = stores.as_ref() {
                 revoke_all(&mut unfinished, &stores.server);
             }
@@ -1517,7 +1517,7 @@ impl Core {
                     name: session.label,
                     linked_at_ms: session.created_at_ms,
                     permissions: session.permissions.to_vec(),
-                    token_role: session.permissions.exact_role(session.role),
+                    token_role: session.permissions.exact_role(session.role.as_ref()),
                     reachable: health.reachable,
                     last_seen_at_ms: health.last_seen_at_ms,
                     version: health.version,

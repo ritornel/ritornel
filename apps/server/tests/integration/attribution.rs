@@ -90,7 +90,7 @@ fn hello(name: &str) -> HelloParams {
 async fn as_client(server: &Server, session: Id, kind: SubjectKind) -> Client {
     let client = ritornel_engine::Client { session, kind };
     let (outgoing, incoming) =
-        server.connect_in_memory_as(client, PermissionSet::for_role(TokenRole::Personal));
+        server.connect_in_memory_as(client, PermissionSet::for_role(&TokenRole::Personal));
     let client = Client::over_memory(outgoing, incoming);
     client.hello(&hello("attribution-test")).await.unwrap();
     client

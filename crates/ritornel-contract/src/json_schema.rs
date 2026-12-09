@@ -64,7 +64,7 @@ const STRICT_WITHIN_PARAMS: &[&str] = &[
 
 /// Open enums declared `in_params`: open where a server writes them, and
 /// closed in `toServer`, where a server refuses a word it does not know.
-const OPEN_IN_ANSWERS: &[&str] = &["ListKind", "Permission", "SortKey", "Topic"];
+const OPEN_IN_ANSWERS: &[&str] = &["ListKind", "Permission", "SortKey", "TokenRole", "Topic"];
 
 /// The file, from the repository root.
 const FILE: &str = "contract/contract.json";
@@ -286,6 +286,29 @@ fn not_null(schema: &mut Value) {
     }
 }
 
+/// An open word list as Draft 2020-12 reads it: one of its words, or any
+/// other string, which a newer peer may send. The words stay together in
+/// the first of two branches, each with its description, for a generator,
+/// and `x-ritornel-enum-class` says what the second does.
+fn open_words(schema: &mut Value) {
+    let Some(fields) = schema.as_object_mut() else {
+        return;
+    };
+    let words = match (fields.get("enum"), fields.get("oneOf")) {
+        (Some(Value::Array(words)), None) => words.iter().all(Value::is_string),
+        (None, Some(Value::Array(arms))) => arms.iter().all(|arm| arm["const"].is_string()),
+        _ => false,
+    };
+    if !words || fields.get("x-ritornel-enum-class") != Some(&json!("open")) {
+        return;
+    }
+    let named: Map<_, _> = ["type", "enum", "oneOf"]
+        .into_iter()
+        .filter_map(|key| fields.remove_entry(key))
+        .collect();
+    fields.insert("anyOf".into(), json!([named, { "type": "string" }]));
+}
+
 /// Collect only the selected methods' types, alongside the event, error and HTTP roots.
 pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> Value {
     let mut table = Table::default();
@@ -357,6 +380,8 @@ pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> V
     for name in OPEN_IN_ANSWERS {
         output[*name]["x-ritornel-enum-class"] = json!("open");
     }
+    input.values_mut().for_each(open_words);
+    output.values_mut().for_each(open_words);
     // A server leaves out a member it may, and never writes it as `null`.
     output.values_mut().for_each(without_optional_null);
     in_name_order(json!({

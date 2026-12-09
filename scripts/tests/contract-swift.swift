@@ -95,6 +95,30 @@ struct ContractChecks {
         precondition(status.permissions == [.unrecognized("future"), .libraryRead])
         let (shown, linked) = (try json(status), try read(JSONValue.self, satellite))
         precondition(shown == linked)
+        // A newer server of a range this client shares names a role, a
+        // setting's origin and a source's kind this client does not know.
+        let descriptor = #"{"serverId":"server_\#(raw)","name":"desk","role":"hub","revision":1,"#
+            + #""contractVersion":19,"minContractVersion":18,"capabilities":[],"#
+            + #""limits":{"maxMessageBytes":1048576,"maxPageRows":500},"lists":[],"#
+            + #""imageSizes":[64],"permissions":["library:read"],"tokenRole":"curator"}"#
+        let greeted = try read(Descriptor.self, descriptor)
+        precondition(greeted.tokenRole == .unrecognized("curator") && greeted.contractVersion == 19)
+        let (descriptorShown, descriptorSent) = (try json(greeted), try read(JSONValue.self, descriptor))
+        precondition(descriptorShown == descriptorSent)
+        let setting = #"{"setBy":"policy","value":"on"}"#
+        let given = try read(OptionalSetting.self, setting)
+        precondition(given.setBy == .unrecognized("policy"))
+        let (shownSetting, sentSetting) = (try json(given), try read(JSONValue.self, setting))
+        precondition(shownSetting == sentSetting)
+        let source = #"{"kind":"network","name":"shared","sourceId":"source_\#(raw)"}"#
+        let added = try read(Source.self, source)
+        precondition(added.kind == .unrecognized("network"))
+        let (shownSource, sentSource) = (try json(added), try read(JSONValue.self, source))
+        precondition(shownSource == sentSource)
+        // A hello names a kind of client its server may not know: it greets it.
+        let hello = #"{"name":"tv","kind":"tv","version":"1","contractVersion":19,"minContractVersion":18}"#
+        let tv = try read(HelloParams.self, hello)
+        precondition(tv.kind == .unrecognized("tv"))
         // A saved query read from the server keeps an order this client does
         // not know, and is written back unchanged.
         let query = #"{"sort":[{"key":"future"}],"text":"x"}"#

@@ -295,7 +295,7 @@ async fn server_logs_filters_caps_handles_missing_and_enforces_permissions() {
 
         // Low-privilege roles cannot read server logs or runtime diagnostics.
         for role in [TokenRole::Guest, TokenRole::Satellite, TokenRole::Monitor] {
-            let low = connect_role(&server, role).await;
+            let low = connect_role(&server, role.clone()).await;
             let err = low
                 .call::<OpsLogsCall>(&OpsLogsParams::default())
                 .await

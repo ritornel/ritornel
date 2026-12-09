@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 struct Table<'a> {
     defs: &'a Map<String, Value>,
@@ -64,6 +64,11 @@ impl Table<'_> {
 
     fn shape(&mut self, schema: &Value) -> Option<String> {
         if let Some(branches) = schema["anyOf"].as_array() {
+            // An open word list takes any string: it holds no object or tag.
+            if schema["x-ritornel-enum-class"] == "open" {
+                assert!(branches.contains(&json!({ "type": "string" })), "{schema}");
+                return None;
+            }
             let [inner, null] = branches.as_slice() else {
                 panic!("unsupported union: {schema}")
             };

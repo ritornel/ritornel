@@ -44,37 +44,28 @@ impl ServerRole {
     }
 }
 
-/// What sort of program a client is. It is for logs and for display, and
-/// never decides access: the session does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ClientKind {
-    /// The desktop app.
-    Desktop,
-    /// A page in a browser.
-    Browser,
-    /// A phone app.
-    Phone,
-    /// A command-line program, such as `ritornelctl`.
-    Cli,
-    /// The agent adapter.
-    Agent,
-    /// Another Ritornel server: a satellite, through its link.
-    Server,
-}
-
-impl ClientKind {
-    /// The kind as it is written on the wire.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Desktop => "desktop",
-            Self::Browser => "browser",
-            Self::Phone => "phone",
-            Self::Cli => "cli",
-            Self::Agent => "agent",
-            Self::Server => "server",
-        }
+open_enum! {
+    /// What sort of program a client is. It is for logs and for display, and
+    /// never decides access: the session does.
+    ///
+    /// The set is open, and in `server.hello`'s params too: a hello is read
+    /// before either side knows the other's contract, so a server greets a
+    /// newer client of a kind it does not know and takes it for no kind it
+    /// knows. The kind is written only to the hello's log line, escaped,
+    /// and never to a session or a library record.
+    pub enum ClientKind {
+        /// The desktop app.
+        Desktop = "desktop",
+        /// A page in a browser.
+        Browser = "browser",
+        /// A phone app.
+        Phone = "phone",
+        /// A command-line program, such as `ritornelctl`.
+        Cli = "cli",
+        /// The agent adapter.
+        Agent = "agent",
+        /// Another Ritornel server: a satellite, through its link.
+        Server = "server",
     }
 }
 
@@ -311,6 +302,7 @@ pub struct Descriptor {
     pub permissions: Vec<Permission>,
     /// The named role this session's permissions match, when unchanged from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(as = "Option<crate::open::Open<TokenRole>>"))]
     pub token_role: Option<TokenRole>,
     /// On a satellite, the permissions its hub link holds when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1086,13 +1078,7 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(role).unwrap(), role.as_str());
         }
-        for kind in [
-            ClientKind::Desktop,
-            ClientKind::Browser,
-            ClientKind::Phone,
-            ClientKind::Cli,
-            ClientKind::Agent,
-        ] {
+        for kind in ClientKind::ALL {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
         }
     }
@@ -1146,6 +1132,30 @@ mod tests {
         );
         assert!(public().has(capability::LINK));
         assert!(!public().has("albums.collapse"));
+    }
+
+    /// A newer server's descriptor, of a contract this side shares, names a
+    /// role this side does not know: it is read, and written back as it came.
+    #[test]
+    fn a_descriptor_naming_an_unknown_role_is_read_and_kept() {
+        let wire = json!({
+            "serverId": "server_11111111111111111111111111111111",
+            "name": "desk",
+            "role": "hub",
+            "revision": 1,
+            "contractVersion": 19,
+            "minContractVersion": 18,
+            "capabilities": [],
+            "limits": { "maxMessageBytes": 1_048_576, "maxPageRows": 500 },
+            "lists": [],
+            "imageSizes": [64],
+            "permissions": ["library:read"],
+            "tokenRole": "curator",
+        });
+        let read: Descriptor = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(read.token_role, Some(TokenRole::parse("curator")));
+        assert!(!read.token_role.as_ref().unwrap().is_known());
+        assert_eq!(serde_json::to_value(&read).unwrap(), wire);
     }
 
     #[test]

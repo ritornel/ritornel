@@ -1144,8 +1144,8 @@ mod tests {
 
     #[test]
     fn every_command_requires_a_scoped_permission_or_link_session() {
-        let guest = PermissionSet::for_role(TokenRole::Guest);
-        let monitor = PermissionSet::for_role(TokenRole::Monitor);
+        let guest = PermissionSet::for_role(&TokenRole::Guest);
+        let monitor = PermissionSet::for_role(&TokenRole::Monitor);
         for method in METHODS {
             // Every command must be guarded by at least one permission or be link-only.
             if method.kind == MethodKind::Command {

@@ -17,7 +17,10 @@
 //!   [`TOLERANT_TO_SERVER`] names;
 //! - every enum and tagged union is closed but for one annotated
 //!   `x-ritornel-enum-class: "open"`, and its Rust reader agrees: a closed
-//!   one refuses a value it does not know, and an open one reads it.
+//!   one refuses a value it does not know, and an open one reads it. Only
+//!   [`OPEN_IN_TO_SERVER`] is open in what a server reads;
+//! - an open word list takes any string as Draft 2020-12 reads it, and a
+//!   closed one only its words.
 //!
 //! That no plain field is named `type` is read from the source, in
 //! `source_audit.rs`. An exception is a named entry in one of the lists
@@ -121,6 +124,12 @@ const LOOSE_PARAMS: &[Exception] = &[];
 /// hello is read before either side knows the other's contract version, so
 /// a peer outside the range hears `unsupported` whatever new field it sends.
 const HELLO: (&str, &str) = ("server.hello", "HelloParams");
+
+/// The enums open in what a server reads: the kind of client a hello names,
+/// read before either side knows the other's contract version, so that a
+/// newer client of a kind this server does not know is greeted. A server
+/// refuses a word it does not know of any other.
+const OPEN_IN_TO_SERVER: &[&str] = &["ClientKind"];
 
 /// The definitions in `toServer` that take fields they do not know, each
 /// read where either side may be of a newer contract: a hello and what it
@@ -1202,7 +1211,7 @@ fn every_enums_class_is_what_its_rust_reader_does() {
     assert!(rust.remove(&("Event".into(), "read only")));
     rust.insert(("Event".into(), "open"));
     let read_open = open_in_to_server(&document);
-    assert!(read_open.is_empty(), "open in toServer: {read_open:?}");
+    assert_eq!(read_open, OPEN_IN_TO_SERVER, "open in toServer");
     let classes = enum_classes(&document);
     // A type whose two directions differ in class is listed twice.
     let schema: BTreeSet<_> = classes
@@ -1214,6 +1223,147 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         drift.is_empty(),
         "unlisted, or the schema and Rust disagree: {drift:?}"
     );
+}
+
+/// Whether `schema` holds `value` as Draft 2020-12 reads it, for the
+/// keywords a word list's schema uses; any other fails the test.
+fn holds(document: &Value, schema: &Value, value: &Value) -> bool {
+    const READ: &[&str] = &["$ref", "anyOf", "const", "enum", "oneOf", "type"];
+    const SAID: &[&str] = &["description", "x-ritornel-enum-class", "x-ritornel-since"];
+    for key in schema.as_object().unwrap().keys() {
+        assert!(
+            READ.contains(&key.as_str()) || SAID.contains(&key.as_str()),
+            "{key}"
+        );
+    }
+    let target = schema["$ref"].as_str().map(|reference| {
+        let pointer = reference.strip_prefix('#').unwrap();
+        document.pointer(pointer).unwrap()
+    });
+    let held = |arm: &&Value| holds(document, arm, value);
+    let arms = |key: &str| {
+        schema[key]
+            .as_array()
+            .map(|arms| arms.iter().filter(held).count())
+    };
+    target.is_none_or(|target| holds(document, target, value))
+        && match &schema["type"] {
+            Value::Null => true,
+            Value::String(kind) if kind == "string" => value.is_string(),
+            kind => panic!("unread type {kind}"),
+        }
+        && schema.get("const").is_none_or(|word| word == value)
+        && schema["enum"]
+            .as_array()
+            .is_none_or(|words| words.contains(value))
+        && arms("oneOf").is_none_or(|held| held == 1)
+        && arms("anyOf").is_none_or(|held| held > 0)
+}
+
+/// The open enums that are not word lists: an event on a topic a client
+/// does not know is passed over, and no schema of words says so.
+const OPEN_UNIONS: &[&str] = &["Event"];
+
+/// The words of a list of string words and nothing else, a plain `enum` or
+/// a `oneOf` whose every arm is one string `const`, with its description;
+/// `None` for any other schema.
+fn string_words(schema: &Value) -> Option<Vec<Value>> {
+    let fields = schema.as_object()?;
+    let listed = ["type", "enum", "oneOf", "description"];
+    if !fields.keys().all(|key| listed.contains(&key.as_str()))
+        || fields.get("type").is_some_and(|kind| kind != "string")
+    {
+        return None;
+    }
+    let words: Vec<Value> = match (&schema["enum"], &schema["oneOf"]) {
+        (Value::Array(words), Value::Null) => words.clone(),
+        (Value::Null, Value::Array(arms)) => arms.iter().map(|arm| arm["const"].clone()).collect(),
+        _ => return None,
+    };
+    words.iter().all(Value::is_string).then_some(words)
+}
+
+/// Whether `schema` names a string word anywhere among its values, as every
+/// word list does: a plain `enum`, or a `oneOf` with an arm that is one.
+fn names_a_word(schema: &Value) -> bool {
+    let word = |value: &Value| value["const"].is_string() || value["enum"].is_array();
+    schema["enum"].is_array()
+        || schema["oneOf"]
+            .as_array()
+            .is_some_and(|arms| arms.iter().any(word))
+}
+
+/// The words of `name`'s definition on `side` and whether it is open; `None`
+/// for a definition that is no word list. A word list in any other shape
+/// fails the test: an open one is exactly its words and any other string,
+/// and a closed one exactly its words.
+fn word_list(side: &str, name: &str, schema: &Value) -> Option<(Vec<Value>, bool)> {
+    let open = schema["x-ritornel-enum-class"] == "open";
+    if open && OPEN_UNIONS.contains(&name) {
+        assert!(schema.get("anyOf").is_none(), "{side}.{name} is wrapped");
+        return None;
+    }
+    if !open {
+        return names_a_word(schema).then(|| {
+            let words = string_words(schema);
+            (
+                words.unwrap_or_else(|| panic!("{side}.{name} has other values")),
+                false,
+            )
+        });
+    }
+    let said = ["anyOf", "description", "x-ritornel-enum-class"];
+    let keys = schema.as_object().unwrap().keys();
+    assert!(
+        keys.into_iter().all(|key| said.contains(&key.as_str())),
+        "{side}.{name}"
+    );
+    let Some([named, other]) = schema["anyOf"].as_array().map(Vec::as_slice) else {
+        panic!("{side}.{name} is open, and not its words or any other string");
+    };
+    assert_eq!(
+        *other,
+        json!({ "type": "string" }),
+        "{side}.{name} takes another kind of value"
+    );
+    let words = string_words(named);
+    Some((
+        words.unwrap_or_else(|| panic!("{side}.{name} has other values")),
+        true,
+    ))
+}
+
+#[test]
+fn every_open_word_list_takes_any_word_and_a_closed_one_only_its_own() {
+    let document = document(false);
+    let future = json!("future_word");
+    for side in [TO_SERVER, FROM_SERVER] {
+        let definitions = document["$defs"][side]["$defs"].as_object().unwrap();
+        for (name, schema) in definitions {
+            let Some((words, open)) = word_list(side, name, schema) else {
+                continue;
+            };
+            for word in &words {
+                let held = holds(&document, schema, word);
+                assert!(held, "{side}.{name} refuses {word}");
+            }
+            assert_eq!(holds(&document, schema, &future), open, "{side}.{name}");
+            let number = holds(&document, schema, &json!(1));
+            assert!(!number, "{side}.{name} takes a number");
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "toServer.TokenRole has other values")]
+fn a_closed_word_list_with_another_kind_of_value_fails() {
+    let document = document(false);
+    let mut role = document["$defs"][TO_SERVER]["$defs"]["TokenRole"].clone();
+    role["oneOf"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "integer" }));
+    word_list(TO_SERVER, "TokenRole", &role);
 }
 
 #[test]

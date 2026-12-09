@@ -808,13 +808,36 @@ public struct Choice: Codable, Hashable, Sendable {
     }
 }
 
-public enum ClientKind: String, Codable, Hashable, Sendable {
-    case desktop = "desktop"
-    case browser = "browser"
-    case phone = "phone"
-    case cli = "cli"
-    case agent = "agent"
-    case server = "server"
+public enum ClientKind: RawRepresentable, Codable, Hashable, Sendable {
+    case desktop
+    case browser
+    case phone
+    case cli
+    case agent
+    case server
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "desktop": self = .desktop
+        case "browser": self = .browser
+        case "phone": self = .phone
+        case "cli": self = .cli
+        case "agent": self = .agent
+        case "server": self = .server
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .desktop: return "desktop"
+        case .browser: return "browser"
+        case .phone: return "phone"
+        case .cli: return "cli"
+        case .agent: return "agent"
+        case .server: return "server"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct Confirmation: Codable, Hashable, Sendable {
@@ -3119,12 +3142,33 @@ public struct TimeZonePeriod: Codable, Hashable, Sendable {
     }
 }
 
-public enum TokenRole: String, Codable, Hashable, Sendable {
-    case owner = "owner"
-    case personal = "personal"
-    case satellite = "satellite"
-    case guest = "guest"
-    case monitor = "monitor"
+public enum TokenRole: RawRepresentable, Codable, Hashable, Sendable {
+    case owner
+    case personal
+    case satellite
+    case guest
+    case monitor
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "owner": self = .owner
+        case "personal": self = .personal
+        case "satellite": self = .satellite
+        case "guest": self = .guest
+        case "monitor": self = .monitor
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .owner: return "owner"
+        case .personal: return "personal"
+        case .satellite: return "satellite"
+        case .guest: return "guest"
+        case .monitor: return "monitor"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public enum Topic: RawRepresentable, Codable, Hashable, Sendable {
@@ -7757,12 +7801,33 @@ public struct ServersList: Codable, Hashable, Sendable {
     }
 }
 
-public enum SetBy: String, Codable, Hashable, Sendable {
-    case `default` = "default"
-    case file = "file"
-    case environment = "environment"
-    case flag = "flag"
-    case call = "call"
+public enum SetBy: RawRepresentable, Codable, Hashable, Sendable {
+    case `default`
+    case file
+    case environment
+    case flag
+    case call
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "default": self = .`default`
+        case "file": self = .file
+        case "environment": self = .environment
+        case "flag": self = .flag
+        case "call": self = .call
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .`default`: return "default"
+        case .file: return "file"
+        case .environment: return "environment"
+        case .flag: return "flag"
+        case .call: return "call"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct Setting_of_Awake: Codable, Hashable, Sendable {
@@ -7955,8 +8020,21 @@ public struct SourceItems: Codable, Hashable, Sendable {
     }
 }
 
-public enum SourceKind: String, Codable, Hashable, Sendable {
-    case folder = "folder"
+public enum SourceKind: RawRepresentable, Codable, Hashable, Sendable {
+    case folder
+    case unrecognized(String)
+    public init(rawValue: String) {
+        switch rawValue {
+        case "folder": self = .folder
+        default: self = .unrecognized(rawValue)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .folder: return "folder"
+        case let .unrecognized(s): return s
+        }
+    }
 }
 
 public struct SourcesList: Codable, Hashable, Sendable {

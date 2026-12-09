@@ -1409,8 +1409,14 @@ export type Choice = {
 /**
  * What sort of program a client is. It is for logs and for display, and
  * never decides access: the session does.
+ *
+ * The set is open, and in `server.hello`'s params too: a hello is read
+ * before either side knows the other's contract, so a server greets a
+ * newer client of a kind it does not know and takes it for no kind it
+ * knows. The kind is written only to the hello's log line, escaped,
+ * and never to a session or a library record.
  */
-export type ClientKind = "desktop" | "browser" | "phone" | "cli" | "agent" | "server";
+export type ClientKind = "desktop" | "browser" | "phone" | "cli" | "agent" | "server" | (string & {});
 
 /**
  * One column in a SQLite table or view.
@@ -1749,7 +1755,7 @@ export type Descriptor = {
   /**
    * The named role this session's permissions match, when unchanged from it.
    */
-  tokenRole?: TokenRole,
+  tokenRole?: Open<TokenRole>,
   /**
    * On a satellite, the permissions its hub link holds when known.
    */
@@ -6543,7 +6549,8 @@ export type LinkInviteParams = {
   routes?: Array<string>,
   /**
    * The named role to grant the joining satellite. Defaults to `satellite`
-   * when neither `role` nor `permissions` is set.
+   * when neither `role` nor `permissions` is set. A role the hub does
+   * not know is refused.
    */
   role?: TokenRole,
   /**
@@ -9487,7 +9494,7 @@ export type SatelliteStatus = {
   /**
    * The named role matching its permissions, if unchanged from it.
    */
-  tokenRole?: TokenRole,
+  tokenRole?: Open<TokenRole>,
   /**
    * Whether this satellite currently holds an active presence connection to
    * the hub.
@@ -9985,8 +9992,11 @@ export type ServersList = {
 
 /**
  * What gave a setting its value.
+ *
+ * The set is open: a client shows a word a newer server adds as it
+ * came, and decides nothing by it.
  */
-export type SetBy = "default" | "file" | "environment" | "flag" | "call";
+export type SetBy = "default" | "file" | "environment" | "flag" | "call" | (string & {});
 
 /**
  * The params of `devices.set`: what to change, each left out to keep it as
@@ -10369,8 +10379,11 @@ export type SourceItems = {
 
 /**
  * What kind of place a source is.
+ *
+ * The set is open: a client shows a source of a kind a newer server
+ * adds by the word it came as.
  */
-export type SourceKind = "folder";
+export type SourceKind = "folder" | (string & {});
 
 /**
  * The params of `sources.add`.
@@ -11167,6 +11180,10 @@ export type TimeZonesSet = {
  * A named permission bundle used as a starting point when issuing a token.
  *
  * Separate from [`crate::ServerRole`] (whether a server is a hub or satellite).
+ *
+ * The set is open where a server writes it, so a client reads a role a
+ * newer server adds. A role this side does not know grants nothing: a
+ * server refuses it in params, and never keeps it.
  */
 export type TokenRole = "owner" | "personal" | "satellite" | "guest" | "monitor";
 

@@ -12,13 +12,15 @@ use crate::Receipt;
 use crate::{ArtistId, RecordingId, ReleaseGroupId, ReleaseId, TrackId};
 use crate::{CommandId, ImportRunId, JobId, ServerId, ServiceAccountId, SourceId};
 
-/// What kind of place a source is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SourceKind {
-    /// A folder of master files: the whole of one named root.
-    Folder,
+open_enum! {
+    /// What kind of place a source is.
+    ///
+    /// The set is open: a client shows a source of a kind a newer server
+    /// adds by the word it came as.
+    pub enum SourceKind {
+        /// A folder of master files: the whole of one named root.
+        Folder = "folder",
+    }
 }
 
 /// One place the library's items come from.

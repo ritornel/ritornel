@@ -253,6 +253,40 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_servers_setting_origin_and_source_kind_are_kept() {
+        let setting = json!({ "value": "on", "setBy": "policy" });
+        let read: OptionalSetting = serde_json::from_value(setting.clone()).unwrap();
+        assert_eq!(read.set_by, SetBy::parse("policy"));
+        assert_eq!(printed::<OptionalSetting>(&setting), setting);
+        let source = json!({
+            "sourceId": "source_0123456789abcdef0123456789abcdef",
+            "name": "shared",
+            "kind": "network",
+        });
+        let read: Source = serde_json::from_value(source.clone()).unwrap();
+        assert_eq!(
+            (read.kind.as_str(), read.kind.is_known()),
+            ("network", false)
+        );
+        assert_eq!(printed::<Source>(&source), source);
+    }
+
+    #[test]
+    fn invite_params_refuse_unknown_role() {
+        let params = json!({ "role": "curator" });
+        assert!(serde_json::from_value::<LinkInviteParams>(params).is_err());
+        let params = json!({ "role": "personal" });
+        let read: LinkInviteParams = serde_json::from_value(params).unwrap();
+        assert_eq!(read.role, Some(TokenRole::Personal));
+        let params = LinkInviteParams {
+            role: Some(TokenRole::parse("curator")),
+            ..LinkInviteParams::default()
+        };
+        let written = serde_json::to_value(params).unwrap();
+        assert!(serde_json::from_value::<LinkInviteParams>(written).is_err());
+    }
+
+    #[test]
     fn topics_params_refuse_unknown_topic() {
         let params = json!({ "topics": ["servers", "weather"] });
         assert!(serde_json::from_value::<TopicsParams>(params).is_err());

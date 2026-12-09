@@ -76,23 +76,23 @@ impl<S: Send + Sync> FromRequestParts<S> for Transport {
 /// Verified caller (and linked peer, if any) produced exclusively by
 /// [`enforce`]. Extracting this in a route handler guarantees the request
 /// cleared the shared credential-transport gate.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Authenticated {
     caller: Caller,
     peer: Option<Peer>,
 }
 
 impl Authenticated {
-    pub(super) const fn caller(&self) -> Caller {
-        self.caller
+    pub(super) fn caller(&self) -> Caller {
+        self.caller.clone()
     }
 
     pub(super) const fn has(&self, permission: &Permission) -> bool {
         self.caller.grant.permissions.contains(permission)
     }
 
-    pub(super) const fn peer(&self) -> Option<Peer> {
-        self.peer
+    pub(super) fn peer(&self) -> Option<Peer> {
+        self.peer.clone()
     }
 }
 
@@ -103,7 +103,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Authenticated {
         parts
             .extensions
             .get::<Self>()
-            .copied()
+            .cloned()
             .ok_or_else(|| unauthorized(true))
     }
 }
@@ -272,9 +272,10 @@ pub(super) async fn enforce(
     let Some(auth) = authenticated else {
         return unauthorized(transport.allows_credentials());
     };
+    let peer = auth.peer.clone();
     request.extensions_mut().insert(auth);
 
-    let Some(peer) = auth.peer else {
+    let Some(peer) = peer else {
         return next.run(request).await;
     };
     // A request of a link session ends with it, however much of its answer is

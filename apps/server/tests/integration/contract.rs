@@ -480,10 +480,10 @@ async fn a_folder_is_added_as_a_source_once_and_only_where_there_is_one(via: Via
     assert_eq!(
         (
             added.source.name.as_str(),
-            added.source.kind,
+            &added.source.kind,
             added.source.path.as_deref()
         ),
-        ("main", SourceKind::Folder, Some(path))
+        ("main", &SourceKind::Folder, Some(path))
     );
     assert_eq!(
         client

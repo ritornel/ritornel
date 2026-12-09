@@ -148,6 +148,33 @@ impl ritornel_engine::Clock for SetClock {
     }
 }
 
+/// Puts `to` for `from` in the one stored result of `method` in the
+/// `library.db` at `db_path`, as a newer server or a damaged file might
+/// have left it. The trigger that keeps a stored result as it was written
+/// is set aside for this change alone.
+pub(crate) fn rewrite_stored_result(db_path: &Path, method: &str, from: &str, to: &str) {
+    const GUARD: &str = "library_revision_identity";
+    let mut db = rusqlite::Connection::open(db_path).unwrap();
+    let tx = db.transaction().unwrap();
+    let guard: String = tx
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = ?1",
+            [GUARD],
+            |row| row.get(0),
+        )
+        .unwrap();
+    tx.execute_batch(&format!("DROP TRIGGER {GUARD}")).unwrap();
+    let sql = "UPDATE library_revision SET result_json = replace(result_json, ?2, ?3)
+               WHERE method = ?1 AND instr(result_json, ?2) > 0";
+    assert_eq!(
+        tx.execute(sql, (method, from, to)).unwrap(),
+        1,
+        "{method}: {from}"
+    );
+    tx.execute_batch(&guard).unwrap();
+    tx.commit().unwrap();
+}
+
 /// Stages a closed listen, due at `now_ms`, in the `server.db` at `db_path`.
 pub(crate) fn stage_closed(db_path: &Path, listen_id: Id, now_ms: i64) {
     let server_id = Id::from_bytes([1; 16]);
