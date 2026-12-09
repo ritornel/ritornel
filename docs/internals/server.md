@@ -181,10 +181,11 @@ Settings resolve in order: **CLI flag -> `RITORNEL_*` env var -> `config.toml` -
 
 `--data-dir` / `RITORNEL_DATA_DIR` selects `<data-dir>` before reading `config.toml`; `--output` (`default`, `null`, `none`) selects audio output.
 
-Two switches isolate one run, so that a second server can run beside another on the same machine, such as one rehearsing on a copy of a library. Each is on with its flag, or with its variable set to `1` or `true` (in any case, such as `TRUE`); `0`, `false` (in any case) or empty leaves it off, and any other value is refused (`ConfigError::Switch`). Neither is a `config.toml` key or a `server.settings` field.
+Three switches isolate one run, so that a second server can run beside another on the same machine, such as one rehearsing on a copy of a library. Each is on with its flag, or with its variable set to `1` or `true` (in any case, such as `TRUE`); `0`, `false` (in any case) or empty leaves it off, and any other value is refused (`ConfigError::Switch`). None is a `config.toml` key or a `server.settings` field.
 
 | Switch | Flag | Env var | Effect |
 |---|---|---|---|
+| No watch | `--no-watch` | `RITORNEL_NO_WATCH` | Skips automatic folder watching and rescans for this run. The stored watching preference is preserved. |
 | No volumes | `--no-volumes` | `RITORNEL_NO_VOLUMES` | No `SystemVolumes` or `SystemMtp` host: the machine's mounted players, cards and USB players are not watched, listed or synced to |
 | No media session | `--no-media-session` | `RITORNEL_NO_MEDIA_SESSION` | The player is not shown in Now Playing, MPRIS or the media transport controls, and takes no media keys |
 
@@ -214,7 +215,7 @@ Logs (`apps/server/src/logs.rs`) write daily-rotated JSON lines (`server.YYYY-MM
 - **Pure, in-memory, and in-process suites:** `ritornel-domain` runs pure unit/property tests; `ritornel-store`, `ritornel-catalog`, `ritornel-history`, and `ritornel-engine` test against SQLite's shared `memdb` VFS with injected `Clock`/`Entropy`; `apps/server/tests/` tests real listeners in-process and spawns `ritornel-server` for lock, crash, and owned-shutdown cases.
 - **Deterministic timing:** Tests wait on events/conditions with backstop deadlines rather than sleeps (`scripts/check-test-sleeps.py` enforces `// sleep:` justifications; rules in [`AGENTS.md`](../../AGENTS.md)). Scratch directories use `tempfile`, and nextest's `ci` profile bounds tests to 5 minutes.
 - **Test builds and shipped builds:** Two features of `ritornel-server`, off by default and in every shipped build, are on in every test build through the package's dev-dependency on itself. `test-hooks` reads the `RITORNEL_TEST_*` variables (`serve::apply_test_hooks`: a fast null output, loopback Last.fm and MusicBrainz, the machine's name, a scan's step size) and keeps the crash tests' fail points, which abort the server where a crash would (`fail_point`). `invent` brings in `ritornel_engine::invent`, the hidden `invent` command and `serve --invent-churn`; `scripts/desktop.sh` builds the server with it for the desktop app's invented library. `invent` fills only a new data directory: it refuses one that has a `server.db` or `library.db`, or either's write-ahead log, once it holds the lock and before anything else there is opened, removed, created or closed to others (`HeldDir::take_if`). `scripts/check-shipped-server.py` (`mise run shipped-server`, and CI on the headless hub and arm64 player) checks that a shipped build holds no `RITORNEL_TEST_` name, refuses `invent`, and starts with both isolation switches.
-- **Snapshots and fixtures:** `mise run schema` and `mise run contract` regenerate `schema/*.sql` and `contract/*`; CI tests fail on drift. `ritornel-diff` verifies offline that a restore put back every durable row and rebuilt projections match.
+- **Snapshots and fixtures:** `mise run schema` and `mise run contract` regenerate `schema/*.sql` and `contract/*`; CI tests fail on drift. `ritornel-diff` checks restores of durable-only backups, a format no shipped command produces today. For an on-demand backup, follow [Comparing an on-demand backup](cutover.md#comparing-an-on-demand-backup), including the FTS5 integrity check on both verification copies.
 
 ## Decisions
 

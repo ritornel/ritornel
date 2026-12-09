@@ -5,7 +5,7 @@
 //!                       [--log-level <level>] [--output <output>]
 //!                       [--backup-dir <dir>] [--name <name>]
 //!                       [--cache-budget <size>] [--volume-curve <curve>]
-//!                       [--no-volumes] [--no-media-session]
+//!                       [--no-volumes] [--no-media-session] [--no-watch]
 //! ritornel-server credential rotate [--data-dir <dir>]
 //! ritornel-server service install [--data-dir <dir>]
 //! ritornel-server service uninstall | status
@@ -35,7 +35,7 @@ Usage:
                         [--log-level <level>] [--output <output>]
                         [--backup-dir <dir>] [--name <name>]
                         [--cache-budget <size>] [--volume-curve <curve>]
-                        [--no-volumes] [--no-media-session]
+                        [--no-volumes] [--no-media-session] [--no-watch]
   ritornel-server credential rotate [--data-dir <dir>]
   ritornel-server service install [--data-dir <dir>]
   ritornel-server service uninstall | status
@@ -109,6 +109,7 @@ Options:
   --volume-curve <curve>
                         How player volume maps to output gain: cubic or
                         log. The default is cubic
+  --no-watch            Skip automatic folder watching and rescans for this run
   --no-volumes          Leave this machine's mounted players, cards and
                         USB players alone: none is watched, listed or
                         synced to. For a server run beside another on the
@@ -135,14 +136,15 @@ Environment:
   RITORNEL_TRANSCODE_PROFILES    Named profiles when --transcode-profiles is not given
   RITORNEL_CACHE_BUDGET The cache budget, when --cache-budget is not given
   RITORNEL_VOLUME_CURVE The volume curve, when --volume-curve is not given
+  RITORNEL_NO_WATCH     1 or true for --no-watch, when it is not given
   RITORNEL_NO_VOLUMES   1 or true for --no-volumes, when it is not given
   RITORNEL_NO_MEDIA_SESSION
                         1 or true for --no-media-session, when it is not
                         given
 
 A setting is read from its flag, then its environment variable, then
-config.toml in the data directory, then its default. --no-volumes and
---no-media-session are for one run, and config.toml has neither.
+config.toml in the data directory, then its default. The isolation switches
+--no-volumes, --no-media-session and --no-watch apply only to this run.
 
 Exit codes:
   0    Stopped cleanly
@@ -227,6 +229,8 @@ pub(crate) struct ServeArgs {
     pub(crate) no_volumes: bool,
     #[arg(long)]
     pub(crate) no_media_session: bool,
+    #[arg(long)]
+    pub(crate) no_watch: bool,
 }
 
 /// What a wrong command line is answered with. The messages are fixed and
@@ -391,6 +395,7 @@ mod tests {
             transcode_profiles: None,
             no_volumes: true,
             no_media_session: true,
+            no_watch: true,
         }));
         for line in [
             &[
@@ -410,6 +415,7 @@ mod tests {
                 "log",
                 "--no-volumes",
                 "--no-media-session",
+                "--no-watch",
             ][..],
             &[
                 "serve",
@@ -423,6 +429,7 @@ mod tests {
                 "--cache-budget",
                 "8 GiB",
                 "--no-media-session",
+                "--no-watch",
                 "--volume-curve",
                 "log",
                 "--no-volumes",
@@ -440,6 +447,7 @@ mod tests {
                 "--volume-curve=log",
                 "--no-volumes",
                 "--no-media-session",
+                "--no-watch",
             ],
         ] {
             assert_eq!(parse(args(line)).unwrap().command, expected, "{line:?}");

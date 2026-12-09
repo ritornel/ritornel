@@ -54,6 +54,7 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
         transcode_workers: args.transcode_workers.clone(),
         transcode_cache_budget: args.transcode_cache_budget.clone(),
         transcode_profiles: args.transcode_profiles.clone(),
+        no_watch: args.no_watch,
         no_volumes: args.no_volumes,
         no_media_session: args.no_media_session,
     };
@@ -78,7 +79,10 @@ pub(crate) fn serve(args: &ServeArgs, env: Env<'_>, out: &mut dyn Write) -> Resu
     let mut jobs = Run {
         external_players: Some(settings.external_players.clone()),
         boot_id: Some(boot_id),
-        watch: crate::WatchRun::on(),
+        watch: crate::WatchRun {
+            on: !settings.no_watch,
+            ..Default::default()
+        },
         backup_dir: settings.backup_dir.clone(),
         keep_awake: true,
         name: settings.name.clone(),
