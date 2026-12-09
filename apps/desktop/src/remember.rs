@@ -9,7 +9,9 @@
 //! How the app looks (`Looks`) is also held for the app's life as a global,
 //! so that a change made in Settings is followed at once in the main window.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use gpui::{App, Global};
 
@@ -110,11 +112,19 @@ fn read_from(read: &Value) -> Remembered {
 
 pub(crate) fn save(remembered: &Remembered) {
     let Some(path) = path() else { return };
-    let text = written(remembered);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, text.to_string());
+    let _ = replace(&path, |file| {
+        serde_json::to_writer(file, &written(remembered)).map_err(io::Error::from)
+    });
+}
+
+fn replace(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 /// What the file says.
@@ -197,6 +207,66 @@ pub(crate) fn set_play_on(place: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::io::Write;
+
+    #[test]
+    fn overwrite_publishes_only_the_complete_state() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("remembered.json");
+        let old = br#"{"wall":"artists"}"#;
+        replace(&path, |file| file.write_all(old))?;
+        replace(&path, |file| {
+            file.write_all(br#"{"wall":"#)?;
+            assert_eq!(std::fs::read(&path)?, old);
+            file.write_all(br#""albums"}"#)
+        })?;
+        assert_eq!(std::fs::read(&path)?, br#"{"wall":"albums"}"#);
+        assert_eq!(std::fs::read_dir(scratch.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_write_keeps_previous_state() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("remembered.json");
+        let old = br#"{"wall":"artists"}"#;
+        std::fs::write(&path, old)?;
+        assert!(
+            replace(&path, |file| {
+                file.write_all(b"{")?;
+                Err(io::ErrorKind::Interrupted.into())
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path)?, old);
+        assert_eq!(std::fs::read_dir(scratch.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_rename_cleans_up_staged_file() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("remembered.json");
+        let old = br#"{"wall":"artists"}"#;
+        std::fs::write(&path, old)?;
+        // Unix rename requires a directory when the destination ends with '/'.
+        #[cfg(unix)]
+        let target = path.join("");
+        // On Windows, an open handle without FILE_SHARE_DELETE vetoes replacement.
+        #[cfg(windows)]
+        let (_held, target) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            (
+                File::options().read(true).share_mode(1).open(&path)?,
+                path.clone(),
+            )
+        };
+        assert!(replace(&target, |file| file.write_all(b"{}")).is_err());
+        assert_eq!(std::fs::read(&path)?, old);
+        assert_eq!(std::fs::read_dir(scratch.path())?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn the_volume_control_and_the_place_played_on_are_kept_and_read_back() {

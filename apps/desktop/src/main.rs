@@ -198,22 +198,9 @@ fn main() {
         cx.set_global(remember::Looks::remembered());
         let scripted = args.script.is_some();
         settings::install(link.clone(), scripted, cx);
-        // Quit stops a server the app started; one it found it leaves.
-        let quitting = link.clone();
-        cx.on_action(move |_: &frame::Quit, cx| {
-            quitting.read(cx).stop_started();
-            cx.quit();
-        });
-        // The app ending stops a server it holds (`platform::SERVER_APART`
-        // says whether it holds one): where closing the window ends it,
-        // the server is apart, and plays on.
-        let stopping = link.clone();
-        cx.on_app_quit(move |cx| {
-            stopping.read(cx).stop_owned();
-            logs::lifecycle("desktop stopped");
-            async {}
-        })
-        .detach();
+        let stop = link.read(cx).stop_started();
+        platform::defer_native_quit(&stop);
+        install_quit(stop, cx);
         // A test that must not be seen opens on the display it names
         // (`scripts/desktop.sh` resolves one when `RITORNEL_OFFSCREEN=1`),
         // out of the Dock (developer-only).
@@ -298,6 +285,34 @@ fn main() {
         };
         start_or_activate(args.script.clone(), window.into(), cx);
     });
+}
+
+/// Keep the event loop running until the server exits. GPUI's quit observers
+/// have only 200 ms once native termination has begun.
+fn install_quit(stop: link::ServerStop, cx: &mut App) {
+    let action = Rc::new(RefCell::new(Some(stop.clone())));
+    let requested = action.clone();
+    cx.on_action(move |_: &frame::Quit, cx| {
+        let Some(stop) = requested.borrow_mut().take() else {
+            return;
+        };
+        cx.set_quit_mode(gpui::QuitMode::Explicit);
+        cx.spawn(async move |cx| {
+            stop.await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    cx.on_app_quit(move |_| {
+        // An OS shutdown can overtake explicit Quit. Its final callback must
+        // finish any requested stop before the platform terminates the process.
+        if stop.peek().is_none() && (action.borrow().is_none() || !platform::SERVER_APART) {
+            futures::executor::block_on(stop.clone());
+        }
+        logs::lifecycle("desktop stopped");
+        async {}
+    })
+    .detach();
 }
 
 /// Starts a `--script` run without stealing focus, or activates the app normally.

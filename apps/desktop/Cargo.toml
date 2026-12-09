@@ -37,6 +37,7 @@ http-body-util = "=0.1.5"
 futures = "=0.3.34"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
 serde_json = "=1.0.157"
+tempfile = "3.27.0"
 # Folding names as the server does, for type-to-find's lozenge (`find.rs`).
 unicode-normalization = "=0.1.25"
 # Word and character boundaries in the search field (`input.rs`).
@@ -85,7 +86,6 @@ runtime-shaders = ["gpui_platform/runtime_shaders"]
 dev-tools = ["image/png"]
 
 [dev-dependencies]
-tempfile = "3.27.0"
 # GPUI's test platform: windows, focus and input without a display, for
 # the tests of what has the keys (`search.rs`). `bench-support` exposes the
 # rendered scene so tests can inspect animated sprites without a GPU.

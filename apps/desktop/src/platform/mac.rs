@@ -76,6 +76,79 @@ pub(crate) fn start(_cx: &mut gpui::App) {
     watch_scrolls();
 }
 
+/// The Dock and logout can ask AppKit to terminate directly, bypassing our
+/// Quit action. AppKit waits for a reply while it continues to dispatch events.
+pub(crate) fn defer_native_quit(stop: &crate::link::ServerStop) {
+    use objc2::MainThreadMarker;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{NSApplication, NSApplicationTerminateReply};
+
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(main);
+    let Some(delegate) = app.delegate() else {
+        return;
+    };
+    let stop = stop.clone();
+    let replying = std::cell::Cell::new(false);
+    let should_terminate = block2::RcBlock::new(move |_: &AnyObject, _: &NSApplication| {
+        if replying.get() {
+            return NSApplicationTerminateReply::TerminateLater;
+        }
+        if stop.peek().is_some() {
+            return NSApplicationTerminateReply::TerminateNow;
+        }
+        replying.set(true);
+        let stop = stop.clone();
+        crate::net::rt().spawn(async move {
+            stop.await;
+            let reply = block2::RcBlock::new(|| {
+                if let Some(main) = MainThreadMarker::new() {
+                    NSApplication::sharedApplication(main).replyToApplicationShouldTerminate(true);
+                }
+            });
+            let run_loop = objc2_foundation::NSRunLoop::mainRunLoop();
+            // AppKit waits in the modal run loop, possibly inside a main-queue
+            // callback. Schedule the reply in that mode and wake the loop.
+            // SAFETY: the mode is AppKit's constant and the block captures nothing.
+            unsafe {
+                let modes = objc2_foundation::NSArray::from_slice(&[
+                    objc2_app_kit::NSModalPanelRunLoopMode,
+                ]);
+                run_loop.performInModes_block(&modes, &reply);
+            }
+            run_loop.getCFRunLoop().wake_up();
+        });
+        NSApplicationTerminateReply::TerminateLater
+    });
+    let object: &AnyObject = (*delegate).as_ref();
+    // SAFETY: GPUI 0.3.13 installs its own delegate before calling us. Add the
+    // optional NSApplicationDelegate method to that class without replacing an
+    // implementation. Its ABI is NSUInteger (self, _cmd, NSApplication *).
+    // The runtime copies the block for the lifetime of the method.
+    let added = unsafe {
+        let imp = objc2::ffi::imp_implementationWithBlock(
+            block2::RcBlock::as_ptr(&should_terminate).cast(),
+        );
+        let added = objc2::ffi::class_addMethod(
+            std::ptr::from_ref(object.class()).cast_mut(),
+            objc2::sel!(applicationShouldTerminate:),
+            imp,
+            c"Q@:@".as_ptr(),
+        );
+        if !added.as_bool() {
+            objc2::ffi::imp_removeBlock(imp);
+        }
+        added.as_bool()
+    };
+    if added {
+        // Refresh AppKit's cached optional delegate methods.
+        app.setDelegate(None);
+        app.setDelegate(Some(&delegate));
+    }
+}
+
 /// The accent chosen in System Settings › Appearance, read now and again
 /// whenever AppKit says the system's colours have changed. Multicolor, the
 /// first choice there, leaves each app its own accent, as Apple's guidance

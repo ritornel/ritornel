@@ -21,6 +21,8 @@ use std::process::Child;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use gpui::{AppContext, Context, EventEmitter, Task};
 use ritornel_client::launch::{Launcher, Program};
 use ritornel_client::local::LocalServer;
@@ -264,34 +266,40 @@ impl Link {
         self.look(cx);
     }
 
-    /// Stops the server this app started, if it started one, as quitting does.
-    pub(crate) fn stop_owned(&self) {
-        if let Some(launcher) = &self.launcher {
-            use ritornel_client::launch::Stopped;
-            match launcher.stop_owned(ritornel_client::launch::STOP_WAIT) {
-                Some(Stopped::Exited(status)) => logs::server_exit(Ok(status)),
-                Some(Stopped::Killed) => {
-                    logs::event("warn", "server shutdown timed out", json!({}))
+    /// A single shutdown shared by Quit and native termination. The worker starts
+    /// on the first poll, so an ordinary window close can leave a detached server playing.
+    pub(crate) fn stop_started(&self) -> ServerStop {
+        let launcher = self.launcher.clone();
+        let pending = self.pending.clone();
+        async move {
+            let stopped = rt().spawn_blocking(move || {
+                let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                let started = launcher.as_ref().and_then(|l| started_apart(l.data_dir()));
+                if let Some(pid) = started {
+                    pending.ready(pid);
                 }
-                None => {}
+                pending.quit();
+                drop(pending);
+                if let Some(launcher) = launcher {
+                    use ritornel_client::launch::{STOP_WAIT, Stopped};
+                    match launcher.shutdown(STOP_WAIT) {
+                        Some(Stopped::Exited(status)) => logs::server_exit(Ok(status)),
+                        Some(Stopped::Killed) => {
+                            logs::event("warn", "server shutdown timed out", json!({}))
+                        }
+                        None => {}
+                    }
+                }
+                if let Some(pid) = started {
+                    crate::platform::stop_server(pid, ritornel_client::launch::STOP_WAIT);
+                }
+            });
+            if let Err(error) = stopped.await {
+                crate::complain(format_args!("server shutdown worker failed: {error}"));
             }
         }
-    }
-
-    /// What Quit stops: the server this app started, held or apart, on this
-    /// run or an earlier one. A server it found is left running.
-    pub(crate) fn stop_started(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        let started = self.started_apart();
-        if let Some(pid) = started {
-            pending.ready(pid);
-        }
-        pending.quit();
-        drop(pending);
-        self.stop_owned();
-        if let Some(pid) = started {
-            crate::platform::stop_server(pid, ritornel_client::launch::STOP_WAIT);
-        }
+        .boxed()
+        .shared()
     }
 
     /// Whether quitting the app stops the server it talks to, so that
@@ -299,16 +307,6 @@ impl Link {
     /// it found, such as the background service, runs on.
     pub(crate) fn quitting_stops_the_server(&self) -> bool {
         self.stops_on_quit
-    }
-
-    /// The server holding the data directory's lock, if this app started
-    /// it apart from itself, on this run or an earlier one.
-    fn started_apart(&self) -> Option<u32> {
-        let dir = self.data_dir()?;
-        let holder = std::fs::read_to_string(dir.join(ritornel_contract::local::SERVER_LOCK))
-            .ok()
-            .and_then(|text| ritornel_contract::local::lock_holder(&text))?;
-        crate::platform::started_here(holder).then_some(holder)
     }
 
     /// What the title bar says while there is no session, and its status.
@@ -590,6 +588,15 @@ impl Link {
     }
 }
 
+pub(crate) type ServerStop = Shared<BoxFuture<'static, ()>>;
+
+/// The lock holder, if this desktop started it apart on this run or an earlier one.
+fn started_apart(dir: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(dir.join(ritornel_contract::local::SERVER_LOCK)).ok()?;
+    let holder = ritornel_contract::local::lock_holder(&text)?;
+    crate::platform::started_here(holder).then_some(holder)
+}
+
 /// How long a server started apart has to come up.
 const START_WITHIN: Duration = Duration::from_secs(10);
 
@@ -786,6 +793,52 @@ mod launch_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn quit_keeps_dispatching_until_owned_server_exits(cx: &mut gpui::TestAppContext) {
+        use crate::server_tests::{must, server_program, wait_until};
+        use std::sync::mpsc;
+
+        cx.executor().allow_parking();
+        let scratch = must(tempfile::tempdir(), "temporary data directory");
+        let program = must(server_program(), "test server binary");
+        let launcher = Arc::new(Launcher::new(scratch.path().to_owned(), Some(program)));
+        let server = must(rt().block_on(launcher.find_or_start()), "launch server");
+        let link = Link::empty(Some(launcher.clone()), None);
+        let stop = link.stop_started();
+        let (held, acquired) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let pending = link.pending;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // Hold the same lock as a launch in progress. Only the UI can release
+                // it, so doing cleanup on the UI thread deterministically fails.
+                let _guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                assert!(held.send(()).is_ok());
+                must(
+                    released.recv_timeout(Duration::from_secs(60)),
+                    "UI did not release the launch lock",
+                );
+            });
+            must(acquired.recv(), "launch lock acquired");
+            cx.update(|cx| {
+                crate::install_quit(stop.clone(), cx);
+                cx.dispatch_action(&crate::frame::Quit);
+            });
+            cx.run_until_parked();
+            cx.update(|cx| cx.dispatch_action(&crate::frame::Quit));
+            cx.run_until_parked();
+            assert!(stop.peek().is_none());
+            assert_eq!(launcher.owned_pid(), Some(server.pid()));
+            must(release.send(()), "release launch lock");
+        });
+        wait_until(cx, "Quit completed server shutdown", |_| {
+            stop.peek().is_some()
+        });
+        assert!(!scratch.path().join("server.json").exists());
+        assert!(launcher.owned_pid().is_none());
+        assert!(rt().block_on(launcher.find_or_start()).is_err());
+    }
 
     #[test]
     fn the_title_bar_is_working_while_it_connects_and_failed_with_no_server() {

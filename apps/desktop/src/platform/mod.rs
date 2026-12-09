@@ -49,6 +49,12 @@ pub(crate) use system::{
     swiped_back,
 };
 
+#[cfg(target_os = "macos")]
+pub(crate) use mac::defer_native_quit;
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn defer_native_quit(_stop: &crate::link::ServerStop) {}
+
 #[cfg(any(test, feature = "dev-tools"))]
 #[cfg(target_os = "macos")]
 pub(crate) use mac::keep_out_of_the_dock;

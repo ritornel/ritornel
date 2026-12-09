@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use ritornel_contract::local as agreed;
 
@@ -88,6 +88,7 @@ pub struct Launcher {
     /// One launch at a time. A second caller waits, and then finds the
     /// server the first one started.
     launching: tokio::sync::Mutex<()>,
+    closing: watch::Sender<bool>,
 }
 
 impl Launcher {
@@ -99,6 +100,7 @@ impl Launcher {
             program,
             owned: Mutex::new(None),
             launching: tokio::sync::Mutex::new(()),
+            closing: watch::Sender::new(false),
         }
     }
 
@@ -123,6 +125,9 @@ impl Launcher {
         let mut races = 0;
         let mut starting_since = None;
         loop {
+            if *self.closing.borrow() {
+                return Err(Self::closing_error());
+            }
             let error = match local::find(&self.data_dir).await {
                 Ok(server) => return Ok(server),
                 Err(error) => error,
@@ -175,7 +180,11 @@ impl Launcher {
     }
 
     async fn await_ready(&self, ready: Ready, wait: Duration) -> Result<(), Error> {
-        let ready_line = tokio::time::timeout(wait, ready.said_ready).await;
+        let mut closing = self.closing.subscribe();
+        let ready_line = tokio::select! {
+            _ = closing.wait_for(|closed| *closed) => return Err(Self::closing_error()),
+            line = tokio::time::timeout(wait, ready.said_ready) => line,
+        };
         match ready_line {
             Ok(Ok(())) => return Ok(()),
             Err(_) => return Err(self.still_starting()),
@@ -205,6 +214,19 @@ impl Launcher {
             || "it ended before it was ready".to_owned(),
             |line| line.trim_start_matches("ritornel-server: ").to_owned(),
         )))
+    }
+
+    fn closing_error() -> Error {
+        Error::Start("The server launcher is shutting down.".to_owned())
+    }
+
+    /// Permanently closes this launcher and stops its child. Wakes a pending readiness
+    /// wait and drains any launch already in progress before taking the child. Blocks,
+    /// and must be called outside an async context.
+    pub fn shutdown(&self, wait: Duration) -> Option<Stopped> {
+        self.closing.send_replace(true);
+        let _drained = self.launching.blocking_lock();
+        self.stop_owned(wait)
     }
 
     /// Stops the server this launcher started, if it holds one, and waits
@@ -496,6 +518,34 @@ mod tests {
             launcher.stop_owned(STOP_WAIT),
             Some(Stopped::Exited(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_a_launch_waiting_for_ready() {
+        let scratch = Scratch::new("quit-during-start");
+        let program = scratch.program("cat >/dev/null", "findstr \"^\" >nul\nexit /b 0");
+        let launcher = std::sync::Arc::new(Launcher::new(scratch.0.clone(), Some(program)));
+        let starting = tokio::spawn({
+            let launcher = launcher.clone();
+            async move { launcher.find_or_start().await }
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while launcher.owned_pid().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the child was never spawned");
+        let stopped = tokio::task::spawn_blocking({
+            let launcher = launcher.clone();
+            move || launcher.shutdown(STOP_WAIT)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(stopped, Some(Stopped::Exited(status)) if status.success()));
+        assert!(starting.await.unwrap().is_err());
+        assert!(launcher.find_or_start().await.is_err());
+        assert!(launcher.owned_pid().is_none());
     }
 
     #[tokio::test]
