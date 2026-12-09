@@ -185,6 +185,22 @@ struct ContractChecks {
         let serverStatus = try answer(ServerStatus.self, "server.status")
         precondition(serverStatus.transcode?.profiles.value["phone"]?.target.value == nil)
         precondition(serverStatus.transcode?.profiles.value["portable"]?.target.value != nil)
+        // A credit's artists are not a parse of its text: they may be none,
+        // or fewer than it names, one of them twice.
+        let creditsPath = "crates/ritornel-contract/src/tests/credits.json"
+        let credits = try read([String: JSONValue].self, try String(contentsOfFile: creditsPath, encoding: .utf8))
+        func credited<T: Codable>(_ type: T.Type, _ name: String) throws -> T {
+            let sent = credits[name]!
+            let answered = try decoder.decode(type, from: encoder.encode(sent))
+            let written = try json(answered)
+            precondition(written == sent, "\(name) is written back whole")
+            return answered
+        }
+        let tile = try credited(AlbumTile.self, "AlbumTile")
+        precondition(tile.artistCredit?.artistIds == [])
+        let row = try credited(TrackRow.self, "TrackRow")
+        let duo = RitornelID<IDKinds.artist>(rawValue: "artist_" + String(repeating: "62", count: 16))!
+        precondition(row.artistCredit?.artistIds == [duo, duo])
         // A whole number past Int64 is kept exactly in a value kept whole.
         let counted = #"{"type":"aac","counter":9223372036854775809}"#
         guard case .unrecognized(let aac) = try read(OpenValue<DeviceFormat>.self, counted) else {

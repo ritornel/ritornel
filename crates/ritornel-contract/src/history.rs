@@ -405,6 +405,7 @@ pub struct HistoryArtistParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist_id: Option<ArtistId>,
     /// An artist heard, by their name's key.
+    /// The key is opaque and not to be stored long-term: store `artistId` when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
 }
@@ -427,9 +428,11 @@ pub struct HistoryAlbumParams {
     )]
     pub album: Option<AlbumRef>,
     /// An album heard: its artist's key.
+    /// The key is opaque and not to be stored long-term: store `ref` when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist_key: Option<String>,
     /// An album heard: its own key, under its artist.
+    /// The key is opaque and not to be stored long-term: store `ref` when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
 }
@@ -495,6 +498,7 @@ pub struct Heard {
 #[serde(rename_all = "camelCase")]
 pub struct HeardArtist {
     /// Their name's key, which `history.artist` takes.
+    /// The key is opaque and not to be stored long-term: store `artistId` when there is one.
     pub key: String,
     /// Their name: the library's, or as their plays spell it most.
     pub name: String,
@@ -525,8 +529,11 @@ pub struct HeardArtists {
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HeardAlbum {
-    /// Its artist's key and its own, which `history.album` takes.
+    /// Its artist's key, which `history.album` takes.
+    /// The key is opaque and not to be stored long-term: store `releaseGroupId` when there is one.
     pub artist_key: String,
+    /// Its own key, under its artist, which `history.album` takes.
+    /// The key is opaque and not to be stored long-term: store `releaseGroupId` when there is one.
     pub key: String,
     /// Its artist's name and its own.
     pub artist_name: String,

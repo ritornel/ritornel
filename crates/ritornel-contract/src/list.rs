@@ -155,6 +155,7 @@ pub struct Filter {
 pub enum Predicate {
     /// Records whose artist credit names this artist, or tracks whose
     /// credit does: an artist's records and tracks.
+    /// The credit is the primary artist credit, never a role such as composer or remixer.
     ByArtist {
         /// The artist.
         #[serde(rename = "artistId")]
@@ -163,6 +164,7 @@ pub enum Predicate {
     /// Records whose artist credit names this artist, or that have a track
     /// whose credit does: everything of theirs, and the records of others
     /// they appear on. Records only.
+    /// The credit is the primary artist credit, never a role such as composer or remixer.
     WithArtist {
         /// The artist.
         #[serde(rename = "artistId")]
@@ -196,6 +198,7 @@ pub enum Predicate {
     /// Records whose artist credit names any of these artists, or tracks
     /// whose credit or record's does. It is a set, and so may stand beside
     /// another predicate that names an artist.
+    /// The credit is the primary artist credit, never a role such as composer or remixer.
     Artists {
         /// The artists, at most 1000.
         #[serde(rename = "artistIds")]
@@ -773,7 +776,8 @@ impl Shelf {
 pub struct Credit {
     /// The whole credit as one string, such as "Simon & Garfunkel".
     pub text: String,
-    /// The artists it names, in order.
+    /// The artists it names, in order. It is not a parse of `text`: it may
+    /// be empty, may hold fewer artists than `text` names, and may repeat one.
     pub artist_ids: Vec<ArtistId>,
 }
 
@@ -1395,5 +1399,25 @@ mod tests {
         )
         .unwrap();
         assert!(checked_null_query.filter.is_none());
+    }
+
+    /// Credits whose artists are not a parse of their text: one that names
+    /// none, and one that names fewer than its text does, one of them twice.
+    /// `scripts/tests/contract-swift.swift` reads the same file.
+    const CREDITS: &str = include_str!("tests/credits.json");
+
+    #[test]
+    fn credit_artists_may_be_empty_short_or_repeated() {
+        let credits: serde_json::Value = serde_json::from_str(CREDITS).unwrap();
+        let tile: AlbumTile = serde_json::from_value(credits["AlbumTile"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&tile).unwrap(), credits["AlbumTile"]);
+        let credit = tile.artist_credit.unwrap();
+        assert_eq!(credit.text, "Unattributed Players");
+        assert!(credit.artist_ids.is_empty());
+
+        let row: TrackRow = serde_json::from_value(credits["TrackRow"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&row).unwrap(), credits["TrackRow"]);
+        let ids = row.artist_credit.unwrap().artist_ids;
+        assert_eq!(ids, [ArtistId::from(id(0x62)); 2]);
     }
 }
