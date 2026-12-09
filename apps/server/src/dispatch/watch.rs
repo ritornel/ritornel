@@ -14,7 +14,7 @@ use serde::Serialize;
 use tracing::{info, warn};
 
 use super::{Core, ServerRole, Stores, lock};
-use crate::watch::{Folder, Rescan, Signal, Watching};
+use crate::watch::{Folder, Rescan, Signal, WATCHER_PANIC_STATUS, Watching};
 
 const WATCHING_DISABLED: &str = "watching is turned off";
 
@@ -289,11 +289,14 @@ impl Core {
 
     /// What the status says of watching.
     pub(crate) fn watch_status(&self, stores: &Stores) -> WatchStatus {
-        let (off, shown) = self.watching().map(Watching::shown).unwrap_or_default();
-        // Read the persisted setting even if the watcher last saw it disabled.
+        let (off, mut shown) = self.watching().map(Watching::shown).unwrap_or_default();
+        // Only a watcher failure takes precedence over the current role and setting.
         let off = off
-            .filter(|why| why != WATCHING_DISABLED)
+            .filter(|why| why == WATCHER_PANIC_STATUS)
             .or_else(|| self.watch_off_in(stores));
+        if off.is_some() {
+            shown.clear();
+        }
         let folders = shown
             .into_iter()
             .map(|shown| {

@@ -36,7 +36,7 @@ On the hub, `apps/server/src/watch.rs` watches all music roots and artist pictur
 - **Bounded signals:** Signals reach the watcher task through a bounded channel of `SIGNALS` (4096). One that finds it full is dropped and noted, and every folder is then rescanned with trigger `lost`; the task takes in at most `SIGNALS` before acting on them, so a storm of events never starves rescans.
 - **Async task and off-worker picture imports:** A single async watcher task on the Tokio runtime owns debouncing and folder state while offloading blocking store/filesystem passes and picture folder re-imports to Tokio's blocking pool (at most one picture import running at a time), so the watcher keeps hearing changes and queueing scans meanwhile; changes to a picture folder during an import wait for it to end.
 - **Timer fallback:** Because OS watchers can miss changes on network shares or while the hub is offline, the watcher also triggers a scan on startup when a root's last scan is older than `RESCAN_AT_START_AFTER` (1 hour) and periodically every `RESCAN_EVERY` (6 hours).
-- Watching can be toggled per machine via `sources.setWatching` and inspected in `server.status`.
+- `sources.setWatching` changes the setting for this machine. Its reply and `server.status` use the current server role and setting, even between watcher passes. A watcher panic takes precedence until restart. While watching is off, both calls return an empty folder list.
 
 ## Extraction and normalization
 
