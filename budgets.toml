@@ -38,8 +38,13 @@
 # 2026-12-08: 201 generated request-shape lines and 72 net lines for the typed readers.
 # 2026-12-08: Quit closes every window and opens or fits no Settings window (+30 shipped lines).
 # 2026-12-08: Fixed, spaced shelf codes with unknown ones kept as their own sections add 55 shipped lines.
-cutover_max_shipped_loc = 181880
-max_shipped_loc = 181880
+# 2026-12-08: One net line for opening the token role, client kind, setting origin and source
+# kind lists: `open_enum!` replaces their word tables, and stored results and renewed link
+# sessions refuse a word the server does not know.
+# 2026-12-08: 5 lines to read a link session's unknown stored role as none, with a warning,
+# rather than fail the hub's start.
+cutover_max_shipped_loc = 181886
+max_shipped_loc = 181886
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.

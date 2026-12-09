@@ -15,7 +15,7 @@ use ritornel_engine::{
     Command, LibraryStore, NewJob, ServerStore, WriteRequest, scan_summary, unsigned,
 };
 
-use super::{Core, Stores, failed, fingerprint, lock, revision};
+use super::{Core, Stores, failed, fingerprint, known_in_stored, lock, revision};
 use crate::Error;
 use crate::backup::Backups;
 use crate::session::Session;
@@ -189,6 +189,13 @@ fn stored_result<T: serde::de::DeserializeOwned>(
             format!("the stored result of {method} could not be read: {error}"),
         )
     })
+}
+
+/// What `sources.add` answered, from its stored result.
+fn source_added(written: &ritornel_engine::Written) -> Result<SourceAdded, RpcError> {
+    let added: SourceAdded = stored_result(SourcesAdd::NAME, written)?;
+    known_in_stored(SourcesAdd::NAME, &added.source.kind)?;
+    Ok(added)
 }
 
 /// A root's name, trimmed, after checking it and the folder's path.
@@ -386,7 +393,7 @@ impl Core {
             library.replay(&command).map_err(in_library)
         })?;
         if let Some(written) = replayed {
-            return stored_result(SourcesAdd::NAME, &written);
+            return source_added(&written);
         }
         let name = root(&params.name, &params.path)?;
         let folder = Path::new(&params.path);
@@ -469,7 +476,7 @@ impl Core {
         })?;
         // The library tells subscribers of the write itself, after it
         // commits (`lists::hook`).
-        stored_result(SourcesAdd::NAME, &written)
+        source_added(&written)
     }
 
     /// `images.folders`: each picture folder, with its path where

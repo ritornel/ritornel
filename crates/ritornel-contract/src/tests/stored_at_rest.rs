@@ -36,8 +36,12 @@ use crate::{
 /// reads one, so nothing on disk is affected. Closing [`Awake`] and
 /// [`DeviceFormat`] within params changed none of their rows either: only
 /// `server.setSettings` and `devices.set` read them strictly, and a stored
-/// one is still read as the type reads itself.
-const EXPECTED_DIGEST: &str = "0b51fee05d286c500d2127c08fc8224b37bcfbf21bf01a3305c6ab785b83ff0d";
+/// one is still read as the type reads itself. Opening [`TokenRole`] and
+/// the `SourceKind` a stored [`SourceAdded`] holds changed no row either:
+/// `session.role` takes only a role the server knows, which it checks
+/// where it writes and reads one, and a source added is only ever `folder`,
+/// which a stored result sent again must still hold to be answered.
+const EXPECTED_DIGEST: &str = "c86cd6425b09c1426e68d0fbc1f049eeaf560ec7d44bcfe064358da1d9e5374f";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);

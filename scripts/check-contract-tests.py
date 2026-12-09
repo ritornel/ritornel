@@ -122,6 +122,59 @@ class Compatibility(unittest.TestCase):
         self.check({"enum": ["a"], **OPEN}, {"enum": ["a", "b"], **OPEN}, ok=True)
         self.check({"enum": ["a"], **OPEN}, {"enum": ["a", "b"], **OPEN}, side="toServer", ok=False)
 
+    def test_open_word_list_is_compared_as_its_words(self):
+        a, b = ({"const": word, "type": "string"} for word in "ab")
+
+        def draft(*words, enum_class=OPEN):
+            return {"anyOf": [{"oneOf": list(words)}, schemas.ANY_WORD], **enum_class}
+
+        # Draft 2020-12's shape of an open list is compared as its words, and the wire keeps
+        # the other branch, which the overlap checks read.
+        self.assertIn(schemas.ANY_WORD, schemas.schema(draft(a))["anyOf"])
+        for side in ("fromServer", "toServer"):
+            self.check({"oneOf": [a], **OPEN}, draft(a), side=side, ok=True)
+            self.check(draft(a), {"oneOf": [a], **OPEN}, side=side, ok=False)
+            self.check(draft(a), {"anyOf": [{"oneOf": [a]}, {"type": "integer"}], **OPEN}, side=side, ok=False)
+            self.check(draft(a, b), draft(b), side=side, ok=False)
+        self.check(draft(a), draft(a, b), ok=True)
+        self.check(draft(a), draft(a, b), side="toServer", ok=False)
+        self.check(draft(a), draft(a, {**b, "x-ritornel-since": 13}), side="toServer", ok=True)
+        # A closed list that takes any string is not one: its words are no longer all it takes.
+        closed = draft(a, enum_class={})
+        self.assertNotEqual(schemas.schema(closed), schemas.schema({"oneOf": [a]}))
+        self.check({"oneOf": [a]}, closed, ok=False)
+
+    def test_open_word_list_shape_hides_no_change(self):
+        old = json.loads((pathlib.Path(__file__).resolve().parents[1] / "contract/contract.json").read_bytes())
+        version = old["contractVersion"] + 1
+
+        def changes(new):
+            return list(schemas.Comparison(schemas.wire(old), schemas.wire(new), old["contractVersion"],
+                                           version).changes())
+
+        # A tagged union wrapped as if it were an open word list is still a change to it.
+        wrapped = copy.deepcopy(old)
+        event = wrapped["$defs"]["fromServer"]["$defs"]["Event"]
+        event["anyOf"] = [{"oneOf": event.pop("oneOf")}, schemas.ANY_WORD]
+        self.assertTrue(changes(wrapped))
+        # So is a sibling beside an open list's words.
+        sibling = copy.deepcopy(old)
+        tv = {"const": "tv", "type": "string", "x-ritornel-since": version}
+        sibling["$defs"]["toServer"]["$defs"]["ClientKind"]["oneOf"] = [schemas.ANY_WORD, tv]
+        self.assertTrue(changes(sibling))
+
+    def test_open_word_list_overlaps_any_word(self):
+        desktop = {"const": "desktop", "type": "string"}
+        tv = {"const": "tv", "type": "string", "x-ritornel-since": 13}
+        ref = {"$ref": "#/$defs/toServer/$defs/ClientKind"}
+        for kind, ok in (({"anyOf": [{"oneOf": [desktop]}, schemas.ANY_WORD], **OPEN}, False),
+                         ({"oneOf": [desktop]}, True)):
+            old, new = fixture(), fixture()
+            for doc, arms in ((old, [ref, {"type": "null"}]), (new, [ref, {"type": "null"}, tv])):
+                doc["$defs"]["toServer"]["$defs"].update(ClientKind=kind, Model={"oneOf": arms})
+            # `tv` is a word an open kind already takes, so the two arms overlap.
+            self.assertEqual(not problems(old, new), ok, kind)
+
     def test_plain_enum_takes_a_value_as_schemars_writes_it(self):
         plain = {"type": "string", "enum": ["a", "b"]}
         c = {"const": "c", "type": "string"}
@@ -143,7 +196,9 @@ class Compatibility(unittest.TestCase):
         new["topics"]["weather"] = {"needsAny": [], "perPlayer": False, "since": version}
         tag = {"const": "weather", "type": "string"}
         for side in ("toServer", "fromServer"):
-            new["$defs"][side]["$defs"]["Topic"]["oneOf"].append({**tag, "x-ritornel-since": version})
+            topic = new["$defs"][side]["$defs"]["Topic"]
+            named = topic["anyOf"][0] if "anyOf" in topic else topic
+            named["oneOf"].append({**tag, "x-ritornel-since": version})
         event = {"type": "object", "properties": {"topic": tag}, "required": ["topic"]}
         new["$defs"]["fromServer"]["$defs"]["Event"]["oneOf"].append(event)
         diff = schemas.Comparison(schemas.wire(old), schemas.wire(new), old["contractVersion"], version)

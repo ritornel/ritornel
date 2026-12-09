@@ -1382,7 +1382,7 @@ mod cache_route {
         let signer = ritornel_engine::Signer::from_seed([0x77; 32]);
         let grant = SessionGrant {
             role: Some(TokenRole::Monitor),
-            permissions: PermissionSet::for_role(TokenRole::Monitor),
+            permissions: PermissionSet::for_role(&TokenRole::Monitor),
         };
         let (session, monitor_token) = fx
             .core
@@ -1393,7 +1393,7 @@ mod cache_route {
                         Id::from_bytes([0x77; 16]),
                         signer.public_key(),
                         "monitor",
-                        grant.role,
+                        grant.role.clone(),
                         grant.permissions,
                     )
                     .unwrap()

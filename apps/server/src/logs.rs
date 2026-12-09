@@ -766,9 +766,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// A dispatcher registered for the whole run. While tracing knows of only
+    /// one, it asks the default of whichever thread meets a callsite first
+    /// whether the callsite is wanted, so a test with no logger could switch
+    /// off an event that a test running beside it is logging. With this one
+    /// too, tracing asks every live dispatcher instead.
+    static ANOTHER: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+    });
+
     /// Runs `body` with its events going to `dir`, and returns the clock so
     /// the body can move it.
     fn logging(dir: &Path, level: Level, body: impl FnOnce(&TestClock)) {
+        std::sync::LazyLock::force(&ANOTHER);
         let clock = Arc::new(TestClock(AtomicI64::new(T0)));
         let logger = JsonLines::new(dir, Id::from_bytes([0xb0; 16]), level, clock.clone()).unwrap();
         tracing::subscriber::with_default(logger, || body(&clock));

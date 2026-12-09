@@ -554,34 +554,41 @@
           "type": "object"
         },
         "AnswerVerb": {
-          "description": "What an answer said.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "confirm",
-              "description": "Yes to a proposal's candidate.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "confirm",
+                  "description": "Yes to a proposal's candidate.",
+                  "type": "string"
+                },
+                {
+                  "const": "decline",
+                  "description": "Not this candidate, for a proposal's files.",
+                  "type": "string"
+                },
+                {
+                  "const": "stop_asking",
+                  "description": "Ask no more about a proposal's files.",
+                  "type": "string"
+                },
+                {
+                  "const": "keep_apart",
+                  "description": "Never put two albums' files on one album.",
+                  "type": "string"
+                },
+                {
+                  "const": "undo",
+                  "description": "The undo of an earlier answer.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "decline",
-              "description": "Not this candidate, for a proposal's files.",
-              "type": "string"
-            },
-            {
-              "const": "stop_asking",
-              "description": "Ask no more about a proposal's files.",
-              "type": "string"
-            },
-            {
-              "const": "keep_apart",
-              "description": "Never put two albums' files on one album.",
-              "type": "string"
-            },
-            {
-              "const": "undo",
-              "description": "The undo of an earlier answer.",
               "type": "string"
             }
           ],
+          "description": "What an answer said.",
           "x-ritornel-enum-class": "open"
         },
         "AnswerWritten": {
@@ -998,34 +1005,41 @@
           "type": "object"
         },
         "AutoTrigger": {
-          "description": "What starts a rescan or an import on its own.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "change",
-              "description": "Files changed, and the changes settled.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "change",
+                  "description": "Files changed, and the changes settled.",
+                  "type": "string"
+                },
+                {
+                  "const": "lost",
+                  "description": "The system lost track of changes, so all of them are looked at.",
+                  "type": "string"
+                },
+                {
+                  "const": "returned",
+                  "description": "A folder that was offline is back.",
+                  "type": "string"
+                },
+                {
+                  "const": "start",
+                  "description": "The hub started, and the folder was last looked at too long ago.",
+                  "type": "string"
+                },
+                {
+                  "const": "timer",
+                  "description": "The timer: the folder was last looked at too long ago.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "lost",
-              "description": "The system lost track of changes, so all of them are looked at.",
-              "type": "string"
-            },
-            {
-              "const": "returned",
-              "description": "A folder that was offline is back.",
-              "type": "string"
-            },
-            {
-              "const": "start",
-              "description": "The hub started, and the folder was last looked at too long ago.",
-              "type": "string"
-            },
-            {
-              "const": "timer",
-              "description": "The timer: the folder was last looked at too long ago.",
               "type": "string"
             }
           ],
+          "description": "What starts a rescan or an import on its own.",
           "x-ritornel-enum-class": "open"
         },
         "Awake": {
@@ -1167,19 +1181,26 @@
           "type": "object"
         },
         "BackupReason": {
-          "description": "Why a backup was taken.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "on_demand",
-              "description": "Someone asked for it, with `server.backup`.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "on_demand",
+                  "description": "Someone asked for it, with `server.backup`.",
+                  "type": "string"
+                },
+                {
+                  "const": "before_migration",
+                  "description": "The server took it before migrating a database.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "before_migration",
-              "description": "The server took it before migrating a database.",
               "type": "string"
             }
           ],
+          "description": "Why a backup was taken.",
           "x-ritornel-enum-class": "open"
         },
         "BackupStatus": {
@@ -1916,104 +1937,111 @@
           "type": "object"
         },
         "DeviceAttentionCode": {
-          "description": "Why a device asks for attention, or why a plan is not ready yet.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "does_not_fit",
-              "description": "What is wanted does not fit, and the device asks before cutting.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "does_not_fit",
+                  "description": "What is wanted does not fit, and the device asks before cutting.",
+                  "type": "string"
+                },
+                {
+                  "const": "conflict",
+                  "description": "One or more conflicts wait for a choice.",
+                  "type": "string"
+                },
+                {
+                  "const": "many_changes",
+                  "description": "More managed files would change than an unattended sync carries out.",
+                  "type": "string"
+                },
+                {
+                  "const": "paths_blocked",
+                  "description": "Existing unmanaged files on the device are blocking wanted tracks at matching paths.",
+                  "type": "string"
+                },
+                {
+                  "const": "record_behind",
+                  "description": "The library's record is behind the device's marker.",
+                  "type": "string"
+                },
+                {
+                  "const": "storage_changed",
+                  "description": "The device's marker is gone or names another storage epoch.",
+                  "type": "string"
+                },
+                {
+                  "const": "another_devices",
+                  "description": "The storage carries another device's marker.",
+                  "type": "string"
+                },
+                {
+                  "const": "ask_to_sync",
+                  "description": "The device is attached with work waiting and `onConnect` is `ask`.",
+                  "type": "string"
+                },
+                {
+                  "const": "connect",
+                  "description": "The device has been away past `remindAfterDays`.",
+                  "type": "string"
+                },
+                {
+                  "const": "root_unbound",
+                  "description": "A folder target's path is not bound on this server.",
+                  "type": "string"
+                },
+                {
+                  "const": "unsupported_driver",
+                  "description": "The device's USB interface is bound to a system driver Ritornel cannot speak to.",
+                  "type": "string"
+                },
+                {
+                  "const": "replay_gain_unread",
+                  "description": "The library's ReplayGain tags are still being read; needs nothing from the user (`level: \"none\"`).",
+                  "type": "string"
+                },
+                {
+                  "const": "log_too_long",
+                  "description": "The device's play log is too large to read safely.",
+                  "type": "string"
+                },
+                {
+                  "const": "sync_failed",
+                  "description": "The last sync run failed.",
+                  "type": "string"
+                },
+                {
+                  "const": "sync_failed_in_part",
+                  "description": "Some files failed in the last sync run.",
+                  "type": "string"
+                },
+                {
+                  "const": "sync_cut_off",
+                  "description": "The last sync run was cut off before finishing.",
+                  "type": "string"
+                },
+                {
+                  "const": "read_failed",
+                  "description": "Reading the device failed.",
+                  "type": "string"
+                },
+                {
+                  "const": "bad_rule",
+                  "description": "A rule's query is invalid or unsupported.",
+                  "type": "string"
+                },
+                {
+                  "const": "logging_off",
+                  "description": "Play logging is turned off on the device while `readPlays` is enabled.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "conflict",
-              "description": "One or more conflicts wait for a choice.",
-              "type": "string"
-            },
-            {
-              "const": "many_changes",
-              "description": "More managed files would change than an unattended sync carries out.",
-              "type": "string"
-            },
-            {
-              "const": "paths_blocked",
-              "description": "Existing unmanaged files on the device are blocking wanted tracks at matching paths.",
-              "type": "string"
-            },
-            {
-              "const": "record_behind",
-              "description": "The library's record is behind the device's marker.",
-              "type": "string"
-            },
-            {
-              "const": "storage_changed",
-              "description": "The device's marker is gone or names another storage epoch.",
-              "type": "string"
-            },
-            {
-              "const": "another_devices",
-              "description": "The storage carries another device's marker.",
-              "type": "string"
-            },
-            {
-              "const": "ask_to_sync",
-              "description": "The device is attached with work waiting and `onConnect` is `ask`.",
-              "type": "string"
-            },
-            {
-              "const": "connect",
-              "description": "The device has been away past `remindAfterDays`.",
-              "type": "string"
-            },
-            {
-              "const": "root_unbound",
-              "description": "A folder target's path is not bound on this server.",
-              "type": "string"
-            },
-            {
-              "const": "unsupported_driver",
-              "description": "The device's USB interface is bound to a system driver Ritornel cannot speak to.",
-              "type": "string"
-            },
-            {
-              "const": "replay_gain_unread",
-              "description": "The library's ReplayGain tags are still being read; needs nothing from the user (`level: \"none\"`).",
-              "type": "string"
-            },
-            {
-              "const": "log_too_long",
-              "description": "The device's play log is too large to read safely.",
-              "type": "string"
-            },
-            {
-              "const": "sync_failed",
-              "description": "The last sync run failed.",
-              "type": "string"
-            },
-            {
-              "const": "sync_failed_in_part",
-              "description": "Some files failed in the last sync run.",
-              "type": "string"
-            },
-            {
-              "const": "sync_cut_off",
-              "description": "The last sync run was cut off before finishing.",
-              "type": "string"
-            },
-            {
-              "const": "read_failed",
-              "description": "Reading the device failed.",
-              "type": "string"
-            },
-            {
-              "const": "bad_rule",
-              "description": "A rule's query is invalid or unsupported.",
-              "type": "string"
-            },
-            {
-              "const": "logging_off",
-              "description": "Play logging is turned off on the device while `readPlays` is enabled.",
               "type": "string"
             }
           ],
+          "description": "Why a device asks for attention, or why a plan is not ready yet.",
           "x-ritornel-enum-class": "open"
         },
         "DeviceAttentionLevel": {
@@ -2148,39 +2176,46 @@
           "type": "object"
         },
         "DeviceChange": {
-          "description": "What of a device changed.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "state",
-              "description": "What it is doing, or whether it is here.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "state",
+                  "description": "What it is doing, or whether it is here.",
+                  "type": "string"
+                },
+                {
+                  "const": "settings",
+                  "description": "Its settings.",
+                  "type": "string"
+                },
+                {
+                  "const": "plan",
+                  "description": "What the next sync would do.",
+                  "type": "string"
+                },
+                {
+                  "const": "actions",
+                  "description": "The rows of `devices.actions`.",
+                  "type": "string"
+                },
+                {
+                  "const": "music",
+                  "description": "The rows of `devices.music`, or what is pending on them.",
+                  "type": "string"
+                },
+                {
+                  "const": "plays",
+                  "description": "The plays read from it.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "settings",
-              "description": "Its settings.",
-              "type": "string"
-            },
-            {
-              "const": "plan",
-              "description": "What the next sync would do.",
-              "type": "string"
-            },
-            {
-              "const": "actions",
-              "description": "The rows of `devices.actions`.",
-              "type": "string"
-            },
-            {
-              "const": "music",
-              "description": "The rows of `devices.music`, or what is pending on them.",
-              "type": "string"
-            },
-            {
-              "const": "plays",
-              "description": "The plays read from it.",
               "type": "string"
             }
           ],
+          "description": "What of a device changed.",
           "x-ritornel-enum-class": "open"
         },
         "DeviceChoice": {
@@ -2717,24 +2752,31 @@
           "type": "object"
         },
         "DeviceFamily": {
-          "description": "The kind of software a device is synced through.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "folder",
-              "description": "A plain folder.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "folder",
+                  "description": "A plain folder.",
+                  "type": "string"
+                },
+                {
+                  "const": "rockbox",
+                  "description": "A player running Rockbox.",
+                  "type": "string"
+                },
+                {
+                  "const": "zune",
+                  "description": "A Microsoft Zune player over MTPZ.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "rockbox",
-              "description": "A player running Rockbox.",
-              "type": "string"
-            },
-            {
-              "const": "zune",
-              "description": "A Microsoft Zune player over MTPZ.",
               "type": "string"
             }
           ],
+          "description": "The kind of software a device is synced through.",
           "x-ritornel-enum-class": "open"
         },
         "DeviceFigures": {
@@ -3177,24 +3219,31 @@
           ]
         },
         "DeviceMode": {
-          "description": "How a device is connected, where that changes what it is good for.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "rockbox_usb",
-              "description": "Rockbox's own USB mode.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "rockbox_usb",
+                  "description": "Rockbox's own USB mode.",
+                  "type": "string"
+                },
+                {
+                  "const": "disk_mode",
+                  "description": "Apple's disk mode.",
+                  "type": "string"
+                },
+                {
+                  "const": "mtpz",
+                  "description": "Microsoft Zune's MTPZ USB protocol.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "disk_mode",
-              "description": "Apple's disk mode.",
-              "type": "string"
-            },
-            {
-              "const": "mtpz",
-              "description": "Microsoft Zune's MTPZ USB protocol.",
               "type": "string"
             }
           ],
+          "description": "How a device is connected, where that changes what it is good for.",
           "x-ritornel-enum-class": "open"
         },
         "DeviceMusic": {
@@ -3389,34 +3438,41 @@
           "type": "object"
         },
         "DeviceNotSent": {
-          "description": "Why a play read from a device is not sent.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "too_old",
-              "description": "It is older than a service takes.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "too_old",
+                  "description": "It is older than a service takes.",
+                  "type": "string"
+                },
+                {
+                  "const": "undated",
+                  "description": "It has no time that can be trusted.",
+                  "type": "string"
+                },
+                {
+                  "const": "clock_wrong",
+                  "description": "The device's clock was checked when it was read and did not agree.",
+                  "type": "string"
+                },
+                {
+                  "const": "scrobbling_off",
+                  "description": "Scrobbling is off.",
+                  "type": "string"
+                },
+                {
+                  "const": "unmatched",
+                  "description": "It matched no track.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "undated",
-              "description": "It has no time that can be trusted.",
-              "type": "string"
-            },
-            {
-              "const": "clock_wrong",
-              "description": "The device's clock was checked when it was read and did not agree.",
-              "type": "string"
-            },
-            {
-              "const": "scrobbling_off",
-              "description": "Scrobbling is off.",
-              "type": "string"
-            },
-            {
-              "const": "unmatched",
-              "description": "It matched no track.",
               "type": "string"
             }
           ],
+          "description": "Why a play read from a device is not sent.",
           "x-ritornel-enum-class": "open"
         },
         "DeviceOnConnect": {
@@ -3654,19 +3710,26 @@
           "type": "object"
         },
         "DeviceProbeNote": {
-          "description": "An informational note a device or its hub reported during a probe.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "database_manual",
-              "description": "The player's tag database updates manually, so newly synced files need a database refresh on the device.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "database_manual",
+                  "description": "The player's tag database updates manually, so newly synced files need a database refresh on the device.",
+                  "type": "string"
+                },
+                {
+                  "const": "sidecars_present",
+                  "description": "OS sidecar files (such as AppleDouble `._*`) are present in the music folder.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "sidecars_present",
-              "description": "OS sidecar files (such as AppleDouble `._*`) are present in the music folder.",
               "type": "string"
             }
           ],
+          "description": "An informational note a device or its hub reported during a probe.",
           "x-ritornel-enum-class": "open"
         },
         "DeviceProblem": {
@@ -3683,19 +3746,26 @@
           "type": "object"
         },
         "DeviceProblemReason": {
-          "description": "Why a device that is there cannot be reached.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "root_unbound",
-              "description": "A folder whose place on its server is not known: `devices.addFolder` is given it again.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "root_unbound",
+                  "description": "A folder whose place on its server is not known: `devices.addFolder` is given it again.",
+                  "type": "string"
+                },
+                {
+                  "const": "unsupported_driver",
+                  "description": "Its USB device is bound to a driver Ritornel cannot speak to.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "unsupported_driver",
-              "description": "Its USB device is bound to a driver Ritornel cannot speak to.",
               "type": "string"
             }
           ],
+          "description": "Why a device that is there cannot be reached.",
           "x-ritornel-enum-class": "open"
         },
         "DevicePurpose": {
@@ -3975,24 +4045,31 @@
           "type": "object"
         },
         "DeviceSpeed": {
-          "description": "How fast a device's connection is.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "full",
-              "description": "USB 1.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "full",
+                  "description": "USB 1.",
+                  "type": "string"
+                },
+                {
+                  "const": "high",
+                  "description": "USB 2.",
+                  "type": "string"
+                },
+                {
+                  "const": "super",
+                  "description": "USB 3 or later.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "high",
-              "description": "USB 2.",
-              "type": "string"
-            },
-            {
-              "const": "super",
-              "description": "USB 3 or later.",
               "type": "string"
             }
           ],
+          "description": "How fast a device's connection is.",
           "x-ritornel-enum-class": "open"
         },
         "DeviceStart": {
@@ -4661,54 +4738,61 @@
           "type": "object"
         },
         "ErrorCode": {
-          "description": "What went wrong. A client decides what to do by this and never by the message.\n\nThe set is open: a newer server may send a code an older client does not know, which that client reads as a failure it cannot act on rather than failing to read the whole response.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "invalid",
-              "description": "The call is wrong: its frame, its params, or its place in the session. The client fixes the call.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "invalid",
+                  "description": "The call is wrong: its frame, its params, or its place in the session. The client fixes the call.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_found",
+                  "description": "No such ID. The client drops it.",
+                  "type": "string"
+                },
+                {
+                  "const": "conflict",
+                  "description": "The call conflicts with what the server holds now: a stale `expectedRevision`, say, or something that already exists. `details` says what it holds where it can. The client reads again and decides again.",
+                  "type": "string"
+                },
+                {
+                  "const": "plan_stale",
+                  "description": "The plan is no longer valid. The client plans again.",
+                  "type": "string"
+                },
+                {
+                  "const": "unavailable",
+                  "description": "The thing exists but cannot be reached now. The client shows a calm state and tries later.",
+                  "type": "string"
+                },
+                {
+                  "const": "forbidden",
+                  "description": "The session lacks a permission the call needs. The client hides or explains.",
+                  "type": "string"
+                },
+                {
+                  "const": "unsupported",
+                  "description": "This server lacks the method or the capability. The client hides the feature.",
+                  "type": "string"
+                },
+                {
+                  "const": "idempotency_mismatch",
+                  "description": "A `commandId` was reused with different params, or `link.observation` was sent a listen whose `observationId` another observation already holds: a bug in the client.",
+                  "type": "string"
+                },
+                {
+                  "const": "internal",
+                  "description": "A bug in the server.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "not_found",
-              "description": "No such ID. The client drops it.",
-              "type": "string"
-            },
-            {
-              "const": "conflict",
-              "description": "The call conflicts with what the server holds now: a stale `expectedRevision`, say, or something that already exists. `details` says what it holds where it can. The client reads again and decides again.",
-              "type": "string"
-            },
-            {
-              "const": "plan_stale",
-              "description": "The plan is no longer valid. The client plans again.",
-              "type": "string"
-            },
-            {
-              "const": "unavailable",
-              "description": "The thing exists but cannot be reached now. The client shows a calm state and tries later.",
-              "type": "string"
-            },
-            {
-              "const": "forbidden",
-              "description": "The session lacks a permission the call needs. The client hides or explains.",
-              "type": "string"
-            },
-            {
-              "const": "unsupported",
-              "description": "This server lacks the method or the capability. The client hides the feature.",
-              "type": "string"
-            },
-            {
-              "const": "idempotency_mismatch",
-              "description": "A `commandId` was reused with different params, or `link.observation` was sent a listen whose `observationId` another observation already holds: a bug in the client.",
-              "type": "string"
-            },
-            {
-              "const": "internal",
-              "description": "A bug in the server.",
               "type": "string"
             }
           ],
+          "description": "What went wrong. A client decides what to do by this and never by the message.\n\nThe set is open: a newer server may send a code an older client does not know, which that client reads as a failure it cannot act on rather than failing to read the whole response.",
           "x-ritornel-enum-class": "open"
         },
         "ErrorData": {
@@ -4741,334 +4825,341 @@
           "type": "object"
         },
         "ErrorReason": {
-          "description": "Why a call was refused, finer than its code: what `details.reason` holds when an error has one.\n\nThe set is open, as the codes are: a reason a newer server adds is read as one this side does not know, which a client treats as an error with no reason it can act on.",
-          "oneOf": [
-            {
-              "const": "not_built",
-              "description": "The server was built without the feature the call needs.",
-              "type": "string"
-            },
-            {
-              "const": "hello_required",
-              "description": "The session has not said `server.hello` yet.",
-              "type": "string"
-            },
-            {
-              "const": "too_many_calls",
-              "description": "The session has as many slow calls running as it may.",
-              "type": "string"
-            },
-            {
-              "const": "hub_only",
-              "description": "A satellite leaves the call to its hub.",
-              "type": "string"
-            },
-            {
-              "const": "no_library",
-              "description": "The server holds no library yet.",
-              "type": "string"
-            },
-            {
-              "const": "no_player",
-              "description": "No player answers to the call.",
-              "type": "string"
-            },
-            {
-              "const": "player_busy",
-              "description": "The player is busy with another move.",
-              "type": "string"
-            },
-            {
-              "const": "player_unreachable",
-              "description": "The player is out of reach.",
-              "type": "string"
-            },
-            {
-              "const": "server_unreachable",
-              "description": "The server holding the player is out of reach.",
-              "type": "string"
-            },
-            {
-              "const": "unknown_server",
-              "description": "No such server is known.",
-              "type": "string"
-            },
-            {
-              "const": "hub_unreachable",
-              "description": "The satellite's hub does not answer.",
-              "type": "string"
-            },
-            {
-              "const": "query_session_closed",
-              "description": "The session a routed query was read through has closed.",
-              "type": "string"
-            },
-            {
-              "const": "fixed_volume",
-              "description": "The output's volume is fixed.",
-              "type": "string"
-            },
-            {
-              "const": "not_a_hub",
-              "description": "The server is not a library's hub.",
-              "type": "string"
-            },
-            {
-              "const": "not_linked",
-              "description": "The server is linked to no hub.",
-              "type": "string"
-            },
-            {
-              "const": "loopback_only",
-              "description": "The server listens on loopback only, so no other machine reaches it.",
-              "type": "string"
-            },
-            {
-              "const": "another_key",
-              "description": "The invite names this server's hub with another key.",
-              "type": "string"
-            },
-            {
-              "const": "another_hub",
-              "description": "The server is linked to another hub.",
-              "type": "string"
-            },
-            {
-              "const": "another_library",
-              "description": "The hub now holds another library.",
-              "type": "string"
-            },
-            {
-              "const": "refused",
-              "description": "The hub refused the link.",
-              "type": "string"
-            },
-            {
-              "const": "link_changed",
-              "description": "The link changed while the call was under way.",
-              "type": "string"
-            },
-            {
-              "const": "rotation_unconfirmed",
-              "description": "The hub has not yet confirmed a new token.",
-              "type": "string"
-            },
-            {
-              "const": "attempt_used",
-              "description": "The renewal attempt was answered before.",
-              "type": "string"
-            },
-            {
-              "const": "bad_send_stamps",
-              "description": "A listen's send timestamps are outside any clock's range; they are stamped again on the next try.",
-              "type": "string"
-            },
-            {
-              "const": "malformed_record",
-              "description": "A sent record is malformed or implausible, and sending it again will never succeed.",
-              "type": "string"
-            },
-            {
-              "const": "export_folder_inside",
-              "description": "The export folder is inside the data directory.",
-              "type": "string"
-            },
-            {
-              "const": "export_folder_missing",
-              "description": "The export folder does not exist.",
-              "type": "string"
-            },
-            {
-              "const": "export_failed",
-              "description": "Writing the export failed.",
-              "type": "string"
-            },
-            {
-              "const": "applied",
-              "description": "The import run is applied already.",
-              "type": "string"
-            },
-            {
-              "const": "dry_run",
-              "description": "The import run needs a fresh dry run first.",
-              "type": "string"
-            },
-            {
-              "const": "no_credentials",
-              "description": "Last.fm's credentials are not set.",
-              "type": "string"
-            },
-            {
-              "const": "not_signed_in",
-              "description": "No Last.fm account is signed in.",
-              "type": "string"
-            },
-            {
-              "const": "no_machine_id",
-              "description": "The machine has no ID to sign in with.",
-              "type": "string"
-            },
-            {
-              "const": "no_time_zones",
-              "description": "No time zones are set.",
-              "type": "string"
-            },
-            {
-              "const": "scan_running",
-              "description": "A scan is running.",
-              "type": "string"
-            },
-            {
-              "const": "lookups_off",
-              "description": "MusicBrainz lookups are turned off.",
-              "type": "string"
-            },
-            {
-              "const": "no_discs",
-              "description": "No disc is there to look up.",
-              "type": "string"
-            },
-            {
-              "const": "no_devices",
-              "description": "The server syncs no devices.",
-              "type": "string"
-            },
-            {
-              "const": "busy",
-              "description": "The device, or another on its disk, is busy.",
-              "type": "string"
-            },
-            {
-              "const": "not_attached",
-              "description": "The device is not attached.",
-              "type": "string"
-            },
-            {
-              "const": "rules_stale",
-              "description": "The device's rules changed elsewhere.",
-              "type": "string"
-            },
-            {
-              "const": "actions_expired",
-              "description": "The run's actions are no longer kept.",
-              "type": "string"
-            },
-            {
-              "const": "folder_taken",
-              "description": "Another device uses the folder.",
-              "type": "string"
-            },
-            {
-              "const": "signature",
-              "description": "The device's file is not the one that was shown.",
-              "type": "string"
-            },
-            {
-              "const": "ignored",
-              "description": "The device is ignored.",
-              "type": "string"
-            },
-            {
-              "const": "not_read",
-              "description": "The device has not been read yet.",
-              "type": "string"
-            },
-            {
-              "const": "never_read",
-              "description": "The device has never been read.",
-              "type": "string"
-            },
-            {
-              "const": "forgotten",
-              "description": "The device was forgotten.",
-              "type": "string"
-            },
-            {
-              "const": "unknown_family",
-              "description": "The device's family is not known.",
-              "type": "string"
-            },
-            {
-              "const": "syncing",
-              "description": "The device is syncing.",
-              "type": "string"
-            },
-            {
-              "const": "replay_gain_unread",
-              "description": "The library's volume levels are still being read.",
-              "type": "string"
-            },
-            {
-              "const": "log_too_long",
-              "description": "The device's play log is too long to read.",
-              "type": "string"
-            },
-            {
-              "const": "not_removable",
-              "description": "The device is not removable.",
-              "type": "string"
-            },
-            {
-              "const": "not_ejectable",
-              "description": "The device cannot be ejected.",
-              "type": "string"
-            },
-            {
-              "const": "disk_unknown",
-              "description": "What else is on the device's disk is not known.",
-              "type": "string"
-            },
-            {
-              "const": "attached_again",
-              "description": "The device may have been attached again since.",
-              "type": "string"
-            },
-            {
-              "const": "eject_failed",
-              "description": "Ejecting the device failed.",
-              "type": "string"
-            },
-            {
-              "const": "no_backup_place",
-              "description": "No backup folder is set.",
-              "type": "string"
-            },
-            {
-              "const": "backup_place_missing",
-              "description": "The backup folder is missing.",
-              "type": "string"
-            },
-            {
-              "const": "backup_place_inside",
-              "description": "The backup folder is inside the data directory.",
-              "type": "string"
-            },
-            {
-              "const": "backup_place_foreign",
-              "description": "The backup folder belongs to another data directory.",
-              "type": "string"
-            },
-            {
-              "const": "backup_place_unclear",
-              "description": "Whose the backup folder is cannot be told.",
-              "type": "string"
-            },
-            {
-              "const": "backup_running",
-              "description": "Another backup is running.",
-              "type": "string"
-            },
-            {
-              "const": "library_settling",
-              "description": "The library is still settling.",
-              "type": "string"
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "not_built",
+                  "description": "The server was built without the feature the call needs.",
+                  "type": "string"
+                },
+                {
+                  "const": "hello_required",
+                  "description": "The session has not said `server.hello` yet.",
+                  "type": "string"
+                },
+                {
+                  "const": "too_many_calls",
+                  "description": "The session has as many slow calls running as it may.",
+                  "type": "string"
+                },
+                {
+                  "const": "hub_only",
+                  "description": "A satellite leaves the call to its hub.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_library",
+                  "description": "The server holds no library yet.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_player",
+                  "description": "No player answers to the call.",
+                  "type": "string"
+                },
+                {
+                  "const": "player_busy",
+                  "description": "The player is busy with another move.",
+                  "type": "string"
+                },
+                {
+                  "const": "player_unreachable",
+                  "description": "The player is out of reach.",
+                  "type": "string"
+                },
+                {
+                  "const": "server_unreachable",
+                  "description": "The server holding the player is out of reach.",
+                  "type": "string"
+                },
+                {
+                  "const": "unknown_server",
+                  "description": "No such server is known.",
+                  "type": "string"
+                },
+                {
+                  "const": "hub_unreachable",
+                  "description": "The satellite's hub does not answer.",
+                  "type": "string"
+                },
+                {
+                  "const": "query_session_closed",
+                  "description": "The session a routed query was read through has closed.",
+                  "type": "string"
+                },
+                {
+                  "const": "fixed_volume",
+                  "description": "The output's volume is fixed.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_a_hub",
+                  "description": "The server is not a library's hub.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_linked",
+                  "description": "The server is linked to no hub.",
+                  "type": "string"
+                },
+                {
+                  "const": "loopback_only",
+                  "description": "The server listens on loopback only, so no other machine reaches it.",
+                  "type": "string"
+                },
+                {
+                  "const": "another_key",
+                  "description": "The invite names this server's hub with another key.",
+                  "type": "string"
+                },
+                {
+                  "const": "another_hub",
+                  "description": "The server is linked to another hub.",
+                  "type": "string"
+                },
+                {
+                  "const": "another_library",
+                  "description": "The hub now holds another library.",
+                  "type": "string"
+                },
+                {
+                  "const": "refused",
+                  "description": "The hub refused the link.",
+                  "type": "string"
+                },
+                {
+                  "const": "link_changed",
+                  "description": "The link changed while the call was under way.",
+                  "type": "string"
+                },
+                {
+                  "const": "rotation_unconfirmed",
+                  "description": "The hub has not yet confirmed a new token.",
+                  "type": "string"
+                },
+                {
+                  "const": "attempt_used",
+                  "description": "The renewal attempt was answered before.",
+                  "type": "string"
+                },
+                {
+                  "const": "bad_send_stamps",
+                  "description": "A listen's send timestamps are outside any clock's range; they are stamped again on the next try.",
+                  "type": "string"
+                },
+                {
+                  "const": "malformed_record",
+                  "description": "A sent record is malformed or implausible, and sending it again will never succeed.",
+                  "type": "string"
+                },
+                {
+                  "const": "export_folder_inside",
+                  "description": "The export folder is inside the data directory.",
+                  "type": "string"
+                },
+                {
+                  "const": "export_folder_missing",
+                  "description": "The export folder does not exist.",
+                  "type": "string"
+                },
+                {
+                  "const": "export_failed",
+                  "description": "Writing the export failed.",
+                  "type": "string"
+                },
+                {
+                  "const": "applied",
+                  "description": "The import run is applied already.",
+                  "type": "string"
+                },
+                {
+                  "const": "dry_run",
+                  "description": "The import run needs a fresh dry run first.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_credentials",
+                  "description": "Last.fm's credentials are not set.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_signed_in",
+                  "description": "No Last.fm account is signed in.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_machine_id",
+                  "description": "The machine has no ID to sign in with.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_time_zones",
+                  "description": "No time zones are set.",
+                  "type": "string"
+                },
+                {
+                  "const": "scan_running",
+                  "description": "A scan is running.",
+                  "type": "string"
+                },
+                {
+                  "const": "lookups_off",
+                  "description": "MusicBrainz lookups are turned off.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_discs",
+                  "description": "No disc is there to look up.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_devices",
+                  "description": "The server syncs no devices.",
+                  "type": "string"
+                },
+                {
+                  "const": "busy",
+                  "description": "The device, or another on its disk, is busy.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_attached",
+                  "description": "The device is not attached.",
+                  "type": "string"
+                },
+                {
+                  "const": "rules_stale",
+                  "description": "The device's rules changed elsewhere.",
+                  "type": "string"
+                },
+                {
+                  "const": "actions_expired",
+                  "description": "The run's actions are no longer kept.",
+                  "type": "string"
+                },
+                {
+                  "const": "folder_taken",
+                  "description": "Another device uses the folder.",
+                  "type": "string"
+                },
+                {
+                  "const": "signature",
+                  "description": "The device's file is not the one that was shown.",
+                  "type": "string"
+                },
+                {
+                  "const": "ignored",
+                  "description": "The device is ignored.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_read",
+                  "description": "The device has not been read yet.",
+                  "type": "string"
+                },
+                {
+                  "const": "never_read",
+                  "description": "The device has never been read.",
+                  "type": "string"
+                },
+                {
+                  "const": "forgotten",
+                  "description": "The device was forgotten.",
+                  "type": "string"
+                },
+                {
+                  "const": "unknown_family",
+                  "description": "The device's family is not known.",
+                  "type": "string"
+                },
+                {
+                  "const": "syncing",
+                  "description": "The device is syncing.",
+                  "type": "string"
+                },
+                {
+                  "const": "replay_gain_unread",
+                  "description": "The library's volume levels are still being read.",
+                  "type": "string"
+                },
+                {
+                  "const": "log_too_long",
+                  "description": "The device's play log is too long to read.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_removable",
+                  "description": "The device is not removable.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_ejectable",
+                  "description": "The device cannot be ejected.",
+                  "type": "string"
+                },
+                {
+                  "const": "disk_unknown",
+                  "description": "What else is on the device's disk is not known.",
+                  "type": "string"
+                },
+                {
+                  "const": "attached_again",
+                  "description": "The device may have been attached again since.",
+                  "type": "string"
+                },
+                {
+                  "const": "eject_failed",
+                  "description": "Ejecting the device failed.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_backup_place",
+                  "description": "No backup folder is set.",
+                  "type": "string"
+                },
+                {
+                  "const": "backup_place_missing",
+                  "description": "The backup folder is missing.",
+                  "type": "string"
+                },
+                {
+                  "const": "backup_place_inside",
+                  "description": "The backup folder is inside the data directory.",
+                  "type": "string"
+                },
+                {
+                  "const": "backup_place_foreign",
+                  "description": "The backup folder belongs to another data directory.",
+                  "type": "string"
+                },
+                {
+                  "const": "backup_place_unclear",
+                  "description": "Whose the backup folder is cannot be told.",
+                  "type": "string"
+                },
+                {
+                  "const": "backup_running",
+                  "description": "Another backup is running.",
+                  "type": "string"
+                },
+                {
+                  "const": "library_settling",
+                  "description": "The library is still settling.",
+                  "type": "string"
+                },
+                {
+                  "const": "backup_failed",
+                  "description": "Writing the backup failed.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "backup_failed",
-              "description": "Writing the backup failed.",
               "type": "string"
             }
           ],
+          "description": "Why a call was refused, finer than its code: what `details.reason` holds when an error has one.\n\nThe set is open, as the codes are: a reason a newer server adds is read as one this side does not know, which a client treats as an error with no reason it can act on.",
           "x-ritornel-enum-class": "open"
         },
         "Event": {
@@ -5214,44 +5305,51 @@
           "type": "object"
         },
         "FactKind": {
-          "description": "What a fact Lean back shows is about, so that a client can tell them apart.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "recording_plays",
-              "description": "How many times the recording was played, wherever it was heard, and when last.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "recording_plays",
+                  "description": "How many times the recording was played, wherever it was heard, and when last.",
+                  "type": "string"
+                },
+                {
+                  "const": "first_heard",
+                  "description": "When the record was first heard.",
+                  "type": "string"
+                },
+                {
+                  "const": "its_year",
+                  "description": "The year that held most of the record's plays.",
+                  "type": "string"
+                },
+                {
+                  "const": "time_of_day",
+                  "description": "The time of day the record is mostly played at.",
+                  "type": "string"
+                },
+                {
+                  "const": "on_this_day",
+                  "description": "The record was played on this day in an earlier year.",
+                  "type": "string"
+                },
+                {
+                  "const": "played_most",
+                  "description": "The record's song that is played most.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_since",
+                  "description": "The record had not been played for over a year before today.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "first_heard",
-              "description": "When the record was first heard.",
-              "type": "string"
-            },
-            {
-              "const": "its_year",
-              "description": "The year that held most of the record's plays.",
-              "type": "string"
-            },
-            {
-              "const": "time_of_day",
-              "description": "The time of day the record is mostly played at.",
-              "type": "string"
-            },
-            {
-              "const": "on_this_day",
-              "description": "The record was played on this day in an earlier year.",
-              "type": "string"
-            },
-            {
-              "const": "played_most",
-              "description": "The record's song that is played most.",
-              "type": "string"
-            },
-            {
-              "const": "not_since",
-              "description": "The record had not been played for over a year before today.",
               "type": "string"
             }
           ],
+          "description": "What a fact Lean back shows is about, so that a client can tell them apart.",
           "x-ritornel-enum-class": "open"
         },
         "FileFacts": {
@@ -5628,49 +5726,56 @@
           "type": "object"
         },
         "HealthProblemKind": {
-          "description": "What a warning or a note is about.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "capture_unsaved",
-              "description": "The player cannot save the capture it is recording.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "capture_unsaved",
+                  "description": "The player cannot save the capture it is recording.",
+                  "type": "string"
+                },
+                {
+                  "const": "captures_undelivered",
+                  "description": "Captures saved on this server have failed to reach history. They are tried again.",
+                  "type": "string"
+                },
+                {
+                  "const": "scrobbles_unknown",
+                  "description": "A note: scrobbles were sent and never answered, and no import has brought them back since, so the service may not have them. One an import brings back stops counting here, as does one an import shows the service does not have, which is sent again while it may be.",
+                  "type": "string"
+                },
+                {
+                  "const": "scrobbles_withdrawn",
+                  "description": "A note: scrobbles were never sent, because their plays stopped being ones to send.",
+                  "type": "string"
+                },
+                {
+                  "const": "scrobbles_refused",
+                  "description": "The service refuses the requests that carry scrobbles, so none is taken: a key it no longer accepts, or a request it cannot read. Those refused are not sent again. It ends when one is taken again, or on `health.dismiss`. A play the service declines alone, in a request it took, is not this: no one can do anything about that.",
+                  "type": "string"
+                },
+                {
+                  "const": "sign_in_needed",
+                  "description": "The service no longer accepts this server's sign-in, so nothing is scrobbled until someone signs in again.",
+                  "type": "string"
+                },
+                {
+                  "const": "import_failed",
+                  "description": "Importing the service's history failed, and has not worked since.",
+                  "type": "string"
+                },
+                {
+                  "const": "unreadable",
+                  "description": "What would say whether the record advances could not be read, so that is not known.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "captures_undelivered",
-              "description": "Captures saved on this server have failed to reach history. They are tried again.",
-              "type": "string"
-            },
-            {
-              "const": "scrobbles_unknown",
-              "description": "A note: scrobbles were sent and never answered, and no import has brought them back since, so the service may not have them. One an import brings back stops counting here, as does one an import shows the service does not have, which is sent again while it may be.",
-              "type": "string"
-            },
-            {
-              "const": "scrobbles_withdrawn",
-              "description": "A note: scrobbles were never sent, because their plays stopped being ones to send.",
-              "type": "string"
-            },
-            {
-              "const": "scrobbles_refused",
-              "description": "The service refuses the requests that carry scrobbles, so none is taken: a key it no longer accepts, or a request it cannot read. Those refused are not sent again. It ends when one is taken again, or on `health.dismiss`. A play the service declines alone, in a request it took, is not this: no one can do anything about that.",
-              "type": "string"
-            },
-            {
-              "const": "sign_in_needed",
-              "description": "The service no longer accepts this server's sign-in, so nothing is scrobbled until someone signs in again.",
-              "type": "string"
-            },
-            {
-              "const": "import_failed",
-              "description": "Importing the service's history failed, and has not worked since.",
-              "type": "string"
-            },
-            {
-              "const": "unreadable",
-              "description": "What would say whether the record advances could not be read, so that is not known.",
               "type": "string"
             }
           ],
+          "description": "What a warning or a note is about.",
           "x-ritornel-enum-class": "open"
         },
         "HealthReport": {
@@ -6362,14 +6467,21 @@
           "type": "object"
         },
         "ImportProblem": {
-          "description": "What stands in the way of applying a run, and what to do about it.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "no_time_zone",
-              "description": "Streams fall where no time zone covers: they would have no local date. Say where the listener was then (`history.setTimeZones`).",
+              "oneOf": [
+                {
+                  "const": "no_time_zone",
+                  "description": "Streams fall where no time zone covers: they would have no local date. Say where the listener was then (`history.setTimeZones`).",
+                  "type": "string"
+                }
+              ]
+            },
+            {
               "type": "string"
             }
           ],
+          "description": "What stands in the way of applying a run, and what to do about it.",
           "x-ritornel-enum-class": "open"
         },
         "ImportReport": {
@@ -8260,60 +8372,74 @@
           "type": "object"
         },
         "LayoutMethod": {
-          "description": "How a disc's layout was found.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "log",
-              "description": "A drive's table of sectors in a rip log.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "log",
+                  "description": "A drive's table of sectors in a rip log.",
+                  "type": "string"
+                },
+                {
+                  "const": "cue",
+                  "description": "A CUE sheet, with the exact lengths of the files it names.",
+                  "type": "string"
+                },
+                {
+                  "const": "renamed_cue",
+                  "description": "A CUE sheet whose files were renamed since it was written.",
+                  "type": "string"
+                },
+                {
+                  "const": "accuraterip",
+                  "description": "The files' lengths in order, checked against an AccurateRip disc ID printed beside them.",
+                  "type": "string"
+                },
+                {
+                  "const": "cddb",
+                  "description": "The files' lengths in order, checked against the CDDB ID a CUE sheet prints.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "cue",
-              "description": "A CUE sheet, with the exact lengths of the files it names.",
-              "type": "string"
-            },
-            {
-              "const": "renamed_cue",
-              "description": "A CUE sheet whose files were renamed since it was written.",
-              "type": "string"
-            },
-            {
-              "const": "accuraterip",
-              "description": "The files' lengths in order, checked against an AccurateRip disc ID printed beside them.",
-              "type": "string"
-            },
-            {
-              "const": "cddb",
-              "description": "The files' lengths in order, checked against the CDDB ID a CUE sheet prints.",
               "type": "string"
             }
           ],
+          "description": "How a disc's layout was found.",
           "x-ritornel-enum-class": "open"
         },
         "LibraryChange": {
-          "description": "What kind of change a library write made, for a client deciding what to read again.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "membership",
-              "description": "Something was added or taken away.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "membership",
+                  "description": "Something was added or taken away.",
+                  "type": "string"
+                },
+                {
+                  "const": "metadata",
+                  "description": "What something says changed: a title, a year, a cover.",
+                  "type": "string"
+                },
+                {
+                  "const": "stats",
+                  "description": "Counts changed, such as plays.",
+                  "type": "string"
+                },
+                {
+                  "const": "ratings",
+                  "description": "What the listener says of a song changed: its stars.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "metadata",
-              "description": "What something says changed: a title, a year, a cover.",
-              "type": "string"
-            },
-            {
-              "const": "stats",
-              "description": "Counts changed, such as plays.",
-              "type": "string"
-            },
-            {
-              "const": "ratings",
-              "description": "What the listener says of a song changed: its stars.",
               "type": "string"
             }
           ],
+          "description": "What kind of change a library write made, for a client deciding what to read again.",
           "x-ritornel-enum-class": "open"
         },
         "LibraryCreated": {
@@ -9042,24 +9168,31 @@
           "type": "object"
         },
         "ListKind": {
-          "description": "What a list holds.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "artists",
-              "description": "The artists who have a record in the library: one [`ArtistRow`] each.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "artists",
+                  "description": "The artists who have a record in the library: one [`ArtistRow`] each.",
+                  "type": "string"
+                },
+                {
+                  "const": "albums",
+                  "description": "The library's records: one [`AlbumTile`] for each release group shown as one tile, and one for each release of a group shown expanded.",
+                  "type": "string"
+                },
+                {
+                  "const": "tracks",
+                  "description": "Tracks: one [`TrackRow`] each.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "albums",
-              "description": "The library's records: one [`AlbumTile`] for each release group shown as one tile, and one for each release of a group shown expanded.",
-              "type": "string"
-            },
-            {
-              "const": "tracks",
-              "description": "Tracks: one [`TrackRow`] each.",
               "type": "string"
             }
           ],
+          "description": "What a list holds.",
           "x-ritornel-enum-class": "open"
         },
         "ListSupport": {
@@ -9092,19 +9225,26 @@
           "type": "object"
         },
         "ListenNetwork": {
-          "description": "Which network a server listens on.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "loopback",
-              "description": "This machine alone, on `127.0.0.1`.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "loopback",
+                  "description": "This machine alone, on `127.0.0.1`.",
+                  "type": "string"
+                },
+                {
+                  "const": "private",
+                  "description": "The private network, for satellites to reach it: every interface, taking connections only from private addresses.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "private",
-              "description": "The private network, for satellites to reach it: every interface, taking connections only from private addresses.",
               "type": "string"
             }
           ],
+          "description": "Which network a server listens on.",
           "x-ritornel-enum-class": "open"
         },
         "ListenOn": {
@@ -9901,49 +10041,56 @@
           "type": "object"
         },
         "Permission": {
-          "description": "One capability a session token may hold.\n\nThe set is open where a server writes it, so a client reads a permission a newer server adds. A word this side does not know grants nothing: no [`PermissionSet`] holds it, a server refuses it in params, and never keeps it.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "library:read",
-              "description": "Read the library, listening history, covers, servers and players.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "library:read",
+                  "description": "Read the library, listening history, covers, servers and players.",
+                  "type": "string"
+                },
+                {
+                  "const": "library:write",
+                  "description": "Edit library metadata, ratings, scans, imports, corrections and library settings.",
+                  "type": "string"
+                },
+                {
+                  "const": "playback:control",
+                  "description": "Control playback and queue state on reachable players.",
+                  "type": "string"
+                },
+                {
+                  "const": "status:read",
+                  "description": "Read server health, jobs, link status, Last.fm status and settings (without paths).",
+                  "type": "string"
+                },
+                {
+                  "const": "folders:manage",
+                  "description": "See and manage folders and filesystem paths on the server's machine.",
+                  "type": "string"
+                },
+                {
+                  "const": "server:manage",
+                  "description": "Run server-level operations: settings, backups, library creation and transcode cache.",
+                  "type": "string"
+                },
+                {
+                  "const": "services:connect",
+                  "description": "Connect and configure external services such as Last.fm.",
+                  "type": "string"
+                },
+                {
+                  "const": "access:manage",
+                  "description": "Manage access: invites, links and tokens.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "library:write",
-              "description": "Edit library metadata, ratings, scans, imports, corrections and library settings.",
-              "type": "string"
-            },
-            {
-              "const": "playback:control",
-              "description": "Control playback and queue state on reachable players.",
-              "type": "string"
-            },
-            {
-              "const": "status:read",
-              "description": "Read server health, jobs, link status, Last.fm status and settings (without paths).",
-              "type": "string"
-            },
-            {
-              "const": "folders:manage",
-              "description": "See and manage folders and filesystem paths on the server's machine.",
-              "type": "string"
-            },
-            {
-              "const": "server:manage",
-              "description": "Run server-level operations: settings, backups, library creation and transcode cache.",
-              "type": "string"
-            },
-            {
-              "const": "services:connect",
-              "description": "Connect and configure external services such as Last.fm.",
-              "type": "string"
-            },
-            {
-              "const": "access:manage",
-              "description": "Manage access: invites, links and tokens.",
               "type": "string"
             }
           ],
+          "description": "One capability a session token may hold.\n\nThe set is open where a server writes it, so a client reads a permission a newer server adds. A word this side does not know grants nothing: no [`PermissionSet`] holds it, a server refuses it in params, and never keeps it.",
           "x-ritornel-enum-class": "open"
         },
         "Phrase": {
@@ -10166,29 +10313,36 @@
           "type": "object"
         },
         "PlayOutcome": {
-          "description": "What became of a play.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "listened",
-              "description": "It counts.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "listened",
+                  "description": "It counts.",
+                  "type": "string"
+                },
+                {
+                  "const": "skipped",
+                  "description": "It does not count, and the listener moved on.",
+                  "type": "string"
+                },
+                {
+                  "const": "partial",
+                  "description": "It does not count, and the listener did not move on.",
+                  "type": "string"
+                },
+                {
+                  "const": "unknown",
+                  "description": "Nothing says.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "skipped",
-              "description": "It does not count, and the listener moved on.",
-              "type": "string"
-            },
-            {
-              "const": "partial",
-              "description": "It does not count, and the listener did not move on.",
-              "type": "string"
-            },
-            {
-              "const": "unknown",
-              "description": "Nothing says.",
               "type": "string"
             }
           ],
+          "description": "What became of a play.",
           "x-ritornel-enum-class": "open"
         },
         "PlayProvenance": {
@@ -10701,19 +10855,26 @@
           "type": "object"
         },
         "PlayerKind": {
-          "description": "What drives a player. It does not depend on which server is asked.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "server",
-              "description": "A Ritornel server, whatever its role, through an output of its own.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "server",
+                  "description": "A Ritornel server, whatever its role, through an output of its own.",
+                  "type": "string"
+                },
+                {
+                  "const": "external",
+                  "description": "A network device that a hub drives.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "external",
-              "description": "A network device that a hub drives.",
               "type": "string"
             }
           ],
+          "description": "What drives a player. It does not depend on which server is asked.",
           "x-ritornel-enum-class": "open"
         },
         "PlayersList": {
@@ -10958,64 +11119,71 @@
           ]
         },
         "PredicateName": {
-          "description": "The name of a predicate, as the descriptor lists what a list supports.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "by_artist",
-              "description": "[`Predicate::ByArtist`].",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "by_artist",
+                  "description": "[`Predicate::ByArtist`].",
+                  "type": "string"
+                },
+                {
+                  "const": "with_artist",
+                  "description": "[`Predicate::WithArtist`].",
+                  "type": "string"
+                },
+                {
+                  "const": "no_record",
+                  "description": "[`Predicate::NoRecord`].",
+                  "type": "string"
+                },
+                {
+                  "const": "rated_at_least",
+                  "description": "[`Predicate::RatedAtLeast`].",
+                  "type": "string"
+                },
+                {
+                  "const": "added_within",
+                  "description": "[`Predicate::AddedWithin`].",
+                  "type": "string"
+                },
+                {
+                  "const": "played_within",
+                  "description": "[`Predicate::PlayedWithin`].",
+                  "type": "string"
+                },
+                {
+                  "const": "of_kind",
+                  "description": "[`Predicate::OfKind`].",
+                  "type": "string"
+                },
+                {
+                  "const": "artists",
+                  "description": "[`Predicate::Artists`].",
+                  "type": "string"
+                },
+                {
+                  "const": "albums",
+                  "description": "[`Predicate::Albums`].",
+                  "type": "string"
+                },
+                {
+                  "const": "tracks",
+                  "description": "[`Predicate::Tracks`].",
+                  "type": "string"
+                },
+                {
+                  "const": "all",
+                  "description": "[`Predicate::All`].",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "with_artist",
-              "description": "[`Predicate::WithArtist`].",
-              "type": "string"
-            },
-            {
-              "const": "no_record",
-              "description": "[`Predicate::NoRecord`].",
-              "type": "string"
-            },
-            {
-              "const": "rated_at_least",
-              "description": "[`Predicate::RatedAtLeast`].",
-              "type": "string"
-            },
-            {
-              "const": "added_within",
-              "description": "[`Predicate::AddedWithin`].",
-              "type": "string"
-            },
-            {
-              "const": "played_within",
-              "description": "[`Predicate::PlayedWithin`].",
-              "type": "string"
-            },
-            {
-              "const": "of_kind",
-              "description": "[`Predicate::OfKind`].",
-              "type": "string"
-            },
-            {
-              "const": "artists",
-              "description": "[`Predicate::Artists`].",
-              "type": "string"
-            },
-            {
-              "const": "albums",
-              "description": "[`Predicate::Albums`].",
-              "type": "string"
-            },
-            {
-              "const": "tracks",
-              "description": "[`Predicate::Tracks`].",
-              "type": "string"
-            },
-            {
-              "const": "all",
-              "description": "[`Predicate::All`].",
               "type": "string"
             }
           ],
+          "description": "The name of a predicate, as the descriptor lists what a list supports.",
           "x-ritornel-enum-class": "open"
         },
         "PreviewShown": {
@@ -12743,34 +12911,42 @@
           "type": "object"
         },
         "SetBy": {
-          "description": "What gave a setting its value.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "default",
-              "description": "Neither a start-up setting nor a call: the default, or for the name, the name the server already had.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "default",
+                  "description": "Neither a start-up setting nor a call: the default, or for the name, the name the server already had.",
+                  "type": "string"
+                },
+                {
+                  "const": "file",
+                  "description": "`config.toml` in the data directory.",
+                  "type": "string"
+                },
+                {
+                  "const": "environment",
+                  "description": "A `RITORNEL_*` environment variable.",
+                  "type": "string"
+                },
+                {
+                  "const": "flag",
+                  "description": "The server's command line.",
+                  "type": "string"
+                },
+                {
+                  "const": "call",
+                  "description": "A call, `server.setSettings` or `library.setSettings`, and the server or the library keeps it.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "file",
-              "description": "`config.toml` in the data directory.",
-              "type": "string"
-            },
-            {
-              "const": "environment",
-              "description": "A `RITORNEL_*` environment variable.",
-              "type": "string"
-            },
-            {
-              "const": "flag",
-              "description": "The server's command line.",
-              "type": "string"
-            },
-            {
-              "const": "call",
-              "description": "A call, `server.setSettings` or `library.setSettings`, and the server or the library keeps it.",
               "type": "string"
             }
-          ]
+          ],
+          "description": "What gave a setting its value.\n\nThe set is open: a client shows a word a newer server adds as it came, and decides nothing by it.",
+          "x-ritornel-enum-class": "open"
         },
         "Setting_of_Awake": {
           "description": "A setting's value, and what gave it.",
@@ -12924,34 +13100,41 @@
           "type": "object"
         },
         "Shelf": {
-          "description": "The kinds of record an artist's discography is filed under, in the order it files them. See [`SortKey::Discography`].",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "albums",
-              "description": "Albums, EPs among them, and every record whose kind is not known.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "albums",
+                  "description": "Albums, EPs among them, and every record whose kind is not known.",
+                  "type": "string"
+                },
+                {
+                  "const": "singles",
+                  "description": "Singles.",
+                  "type": "string"
+                },
+                {
+                  "const": "live",
+                  "description": "Live recordings, of whatever kind.",
+                  "type": "string"
+                },
+                {
+                  "const": "collections",
+                  "description": "Collections and rarities: compilations, remixes, demos and the like.",
+                  "type": "string"
+                },
+                {
+                  "const": "appears_on",
+                  "description": "Records of others that the artist appears on: their name is on a song and not on the record.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "singles",
-              "description": "Singles.",
-              "type": "string"
-            },
-            {
-              "const": "live",
-              "description": "Live recordings, of whatever kind.",
-              "type": "string"
-            },
-            {
-              "const": "collections",
-              "description": "Collections and rarities: compilations, remixes, demos and the like.",
-              "type": "string"
-            },
-            {
-              "const": "appears_on",
-              "description": "Records of others that the artist appears on: their name is on a song and not on the record.",
               "type": "string"
             }
           ],
+          "description": "The kinds of record an artist's discography is filed under, in the order it files them. See [`SortKey::Discography`].",
           "x-ritornel-enum-class": "open"
         },
         "SignInFinished": {
@@ -13091,49 +13274,56 @@
           "type": "object"
         },
         "SortKey": {
-          "description": "An order a list can be read in. Every order ends in a fixed tiebreak, so that it is total and a read of the same query twice has the same order.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "name",
-              "description": "Artists: by name, A to Z, as a person files them: a sort name where there is one, a leading \"The\", \"A\" or \"An\" set aside, case and accents ignored, and names that begin with no letter after Z.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "name",
+                  "description": "Artists: by name, A to Z, as a person files them: a sort name where there is one, a leading \"The\", \"A\" or \"An\" set aside, case and accents ignored, and names that begin with no letter after Z.",
+                  "type": "string"
+                },
+                {
+                  "const": "artist",
+                  "description": "Records: by artist, as [`SortKey::Name`] orders them, then by the year each first came out, oldest first, then by title.",
+                  "type": "string"
+                },
+                {
+                  "const": "title",
+                  "description": "Records and tracks: by title, A to Z, by the same rule as names.",
+                  "type": "string"
+                },
+                {
+                  "const": "year",
+                  "description": "Records: by the year each first came out, newest first, then by artist and title. Records with no year come last.",
+                  "type": "string"
+                },
+                {
+                  "const": "added",
+                  "description": "Records: by when they came into the library, newest first.",
+                  "type": "string"
+                },
+                {
+                  "const": "album",
+                  "description": "Tracks: by record, as [`SortKey::Artist`] orders records, then by disc and track number.",
+                  "type": "string"
+                },
+                {
+                  "const": "discography",
+                  "description": "Records of one artist, filed as a discography the way a person who knows the records would file them: their albums, with EPs and records of no known kind among them, then singles, live recordings, collections and rarities, and last the records of others they appear on. Within each, newest first by the year each first came out, records with no year last, then by title. Each [`Shelf`] is a section. The list's filter names the artist, with [`Predicate::ByArtist`] or [`Predicate::WithArtist`]; without one it is refused as `invalid`.",
+                  "type": "string"
+                },
+                {
+                  "const": "plays",
+                  "description": "Records and tracks: by plays that count, most first. A track has its recording's, and a record all its tracks'.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "artist",
-              "description": "Records: by artist, as [`SortKey::Name`] orders them, then by the year each first came out, oldest first, then by title.",
-              "type": "string"
-            },
-            {
-              "const": "title",
-              "description": "Records and tracks: by title, A to Z, by the same rule as names.",
-              "type": "string"
-            },
-            {
-              "const": "year",
-              "description": "Records: by the year each first came out, newest first, then by artist and title. Records with no year come last.",
-              "type": "string"
-            },
-            {
-              "const": "added",
-              "description": "Records: by when they came into the library, newest first.",
-              "type": "string"
-            },
-            {
-              "const": "album",
-              "description": "Tracks: by record, as [`SortKey::Artist`] orders records, then by disc and track number.",
-              "type": "string"
-            },
-            {
-              "const": "discography",
-              "description": "Records of one artist, filed as a discography the way a person who knows the records would file them: their albums, with EPs and records of no known kind among them, then singles, live recordings, collections and rarities, and last the records of others they appear on. Within each, newest first by the year each first came out, records with no year last, then by title. Each [`Shelf`] is a section. The list's filter names the artist, with [`Predicate::ByArtist`] or [`Predicate::WithArtist`]; without one it is refused as `invalid`.",
-              "type": "string"
-            },
-            {
-              "const": "plays",
-              "description": "Records and tracks: by plays that count, most first. A track has its recording's, and a record all its tracks'.",
               "type": "string"
             }
           ],
+          "description": "An order a list can be read in. Every order ends in a fixed tiebreak, so that it is total and a read of the same query twice has the same order.",
           "x-ritornel-enum-class": "open"
         },
         "Source": {
@@ -13223,14 +13413,22 @@
           "type": "object"
         },
         "SourceKind": {
-          "description": "What kind of place a source is.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "folder",
-              "description": "A folder of master files: the whole of one named root.",
+              "oneOf": [
+                {
+                  "const": "folder",
+                  "description": "A folder of master files: the whole of one named root.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
               "type": "string"
             }
-          ]
+          ],
+          "description": "What kind of place a source is.\n\nThe set is open: a client shows a source of a kind a newer server adds by the word it came as.",
+          "x-ritornel-enum-class": "open"
         },
         "SourcesList": {
           "description": "The result of `sources.list`.",
@@ -13345,24 +13543,31 @@
           "type": "object"
         },
         "StreamTier": {
-          "description": "A rule that joins a scrobble to a stream.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "start",
-              "description": "The same names, stamped within ten seconds of the stream's start.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "start",
+                  "description": "The same names, stamped within ten seconds of the stream's start.",
+                  "type": "string"
+                },
+                {
+                  "const": "during",
+                  "description": "The same names, stamped while the stream played.",
+                  "type": "string"
+                },
+                {
+                  "const": "renamed",
+                  "description": "The artist or the title renamed, stamped as in `start`.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "during",
-              "description": "The same names, stamped while the stream played.",
-              "type": "string"
-            },
-            {
-              "const": "renamed",
-              "description": "The artist or the title renamed, stamped as in `start`.",
               "type": "string"
             }
           ],
+          "description": "A rule that joins a scrobble to a stream.",
           "x-ritornel-enum-class": "open"
         },
         "Subscriptions": {
@@ -13410,104 +13615,111 @@
           "type": "object"
         },
         "SyncActionErrorCode": {
-          "description": "Why an action failed or was skipped during a run.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "undecided",
-              "description": "A conflict had no choice made.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "undecided",
+                  "description": "A conflict had no choice made.",
+                  "type": "string"
+                },
+                {
+                  "const": "blocked",
+                  "description": "The action was blocked in the plan.",
+                  "type": "string"
+                },
+                {
+                  "const": "skip_retags",
+                  "description": "The run skipped tag- and cover-only retags.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_space",
+                  "description": "The device ran out of free space.",
+                  "type": "string"
+                },
+                {
+                  "const": "path_taken",
+                  "description": "An unmanaged file already exists at the target path.",
+                  "type": "string"
+                },
+                {
+                  "const": "changed_on_device",
+                  "description": "The file on the device changed before it could be replaced or removed.",
+                  "type": "string"
+                },
+                {
+                  "const": "master_gone",
+                  "description": "The library no longer has a master for the track.",
+                  "type": "string"
+                },
+                {
+                  "const": "master_unavailable",
+                  "description": "The track's master file could not be reached.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_encoder",
+                  "description": "The hub lacks the required encoder.",
+                  "type": "string"
+                },
+                {
+                  "const": "cover_unavailable",
+                  "description": "The track's cover image could not be read.",
+                  "type": "string"
+                },
+                {
+                  "const": "prepare_failed",
+                  "description": "Preparing (encoding or packaging) the file failed.",
+                  "type": "string"
+                },
+                {
+                  "const": "read_failed",
+                  "description": "Reading live usage counters from the device before replacing a track failed.",
+                  "type": "string"
+                },
+                {
+                  "const": "write_failed",
+                  "description": "Writing or deleting on the device failed.",
+                  "type": "string"
+                },
+                {
+                  "const": "digest_mismatch",
+                  "description": "The written file's digest did not match what was expected.",
+                  "type": "string"
+                },
+                {
+                  "const": "stopped",
+                  "description": "The run was stopped by a person.",
+                  "type": "string"
+                },
+                {
+                  "const": "cut_off",
+                  "description": "The run was cut off when the device or server went away.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_authorized",
+                  "description": "The device session rejected the write authority.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_track",
+                  "description": "The action referenced no track or file recipe.",
+                  "type": "string"
+                },
+                {
+                  "const": "epoch_ended",
+                  "description": "The storage epoch ended before an in-doubt action could be settled.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "blocked",
-              "description": "The action was blocked in the plan.",
-              "type": "string"
-            },
-            {
-              "const": "skip_retags",
-              "description": "The run skipped tag- and cover-only retags.",
-              "type": "string"
-            },
-            {
-              "const": "no_space",
-              "description": "The device ran out of free space.",
-              "type": "string"
-            },
-            {
-              "const": "path_taken",
-              "description": "An unmanaged file already exists at the target path.",
-              "type": "string"
-            },
-            {
-              "const": "changed_on_device",
-              "description": "The file on the device changed before it could be replaced or removed.",
-              "type": "string"
-            },
-            {
-              "const": "master_gone",
-              "description": "The library no longer has a master for the track.",
-              "type": "string"
-            },
-            {
-              "const": "master_unavailable",
-              "description": "The track's master file could not be reached.",
-              "type": "string"
-            },
-            {
-              "const": "no_encoder",
-              "description": "The hub lacks the required encoder.",
-              "type": "string"
-            },
-            {
-              "const": "cover_unavailable",
-              "description": "The track's cover image could not be read.",
-              "type": "string"
-            },
-            {
-              "const": "prepare_failed",
-              "description": "Preparing (encoding or packaging) the file failed.",
-              "type": "string"
-            },
-            {
-              "const": "read_failed",
-              "description": "Reading live usage counters from the device before replacing a track failed.",
-              "type": "string"
-            },
-            {
-              "const": "write_failed",
-              "description": "Writing or deleting on the device failed.",
-              "type": "string"
-            },
-            {
-              "const": "digest_mismatch",
-              "description": "The written file's digest did not match what was expected.",
-              "type": "string"
-            },
-            {
-              "const": "stopped",
-              "description": "The run was stopped by a person.",
-              "type": "string"
-            },
-            {
-              "const": "cut_off",
-              "description": "The run was cut off when the device or server went away.",
-              "type": "string"
-            },
-            {
-              "const": "not_authorized",
-              "description": "The device session rejected the write authority.",
-              "type": "string"
-            },
-            {
-              "const": "no_track",
-              "description": "The action referenced no track or file recipe.",
-              "type": "string"
-            },
-            {
-              "const": "epoch_ended",
-              "description": "The storage epoch ended before an in-doubt action could be settled.",
               "type": "string"
             }
           ],
+          "description": "Why an action failed or was skipped during a run.",
           "x-ritornel-enum-class": "open"
         },
         "SyncActionKind": {
@@ -13546,69 +13758,76 @@
           ]
         },
         "SyncActionReason": {
-          "description": "Why an action is there.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "rule",
-              "description": "A rule wants it.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "rule",
+                  "description": "A rule wants it.",
+                  "type": "string"
+                },
+                {
+                  "const": "tags",
+                  "description": "Its tags changed.",
+                  "type": "string"
+                },
+                {
+                  "const": "cover",
+                  "description": "Its picture changed.",
+                  "type": "string"
+                },
+                {
+                  "const": "audio",
+                  "description": "Its audio changed.",
+                  "type": "string"
+                },
+                {
+                  "const": "format",
+                  "description": "The device's format changed.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_wanted",
+                  "description": "No rule wants it.",
+                  "type": "string"
+                },
+                {
+                  "const": "changed_on_device",
+                  "description": "The file on the device is not the one Ritornel wrote.",
+                  "type": "string"
+                },
+                {
+                  "const": "master_gone",
+                  "description": "The library has no master to make the file again from.",
+                  "type": "string"
+                },
+                {
+                  "const": "path_taken",
+                  "description": "A file Ritornel did not write is in its place.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_master",
+                  "description": "No copy of it is there to send.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_format",
+                  "description": "No copy of it is in a format the device plays.",
+                  "type": "string"
+                },
+                {
+                  "const": "master_unavailable",
+                  "description": "Its master cannot be reached now.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "tags",
-              "description": "Its tags changed.",
-              "type": "string"
-            },
-            {
-              "const": "cover",
-              "description": "Its picture changed.",
-              "type": "string"
-            },
-            {
-              "const": "audio",
-              "description": "Its audio changed.",
-              "type": "string"
-            },
-            {
-              "const": "format",
-              "description": "The device's format changed.",
-              "type": "string"
-            },
-            {
-              "const": "not_wanted",
-              "description": "No rule wants it.",
-              "type": "string"
-            },
-            {
-              "const": "changed_on_device",
-              "description": "The file on the device is not the one Ritornel wrote.",
-              "type": "string"
-            },
-            {
-              "const": "master_gone",
-              "description": "The library has no master to make the file again from.",
-              "type": "string"
-            },
-            {
-              "const": "path_taken",
-              "description": "A file Ritornel did not write is in its place.",
-              "type": "string"
-            },
-            {
-              "const": "no_master",
-              "description": "No copy of it is there to send.",
-              "type": "string"
-            },
-            {
-              "const": "no_format",
-              "description": "No copy of it is in a format the device plays.",
-              "type": "string"
-            },
-            {
-              "const": "master_unavailable",
-              "description": "Its master cannot be reached now.",
               "type": "string"
             }
           ],
+          "description": "Why an action is there.",
           "x-ritornel-enum-class": "open"
         },
         "SyncActionState": {
@@ -13941,79 +14160,86 @@
           "type": "object"
         },
         "SyncRunErrorCode": {
-          "description": "Why a run failed, was cut off, or did not start.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "cut_off",
-              "description": "The device detached or the server stopped before the run ended.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "cut_off",
+                  "description": "The device detached or the server stopped before the run ended.",
+                  "type": "string"
+                },
+                {
+                  "const": "plan_stale",
+                  "description": "The preview revision changed before the run froze.",
+                  "type": "string"
+                },
+                {
+                  "const": "log_too_long",
+                  "description": "A play log on the device exceeded the size limit.",
+                  "type": "string"
+                },
+                {
+                  "const": "begin_again",
+                  "description": "The storage state required or disagreed with `beginAgain`.",
+                  "type": "string"
+                },
+                {
+                  "const": "does_not_fit",
+                  "description": "What is wanted does not fit and `acceptCut` was not set.",
+                  "type": "string"
+                },
+                {
+                  "const": "bad_rule",
+                  "description": "A sync rule query is invalid.",
+                  "type": "string"
+                },
+                {
+                  "const": "replay_gain_unread",
+                  "description": "Volume levels are still being scanned for tracks in the plan.",
+                  "type": "string"
+                },
+                {
+                  "const": "never_read",
+                  "description": "The device has no inventory yet.",
+                  "type": "string"
+                },
+                {
+                  "const": "forgotten",
+                  "description": "The device was forgotten before the run began.",
+                  "type": "string"
+                },
+                {
+                  "const": "read_failed",
+                  "description": "Reading the device failed.",
+                  "type": "string"
+                },
+                {
+                  "const": "device",
+                  "description": "The device transport or driver returned an error.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_authorized",
+                  "description": "The device session rejected the write authority.",
+                  "type": "string"
+                },
+                {
+                  "const": "write_failed",
+                  "description": "Repeated write failures stopped the run.",
+                  "type": "string"
+                },
+                {
+                  "const": "engine",
+                  "description": "An internal library or storage error stopped the run.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "plan_stale",
-              "description": "The preview revision changed before the run froze.",
-              "type": "string"
-            },
-            {
-              "const": "log_too_long",
-              "description": "A play log on the device exceeded the size limit.",
-              "type": "string"
-            },
-            {
-              "const": "begin_again",
-              "description": "The storage state required or disagreed with `beginAgain`.",
-              "type": "string"
-            },
-            {
-              "const": "does_not_fit",
-              "description": "What is wanted does not fit and `acceptCut` was not set.",
-              "type": "string"
-            },
-            {
-              "const": "bad_rule",
-              "description": "A sync rule query is invalid.",
-              "type": "string"
-            },
-            {
-              "const": "replay_gain_unread",
-              "description": "Volume levels are still being scanned for tracks in the plan.",
-              "type": "string"
-            },
-            {
-              "const": "never_read",
-              "description": "The device has no inventory yet.",
-              "type": "string"
-            },
-            {
-              "const": "forgotten",
-              "description": "The device was forgotten before the run began.",
-              "type": "string"
-            },
-            {
-              "const": "read_failed",
-              "description": "Reading the device failed.",
-              "type": "string"
-            },
-            {
-              "const": "device",
-              "description": "The device transport or driver returned an error.",
-              "type": "string"
-            },
-            {
-              "const": "not_authorized",
-              "description": "The device session rejected the write authority.",
-              "type": "string"
-            },
-            {
-              "const": "write_failed",
-              "description": "Repeated write failures stopped the run.",
-              "type": "string"
-            },
-            {
-              "const": "engine",
-              "description": "An internal library or storage error stopped the run.",
               "type": "string"
             }
           ],
+          "description": "Why a run failed, was cut off, or did not start.",
           "x-ritornel-enum-class": "open"
         },
         "SyncRunState": {
@@ -14055,34 +14281,41 @@
           "type": "object"
         },
         "SyncStepName": {
-          "description": "One step of a run.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "read",
-              "description": "Read what is on it and its plays.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "read",
+                  "description": "Read what is on it and its plays.",
+                  "type": "string"
+                },
+                {
+                  "const": "plan",
+                  "description": "Work out what to do.",
+                  "type": "string"
+                },
+                {
+                  "const": "begin_again",
+                  "description": "Start a new storage epoch on the device.",
+                  "type": "string"
+                },
+                {
+                  "const": "copy",
+                  "description": "Remove, replace and add.",
+                  "type": "string"
+                },
+                {
+                  "const": "finish",
+                  "description": "Make sure of what was written.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "plan",
-              "description": "Work out what to do.",
-              "type": "string"
-            },
-            {
-              "const": "begin_again",
-              "description": "Start a new storage epoch on the device.",
-              "type": "string"
-            },
-            {
-              "const": "copy",
-              "description": "Remove, replace and add.",
-              "type": "string"
-            },
-            {
-              "const": "finish",
-              "description": "Make sure of what was written.",
               "type": "string"
             }
           ],
+          "description": "One step of a run.",
           "x-ritornel-enum-class": "open"
         },
         "SyncStepState": {
@@ -14507,79 +14740,94 @@
           "type": "object"
         },
         "TokenRole": {
-          "description": "A named permission bundle used as a starting point when issuing a token.\n\nSeparate from [`crate::ServerRole`] (whether a server is a hub or satellite).",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "owner",
-              "description": "All permissions: local owner credential and owner browser sessions.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "owner",
+                  "description": "All permissions: local owner credential and owner browser sessions.",
+                  "type": "string"
+                },
+                {
+                  "const": "personal",
+                  "description": "Library read/write, playback control and status: a personal desktop or phone.",
+                  "type": "string"
+                },
+                {
+                  "const": "satellite",
+                  "description": "Library read and status: a headless satellite.",
+                  "type": "string"
+                },
+                {
+                  "const": "guest",
+                  "description": "Library read and playback control: a guest or limited adapter.",
+                  "type": "string"
+                },
+                {
+                  "const": "monitor",
+                  "description": "Status read only: a monitoring dashboard.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "personal",
-              "description": "Library read/write, playback control and status: a personal desktop or phone.",
-              "type": "string"
-            },
-            {
-              "const": "satellite",
-              "description": "Library read and status: a headless satellite.",
-              "type": "string"
-            },
-            {
-              "const": "guest",
-              "description": "Library read and playback control: a guest or limited adapter.",
-              "type": "string"
-            },
-            {
-              "const": "monitor",
-              "description": "Status read only: a monitoring dashboard.",
-              "type": "string"
-            }
-          ]
-        },
-        "Topic": {
-          "description": "What a client can subscribe to.\n\nThe set is open where a server writes it: a client passes over a topic a newer server adds. A server refuses one it does not know in params.",
-          "oneOf": [
-            {
-              "const": "servers",
-              "description": "One server's full status, whenever it changes.",
-              "type": "string"
-            },
-            {
-              "const": "players",
-              "description": "A place to play changed. Read `players.list` again.",
-              "type": "string"
-            },
-            {
-              "const": "jobs",
-              "description": "One job's full summary, whenever it changes: at most four times a second for one job. Subscribing requires `status:read`.",
-              "type": "string"
-            },
-            {
-              "const": "library",
-              "description": "The library changed: a hint to read again what is on screen.",
-              "type": "string"
-            },
-            {
-              "const": "playback",
-              "description": "The player's state, whole, whenever it changes.",
-              "type": "string"
-            },
-            {
-              "const": "progress",
-              "description": "Where the playing entry is, about once a second.",
-              "type": "string"
-            },
-            {
-              "const": "queue",
-              "description": "A hint that the queue changed, with its revision.",
-              "type": "string"
-            },
-            {
-              "const": "devices",
-              "description": "A portable player or a synced folder changed: a hint to read it again.",
               "type": "string"
             }
           ],
+          "description": "A named permission bundle used as a starting point when issuing a token.\n\nSeparate from [`crate::ServerRole`] (whether a server is a hub or satellite).\n\nThe set is open where a server writes it, so a client reads a role a newer server adds. A role this side does not know grants nothing: a server refuses it in params, and never keeps it.",
+          "x-ritornel-enum-class": "open"
+        },
+        "Topic": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "const": "servers",
+                  "description": "One server's full status, whenever it changes.",
+                  "type": "string"
+                },
+                {
+                  "const": "players",
+                  "description": "A place to play changed. Read `players.list` again.",
+                  "type": "string"
+                },
+                {
+                  "const": "jobs",
+                  "description": "One job's full summary, whenever it changes: at most four times a second for one job. Subscribing requires `status:read`.",
+                  "type": "string"
+                },
+                {
+                  "const": "library",
+                  "description": "The library changed: a hint to read again what is on screen.",
+                  "type": "string"
+                },
+                {
+                  "const": "playback",
+                  "description": "The player's state, whole, whenever it changes.",
+                  "type": "string"
+                },
+                {
+                  "const": "progress",
+                  "description": "Where the playing entry is, about once a second.",
+                  "type": "string"
+                },
+                {
+                  "const": "queue",
+                  "description": "A hint that the queue changed, with its revision.",
+                  "type": "string"
+                },
+                {
+                  "const": "devices",
+                  "description": "A portable player or a synced folder changed: a hint to read it again.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "What a client can subscribe to.\n\nThe set is open where a server writes it: a client passes over a topic a newer server adds. A server refuses one it does not know in params.",
           "x-ritornel-enum-class": "open"
         },
         "TrackCopy": {
@@ -14978,24 +15226,31 @@
           "type": "object"
         },
         "TranscodeBlocked": {
-          "description": "Why no copy of an appearance can be sent.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "no_source",
-              "description": "The library has no such track, or no copy of it on this server.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "no_source",
+                  "description": "The library has no such track, or no copy of it on this server.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_format",
+                  "description": "Every copy is lossy, in a format that is not sent as it is, or is deeper than 24 bits where the profile has no ceiling. Lossy audio is never encoded again, and no depth is dropped unsaid.",
+                  "type": "string"
+                },
+                {
+                  "const": "no_encoder",
+                  "description": "The hub has not got the encoder the profile needs.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "no_format",
-              "description": "Every copy is lossy, in a format that is not sent as it is, or is deeper than 24 bits where the profile has no ceiling. Lossy audio is never encoded again, and no depth is dropped unsaid.",
-              "type": "string"
-            },
-            {
-              "const": "no_encoder",
-              "description": "The hub has not got the encoder the profile needs.",
               "type": "string"
             }
           ],
+          "description": "Why no copy of an appearance can be sent.",
           "x-ritornel-enum-class": "open"
         },
         "TranscodeItem": {
@@ -15190,24 +15445,31 @@
           "type": "object"
         },
         "WatchState": {
-          "description": "How changes to a watched folder are noticed.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "watching",
-              "description": "The system tells the server of changes as they happen.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "watching",
+                  "description": "The system tells the server of changes as they happen.",
+                  "type": "string"
+                },
+                {
+                  "const": "polling",
+                  "description": "The system cannot: the folder is looked at again on a timer.",
+                  "type": "string"
+                },
+                {
+                  "const": "offline",
+                  "description": "The folder is not there, as an unmounted disk is not. Nothing in it is taken to be gone, and it is looked at again when it is back.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "polling",
-              "description": "The system cannot: the folder is looked at again on a timer.",
-              "type": "string"
-            },
-            {
-              "const": "offline",
-              "description": "The folder is not there, as an unmounted disk is not. Nothing in it is taken to be gone, and it is looked at again when it is back.",
               "type": "string"
             }
           ],
+          "description": "How changes to a watched folder are noticed.",
           "x-ritornel-enum-class": "open"
         },
         "WatchStatus": {
@@ -15277,19 +15539,26 @@
           "type": "object"
         },
         "WatchedKind": {
-          "description": "What a watched folder holds.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "music",
-              "description": "Music: a source's root, rescanned.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "music",
+                  "description": "Music: a source's root, rescanned.",
+                  "type": "string"
+                },
+                {
+                  "const": "images",
+                  "description": "Artist pictures, imported again.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "images",
-              "description": "Artist pictures, imported again.",
               "type": "string"
             }
           ],
+          "description": "What a watched folder holds.",
           "x-ritornel-enum-class": "open"
         },
         "WatchingSet": {
@@ -15826,39 +16095,47 @@
           "type": "object"
         },
         "ClientKind": {
-          "description": "What sort of program a client is. It is for logs and for display, and never decides access: the session does.",
-          "oneOf": [
+          "anyOf": [
             {
-              "const": "desktop",
-              "description": "The desktop app.",
-              "type": "string"
+              "oneOf": [
+                {
+                  "const": "desktop",
+                  "description": "The desktop app.",
+                  "type": "string"
+                },
+                {
+                  "const": "browser",
+                  "description": "A page in a browser.",
+                  "type": "string"
+                },
+                {
+                  "const": "phone",
+                  "description": "A phone app.",
+                  "type": "string"
+                },
+                {
+                  "const": "cli",
+                  "description": "A command-line program, such as `ritornelctl`.",
+                  "type": "string"
+                },
+                {
+                  "const": "agent",
+                  "description": "The agent adapter.",
+                  "type": "string"
+                },
+                {
+                  "const": "server",
+                  "description": "Another Ritornel server: a satellite, through its link.",
+                  "type": "string"
+                }
+              ]
             },
             {
-              "const": "browser",
-              "description": "A page in a browser.",
-              "type": "string"
-            },
-            {
-              "const": "phone",
-              "description": "A phone app.",
-              "type": "string"
-            },
-            {
-              "const": "cli",
-              "description": "A command-line program, such as `ritornelctl`.",
-              "type": "string"
-            },
-            {
-              "const": "agent",
-              "description": "The agent adapter.",
-              "type": "string"
-            },
-            {
-              "const": "server",
-              "description": "Another Ritornel server: a satellite, through its link.",
               "type": "string"
             }
-          ]
+          ],
+          "description": "What sort of program a client is. It is for logs and for display, and never decides access: the session does.\n\nThe set is open, and in `server.hello`'s params too: a hello is read before either side knows the other's contract, so a server greets a newer client of a kind it does not know and takes it for no kind it knows. The kind is written only to the hello's log line, escaped, and never to a session or a library record.",
+          "x-ritornel-enum-class": "open"
         },
         "Confirmation": {
           "additionalProperties": false,
@@ -17403,7 +17680,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The named role to grant the joining satellite. Defaults to `satellite` when neither `role` nor `permissions` is set."
+              "description": "The named role to grant the joining satellite. Defaults to `satellite` when neither `role` nor `permissions` is set. A role the hub does not know is refused."
             },
             "routes": {
               "default": [],
@@ -21293,7 +21570,7 @@
           "type": "object"
         },
         "TokenRole": {
-          "description": "A named permission bundle used as a starting point when issuing a token.\n\nSeparate from [`crate::ServerRole`] (whether a server is a hub or satellite).",
+          "description": "A named permission bundle used as a starting point when issuing a token.\n\nSeparate from [`crate::ServerRole`] (whether a server is a hub or satellite).\n\nThe set is open where a server writes it, so a client reads a role a newer server adds. A role this side does not know grants nothing: a server refuses it in params, and never keeps it.",
           "oneOf": [
             {
               "const": "owner",

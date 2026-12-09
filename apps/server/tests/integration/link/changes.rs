@@ -959,9 +959,9 @@ async fn a_satellite_rotates_its_token_and_goes_on() {
             (
                 satellites[0].server_id,
                 &satellites[0].name,
-                satellites[0].token_role
+                &satellites[0].token_role
             ),
-            (before[0].server_id, &before[0].name, before[0].token_role)
+            (before[0].server_id, &before[0].name, &before[0].token_role)
         );
         // Calls, presence and events go on.
         desk_client

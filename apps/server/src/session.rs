@@ -19,7 +19,7 @@ use tokio::sync::{Notify, watch};
 use tracing::error;
 
 /// What a verified credential or socket ticket grants a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionGrant {
     pub(crate) role: Option<TokenRole>,
     pub(crate) permissions: PermissionSet,
@@ -33,10 +33,10 @@ impl SessionGrant {
     };
 
     /// Grants the exact permission set of a named role.
-    pub(crate) const fn for_role(role: TokenRole) -> Self {
+    pub(crate) fn for_role(role: TokenRole) -> Self {
         Self {
+            permissions: PermissionSet::for_role(&role),
             role: Some(role),
-            permissions: PermissionSet::for_role(role),
         }
     }
 
@@ -46,14 +46,14 @@ impl SessionGrant {
     }
 
     /// The named role when `permissions` still match it exactly.
-    pub(crate) const fn effective_role(self) -> Option<TokenRole> {
-        self.permissions.exact_role(self.role)
+    pub(crate) fn effective_role(&self) -> Option<TokenRole> {
+        self.permissions.exact_role(self.role.as_ref())
     }
 }
 
 /// Who a verified credential or socket ticket belongs to, and what it
 /// grants them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Caller {
     /// The session the credential is, by its public ID, and what kind of
     /// thing holds it. Every write made through it is attributed to this.
@@ -240,8 +240,8 @@ impl Session {
         self.caller.client.map(|client| client.session)
     }
 
-    pub(crate) fn grant(&self) -> SessionGrant {
-        self.caller.grant
+    pub(crate) const fn grant(&self) -> &SessionGrant {
+        &self.caller.grant
     }
 
     pub(crate) fn permissions(&self) -> PermissionSet {
@@ -827,8 +827,8 @@ mod tests {
     #[test]
     fn a_session_starts_ungreeted_with_the_grant_it_was_given() {
         let grant = SessionGrant::for_role(TokenRole::Guest);
-        let session = Session::new(7, grant);
-        assert_eq!((session.id(), session.grant()), (7, grant));
+        let session = Session::new(7, grant.clone());
+        assert_eq!((session.id(), session.grant()), (7, &grant));
         assert!(!session.greeted());
         session.greet();
         assert!(session.greeted());

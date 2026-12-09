@@ -97,6 +97,13 @@ sql_row! {
 }
 
 sql_row! {
+    struct GrantRow {
+        role: Option<String>,
+        permissions_json: String,
+    }
+}
+
+sql_row! {
     struct HubLinkRow {
         hub_server_uuid: [u8; 16],
         hub_public_key: [u8; 32],
@@ -270,7 +277,13 @@ impl ServerStore {
         permissions: PermissionSet,
     ) -> Result<(Id, SessionToken), Error> {
         let label = label.to_owned();
-        let role_name = role.map(TokenRole::as_str);
+        // A role this server does not know is never kept.
+        let role_name = role
+            .map(|role| {
+                role.known_str()
+                    .ok_or(Error::Invalid("a token role this server does not know"))
+            })
+            .transpose()?;
         let permissions_json = permissions_to_json(permissions);
         self.transact(move |transaction, now_ms, entropy| {
             let known: Option<[u8; 32]> = transaction
@@ -339,9 +352,9 @@ impl ServerStore {
                 return Ok(None);
             };
             // Only a grant this server can read is carried on.
-            let sql = "SELECT permissions_json FROM session WHERE id = ?1";
-            let granted: String = transaction.query_row(sql, [row], sql_row::scalar)?;
-            permissions_from_json(&granted)?;
+            let granted = GrantRow::query_one(transaction, "FROM session WHERE id = ?1", [row])?;
+            granted.role.as_deref().map(known_role).transpose()?;
+            permissions_from_json(&granted.permissions_json)?;
             let token = SessionToken::generate(entropy)?;
             let session = new_id(now_ms, entropy)?;
             transaction.execute(
@@ -475,10 +488,18 @@ impl ServerStore {
             )?;
             let mut sessions = Vec::with_capacity(rows.len());
             for row in rows {
-                let role = row.role.as_deref().and_then(TokenRole::parse);
+                let session = Id::from_bytes(row.public_uuid);
+                // The role only names the permissions, which are kept beside
+                // it: one this server does not know is read as none, and
+                // costs the satellite nothing of its link.
+                let unknown = |_: &Error| tracing::warn!(%session, "a stored role is unknown");
+                let role = row
+                    .role
+                    .as_deref()
+                    .and_then(|name| known_role(name).inspect_err(unknown).ok());
                 let permissions = permissions_from_json(&row.permissions_json)?;
                 sessions.push(LinkSession {
-                    session: Id::from_bytes(row.public_uuid),
+                    session,
                     peer: Id::from_bytes(row.peer_server_uuid),
                     label: row.label,
                     token_hash: row.secret_token_hash,
@@ -492,6 +513,18 @@ impl ServerStore {
             Ok(sessions)
         })
     }
+}
+
+/// A stored role, refused if this server does not know it: only this server
+/// writes one, and a role it does not know grants nothing.
+fn known_role(name: &str) -> Result<TokenRole, Error> {
+    let role = TokenRole::parse(name);
+    if !role.is_known() {
+        return Err(Error::Corrupt(
+            "a stored token role is one this server does not know",
+        ));
+    }
+    Ok(role)
 }
 
 /// What a library write that registers a satellite is recorded as.
@@ -849,7 +882,7 @@ mod tests {
 
     /// Issues `peer` a session, as joining does.
     fn joined(store: &ServerStore, peer: Id) -> Id {
-        let satellite = PermissionSet::for_role(TokenRole::Satellite);
+        let satellite = PermissionSet::for_role(&TokenRole::Satellite);
         store
             .issue_link_session(peer, [7; 32], "desk", Some(TokenRole::Satellite), satellite)
             .unwrap()
@@ -893,6 +926,39 @@ mod tests {
         assert!(refused.is_err(), "server.db stored a `player` role");
     }
 
+    /// A role this server does not know is never written or carried on to
+    /// a renewed session, and one found stored is read as none.
+    #[test]
+    fn unknown_role_is_never_written_or_renewed_and_read_as_none() {
+        let store = store();
+        let satellite = PermissionSet::for_role(&TokenRole::Satellite);
+        let curator = Some(TokenRole::parse("curator"));
+        let peer = Id::from_bytes([0x57; 16]);
+        let refused = store.issue_link_session(peer, [7; 32], "desk", curator, satellite);
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+        assert!(store.link_sessions().unwrap().is_empty());
+
+        let session = joined(&store, Id::from_bytes([0x55; 16]));
+        store
+            .transact(move |transaction, _, _| {
+                transaction.pragma_update(None, "ignore_check_constraints", true)?;
+                let sql = "UPDATE session SET role = 'curator' WHERE public_uuid = ?1";
+                transaction.execute(sql, [session.as_bytes()])?;
+                transaction.pragma_update(None, "ignore_check_constraints", false)?;
+                Ok(())
+            })
+            .unwrap();
+        let read = store.link_sessions().unwrap();
+        assert_eq!(
+            read.iter()
+                .map(|held| (held.session, &held.role))
+                .collect::<Vec<_>>(),
+            [(session, &None)]
+        );
+        let renewed = store.renew_link_session(session, command(1));
+        assert!(matches!(renewed, Err(Error::Corrupt(_))), "{renewed:?}");
+    }
+
     #[test]
     fn a_renewed_session_is_like_the_old_and_ends_it_once_confirmed() {
         let store = store();
@@ -910,8 +976,8 @@ mod tests {
             (held.peer, held.public_key, &held.label)
         );
         assert_eq!(
-            (renewed.role, renewed.permissions),
-            (held.role, held.permissions)
+            (&renewed.role, renewed.permissions),
+            (&held.role, held.permissions)
         );
 
         // The old one used confirms nothing of the new.
@@ -1060,7 +1126,7 @@ mod tests {
     fn a_satellite_holds_one_session_and_only_its_hash_is_kept() {
         let store = store();
         let peer = Id::from_bytes([0x55; 16]);
-        let personal = PermissionSet::for_role(TokenRole::Personal);
+        let personal = PermissionSet::for_role(&TokenRole::Personal);
         let (first, first_token) = store
             .issue_link_session(peer, [7; 32], "desk", Some(TokenRole::Personal), personal)
             .unwrap();

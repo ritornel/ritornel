@@ -8,23 +8,25 @@ use serde::{Deserialize, Serialize};
 use crate::Awake;
 use crate::CommandId;
 
-/// What gave a setting its value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SetBy {
-    /// Neither a start-up setting nor a call: the default, or for the
-    /// name, the name the server already had.
-    Default,
-    /// `config.toml` in the data directory.
-    File,
-    /// A `RITORNEL_*` environment variable.
-    Environment,
-    /// The server's command line.
-    Flag,
-    /// A call, `server.setSettings` or `library.setSettings`, and the
-    /// server or the library keeps it.
-    Call,
+open_enum! {
+    /// What gave a setting its value.
+    ///
+    /// The set is open: a client shows a word a newer server adds as it
+    /// came, and decides nothing by it.
+    pub enum SetBy {
+        /// Neither a start-up setting nor a call: the default, or for the
+        /// name, the name the server already had.
+        Default = "default",
+        /// `config.toml` in the data directory.
+        File = "file",
+        /// A `RITORNEL_*` environment variable.
+        Environment = "environment",
+        /// The server's command line.
+        Flag = "flag",
+        /// A call, `server.setSettings` or `library.setSettings`, and the
+        /// server or the library keeps it.
+        Call = "call",
+    }
 }
 
 /// A setting's value, and what gave it.

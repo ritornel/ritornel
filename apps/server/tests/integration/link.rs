@@ -4784,7 +4784,7 @@ async fn scoped_invites_enforce_delegation_http_permissions_and_report_role_in_l
                     signer.public_key(),
                     "monitor",
                     Some(TokenRole::Monitor),
-                    PermissionSet::for_role(TokenRole::Monitor),
+                    PermissionSet::for_role(&TokenRole::Monitor),
                 )
                 .unwrap();
             Credential::new(token.expose())

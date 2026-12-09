@@ -72,7 +72,7 @@ fn hash(secret: &[u8]) -> [u8; 32] {
 }
 
 /// A satellite a link session belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Peer {
     /// The satellite's server ID.
     pub(crate) server: Id,
@@ -90,7 +90,7 @@ impl Peer {
                 session: self.session,
                 kind: SubjectKind::Server,
             }),
-            grant: self.grant,
+            grant: self.grant.clone(),
         }
     }
 }
@@ -164,7 +164,7 @@ impl LinkSessions {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&token.hash())
-            .map(|active| active.peer)
+            .map(|active| active.peer.clone())
     }
 
     /// Whether `session` is still an active link session of `server`.
@@ -701,11 +701,11 @@ mod tests {
         let invites = Invites::default();
         let entropy = ritornel_engine::OsEntropy;
         let grant = SessionGrant::for_role(ritornel_contract::TokenRole::Personal);
-        let first = invites.issue(&entropy, grant).unwrap();
-        assert_eq!(invites.redeem(&first), Some(grant));
+        let first = invites.issue(&entropy, grant.clone()).unwrap();
+        assert_eq!(invites.redeem(&first), Some(grant.clone()));
         assert_eq!(invites.redeem(&first), None);
 
-        let second = invites.issue(&entropy, grant).unwrap();
+        let second = invites.issue(&entropy, grant.clone()).unwrap();
         for _ in 0..100 {
             assert_eq!(invites.redeem(&[0; 32]), None);
         }
@@ -721,27 +721,27 @@ mod tests {
             grant: SessionGrant::for_role(ritornel_contract::TokenRole::Personal),
         };
         let (old, new, other) = (held(1, 3), held(1, 5), held(2, 4));
-        let token = |peer: Peer| SessionToken::new(peer.session.to_string());
-        for peer in [old, new, other] {
-            sessions.add(token(peer).hash(), peer);
+        let token = |peer: &Peer| SessionToken::new(peer.session.to_string());
+        for peer in [&old, &new, &other] {
+            sessions.add(token(peer).hash(), peer.clone());
         }
         // Both of one satellite's work, while it replaces one with the other.
         assert_eq!(sessions.of(old.server), 2);
-        assert_eq!(sessions.peer(&token(old)), Some(old));
-        assert_eq!(sessions.peer(&token(new)), Some(new));
+        assert_eq!(sessions.peer(&token(&old)), Some(old.clone()));
+        assert_eq!(sessions.peer(&token(&new)), Some(new.clone()));
         let ending = sessions.ended(old.session).unwrap();
         let staying = sessions.ended(new.session).unwrap();
 
         let ended = sessions.end(|peer| peer.session == old.session);
         assert_eq!(ended, [old.session]);
-        assert_eq!(sessions.peer(&token(old)), None);
+        assert_eq!(sessions.peer(&token(&old)), None);
         assert!(!sessions.is_current(old.server, old.session));
         assert!(ending.has_changed().is_err());
         assert!(sessions.ended(old.session).is_none());
         // The others stay.
         assert_eq!(staying.has_changed().ok(), Some(false));
         assert!(sessions.is_current(new.server, new.session));
-        assert_eq!(sessions.peer(&token(other)), Some(other));
+        assert_eq!(sessions.peer(&token(&other)), Some(other.clone()));
     }
 
     #[test]

@@ -54,6 +54,41 @@ def references(node):
         yield from references(child)
 
 
+ANY_WORD = {"type": "string"}
+WORD_KEYS = {"const", "type", "x-ritornel-since", "description", "title", "$comment", "examples"}
+
+
+def is_words(s):
+    """Whether `s` is a list of string words and nothing else: a plain `enum`, or a `oneOf`
+    whose every arm is one string `const`."""
+    if not isinstance(s, dict) or not s.keys() <= {"type", "enum", "oneOf"} or s.get("type", "string") != "string":
+        return False
+    enum, arms = s.get("enum"), s.get("oneOf")
+    if (enum is None) == (arms is None):
+        return False
+    if enum is not None:
+        return isinstance(enum, list) and all(isinstance(word, str) for word in enum)
+    return isinstance(arms, list) and all(
+        isinstance(arm, dict) and arm.keys() <= WORD_KEYS and isinstance(arm.get("const"), str)
+        and arm.get("type", "string") == "string" for arm in arms)
+
+
+def named_words(s):
+    """The named words of an open word list as Draft 2020-12 has it, `anyOf` a list of string
+    words and any other string, with the class beside them; None for any other schema, or one
+    with a sibling of the words' own keys. The comparison holds a new word to the class, and
+    the catch-all stays in the wire for the overlap checks."""
+    if not isinstance(s, dict) or s.get("x-ritornel-enum-class") != "open":
+        return None
+    branches = s.get("anyOf")
+    if not isinstance(branches, list) or len(branches) != 2 or branches.count(ANY_WORD) != 1:
+        return None
+    words = next(branch for branch in branches if branch != ANY_WORD)
+    if not is_words(words) or words.keys() & s.keys():
+        return None
+    return {**without(s, "anyOf"), **words}
+
+
 def schema(s):
     """Strip documentation only at schema nodes. Property names and defaults are data.
 
@@ -258,6 +293,12 @@ class Comparison:
         if pair in seen:
             return None
         seen = seen | {pair}
+        # An open word list is compared as its words, and keeps taking any other string.
+        named_a, named_b = named_words(a), named_words(b)
+        if named_a is not None and named_b is None:
+            return path + " (no longer takes any other word)"
+        if named_b is not None:
+            a, b = named_a or a, named_b
         if "$ref" in a and "$ref" in b:
             left = resolve(self.old, a["$ref"])
             right = resolve(self.new, b["$ref"])

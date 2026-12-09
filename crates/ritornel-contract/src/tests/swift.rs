@@ -358,8 +358,19 @@ fn open(s: &Value) -> bool {
     }
 }
 
+/// What names an open word list's words: the first of the two branches
+/// Draft 2020-12 has it as, the second taking any other word. Any other
+/// schema is its own.
+fn named(s: &Value) -> &Value {
+    match s["anyOf"].as_array().map(Vec::as_slice) {
+        Some([words, any]) if open(s) && *any == json!({ "type": "string" }) => words,
+        _ => s,
+    }
+}
+
 /// The words of a string enum, or `None` for any other schema.
 fn words(s: &Value) -> Option<BTreeSet<&str>> {
+    let s = named(s);
     let consts = s["oneOf"]
         .as_array()
         .map(|arms| arms.iter().map(|arm| &arm["const"]));
@@ -771,7 +782,7 @@ fn render(doc: &Value) -> String {
             && words(answer).is_some()
             && words(answer) == words(schema)
         {
-            schema["x-ritornel-enum-class"] = json!("open");
+            *schema = answer.clone();
         }
     }
     let input = &input;
@@ -815,9 +826,9 @@ fn render(doc: &Value) -> String {
                     "public typealias {swift_name} = {}\n",
                     field_type(s, &types)
                 )
-            } else if let Some(values) = s["enum"].as_array() {
+            } else if let Some(values) = named(s)["enum"].as_array() {
                 string_enum(&swift_name, &values.iter().collect::<Vec<_>>(), open(s))
-            } else if let Some(variants) = s["oneOf"].as_array() {
+            } else if let Some(variants) = named(s)["oneOf"].as_array() {
                 if variants.iter().all(|v| v["const"].is_string()) {
                     string_enum(
                         &swift_name,

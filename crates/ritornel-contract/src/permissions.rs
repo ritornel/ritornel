@@ -7,8 +7,6 @@
 //! [`TokenRole`] it started from (if any). A method declares the permissions
 //! it requires in [`crate::methods::METHODS`].
 
-use serde::{Deserialize, Serialize};
-
 open_enum! { in_params
     /// One capability a session token may hold.
     ///
@@ -55,61 +53,35 @@ impl Permission {
     }
 }
 
-/// A named permission bundle used as a starting point when issuing a token.
-///
-/// Separate from [`crate::ServerRole`] (whether a server is a hub or satellite).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum TokenRole {
-    /// All permissions: local owner credential and owner browser sessions.
-    Owner,
-    /// Library read/write, playback control and status: a personal desktop or phone.
-    Personal,
-    /// Library read and status: a headless satellite.
-    Satellite,
-    /// Library read and playback control: a guest or limited adapter.
-    Guest,
-    /// Status read only: a monitoring dashboard.
-    Monitor,
+open_enum! { in_params
+    /// A named permission bundle used as a starting point when issuing a token.
+    ///
+    /// Separate from [`crate::ServerRole`] (whether a server is a hub or satellite).
+    ///
+    /// The set is open where a server writes it, so a client reads a role a
+    /// newer server adds. A role this side does not know grants nothing: a
+    /// server refuses it in params, and never keeps it.
+    #[derive(PartialOrd, Ord)]
+    pub enum TokenRole {
+        /// All permissions: local owner credential and owner browser sessions.
+        Owner = "owner",
+        /// Library read/write, playback control and status: a personal desktop or phone.
+        Personal = "personal",
+        /// Library read and status: a headless satellite.
+        Satellite = "satellite",
+        /// Library read and playback control: a guest or limited adapter.
+        Guest = "guest",
+        /// Status read only: a monitoring dashboard.
+        Monitor = "monitor",
+    }
 }
 
 impl TokenRole {
-    /// Every named role in canonical order.
-    pub const ALL: &'static [Self] = &[
-        Self::Owner,
-        Self::Personal,
-        Self::Satellite,
-        Self::Guest,
-        Self::Monitor,
-    ];
-
-    /// The role as written on the wire and in storage.
-    pub const fn as_str(self) -> &'static str {
+    /// The default permissions for this role: none for a role this side
+    /// does not know.
+    pub const fn permissions(&self) -> &'static [Permission] {
         match self {
-            Self::Owner => "owner",
-            Self::Personal => "personal",
-            Self::Satellite => "satellite",
-            Self::Guest => "guest",
-            Self::Monitor => "monitor",
-        }
-    }
-
-    /// Parses a wire role name.
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "owner" => Some(Self::Owner),
-            "personal" => Some(Self::Personal),
-            "satellite" => Some(Self::Satellite),
-            "guest" => Some(Self::Guest),
-            "monitor" => Some(Self::Monitor),
-            _ => None,
-        }
-    }
-
-    /// The default permissions for this role.
-    pub const fn permissions(self) -> &'static [Permission] {
-        match self {
+            Self::Unrecognized(_) => &[],
             Self::Owner => Permission::ALL,
             Self::Personal => &[
                 Permission::LibraryRead,
@@ -144,7 +116,7 @@ impl PermissionSet {
     }
 
     /// The permission set for a named [`TokenRole`].
-    pub const fn for_role(role: TokenRole) -> Self {
+    pub const fn for_role(role: &TokenRole) -> Self {
         Self::from_slice(role.permissions())
     }
 
@@ -194,25 +166,20 @@ impl PermissionSet {
             .collect()
     }
 
-    /// Returns `role` if this set holds exactly `role`'s current permissions.
-    pub const fn exact_role(self, role: Option<TokenRole>) -> Option<TokenRole> {
-        match role {
-            Some(role) if self.0 == Self::for_role(role).0 => Some(role),
-            _ => None,
-        }
+    /// Returns `role` if this set holds exactly `role`'s current permissions:
+    /// never a role this side does not know.
+    pub fn exact_role(self, role: Option<&TokenRole>) -> Option<TokenRole> {
+        role.filter(|role| role.is_known() && self == Self::for_role(role))
+            .cloned()
     }
 
     /// Returns the named [`TokenRole`] whose permission set matches this set
     /// exactly, if any.
-    pub const fn matching_role(self) -> Option<TokenRole> {
-        let mut roles = TokenRole::ALL;
-        while let Some((role, rest)) = roles.split_first() {
-            if self.0 == Self::for_role(*role).0 {
-                return Some(*role);
-            }
-            roles = rest;
-        }
-        None
+    pub fn matching_role(self) -> Option<TokenRole> {
+        TokenRole::ALL
+            .iter()
+            .find(|role| self == Self::for_role(role))
+            .cloned()
     }
 }
 
@@ -254,25 +221,39 @@ mod tests {
         for role in TokenRole::ALL {
             let wire = serde_json::to_string(role).unwrap();
             assert_eq!(wire, format!("\"{}\"", role.as_str()));
-            assert_eq!(TokenRole::parse(role.as_str()), Some(*role));
-            let set = PermissionSet::for_role(*role);
-            assert_eq!(set.exact_role(Some(*role)), Some(*role));
+            assert_eq!(TokenRole::parse(role.as_str()), *role);
+            let set = PermissionSet::for_role(role);
+            assert_eq!(set.exact_role(Some(role)), Some(role.clone()));
+            assert_eq!(set.matching_role(), Some(role.clone()));
             assert_eq!(set.to_vec(), role.permissions());
         }
         assert_eq!(
-            PermissionSet::for_role(TokenRole::Owner),
+            PermissionSet::for_role(&TokenRole::Owner),
             PermissionSet::ALL
         );
         assert_eq!(
             PermissionSet::from_slice(&[Permission::StatusRead])
-                .exact_role(Some(TokenRole::Personal)),
+                .exact_role(Some(&TokenRole::Personal)),
             None
         );
     }
 
     #[test]
+    fn unknown_role_grants_nothing_and_is_never_matched() {
+        let unknown: TokenRole = serde_json::from_str("\"curator\"").unwrap();
+        assert_eq!(unknown, TokenRole::parse("curator"));
+        assert!(!unknown.is_known());
+        assert_eq!(serde_json::to_string(&unknown).unwrap(), "\"curator\"");
+        assert!(unknown.permissions().is_empty());
+        let none = PermissionSet::for_role(&unknown);
+        assert!(none.is_empty());
+        assert_eq!(none.exact_role(Some(&unknown)), None);
+        assert_eq!(none.matching_role(), None);
+    }
+
+    #[test]
     fn permission_set_operations_hold() {
-        let personal = PermissionSet::for_role(TokenRole::Personal);
+        let personal = PermissionSet::for_role(&TokenRole::Personal);
         assert!(personal.contains(&Permission::LibraryRead));
         assert!(!personal.contains(&Permission::FoldersManage));
         assert!(personal.contains_all(&[Permission::LibraryRead, Permission::StatusRead]));

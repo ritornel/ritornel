@@ -1170,7 +1170,7 @@ impl Core {
         // either none of this or all of it, and a link session that ended, with
         // its sockets closed, cannot be raced by an upgrade holding its token.
         let mut sessions = lock(&self.sessions);
-        if let Some(peer) = peer
+        if let Some(peer) = &peer
             && !self.link_sessions.is_current(peer.server, peer.session)
         {
             return Err(wire);
@@ -2449,7 +2449,13 @@ impl Core {
             .with_detail("contractVersion", CONTRACT_VERSION)
             .with_detail("minContractVersion", MIN_CONTRACT_VERSION));
         }
-        for (field, text) in [("name", &hello.name), ("version", &hello.version)] {
+        // A kind this server does not know is held to the same bounds, since
+        // it is logged as it came.
+        for (field, text) in [
+            ("name", hello.name.as_str()),
+            ("version", hello.version.as_str()),
+            ("kind", hello.kind.as_str()),
+        ] {
             if text.is_empty() || text.chars().count() > MAX_CLIENT_TEXT {
                 return Err(RpcError::new(
                     ErrorCode::Invalid,
@@ -2476,7 +2482,7 @@ impl Core {
         info!(
             session = session.id(),
             client = %LogText(&hello.name),
-            client_kind = hello.kind.as_str(),
+            client_kind = %LogText(hello.kind.as_str()),
             client_version = %LogText(&hello.version),
             "hello"
         );
@@ -2706,6 +2712,19 @@ fn fingerprint<M: Method>(params: &M::Params) -> Result<Fingerprint, RpcError> {
         )
     })?;
     Ok(Fingerprint::of(M::NAME, &written))
+}
+
+/// Refuses a stored result that holds a word this server does not know. It
+/// writes only words it knows, so such a result was not written as it reads
+/// now, and is never answered as if it had been.
+fn known_in_stored<T: ritornel_contract::OpenEnum>(method: &str, word: &T) -> Result<(), RpcError> {
+    match word.known_str() {
+        Some(_) => Ok(()),
+        None => Err(RpcError::new(
+            ErrorCode::Internal,
+            format!("the stored result of {method} holds a word this server does not know"),
+        )),
+    }
 }
 
 /// A write with a receipt: `M`'s command `key`, fingerprinted from `params`,
@@ -3523,6 +3542,39 @@ mod tests {
         }
     }
 
+    /// A newer client of a kind this server does not know is greeted, and
+    /// the kind is logged as it came.
+    #[test]
+    fn hello_greets_a_client_of_a_kind_this_server_does_not_know() {
+        let (core, scratch) = core();
+        // One with a terminal's controls in it is greeted too, and logged escaped.
+        for (kind, logged) in [("tv", "tv"), ("tv\u{1b}[31m", r"tv\u{1b}[31m")] {
+            let session = core.open_session(SessionGrant::OWNER).unwrap();
+            let mut params = hello();
+            params["kind"] = json!(kind);
+            params["contractVersion"] = json!(CONTRACT_VERSION + 1);
+            params["minContractVersion"] = json!(MIN_CONTRACT_VERSION);
+            let events = crate::logs::tests::events(scratch.path(), || {
+                call(&core, &session, "server.hello", Some(params)).unwrap();
+            });
+            assert!(session.greeted(), "{kind:?}");
+            let hello_event = events.iter().rfind(|event| event["message"] == "hello");
+            assert_eq!(hello_event.unwrap()["client_kind"], logged);
+        }
+
+        // It is held to the bounds a name is.
+        for kind in [String::new(), "t".repeat(MAX_CLIENT_TEXT + 1)] {
+            let session = core.open_session(SessionGrant::OWNER).unwrap();
+            let mut params = hello();
+            params["kind"] = json!(kind);
+            assert_eq!(
+                call(&core, &session, "server.hello", Some(params)),
+                Err((ErrorCode::Invalid, json!({ "field": "kind" })))
+            );
+            assert!(!session.greeted());
+        }
+    }
+
     #[test]
     fn a_method_the_server_does_not_have_is_unsupported() {
         let (core, _scratch) = core();
@@ -4028,6 +4080,26 @@ mod tests {
             .with_stores(|stores| stores.server().roots().unwrap())
             .unwrap();
         assert_eq!(roots.len(), 1, "{roots:?}");
+    }
+
+    /// A stored answer holding a source kind this server does not know is
+    /// refused when the command is sent again, never answered as written.
+    #[test]
+    fn a_folder_added_again_is_refused_when_its_receipt_names_an_unknown_kind() {
+        let (core, scratch) = core();
+        let session = greeted(&core, SessionGrant::OWNER);
+        call(&core, &session, "library.create", Some(key(0xc0))).unwrap();
+        let music = scratch.path().join("music");
+        std::fs::create_dir(&music).unwrap();
+        let mut params = key(0xc1);
+        params["name"] = json!("music");
+        params["path"] = json!(music.to_str().unwrap());
+        call(&core, &session, "sources.add", Some(params.clone())).unwrap();
+        let library = scratch.path().join("data/library.db");
+        let (folder, network) = (r#""kind":"folder""#, r#""kind":"network""#);
+        crate::testing::rewrite_stored_result(&library, "sources.add", folder, network);
+        let refused = call(&core, &session, "sources.add", Some(params)).unwrap_err();
+        assert_eq!(refused.0, ErrorCode::Internal);
     }
 
     /// What an app does with the first folder on a server with no library:

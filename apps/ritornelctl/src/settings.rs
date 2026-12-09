@@ -93,14 +93,16 @@ fn listen(listen: &ListenOn) -> String {
     }
 }
 
-/// A value, and what gave it.
-fn given(value: String, set_by: SetBy) -> String {
+/// A value, and what gave it: by its wire name when this build does not
+/// know it.
+fn given(value: String, set_by: &SetBy) -> String {
     let by = match set_by {
         SetBy::Default => "default",
         SetBy::File => "config.toml",
         SetBy::Environment => "environment",
         SetBy::Flag => "command line",
         SetBy::Call => "set by a call",
+        SetBy::Unrecognized(word) => &server::safe_text(word),
     };
     format!("{value} ({by})")
 }
@@ -117,35 +119,35 @@ fn render(settings: &ServerSettings) -> String {
     server::facts(&[
         (
             "Name",
-            given(settings.name.value.clone(), settings.name.set_by),
+            given(settings.name.value.clone(), &settings.name.set_by),
         ),
         (
             "Awake",
-            given(describe_awake(settings.awake.value), settings.awake.set_by),
+            given(describe_awake(settings.awake.value), &settings.awake.set_by),
         ),
         (
             "Cache",
             given(
                 cache_budget(settings.cache_budget_bytes.value),
-                settings.cache_budget_bytes.set_by,
+                &settings.cache_budget_bytes.set_by,
             ),
         ),
         (
             "Listen",
-            given(listen(&settings.listen.value), settings.listen.set_by),
+            given(listen(&settings.listen.value), &settings.listen.set_by),
         ),
         (
             "Log level",
             given(
                 settings.log_level.value.as_str().to_owned(),
-                settings.log_level.set_by,
+                &settings.log_level.set_by,
             ),
         ),
         (
             "Backups",
             given(
                 backup_dir(&settings.backup_dir).to_owned(),
-                settings.backup_dir.set_by,
+                &settings.backup_dir.set_by,
             ),
         ),
     ])
@@ -200,12 +202,13 @@ mod tests {
             (SetBy::Environment, "hidden"),
             (SetBy::Flag, "hidden"),
             (SetBy::Call, "hidden"),
+            (SetBy::parse("policy"), "hidden"),
         ] {
             let mut setting = OptionalSetting {
                 value: None,
                 set_by,
             };
-            assert_eq!(backup_dir(&setting), expected, "{set_by:?}");
+            assert_eq!(backup_dir(&setting), expected, "{:?}", setting.set_by);
             setting.value = Some("daily backups".to_owned());
             assert_eq!(backup_dir(&setting), "daily backups");
         }
@@ -261,5 +264,13 @@ Backups           none (default)
         assert_eq!(cache_budget(0), "0 bytes");
         assert_eq!(cache_budget(1000), "1000 bytes");
         assert_eq!(cache_budget(1), "1 byte");
+    }
+
+    #[test]
+    fn unknown_set_by_is_shown_by_its_wire_name() {
+        let policy = SetBy::parse("policy");
+        assert_eq!(given("on".to_owned(), &policy), "on (policy)");
+        let odd = SetBy::parse("pol\u{1b}icy");
+        assert_eq!(given("on".to_owned(), &odd), "on (pol\\u{1b}icy)");
     }
 }

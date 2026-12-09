@@ -177,7 +177,11 @@ mod tests {
             SubjectKind::Agent,
             SessionGrant::for_role(TokenRole::Guest),
         );
-        let guest = tickets.issue(guest_caller).unwrap().ticket.into_inner();
+        let guest = tickets
+            .issue(guest_caller.clone())
+            .unwrap()
+            .ticket
+            .into_inner();
         assert_ne!(owner, guest);
 
         assert_eq!(tickets.redeem(&guest), Some(guest_caller));
