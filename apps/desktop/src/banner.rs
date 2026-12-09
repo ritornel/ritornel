@@ -85,6 +85,14 @@ pub(crate) struct Actions<V> {
     pub play: Play<V>,
 }
 
+/// How much the large words show, and the strip, `p` of the way to the strip.
+fn fades(p: f32) -> (f32, f32) {
+    (
+        (1. - (p - 0.2) * 3.3).clamp(0., 1.),
+        ((p - 0.45) * 3.3).clamp(0., 1.),
+    )
+}
+
 /// How far along `ms` from `at`, eased out; and whether it is still going.
 fn came(at: Instant, ms: f32) -> (f32, bool) {
     let t = (at.elapsed().as_secs_f32() * 1000. / ms).clamp(0., 1.);
@@ -112,9 +120,9 @@ impl Banner {
         let mut animating = false;
         let p = (top / SLIDE).clamp(0., 1.);
         let fade = |value: f32| value.clamp(0., 1.);
-        let big_shown = fade(1. - (p - 0.2) * 3.3);
-        let strip_shown = fade((p - 0.45) * 3.3);
-        let small = p > 0.85;
+        let (big_shown, strip_shown) = fades(p);
+        // Whichever of the two shows more takes the clicks and Tab.
+        let small = strip_shown > big_shown;
         // On the picture the words are light, whatever the palette.
         let ink = gpui::rgb(0xf5f5f6);
         let dim = rgba(0xffffffc7);
@@ -271,7 +279,7 @@ impl Banner {
 
         let up = Rc::clone(&actions.up);
         // Only what is shown takes a click: the large words until the
-        // banner is nearly its strip, then the strip.
+        // strip shows more than they do, then the strip.
         let up_button = |id: &'static str, live: bool| {
             let up = Rc::clone(&up);
             div()
@@ -302,6 +310,7 @@ impl Banner {
                 let play = Rc::clone(&play);
                 let mut pill = div()
                     .id(id)
+                    .debug_selector(move || id.into())
                     .h(px(if compact { 30. } else { 36. }))
                     .px(px(if compact { 14. } else { 18. }))
                     .rounded_full()
@@ -604,6 +613,72 @@ pub(crate) fn cover_shadow() -> Vec<BoxShadow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A banner alone, scrolled `top` points, and what its pills played.
+    struct Scrolled {
+        top: f32,
+        played: Vec<bool>,
+    }
+
+    impl gpui::Render for Scrolled {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let banner = Banner {
+                title: "Invented Album".into(),
+                facts: String::new(),
+                up_label: "Invented Artist".into(),
+                sentence: Vec::new(),
+                faint: false,
+                playable: true,
+                round: false,
+                backdrop: None,
+                color: None,
+                face: None,
+                hung: None,
+                portrait: None,
+                picture: (1., 1.),
+            };
+            let actions = Actions {
+                up: Rc::new(|_: &mut Self, _: &mut Context<Self>| {}),
+                play: Rc::new(|view: &mut Self, shuffle, _: &mut Context<Self>| {
+                    view.played.push(shuffle);
+                }),
+            };
+            let width = f32::from(window.viewport_size().width);
+            let (banner, _) = banner.render(self.top, width, 40., 40., &actions, window, cx);
+            div().relative().size_full().child(banner)
+        }
+    }
+
+    #[gpui::test]
+    fn mid_collapse_clicks_reach_only_the_pills_shown(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Scrolled {
+            top: 0.,
+            played: Vec::new(),
+        });
+        // From where the strip first shows (about 73 points) to where it is
+        // nearly whole, a click plays from whichever Play shows more.
+        for top in (72..=140).step_by(4).map(|top| top as f32) {
+            view.update(cx, |view, cx| {
+                view.top = top;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let (big, strip) = fades(top / SLIDE);
+            for (pill, shown) in [("banner-play", big >= strip), ("strip-play", strip > big)] {
+                let at = cx.debug_bounds(pill);
+                assert!(at.is_some(), "{pill} was not drawn at {top}");
+                let at = at.unwrap_or_default();
+                view.update(cx, |view, _| view.played.clear());
+                cx.simulate_click(at.center(), gpui::Modifiers::none());
+                let played = view.read_with(cx, |view, _| view.played.clone());
+                let expected = if shown { vec![false] } else { Vec::new() };
+                assert_eq!(
+                    played, expected,
+                    "{pill} at {top} (big {big}, strip {strip})"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_portrait_covers_its_box_kept_30_percent_down() {

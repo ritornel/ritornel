@@ -3065,6 +3065,71 @@ mod scrub_isolation_tests {
     }
 
     #[gpui::test]
+    fn lean_back_keeps_presses_off_the_hidden_seek_bar_and_volume(cx: &mut gpui::TestAppContext) {
+        let (
+            Mounted {
+                link,
+                shell,
+                bar,
+                scrub,
+                ..
+            },
+            cx,
+        ) = mount_main(cx);
+        cx.update(|_, cx| {
+            crate::remember::set_volume_control(crate::places::VolumeControl::Always, cx);
+        });
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state: playback_state(1, "playing", Id::from_bytes([13; 16]), 10_000),
+                },
+            ))));
+        });
+        cx.run_until_parked();
+        let speaker = bar.read_with(cx, |bar, _| bar.speaker());
+        // Whether a press and release at each control's middle took it.
+        let presses = |cx: &mut gpui::VisualTestContext| {
+            let mut took = [false; 2];
+            for (i, took) in took.iter_mut().enumerate() {
+                let at = if i == 0 {
+                    scrub.read_with(cx, |scrub, _| scrub.track_bounds())
+                } else {
+                    speaker.read_with(cx, |speaker, _| speaker.slider_held().0)
+                };
+                assert!(at.is_some(), "control {i} was not drawn");
+                let at = at.unwrap_or_default().center();
+                cx.simulate_mouse_down(at, MouseButton::Left, gpui::Modifiers::default());
+                *took = if i == 0 {
+                    scrub.read_with(cx, |scrub, _| scrub.is_held())
+                } else {
+                    speaker.read_with(cx, |speaker, _| speaker.slider_held().1)
+                };
+                cx.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::default());
+                cx.run_until_parked();
+            }
+            took
+        };
+        assert_eq!(
+            presses(cx),
+            [true, true],
+            "the bar answers with Lean back closed"
+        );
+
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| shell.toggle_lean(window, cx));
+        });
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, _| shell.bar_covered()));
+        assert_eq!(
+            presses(cx),
+            [false, false],
+            "Lean back occludes the bar under it"
+        );
+    }
+
+    #[gpui::test]
     fn scrub_overlay_matches_inline_bar_layout_across_scales_and_widths(
         cx: &mut gpui::TestAppContext,
     ) {

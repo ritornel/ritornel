@@ -81,6 +81,15 @@ pub(crate) struct Selected {
 /// How long after a key the next continues the name.
 const TYPING: Duration = Duration::from_millis(1000);
 
+/// The row a refresh keeps where it was on screen: its index in the list
+/// last installed, what it is of, and how far below the wall's top it was.
+#[derive(Debug, Clone, Copy)]
+struct Anchor {
+    index: usize,
+    subject: Subject,
+    screen: f32,
+}
+
 /// What a tile is of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Subject {
@@ -461,8 +470,9 @@ pub(crate) struct Wall {
     retrying: Option<gpui::Task<()>>,
     /// Reads failed in a row, for how long the next wait is.
     failures: u32,
-    /// After a refresh, the row to keep where it was on screen.
-    pending_anchor: Option<(usize, f32)>,
+    /// After a refresh, the row to keep where it was on screen. A refresh
+    /// before the next draw finds it again by its subject.
+    pending_anchor: Option<Anchor>,
     /// Deferred type-to-find jump waiting for `replace` to catch up.
     pending_jump: bool,
     /// Bumped with each open or refresh, and whenever the wall or the
@@ -482,6 +492,9 @@ pub(crate) struct Wall {
     reveal: Option<Id>,
     locating: Option<gpui::Task<()>>,
     reveal_at: Option<usize>,
+    /// Bumped as a reveal scrolls the wall: a refresh asked before it keeps
+    /// no anchor from before it.
+    revealed: u64,
     here: Option<(Id, Instant)>,
     /// Back from an artist's page, theirs settles into place.
     settling: Option<(Id, Instant)>,
@@ -534,6 +547,7 @@ impl Wall {
             reveal: None,
             locating: None,
             reveal_at: None,
+            revealed: 0,
             here: None,
             settling: None,
             net: None,
@@ -957,14 +971,24 @@ impl Wall {
                     .collect()
             })
             .unwrap_or_default();
+        // Nothing under it answers the pointer: a click, either button,
+        // only puts the index away.
         let veil = div()
             .id("index-veil")
             .absolute()
             .size_full()
+            .occlude()
             .on_click(cx.listener(|wall, _, _, cx| {
                 wall.index_at = None;
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|wall, _, _, cx| {
+                    wall.index_at = None;
+                    cx.notify();
+                }),
+            )
             .into_any_element();
         let letters: Vec<String> = ('A'..='Z')
             .map(String::from)
@@ -1005,6 +1029,8 @@ impl Wall {
             .role(gpui::Role::Dialog)
             .aria_label("Jump to letter")
             .absolute()
+            // A press on it, but off an enabled letter, does nothing.
+            .occlude()
             .left(at.x)
             .top(at.y)
             .p(px(10.))
@@ -1429,7 +1455,7 @@ impl Wall {
                 let wall_top = (self.top - HEADER).max(0.);
                 let index = layout.index_at(wall_top);
                 let screen = layout.y_of(index) - wall_top;
-                (index, self.row(index), screen)
+                (index, self.row(index).map(|row| row.subject), screen)
             }
             None if !pending => {
                 self.forget_asks();
@@ -1440,7 +1466,10 @@ impl Wall {
                 self.open(cx);
                 return;
             }
-            None => (0, None, 0.),
+            // Refreshed again before a draw: the anchor queued is found anew.
+            None => self.pending_anchor.map_or((0, None, 0.), |anchor| {
+                (anchor.index, Some(anchor.subject), anchor.screen)
+            }),
         };
         let client = Arc::clone(&net.client);
         let kind = self.kind;
@@ -1448,6 +1477,7 @@ impl Wall {
         self.opening += 1;
         let asked = self.opening;
         let heard_at_start = self.heard_revision;
+        let revealed = self.revealed;
         let selected = self.selected.clone();
         let selected_id = selected.as_ref().map(|selected| selected.id);
         let offset = (index / PAGE * PAGE) as u64;
@@ -1455,8 +1485,8 @@ impl Wall {
             for attempt in 0..3 {
                 let page = list_wall(&client, kind, &key, offset, PAGE as u64, true).await?;
                 let rev = page.catalog_revision;
-                let anchor_loc = match anchor.as_ref() {
-                    Some(anchor) => locate_wall(&client, kind, &key, Ok(anchor.subject))
+                let anchor_loc = match anchor {
+                    Some(subject) => locate_wall(&client, kind, &key, Ok(subject))
                         .await
                         .ok()
                         .flatten(),
@@ -1551,9 +1581,16 @@ impl Wall {
                             },
                         );
                     }
-                    if let Some(at) = anchor_index {
-                        wall.pending_anchor = Some((at as usize, screen));
-                    }
+                    // An anchor not found again is let go, and a reveal since
+                    // it was asked put the wall where it is now.
+                    wall.pending_anchor = match (anchor_index, anchor) {
+                        (Some(at), Some(subject)) if wall.revealed == revealed => Some(Anchor {
+                            index: at as usize,
+                            subject,
+                            screen,
+                        }),
+                        _ => None,
+                    };
                     wall.selected = match (wall.selected.take(), found) {
                         (Some(selected), Ok(Some(index))) if Some(selected.id) == selected_id => {
                             Some(Selected {
@@ -2131,10 +2168,8 @@ impl Wall {
             }
             self.layout = Some(next);
             // After a replacement, the anchor row back where it was on screen.
-            if let (Some((index, screen)), Some(layout)) =
-                (self.pending_anchor.take(), &self.layout)
-            {
-                self.top = (HEADER + layout.y_of(index) - screen).max(0.);
+            if let (Some(anchor), Some(layout)) = (self.pending_anchor.take(), &self.layout) {
+                self.top = (HEADER + layout.y_of(anchor.index) - anchor.screen).max(0.);
             }
             if self.pending_jump
                 && let Some(selected) = self
@@ -2150,6 +2185,7 @@ impl Wall {
         if let (Some(index), Some(layout)) = (self.reveal_at, &self.layout) {
             self.reveal_at = None;
             self.reveal = None;
+            self.revealed += 1;
             crate::debug(format_args!("wall: revealing row {index}"));
             let under = ((viewport - layout.pitch) / 2.).max(0.);
             self.top = HEADER + layout.y_of(index) - under;
@@ -3853,7 +3889,7 @@ mod tests {
                 .locate_for
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.insert(anchor_wire, Some(10));
+            map.insert(anchor_wire.clone(), Some(10));
             map.insert(artist_wire.clone(), Some(500));
         }
         *fake
@@ -3900,6 +3936,189 @@ mod tests {
                 );
             }
         });
+
+        // A refresh asked from the top, its anchor row 0 found at 10 only
+        // after a draw has revealed row 500: the reveal stands.
+        wall.update(cx, |wall, _| wall.top = 0.);
+        draw(&wall, &fake, 1, cx);
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        *fake
+            .hold_locate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((anchor_wire, hold_rx));
+        let (reveals, epoch) = wall.read_with(cx, |wall, _| (wall.revealed, wall.epoch));
+        wall.update(cx, |wall, cx| wall.replace(cx));
+        wall.update(cx, |wall, cx| wall.reveal(artist, cx));
+        let began = Instant::now();
+        while wall.read_with(cx, |wall, _| wall.revealed == reveals) {
+            assert!(began.elapsed() < Duration::from_secs(60), "never revealed");
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        let revealed = wall.read_with(cx, |wall, _| wall.top);
+        assert!(revealed > 0.);
+        let _ = hold_tx.send(());
+        until(&wall, &fake, cx, |wall| wall.epoch > epoch);
+        draw(&wall, &fake, 1, cx);
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.pending_anchor.is_none());
+            assert_eq!(
+                wall.top, revealed,
+                "the refresh scrolled back to its anchor"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn index_veil_puts_the_index_away_and_nothing_under_it_answers(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let opened = Rc::new(Cell::new(0));
+        let count = Rc::clone(&opened);
+        let _opened = cx.update(|_, cx| {
+            cx.subscribe(&wall, move |_, _: &OpenAlbum, _| count.set(count.get() + 1))
+        });
+        let tile = wall.read_with(cx, |wall, _| wall.art_bounds(0));
+        assert!(tile.is_some(), "the first tile is not laid out");
+        let tile = tile.unwrap_or_default().center();
+        // Without the index, a click on the tile opens it.
+        cx.simulate_click(tile, gpui::Modifiers::none());
+        assert_eq!(opened.get(), 1);
+        let open_index = |cx: &mut gpui::VisualTestContext| {
+            wall.update(cx, |wall, cx| {
+                wall.index_at = Some(point(px(600.), px(400.)));
+                cx.notify();
+            });
+            draw(&wall, &fake, 1, cx);
+        };
+        open_index(cx);
+        cx.simulate_click(tile, gpui::Modifiers::none());
+        open_index(cx);
+        cx.simulate_mouse_down(tile, MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(tile, MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.index_at.is_none(), "the index is put away");
+            assert!(wall.menu_open.is_none(), "no menu opened under the veil");
+        });
+        assert_eq!(opened.get(), 1, "no tile opened under the veil");
+
+        // Inside the panel (border 1, padding 10, 26-point letters 2 apart),
+        // with rows under A and I and none under B.
+        wall.update(cx, |wall, _| {
+            wall.sections = vec![("A".into(), 0), ("I".into(), 500)];
+            wall.layout = None;
+        });
+        open_index(cx);
+        let letter = |at: usize| point(px(611. + 28. * at as f32 + 13.), px(424.));
+        let padding = point(px(604.), px(404.));
+        for at in [padding, letter(1)] {
+            cx.simulate_click(at, gpui::Modifiers::none());
+        }
+        for at in [padding, letter(0)] {
+            cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Right, gpui::Modifiers::none());
+        }
+        cx.run_until_parked();
+        wall.read_with(cx, |wall, _| {
+            assert!(
+                wall.index_at.is_some(),
+                "a press in the panel keeps it open"
+            );
+            assert!(wall.menu_open.is_none());
+            assert_eq!(wall.top, 0.);
+        });
+        cx.simulate_click(letter(8), gpui::Modifiers::none());
+        draw(&wall, &fake, 1, cx);
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.index_at.is_none(), "I puts the index away");
+            assert!(wall.top > 0., "and jumps to its rows");
+        });
+    }
+
+    /// Row 200 at the top of a drawn wall, 10 points of it out of sight,
+    /// then two refreshes while another page is shown: the first finds row
+    /// 200 at 210, the second at `second`. The top before them, after the
+    /// next draw, and where row 230 is then.
+    fn refreshed_twice_hidden(second: Option<u64>, cx: &mut gpui::TestAppContext) -> [f32; 3] {
+        /// The wall, or another page in its place.
+        struct Host(gpui::Entity<Wall>, bool);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().children(self.1.then(|| self.0.clone()))
+            }
+        }
+        let fake = Fake::default();
+        fake.catalog_revision.store(1, Ordering::SeqCst);
+        cx.executor().allow_parking();
+        let link = cx.update(crate::link::unlinked);
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let player = cx.new(|cx| crate::player::Player::unheard(&link, cx));
+            Host(cx.new(|cx| Wall::new(link, player, 1., cx)), true)
+        });
+        let wall = host.read_with(cx, |host, _| host.0.clone());
+        let net = Net::satellite(fake.client(), true);
+        wall.update(cx, |wall, cx| wall.start(Arc::new(net), cx));
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |wall, _| {
+            if let Some(layout) = &wall.layout {
+                wall.top = HEADER + layout.y_of(200) + 10.;
+            }
+        });
+        draw(&wall, &fake, 1, cx);
+        let before = wall.read_with(cx, |wall, _| wall.top);
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&200u64.to_be_bytes());
+        let anchor = ritornel_contract::ArtistId::from(Id::from_bytes(id)).to_string();
+        host.update(cx, |host, cx| {
+            host.1 = false;
+            cx.notify();
+        });
+        for (revision, at) in [(2, Some(210)), (3, second)] {
+            fake.catalog_revision.store(revision, Ordering::SeqCst);
+            fake.locate_for
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(anchor.clone(), at);
+            wall.update(cx, |wall, cx| wall.replace(cx));
+            until(&wall, &fake, cx, |wall| wall.revision == revision);
+            wall.read_with(cx, |wall, _| {
+                assert!(wall.layout.is_none());
+                assert_eq!(
+                    wall.pending_anchor.map(|anchor| anchor.index),
+                    at.map(|at| at as usize)
+                );
+            });
+        }
+        host.update(cx, |host, cx| {
+            host.1 = true;
+            cx.notify();
+        });
+        draw(&wall, &fake, 1, cx);
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.layout.is_some(), "the wall was not laid out");
+            let row = wall.layout.as_ref().map_or(0., |layout| layout.y_of(230));
+            [before, wall.top, row]
+        })
+    }
+
+    #[gpui::test]
+    fn hidden_refreshes_find_their_anchor_again_by_subject(cx: &mut gpui::TestAppContext) {
+        let [_, top, row] = refreshed_twice_hidden(Some(230), cx);
+        let expected = HEADER + row + 10.;
+        assert!((top - expected).abs() < 0.5, "top {top} not {expected}");
+    }
+
+    #[gpui::test]
+    fn hidden_refresh_drops_an_anchor_since_gone(cx: &mut gpui::TestAppContext) {
+        // Row 200 is gone by the second: the wall stays where it was.
+        let [before, top, _] = refreshed_twice_hidden(None, cx);
+        assert!(before > 0.);
+        assert_eq!(top, before);
     }
 
     #[gpui::test]

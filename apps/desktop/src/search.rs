@@ -539,6 +539,8 @@ impl SearchBox {
             .text_size(px(14.))
             .text_color(theme::ink())
             .opacity(risen)
+            // Nothing under it answers the pointer or the wheel.
+            .occlude()
             // A press in the list leaves the keys in the field.
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
@@ -1074,6 +1076,84 @@ mod tests {
             });
             assert_eq!((typed.as_str(), field), ("north", true));
         }
+    }
+
+    /// The field over a page that counts what reaches it.
+    struct Over {
+        search: Entity<SearchBox>,
+        reached: Vec<&'static str>,
+    }
+
+    impl Render for Over {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("under")
+                        .absolute()
+                        .size_full()
+                        .on_hover(cx.listener(|over, hovered: &bool, _, _| {
+                            if *hovered {
+                                over.reached.push("hover");
+                            }
+                        }))
+                        .on_click(cx.listener(|over, _, _, _| over.reached.push("click")))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|over, _, _, _| over.reached.push("right")),
+                        )
+                        .on_scroll(cx.listener(|over, _, _, _| over.reached.push("scroll"))),
+                )
+                .child(
+                    div()
+                        .h(px(40.))
+                        .flex()
+                        .justify_end()
+                        .child(self.search.clone()),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn results_card_keeps_the_pointer_from_the_page_under_it(cx: &mut gpui::TestAppContext) {
+        let (over, cx) = cx.add_window_view(|window, cx| {
+            crate::input::bind_keys(cx);
+            let home = cx.focus_handle();
+            let link = crate::link::unlinked(cx);
+            Over {
+                search: cx.new(|cx| SearchBox::new(link, home, window, cx)),
+                reached: Vec::new(),
+            }
+        });
+        let search = over.read_with(cx, |over, _| over.search.clone());
+        type_in(&search, "harbour", cx);
+        answer(&search, cx);
+        let card = search.read_with(cx, |search, _| search.drop_bounds.get());
+        assert!(card.is_some(), "the results card was not drawn");
+        let card = card.unwrap_or_default();
+        // Hover, a click, a right-click and the wheel, at `at`: what reached the page.
+        let reaches = |at: gpui::Point<Pixels>, cx: &mut gpui::VisualTestContext| {
+            over.update(cx, |over, _| over.reached.clear());
+            cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+            cx.simulate_click(at, gpui::Modifiers::none());
+            cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Right, gpui::Modifiers::none());
+            cx.simulate_event(gpui::ScrollEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Lines(gpui::point(0., -1.)),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            over.read_with(cx, |over, _| over.reached.clone())
+        };
+        // At the card's foot, below its one row.
+        let foot = gpui::point(card.center().x, card.bottom() - px(3.));
+        assert_eq!(reaches(foot, cx), Vec::<&str>::new());
+        // Beside the card, the page has all of it.
+        let beside = gpui::point(card.left() - px(20.), card.bottom() - px(3.));
+        assert_eq!(reaches(beside, cx), ["hover", "click", "right", "scroll"]);
     }
 
     fn tiny_image() -> Arc<RenderImage> {

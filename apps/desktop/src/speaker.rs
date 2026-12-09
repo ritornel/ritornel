@@ -21,10 +21,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollDelta,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, TouchPhase,
-    Window, canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
+    AppContext, Bounds, Context, Entity, FontWeight, HitboxBehavior, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, TouchPhase, Window, canvas, div, linear_color_stop, linear_gradient,
+    prelude::FluentBuilder, px,
 };
 
 use ritornel_contract::Id;
@@ -328,6 +329,12 @@ pub(crate) struct Speaker {
 }
 
 impl Speaker {
+    /// The slider's place, once drawn, and whether a press holds it.
+    #[cfg(test)]
+    pub(crate) fn slider_held(&self) -> (Option<Bounds<Pixels>>, bool) {
+        (self.slider.get(), self.holding)
+    }
+
     pub(crate) fn new(
         places: Entity<Places>,
         player: Entity<Player>,
@@ -578,22 +585,29 @@ impl Speaker {
             )
             .child(
                 canvas(
-                    move |bounds_now, _, _| bounds.set(Some(bounds_now)),
-                    move |bounds, (), window, _| {
-                        if !answers {
-                            return;
-                        }
+                    move |bounds_now, window, _| {
+                        bounds.set(Some(bounds_now));
                         // A press a little above or below the line takes it too.
                         // Its ends stay exact: a press on an icon beside it is the icon's.
                         let reach = Bounds::new(
-                            gpui::point(bounds.origin.x, bounds.origin.y - px(GRAB)),
-                            gpui::size(bounds.size.width, bounds.size.height + px(2. * GRAB)),
+                            gpui::point(bounds_now.origin.x, bounds_now.origin.y - px(GRAB)),
+                            gpui::size(
+                                bounds_now.size.width,
+                                bounds_now.size.height + px(2. * GRAB),
+                            ),
                         );
+                        // Only where nothing drawn over it, such as Lean back, occludes it.
+                        window.insert_hitbox(reach, HitboxBehavior::Normal)
+                    },
+                    move |_, reach, window, _| {
+                        if !answers {
+                            return;
+                        }
                         let down = this.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase.bubble()
                                 && event.button == MouseButton::Left
-                                && reach.contains(&event.position)
+                                && reach.is_hovered(window)
                             {
                                 let _ = down.update(cx, |speaker, cx| {
                                     if let Some(at) = speaker.fraction_at(event.position.x) {

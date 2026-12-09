@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Render,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, canvas, div, img,
-    prelude::FluentBuilder, px,
+    AppContext, Bounds, Context, Entity, FontWeight, HitboxBehavior, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    Task, Window, canvas, div, img, prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, OutputProblem, Repeat, SkipDirection};
 use ritornel_ui::InteractiveExt as _;
@@ -305,15 +305,19 @@ impl Render for ScrubBar {
                     }),
             )
             // The bar's place, and while it is held the pointer anywhere in the window.
+            // A press takes it only where nothing drawn over it, such as Lean back, occludes it.
             .child(
                 canvas(
-                    move |bounds, _, _| seek_bounds.set(Some(bounds)),
-                    move |bounds, (), window, _| {
+                    move |bounds, window, _| {
+                        seek_bounds.set(Some(bounds));
+                        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                    },
+                    move |_, hitbox, window, _| {
                         let down = this.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase.bubble()
                                 && event.button == MouseButton::Left
-                                && bounds.contains(&event.position)
+                                && hitbox.is_hovered(window)
                             {
                                 let _ = down.update(cx, |bar, cx| {
                                     if live {
@@ -433,6 +437,11 @@ pub(crate) struct PlayerBar {
 }
 
 impl PlayerBar {
+    #[cfg(test)]
+    pub(crate) fn speaker(&self) -> Entity<Speaker> {
+        self.speaker.clone()
+    }
+
     pub(crate) fn new(
         link: Entity<Link>,
         player: Entity<Player>,
