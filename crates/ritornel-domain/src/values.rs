@@ -9,9 +9,11 @@ use crate::key::{RecordingKey, ReleaseGroupKey, ReleaseKey, SourceItemKey, Track
 use crate::library::{Item, Join, Library, Ref, Resolution, follow_merge};
 
 /// The fields a value may set, named as claims are.
-pub const FIELDS: [&str; 9] = [
+pub const FIELDS: [&str; 11] = [
     "album",
     "album_artist",
+    "album_artists",
+    "album_artist_sort",
     "mb_album_artist",
     "disc_number",
     "mb_release_group",
@@ -24,6 +26,25 @@ pub const FIELDS: [&str; 9] = [
 /// The field of this name, if a value may set it.
 pub fn field(name: &str) -> Option<&'static str> {
     FIELDS.iter().copied().find(|field| *field == name)
+}
+
+/// The fields of an album's credit, which values set as one: a value for
+/// any of them replaces all four, and those it does not give are cleared,
+/// so the names and IDs of two credits never mix.
+pub const ALBUM_CREDIT: [&str; 4] = [
+    "album_artist",
+    "album_artists",
+    "album_artist_sort",
+    "mb_album_artist",
+];
+
+/// The field a value is in force for: an album credit's fields are one.
+pub fn group_of(field: &str) -> &str {
+    if ALBUM_CREDIT.contains(&field) {
+        ALBUM_CREDIT[0]
+    } else {
+        field
+    }
 }
 
 /// Where a value comes from.
@@ -76,7 +97,8 @@ pub struct Value {
 
 /// Puts values in place of the files' own tags. The values of a field
 /// replace all the file's own of it, and the field is held: no rule
-/// rewrites it.
+/// rewrites it. A value for one field of an album credit holds all of
+/// [`ALBUM_CREDIT`].
 pub fn apply(library: &mut Library, values: &[Value]) {
     /// Each field's values, with their positions.
     type Fields<'a> = BTreeMap<&'static str, Vec<(u32, Option<&'a str>)>>;
@@ -93,6 +115,11 @@ pub fn apply(library: &mut Library, values: &[Value]) {
         let Some(fields) = by_item.get_mut(&item.id) else {
             continue;
         };
+        if fields.keys().any(|field| ALBUM_CREDIT.contains(field)) {
+            for field in ALBUM_CREDIT {
+                fields.entry(field).or_default();
+            }
+        }
         for (field, given) in fields.iter_mut() {
             given.sort_unstable();
             let all: Vec<String> = given
@@ -104,6 +131,8 @@ pub fn apply(library: &mut Library, values: &[Value]) {
             match *field {
                 "album" => facts.album = first,
                 "album_artist" => facts.album_artist = all,
+                "album_artists" => facts.album_artists = all,
+                "album_artist_sort" => facts.album_artist_sort = first,
                 "mb_album_artist" => facts.album_artist_mbids = all,
                 // A disc number is a number from 1, or none.
                 "disc_number" => {
@@ -139,6 +168,8 @@ pub fn hold(item: &crate::library::Item, facts: &mut crate::Facts) {
         match *field {
             "album" => facts.album.clone_from(&from.album),
             "album_artist" => facts.album_artist.clone_from(&from.album_artist),
+            "album_artists" => facts.album_artists.clone_from(&from.album_artists),
+            "album_artist_sort" => facts.album_artist_sort.clone_from(&from.album_artist_sort),
             "mb_album_artist" => facts
                 .album_artist_mbids
                 .clone_from(&from.album_artist_mbids),

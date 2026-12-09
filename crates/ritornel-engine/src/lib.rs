@@ -39,6 +39,8 @@ pub mod backup;
 #[cfg(test)]
 mod covers_tests;
 #[cfg(test)]
+mod credit_tests;
+#[cfg(test)]
 mod evidence_tests;
 #[cfg(test)]
 mod history_size;

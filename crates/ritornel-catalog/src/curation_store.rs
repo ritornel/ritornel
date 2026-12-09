@@ -325,17 +325,19 @@ pub(crate) fn apply_active_decision_rows(
     }
 
     if !confirm_values.is_empty() {
+        // The newest answer to give a field is in force for it, and for
+        // every field of an album credit when it gives one of them.
         let mut newest: HashMap<(i64, &str), i64> = HashMap::new();
         for (answer, value) in &confirm_values {
             newest
-                .entry((value.item, value.field.as_str()))
+                .entry((value.item, values::group_of(&value.field)))
                 .and_modify(|at| *at = (*at).max(*answer))
                 .or_insert(*answer);
         }
         let in_force: Vec<Value> = confirm_values
             .iter()
             .filter(|(answer, value)| {
-                newest.get(&(value.item, value.field.as_str())) == Some(answer)
+                newest.get(&(value.item, values::group_of(&value.field))) == Some(answer)
             })
             .filter_map(|(_, value)| value.value())
             .collect();
@@ -986,7 +988,13 @@ impl Catalog {
                 let dep_fields: &[&str] = if one.kind == "edition" {
                     &["mb_release_group", "mb_release"]
                 } else if one.values.iter().any(|value| value.origin == "library") {
-                    &["album", "album_artist", "mb_album_artist"]
+                    &[
+                        "album",
+                        "album_artist",
+                        "album_artists",
+                        "album_artist_sort",
+                        "mb_album_artist",
+                    ]
                 } else {
                     &[]
                 };
@@ -1870,5 +1878,74 @@ mod tests {
         let typed = DecisionId::from(id).to_string();
         let read: Option<DecisionId> = super::kept_id(&typed);
         assert_eq!(read, None);
+    }
+
+    #[test]
+    fn newer_answer_to_one_credit_field_replaces_the_whole_credit() {
+        use ritornel_domain::Facts;
+        use ritornel_domain::key::SourceItemKey;
+        use ritornel_domain::library::{Item, Library};
+
+        let facts = Facts {
+            album_artist: vec!["Own Credit".to_owned()],
+            album_artists: vec!["Own One".to_owned(), "Own Two".to_owned()],
+            album_artist_sort: Some("Credit, Own".to_owned()),
+            ..Facts::default()
+        };
+        let mut library = Library {
+            items: vec![Item {
+                id: SourceItemKey::from_raw(7),
+                folder: "1/A".to_owned(),
+                audio: None,
+                lossless: true,
+                retired: false,
+                first_seen_ms: 1,
+                cover: None,
+                facts,
+                held: Vec::new(),
+                current: None,
+            }],
+            ..Library::default()
+        };
+        let value = |field: &str, ordinal, value: &str| super::StoredValue {
+            item: 7,
+            field: field.to_owned(),
+            ordinal,
+            value: Some(value.to_owned()),
+            origin: "library".to_owned(),
+        };
+        let answer = |values| {
+            let record = super::AnswerRecord {
+                values,
+                ..Default::default()
+            };
+            serde_json::to_string(&record).unwrap()
+        };
+        let older = answer(vec![
+            value("album_artist", 0, "Orla Finch; Harbour Strings"),
+            value("album_artists", 0, "Orla Finch"),
+            value("album_artists", 1, "Harbour Strings"),
+            value("album_artist_sort", 0, "Finch, Orla; Harbour Strings"),
+            value("mb_album_artist", 0, "00000000-0000-4000-8000-0000000000a1"),
+            value("mb_album_artist", 1, "00000000-0000-4000-8000-0000000000a2"),
+        ]);
+        // A newer answer gives the credit's name and ID alone.
+        let newer = answer(vec![
+            value("album_artist", 0, "Moss Arcade"),
+            value("mb_album_artist", 0, "00000000-0000-4000-8000-0000000000a3"),
+        ]);
+        let rows = vec![
+            (1, "confirm".to_owned(), older),
+            (2, "confirm".to_owned(), newer),
+        ];
+        super::apply_active_decision_rows(&mut library, rows, &Default::default(), None).unwrap();
+        let facts = &library.items[0].facts;
+        assert_eq!(facts.album_artist, ["Moss Arcade"]);
+        assert_eq!(
+            facts.album_artist_mbids,
+            ["00000000-0000-4000-8000-0000000000a3"]
+        );
+        assert!(facts.album_artists.is_empty(), "{:?}", facts.album_artists);
+        assert_eq!(facts.album_artist_sort, None);
     }
 }

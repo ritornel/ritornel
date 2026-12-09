@@ -20,8 +20,9 @@ use crate::values::{Origin, Value};
 use crate::{Facts, Policy};
 
 /// The version of how proposals are worked out. 2: the discs of an album
-/// are proposed as one release of it, too.
-pub const PROPOSER_VERSION: u32 = 2;
+/// are proposed as one release of it, too. 3: a disc joined to the first
+/// takes its whole album credit, listed names and sort name included.
+pub const PROPOSER_VERSION: u32 = 3;
 
 /// One layout of one folder's files, as the proposer reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -839,15 +840,32 @@ fn fingerprint(proposal: &Proposal, public_ids: &HashMap<SourceItemKey, [u8; 16]
     hex::encode(&hash.finalize())
 }
 
-/// An album title and a credit: names and IDs.
-type Credit<'a> = (&'a String, &'a Vec<String>, &'a Vec<String>);
+/// An album title and its credit, every field of it: names as written and
+/// listed, sort name and IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Credit<'a> {
+    album: &'a String,
+    artist: &'a [String],
+    artists: &'a [String],
+    sort: &'a Option<String>,
+    mbids: &'a [String],
+}
+
+impl<'a> Credit<'a> {
+    /// Who the credit names: everything but its sort name.
+    fn who(&self) -> (&'a String, &'a [String], &'a [String], &'a [String]) {
+        (self.album, self.artist, self.artists, self.mbids)
+    }
+}
 
 fn credit_of(facts: &Facts) -> Option<Credit<'_>> {
-    Some((
-        facts.album.as_ref()?,
-        &facts.album_artist,
-        &facts.album_artist_mbids,
-    ))
+    Some(Credit {
+        album: facts.album.as_ref()?,
+        artist: &facts.album_artist,
+        artists: &facts.album_artists,
+        sort: &facts.album_artist_sort,
+        mbids: &facts.album_artist_mbids,
+    })
 }
 
 /// The values a yes to `candidate` would put on `subject`, the disc's
@@ -856,8 +874,9 @@ fn credit_of(facts: &Facts) -> Option<Credit<'_>> {
 /// knows them. Where other discs of the library are on the same album, each
 /// as one medium of it and no two as the same, the yes joins them: each
 /// file gets its disc's number, and the files of every disc but the first
-/// take the first disc's album title and credit, IDs included, where their
-/// own differ. A file with no album title gets the album's.
+/// take the first disc's album title and its whole credit, listed names,
+/// sort name and IDs included, where their own differ. A file with no
+/// album title gets the album's.
 fn values_for<'a, 'b>(
     disc: &Disc<'_>,
     subject: &[SourceItemKey],
@@ -887,22 +906,25 @@ fn values_for<'a, 'b>(
         .min_by_key(|(_, at)| **at)
         .map(|(other, _)| *other);
     // The first disc's album title and credit, as the catalog reads them:
-    // its files' most usual.
+    // its files' most usual, and among equals the first-seen file's.
     let kept: Option<Credit<'_>> = first.and_then(|first| {
-        let mut counts: BTreeMap<Credit<'_>, usize> = BTreeMap::new();
-        for credit in first
+        let mut members: Vec<&Item> = first
             .items
             .iter()
-            .filter_map(|id| items.get(id))
+            .filter_map(|id| items.get(id).copied())
+            .collect();
+        members.sort_by_key(|item| (item.first_seen_ms, item.id));
+        let credits: Vec<Credit<'_>> = members
+            .iter()
             .filter_map(|item| credit_of(&item.facts))
-        {
-            *counts.entry(credit).or_default() += 1;
-        }
-        counts
-            .into_iter()
-            .max_by_key(|(_, count)| *count)
-            .map(|(kept, _)| kept)
+            .collect();
+        // Who the album is credited to is voted on first, as the catalog
+        // forms it; its sort name is then that of the first-seen file
+        // credited so.
+        let won = crate::catalog::pick(credits.iter().map(Credit::who))?;
+        credits.into_iter().find(|credit| credit.who() == won)
     });
+    let source = first.is_some_and(|first| std::ptr::eq(first, disc));
     let year = |date: Option<&str>| date.and_then(parse_date).map(|(_, year)| year);
     for id in subject {
         let Some(item) = items.get(id) else {
@@ -944,22 +966,29 @@ fn values_for<'a, 'b>(
                 Origin::Catalog,
             );
             if let Some(kept) = kept
+                && !source
                 && credit_of(facts) != Some(kept)
             {
                 change = Change::Moves;
-                let (album, artists, mbids) = kept;
-                say(*id, "album", 0, Some(album), Origin::Library);
-                for (ordinal, artist) in (0..).zip(artists) {
-                    say(*id, "album_artist", ordinal, Some(artist), Origin::Library);
-                }
-                if artists.is_empty() && !facts.album_artist.is_empty() {
-                    say(*id, "album_artist", 0, None, Origin::Library);
-                }
-                for (ordinal, mbid) in (0..).zip(mbids) {
-                    say(*id, "mb_album_artist", ordinal, Some(mbid), Origin::Library);
-                }
-                if mbids.is_empty() && !facts.album_artist_mbids.is_empty() {
-                    say(*id, "mb_album_artist", 0, None, Origin::Library);
+                say(*id, "album", 0, Some(kept.album), Origin::Library);
+                // The credit's fields are taken together, each given or
+                // cleared, so no name or ID of the disc's own stays.
+                for (field, given, had) in [
+                    ("album_artist", kept.artist, &facts.album_artist[..]),
+                    ("album_artists", kept.artists, &facts.album_artists),
+                    (
+                        "album_artist_sort",
+                        kept.sort.as_slice(),
+                        facts.album_artist_sort.as_slice(),
+                    ),
+                    ("mb_album_artist", kept.mbids, &facts.album_artist_mbids),
+                ] {
+                    for (ordinal, value) in (0..).zip(given) {
+                        say(*id, field, ordinal, Some(value), Origin::Library);
+                    }
+                    if given.is_empty() && !had.is_empty() {
+                        say(*id, field, 0, None, Origin::Library);
+                    }
                 }
                 continue;
             }
@@ -974,7 +1003,7 @@ fn values_for<'a, 'b>(
     values.sort();
     let joined = if joins { cluster.to_vec() } else { Vec::new() };
     let onto = match first {
-        Some(first) if joins && !std::ptr::eq(first, disc) => {
+        Some(first) if joins && !source => {
             let mut items = first.items.clone();
             items.sort_unstable();
             items

@@ -1825,6 +1825,122 @@ fn retag_the_bonus_disc(rig: &mut Rig, more: &[(&str, &str)]) {
 }
 
 #[test]
+fn joined_disc_takes_the_first_discs_whole_album_credit() {
+    let first = "00000000-0000-4000-8000-0000000000a1";
+    let stray = "00000000-0000-4000-8000-0000000000a2";
+    let main_id = format!("MusicBrainz Album Artist Id\u{0}{first}");
+    let bonus_id = format!("MusicBrainz Album Artist Id\u{0}{stray}");
+    let mut rig = album_with(&[
+        ("TXXX", "ALBUMARTISTS\u{0}Moss Arcade"),
+        ("TXXX", "ALBUMARTISTSORT\u{0}Arcade, Moss"),
+        ("TXXX", main_id.as_str()),
+    ]);
+    // The bonus disc names another artist in its list, sort name and ID.
+    retag_the_bonus_disc(
+        &mut rig,
+        &[
+            ("TXXX", "ALBUMARTISTS\u{0}Harbour Strings"),
+            ("TXXX", "ALBUMARTISTSORT\u{0}Strings, Harbour"),
+            ("TXXX", bonus_id.as_str()),
+        ],
+    );
+    let credited = |rig: &Rig| {
+        rig.rows(
+            "SELECT DISTINCT n.credited_name, k.key_value, a.display_sort_name
+             FROM release r JOIN artist_credit_name n
+               ON n.artist_credit_id = r.display_artist_credit_id
+             JOIN artist a ON a.id = n.artist_id
+             JOIN artist_key k ON k.artist_id = a.id AND k.key_kind = 'mbid'
+             WHERE EXISTS (SELECT 1 FROM track ta JOIN placement p ON p.track_id = ta.id
+                           WHERE ta.release_id = r.id)
+             ORDER BY k.key_value",
+        )
+    };
+    assert_eq!(
+        credited(&rig),
+        [
+            format!("Moss Arcade|{first}|Arcade, Moss"),
+            format!("Harbour Strings|{stray}|Strings, Harbour"),
+        ]
+    );
+    confirm(&rig, 1, group(&rig)).unwrap();
+    assert_eq!(releases(&rig), ["Tin Weather|2|5"]);
+    // No name, sort name or ID of the bonus disc's own credit is left on
+    // it: the album is the first disc's artist's alone.
+    assert_eq!(
+        credited(&rig),
+        [format!("Moss Arcade|{first}|Arcade, Moss")]
+    );
+    assert_eq!(
+        rig.one(&format!(
+            "SELECT a.listed FROM artist a JOIN artist_key k ON k.artist_id = a.id
+             WHERE k.key_value = '{stray}'"
+        )),
+        "0"
+    );
+}
+
+/// Each value a preview shows for one field of the bonus disc's first file:
+/// its position, the value after and what the file says now.
+fn bonus_values(
+    shown: &ritornel_contract::PreviewShown,
+    field: &str,
+) -> Vec<(u32, Option<String>, Option<String>)> {
+    shown
+        .values
+        .iter()
+        .filter(|value| value.path.ends_with("01 Glass Harbour.aiff") && value.field == field)
+        .map(|value| (value.ordinal, value.value.clone(), value.now.clone()))
+        .collect()
+}
+
+#[test]
+fn confirm_preview_shows_each_credit_name_a_yes_removes() {
+    let mut rig = album_with(&[("TXXX", "ALBUMARTISTS\u{0}Moss Arcade")]);
+    retag_the_bonus_disc(
+        &mut rig,
+        &[
+            ("TXXX", "ALBUMARTISTS\u{0}Harbour Strings"),
+            ("TXXX", "ALBUMARTISTS\u{0}Stray"),
+        ],
+    );
+    let choices: Vec<ritornel_contract::Choice> = group(&rig)
+        .into_iter()
+        .map(|one| ritornel_contract::Choice {
+            proposal_id: one.proposal_id,
+            mb_release_group_id: None,
+            mb_release_id: None,
+        })
+        .collect();
+    let shown = rig.library.preview(&choices).unwrap();
+    let some = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        bonus_values(&shown, "album_artists"),
+        [
+            (0, some("Moss Arcade"), some("Harbour Strings")),
+            (1, None, some("Stray")),
+        ]
+    );
+}
+
+#[test]
+fn undo_preview_shows_credit_fields_the_answer_did_not_name() {
+    let mut rig = album();
+    let answers = confirm(&rig, 1, group(&rig)).unwrap();
+    // Retagged after the yes, the bonus disc's own credit has a sort name
+    // the yes held back, and an undo gives back.
+    retag_the_bonus_disc(
+        &mut rig,
+        &[("TXXX", "ALBUMARTISTSORT\u{0}Strings, Harbour")],
+    );
+    let shown = rig.library.preview_undo(&answers).unwrap();
+    assert_eq!(
+        bonus_values(&shown, "album_artist_sort"),
+        [(0, Some("Strings, Harbour".to_owned()), None)]
+    );
+}
+
+#[test]
 fn a_yes_that_left_two_releases_apart_does_not_join_them_after_a_retag() {
     let main = "MusicBrainz Album Id\u{0}00000000-0000-4000-8000-0000000000e1";
     let bonus = "MusicBrainz Album Id\u{0}00000000-0000-4000-8000-0000000000e2";
