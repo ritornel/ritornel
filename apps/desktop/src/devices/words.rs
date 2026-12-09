@@ -524,9 +524,9 @@ pub(crate) fn error(code: &SyncActionErrorCode) -> &'static str {
 pub(crate) fn note(note: &DeviceProbeNote) -> Option<&'static str> {
     match note {
         DeviceProbeNote::DatabaseManual => Some(
-            "Rockbox’s database doesn’t show new music until it’s updated: Settings → General \
-             Settings → Database → Update Now. Auto Update there does it by itself, with \
-             Directory Cache on.",
+            "Rockbox’s database doesn’t show new music until it’s updated: Settings → \
+             General Settings → Database → Update Now. Auto Update there does it by itself, \
+             with Directory Cache on.",
         ),
         DeviceProbeNote::SidecarsPresent => Some(
             "Files starting with “._” are on it, which Rockbox shows as broken tracks. Those \

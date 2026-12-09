@@ -506,13 +506,14 @@ pub(crate) fn date_field(field: &Entity<Field>, focused: bool) -> impl IntoEleme
 
 /// The list's own + and −, as a Mac list has them at its foot.
 pub(crate) fn edit(
-    id: impl Into<ElementId>,
+    id: &'static str,
     glyph: &'static str,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let base = div()
         .id(id)
+        .debug_selector(|| id.into())
         .role(gpui::Role::Button)
         .aria_label(if glyph == "+" { "Add" } else { "Remove" })
         .w(px(24.))

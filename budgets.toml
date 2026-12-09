@@ -34,8 +34,9 @@
 # 2026-12-08: Atomic desktop state and supervised Quit add 164 shipped lines.
 # 2026-12-08: Clear stale folders when watching is off (+3 shipped lines).
 # 2026-12-08: 12 shipped lines for the per-run --no-watch switch.
-cutover_max_shipped_loc = 181489
-max_shipped_loc = 181489
+# 2026-12-08: 33 lines for the zone form's focus and the wall anchor's movement and settling fixes.
+cutover_max_shipped_loc = 181522
+max_shipped_loc = 181522
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.

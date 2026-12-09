@@ -83,11 +83,24 @@ const TYPING: Duration = Duration::from_millis(1000);
 
 /// The row a refresh keeps where it was on screen: its index in the list
 /// last installed, what it is of, and how far below the wall's top it was.
+/// Unsettled, its index is from before the refresh: it is not drawn, only
+/// looked for again by the next.
 #[derive(Debug, Clone, Copy)]
 struct Anchor {
     index: usize,
     subject: Subject,
     screen: f32,
+    settled: bool,
+}
+
+/// Where a refresh found its anchor's subject in the list it read.
+#[derive(Debug, Clone, Copy)]
+enum Relocated {
+    Found(u64),
+    /// Not in the list, or no subject to look for.
+    Gone,
+    /// Found in another revision than the list's: looked for again.
+    Unsettled,
 }
 
 /// What a tile is of.
@@ -492,9 +505,9 @@ pub(crate) struct Wall {
     reveal: Option<Id>,
     locating: Option<gpui::Task<()>>,
     reveal_at: Option<usize>,
-    /// Bumped as a reveal scrolls the wall: a refresh asked before it keeps
-    /// no anchor from before it.
-    revealed: u64,
+    /// Bumped as the wall is moved (a scroll, a jump, the arrows, a
+    /// reveal): a refresh asked before it keeps no anchor from before it.
+    moved: u64,
     here: Option<(Id, Instant)>,
     /// Back from an artist's page, theirs settles into place.
     settling: Option<(Id, Instant)>,
@@ -547,7 +560,7 @@ impl Wall {
             reveal: None,
             locating: None,
             reveal_at: None,
-            revealed: 0,
+            moved: 0,
             here: None,
             settling: None,
             net: None,
@@ -866,6 +879,13 @@ impl Wall {
         };
         self.top = (HEADER + layout.y_of(index) - under).max(0.);
         self.elastic.reset();
+        self.note_move();
+    }
+
+    /// The wall was moved: no refresh asked before puts it back.
+    fn note_move(&mut self) {
+        self.moved += 1;
+        self.pending_anchor = None;
     }
 
     /// Up from an artist's page: returns to the Artists wall at that artist,
@@ -1365,6 +1385,7 @@ impl Wall {
             } else {
                 (HEADER + next).max(0.)
             };
+            self.note_move();
         }
     }
 
@@ -1450,14 +1471,20 @@ impl Wall {
         // reveal, or anchor is queued across a hidden-wall refresh.
         let pending =
             self.selected.is_some() || self.reveal.is_some() || self.pending_anchor.is_some();
-        let (index, anchor, screen) = match &self.layout {
-            Some(layout) => {
-                let wall_top = (self.top - HEADER).max(0.);
+        let (index, anchor, screen) = match (&self.layout, self.pending_anchor) {
+            // Not settled by the last refresh: looked for again, wherever the wall is.
+            (_, Some(anchor)) if !anchor.settled => {
+                (anchor.index, Some(anchor.subject), anchor.screen)
+            }
+            // With the header in view, as a resize does, the page's top stays put.
+            (Some(_), _) if self.top <= HEADER => (0, None, 0.),
+            (Some(layout), _) => {
+                let wall_top = self.top - HEADER;
                 let index = layout.index_at(wall_top);
                 let screen = layout.y_of(index) - wall_top;
                 (index, self.row(index).map(|row| row.subject), screen)
             }
-            None if !pending => {
+            (None, _) if !pending => {
                 self.forget_asks();
                 self.open = false;
                 self.epoch += 1;
@@ -1467,7 +1494,7 @@ impl Wall {
                 return;
             }
             // Refreshed again before a draw: the anchor queued is found anew.
-            None => self.pending_anchor.map_or((0, None, 0.), |anchor| {
+            (None, _) => self.pending_anchor.map_or((0, None, 0.), |anchor| {
                 (anchor.index, Some(anchor.subject), anchor.screen)
             }),
         };
@@ -1477,7 +1504,7 @@ impl Wall {
         self.opening += 1;
         let asked = self.opening;
         let heard_at_start = self.heard_revision;
-        let revealed = self.revealed;
+        let moved = self.moved;
         let selected = self.selected.clone();
         let selected_id = selected.as_ref().map(|selected| selected.id);
         let offset = (index / PAGE * PAGE) as u64;
@@ -1485,19 +1512,20 @@ impl Wall {
             for attempt in 0..3 {
                 let page = list_wall(&client, kind, &key, offset, PAGE as u64, true).await?;
                 let rev = page.catalog_revision;
+                // A failed read is tried again after a wait, as the selection's is.
                 let anchor_loc = match anchor {
-                    Some(subject) => locate_wall(&client, kind, &key, Ok(subject))
-                        .await
-                        .ok()
-                        .flatten(),
+                    Some(subject) => locate_wall(&client, kind, &key, Ok(subject)).await?,
                     None => None,
                 };
-                let anchor_index = anchor_loc
-                    .filter(|loc| loc.catalog_revision == rev)
-                    .and_then(|loc| loc.index);
+                let anchor_at = match anchor_loc {
+                    Some(loc) if loc.catalog_revision != rev => Relocated::Unsettled,
+                    loc => loc
+                        .and_then(|loc| loc.index)
+                        .map_or(Relocated::Gone, Relocated::Found),
+                };
                 // The rows around the anchor, so that what replaces the old ones is there at once.
-                let near = match anchor_index {
-                    Some(at) if at / PAGE as u64 * PAGE as u64 != offset => {
+                let near = match anchor_at {
+                    Relocated::Found(at) if at / PAGE as u64 * PAGE as u64 != offset => {
                         let near_offset = at / PAGE as u64 * PAGE as u64;
                         Some(list_wall(&client, kind, &key, near_offset, PAGE as u64, false).await?)
                     }
@@ -1534,13 +1562,7 @@ impl Wall {
                 };
                 let songs = songs_if_empty(&client, page.total).await;
                 return Ok::<_, ritornel_client::Error>((
-                    page,
-                    anchor_index,
-                    near,
-                    found,
-                    songs,
-                    max_rev,
-                    drifted,
+                    page, anchor_at, near, found, songs, max_rev, drifted,
                 ));
             }
             unreachable!("bounded loop always returns on attempt == 2")
@@ -1553,7 +1575,7 @@ impl Wall {
                     return;
                 }
                 wall.replacing = None;
-                if let Ok(Ok((page, anchor_index, near, found, songs, max_rev, drifted))) = answer {
+                if let Ok(Ok((page, anchor_at, near, found, songs, max_rev, drifted))) = answer {
                     wall.epoch += 1;
                     let epoch = wall.epoch;
                     wall.total = page.total as usize;
@@ -1581,13 +1603,22 @@ impl Wall {
                             },
                         );
                     }
-                    // An anchor not found again is let go, and a reveal since
-                    // it was asked put the wall where it is now.
-                    wall.pending_anchor = match (anchor_index, anchor) {
-                        (Some(at), Some(subject)) if wall.revealed == revealed => Some(Anchor {
+                    // An anchor gone from the list is let go, and so is one the
+                    // wall has been moved away from since it was asked. One
+                    // found in another revision is kept for the refresh after.
+                    wall.pending_anchor = match (anchor_at, anchor) {
+                        _ if wall.moved != moved => None,
+                        (Relocated::Found(at), Some(subject)) => Some(Anchor {
                             index: at as usize,
                             subject,
                             screen,
+                            settled: true,
+                        }),
+                        (Relocated::Unsettled, Some(subject)) => Some(Anchor {
+                            index,
+                            subject,
+                            screen,
+                            settled: false,
                         }),
                         _ => None,
                     };
@@ -1610,7 +1641,7 @@ impl Wall {
                         }
                         _ => None,
                     };
-                    crate::debug(format_args!("list: refreshed, anchor at {anchor_index:?}"));
+                    crate::debug(format_args!("list: refreshed, anchor {anchor_at:?}"));
                     wall.accept_revision(page.catalog_revision);
                     wall.heard_revision = wall.heard_revision.max(max_rev);
                     wall.reveal_at = None;
@@ -1870,6 +1901,9 @@ impl Wall {
         let max = (self.content_height() - viewport).max(0.);
         let before = self.top;
         self.elastic.scroll(&mut self.top, wheel, max);
+        if self.top != before {
+            self.note_move();
+        }
         self.motion.event(self.top - before, phase, now);
     }
 
@@ -2168,7 +2202,10 @@ impl Wall {
             }
             self.layout = Some(next);
             // After a replacement, the anchor row back where it was on screen.
-            if let (Some(anchor), Some(layout)) = (self.pending_anchor.take(), &self.layout) {
+            if let Some(anchor) = self.pending_anchor.filter(|anchor| anchor.settled)
+                && let Some(layout) = &self.layout
+            {
+                self.pending_anchor = None;
                 self.top = (HEADER + layout.y_of(anchor.index) - anchor.screen).max(0.);
             }
             if self.pending_jump
@@ -2185,11 +2222,11 @@ impl Wall {
         if let (Some(index), Some(layout)) = (self.reveal_at, &self.layout) {
             self.reveal_at = None;
             self.reveal = None;
-            self.revealed += 1;
             crate::debug(format_args!("wall: revealing row {index}"));
             let under = ((viewport - layout.pitch) / 2.).max(0.);
             self.top = HEADER + layout.y_of(index) - under;
             self.elastic.reset();
+            self.note_move();
         }
         let max = (self.content_height() - viewport).max(0.);
         self.top = self.top.clamp(0., max);
@@ -3946,11 +3983,11 @@ mod tests {
             .hold_locate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((anchor_wire, hold_rx));
-        let (reveals, epoch) = wall.read_with(cx, |wall, _| (wall.revealed, wall.epoch));
+        let (reveals, epoch) = wall.read_with(cx, |wall, _| (wall.moved, wall.epoch));
         wall.update(cx, |wall, cx| wall.replace(cx));
         wall.update(cx, |wall, cx| wall.reveal(artist, cx));
         let began = Instant::now();
-        while wall.read_with(cx, |wall, _| wall.revealed == reveals) {
+        while wall.read_with(cx, |wall, _| wall.moved == reveals) {
             assert!(began.elapsed() < Duration::from_secs(60), "never revealed");
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
@@ -4041,9 +4078,14 @@ mod tests {
 
     /// Row 200 at the top of a drawn wall, 10 points of it out of sight,
     /// then two refreshes while another page is shown: the first finds row
-    /// 200 at 210, the second at `second`. The top before them, after the
-    /// next draw, and where row 230 is then.
-    fn refreshed_twice_hidden(second: Option<u64>, cx: &mut gpui::TestAppContext) -> [f32; 3] {
+    /// 200 at 210, the second at `second`, once `unsettled`, a flag of the
+    /// fake's set through its first try, is cleared. The top before them,
+    /// after the next draw, and where row 230 is then.
+    fn refreshed_twice_hidden(
+        second: Option<u64>,
+        unsettled: Option<fn(&Fake) -> &std::sync::atomic::AtomicBool>,
+        cx: &mut gpui::TestAppContext,
+    ) -> [f32; 3] {
         /// The wall, or another page in its place.
         struct Host(gpui::Entity<Wall>, bool);
         impl Render for Host {
@@ -4084,8 +4126,27 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(anchor.clone(), at);
-            wall.update(cx, |wall, cx| wall.replace(cx));
-            until(&wall, &fake, cx, |wall| wall.revision == revision);
+            if revision == 3
+                && let Some(flag) = unsettled
+            {
+                // Not settled where it is: the anchor is kept, and looked for again.
+                flag(&fake).store(true, Ordering::SeqCst);
+                wall.update(cx, |wall, cx| wall.replace(cx));
+                until(&wall, &fake, cx, |wall| {
+                    wall.revision == revision || wall.replace_failed
+                });
+                wall.read_with(cx, |wall, _| {
+                    assert_eq!(wall.pending_anchor.map(|anchor| anchor.index), Some(210));
+                });
+                flag(&fake).store(false, Ordering::SeqCst);
+                cx.executor().advance_clock(RETRY_MOST);
+                until(&wall, &fake, cx, |wall| {
+                    wall.revision == revision && wall.replacing.is_none() && !wall.replace_failed
+                });
+            } else {
+                wall.update(cx, |wall, cx| wall.replace(cx));
+                until(&wall, &fake, cx, |wall| wall.revision == revision);
+            }
             wall.read_with(cx, |wall, _| {
                 assert!(wall.layout.is_none());
                 assert_eq!(
@@ -4108,15 +4169,175 @@ mod tests {
 
     #[gpui::test]
     fn hidden_refreshes_find_their_anchor_again_by_subject(cx: &mut gpui::TestAppContext) {
-        let [_, top, row] = refreshed_twice_hidden(Some(230), cx);
+        let [_, top, row] = refreshed_twice_hidden(Some(230), None, cx);
         let expected = HEADER + row + 10.;
         assert!((top - expected).abs() < 0.5, "top {top} not {expected}");
     }
 
     #[gpui::test]
+    fn hidden_refresh_keeps_an_anchor_found_in_another_revision(cx: &mut gpui::TestAppContext) {
+        let [_, top, row] = refreshed_twice_hidden(Some(230), Some(|fake| &fake.drift_locate), cx);
+        let expected = HEADER + row + 10.;
+        assert!((top - expected).abs() < 0.5, "top {top} not {expected}");
+    }
+
+    #[gpui::test]
+    fn hidden_refresh_keeps_an_anchor_through_a_failed_locate(cx: &mut gpui::TestAppContext) {
+        let [_, top, row] = refreshed_twice_hidden(Some(230), Some(|fake| &fake.fail_locate), cx);
+        let expected = HEADER + row + 10.;
+        assert!((top - expected).abs() < 0.5, "top {top} not {expected}");
+    }
+
+    #[gpui::test]
+    fn refresh_with_the_header_in_view_stays_put(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        fake.catalog_revision.store(1, Ordering::SeqCst);
+        // Rows added above the first push it a line down, or more.
+        *fake
+            .locate_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(20);
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        for (revision, top) in [(2, 0.), (3, HEADER / 2.), (4, HEADER)] {
+            wall.update(cx, |wall, _| wall.top = top);
+            draw(&wall, &fake, 1, cx);
+            fake.catalog_revision.store(revision, Ordering::SeqCst);
+            wall.update(cx, |wall, cx| wall.replace(cx));
+            until(&wall, &fake, cx, |wall| {
+                wall.revision == revision && wall.replacing.is_none()
+            });
+            draw(&wall, &fake, 1, cx);
+            assert_eq!(wall.read_with(cx, |wall, _| wall.top), top);
+        }
+    }
+
+    #[gpui::test]
+    fn drawn_refresh_holds_an_unsettled_anchor_until_found(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        fake.catalog_revision.store(1, Ordering::SeqCst);
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |wall, _| {
+            if let Some(layout) = &wall.layout {
+                wall.top = HEADER + layout.y_of(200) + 10.;
+            }
+        });
+        draw(&wall, &fake, 1, cx);
+        let before = wall.read_with(cx, |wall, _| wall.top);
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&200u64.to_be_bytes());
+        let anchor = ritornel_contract::ArtistId::from(Id::from_bytes(id)).to_string();
+        fake.locate_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(anchor, Some(230));
+
+        // Found only in another revision on every try: drawn meanwhile, the
+        // wall stays where it is and the anchor waits for the next refresh.
+        fake.drift_locate.store(true, Ordering::SeqCst);
+        fake.catalog_revision.store(2, Ordering::SeqCst);
+        wall.update(cx, |wall, cx| wall.replace(cx));
+        until(&wall, &fake, cx, |wall| wall.revision == 2);
+        draw(&wall, &fake, 1, cx);
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.layout.is_some());
+            assert!(wall.pending_anchor.is_some(), "the anchor was let go");
+            assert_eq!(wall.top, before);
+        });
+
+        fake.drift_locate.store(false, Ordering::SeqCst);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        until(&wall, &fake, cx, |wall| wall.replacing.is_none());
+        draw(&wall, &fake, 1, cx);
+        wall.read_with(cx, |wall, _| {
+            assert!(wall.pending_anchor.is_none());
+            let row = wall.layout.as_ref().map_or(0., |layout| layout.y_of(230));
+            let expected = HEADER + row + 10.;
+            assert!(
+                (wall.top - expected).abs() < 0.5,
+                "top {} not {expected}",
+                wall.top
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn moves_during_a_refresh_beat_its_anchor(cx: &mut gpui::TestAppContext) {
+        type Move = fn(&mut Wall, &mut Window, &mut Context<Wall>);
+        let fake = Fake::default();
+        fake.catalog_revision.store(1, Ordering::SeqCst);
+        // Wherever the anchor is, the refresh finds it at row 600.
+        *fake
+            .locate_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(600);
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let moves: [(&str, Move); 3] = [
+            ("scroll", |wall, _, _| {
+                let wheel = crate::elastic::Wheel::plain(300.);
+                wall.scroll_by(wheel, TouchPhase::Moved, 600., Instant::now());
+            }),
+            ("jump", |wall, _, _| wall.jump(400)),
+            ("arrow", |wall, window, cx| {
+                wall.step(layout::Step::Up, window, cx);
+            }),
+        ];
+        for (revision, (name, moving)) in (2..).zip(moves) {
+            wall.update(cx, |wall, _| {
+                wall.selected = None;
+                if let Some(layout) = &wall.layout {
+                    wall.top = HEADER + layout.y_of(200) + 10.;
+                }
+            });
+            draw(&wall, &fake, 1, cx);
+            // The arrows' first press chooses a tile; the next moves from it.
+            wall.update_in(cx, |wall, window, cx| {
+                wall.step(layout::Step::Down, window, cx);
+            });
+            draw(&wall, &fake, 1, cx);
+            let anchor = wall.update(cx, |wall, _| {
+                let index = wall.layout.as_ref()?.index_at(wall.top - HEADER);
+                let row = wall.row(index)?;
+                match row.subject {
+                    Subject::Artist(id) => Some(ritornel_contract::ArtistId::from(id).to_string()),
+                    Subject::Album(_) => None,
+                }
+            });
+            let Some(anchor) = anchor else {
+                unreachable!("the row at the top is read");
+            };
+            let (release, held) = tokio::sync::oneshot::channel();
+            *fake
+                .hold_locate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((anchor, held));
+            fake.catalog_revision.store(revision, Ordering::SeqCst);
+            let before = wall.read_with(cx, |wall, _| wall.top);
+            let moved = wall.update_in(cx, |wall, window, cx| {
+                wall.replace(cx);
+                moving(wall, window, cx);
+                wall.top
+            });
+            assert_ne!(moved, before, "{name} did not move the wall");
+            let _ = release.send(());
+            until(&wall, &fake, cx, |wall| wall.revision == revision);
+            // A selection moved meanwhile is found again by one more refresh.
+            cx.executor().advance_clock(Duration::from_secs(2));
+            until(&wall, &fake, cx, |wall| wall.replacing.is_none());
+            draw(&wall, &fake, 1, cx);
+            assert_eq!(wall.read_with(cx, |wall, _| wall.top), moved, "{name}");
+        }
+    }
+
+    #[gpui::test]
     fn hidden_refresh_drops_an_anchor_since_gone(cx: &mut gpui::TestAppContext) {
         // Row 200 is gone by the second: the wall stays where it was.
-        let [before, top, _] = refreshed_twice_hidden(None, cx);
+        let [before, top, _] = refreshed_twice_hidden(None, None, cx);
         assert!(before > 0.);
         assert_eq!(top, before);
     }

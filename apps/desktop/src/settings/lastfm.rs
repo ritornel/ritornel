@@ -463,7 +463,13 @@ pub(super) fn render(
                 "add-a-zone",
                 "+",
                 zones_loaded && model.adding.is_none() && !busy(Busy::Zones),
-                act(entity, move |model, _, cx| model.start_adding(&start, cx)),
+                act(entity, move |model, window, cx| {
+                    model.start_adding(&start, cx);
+                    // The form takes the keys, its date ready to type over.
+                    if model.adding.is_some() {
+                        model.date.update(cx, |date, cx| date.focus_all(window, cx));
+                    }
+                }),
             ))
             .child(edit(
                 "remove-the-zone",
@@ -489,6 +495,7 @@ pub(super) fn render(
             {
                 removing.update(cx, |model, cx| {
                     if model.chosen.is_some()
+                        && model.adding.is_none()
                         && model.zones.is_loaded()
                         && !model.is_busy(Busy::Zones)
                     {
