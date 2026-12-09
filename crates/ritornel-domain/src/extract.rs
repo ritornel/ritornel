@@ -1,4 +1,4 @@
-//! Extractor 3: turns one stored payload into claims. See "Extraction and
+//! Extractor 4: turns one stored payload into claims. See "Extraction and
 //! normalization" in docs/internals/identity.md.
 //!
 //! The tag names are the ones MusicBrainz Picard and beets write, taken
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::payload::{Payload, Tag};
 
 /// The version of this extractor. Claims are rebuilt when it changes.
-pub const EXTRACTOR_VERSION: i64 = 3;
+pub const EXTRACTOR_VERSION: i64 = 4;
 
 /// The kind of entity a claim describes. It is never a pointer to one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,6 +122,11 @@ mod names {
         "TPE2",
         "TP2",
         "aART",
+    ];
+    pub(super) const ALBUM_ARTISTS: &[&str] = &[
+        "ALBUMARTISTS",
+        "TXXX:ALBUMARTISTS",
+        "com.apple.iTunes:ALBUMARTISTS",
     ];
     pub(super) const ALBUM_ARTIST_SORT: &[&str] = &[
         "ALBUMARTISTSORT",
@@ -249,6 +254,33 @@ fn rank(tag: &Tag) -> u8 {
 /// from the one block of tags that is trusted most among those that have
 /// any. Repeated values are one, except for the positional MP4 number/total pair.
 fn values<'a>(payload: &'a Payload, names: &[&str]) -> Vec<&'a str> {
+    let mut found: Vec<&str> = Vec::new();
+    for (tag, value) in best_values(payload, names, false) {
+        if matches!(tag.key.as_str(), "trkn" | "disk") || !found.contains(&value) {
+            found.push(value);
+        }
+    }
+    found
+}
+
+/// The values of a list whose names and IDs pair by position, such as
+/// `ALBUMARTISTS` and its artists' IDs: as [`values`] reads them, but from
+/// the tags of the one name that block holds first, each value in its
+/// place, a repeated one too.
+fn listed<'a>(payload: &'a Payload, names: &[&str]) -> Vec<&'a str> {
+    best_values(payload, names, true)
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect()
+}
+
+/// Each non-empty value, with its tag, of the tags with one of these names
+/// in the block trusted most, and only of the best tag's name if `one_name`.
+fn best_values<'a>(
+    payload: &'a Payload,
+    names: &[&str],
+    one_name: bool,
+) -> Vec<(&'a Tag, &'a str)> {
     let named: Vec<&Tag> = payload
         .tags
         .iter()
@@ -268,17 +300,14 @@ fn values<'a>(payload: &'a Payload, names: &[&str]) -> Vec<&'a str> {
     else {
         return Vec::new();
     };
-    let mut found: Vec<&str> = Vec::new();
-    for tag in named.iter().filter(|tag| tag.block == best.block) {
-        for value in tag.values.iter().map(|value| value.trim()) {
-            if !value.is_empty()
-                && (matches!(tag.key.as_str(), "trkn" | "disk") || !found.contains(&value))
-            {
-                found.push(value);
-            }
-        }
-    }
-    found
+    let name = name_of(best);
+    named
+        .into_iter()
+        .filter(|tag| tag.block == best.block)
+        .filter(|tag| !one_name || name_of(tag).eq_ignore_ascii_case(&name))
+        .flat_map(|tag| tag.values.iter().map(move |value| (tag, value.trim())))
+        .filter(|(_, value)| !value.is_empty())
+        .collect()
 }
 
 /// Where a tag is in the file's order.
@@ -461,7 +490,7 @@ pub fn extract(payload: &Payload) -> Vec<Claim> {
     metadata(
         TrackAppearance,
         "artists",
-        owned(values(payload, names::ARTISTS)),
+        owned(listed(payload, names::ARTISTS)),
         tags,
     );
     metadata(
@@ -533,6 +562,12 @@ pub fn extract(payload: &Payload) -> Vec<Claim> {
     );
     metadata(
         Release,
+        "album_artists",
+        owned(listed(payload, names::ALBUM_ARTISTS)),
+        tags,
+    );
+    metadata(
+        Release,
         "album_artist_sort",
         first(values(payload, names::ALBUM_ARTIST_SORT)),
         tags,
@@ -595,17 +630,15 @@ pub fn extract(payload: &Payload) -> Vec<Claim> {
             });
         }
     };
-    let ids = |names: &[&str]| -> Vec<String> {
-        let mut found = Vec::new();
-        for value in values(payload, names) {
-            let text = hex_text(value).filter(|text| !mbids(text).is_empty());
-            for id in mbids(text.as_deref().unwrap_or(value)) {
-                if !found.contains(&id) {
-                    found.push(id);
-                }
-            }
-        }
-        found
+    // Every ID in its place: an artist credited twice has its ID twice.
+    let ids = |values: Vec<&str>| -> Vec<String> {
+        values
+            .into_iter()
+            .flat_map(|value| {
+                let text = hex_text(value).filter(|text| !mbids(text).is_empty());
+                mbids(text.as_deref().unwrap_or(value))
+            })
+            .collect()
     };
     let one = |mut ids: Vec<String>| {
         ids.truncate(1);
@@ -614,20 +647,32 @@ pub fn extract(payload: &Payload) -> Vec<Claim> {
     identifier(
         Scope::Recording,
         "mb_recording",
-        one(ids(names::MB_RECORDING)),
+        one(ids(values(payload, names::MB_RECORDING))),
     );
-    identifier(TrackAppearance, "mb_track", one(ids(names::MB_TRACK)));
-    identifier(Release, "mb_release", one(ids(names::MB_RELEASE)));
+    identifier(
+        TrackAppearance,
+        "mb_track",
+        one(ids(values(payload, names::MB_TRACK))),
+    );
+    identifier(
+        Release,
+        "mb_release",
+        one(ids(values(payload, names::MB_RELEASE))),
+    );
     identifier(
         ReleaseGroup,
         "mb_release_group",
-        one(ids(names::MB_RELEASE_GROUP)),
+        one(ids(values(payload, names::MB_RELEASE_GROUP))),
     );
-    identifier(Scope::Artist, "mb_artist", ids(names::MB_ARTIST));
+    identifier(
+        Scope::Artist,
+        "mb_artist",
+        ids(listed(payload, names::MB_ARTIST)),
+    );
     identifier(
         Scope::Artist,
         "mb_album_artist",
-        ids(names::MB_ALBUM_ARTIST),
+        ids(listed(payload, names::MB_ALBUM_ARTIST)),
     );
     let plain = |names: &[&str]| -> Vec<String> {
         let mut found: Vec<String> = Vec::new();
@@ -671,6 +716,8 @@ pub struct Facts {
     pub album: Option<String>,
     /// The album artist tag's values.
     pub album_artist: Vec<String>,
+    /// The values of a multi-valued `ALBUMARTISTS` tag.
+    pub album_artists: Vec<String>,
     /// The album artist's sort name.
     pub album_artist_sort: Option<String>,
     /// The album artist MusicBrainz IDs.
@@ -731,6 +778,7 @@ impl Facts {
             artist_mbids: id("mb_artist"),
             album: one("album"),
             album_artist: tag("album_artist"),
+            album_artists: tag("album_artists"),
             album_artist_sort: one("album_artist_sort"),
             album_artist_mbids: id("mb_album_artist"),
             disc: number("disc_number", Source::FileTags),
@@ -1079,6 +1127,67 @@ mod tests {
             facts.artist_text().as_deref(),
             Some("Ada Wren, Low Tide Choir")
         );
+    }
+
+    #[test]
+    fn album_artists_are_read_in_order_from_every_format() {
+        for (artists, ids) in [
+            (
+                ["ALBUMARTISTS", "ALBUMARTISTS"],
+                "MUSICBRAINZ_ALBUMARTISTID",
+            ),
+            (
+                ["TXXX|ALBUMARTISTS", "TXXX|ALBUMARTISTS"],
+                "TXXX|MusicBrainz Album Artist Id",
+            ),
+            (
+                [
+                    "com.apple.iTunes:ALBUMARTISTS",
+                    "com.apple.iTunes:ALBUMARTISTS",
+                ],
+                "com.apple.iTunes:MusicBrainz Album Artist Id",
+            ),
+        ] {
+            let facts = Facts::from_claims(&extract(&payload(
+                "x.flac",
+                vec![
+                    tag("ALBUMARTIST", "Orla Finch; Harbour Strings"),
+                    tag(artists[0], "Orla Finch"),
+                    tag(artists[1], "Harbour Strings"),
+                    tag(ids, ART),
+                    tag(ids, REL),
+                ],
+            )));
+            assert_eq!(facts.album_artist, ["Orla Finch; Harbour Strings"]);
+            assert_eq!(facts.album_artists, ["Orla Finch", "Harbour Strings"]);
+            assert_eq!(facts.album_artist_mbids, [ART, REL]);
+        }
+    }
+
+    #[test]
+    fn credit_lists_keep_repeated_values_in_place_from_one_tag_name() {
+        let facts = Facts::from_claims(&extract(&payload(
+            "x.flac",
+            vec![
+                tag("ALBUMARTIST", "Echo meets Echo"),
+                tag("ALBUMARTISTS", "Echo"),
+                tag("ALBUMARTISTS", "Echo"),
+                tag("MUSICBRAINZ_ALBUMARTISTID", ART),
+                tag("MUSICBRAINZ_ALBUMARTISTID", REL),
+                // The same IDs again under another of the field's names, in
+                // the same block, are not read a second time.
+                tag("TXXX|MusicBrainz Album Artist Id", &format!("{ART}/{REL}")),
+                tag("ARTIST", "Ada Wren as Wren"),
+                tag("ARTISTS", "Ada Wren"),
+                tag("ARTISTS", "Wren"),
+                tag("MUSICBRAINZ_ARTISTID", ART),
+                tag("MUSICBRAINZ_ARTISTID", ART),
+            ],
+        )));
+        assert_eq!(facts.album_artists, ["Echo", "Echo"]);
+        assert_eq!(facts.album_artist_mbids, [ART, REL]);
+        assert_eq!(facts.artists, ["Ada Wren", "Wren"]);
+        assert_eq!(facts.artist_mbids, [ART, ART]);
     }
 
     #[test]

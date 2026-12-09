@@ -12,7 +12,7 @@ use ritornel_domain::key::{SidecarRevisionKey, SourceItemKey};
 use ritornel_domain::layout::{self, AudioFile, Folder, Sidecar};
 use ritornel_domain::library::Library;
 use ritornel_domain::propose::{self, DiscLayout, FolderDiscs, ReplyRelease, propose};
-use ritornel_domain::values::{self, Value};
+use ritornel_domain::values::{self, ALBUM_CREDIT, Value};
 use ritornel_domain::{Facts, Policy, Source};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,8 @@ pub(crate) fn now_of(facts: &Facts, field: &str, ordinal: u32) -> Option<String>
     match field {
         "album" => one(facts.album.clone()),
         "album_artist" => at(&facts.album_artist),
+        "album_artists" => at(&facts.album_artists),
+        "album_artist_sort" => one(facts.album_artist_sort.clone()),
         "mb_album_artist" => at(&facts.album_artist_mbids),
         "disc_number" => one(facts.disc.map(|d| d.to_string())),
         "mb_release_group" => one(facts.release_group_mbid.clone()),
@@ -171,11 +173,41 @@ pub(crate) fn now_of(facts: &Facts, field: &str, ordinal: u32) -> Option<String>
     }
 }
 
+/// What previews show of each value they touch, by file, field and
+/// position: the value after, and what the file says now.
+type Slots<K> = BTreeMap<(K, String, u32), (Option<String>, Option<String>)>;
+
+/// Adds to `slots` every value of an album credit's fields (`ALBUM_CREDIT`)
+/// that differs between what `item` says now and after, beside those
+/// already there: a value for one of them replaces all four.
+fn credit_changes<K: Copy + Ord + std::hash::Hash>(
+    slots: &mut Slots<K>,
+    item: K,
+    now: &HashMap<K, Facts>,
+    after: &HashMap<K, Facts>,
+) {
+    for field in ALBUM_CREDIT {
+        let count = |facts: &HashMap<K, Facts>| facts.get(&item).map_or(0, |f| values_of(f, field));
+        for ordinal in 0..count(now).max(count(after)) {
+            let read = |facts: &HashMap<K, Facts>| {
+                facts.get(&item).and_then(|f| now_of(f, field, ordinal))
+            };
+            let (then, was) = (read(after), read(now));
+            if then != was {
+                slots
+                    .entry((item, field.to_owned(), ordinal))
+                    .or_insert((then, was));
+            }
+        }
+    }
+}
+
 /// How many values a file says for a field.
 pub(crate) fn values_of(facts: &Facts, field: &str) -> u32 {
     let count = |values: &Vec<String>| u32::try_from(values.len()).unwrap_or(u32::MAX);
     match field {
         "album_artist" => count(&facts.album_artist),
+        "album_artists" => count(&facts.album_artists),
         "mb_album_artist" => count(&facts.album_artist_mbids),
         _ => u32::from(now_of(facts, field, 0).is_some()),
     }
@@ -882,26 +914,31 @@ impl Catalog {
                     .collect();
                 after.answer_joins.extend(joins);
                 let shown = values::preview_between(&res.library, &after, &touched_set, &policy);
-                let facts: HashMap<SourceItemKey, &Facts> = res
-                    .library
-                    .items
-                    .iter()
-                    .map(|it| (it.id, &it.facts))
-                    .collect();
-                let values = chosen
+                let facts_of = |lib: &Library| -> HashMap<SourceItemKey, Facts> {
+                    lib.items
+                        .iter()
+                        .filter(|it| touched_set.contains(&it.id))
+                        .map(|it| (it.id, it.facts.clone()))
+                        .collect()
+                };
+                let (now, then) = (facts_of(&res.library), facts_of(&after));
+                let mut slots: Slots<SourceItemKey> = chosen
                     .iter()
                     .map(|v| {
-                        let now = facts
-                            .get(&v.item)
-                            .and_then(|f| now_of(f, v.field, v.ordinal));
-                        file_value(
-                            &cache.paths,
-                            v.item.raw(),
-                            v.field.to_owned(),
-                            v.ordinal,
-                            v.value.clone(),
-                            now,
+                        let was = now.get(&v.item).and_then(|f| now_of(f, v.field, v.ordinal));
+                        (
+                            (v.item, v.field.to_owned(), v.ordinal),
+                            (v.value.clone(), was),
                         )
+                    })
+                    .collect();
+                for v in chosen.iter().filter(|v| ALBUM_CREDIT.contains(&v.field)) {
+                    credit_changes(&mut slots, v.item, &now, &then);
+                }
+                let values = slots
+                    .into_iter()
+                    .map(|((item, field, ordinal), (value, was))| {
+                        file_value(&cache.paths, item.raw(), field, ordinal, value, was)
                     })
                     .collect();
                 Ok(PreviewShown {
@@ -964,28 +1001,26 @@ impl Catalog {
                         .and_modify(|c| *c = (*c).max(ordinal + 1))
                         .or_insert(ordinal + 1);
                 }
-                let values = by_field
+                let mut slots: Slots<i64> = BTreeMap::new();
+                for ((item, field), ordinals) in by_field {
+                    let read = |f: &HashMap<i64, Facts>, ord| {
+                        f.get(&item).and_then(|x| now_of(x, &field, ord))
+                    };
+                    let cnt =
+                        |f: &HashMap<i64, Facts>| f.get(&item).map_or(0, |x| values_of(x, &field));
+                    let n = ordinals.max(cnt(&facts_now)).max(cnt(&facts_after));
+                    for ord in 0..n {
+                        let slot = (read(&facts_after, ord), read(&facts_now, ord));
+                        slots.insert((item, field.clone(), ord), slot);
+                    }
+                    if ALBUM_CREDIT.contains(&field.as_str()) {
+                        credit_changes(&mut slots, item, &facts_now, &facts_after);
+                    }
+                }
+                let values = slots
                     .into_iter()
-                    .flat_map(|((item, field), ordinals)| {
-                        let read = |f: &HashMap<i64, Facts>, ord| {
-                            f.get(&item).and_then(|x| now_of(x, &field, ord))
-                        };
-                        let cnt = |f: &HashMap<i64, Facts>| {
-                            f.get(&item).map_or(0, |x| values_of(x, &field))
-                        };
-                        let n = ordinals.max(cnt(&facts_now)).max(cnt(&facts_after));
-                        (0..n)
-                            .map(|ord| {
-                                file_value(
-                                    &paths,
-                                    item,
-                                    field.clone(),
-                                    ord,
-                                    read(&facts_after, ord),
-                                    read(&facts_now, ord),
-                                )
-                            })
-                            .collect::<Vec<_>>()
+                    .map(|((item, field, ord), (value, was))| {
+                        file_value(&paths, item, field, ord, value, was)
                     })
                     .collect();
                 Ok(PreviewShown {

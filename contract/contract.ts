@@ -3870,8 +3870,9 @@ export type FileValue = {
   path: string,
   /**
    * The field, named as tags are read: `album`, `album_artist`,
-   * `mb_album_artist`, `disc_number`, `track_number`, `mb_release_group`,
-   * `mb_release`, `primary_type` or `original_date`.
+   * `album_artists`, `album_artist_sort`, `mb_album_artist`,
+   * `disc_number`, `track_number`, `mb_release_group`, `mb_release`,
+   * `primary_type` or `original_date`.
    */
   field: string,
   /**

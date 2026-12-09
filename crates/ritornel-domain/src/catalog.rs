@@ -22,7 +22,13 @@ use std::hash::Hash;
 ///    and a join they give passes the guard on releases that carry input.
 /// 6: release display ties follow first-seen order after grouping, and
 ///    retired files supply no evidence for disc inference.
-pub const CATALOG_VERSION: i64 = 6;
+/// 7: an album credit names each of its IDs' artists by its `ALBUMARTISTS`
+///    tag, as a track credit does by `ARTISTS`; a list of several names
+///    without IDs names each, and a slash-joined list tag with IDs is
+///    split; an album with no album artist keeps its tracks' shared
+///    credit, artists, IDs and sort name, not one artist of its text, and
+///    tracks that name different IDs share none.
+pub const CATALOG_VERSION: i64 = 7;
 
 use crate::extract::{Facts, parse_date};
 use crate::key::{
@@ -53,12 +59,13 @@ fn names_no_artist(facts: &Facts) -> bool {
         && facts.artists.is_empty()
         && facts.artist_mbids.is_empty()
         && facts.album_artist.is_empty()
+        && facts.album_artists.is_empty()
         && facts.album_artist_mbids.is_empty()
 }
 
 /// The most common of some values, and among equals the one seen first.
 /// The values come in first-seen order of their items.
-fn pick<T: Clone + Eq + Hash>(values: impl IntoIterator<Item = T>) -> Option<T> {
+pub(crate) fn pick<T: Clone + Eq + Hash>(values: impl IntoIterator<Item = T>) -> Option<T> {
     let mut counts: Vec<(T, usize)> = Vec::new();
     let mut index: HashMap<T, usize> = HashMap::new();
     for value in values {
@@ -92,84 +99,117 @@ struct CreditSpec {
     sort: Option<String>,
 }
 
-/// The credit a tag's values and its MusicBrainz IDs make. Artist strings
-/// are not parsed: one string is one artist, a multi-valued tag gives one
-/// artist per value, and with IDs each ID is one artist.
+/// The join phrases between `names` in `text`, a credit as written: the
+/// first name begins it, the last ends it, and the others follow in order
+/// between, each where it splits no word, so a name found inside an
+/// earlier join phrase or word is not taken for it. `None` when the names
+/// do not make up the text, or one is empty.
+fn joins_in(text: &str, names: &[String]) -> Option<Vec<String>> {
+    let (first, last) = (names.first()?, names.last()?);
+    if names.iter().any(String::is_empty) {
+        return None;
+    }
+    let rest = text.strip_prefix(first.as_str())?;
+    if names.len() == 1 {
+        return rest.is_empty().then(Vec::new);
+    }
+    let mut rest = rest.strip_suffix(last.as_str())?;
+    // A letter or digit of a script that parts its words with spaces; CJK,
+    // from U+2E80, does not, so a join phrase there may touch a name.
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && c < '\u{2e80}');
+    let mut before = first.as_str();
+    let mut joins = Vec::new();
+    for name in names.iter().skip(1).take(names.len() - 2) {
+        let at = rest.match_indices(name.as_str()).find_map(|(at, _)| {
+            let prev = rest.get(..at)?.chars().next_back();
+            let next = rest.get(at + name.len()..)?.chars().next();
+            let prev = prev.or_else(|| before.chars().next_back());
+            let next = next.or_else(|| last.chars().next());
+            let splits = (word(prev) && word(name.chars().next()))
+                || (word(name.chars().next_back()) && word(next));
+            (!splits).then_some(at)
+        })?;
+        joins.push(rest.get(..at)?.to_owned());
+        rest = rest.get(at + name.len()..)?;
+        before = name;
+    }
+    joins.push(rest.to_owned());
+    Some(joins)
+}
+
+/// The names in a list tag (`ARTISTS`, `ALBUMARTISTS`) that ID3v2.3 wrote
+/// as one value joined by `/`, as Picard writes it there. It is split only
+/// when there are as many pieces as IDs, more than one, and the pieces make
+/// up the credit as written (`text`) with join phrases between them, so a
+/// name with a slash of its own stays whole.
+fn split_list(list: &[String], mbids: &[String], text: &str) -> Option<Vec<String>> {
+    let [one] = list else { return None };
+    let pieces: Vec<String> = one
+        .split('/')
+        .map(|piece| piece.trim().to_owned())
+        .collect();
+    let fits = mbids.len() > 1 && pieces.len() == mbids.len();
+    (fits && joins_in(text, &pieces).is_some()).then_some(pieces)
+}
+
+/// The credit a tag's values (the credit as written), its list tag's names
+/// (`ARTISTS`, `ALBUMARTISTS`) and its MusicBrainz IDs make. Artist strings
+/// are not parsed. With IDs, each ID is one artist, named by the list or
+/// the values when either has one name per ID. Without, each name of a
+/// list of several is one artist, or else each value is. With no values,
+/// the list is the credit. Join phrases are read from the credit as
+/// written, and are `", "` where they cannot be.
 fn credit(
     values: &[String],
     list: &[String],
     mbids: &[String],
     sort: Option<&String>,
 ) -> Option<CreditSpec> {
+    let values = if values.is_empty() { list } else { values };
     let text = match values {
         [] => return None,
         [one] => one.clone(),
         several => several.join(", "),
     };
-    let named: Option<&[String]> = if mbids.is_empty() {
-        None
-    } else if list.len() == mbids.len() {
-        Some(list)
-    } else if values.len() == mbids.len() {
-        Some(values)
+    let split = split_list(list, mbids, &text);
+    let list = split.as_deref().unwrap_or(list);
+    let (named, ids): (&[String], &[String]) = if !mbids.is_empty() && list.len() == mbids.len() {
+        (list, mbids)
+    } else if !mbids.is_empty() && values.len() == mbids.len() {
+        (values, mbids)
+    } else if mbids.is_empty() && list.len() > 1 {
+        (list, &[])
+    } else {
+        (values, &[])
+    };
+    let joins = if values.len() == 1 {
+        joins_in(&text, named)
     } else {
         None
     };
-    let names: Vec<(ArtistKey, String, String)> = match named {
-        Some(names) => {
-            let mut rest = text.as_str();
-            let mut joins: Vec<String> = Vec::new();
-            let mut found = values.len() == 1;
-            for (index, name) in names.iter().enumerate() {
-                match rest.find(name.as_str()) {
-                    Some(at) if found && (index > 0 || at == 0) => {
-                        if index > 0 {
-                            joins.push(rest.get(..at).unwrap_or("").to_owned());
-                        }
-                        rest = rest.get(at + name.len()..).unwrap_or("");
-                    }
-                    _ => found = false,
-                }
-            }
-            if found && !rest.is_empty() {
-                found = false;
-            }
-            names
-                .iter()
-                .zip(mbids)
-                .enumerate()
-                .map(|(index, (name, mbid))| {
-                    let join = if index + 1 == names.len() {
-                        String::new()
-                    } else if found {
-                        joins.get(index).cloned().unwrap_or_default()
-                    } else {
-                        ", ".to_owned()
-                    };
-                    (ArtistKey::Mbid(mbid.clone()), name.clone(), join)
-                })
-                .collect()
-        }
-        None => values
-            .iter()
-            .enumerate()
-            .map(|(index, name)| {
-                let join = if index + 1 == values.len() { "" } else { ", " };
-                (
-                    ArtistKey::Name(normalize(name)),
-                    name.clone(),
-                    join.to_owned(),
-                )
-            })
-            .collect(),
-    };
-    let text = if named.is_some() && values.len() != 1 {
+    let names: Vec<(ArtistKey, String, String)> = named
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let key = match ids.get(index) {
+                Some(mbid) => ArtistKey::Mbid(mbid.clone()),
+                None => ArtistKey::Name(normalize(name)),
+            };
+            let join = match joins.as_ref().and_then(|joins| joins.get(index)) {
+                Some(join) => join.clone(),
+                None if index + 1 < named.len() => ", ".to_owned(),
+                None => String::new(),
+            };
+            (key, name.clone(), join)
+        })
+        .collect();
+    let text = if values.len() == 1 {
+        text
+    } else {
         names
             .iter()
             .map(|(_, name, join)| format!("{name}{join}"))
             .collect()
-    } else {
-        text
     };
     Some(CreditSpec {
         text,
@@ -759,50 +799,98 @@ fn union(parents: &mut [usize], a: usize, b: usize) {
     }
 }
 
+/// The credit of a file's track artist, as its tags give it.
+fn track_credit(facts: &Facts) -> Option<CreditSpec> {
+    credit(
+        &facts.artist,
+        &facts.artists,
+        &facts.artist_mbids,
+        facts.artist_sort.as_ref(),
+    )
+}
+
 /// The album artist credit of each item that has an album: its album
-/// artist tag, or else the artist its folder's files of that album share,
-/// or else various.
+/// artist tags, or else the track credit its folder's files of that album
+/// share ([`shared_credit`]), or else various.
 fn release_credits(items: &[&Item]) -> Vec<Option<CreditSpec>> {
-    let mut shared: HashMap<(&str, String), Option<String>> = HashMap::new();
-    for item in items {
-        let facts = &item.facts;
-        if let (Some(album), true) = (&facts.album, facts.album_artist.is_empty()) {
-            let artist = facts.artist_text().unwrap_or_default();
-            shared
-                .entry((item.folder.as_str(), normalize(album)))
-                .and_modify(|one| {
-                    if one
-                        .as_ref()
-                        .is_some_and(|one| normalize(one) != normalize(&artist))
-                    {
-                        *one = None;
-                    }
-                })
-                .or_insert(Some(artist));
-        }
-    }
-    items
+    let own: Vec<Option<CreditSpec>> = items
         .iter()
         .map(|item| {
             let facts = &item.facts;
-            let album = facts.album.as_ref()?;
             credit(
                 &facts.album_artist,
-                &[],
+                &facts.album_artists,
                 &facts.album_artist_mbids,
                 facts.album_artist_sort.as_ref(),
             )
-            .or_else(|| {
-                let artist = shared
+        })
+        .collect();
+    type Shared = Option<(String, Vec<CreditSpec>)>;
+    let mut shared: HashMap<(&str, String), Shared> = HashMap::new();
+    for (item, own) in items.iter().zip(&own) {
+        let (Some(album), None) = (&item.facts.album, own) else {
+            continue;
+        };
+        let spec = track_credit(&item.facts);
+        let written = spec
+            .as_ref()
+            .map(|spec| normalize(&spec.text))
+            .unwrap_or_default();
+        let entry = shared
+            .entry((item.folder.as_str(), normalize(album)))
+            .or_insert_with(|| Some((written.clone(), Vec::new())));
+        match entry {
+            Some((agreed, specs)) if *agreed == written => specs.extend(spec),
+            _ => *entry = None,
+        }
+    }
+    let shared: HashMap<(&str, String), Option<CreditSpec>> = shared
+        .into_iter()
+        .map(|(key, agreed)| (key, agreed.and_then(|(_, specs)| shared_credit(specs))))
+        .collect();
+    items
+        .iter()
+        .zip(own)
+        .map(|(item, own)| {
+            let album = item.facts.album.as_ref()?;
+            own.or_else(|| {
+                shared
                     .get(&(item.folder.as_str(), normalize(album)))
                     .cloned()
                     .flatten()
-                    .filter(|artist| !artist.is_empty())
-                    .unwrap_or_else(|| VARIOUS.to_owned());
-                credit(&[artist], &[], &[], None)
+                    .or_else(|| credit(&[VARIOUS.to_owned()], &[], &[], None))
             })
         })
         .collect()
+}
+
+/// The credit an album's files share, given each file's track credit, all
+/// written alike, in first-seen order. Files whose credits name artists by
+/// ID must name the same IDs, or they share none: a file with no IDs only
+/// lacks them. Of the credits with IDs, or else of all, the most usual is
+/// shared, and among equals the first-seen.
+fn shared_credit(specs: Vec<CreditSpec>) -> Option<CreditSpec> {
+    fn ids(spec: &CreditSpec) -> Vec<&str> {
+        spec.names
+            .iter()
+            .filter_map(|(key, ..)| match key {
+                ArtistKey::Mbid(id) => Some(id.as_str()),
+                ArtistKey::Name(_) => None,
+            })
+            .collect()
+    }
+    let (backed, bare): (Vec<CreditSpec>, Vec<CreditSpec>) = specs.into_iter().partition(|spec| {
+        spec.names
+            .iter()
+            .any(|(key, ..)| matches!(key, ArtistKey::Mbid(_)))
+    });
+    let mut known = backed.iter().map(ids);
+    if let Some(first) = known.next()
+        && known.any(|other| other != first)
+    {
+        return None;
+    }
+    pick(if backed.is_empty() { bare } else { backed })
 }
 
 /// Forms releases from items and their album artist credits: a release
@@ -995,12 +1083,7 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             item,
             rec,
             assign: bound.keep_row.map_or(recording.r, Ref::Row),
-            track_credit: credit(
-                &facts.artist,
-                &facts.artists,
-                &facts.artist_mbids,
-                facts.artist_sort.as_ref(),
-            ),
+            track_credit: track_credit(facts),
             release_credit: None,
             shown_credit: None,
             release: None,

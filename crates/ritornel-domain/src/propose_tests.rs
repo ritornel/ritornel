@@ -434,6 +434,157 @@ fn a_join_takes_the_first_discs_whole_credit_and_clears_ids_it_lacks() {
     assert_eq!(cleared[0].value, None);
 }
 
+/// Gives files the album credit of a conductor and an orchestra, or of
+/// one of them, in every field.
+fn joint(library: &mut Library, ids: std::ops::RangeInclusive<i64>, whole: bool) {
+    for item in &mut library.items {
+        if ids.contains(&item.id.raw()) {
+            let facts = &mut item.facts;
+            if whole {
+                facts.album_artist = vec!["Orla Finch; Harbour Strings".to_owned()];
+                facts.album_artists = vec!["Orla Finch".to_owned(), "Harbour Strings".to_owned()];
+                facts.album_artist_sort = Some("Finch, Orla; Harbour Strings".to_owned());
+                facts.album_artist_mbids = vec![
+                    "00000000-0000-4000-8000-0000000000a1".to_owned(),
+                    "00000000-0000-4000-8000-0000000000a2".to_owned(),
+                ];
+            } else {
+                facts.album_artist = vec!["Harbour Strings".to_owned()];
+                facts.album_artists = vec!["Harbour Strings".to_owned(), "Stray".to_owned()];
+                facts.album_artist_sort = Some("Strings, Harbour".to_owned());
+                facts.album_artist_mbids = vec!["00000000-0000-4000-8000-0000000000a2".to_owned()];
+            }
+        }
+    }
+}
+
+#[test]
+fn join_copies_every_field_of_the_first_discs_credit() {
+    let mut library = library();
+    joint(&mut library, 1..=3, true);
+    joint(&mut library, 4..=5, false);
+    let proposals = albums(propose(
+        &library,
+        &discs(),
+        &replies(),
+        &ids(),
+        &crate::Policy::current(),
+    ));
+    let bonus = &proposals[1].candidates[0];
+    let credit: Vec<(&str, &str)> = values_of(bonus, 4)
+        .into_iter()
+        .filter(|(field, _)| crate::values::ALBUM_CREDIT.contains(field))
+        .collect();
+    assert_eq!(
+        credit,
+        [
+            ("album_artist", "Orla Finch; Harbour Strings"),
+            ("album_artist_sort", "Finch, Orla; Harbour Strings"),
+            ("album_artists", "Orla Finch"),
+            ("album_artists", "Harbour Strings"),
+            ("mb_album_artist", "00000000-0000-4000-8000-0000000000a1"),
+            ("mb_album_artist", "00000000-0000-4000-8000-0000000000a2"),
+        ]
+    );
+    crate::values::apply(&mut library, &bonus.values);
+    let (first, joined) = (&library.items[0].facts, &library.items[3].facts);
+    assert_eq!(credit_of(joined), credit_of(first));
+}
+
+#[test]
+fn join_takes_the_first_seen_credit_on_a_tie_and_leaves_the_first_disc_as_it_is() {
+    let mut library = library();
+    // The first disc's three files differ only in sort name, each once.
+    for (item, sort) in library.items.iter_mut().zip(["Arcade, Moss", "B", "Z"]) {
+        item.facts.album_artist_sort = Some(sort.to_owned());
+    }
+    let proposals = albums(propose(
+        &library,
+        &discs(),
+        &replies(),
+        &ids(),
+        &crate::Policy::current(),
+    ));
+    let (main, bonus) = (&proposals[0].candidates[0], &proposals[1].candidates[0]);
+    let sort: Vec<&str> = values_of(bonus, 4)
+        .into_iter()
+        .filter(|(field, _)| *field == "album_artist_sort")
+        .map(|(_, value)| value)
+        .collect();
+    assert_eq!(sort, ["Arcade, Moss"]);
+    // The first disc's own files keep their own credits.
+    for item in 1..=3 {
+        let fields: Vec<&str> = values_of(main, item).into_iter().map(|(f, _)| f).collect();
+        assert!(
+            !fields
+                .iter()
+                .any(|field| *field == "album" || field.starts_with("album_artist")),
+            "{item}: {fields:?}"
+        );
+    }
+}
+
+#[test]
+fn join_takes_the_most_usual_credit_whatever_its_sort_names() {
+    let mut library = library();
+    let first = [("A", "sort 1"), ("B", "sort 2"), ("B", "sort 3")];
+    for (item, (artist, sort)) in library.items.iter_mut().zip(first) {
+        item.facts.album_artist = vec![format!("{artist} & W")];
+        item.facts.album_artists = vec![artist.to_owned(), "W".to_owned()];
+        item.facts.album_artist_sort = Some(sort.to_owned());
+    }
+    let proposals = albums(propose(
+        &library,
+        &discs(),
+        &replies(),
+        &ids(),
+        &crate::Policy::current(),
+    ));
+    let credit: Vec<(&str, &str)> = values_of(&proposals[1].candidates[0], 4)
+        .into_iter()
+        .filter(|(field, _)| field.starts_with("album_artist"))
+        .collect();
+    assert_eq!(
+        credit,
+        [
+            ("album_artist", "B & W"),
+            ("album_artist_sort", "sort 2"),
+            ("album_artists", "B"),
+            ("album_artists", "W"),
+        ]
+    );
+}
+
+#[test]
+fn value_for_one_credit_field_clears_the_others() {
+    let mut library = library();
+    joint(&mut library, 4..=4, true);
+    let given = |field, ordinal, value: &str| Value {
+        item: ik(4),
+        field,
+        ordinal,
+        value: Some(value.to_owned()),
+        origin: Origin::Library,
+    };
+    // As an answer gives a credit with no listed names or sort name.
+    let values = [
+        given("album_artist", 0, "Moss Arcade"),
+        given("mb_album_artist", 0, "00000000-0000-4000-8000-0000000000a3"),
+    ];
+    crate::values::apply(&mut library, &values);
+    let item = &library.items[3];
+    assert_eq!(item.facts.album_artist, ["Moss Arcade"]);
+    assert_eq!(
+        item.facts.album_artist_mbids,
+        ["00000000-0000-4000-8000-0000000000a3"]
+    );
+    assert!(item.facts.album_artists.is_empty());
+    assert_eq!(item.facts.album_artist_sort, None);
+    for field in crate::values::ALBUM_CREDIT {
+        assert!(item.held.contains(&field), "{field} is held");
+    }
+}
+
 #[test]
 fn proposals_of_different_first_albums_are_not_one_group() {
     let mut replies = replies();

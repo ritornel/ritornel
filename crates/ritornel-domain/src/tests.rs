@@ -829,14 +829,14 @@ fn an_album_shown_as_unknown_artists_is_formed_and_grouped_as_before() {
     world.assert_settled();
 
     // A record whose files name their artists only in a list of them
-    // names artists.
+    // names those artists: the list is the credit.
     let mut world = World::default();
     let listed = world.add(nameless("Listed/1.flac", 1, 1).with(|facts| {
         facts.artists = vec!["Ada Wren".to_owned(), "Ninefold".to_owned()];
     }));
     world.settle();
     let resolution = world.settle();
-    assert_eq!(credit_of(&resolution, &world, listed), "Various Artists");
+    assert_eq!(credit_of(&resolution, &world, listed), "Ada Wren, Ninefold");
 }
 
 #[test]
@@ -1461,7 +1461,8 @@ fn an_album_credit_made_of_its_tracks_artists_is_not_read_as_a_sort_name() {
             }),
     );
     // An album of two artists, tagged as two values and no album artist:
-    // its credit is written "Vane, Iris" and names neither of them.
+    // its credit is written "Vane, Iris", and is its tracks' two artists,
+    // never the one whose sort name it reads as.
     for (at, path) in ["B/1.flac", "B/2.flac"].into_iter().enumerate() {
         world.add(
             file(path, at as i64 + 2)
@@ -1474,7 +1475,16 @@ fn an_album_credit_made_of_its_tracks_artists_is_not_read_as_a_sort_name() {
     }
     let resolution = world.settle();
     let names: Vec<&str> = resolution.artists.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(names, ["Iris Vane", "Iris", "Vane", "Vane, Iris"]);
+    assert_eq!(names, ["Iris Vane", "Iris", "Vane"]);
+    let album = &resolution.credits[resolution.releases[0].credit.unwrap()];
+    assert_eq!(album.text, "Vane, Iris");
+    assert_eq!(
+        album.names,
+        [
+            (2, "Vane".to_owned(), ", ".to_owned()),
+            (1, "Iris".to_owned(), String::new())
+        ]
+    );
     world.assert_settled();
 }
 
@@ -2353,17 +2363,20 @@ fn preferred_release_breaks_ties_on_group_split_without_overriding_majority() {
 fn a_tied_mbid_vote_does_not_create_a_new_artist_on_repeated_resolution() {
     let mut world = World::default();
     // Two files of the same song on one album, tagged with different artist
-    // MBIDs ("art-z" first-seen, "art-a" lexicographically smaller).
+    // MBIDs ("art-z" first-seen, "art-a" lexicographically smaller), and
+    // the album artist by name alone, which the tie between them decides.
     world.add(
         file("A/1.flac", 1)
             .song("Paper Kites", "Moss Arcade", 200)
             .on("Tin Weather", Some(1), 1)
+            .by("Moss Arcade")
             .with(|facts| facts.artist_mbids = vec!["art-z".to_owned()]),
     );
     world.add(
         file("A/1.mp3", 2)
             .song("Paper Kites", "Moss Arcade", 200)
             .on("Tin Weather", Some(1), 1)
+            .by("Moss Arcade")
             .with(|facts| facts.artist_mbids = vec!["art-a".to_owned()]),
     );
     let first = world.settle();
@@ -4817,4 +4830,425 @@ fn live_replaced_founders_preserve_release_and_group_after_derived_wipe() {
         .unwrap();
     assert_eq!(grp_out.first_date.as_deref(), Some("1997"));
     world.assert_settled();
+}
+
+/// A release's credit: its text, and each artist's ID (or name, with none),
+/// name as credited and join phrase.
+fn release_credit(resolution: &Resolution, at: usize) -> (&str, Vec<(String, &str, &str)>) {
+    let credit = &resolution.credits[resolution.releases[at].credit.unwrap()];
+    let names = credit
+        .names
+        .iter()
+        .map(|(artist, name, join)| {
+            let artist = &resolution.artists[*artist];
+            let key = artist.mbid.clone().unwrap_or_else(|| artist.name.clone());
+            (key, name.as_str(), join.as_str())
+        })
+        .collect();
+    (credit.text.as_str(), names)
+}
+
+/// An album of two tracks in `folder` with this album credit: the
+/// `ALBUMARTIST` as written, the `ALBUMARTISTS` list and their IDs.
+fn credited(world: &mut World, folder: &str, written: &str, listed: &[&str], ids: &[&str]) {
+    for n in 1..=2 {
+        let path: &'static str = Box::leak(format!("{folder}/{n}.flac").into_boxed_str());
+        world.add(
+            file(path, world.next + 100)
+                .song(&format!("{folder} {n}"), listed[0], 200)
+                .on(folder, None, n)
+                .by(written)
+                .with(|facts| {
+                    facts.album_artists = listed.iter().map(|&name| name.to_owned()).collect();
+                    facts.album_artist_mbids = ids.iter().map(|&id| id.to_owned()).collect();
+                }),
+        );
+    }
+}
+
+/// Whether some artist is named `name`.
+fn has_artist(resolution: &Resolution, name: &str) -> bool {
+    resolution.artists.iter().any(|artist| artist.name == name)
+}
+
+mod joint_credits {
+    use super::*;
+
+    #[test]
+    fn conductor_and_orchestra_are_two_artists_by_id() {
+        let mut world = World::default();
+        let ids = ["art-orla", "art-harbour"];
+        let written = "Orla Finch; Harbour Strings";
+        credited(
+            &mut world,
+            "Nocturnes",
+            written,
+            &["Orla Finch", "Harbour Strings"],
+            &ids,
+        );
+        let resolution = world.settle();
+        let names = vec![
+            ("art-orla".to_owned(), "Orla Finch", "; "),
+            ("art-harbour".to_owned(), "Harbour Strings", ""),
+        ];
+        assert_eq!(release_credit(&resolution, 0), (written, names));
+        assert!(!has_artist(&resolution, written));
+        world.assert_settled();
+    }
+
+    #[test]
+    fn split_release_names_both_bands_with_its_join() {
+        let mut world = World::default();
+        let written = "Band Alpha / Band Beta";
+        credited(
+            &mut world,
+            "Split",
+            written,
+            &["Band Alpha", "Band Beta"],
+            &["art-a", "art-b"],
+        );
+        let resolution = world.settle();
+        let names = vec![
+            ("art-a".to_owned(), "Band Alpha", " / "),
+            ("art-b".to_owned(), "Band Beta", ""),
+        ];
+        assert_eq!(release_credit(&resolution, 0), (written, names));
+        assert_eq!(resolution.artists.len(), 2);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn duo_is_one_artist_and_two_individuals_are_two() {
+        let mut world = World::default();
+        credited(
+            &mut world,
+            "Duo",
+            "Ada & Wren",
+            &["Ada & Wren"],
+            &["art-duo"],
+        );
+        let both = ["Ada Wren", "Ninefold"];
+        credited(
+            &mut world,
+            "Both",
+            "Ada Wren & Ninefold",
+            &both,
+            &["art-ada", "art-nine"],
+        );
+        let resolution = world.settle();
+        let shown = |title: &str| {
+            let at = resolution
+                .releases
+                .iter()
+                .position(|release| release.title.as_deref() == Some(title))
+                .unwrap();
+            release_credit(&resolution, at).1
+        };
+        assert_eq!(shown("Duo"), [("art-duo".to_owned(), "Ada & Wren", "")]);
+        assert_eq!(
+            shown("Both"),
+            [
+                ("art-ada".to_owned(), "Ada Wren", " & "),
+                ("art-nine".to_owned(), "Ninefold", "")
+            ]
+        );
+        assert!(!has_artist(&resolution, "Ada Wren & Ninefold"));
+        world.assert_settled();
+    }
+
+    #[test]
+    fn album_without_album_artist_keeps_its_tracks_shared_featured_credit() {
+        let mut world = World::default();
+        let written = "Artist One feat. Artist Two";
+        for n in 1..=3 {
+            let path: &'static str = Box::leak(format!("Guest/{n}.flac").into_boxed_str());
+            world.add(
+                file(path, n)
+                    .song(&format!("Guest {n}"), written, 200)
+                    .on("Guest", None, n)
+                    .with(|facts| {
+                        // The third is tagged with the same credit, without
+                        // its list and IDs: it is written alike, and the
+                        // album takes the most usual of the two.
+                        if n < 3 {
+                            facts.artists = vec!["Artist One".to_owned(), "Artist Two".to_owned()];
+                            facts.artist_mbids = vec!["art-one".to_owned(), "art-two".to_owned()];
+                        }
+                    }),
+            );
+        }
+        let resolution = world.settle();
+        let names = vec![
+            ("art-one".to_owned(), "Artist One", " feat. "),
+            ("art-two".to_owned(), "Artist Two", ""),
+        ];
+        assert_eq!(release_credit(&resolution, 0), (written, names));
+        let album = resolution.releases[0].credit;
+        let track = resolution.appearances[0].credit;
+        assert_eq!(album, track, "the album's credit is its tracks'");
+        world.assert_settled();
+    }
+
+    #[test]
+    fn album_without_album_artist_keeps_a_multi_valued_track_artist() {
+        let mut world = World::default();
+        for n in 1..=2 {
+            let path: &'static str = Box::leak(format!("Pair/{n}.flac").into_boxed_str());
+            world.add(
+                file(path, n)
+                    .song(&format!("Pair {n}"), "x", 200)
+                    .on("Pair", None, n)
+                    .with(|facts| {
+                        facts.artist = vec!["Collab X".to_owned(), "Collab Y".to_owned()]
+                    }),
+            );
+        }
+        let resolution = world.settle();
+        let names = vec![
+            ("Collab X".to_owned(), "Collab X", ", "),
+            ("Collab Y".to_owned(), "Collab Y", ""),
+        ];
+        assert_eq!(
+            release_credit(&resolution, 0),
+            ("Collab X, Collab Y", names)
+        );
+        assert!(!has_artist(&resolution, "Collab X, Collab Y"));
+        assert!(!has_artist(&resolution, "Collab X; Collab Y"));
+        world.assert_settled();
+    }
+
+    #[test]
+    fn slash_joined_list_splits_when_its_pieces_make_the_credit() {
+        let mut world = World::default();
+        let written = "Band Alpha & Band Beta";
+        credited(
+            &mut world,
+            "Joined",
+            written,
+            &["Band Alpha/Band Beta"],
+            &["art-a", "art-b"],
+        );
+        let resolution = world.settle();
+        let names = vec![
+            ("art-a".to_owned(), "Band Alpha", " & "),
+            ("art-b".to_owned(), "Band Beta", ""),
+        ];
+        assert_eq!(release_credit(&resolution, 0), (written, names));
+        world.assert_settled();
+    }
+
+    #[test]
+    fn two_artists_of_one_name_are_two_by_id() {
+        let mut world = World::default();
+        let written = "Echo meets Echo";
+        credited(
+            &mut world,
+            "Echoes",
+            written,
+            &["Echo", "Echo"],
+            &["art-1", "art-2"],
+        );
+        let resolution = world.settle();
+        let names = vec![
+            ("art-1".to_owned(), "Echo", " meets "),
+            ("art-2".to_owned(), "Echo", ""),
+        ];
+        assert_eq!(release_credit(&resolution, 0), (written, names));
+        assert!(!has_artist(&resolution, written));
+        world.assert_settled();
+    }
+
+    #[test]
+    fn album_artists_list_without_album_artist_is_the_credit() {
+        let mut world = World::default();
+        credited(
+            &mut world,
+            "Pair",
+            "x",
+            &["Ada Wren", "Ninefold"],
+            &["art-ada", "art-nine"],
+        );
+        for item in &mut world.library.items {
+            item.facts.album_artist.clear();
+        }
+        let resolution = world.settle();
+        let names = vec![
+            ("art-ada".to_owned(), "Ada Wren", ", "),
+            ("art-nine".to_owned(), "Ninefold", ""),
+        ];
+        assert_eq!(
+            release_credit(&resolution, 0),
+            ("Ada Wren, Ninefold", names)
+        );
+        world.assert_settled();
+    }
+
+    #[test]
+    fn list_of_several_names_without_ids_names_each() {
+        let mut world = World::default();
+        credited(&mut world, "Duet", "Ada & Wren", &["Ada", "Wren"], &[]);
+        // A list whose names do not make up the credit as written still
+        // names each, joined by commas.
+        credited(
+            &mut world,
+            "Loose",
+            "Ada with Wrenna",
+            &["Ada", "Wren"],
+            &[],
+        );
+        // One value of an ID3v2.3 list with no IDs is never split.
+        credited(&mut world, "Whole", "Ada & Wren", &["Ada/Wren"], &[]);
+        let resolution = world.settle();
+        let shown = |title: &str| {
+            let at = resolution
+                .releases
+                .iter()
+                .position(|release| release.title.as_deref() == Some(title))
+                .unwrap();
+            release_credit(&resolution, at)
+        };
+        let both = |join| {
+            vec![
+                ("Ada".to_owned(), "Ada", join),
+                ("Wren".to_owned(), "Wren", ""),
+            ]
+        };
+        assert_eq!(shown("Duet"), ("Ada & Wren", both(" & ")));
+        assert_eq!(shown("Loose"), ("Ada with Wrenna", both(", ")));
+        let whole = vec![("Ada & Wren".to_owned(), "Ada & Wren", "")];
+        assert_eq!(shown("Whole"), ("Ada & Wren", whole));
+        world.assert_settled();
+    }
+
+    #[test]
+    fn last_name_inside_a_join_phrase_still_splits() {
+        for (written, list, names) in [
+            ("Ada with it", "Ada/it", ["Ada", "it"]),
+            ("Orla Finch feat. t", "Orla Finch/t", ["Orla Finch", "t"]),
+        ] {
+            let mut world = World::default();
+            credited(&mut world, "Joined", written, &[list], &["art-a", "art-b"]);
+            let resolution = world.settle();
+            let (text, credited) = release_credit(&resolution, 0);
+            assert_eq!(text, written);
+            let got: Vec<(&str, &str)> = credited.iter().map(|(_, n, j)| (*n, *j)).collect();
+            let join = written
+                .strip_prefix(names[0])
+                .unwrap()
+                .strip_suffix(names[1])
+                .unwrap();
+            assert_eq!(got, [(names[0], join), (names[1], "")], "{written}");
+        }
+    }
+
+    #[test]
+    fn interior_name_is_found_where_it_splits_no_word() {
+        let mut world = World::default();
+        let written = "Ada with it & Bob";
+        let ids = ["art-ada", "art-it", "art-bob"];
+        credited(&mut world, "Three", written, &["Ada", "it", "Bob"], &ids);
+        let resolution = world.settle();
+        let joins: Vec<&str> = release_credit(&resolution, 0)
+            .1
+            .iter()
+            .map(|n| n.2)
+            .collect();
+        assert_eq!(joins, [" with ", " & ", ""]);
+        world.assert_settled();
+    }
+
+    #[test]
+    fn slash_joined_list_whose_name_is_inside_a_word_stays_whole() {
+        let mut world = World::default();
+        let ids = ["art-ada", "art-it", "art-bob"];
+        credited(&mut world, "Three", "Ada with Bob", &["Ada/it/Bob"], &ids);
+        let resolution = world.settle();
+        let names = vec![("Ada with Bob".to_owned(), "Ada with Bob", "")];
+        assert_eq!(release_credit(&resolution, 0), ("Ada with Bob", names));
+        world.assert_settled();
+    }
+
+    #[test]
+    fn cjk_join_phrase_may_touch_a_name() {
+        let mut world = World::default();
+        let ids = ["art-1", "art-2", "art-3"];
+        credited(&mut world, "Trio", "春と夏と秋", &["春/夏/秋"], &ids);
+        let resolution = world.settle();
+        let joins: Vec<&str> = release_credit(&resolution, 0)
+            .1
+            .iter()
+            .map(|n| n.2)
+            .collect();
+        assert_eq!(joins, ["と", "と", ""]);
+    }
+
+    /// Two tracks of one album with no album artist, each with this track
+    /// credit as written, list and IDs.
+    fn two_tracks(credits: [(&str, &[&str], &[&str]); 2]) -> Resolution {
+        let mut world = World::default();
+        for (n, (written, listed, ids)) in (1..).zip(credits) {
+            let path: &'static str = Box::leak(format!("Shared/{n}.flac").into_boxed_str());
+            world.add(
+                file(path, n)
+                    .song(&format!("Song {n}"), written, 200)
+                    .on("Shared", None, n)
+                    .with(|facts| {
+                        facts.artists = listed.iter().map(|&name| name.to_owned()).collect();
+                        facts.artist_mbids = ids.iter().map(|&id| id.to_owned()).collect();
+                    }),
+            );
+        }
+        let resolution = world.settle();
+        world.assert_settled();
+        resolution
+    }
+
+    #[test]
+    fn tracks_naming_different_ids_share_no_album_credit() {
+        let resolution = two_tracks([("Echo", &[], &["art-1"]), ("Echo", &[], &["art-2"])]);
+        assert_eq!(release_credit(&resolution, 0).0, "Various Artists");
+    }
+
+    #[test]
+    fn track_with_ids_names_the_album_over_one_without() {
+        let pair: &[&str] = &["Ada", "Wren"];
+        let resolution = two_tracks([
+            ("Ada & Wren", &[], &[]),
+            ("Ada & Wren", pair, &["art-ada", "art-wren"]),
+        ]);
+        let names = vec![
+            ("art-ada".to_owned(), "Ada", " & "),
+            ("art-wren".to_owned(), "Wren", ""),
+        ];
+        assert_eq!(release_credit(&resolution, 0), ("Ada & Wren", names));
+    }
+
+    #[test]
+    fn slash_in_a_name_stays_whole() {
+        // One ID: a band with a slash in its name.
+        let mut world = World::default();
+        credited(&mut world, "One", "Hi/Lo", &["Hi/Lo"], &["art-hilo"]);
+        let resolution = world.settle();
+        let names = vec![("art-hilo".to_owned(), "Hi/Lo", "")];
+        assert_eq!(release_credit(&resolution, 0), ("Hi/Lo", names));
+
+        // Two IDs, but three pieces, or two that do not make up the credit:
+        // nothing is split, and with no name for each ID the credit is one
+        // artist, as written.
+        for listed in ["Hi/Lo/Ada Wren", "Hi/Lo"] {
+            let mut world = World::default();
+            let written = "Hi/Lo & Ada Wren";
+            credited(
+                &mut world,
+                "Two",
+                written,
+                &[listed],
+                &["art-hilo", "art-ada"],
+            );
+            let resolution = world.settle();
+            let names = vec![(written.to_owned(), written, "")];
+            assert_eq!(release_credit(&resolution, 0), (written, names), "{listed}");
+            assert!(!has_artist(&resolution, "Hi") && !has_artist(&resolution, "Lo"));
+        }
+    }
 }

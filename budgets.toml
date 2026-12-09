@@ -45,8 +45,12 @@
 # rather than fail the hub's start.
 # 2026-12-08: 139 lines for `OpenValue` at the four outermost answer positions, with the clients
 # that show and keep what a newer server writes there.
-cutover_max_shipped_loc = 182025
-max_shipped_loc = 182025
+# 2026-12-09: 166 lines for joint album credits: `ALBUMARTISTS` read and named by ID, credit
+# lists and their IDs kept in place, join phrases read where they split no word, ID3v2.3
+# slash-joined lists split under a guard, tracks naming different IDs sharing no album credit,
+# and an album credit voted on by who it names, then taken, cleared and previewed as one group.
+cutover_max_shipped_loc = 182191
+max_shipped_loc = 182191
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.

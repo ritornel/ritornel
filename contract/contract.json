@@ -5430,7 +5430,7 @@
           "description": "One tag value a yes would put on one file.",
           "properties": {
             "field": {
-              "description": "The field, named as tags are read: `album`, `album_artist`, `mb_album_artist`, `disc_number`, `track_number`, `mb_release_group`, `mb_release`, `primary_type` or `original_date`.",
+              "description": "The field, named as tags are read: `album`, `album_artist`, `album_artists`, `album_artist_sort`, `mb_album_artist`, `disc_number`, `track_number`, `mb_release_group`, `mb_release`, `primary_type` or `original_date`.",
               "type": "string"
             },
             "now": {
