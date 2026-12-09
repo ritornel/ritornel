@@ -6750,7 +6750,8 @@ export type LinkRenewed = {
 
 /**
  * What a satellite sends to `POST /v1/link` to join: the invite's secret
- * and who it is.
+ * and who it is. A field it does not know is refused, after a hub has told
+ * a satellite outside its contract range so.
  */
 export type LinkRequest = {
   /**

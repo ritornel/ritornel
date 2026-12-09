@@ -15727,6 +15727,7 @@
           "description": "When a hub keeps its machine from sleeping for its linked servers: a preference of the server's own, set with `server.setSettings` and kept with it. The display may sleep in every mode.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "While a linked server plays, or has made a call within the last `minutes`: at most [`Awake::MAX_MINUTES`], and none for while one plays only.",
               "properties": {
                 "minutes": {
@@ -15747,6 +15748,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "For as long as the server runs.",
               "properties": {
                 "type": {
@@ -15760,6 +15762,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Never: the machine sleeps as its own settings say.",
               "properties": {
                 "type": {
@@ -16137,6 +16140,7 @@
           "description": "What is done with a lossless master. Lossy masters are always sent as they are and never encoded again.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "Lossless audio (FLAC; other lossless masters are encoded to FLAC).",
               "properties": {
                 "hiRes": {
@@ -16155,6 +16159,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Encoded to a lossy format at these settings.",
               "properties": {
                 "target": {
@@ -16233,6 +16238,7 @@
           "description": "Lossy output codec and its encoder options for a synced device.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "MP3, via LAME.",
               "properties": {
                 "mode": {
@@ -16251,6 +16257,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "Opus, via opusenc.",
               "properties": {
                 "bitrateKbps": {
@@ -17660,7 +17667,8 @@
           "type": "object"
         },
         "LinkRequest": {
-          "description": "What a satellite sends to `POST /v1/link` to join: the invite's secret and who it is.",
+          "additionalProperties": false,
+          "description": "What a satellite sends to `POST /v1/link` to join: the invite's secret and who it is. A field it does not know is refused, after a hub has told a satellite outside its contract range so.",
           "properties": {
             "contractVersion": {
               "description": "The [contract version](crate::CONTRACT_VERSION) the satellite speaks.",
@@ -18005,6 +18013,7 @@
           "description": "What `library.editMetadata` edits.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "An artist.",
               "properties": {
                 "artistId": {
@@ -18025,6 +18034,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "A recording.",
               "properties": {
                 "recordingId": {
@@ -18045,6 +18055,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "A track on a release.",
               "properties": {
                 "trackId": {
@@ -18065,6 +18076,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "A release.",
               "properties": {
                 "releaseId": {
@@ -18085,6 +18097,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "A release group.",
               "properties": {
                 "releaseGroupId": {
@@ -18110,6 +18123,7 @@
           "description": "LAME quality preset or constant bitrate.",
           "oneOf": [
             {
+              "additionalProperties": false,
               "description": "LAME's `-V0` preset.",
               "properties": {
                 "type": {
@@ -18123,6 +18137,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "LAME's `-V2` preset.",
               "properties": {
                 "type": {
@@ -18136,6 +18151,7 @@
               "type": "object"
             },
             {
+              "additionalProperties": false,
               "description": "A constant bitrate.",
               "properties": {
                 "bitrateKbps": {
@@ -18798,6 +18814,7 @@
           ]
         },
         "PlayCursor": {
+          "additionalProperties": false,
           "description": "Where a page of `history.recent` ended: its last play's instant and ID. The next page is asked for with it, and begins with the play after that one, even one of the same instant.",
           "properties": {
             "playId": {
@@ -21248,6 +21265,7 @@
           "type": "object"
         },
         "TimeZonePeriod": {
+          "additionalProperties": false,
           "description": "One stretch of time the listener spent in one zone.",
           "properties": {
             "fromDate": {

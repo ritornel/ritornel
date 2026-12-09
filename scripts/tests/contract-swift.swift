@@ -14,11 +14,16 @@ struct ContractChecks {
         func json<T: Encodable>(_ value: T) throws -> JSONValue {
             try decoder.decode(JSONValue.self, from: encoder.encode(value))
         }
-        let hex = String(repeating: "AB", count: 16)
+        // An ID is read as Rust reads it: lowercase hex alone, kept as sent.
+        let hex = String(repeating: "ab", count: 16)
         let id = RitornelID<PlayKind>(rawValue: "play_" + hex)
-        precondition(id?.description == "play_" + hex.lowercased())
-        for bad in ["player_" + hex, "play__" + hex, "play_" + hex + "0", "play_" + hex.dropFirst() + "z"] {
+        precondition(id?.description == "play_" + hex)
+        let decoded = try read(RitornelID<PlayKind>.self, #""play_\#(hex)""#)
+        precondition(decoded == id)
+        let upper = hex.uppercased()
+        for bad in ["play_" + upper, "play_A" + hex.dropFirst(), "player_" + hex, "play__" + hex, "play_" + hex + "0", "play_" + hex.dropFirst() + "z"] {
             precondition(RitornelID<PlayKind>(rawValue: bad) == nil)
+            precondition((try? read(RitornelID<PlayKind>.self, "\"" + bad + "\"")) == nil)
         }
 
         let raw = "0123456789abcdef8123456789abcdef"

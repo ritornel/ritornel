@@ -13,6 +13,8 @@
 //!   of params that are an enum does, but for an event a satellite relays,
 //!   which stays tolerant as every event does, and `server.hello`'s, read
 //!   before either side knows the other's contract version;
+//! - so does every object a client sends, however deep, but for those
+//!   [`TOLERANT_TO_SERVER`] names;
 //! - every enum and tagged union is closed but for one annotated
 //!   `x-ritornel-enum-class: "open"`, and its Rust reader agrees: a closed
 //!   one refuses a value it does not know, and an open one reads it.
@@ -119,6 +121,27 @@ const LOOSE_PARAMS: &[Exception] = &[];
 /// hello is read before either side knows the other's contract version, so
 /// a peer outside the range hears `unsupported` whatever new field it sends.
 const HELLO: (&str, &str) = ("server.hello", "HelloParams");
+
+/// The definitions in `toServer` that take fields they do not know, each
+/// read where either side may be of a newer contract: a hello and what it
+/// carries, and the events a satellite relays with what they carry. Each
+/// of [`RELAYED_TOPICS`] is held tolerant too, as `LinkPlayerEvent.<topic>`.
+const TOLERANT_TO_SERVER: &[&str] = &[
+    // `server.hello`, read before either side knows the other's version,
+    // and the player summary `link.ping` carries as a hello does.
+    "HelloParams",
+    "OutputInfo",
+    "OutputProblem",
+    "PlayerSummary",
+    "PresenceHello",
+    // `link.event`, a satellite's player's events, tolerant as every event.
+    "CopyInUse",
+    "PlaybackEvent",
+    "PlaybackState",
+    "ProgressEvent",
+    "QueueEvent",
+    "TrackSummary",
+];
 
 /// The enums of events, which alone are tagged by their `topic`: as the
 /// server sends them, and as a satellite relays its player's.
@@ -721,6 +744,48 @@ fn strict_params(document: &Value) -> Found {
     found
 }
 
+/// The definitions in `toServer` with an object anywhere within them, as
+/// a variant, a member or an item, that takes fields it does not name. A
+/// map, whose `additionalProperties` is a schema, names what it takes. An
+/// enum of events is read a variant at a time, as `Type.topic`.
+fn loose_in_to_server(document: &Value) -> BTreeSet<String> {
+    fn open_object(schema: &Value) -> bool {
+        let object = match &schema["type"] {
+            Value::String(kind) => kind == "object",
+            Value::Array(kinds) => kinds.contains(&json!("object")),
+            _ => schema.get("properties").is_some(),
+        };
+        object
+            && schema
+                .get("additionalProperties")
+                .is_none_or(|more| more == true)
+    }
+    fn loose(schema: &Value) -> bool {
+        let mut found = false;
+        each_schema(schema, &mut |schema| found |= open_object(schema));
+        found
+    }
+    fn topic_of(event: &Value) -> Option<&str> {
+        event["properties"].as_object().and_then(topic)
+    }
+    let mut found = BTreeSet::new();
+    let definitions = document["$defs"][TO_SERVER]["$defs"].as_object();
+    for (name, definition) in definitions.into_iter().flatten() {
+        let variants = definition["oneOf"].as_array();
+        let events = variants.filter(|variants| variants.iter().all(|v| topic_of(v).is_some()));
+        let Some(events) = events else {
+            if loose(definition) {
+                found.insert(name.clone());
+            }
+            continue;
+        };
+        for event in events.iter().filter(|event| loose(event)) {
+            found.insert(format!("{name}.{}", topic_of(event).unwrap()));
+        }
+    }
+    found
+}
+
 /// Each required field of `side` that may be `null`, as `Type.field`.
 fn required_and_null(document: &Value, side: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
@@ -929,6 +994,69 @@ fn every_calls_params_refuse_unknown_fields() {
     let methods = document["methods"].as_object().unwrap();
     assert_eq!(methods.len(), crate::methods::METHODS.len());
     strict_params(&document).holds("params that take unknown fields", LOOSE_PARAMS);
+}
+
+#[test]
+fn every_object_a_client_sends_refuses_unknown_fields() {
+    let relayed = RELAYED_TOPICS
+        .iter()
+        .map(|topic| format!("LinkPlayerEvent.{topic}"));
+    let tolerant = TOLERANT_TO_SERVER.iter().map(ToString::to_string);
+    let tolerant = tolerant.chain(relayed).collect();
+    assert_eq!(loose_in_to_server(&document(false)), tolerant);
+}
+
+#[test]
+fn loose_in_to_server_rule_finds_objects_however_deep() {
+    let closed = json!({ "type": "object", "additionalProperties": false });
+    let defs = json!({
+        "Closed": closed,
+        "Map": { "type": "object", "additionalProperties": { "type": "string" } },
+        "Open": { "type": "object", "additionalProperties": true },
+        "Variant": { "oneOf": [closed, { "properties": {} }] },
+        "Member": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "inner": { "type": "object" } },
+        },
+        "Item": { "type": "array", "items": { "type": "object" } },
+        "Constant": { "const": { "type": "object" } },
+        "Nullable": { "type": ["object", "null"] },
+        // Fields named as keywords are fields all the same.
+        "Defaulted": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "default": { "type": "object" } },
+        },
+        "Named": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "properties": { "type": "string" } },
+        },
+        // An enum of events, read a variant at a time.
+        "Relayed": { "oneOf": [
+            { "properties": { "topic": { "const": "playback" } } },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "topic": { "const": "began" } },
+            },
+        ] },
+    });
+    let document = json!({ "$defs": { TO_SERVER: { "$defs": defs } } });
+    let found = [
+        "Defaulted",
+        "Item",
+        "Member",
+        "Nullable",
+        "Open",
+        "Relayed.playback",
+        "Variant",
+    ];
+    assert_eq!(
+        loose_in_to_server(&document),
+        found.map(String::from).into()
+    );
 }
 
 #[test]

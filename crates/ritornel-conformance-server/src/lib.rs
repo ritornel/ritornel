@@ -573,6 +573,22 @@ async fn handle_descriptor(State(core): State<Arc<PeerCore>>, request: Request) 
     json_response(&body)
 }
 
+/// What a satellite whose range `own` does not share is told: which side
+/// to update.
+fn incompatible(own: ContractRange, peer_range: ContractRange) -> Response {
+    let advice = if own.version < peer_range.min {
+        "update the hub, which is the older"
+    } else {
+        "update this server, which is the older"
+    };
+    let why = format!(
+        "this server and its hub speak incompatible versions of the contract \
+         (the hub {} [min {}], this server {} [min {}]): {advice}\n",
+        own.version, own.min, peer_range.version, peer_range.min
+    );
+    (StatusCode::CONFLICT, why).into_response()
+}
+
 async fn handle_link(
     State(core): State<Arc<PeerCore>>,
     Extension(meta): Extension<ConnMeta>,
@@ -602,7 +618,16 @@ async fn handle_link(
         )
             .into_response();
     }
+    let own = core.config.contract_range;
     let Ok(asked) = serde_json::from_slice::<LinkRequest>(&body) else {
+        // As a hub does: a satellite of another contract version may send
+        // what this one cannot read, and is told which side to update first.
+        let raw = serde_json::from_slice::<Value>(&body).ok();
+        if let Some(peer_range) = raw.as_ref().and_then(ContractRange::advertised)
+            && !own.overlaps(peer_range)
+        {
+            return incompatible(own, peer_range);
+        }
         return (StatusCode::BAD_REQUEST, "that is not a request to link\n").into_response();
     };
     let peer_range = ContractRange::new(asked.contract_version, asked.min_contract_version);
@@ -613,19 +638,8 @@ async fn handle_link(
         )
             .into_response();
     }
-    let own = core.config.contract_range;
     if !own.overlaps(peer_range) {
-        let advice = if own.version < peer_range.min {
-            "update the hub, which is the older"
-        } else {
-            "update this server, which is the older"
-        };
-        let why = format!(
-            "this server and its hub speak incompatible versions of the contract \
-             (the hub {} [min {}], this server {} [min {}]): {advice}\n",
-            own.version, own.min, peer_range.version, peer_range.min
-        );
-        return (StatusCode::CONFLICT, why).into_response();
+        return incompatible(own, peer_range);
     }
     let secret = hex::decode(asked.secret.expose()).unwrap_or_default();
     let proved = hex::decode_array::<32>(&asked.public_key)

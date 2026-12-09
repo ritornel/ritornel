@@ -385,6 +385,7 @@ pub struct SetTimeZonesParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
     /// Every period, in place of what there was.
+    #[serde(deserialize_with = "strict_periods")]
     pub periods: Vec<TimeZonePeriod>,
     /// The revision of the periods these were decided on, as `history.timeZones`
     /// gave it. If they have changed since, nothing is written and the call
@@ -393,6 +394,19 @@ pub struct SetTimeZonesParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub expected_revision: Option<u64>,
+}
+
+/// `history.setTimeZones` reads its periods strictly; those of
+/// `history.timeZones` are read as [`TimeZonePeriod`] reads itself.
+fn strict_periods<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<TimeZonePeriod>, D::Error> {
+    crate::list::strict_with(d, |val| {
+        let periods = val
+            .as_array()
+            .ok_or_else(|| serde::de::Error::custom("expected an array"))?;
+        periods.iter().try_for_each(|period| {
+            crate::list::check_fields(period, &["zoneName", "fromDate", "untilDate"])
+        })
+    })
 }
 
 /// The result of `history.setTimeZones`.
