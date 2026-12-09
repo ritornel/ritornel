@@ -124,7 +124,7 @@ fn with_new_players(
     players: &[Player],
 ) -> Result<Vec<SyncTarget>, Error> {
     let devices = core.synced();
-    let mut targets = library.sync_targets_without_rules()?;
+    let mut targets = library.sync_target_places()?;
     for (attachment, driver) in players {
         let (name, identity, forgotten) = match attachment {
             Attachment::Mounted(volume) => {
@@ -222,7 +222,7 @@ fn with_new_players(
             new,
         )?;
         info!(device = %written.result_json, family = description.family, "a player is seen for the first time");
-        targets = library.sync_targets_without_rules()?;
+        targets = library.sync_target_places()?;
     }
     Ok(targets)
 }

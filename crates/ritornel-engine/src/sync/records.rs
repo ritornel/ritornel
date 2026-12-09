@@ -612,7 +612,9 @@ fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
 }
 
 impl Bare {
-    fn whole(self, connection: &Connection, with_rules: bool) -> Result<SyncTarget, Error> {
+    /// What the target is and where, with its row: its rules, counts and
+    /// last run are left empty.
+    fn place(self, connection: &Connection) -> Result<(i64, SyncTarget), Error> {
         let Self {
             row,
             mut target,
@@ -638,9 +640,12 @@ impl Bare {
             .transpose()?;
         target.identities = identities(connection, row)?;
         target.epoch = epoch(connection, row)?.map(|(_, number, root)| (number, root));
-        if with_rules {
-            target.rules = rules(connection, row)?;
-        }
+        Ok((row, target))
+    }
+
+    fn whole(self, connection: &Connection) -> Result<SyncTarget, Error> {
+        let (row, mut target) = self.place(connection)?;
+        target.rules = rules(connection, row)?;
         (target.tracks, target.albums) = connection.query_row(
             "SELECT count(DISTINCT now.id), count(DISTINCT rel.id)
              FROM device_object so
@@ -913,10 +918,25 @@ fn end_epoch(write: &Write<'_>, target: i64, reason: &str) -> Result<(), Error> 
 }
 
 impl LibraryStore {
-    /// Every target that is not forgotten, from the first seen, without its
-    /// rules, which are left empty: what each is and where, which a rule this
-    /// server cannot read does not hold up for the others.
-    pub fn sync_targets_without_rules(&self) -> Result<Vec<SyncTarget>, Error> {
+    /// The ID of every target that is not forgotten, from the first seen,
+    /// and nothing else of it: a list of many reads each alone, so that one
+    /// this server cannot read holds up no other.
+    pub fn sync_target_ids(&self) -> Result<Vec<Id>, Error> {
+        self.read_snapshot(|connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT public_uuid FROM device WHERE setup <> 'forgotten' ORDER BY id",
+            )?;
+            let ids = statement
+                .query_map([], |row| Ok(Id::from_bytes(row.get("public_uuid")?)))?
+                .collect::<Result<_, rusqlite::Error>>()?;
+            Ok(ids)
+        })
+    }
+
+    /// Every target that is not forgotten, from the first seen, as far as
+    /// what each is and where: its rules, counts and last run are left
+    /// empty, so a rule or run this server cannot read holds up no other.
+    pub fn sync_target_places(&self) -> Result<Vec<SyncTarget>, Error> {
         self.read_snapshot(|connection| {
             let mut statement = connection.prepare_cached(&format!("{TARGET} ORDER BY t.id"))?;
             let found: Vec<Bare> = statement
@@ -924,7 +944,7 @@ impl LibraryStore {
                 .collect::<Result<_, rusqlite::Error>>()?;
             found
                 .into_iter()
-                .map(|one| one.whole(connection, false))
+                .map(|one| Ok(one.place(connection)?.1))
                 .collect()
         })
     }
@@ -936,7 +956,7 @@ impl LibraryStore {
                 .prepare_cached(&format!("{TARGET} AND t.public_uuid = ?1"))?
                 .query_row([target.as_bytes()], bare)
                 .optional()?
-                .map(|one| one.whole(connection, true))
+                .map(|one| one.whole(connection))
                 .transpose()
         })
     }

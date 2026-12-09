@@ -673,7 +673,7 @@ fn a_new_epoch_ends_the_records_of_the_one_before_and_forgetting_ends_them_all()
     assert!(at.library.has_sync_targets().unwrap());
     at.library.forget_sync_target(request(), at.target).unwrap();
     assert!(!at.library.has_sync_targets().unwrap());
-    assert!(at.library.sync_targets_without_rules().unwrap().is_empty());
+    assert!(at.library.sync_target_places().unwrap().is_empty());
     assert!(matches!(
         at.library.forget_sync_target(request(), at.target),
         Err(Error::NotFound(_))
@@ -1330,7 +1330,7 @@ fn stored_rule_with_unknown_word_fails_reads_of_its_rules_only() {
             refused_unknown(at.library.sync_rule_claims(at.target)),
             "{spoil}"
         );
-        let places = at.library.sync_targets_without_rules().unwrap();
+        let places = at.library.sync_target_places().unwrap();
         assert!(
             matches!(places.as_slice(), [target] if target.id == at.target),
             "{spoil}"

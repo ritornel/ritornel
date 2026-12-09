@@ -1242,11 +1242,7 @@ impl Core {
     /// warning, rather than fail the list.
     fn devices_list(&self, at: &Shown<'_>) -> Result<DeviceList, RpcError> {
         let mut devices = Vec::new();
-        let stored = at
-            .library
-            .sync_targets_without_rules()
-            .map_err(in_library)?;
-        for id in stored.into_iter().map(|target| target.id) {
+        for id in at.library.sync_target_ids().map_err(in_library)? {
             match at.read(id) {
                 Ok(Some((now, target))) => devices.push(at.shown(&now, &target)?),
                 Ok(None) => {}
@@ -1829,10 +1825,7 @@ impl Core {
             return self.changed_device(at, command.id, Some(written.revision), id);
         }
         let name = name(&params.name)?;
-        let targets = at
-            .library
-            .sync_targets_without_rules()
-            .map_err(in_library)?;
+        let targets = at.library.sync_target_places().map_err(in_library)?;
         let of_marker = |token: Token| {
             targets
                 .iter()
@@ -1954,7 +1947,7 @@ impl Core {
             library,
         };
         let volumes = self.synced().volumes();
-        for target in library.sync_targets_without_rules().map_err(in_library)? {
+        for target in library.sync_target_places().map_err(in_library)? {
             if let Some(path) = at.occupied_by(&target, &volumes)?
                 && folders_overlap(folder, &path)
             {
@@ -2866,10 +2859,14 @@ mod tests {
         }
 
         #[test]
+        /// A device whose rule, or whose last run, holds a word this server
+        /// does not know is left out, as is one forgotten since the list was
+        /// read, and the healthy one is listed.
         fn list_leaves_out_forgotten_and_unreadable_devices() {
             let folder = Folder::new();
             let gone = folder.add("gone");
             let spoiled = folder.add("spoiled");
+            let melted = folder.add("melted");
             let rule = json!({
                 "syncRuleId": SyncRuleId::from(Id::from_bytes([0x51; 16])),
                 "role": "in_order", "list": "albums", "query": {}, "unit": "albums",
@@ -2880,6 +2877,17 @@ mod tests {
             let spoil = r#"UPDATE sync_rule SET query_json =
                 replace(query_json, '"albums"', '"playlists"')"#;
             assert_eq!(db.execute(spoil, []).unwrap(), 1);
+            let melt = "INSERT INTO sync_run (public_uuid, device_id, command_uuid, job_uuid,
+                    host_server_id, plan_revision, library_revision, begin_again, accept_cut,
+                    skip_retags, outcome, error_code, opened_at_ms, ended_at_ms, rev)
+                SELECT randomblob(16), d.id, randomblob(16), randomblob(16),
+                    (SELECT id FROM server LIMIT 1), 1, 1, 0, 0, 0, 'failed', 'melted', 1, 2, 1
+                FROM device d WHERE d.name = 'melted'";
+            assert_eq!(db.execute(melt, []).unwrap(), 1);
+            for unreadable in [spoiled, melted] {
+                let got = folder.outcome("devices.get", json!({ "deviceId": unreadable }));
+                assert!(got.is_err(), "{unreadable:?}");
+            }
             forgetting(&folder, gone);
             let listed: DeviceList =
                 serde_json::from_value(folder.call("devices.list", json!({}))).unwrap();

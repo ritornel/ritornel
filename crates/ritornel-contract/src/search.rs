@@ -57,7 +57,7 @@ pub struct SearchResults {
     /// records before tracks among equals. Return opens it. Omitted when
     /// nothing matched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional, as = "Option<crate::open::Open<ListKind>>"))]
+    #[cfg_attr(test, ts(as = "Option<crate::open::Open<ListKind>>"))]
     pub top: Option<ListKind>,
     /// The library revision this was read at.
     pub library_revision: u64,
