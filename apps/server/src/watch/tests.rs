@@ -184,6 +184,12 @@ impl Rig {
         json!({ "commandId": CommandId::from(Id::from_bytes([self.keys; 16])) })
     }
 
+    fn toggle_watching(&mut self, on: bool) -> ritornel_contract::WatchStatus {
+        let mut params = self.key();
+        params["on"] = json!(on);
+        serde_json::from_value(self.call("sources.setWatching", params)["watch"].take()).unwrap()
+    }
+
     fn watch_music_pictures(&mut self) {
         std::fs::write(
             self.music().join("index.json"),
@@ -612,12 +618,38 @@ fn set_watching_with_unreadable_last_auto_is_kept() {
         watching.unwrap().unwrap()
     };
     for on in [false, true] {
-        let mut params = rig.key();
-        params["on"] = json!(on);
-        let answer = rig.call("sources.setWatching", params);
-        assert_eq!(answer["watch"]["enabled"], json!(on));
+        assert_eq!(rig.toggle_watching(on).enabled, on);
         assert_eq!(kept(&rig), on);
     }
+}
+
+#[test]
+fn enabling_watching_reports_on_before_the_next_watch_pass() {
+    let mut rig = Rig::new();
+    let disabled = rig.toggle_watching(false);
+    assert_eq!(disabled.off.as_deref(), Some("watching is turned off"));
+    // The watcher saw the disabled setting and will not run again during the call.
+    rig.core.watching().unwrap().show(disabled.off, Vec::new());
+
+    let watch = rig.toggle_watching(true);
+    assert!(watch.enabled);
+    assert!(watch.on);
+    assert_eq!(watch.off, None);
+}
+
+#[test]
+fn enabling_watching_preserves_a_watcher_panic() {
+    let mut rig = Rig::new();
+    rig.toggle_watching(false);
+    rig.core
+        .watching()
+        .unwrap()
+        .show(Some(super::WATCHER_PANIC_STATUS.to_owned()), Vec::new());
+
+    let watch = rig.toggle_watching(true);
+    assert!(watch.enabled);
+    assert!(!watch.on);
+    assert_eq!(watch.off.as_deref(), Some(super::WATCHER_PANIC_STATUS));
 }
 
 #[test]
