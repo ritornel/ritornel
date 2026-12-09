@@ -48,6 +48,9 @@ pub(crate) const NO_VOLUMES_VAR: &str = "RITORNEL_NO_VOLUMES";
 /// media session.
 pub(crate) const NO_MEDIA_SESSION_VAR: &str = "RITORNEL_NO_MEDIA_SESSION";
 
+/// The environment variable that disables automatic folder scans for a run.
+const NO_WATCH_VAR: &str = "RITORNEL_NO_WATCH";
+
 /// The port a server listens on when nobody has said and it is free.
 pub(crate) const DEFAULT_PORT: u16 = 4747;
 
@@ -258,6 +261,7 @@ pub(crate) struct Settings {
     /// Now Playing and the media keys on macOS, MPRIS on Linux, and the
     /// media transport controls on Windows.
     pub(crate) no_media_session: bool,
+    pub(crate) no_watch: bool,
     /// Where each was given.
     pub(crate) origins: Origins,
 }
@@ -295,6 +299,7 @@ pub(crate) struct Flags {
     pub(crate) volume_curve: Option<String>,
     pub(crate) no_volumes: bool,
     pub(crate) no_media_session: bool,
+    pub(crate) no_watch: bool,
 }
 
 /// `config.toml`. A key it does not know is refused, so a misspelt setting
@@ -647,6 +652,7 @@ fn resolve(
         volume_curve,
         no_volumes,
         no_media_session,
+        no_watch: switch(flags.no_watch, env(NO_WATCH_VAR), NO_WATCH_VAR)?,
         origins,
     })
 }
@@ -1377,6 +1383,7 @@ mod tests {
                 volume_curve: VolumeCurve::Cubic,
                 no_volumes: false,
                 no_media_session: false,
+                no_watch: false,
                 origins: Origins::default(),
             }
         );
@@ -1616,11 +1623,17 @@ mod tests {
     fn isolation_switches_follow_their_flag_then_their_variable() {
         let resolved = |flags: &Flags, variables: &[(&str, &str)]| {
             resolve(Path::new("/srv/ritornel"), flags, &env(variables), None)
-                .map(|settings| (settings.no_volumes, settings.no_media_session))
+                .map(|settings| {
+                    (
+                        settings.no_volumes,
+                        settings.no_media_session,
+                        settings.no_watch,
+                    )
+                })
                 .map_err(|error| error.to_string())
         };
         let none = Flags::default();
-        assert_eq!(resolved(&none, &[]), Ok((false, false)));
+        assert_eq!(resolved(&none, &[]), Ok((false, false, false)));
         for (value, on) in [
             ("1", true),
             ("TRUE", true),
@@ -1631,22 +1644,27 @@ mod tests {
             assert_eq!(
                 resolved(
                     &none,
-                    &[(NO_VOLUMES_VAR, value), (NO_MEDIA_SESSION_VAR, value)]
+                    &[
+                        (NO_VOLUMES_VAR, value),
+                        (NO_MEDIA_SESSION_VAR, value),
+                        (NO_WATCH_VAR, value)
+                    ]
                 ),
-                Ok((on, on)),
+                Ok((on, on, on)),
                 "{value:?}"
             );
         }
         let flags = Flags {
             no_volumes: true,
             no_media_session: true,
+            no_watch: true,
             ..Flags::default()
         };
-        assert_eq!(resolved(&flags, &[]), Ok((true, true)));
+        assert_eq!(resolved(&flags, &[]), Ok((true, true, true)));
         // A flag wins, so a variable it overrides is not read.
         assert_eq!(
             resolved(&flags, &[(NO_VOLUMES_VAR, "yes")]),
-            Ok((true, true))
+            Ok((true, true, true))
         );
         assert_eq!(
             resolved(&none, &[(NO_VOLUMES_VAR, "yes")]),
@@ -1656,7 +1674,7 @@ mod tests {
             resolved(&none, &[(NO_MEDIA_SESSION_VAR, "on")]),
             Err("RITORNEL_NO_MEDIA_SESSION must be 1, true, 0 or false".to_owned())
         );
-        // Neither is a key of config.toml.
+        // None is a key of config.toml.
         assert!(
             resolve(
                 Path::new("/srv/ritornel"),

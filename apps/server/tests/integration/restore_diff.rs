@@ -13,41 +13,62 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ritornel_client::Client;
 use ritornel_client::contract::methods::{
-    LibraryCreate, LibraryScan, PlaybackPlay, ServerBackup, SourcesAdd, TracksList,
+    LibraryCreate, LibraryScan, PlaybackPlay, ServerBackup, ServerStatus, SourcesAdd, TracksList,
 };
 use ritornel_client::contract::{
     BackupParams, CONTRACT_VERSION, ClientKind, CommandId, Event, HelloParams, LibraryCreateParams,
-    ListParams, PlaySource, PlaybackPlayParams, ScanStartParams, SourcesAddParams, TokenRole,
-    Topic,
+    ListParams, NoParams, PlaySource, PlaybackPlayParams, ScanStartParams, SourcesAddParams,
+    TokenRole, Topic,
 };
-use ritornel_client::{Client, Credential};
-use ritornel_engine::{OsEntropy, SystemClock};
+use ritornel_engine::{Clock, OsEntropy, SystemClock};
 use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm};
-use ritornel_server::{Bounds, HeldDir, LastfmRun, Listen, Output, PlaybackRun, Run, Server};
+use ritornel_server::{
+    Bounds, HeldDir, LastfmRun, Listen, Output, PlaybackRun, Run, Server, WatchRun,
+};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 
-use super::support::{Scratch, bounded, key, token_in};
+use super::support::{Scratch, bounded, key};
 use super::tone;
 
 /// The detail an import leaves on a delivery the service does not have.
 const SEND_AGAIN: &str = "an import found that the service does not have it";
 
+// The source runs two hours before the restore, including its last folder scan.
+#[derive(Debug)]
+struct SourceClock;
+
+impl Clock for SourceClock {
+    fn now_ms(&self) -> i64 {
+        SystemClock.now_ms() - 2 * 60 * 60 * 1000
+    }
+}
+
 async fn start(data_dir: &Path, run: Run) -> (Server, Client) {
     let server = Server::start_run(
         HeldDir::take(data_dir.to_path_buf()).unwrap(),
         Listen::on_port(0),
-        Arc::new(SystemClock),
+        Arc::new(SourceClock),
         Arc::new(OsEntropy),
         Bounds::default(),
-        run,
+        Run {
+            name: Some("Rehearsal Hub".to_owned()),
+            watch: WatchRun::on(),
+            ..run
+        },
     )
     .await
     .unwrap();
     let (outgoing, incoming) = server.connect_in_memory(TokenRole::Owner);
     let client = Client::over_memory(outgoing, incoming);
+    hello(&client).await;
+    (server, client)
+}
+
+async fn hello(client: &Client) {
     client
         .hello(&HelloParams {
             presence: None,
@@ -59,7 +80,6 @@ async fn start(data_dir: &Path, run: Run) -> (Server, Client) {
         })
         .await
         .unwrap();
-    (server, client)
 }
 
 /// A run that plays at a hundred times real time and talks to `fake`.
@@ -275,6 +295,40 @@ fn set<const N: usize>(items: [&str; N]) -> BTreeSet<String> {
     items.into_iter().map(str::to_owned).collect()
 }
 
+fn check_search_index(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("INSERT INTO search_text(search_text) VALUES('integrity-check')")
+}
+
+#[test]
+fn stale_search_index_fails_verification_with_identical_rows() {
+    let source = Connection::open_in_memory().unwrap();
+    let restored = Connection::open_in_memory().unwrap();
+    for db in [&source, &restored] {
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE search_text USING fts5(
+                 title, artist, album, tokenize = 'trigram remove_diacritics 1'
+             );
+             INSERT INTO search_text(title) VALUES ('Kites');",
+        )
+        .unwrap();
+    }
+    // Change the indexed terms, then put only the stored text back.
+    restored
+        .execute_batch(
+            "UPDATE search_text SET title = 'Stones';
+             UPDATE search_text_content SET c0 = 'Kites';",
+        )
+        .unwrap();
+    assert_eq!(rows(&source, "search_text"), rows(&restored, "search_text"));
+    check_search_index(&source).unwrap();
+    assert_eq!(
+        check_search_index(&restored)
+            .unwrap_err()
+            .sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables() {
     bounded(async {
@@ -402,20 +456,39 @@ async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables()
         drop(client);
         server.stop().await.unwrap();
 
-        // Restored into an empty folder, started once, and stopped.
-        let restored_dir = scratch.0.join("restored");
-        std::fs::create_dir(&restored_dir).unwrap();
-        for name in ["server.db", "library.db"] {
-            std::fs::copy(taken.join(name), restored_dir.join(name)).unwrap();
-        }
-        assert!(!restored_dir.join("credential").exists());
         let scratch_backups = scratch.0.join("scratch-backups");
         std::fs::create_dir(&scratch_backups).unwrap();
-        let fresh = Run {
-            backup_dir: Some(scratch_backups),
-            ..Run::default()
+        let restore = |dir: &Path, no_watch: bool| {
+            std::fs::create_dir(dir).unwrap();
+            for name in ["server.db", "library.db"] {
+                std::fs::copy(taken.join(name), dir.join(name)).unwrap();
+            }
+            assert!(!dir.join("credential").exists());
+            let mut args = vec![
+                "--backup-dir",
+                scratch_backups.to_str().unwrap(),
+                "--no-volumes",
+                "--no-media-session",
+                "--output",
+                "none",
+            ];
+            if no_watch {
+                args.push("--no-watch");
+            }
+            super::process::Server::start(dir, &args)
         };
-        let (server, client) = start(&restored_dir, fresh).await;
+
+        // Control: normal startup queues a durable scan absent from the source.
+        let control_dir = scratch.0.join("watching");
+        let control = restore(&control_dir, false);
+        let startup_scans = "SELECT count(*) FROM job WHERE kind = 'scan'
+                             AND json_extract(params_json, '$.trigger') = 'start'";
+        let before = count(&read_only(&source_dir.join("server.db")), startup_scans);
+        until_counts(&control_dir.join("server.db"), startup_scans, before + 1).await;
+        control.stop(&control_dir);
+
+        let restored_dir = scratch.0.join("restored");
+        let server = restore(&restored_dir, true);
         until_counts(
             &restored_dir.join("library.db"),
             "SELECT count(*) FROM library_meta \
@@ -424,11 +497,32 @@ async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables()
         )
         .await;
         // The restored server answers with the credential it wrote.
-        Client::connect(server.endpoint(), &Credential::new(token_in(&restored_dir)))
+        let client = ritornel_client::local::find(&restored_dir)
+            .await
+            .unwrap()
+            .connect()
             .await
             .unwrap();
+        hello(&client).await;
+        let status = client.call::<ServerStatus>(&NoParams {}).await.unwrap();
+        let watch = status.watch.unwrap();
+        assert!(watch.enabled);
+        assert_eq!(
+            watch.off.as_deref(),
+            Some("this run of the server does not watch")
+        );
         drop(client);
-        server.stop().await.unwrap();
+        server.stop(&restored_dir);
+
+        // The FTS5 check takes a writable connection to each stopped library's copy.
+        for (name, dir) in [("source", &source_dir), ("restored", &restored_dir)] {
+            assert!(!dir.join("library.db-wal").exists());
+            let copy = scratch.0.join(format!("{name}-verify.db"));
+            std::fs::copy(dir.join("library.db"), &copy).unwrap();
+            check_search_index(&Connection::open(copy).unwrap()).unwrap_or_else(|error| {
+                panic!("{name} search_text failed integrity-check: {error}")
+            });
+        }
 
         let mut found = BTreeMap::new();
         for db in ["server", "library"] {

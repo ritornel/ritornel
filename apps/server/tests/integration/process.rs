@@ -40,6 +40,7 @@ fn serve(data_dir: &Path, extra: &[&str]) -> Command {
         .env_remove("RITORNEL_LOG_LEVEL")
         .env_remove("RITORNEL_BACKUP_DIR")
         .env_remove("RITORNEL_NAME")
+        .env_remove("RITORNEL_NO_WATCH")
         .env_remove("RITORNEL_VOLUME_CURVE")
         // Never the API key and secret of whoever runs the tests.
         .env_remove("RITORNEL_LASTFM_API_KEY")
@@ -89,7 +90,7 @@ fn run(mut command: Command) -> Stopped {
 
 /// A server that is running. It is killed if a test ends without stopping
 /// it, so a failed test leaves no process behind.
-struct Server {
+pub(super) struct Server {
     child: Child,
     stdout: Receiver<String>,
     stderr: Receiver<String>,
@@ -109,7 +110,7 @@ struct Stopped {
 impl Server {
     /// Starts `ritornel-server serve` on `data_dir` and waits for its ready
     /// line.
-    fn start(data_dir: &Path, extra: &[&str]) -> Self {
+    pub(super) fn start(data_dir: &Path, extra: &[&str]) -> Self {
         Self::spawn(serve(data_dir, extra))
     }
 
@@ -167,7 +168,7 @@ impl Server {
     }
 
     /// Stops the server with `TERM` and checks that it stopped cleanly.
-    fn stop(self, data_dir: &Path) {
+    pub(super) fn stop(self, data_dir: &Path) {
         self.signal("TERM");
         assert_clean_stop(&self.wait(), data_dir);
     }
@@ -195,6 +196,7 @@ fn without_listen_flag(data_dir: &Path, variables: &[(&str, &str)]) -> Command {
         .env_remove("RITORNEL_LOG_LEVEL")
         .env_remove("RITORNEL_BACKUP_DIR")
         .env_remove("RITORNEL_NAME")
+        .env_remove("RITORNEL_NO_WATCH")
         .env_remove("RITORNEL_VOLUME_CURVE")
         .envs(variables.iter().copied())
         .stdin(Stdio::piped())
@@ -625,6 +627,7 @@ fn the_data_directory_can_come_from_the_environment() {
         .env_remove("RITORNEL_LOG_LEVEL")
         .env_remove("RITORNEL_BACKUP_DIR")
         .env_remove("RITORNEL_NAME")
+        .env_remove("RITORNEL_NO_WATCH")
         .env_remove("RITORNEL_VOLUME_CURVE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

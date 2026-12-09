@@ -74,7 +74,7 @@ Each raw scan payload, sidecar version and lookup body occupies one independent 
 SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers enforce append-only history and identity invariants inside the database itself:
 
 - **`schema_migration`** (`schema_migration_no_update`, `schema_migration_no_delete`) — Applied migration records and checksums are append-only once recorded.
-- **`source_item_revision`** (`source_item_revision_no_update`, `source_item_revision_no_delete`) — Raw file/source snapshots are immutable once stored; re-reading a changed item inserts a new `revision_number`.
+- **`source_item_revision`** (`source_item_revision_no_update`, `source_item_revision_no_delete`) — Raw file/source snapshots are immutable once stored. A scan that finds a previously stored payload hash for the same item reuses its earlier `revision_number`. A new hash for that item receives the next number (starting at 1).
 - **`sidecar`** (`sidecar_content_no_update`, `sidecar_no_delete`, `sidecar_no_replace`) — The bytes of a rip log, CUE sheet or checksum report as a scan read them are immutable once stored.
 - **`lookup_response`** (`lookup_response_no_update`, `lookup_response_no_delete`, `lookup_response_no_replace`) — A catalogue's reply is kept as it came and never changed.
 - **`entity`** (`entity_no_update`, `entity_no_delete`) and **`entity_origin_memory`** (`entity_origin_memory_no_update`, `entity_origin_memory_no_delete`) — Every catalog entity's `(id, kind, public_uuid)` and founding live `source_item` set are recorded once and never mutated or deleted. `entity_emptied_memory` is mutable durable state that snapshots departing live members when an entity empties and clears if the entity becomes live again.
