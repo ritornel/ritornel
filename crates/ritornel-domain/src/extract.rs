@@ -1,4 +1,4 @@
-//! Extractor 4: turns one stored payload into claims. See "Extraction and
+//! Extractor 5: turns one stored payload into claims. See "Extraction and
 //! normalization" in docs/internals/identity.md.
 //!
 //! The tag names are the ones MusicBrainz Picard and beets write, taken
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::payload::{Payload, Tag};
 
 /// The version of this extractor. Claims are rebuilt when it changes.
-pub const EXTRACTOR_VERSION: i64 = 4;
+pub const EXTRACTOR_VERSION: i64 = 5;
 
 /// The kind of entity a claim describes. It is never a pointer to one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -291,7 +291,7 @@ fn best_values<'a>(
                 .iter()
                 .any(|wanted| wanted.eq_ignore_ascii_case(&name))
         })
-        .filter(|tag| tag.values.iter().any(|value| !value.trim().is_empty()))
+        .filter(|tag| tag.values.iter().any(|value| !trimmed(value).is_empty()))
         .collect();
     let Some(best) = named
         .iter()
@@ -305,9 +305,15 @@ fn best_values<'a>(
         .into_iter()
         .filter(|tag| tag.block == best.block)
         .filter(|tag| !one_name || name_of(tag).eq_ignore_ascii_case(&name))
-        .flat_map(|tag| tag.values.iter().map(move |value| (tag, value.trim())))
+        .flat_map(|tag| tag.values.iter().map(move |value| (tag, trimmed(value))))
         .filter(|(_, value)| !value.is_empty())
         .collect()
+}
+
+/// A tag value without the white space or NUL terminators around it, which
+/// some taggers write at the end of a value, or as the whole of one.
+fn trimmed(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_whitespace() || c == '\0')
 }
 
 /// Where a tag is in the file's order.
@@ -1127,6 +1133,35 @@ mod tests {
             facts.artist_text().as_deref(),
             Some("Ada Wren, Low Tide Choir")
         );
+    }
+
+    #[test]
+    fn nul_terminators_around_a_value_are_trimmed() {
+        for (written, read) in [
+            ("\0", None),
+            ("\0 \0", None),
+            ("\0★", Some("★")),
+            ("★\0", Some("★")),
+            ("Moss Arcade\0", Some("Moss Arcade")),
+        ] {
+            let facts = Facts::from_claims(&extract(&payload(
+                "x.flac",
+                vec![tag("ARTIST", written), tag("ALBUMARTIST", written)],
+            )));
+            assert_eq!(
+                facts.artist.first().map(String::as_str),
+                read,
+                "{written:?}"
+            );
+            assert_eq!(
+                facts.album_artist.first().map(String::as_str),
+                read,
+                "{written:?}"
+            );
+            for name in facts.artist.iter().chain(&facts.album_artist) {
+                assert!(!crate::normalize::normalize(name).is_empty(), "{written:?}");
+            }
+        }
     }
 
     #[test]

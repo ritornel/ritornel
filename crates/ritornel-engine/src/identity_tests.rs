@@ -3384,3 +3384,51 @@ fn imported_subject_match_advances_history_input_revision_and_tracks_recording_m
         rec_b.to_string()
     );
 }
+
+/// Taggers that write C strings can end a Vorbis comment with its NUL, or
+/// write one alone for a name they do not know. The scan keys each artist
+/// by the name around the NUL, or by none, and writes no empty key.
+#[test]
+fn nul_in_an_artist_tag_never_reaches_a_key() {
+    use lofty::prelude::{ItemKey, TagExt};
+    use lofty::tag::{Tag, TagType};
+    let mut rig = Rig::new();
+    let names = ["\0", "\0★", "★\0", "Moss Arcade\0"];
+    for (at, artist) in names.into_iter().enumerate() {
+        let path = format!("{at}/01.flac");
+        rig.put(&path, "a.flac");
+        let mut tag = Tag::new(TagType::VorbisComments);
+        tag.insert_text(ItemKey::TrackTitle, format!("Song {at}"));
+        tag.insert_text(ItemKey::AlbumTitle, format!("Album {at}"));
+        tag.insert_text(ItemKey::TrackArtist, artist.into());
+        tag.insert_text(ItemKey::AlbumArtist, artist.into());
+        tag.save_to_path(rig.root().join(&path), Default::default())
+            .unwrap();
+    }
+    let summary = rig.scan();
+    assert_eq!((summary.new, summary.unreadable), (4, 0), "{summary:?}");
+    assert_eq!(
+        rig.rows("SELECT key_value FROM artist_key WHERE key_kind = 'name' ORDER BY key_value"),
+        ["moss arcade", "unknown artist", "various artists", "★"]
+    );
+    assert_eq!(
+        rig.rows(
+            "SELECT r.display_title, c.display_text FROM release r
+             JOIN artist_credit c ON c.id = r.display_artist_credit_id ORDER BY r.display_title"
+        ),
+        [
+            "Album 0|Unknown Artist",
+            "Album 1|★",
+            "Album 2|★",
+            "Album 3|Moss Arcade"
+        ]
+    );
+    assert_eq!(
+        rig.one("SELECT count(*) FROM artist_key WHERE instr(key_value, char(0)) > 0"),
+        "0"
+    );
+    assert_eq!(
+        rig.one("SELECT count(*) FROM source_item WHERE current_recording_id IS NULL"),
+        "0"
+    );
+}
