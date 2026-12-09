@@ -53,6 +53,8 @@ objc2 = "=0.6.5"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSLocale", "NSNotification", "NSOperation", "NSString", "NSObject", "NSRunLoop", "NSURL", "NSUserDefaults", "objc2-core-foundation", "block2"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSView", "NSResponder", "NSMenu", "NSMenuItem", "NSCell", "NSEvent", "NSWindow", "NSApplication", "NSWorkspace", "NSAccessibility", "NSAppearance", "NSColor", "NSColorSpace", "NSOpenPanel", "NSPanel", "NSSavePanel", "objc2-core-foundation", "block2"] }
 block2 = "=0.6.2"
+# The main run loop, which another thread may wake (`platform/mac.rs`).
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFRunLoop", "CFString", "block2"] }
 raw-window-handle = "=0.6.2"
 libc = "=0.2.191"
 

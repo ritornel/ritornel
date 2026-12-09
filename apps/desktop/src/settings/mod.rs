@@ -142,6 +142,9 @@ pub(crate) fn open(section: Option<Section>, cx: &mut App) {
     let Some(opener) = cx.try_global::<Opener>() else {
         return;
     };
+    if opener.link.read(cx).quitting.get() {
+        return;
+    }
     let (link, quiet, window, waiting) = (
         opener.link.clone(),
         opener.quiet,
@@ -188,6 +191,10 @@ fn open_window(model: Entity<Model>, quiet: bool, cx: &mut App) {
     let Some(section) = cx.global_mut::<Opener>().opening.take() else {
         return;
     };
+    // An open asked for before Quit, still waiting, opens nothing.
+    if cx.global::<Opener>().link.read(cx).quitting.get() {
+        return;
+    }
     // In a test, on its display no one sees, as the main window is.
     #[cfg(not(any(test, feature = "dev-tools")))]
     let display = None;
@@ -706,6 +713,50 @@ mod tests {
             host.read_with(cx, |host, _| host.section),
             Section::Appearance
         );
+    }
+
+    /// The Settings machinery on an unlinked link, with Quit installed.
+    fn quittable(cx: &mut gpui::TestAppContext) -> Entity<Link> {
+        cx.executor().allow_parking();
+        let link = cx.update(crate::link::unlinked);
+        cx.update(|cx| {
+            install(link.clone(), true, cx);
+            let quitting = link.read(cx).quitting.clone();
+            crate::install_quit(link.read(cx).stop_started(), quitting, cx);
+        });
+        link
+    }
+
+    fn quit(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.dispatch_action(&crate::frame::Quit));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn quit_closes_settings(cx: &mut gpui::TestAppContext) {
+        let link = quittable(cx);
+        cx.update(|cx| {
+            cx.global_mut::<Opener>().opening = Some(Section::Library);
+            open_window(new_model(link, true, cx), true, cx);
+        });
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        quit(cx);
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    #[gpui::test]
+    fn quitting_opens_no_settings(cx: &mut gpui::TestAppContext) {
+        let link = quittable(cx);
+        // An open waits for its section's reading when Quit comes.
+        cx.update(|cx| cx.global_mut::<Opener>().opening = Some(Section::Appearance));
+        quit(cx);
+        cx.update(|cx| {
+            open_window(new_model(link, true, cx), true, cx);
+            open(Some(Section::Library), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+        assert!(cx.update(|cx| cx.global::<Opener>().opening.is_none()));
     }
 
     #[gpui::test]
