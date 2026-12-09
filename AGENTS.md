@@ -11,7 +11,7 @@ Ritornel is a music player for a collection you own: a server, `ritornel-server`
 - `mise run test` runs the tests. Some run `ritornelctl` against `ritornel-server` and take the server from the whole workspace's build, which `cargo test --package` alone does not rebuild.
 - `mise run schema` regenerates `schema/library.sql` and `schema/server.sql` after a migration is added (update `schema/tables.toml` and `schema/replica.sql` when tables or replicated columns change; `mise run schema-check` verifies `schema/tables.toml` and the production SQL JSON ban).
 - `mise run contract` regenerates `contract/contract.ts`, `contract/contract.json`, `contract/RitornelContract.swift`, and `contract/contract.version` after a call or wire type changes. A test fails when any schema or contract artifact is out of date.
-- `mise run contract-version` checks `CONTRACT_VERSION`, `MIN_CONTRACT_VERSION`, `contract/version.toml`, and wire/replica compatibility against the trunk merge-base (`origin/main` or `origin/v0.2`) and any pinned `floor_commit`. One `CONTRACT_VERSION` bump covers every pull request of a change.
+- `mise run contract-version` checks `CONTRACT_VERSION`, `MIN_CONTRACT_VERSION`, `contract/version.toml`, and wire/replica compatibility against the trunk merge-base (`origin/main`) and any pinned `floor_commit`. One `CONTRACT_VERSION` bump covers every pull request of a change.
 - `mise run desktop:run` runs the desktop app on an invented library. `scripts/desktop.sh tones` runs it on a small one that plays. On Windows, use PowerShell 7 or later: `pwsh -File scripts/desktop.ps1 run`, `tones`, and `app` do the same, building the server too, and `check` and `release` are what `mise run desktop:check` and `mise run desktop:release` run there.
 
 ## Good to know

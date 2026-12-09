@@ -181,41 +181,23 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-trailers-") as tmp:
         print("error: check-commit-trailers.py should fail on an unknown base", file=sys.stderr)
         failed = True
 
-    # Default trunk resolution: disjoint origin/main and origin/v0.2.
-    disjoint = pathlib.Path(tmp) / "disjoint"
-    disjoint.mkdir()
-    make_repo(disjoint)
-    git(disjoint, "init", "--quiet", "-b", "main")
-    git(disjoint, "commit", "--quiet", "--allow-empty", "-m", "main root")
-    git(disjoint, "update-ref", "refs/remotes/origin/main", "HEAD")
-    git(disjoint, "checkout", "--quiet", "--orphan", "v0.2")
-    git(disjoint, "commit", "--quiet", "--allow-empty", "-m", "v0.2 root")
-    git(disjoint, "update-ref", "refs/remotes/origin/v0.2", "HEAD")
-    git(disjoint, "commit", "--quiet", "--allow-empty", "-m", "feat: clean v0.2 commit")
-    if not run_check(disjoint, None):
-        print("error: check-commit-trailers.py should resolve origin/v0.2 on disjoint history", file=sys.stderr)
+    # Default trunk resolution: origin/main.
+    default_repo = pathlib.Path(tmp) / "default-main"
+    default_repo.mkdir()
+    make_repo(default_repo)
+    git(default_repo, "init", "--quiet", "-b", "main")
+    git(default_repo, "commit", "--quiet", "--allow-empty", "-m", "main root")
+    if run_check(default_repo, None):
+        print("error: check-commit-trailers.py should fail when origin/main is missing", file=sys.stderr)
         failed = True
-    git(disjoint, "commit", "--quiet", "--allow-empty", "-m", "feat: ai\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
-    if run_check(disjoint, None):
-        print("error: check-commit-trailers.py should reject AI trailer using default origin/v0.2 base", file=sys.stderr)
+    git(default_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(default_repo, "commit", "--quiet", "--allow-empty", "-m", "feat: clean commit")
+    if not run_check(default_repo, None):
+        print("error: check-commit-trailers.py should resolve origin/main by default", file=sys.stderr)
         failed = True
-
-    # Incomparable merge-bases fail loudly instead of silently picking main.
-    ambig = pathlib.Path(tmp) / "ambig"
-    ambig.mkdir()
-    make_repo(ambig)
-    git(ambig, "init", "--quiet", "-b", "main")
-    git(ambig, "commit", "--quiet", "--allow-empty", "-m", "root")
-    git(ambig, "checkout", "--quiet", "-b", "v0.2")
-    git(ambig, "commit", "--quiet", "--allow-empty", "-m", "v0.2 side")
-    git(ambig, "update-ref", "refs/remotes/origin/v0.2", "HEAD")
-    git(ambig, "checkout", "--quiet", "main")
-    git(ambig, "commit", "--quiet", "--allow-empty", "-m", "main side")
-    git(ambig, "update-ref", "refs/remotes/origin/main", "HEAD")
-    git(ambig, "checkout", "--quiet", "-b", "merged")
-    git(ambig, "merge", "--quiet", "--no-ff", "v0.2", "-m", "merge both")
-    if run_check(ambig, None):
-        print("error: check-commit-trailers.py should fail on incomparable trunk merge-bases", file=sys.stderr)
+    git(default_repo, "commit", "--quiet", "--allow-empty", "-m", "feat: ai\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
+    if run_check(default_repo, None):
+        print("error: check-commit-trailers.py should reject AI trailer using default origin/main base", file=sys.stderr)
         failed = True
 
 sys.exit(1 if failed else 0)

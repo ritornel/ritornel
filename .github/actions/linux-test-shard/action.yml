@@ -13,7 +13,7 @@ inputs:
     description: Whether to run workspace doc tests after the shard.
     default: 'false'
   save-cache:
-    description: Whether this shard may save caches on trunk branches.
+    description: Whether this shard may save caches on `main`.
     default: 'false'
 
 runs:

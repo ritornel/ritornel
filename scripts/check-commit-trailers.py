@@ -4,7 +4,7 @@
 # Uses Git's own trailer parser (`%(trailers:key=Co-Authored-By,unfold,only)`)
 # so examples quoted in a commit body are ignored and folded trailers are checked.
 # $RITORNEL_TRAILERS_BASE names an explicit base commit; otherwise the trunk
-# merge-base against origin/main or origin/v0.2 is used.
+# merge-base against origin/main is used.
 
 import os
 import pathlib
@@ -14,7 +14,7 @@ import sys
 
 os.chdir(pathlib.Path(__file__).resolve().parent.parent)
 
-TRUNKS = ("origin/main", "origin/v0.2")
+TRUNK = "origin/main"
 
 AI_MAILBOXES: dict[str, set[str]] = {
     "anthropic.com": {"claude", "claude-code", "noreply"},
@@ -90,33 +90,14 @@ def git(*args: str) -> str | None:
 
 
 def resolve_trunk_base() -> str:
-    """Find the trunk merge-base against origin/main or origin/v0.2."""
-    candidates: list[tuple[str, str]] = []
-    for ref in TRUNKS:
-        mb = (git("merge-base", "HEAD", ref) or "").strip()
-        if mb:
-            candidates.append((ref, mb))
-
-    if not candidates:
+    """Find the trunk merge-base against origin/main."""
+    mb = (git("merge-base", "HEAD", TRUNK) or "").strip()
+    if not mb:
         fail(
-            "cannot find where this leaves origin/main or origin/v0.2: "
-            "fetch them, or set RITORNEL_TRAILERS_BASE"
+            f"cannot find where this leaves {TRUNK}: "
+            "fetch it, or set RITORNEL_TRAILERS_BASE"
         )
-    if len(candidates) == 1:
-        return candidates[0][1]
-
-    (_, mb_a), (_, mb_b) = candidates[0], candidates[1]
-    if mb_a == mb_b:
-        return mb_a
-    if git("merge-base", "--is-ancestor", mb_a, mb_b) is not None:
-        return mb_b
-    if git("merge-base", "--is-ancestor", mb_b, mb_a) is not None:
-        return mb_a
-    fail(
-        f"ambiguous trunk base: HEAD has incomparable merge-bases with "
-        f"{candidates[0][0]} ({mb_a[:12]}) and {candidates[1][0]} ({mb_b[:12]}); "
-        f"set RITORNEL_TRAILERS_BASE"
-    )
+    return mb
 
 
 def match_vendor_mailboxes(domain: str) -> set[str] | None:

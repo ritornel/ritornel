@@ -48,10 +48,12 @@ Keep issues durable and low-noise:
 - **One issue per shippable outcome** (one PR or stack, one surface)—never file one micro-issue per tiny finding, and fix under-one-hour issues inline when already working in that code.
 - **At most one open polish issue per surface** (for example, one Devices tab polish issue) so leftovers stay visible on the board and can be closed by a PR.
 - **Auto-close on land:** The final PR of an issue or stack must include `Closes #N` (or `Closes ritornel/<repo>#N` across repositories) so shipped work does not linger open.
+- **Rewrite on partial landings (no hollow shells):** When a PR lands part of an open concrete issue (`Feature`/`Bug`/`Task`; never an epic), rewrite that issue's title and body in place to cover only what remains (with at most a one-line *Landed:* note) so issue numbers, links, and parent-epic relationships stay intact. Close and open one successor only when the remainder is a genuinely different kind of work and the agent rule below allows it; never leave a "part 1 landed" comment on an issue whose text still describes shipped work.
+- **Accurate close reasons:** Reserve `completed` for shipped work (a predecessor closed after a partial landing is `completed`); close dropped or non-backlog items as `not planned` and folded/consolidated items as `duplicate` (`--duplicate-of #N`).
 
 Link concrete feature slices to their parent epic using GitHub's native sub-issue relationship. Standalone bugs and independent work sit directly on the project board without a forced parent epic.
 
-**Agent rule:** Never auto-file batches of micro-issues during an audit or active sprint. Only open a public issue when explicitly asked, or when a pull request deliberately defers a concrete, user-visible bug or platform gap so it is not forgotten.
+**Agent rule:** Never auto-file batches of micro-issues during an audit or active sprint—triage audit findings with the maintainer first, then file only what survives grouped by theme (still one issue per shippable outcome), folding into an existing issue where one already fits. Only open a public issue when explicitly asked, when a pull request deliberately defers a concrete, user-visible bug or platform gap so it is not forgotten, or when a serious finding (data-safety, security, or crash) raised in chat goes unanswered in that turn and is safe to be public (recorded as `Status: Needs Call`).
 
 ## Project board tracking
 

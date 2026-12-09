@@ -2,7 +2,7 @@ name: Post-merge
 
 on:
   push:
-    branches: [main, v0.2]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -25,16 +25,11 @@ env:
   NEXTEST_PROFILE: ci
 
 # Release desktop builds on each system and the headless player on arm64 Linux.
-# On `v0.2`, `player-arm64` runs on every push (debounced) so arm64 binary
-# size budgets stay enforced automatically, while `desktop-release` runs on
-# `main` pushes and on demand via `workflow_dispatch` so `v0.2` merges do not
-# compete with CI for macOS runners.
 jobs:
   desktop-release:
     # Release build of the desktop app (thin LTO, single CGU) on each system,
     # using its own cache key so PRs never download release artifacts.
     name: Desktop release on ${{ matrix.name }}
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
