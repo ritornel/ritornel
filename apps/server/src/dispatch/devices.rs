@@ -656,8 +656,9 @@ impl Shown<'_> {
 
     /// The target `id`, with what it does now, or `None` if it is not stored
     /// or is forgotten, which is never made known again. What it does is read
-    /// first: a change moves the revision once it is stored, so an answer may
-    /// be older than its revision but never newer.
+    /// first: a change moves the revision once it is stored, so the revision
+    /// may be older than what the answer shows but never newer, and a client
+    /// then sees a later event and reads again.
     fn read(&self, id: Id) -> Result<Option<(Now, SyncTarget)>, ritornel_engine::Error> {
         let synced = self.core.synced();
         let held = match synced.held(id) {
