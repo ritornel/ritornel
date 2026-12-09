@@ -13,7 +13,7 @@ use super::controls::{
     MONO, actions, boxed, chosen, clickable, date_field, edit, group, grow, heading, label_status,
     note, pop_up, problem, push, row, sub, sub_wraps, switch_row, working,
 };
-use super::model::{Busy, Group, Model, NO_LIBRARY_YET, SigningIn, Zones};
+use super::model::{BAD_DAY, Busy, Group, Model, NO_LIBRARY_YET, SigningIn, Zones};
 use super::words::{Clock, all_zones, last_import, next_import, when, zone_name, zone_span};
 use crate::theme::{self, Status};
 use crate::words::thousands;
@@ -54,6 +54,7 @@ pub(super) fn render(
     active: bool,
     zones_focus: &FocusHandle,
     focused: bool,
+    date_focused: bool,
 ) -> impl IntoElement {
     let base = div().id("lastfm").flex().flex_col();
     let Some(status) = &model.lastfm else {
@@ -419,7 +420,7 @@ pub(super) fn render(
                             },
                         ))
                         .child(div().text_color(theme::dim()).child("from"))
-                        .child(date_field(&adding.from))
+                        .child(date_field(&model.date, date_focused))
                         .child(div().flex_1())
                         .child(push(
                             "cancel-zone",
@@ -435,7 +436,15 @@ pub(super) fn render(
                             "Add",
                             !busy(Busy::Zones),
                             act(entity, |model, _, cx| model.add(cx)),
-                        )),
+                        ))
+                        .when(adding.refused, |form| {
+                            form.child(
+                                problem(BAD_DAY)
+                                    .debug_selector(|| "zone-date-problem".into())
+                                    .w_full()
+                                    .mt_0(),
+                            )
+                        }),
                 );
             }
         }
@@ -467,11 +476,17 @@ pub(super) fn render(
             }),
     );
     let removing = entity.clone();
+    let list_focus = zones_focus.clone();
     let list = boxed(rows)
         .id("zones")
         .track_focus(zones_focus)
-        .on_key_down(move |event, _, cx| {
-            if matches!(event.keystroke.key.as_str(), "backspace" | "delete") {
+        .on_key_down(move |event, window, cx| {
+            // Only the list's own: not a key the form's date field leaves
+            // unbound, such as Shift-Backspace.
+            if list_focus.is_focused(window)
+                && !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "backspace" | "delete")
+            {
                 removing.update(cx, |model, cx| {
                     if model.chosen.is_some()
                         && model.zones.is_loaded()

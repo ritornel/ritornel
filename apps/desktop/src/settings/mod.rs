@@ -426,6 +426,7 @@ impl Settings {
                 active,
                 &self.zones_focus,
                 self.zones_focus.is_focused(window),
+                model.date.read(cx).focused(window),
             )
             .into_any_element(),
             Section::About | Section::Appearance => about::render(model, cx).into_any_element(),
