@@ -74,12 +74,38 @@ pub fn shelf(primary: Option<RecordType>, marks: &[String], theirs: bool) -> She
     }
 }
 
-/// Where `shelf` is filed, as the discography's column keeps it: its place
-/// in [`Shelf::ALL`]. [`shelf`] gives only shelves this side knows; any
-/// other would be filed with the albums, as the column is read.
-pub fn rank(shelf: &Shelf) -> i64 {
-    let at = Shelf::ALL.iter().position(|known| known == shelf);
-    at.map_or(0, |at| at as i64)
+/// The code the discography's column keeps for [`Shelf::AppearsOn`]. It is
+/// above every other, so the records of others come last whatever shelves a
+/// newer server adds, and `shelf < APPEARS_ON` is an artist's own records.
+pub const APPEARS_ON: i64 = 1000;
+
+/// Where `shelf` is filed, as the discography's column keeps it, or `None`
+/// for a shelf this side does not know, which it never files. The codes are
+/// stored, so each is fixed for good and none follows the order the shelves
+/// are declared in; they are spaced so a newer server can file a shelf
+/// between two.
+pub fn rank(shelf: &Shelf) -> Option<i64> {
+    match shelf {
+        Shelf::Albums => Some(0),
+        Shelf::Singles => Some(10),
+        Shelf::Live => Some(20),
+        Shelf::Collections => Some(30),
+        Shelf::AppearsOn => Some(APPEARS_ON),
+        Shelf::Unrecognized(_) => None,
+    }
+}
+
+/// The shelf a code in the discography's column names, or `None` for a code
+/// a newer server wrote that this side does not know: never the albums.
+pub fn from_rank(rank: i64) -> Option<Shelf> {
+    match rank {
+        0 => Some(Shelf::Albums),
+        10 => Some(Shelf::Singles),
+        20 => Some(Shelf::Live),
+        30 => Some(Shelf::Collections),
+        APPEARS_ON => Some(Shelf::AppearsOn),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +176,30 @@ mod tests {
         for primary in [None, Some(RecordType::Album), Some(RecordType::Single)] {
             assert_eq!(shelf(primary, &[], false), Shelf::AppearsOn);
             assert_eq!(shelf(primary, &marked(&["live"]), false), Shelf::AppearsOn);
+        }
+    }
+
+    #[test]
+    fn ranks_are_fixed_codes() {
+        let known = [
+            (Shelf::Albums, 0),
+            (Shelf::Singles, 10),
+            (Shelf::Live, 20),
+            (Shelf::Collections, 30),
+            (Shelf::AppearsOn, APPEARS_ON),
+        ];
+        assert_eq!(known.len(), Shelf::ALL.len());
+        for (shelf, code) in known {
+            assert_eq!(rank(&shelf), Some(code), "{shelf:?}");
+            assert_eq!(from_rank(code), Some(shelf));
+        }
+        assert_eq!(rank(&Shelf::parse("box_sets")), None);
+    }
+
+    #[test]
+    fn unknown_ranks_are_no_shelf() {
+        for code in [1, 4, 5, 999, 1001, -1] {
+            assert_eq!(from_rank(code), None, "{code}");
         }
     }
 

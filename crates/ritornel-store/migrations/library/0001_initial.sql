@@ -1580,7 +1580,7 @@ CREATE INDEX album_plays ON release (listed, plays DESC, filed_artist, (sort_yea
 
 CREATE TABLE artist_tile_shelf (
   artist_id    INTEGER NOT NULL REFERENCES artist(id),
-  shelf        INTEGER NOT NULL CHECK (shelf BETWEEN 0 AND 4),
+  shelf        INTEGER NOT NULL CHECK (shelf >= 0),
   year         INTEGER,
   filed_title  TEXT NOT NULL,
   tile_key     INTEGER NOT NULL,

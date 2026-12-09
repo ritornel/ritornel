@@ -215,14 +215,14 @@ pub(crate) mod artist {
     /// The facts under an artist's name: their albums and their other
     /// records, or their records, and their songs. The records of others they
     /// appear on are not theirs to count.
-    pub(crate) fn artist_facts(shelves: &[(Shelf, u64)], songs: u64) -> String {
+    pub(crate) fn artist_facts(shelves: &[(Option<Shelf>, u64)], songs: u64) -> String {
         let theirs = shelves
             .iter()
-            .filter(|(shelf, _)| *shelf != Shelf::AppearsOn);
+            .filter(|(shelf, _)| *shelf != Some(Shelf::AppearsOn));
         let records: u64 = theirs.clone().map(|(_, count)| count).sum();
         let albums = theirs
             .clone()
-            .find(|(shelf, _)| *shelf == Shelf::Albums)
+            .find(|(shelf, _)| *shelf == Some(Shelf::Albums))
             .map_or(0, |(_, count)| *count);
         let said = if albums > 0 {
             let mut said = plural(albums, "album");
@@ -314,21 +314,22 @@ mod tests {
     #[test]
     fn says_an_artists_albums_and_other_records_and_not_the_records_of_others() {
         let shelves = [
-            (Shelf::Albums, 6),
-            (Shelf::Singles, 3),
-            (Shelf::Live, 2),
-            (Shelf::AppearsOn, 3),
+            (Some(Shelf::Albums), 6),
+            (Some(Shelf::Singles), 3),
+            (Some(Shelf::Live), 2),
+            (None, 1),
+            (Some(Shelf::AppearsOn), 3),
         ];
         assert_eq!(
             artist_facts(&shelves, 143),
-            "6 albums and 5 other records · 143 songs"
+            "6 albums and 6 other records · 143 songs"
         );
         assert_eq!(
-            artist_facts(&[(Shelf::Albums, 1)], 11),
+            artist_facts(&[(Some(Shelf::Albums), 1)], 11),
             "1 album · 11 songs"
         );
         assert_eq!(
-            artist_facts(&[(Shelf::Singles, 2)], 3),
+            artist_facts(&[(Some(Shelf::Singles), 2)], 3),
             "2 records · 3 songs"
         );
     }

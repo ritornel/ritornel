@@ -7,7 +7,7 @@ use ritornel_contract::{
 };
 use rusqlite::{Connection, Row, params_from_iter, types::Value};
 
-use super::{ListError, Resolved, fold, narrow};
+use super::{ListError, Resolved, discography, fold, narrow};
 use crate::Error;
 
 /// A query, checked against what its kind of list takes.
@@ -134,18 +134,19 @@ struct Ordered {
     params: Vec<Value>,
 }
 
-fn list_sql(kind: &ListKind, sort: &SortKey, appears: bool, filtered: bool) -> (String, String) {
+pub(super) fn list_sql(
+    kind: &ListKind,
+    sort: &SortKey,
+    appears: bool,
+    filtered: bool,
+) -> (String, String) {
     // Most rows are listed. Without statistics SQLite can otherwise scan the filing
     // index for a handful of member IDs instead of looking them up by key.
     let (key, source) = match (kind, sort) {
         (ListKind::Artists, _) => ("id", "artist WHERE likely(listed = 1)"),
-        (ListKind::Albums, SortKey::Discography) if appears => {
+        (ListKind::Albums, SortKey::Discography) => {
             ("tile_key", "artist_tile_shelf WHERE artist_id = ?")
         }
-        (ListKind::Albums, SortKey::Discography) => (
-            "tile_key",
-            "artist_tile_shelf WHERE artist_id = ? AND shelf < 4",
-        ),
         (ListKind::Albums, _) => ("tile_key", "release WHERE likely(listed = 1)"),
         // A plan is of a kind this server knows.
         (ListKind::Tracks | ListKind::Unrecognized(_), _) => {
@@ -193,14 +194,21 @@ fn list_sql(kind: &ListKind, sort: &SortKey, appears: bool, filtered: bool) -> (
         ),
         (ListKind::Tracks | ListKind::Unrecognized(_), _) => ("filed_title", "filed_title, id"),
     };
+    // An artist's own records are on every shelf below the records of others,
+    // a newer server's among them.
+    let own = if !appears && matches!((kind, sort), (ListKind::Albums, SortKey::Discography)) {
+        format!(" AND shelf < {}", discography::APPEARS_ON)
+    } else {
+        String::new()
+    };
     let membership = if filtered {
         format!(" AND {key} IN (SELECT value FROM json_each(?))")
     } else {
         String::new()
     };
     (
-        format!("SELECT {key}, {section} FROM {source}{membership} ORDER BY {order}"),
-        format!("SELECT count(*) FROM {source}{membership}"),
+        format!("SELECT {key}, {section} FROM {source}{own}{membership} ORDER BY {order}"),
+        format!("SELECT count(*) FROM {source}{own}{membership}"),
     )
 }
 
@@ -298,18 +306,20 @@ fn year_label(row: &Row<'_>) -> rusqlite::Result<String> {
         .map_or_else(|| "No year".into(), |y| y.to_string()))
 }
 
+/// A row's section: its heading, and in a discography its shelf and the
+/// shelf's code. Two shelves this side does not know share a heading and no
+/// shelf, so a discography's sections part where the code changes.
 fn section(
     row: &Row<'_>,
     sort: &SortKey,
     now_ms: i64,
-) -> rusqlite::Result<(String, Option<Shelf>)> {
+) -> rusqlite::Result<(String, Option<Shelf>, Option<i64>)> {
     let label = match sort {
         SortKey::Discography => {
-            let shelf = Shelf::ALL
-                .get(row.get::<_, u8>(1)? as usize)
-                .cloned()
-                .unwrap_or(Shelf::Albums);
-            return Ok((shelf.label().to_owned(), Some(shelf)));
+            let code = row.get(1)?;
+            let shelf = discography::from_rank(code);
+            let label = shelf.as_ref().map_or(UNKNOWN_SHELF, Shelf::label);
+            return Ok((label.to_owned(), shelf, Some(code)));
         }
         SortKey::Year => year_label(row)?,
         SortKey::Added => row
@@ -317,8 +327,12 @@ fn section(
             .map_or_else(|| "Earlier".into(), |at| period(at, now_ms)),
         _ => fold::letter(row.get_ref(1)?.as_str_or_null()?.unwrap_or_default()).to_string(),
     };
-    Ok((label, None))
+    Ok((label, None, None))
 }
+
+/// The heading of a shelf this side does not know, as [`Shelf::label`] gives
+/// an unrecognized one.
+const UNKNOWN_SHELF: &str = "Other records";
 
 pub(super) fn resolve(
     connection: &Connection,
@@ -348,10 +362,18 @@ pub(super) fn resolve(
         }
         total
     } else {
+        let mut last_code = None;
         ordered.visit(connection, |index, row| {
             if sections_needed {
-                let (label, shelf) = section(row, &plan.sort, now_ms)?;
-                if sections.last().is_none_or(|last| last.label != label) {
+                let (label, shelf, code) = section(row, &plan.sort, now_ms)?;
+                if sections.last().is_none_or(|last| last.label != label) || code != last_code {
+                    if let Some(code) = code.filter(|_| shelf.is_none()) {
+                        tracing::warn!(
+                            code,
+                            "a discography holds a shelf this server does not know"
+                        );
+                    }
+                    last_code = code;
                     sections.push(Section {
                         label,
                         shelf,

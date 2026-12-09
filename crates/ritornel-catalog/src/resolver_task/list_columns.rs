@@ -248,7 +248,10 @@ pub(super) fn project(
                 ))?;
                 if listed {
                     let shelf_kind =
-                        discography::rank(&discography::shelf(primary, &grp.secondary_types, true));
+                        discography::rank(&discography::shelf(primary, &grp.secondary_types, true))
+                            .ok_or(Error::Invalid(
+                                "a record is filed on a shelf this server knows",
+                            ))?;
                     let appears = expanded
                         .then(|| rel_track_artists.get(&member.id))
                         .flatten()
@@ -257,7 +260,7 @@ pub(super) fn project(
                         .into_iter()
                         .flatten()
                         .map(|&aid| (aid, shelf_kind))
-                        .chain(appears.iter().map(|&aid| (aid, 4)))
+                        .chain(appears.iter().map(|&aid| (aid, discography::APPEARS_ON)))
                     {
                         desired_shelves
                             .entry((artist_id, tile_key))

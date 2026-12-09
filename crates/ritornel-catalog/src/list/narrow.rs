@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use ritornel_contract::{AlbumRef, Id, ListKind, MAX_FILTER_IDS, Predicate, RecordType};
 use rusqlite::{Connection, ToSql};
 
-use super::ListError;
+use super::{ListError, discography};
 use crate::Error;
 
 const DAY_MS: i64 = 86_400_000;
@@ -91,6 +91,11 @@ fn keys(connection: &Connection, sql: &str, params: &[&dyn ToSql]) -> Result<Has
         .collect::<Result<_, _>>()?)
 }
 
+/// An artist's own records, `?1`'s shelves below `?2`, the records of others:
+/// a range of the discography index rather than every shelf of theirs.
+pub(super) const OWN_RECORDS: &str =
+    "SELECT tile_key FROM artist_tile_shelf WHERE artist_id = ?1 AND shelf < ?2";
+
 pub(super) fn artist_members(
     connection: &Connection,
     kind: &ListKind,
@@ -98,11 +103,19 @@ pub(super) fn artist_members(
     appears: bool,
 ) -> Result<HashSet<i64>, Error> {
     if *kind == ListKind::Albums {
-        return keys(
-            connection,
-            "SELECT tile_key FROM artist_tile_shelf WHERE artist_id = ?1 AND (?2 OR shelf < 4)",
-            &[&artist, &appears],
-        );
+        return if appears {
+            keys(
+                connection,
+                "SELECT tile_key FROM artist_tile_shelf WHERE artist_id = ?1",
+                &[&artist],
+            )
+        } else {
+            keys(
+                connection,
+                OWN_RECORDS,
+                &[&artist, &discography::APPEARS_ON],
+            )
+        };
     }
     keys(
         connection,
