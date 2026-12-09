@@ -113,17 +113,19 @@ fn catalog_changed(changed: &[LibraryChange]) -> bool {
     changed.is_empty() || changed.iter().any(catalog)
 }
 
-/// Records of one kind, under the heading they are shown with.
+/// Records of one kind, under the heading they are shown with. `shelf` is
+/// `None` for a shelf the server does not know either: one a newer server
+/// filed records on.
 #[derive(Debug, Clone, PartialEq)]
 struct Shelved {
-    shelf: Shelf,
+    shelf: Option<Shelf>,
     heading: SharedString,
     records: Vec<AlbumTile>,
 }
 
 /// Albums into shelves, by the sections that say where each begins. A
-/// shelf this app knows is headed in its own words, and one it does not in
-/// the server's, if it gives any.
+/// shelf this app knows is headed in its own words, and one it does not, or
+/// that names none, in the server's, if it gives any.
 fn shelve(albums: &[AlbumTile], sections: &[Section]) -> Vec<Shelved> {
     let mut shelves = Vec::new();
     for (at, section) in sections.iter().enumerate() {
@@ -135,19 +137,20 @@ fn shelve(albums: &[AlbumTile], sections: &[Section]) -> Vec<Shelved> {
             .get(start..end.min(albums.len()))
             .unwrap_or_default()
             .to_vec();
-        if let Some(shelf) = section.shelf.clone()
-            && !records.is_empty()
-        {
-            let heading = match &shelf {
-                Shelf::Unrecognized(_) if !section.label.trim().is_empty() => &section.label,
-                known => known.label(),
-            };
-            shelves.push(Shelved {
-                heading: heading.to_owned().into(),
-                shelf,
-                records,
-            });
+        if records.is_empty() {
+            continue;
         }
+        let shelf = section.shelf.clone();
+        let heading = match &shelf {
+            Some(known) if known.is_known() => known.label(),
+            _ if !section.label.trim().is_empty() => &section.label,
+            _ => Shelf::Unrecognized(String::new()).label(),
+        };
+        shelves.push(Shelved {
+            heading: heading.to_owned().into(),
+            shelf,
+            records,
+        });
     }
     shelves
 }
@@ -1266,7 +1269,7 @@ impl Artist {
                 // wrap its last record and leave a hole where it stood.
                 let mut cards = div().w(px(wide)).flex().flex_col().gap(px(row_gap));
                 let mut cards_row = div().flex().gap(px(gap));
-                let appears = *shelf == Shelf::AppearsOn;
+                let appears = shelf.as_ref() == Some(&Shelf::AppearsOn);
                 for (index, tile) in records.iter().enumerate() {
                     if index > 0 && index % columns == 0 {
                         cards = cards.child(cards_row);
@@ -1285,7 +1288,7 @@ impl Artist {
                         row_bottom_max >= view_min && row_top_min <= view_max
                     };
                     cards_row = cards_row.child(self.card(
-                        card_id(shelf, index),
+                        card_id(shelf.as_ref(), at, index),
                         tile,
                         track,
                         words,
@@ -1460,10 +1463,17 @@ impl Artist {
     }
 }
 
-/// A record's card, by its shelf's word and its place on it: never the same
-/// for two shelves, whether this app knows them or not.
-fn card_id(shelf: &Shelf, index: usize) -> ElementId {
-    (SharedString::from(shelf.as_str().to_owned()), index).into()
+/// A record's card, by its shelf's word, or the shelf's place on the page
+/// where it has none, and its place on the shelf: never the same for two
+/// shelves, whether this app knows them or not.
+fn card_id(shelf: Option<&Shelf>, at: usize, index: usize) -> ElementId {
+    match shelf {
+        Some(shelf) => (SharedString::from(shelf.as_str().to_owned()), index).into(),
+        None => ElementId::NamedChild(
+            Arc::new(ElementId::Integer(at as u64)),
+            index.to_string().into(),
+        ),
+    }
 }
 
 fn gutter(width: f32) -> f32 {
@@ -1619,7 +1629,7 @@ impl Render for Artist {
 
         let artist = self.page.as_ref();
         let facts = artist.map_or_else(String::new, |artist| {
-            let counts: Vec<(Shelf, u64)> = self
+            let counts: Vec<(Option<Shelf>, u64)> = self
                 .shelves
                 .iter()
                 .map(|shelved| (shelved.shelf.clone(), shelved.records.len() as u64))
@@ -2163,11 +2173,11 @@ mod tests {
         ]));
     }
 
-    fn section(index: u64, shelf: Shelf, label: &str) -> Section {
+    fn section(index: u64, shelf: impl Into<Option<Shelf>>, label: &str) -> Section {
         Section {
             label: label.to_owned(),
             index,
-            shelf: Some(shelf),
+            shelf: shelf.into(),
         }
     }
 
@@ -2178,23 +2188,38 @@ mod tests {
             section(0, Shelf::Albums, "LPs"),
             section(1, vinyl.clone(), "Vinyl"),
             section(2, tape.clone(), " "),
+            section(3, None, "Other records"),
+            section(4, None, ""),
         ];
-        let shelves = shelve(&[album(0), album(1), album(2)], &sections);
-        let shelved = |shelf: &Shelf, heading: &'static str, n| Shelved {
-            shelf: shelf.clone(),
+        let albums: Vec<_> = (0..5).map(album).collect();
+        let shelves = shelve(&albums, &sections);
+        let shelved = |shelf: Option<&Shelf>, heading: &'static str, n| Shelved {
+            shelf: shelf.cloned(),
             heading: heading.into(),
             records: vec![album(n)],
         };
-        // A known shelf is headed in this app's words, and an unknown one
-        // in the server's, or "Other records" when it gives none.
+        // A known shelf is headed in this app's words, and an unknown one,
+        // or one the server names none for, in the server's, or "Other
+        // records" when it gives none.
         let expected = [
-            shelved(&Shelf::Albums, "Albums", 0),
-            shelved(&vinyl, "Vinyl", 1),
-            shelved(&tape, "Other records", 2),
+            shelved(Some(&Shelf::Albums), "Albums", 0),
+            shelved(Some(&vinyl), "Vinyl", 1),
+            shelved(Some(&tape), "Other records", 2),
+            shelved(None, "Other records", 3),
+            shelved(None, "Other records", 4),
         ];
         assert_eq!(shelves, expected);
-        assert_ne!(card_id(&vinyl, 0), card_id(&tape, 0));
-        assert_ne!(card_id(&vinyl, 0), card_id(&Shelf::Albums, 0));
+        let ids = [
+            card_id(Some(&Shelf::Albums), 0, 0),
+            card_id(Some(&vinyl), 1, 0),
+            card_id(Some(&tape), 2, 0),
+            card_id(None, 3, 0),
+            card_id(None, 4, 0),
+            card_id(Some(&Shelf::parse("3")), 5, 0),
+        ];
+        for (at, id) in ids.iter().enumerate() {
+            assert!(!ids.iter().skip(at + 1).any(|other| other == id), "{id:?}");
+        }
     }
 
     /// An invented album of theirs, the `n`th, with no cover.

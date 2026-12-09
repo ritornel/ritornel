@@ -841,7 +841,9 @@ impl Rows {
                     Kind::Single => RecordType::Single,
                 });
                 let marks: Vec<String> = album.marks.iter().map(|m| (*m).to_owned()).collect();
-                let shelf = discography::rank(&discography::shelf(ptype, &marks, true));
+                let shelf = discography::rank(&discography::shelf(ptype, &marks, true)).ok_or(
+                    Error::Invalid("a record is filed on a shelf this server knows"),
+                )?;
                 statements.shelf.execute((
                     owner_artist,
                     shelf,
@@ -853,7 +855,7 @@ impl Rows {
                 for &guest_artist in &guest_artists {
                     statements.shelf.execute((
                         guest_artist,
-                        4_i64,
+                        discography::APPEARS_ON,
                         first_year,
                         &filed_title,
                         group,

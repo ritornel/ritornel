@@ -11,7 +11,7 @@ use ritornel_contract::{
 };
 use rusqlite::Connection;
 
-use super::for_each_in;
+use super::{discography, for_each_in};
 use crate::Error;
 
 fn id(bytes: [u8; 16]) -> Id {
@@ -75,6 +75,20 @@ struct ArtistTile {
     art: Option<[u8; 16]>,
 }
 
+/// Artists' own records as the Albums list shows them, by the artists in
+/// `{}`. Most releases are listed: without statistics SQLite could otherwise
+/// scan them all rather than look up each artist's shelf.
+pub(super) fn own_records_sql() -> String {
+    format!(
+        "SELECT s.artist_id, r.id, r.sort_year, r.plain_title, p.public_uuid
+         FROM artist_tile_shelf s
+         JOIN release r ON r.tile_key = s.tile_key AND likely(r.listed = 1)
+         LEFT JOIN image p ON p.id = r.display_image_id
+         WHERE s.artist_id IN ({{}}) AND s.shelf < {}",
+        discography::APPEARS_ON
+    )
+}
+
 pub(super) fn artists(
     connection: &Connection,
     keys: &[i64],
@@ -98,23 +112,15 @@ pub(super) fn artists(
         .collect();
 
     let mut records: HashMap<i64, Vec<ArtistTile>> = HashMap::new();
-    for_each_in(
-        connection,
-        "SELECT s.artist_id, r.id, r.sort_year, r.plain_title, p.public_uuid
-         FROM artist_tile_shelf s JOIN release r ON r.tile_key = s.tile_key AND r.listed = 1
-         LEFT JOIN image p ON p.id = r.display_image_id
-         WHERE s.artist_id IN ({}) AND s.shelf < 4",
-        &live,
-        |row| {
-            records.entry(row.get(0)?).or_default().push(ArtistTile {
-                release: row.get(1)?,
-                year: row.get(2)?,
-                title_key: row.get(3)?,
-                art: row.get(4)?,
-            });
-            Ok(())
-        },
-    )?;
+    for_each_in(connection, &own_records_sql(), &live, |row| {
+        records.entry(row.get(0)?).or_default().push(ArtistTile {
+            release: row.get(1)?,
+            year: row.get(2)?,
+            title_key: row.get(3)?,
+            art: row.get(4)?,
+        });
+        Ok(())
+    })?;
 
     // Their portraits, by `artist_image`'s own key.
     let mut portraits: HashMap<i64, Id> = HashMap::new();

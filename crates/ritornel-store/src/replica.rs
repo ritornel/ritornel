@@ -368,4 +368,25 @@ mod tests {
         assert!(!mem_replica.exists());
         assert_eq!(std::fs::read_dir(out_dir.path()).unwrap().count(), 0);
     }
+
+    /// A shelf's code is open: a newer server may file records on a shelf
+    /// this one does not know, and both the library and its replica keep it.
+    #[test]
+    fn shelf_codes_are_open_but_not_negative() {
+        for schema in [crate::migrate::LIBRARY[0].sql, REPLICA_SCHEMA] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(schema).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            let shelve = |artist: i64, shelf: i64| {
+                conn.execute(
+                    "INSERT INTO artist_tile_shelf (artist_id, shelf, filed_title, tile_key, rev)
+                     VALUES (?1, ?2, 'a', 1, 1)",
+                    (artist, shelf),
+                )
+            };
+            shelve(1, 5).unwrap();
+            let err = shelve(2, -1).unwrap_err();
+            assert!(err.to_string().contains("CHECK constraint"), "{err}");
+        }
+    }
 }

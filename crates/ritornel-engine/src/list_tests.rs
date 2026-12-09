@@ -2659,6 +2659,108 @@ fn incremental_totals_match_full_history_rebuild_across_writes_and_curation() {
     assert_eq!(before_rebuild, after_rebuild);
 }
 
+/// Shelves a newer server filed records on are ones this side does not know:
+/// each is a section of its own with no shelf, newest first, before the
+/// records the artist appears on, and the artist's own.
+#[test]
+fn discography_unknown_shelves_are_own_sections_before_appears_on() {
+    use crate::invent::testing::tamper;
+    use crate::scan_tests::Rig;
+    use lofty::prelude::{ItemKey, TagExt};
+    use lofty::tag::{Tag, TagType};
+    use ritornel_contract::{Section, Shelf};
+
+    let mut rig = Rig::new();
+    let records = [
+        ("Early", "Main Act"),
+        ("Late", "Main Act"),
+        ("Newest", "Main Act"),
+        ("Oldest", "Main Act"),
+        ("Guested", "Other Act"),
+    ];
+    for (n, (title, album_artist)) in records.into_iter().enumerate() {
+        let path = format!("{title}/01.flac");
+        rig.put(&path, if n % 2 == 0 { "a.flac" } else { "b.flac" });
+        let mut tags = Tag::new(TagType::VorbisComments);
+        for (key, value) in [
+            (ItemKey::TrackTitle, title),
+            (ItemKey::AlbumTitle, title),
+            (ItemKey::TrackArtist, "Main Act"),
+            (ItemKey::AlbumArtist, album_artist),
+        ] {
+            tags.insert_text(key, value.into());
+        }
+        tags.save_to_path(rig.root().join(&path), Default::default())
+            .unwrap();
+    }
+    rig.scan();
+    tamper(
+        &rig.library,
+        "UPDATE artist_tile_shelf SET
+           shelf = CASE WHEN filed_title LIKE 'early%' OR filed_title LIKE 'late%' THEN 5
+                        WHEN filed_title LIKE 'newest%' OR filed_title LIKE 'oldest%' THEN 6
+                        ELSE shelf END,
+           year = CASE WHEN filed_title LIKE 'early%' THEN 2001
+                       WHEN filed_title LIKE 'late%' THEN 2020
+                       WHEN filed_title LIKE 'newest%' THEN 2026
+                       WHEN filed_title LIKE 'oldest%' THEN 1999
+                       ELSE year END",
+    );
+    let artist = rig
+        .library
+        .list_artists(&params(None))
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|artist| artist.name.as_deref() == Some("Main Act"))
+        .unwrap();
+    assert_eq!(artist.album_count, 4);
+    let of_artist = |predicate: Predicate, sort: SortKey| {
+        let page = rig
+            .library
+            .list_albums(&ListParams {
+                filter: Some(Filter {
+                    version: FILTER_VERSION,
+                    predicate,
+                }),
+                ..params(Some(sort))
+            })
+            .unwrap();
+        let titles: Vec<String> = page
+            .items
+            .iter()
+            .map(|album| album.title.clone().unwrap_or_default())
+            .collect();
+        (titles, page.sections.unwrap_or_default())
+    };
+    let other = |index| Section {
+        label: "Other records".to_owned(),
+        index,
+        shelf: None,
+    };
+
+    let with = Predicate::WithArtist {
+        artist_id: artist.artist_id,
+    };
+    let (titles, sections) = of_artist(with, SortKey::Discography);
+    assert_eq!(titles, ["Late", "Early", "Newest", "Oldest", "Guested"]);
+    let appears = Section {
+        label: "Appears on".to_owned(),
+        index: 4,
+        shelf: Some(Shelf::AppearsOn),
+    };
+    assert_eq!(sections, [other(0), other(2), appears]);
+
+    let by = || Predicate::ByArtist {
+        artist_id: artist.artist_id,
+    };
+    let (titles, sections) = of_artist(by(), SortKey::Discography);
+    assert_eq!(titles, ["Late", "Early", "Newest", "Oldest"]);
+    assert_eq!(sections, [other(0), other(2)]);
+    let (titles, _) = of_artist(by(), SortKey::Title);
+    assert_eq!(titles, ["Early", "Late", "Newest", "Oldest"]);
+}
+
 #[test]
 fn filtered_discography_guest_does_not_leak_sibling_edition() {
     use crate::scan_tests::Rig;
@@ -2794,7 +2896,7 @@ fn removing_last_guest_track_drops_release_from_unfiltered_discography() {
                       coalesce(t.display_artist_credit_id, rec.display_artist_credit_id)
                   AND acn.artist_id = s.artist_id
                  JOIN placement p ON p.track_id = t.id
-                 WHERE s.shelf = 4
+                 WHERE s.shelf = ?1
                    AND EXISTS (
                      SELECT 1 FROM track t2
                      WHERE t2.release_id = t.release_id AND t2.id <> t.id
@@ -2811,7 +2913,7 @@ fn removing_last_guest_track_drops_release_from_unfiltered_discography() {
                        AND r3.tile_key = s.tile_key AND acn3.artist_id = s.artist_id
                    )
                  LIMIT 1",
-                [],
+                [ritornel_catalog::list::discography::APPEARS_ON],
                 |r| {
                     let bytes: [u8; 16] = r.get::<_, Vec<u8>>(1)?.try_into().unwrap();
                     Ok((

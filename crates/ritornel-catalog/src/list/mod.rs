@@ -614,4 +614,58 @@ mod tests {
             );
         }
     }
+
+    /// An artist's own records are a range of the discography index, before
+    /// and after `ANALYZE`, with many records of others beside them and all
+    /// of them listed.
+    #[test]
+    fn own_records_queries_search_the_discography_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(ritornel_store::REPLICA_SCHEMA).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        let shelve = "INSERT INTO artist_tile_shelf (artist_id, shelf, filed_title, tile_key, rev)
+                      VALUES (?1, ?2, 'a', ?3, 1)";
+        for key in 0..2_000_i64 {
+            let shelf = if key < 2 {
+                0
+            } else {
+                super::discography::APPEARS_ON
+            };
+            conn.execute(shelve, (key % 3, shelf, key)).unwrap();
+            conn.execute(
+                "INSERT INTO release (id, public_uuid, release_group_id, tile_key, listed, rev)
+                 VALUES (?1, randomblob(16), ?1, ?1, 1, 1)",
+                [key],
+            )
+            .unwrap();
+        }
+        let explain = |sql: &str| -> String {
+            let sql = sql.replace("{}", "?");
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let params = vec![1_i64; stmt.parameter_count()];
+            let steps: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(params), |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            steps.join("; ")
+        };
+        let range = "USING COVERING INDEX discography (artist_id=? AND shelf<?)";
+        let (discography, count) =
+            open::list_sql(&ListKind::Albums, &SortKey::Discography, false, false);
+        for analyzed in [false, true] {
+            if analyzed {
+                conn.execute_batch("ANALYZE;").unwrap();
+            }
+            let own = [
+                rows::own_records_sql(),
+                super::narrow::OWN_RECORDS.to_owned(),
+            ];
+            for sql in own.iter().chain([&discography, &count]) {
+                let plan = explain(sql);
+                assert!(plan.contains(range), "analyzed={analyzed}: {plan}");
+                assert!(!plan.contains("SCAN"), "analyzed={analyzed}: {plan}");
+            }
+        }
+    }
 }

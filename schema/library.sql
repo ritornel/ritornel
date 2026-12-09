@@ -4,7 +4,7 @@
 --
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
---   0001_initial  0b2f3fee0fc323d06fffe2fe81d1f997c6e647bc35e83c55df5102222585d3e7
+--   0001_initial  fbd75e7965aacd83bbb9224b65644ca24f4d3261ed4307d65e5825e42726ea2d
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1597,7 +1597,7 @@ CREATE INDEX album_plays ON release (listed, plays DESC, filed_artist, (sort_yea
 
 CREATE TABLE artist_tile_shelf (
   artist_id    INTEGER NOT NULL REFERENCES artist(id),
-  shelf        INTEGER NOT NULL CHECK (shelf BETWEEN 0 AND 4),
+  shelf        INTEGER NOT NULL CHECK (shelf >= 0),
   year         INTEGER,
   filed_title  TEXT NOT NULL,
   tile_key     INTEGER NOT NULL,
