@@ -40,7 +40,12 @@ max_poison_into_inner = 117
 # Unique third-party normal dependency packages across all targets: every
 # package but the members of the root and apps/desktop workspaces (a path
 # crate outside both counts). Set to the exact counts at 5a2f7904.
-max_workspace_deps = 364
+# Raised from 364 on 2026-12-08: `mtp-rs` 0.43.1 pins `windows` and
+# `windows-core` to `=0.101.0` under `cfg(windows)`, while `cpal`, `souvlaki`
+# and `ritornel-windows` stay on `windows` 0.62, so 12 Windows-only
+# `windows-*` 0.101.0 crates sit beside their 0.62 copies. Lower it again
+# when those converge or `mtp-rs` gates its WPD backend behind a feature.
+max_workspace_deps = 376
 max_headless_hub_deps = 273
 max_desktop_deps = 556
 
