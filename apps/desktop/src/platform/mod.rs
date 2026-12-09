@@ -49,6 +49,30 @@ pub(crate) use system::{
     swiped_back,
 };
 
+#[cfg(target_os = "macos")]
+pub(crate) use mac::defer_native_quit;
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn defer_native_quit(
+    _stop: &crate::link::ServerStop,
+    _quitting: std::rc::Rc<std::cell::Cell<bool>>,
+) {
+}
+
+pub(crate) fn dismiss_windows_for_quit(cx: &mut gpui::App) {
+    #[cfg(target_os = "macos")]
+    if !cx.windows().is_empty() {
+        cx.hide();
+    }
+    #[cfg(not(target_os = "macos"))]
+    // The window dispatching Quit is still borrowed until the action returns.
+    cx.defer(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+}
+
 #[cfg(any(test, feature = "dev-tools"))]
 #[cfg(target_os = "macos")]
 pub(crate) use mac::keep_out_of_the_dock;

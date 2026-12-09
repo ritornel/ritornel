@@ -41,7 +41,7 @@ const TEST_SERVER_BIN_VAR: &str = "RITORNEL_TEST_SERVER_BIN";
 const REAL_SERVER_WAIT: Duration = Duration::from_secs(30);
 
 #[allow(clippy::expect_used, reason = "test helper")]
-fn must<T, E: Debug>(result: Result<T, E>, context: &str) -> T {
+pub(super) fn must<T, E: Debug>(result: Result<T, E>, context: &str) -> T {
     result.expect(context)
 }
 
@@ -73,7 +73,7 @@ fn server_bin_from(value: Option<OsString>) -> Result<PathBuf, String> {
 /// Builds a `Program` launching the real `ritornel-server` quietly on an
 /// ephemeral loopback port with null audio output and no host media/volume
 /// hooks.
-fn server_program() -> Result<Program, String> {
+pub(super) fn server_program() -> Result<Program, String> {
     let path = server_bin_from(std::env::var_os(TEST_SERVER_BIN_VAR))?;
     let mut program = Program::new(path);
     program.args = [
@@ -132,7 +132,7 @@ impl RealServerRig {
     }
 
     fn stop(&self) {
-        let _ = self.launcher.stop_owned(STOP_WAIT);
+        let _ = self.launcher.shutdown(STOP_WAIT);
     }
 }
 
@@ -142,7 +142,7 @@ impl Drop for RealServerRig {
     }
 }
 
-fn wait_until(
+pub(super) fn wait_until(
     cx: &mut gpui::TestAppContext,
     what: &str,
     mut ready: impl FnMut(&mut gpui::TestAppContext) -> bool,
@@ -303,7 +303,7 @@ fn link_launches_real_server_via_readiness_pipe_and_restates_on_library_create(
 
     // Drop held Net handles and stop the owned server cleanly.
     drop(initial_net);
-    link.read_with(cx, |link, _| link.stop_started());
+    futures::executor::block_on(link.read_with(cx, |link, _| link.stop_started()));
     assert!(!rig.data_dir().join("server.json").exists());
 }
 
@@ -380,13 +380,13 @@ fn desktop_settings_wall_and_art_queries_run_against_real_server(cx: &mut gpui::
     assert_eq!(missing_art, Err(NoArt::Missing));
 
     drop(net);
-    link.read_with(cx, |link, _| link.stop_started());
+    futures::executor::block_on(link.read_with(cx, |link, _| link.stop_started()));
 }
 
 #[gpui::test]
 fn link_recovers_when_real_server_restarts(cx: &mut gpui::TestAppContext) {
     cx.executor().allow_parking();
-    let owner = must(RealServerRig::new(), "real server rig setup");
+    let mut owner = must(RealServerRig::new(), "real server rig setup");
     let data_dir = owner.data_dir();
 
     // Start the real server via the first launcher before attaching `Link`.
@@ -436,7 +436,9 @@ fn link_recovers_when_real_server_restarts(cx: &mut gpui::TestAppContext) {
             })
     });
 
-    // Restart the real server on the same data directory and reconnect.
+    // A fresh launcher starts the next server in the same data directory.
+    let program = must(server_program(), "test server binary");
+    owner.launcher = Arc::new(Launcher::new(owner.data_dir(), Some(program)));
     must(
         rt().block_on(owner.launcher.find_or_start()),
         "server restart",
@@ -683,5 +685,5 @@ fn real_server_player_retarget_and_playback_lifecycle(cx: &mut gpui::TestAppCont
     });
 
     drop(net);
-    link.read_with(cx, |link, _| link.stop_started());
+    futures::executor::block_on(link.read_with(cx, |link, _| link.stop_started()));
 }

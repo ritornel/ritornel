@@ -31,8 +31,9 @@
 # 2026-12-08: 41 lines for the desktop occlusion, banner hand-off and wall anchor fixes (#735).
 # Raised by 72 more on 8 December for the strict readers of nested params (#697), which close what a
 # client sends while stored rows and answers stay tolerant; these are not among the 133 #642 takes back.
-cutover_max_shipped_loc = 181310
-max_shipped_loc = 181310
+# 2026-12-08: Atomic desktop state and supervised Quit add 164 shipped lines.
+cutover_max_shipped_loc = 181474
+max_shipped_loc = 181474
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
