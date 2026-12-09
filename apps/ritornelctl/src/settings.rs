@@ -6,8 +6,8 @@ use std::io::Write;
 
 use ritornel_client::contract::methods::{ServerSetSettings, ServerSettingsCall};
 use ritornel_client::contract::{
-    Awake, ListenNetwork, ListenOn, NoParams, ServerSettings, ServerSettingsSet, SetBy,
-    SetServerSettingsParams,
+    Awake, ListenNetwork, ListenOn, NoParams, OptionalSetting, ServerSettings, ServerSettingsSet,
+    SetBy, SetServerSettingsParams,
 };
 use ritornel_client::local;
 
@@ -105,6 +105,14 @@ fn given(value: String, set_by: SetBy) -> String {
     format!("{value} ({by})")
 }
 
+fn backup_dir(setting: &OptionalSetting) -> &str {
+    match setting.value.as_deref() {
+        Some(path) => path,
+        None if setting.set_by == SetBy::Default => "none",
+        None => "hidden",
+    }
+}
+
 fn render(settings: &ServerSettings) -> String {
     server::facts(&[
         (
@@ -136,11 +144,7 @@ fn render(settings: &ServerSettings) -> String {
         (
             "Backups",
             given(
-                settings
-                    .backup_dir
-                    .value
-                    .clone()
-                    .unwrap_or_else(|| "none".to_owned()),
+                backup_dir(&settings.backup_dir).to_owned(),
                 settings.backup_dir.set_by,
             ),
         ),
@@ -149,7 +153,7 @@ fn render(settings: &ServerSettings) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ritornel_client::contract::{LogLevel, OptionalSetting, Setting};
+    use ritornel_client::contract::{LogLevel, Setting};
 
     use super::*;
 
@@ -185,6 +189,25 @@ mod tests {
             args("sometimes", None),
         ] {
             assert!(matches!(awake(&wrong), Err(Error::Usage(_))), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn backup_folder_distinguishes_hidden_from_unset() {
+        for (set_by, expected) in [
+            (SetBy::Default, "none"),
+            (SetBy::File, "hidden"),
+            (SetBy::Environment, "hidden"),
+            (SetBy::Flag, "hidden"),
+            (SetBy::Call, "hidden"),
+        ] {
+            let mut setting = OptionalSetting {
+                value: None,
+                set_by,
+            };
+            assert_eq!(backup_dir(&setting), expected, "{set_by:?}");
+            setting.value = Some("daily backups".to_owned());
+            assert_eq!(backup_dir(&setting), "daily backups");
         }
     }
 

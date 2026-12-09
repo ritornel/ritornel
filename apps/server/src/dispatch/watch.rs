@@ -16,6 +16,8 @@ use tracing::{info, warn};
 use super::{Core, ServerRole, Stores, lock};
 use crate::watch::{Folder, Rescan, Signal, Watching};
 
+const WATCHING_DISABLED: &str = "watching is turned off";
+
 /// The params an automatic scan's job holds: what started it, which is how
 /// the status tells it from one asked for.
 #[derive(Serialize)]
@@ -87,7 +89,7 @@ impl Core {
         }
         match stores.server().watching() {
             Ok(true) => None,
-            Ok(false) => Some("watching is turned off".to_owned()),
+            Ok(false) => Some(WATCHING_DISABLED.to_owned()),
             Err(failed) => Some(failed.to_string()),
         }
     }
@@ -287,15 +289,11 @@ impl Core {
 
     /// What the status says of watching.
     pub(crate) fn watch_status(&self, stores: &Stores) -> WatchStatus {
-        let (off, shown) = self.watching().map(Watching::shown).unwrap_or_else(|| {
-            (
-                Some("this run of the server does not watch".to_owned()),
-                Vec::new(),
-            )
-        });
-        // The thread says what it last found, and the role or the setting
-        // may have changed since.
-        let off = off.or_else(|| self.watch_off_in(stores));
+        let (off, shown) = self.watching().map(Watching::shown).unwrap_or_default();
+        // Read the persisted setting even if the watcher last saw it disabled.
+        let off = off
+            .filter(|why| why != WATCHING_DISABLED)
+            .or_else(|| self.watch_off_in(stores));
         let folders = shown
             .into_iter()
             .map(|shown| {
