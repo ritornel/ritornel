@@ -115,6 +115,37 @@ export function knownEvent(params: EventFrame["params"]): params is Event {
   );
 }
 
+/** What this version reads of a tagged union, as `OPEN_TAGS` writes it. */
+type TagTree = { readonly [tag: string]: { readonly [member: string]: TagTree | readonly string[] } };
+
+/**
+ * Whether `value`, a tagged union a server writes as an `OpenValue`, is one
+ * this client reads, by its entry in `OPEN_TAGS`, narrowing it:
+ * `known(settings.format, OPEN_TAGS.DeviceFormat)`. Its `type` is one this
+ * version knows, and so is that of each required member that is itself a
+ * tagged union, however deep, as is each required member that is a closed
+ * list of words. Other members are not checked.
+ */
+export function known<T extends { readonly type: string }>(
+  value: OpenValue<T>,
+  tags: { readonly [K in T["type"]]: object },
+): value is T {
+  return readable(value, tags as TagTree);
+}
+
+function readable(value: unknown, tags: TagTree): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const tag = (value as { readonly type?: unknown }).type;
+  const members = typeof tag === "string" && Object.hasOwn(tags, tag) ? tags[tag] : undefined;
+  if (members === undefined) return false;
+  return Object.entries(members).every(([member, inner]) => {
+    const held = (value as { readonly [member: string]: unknown })[member];
+    return Array.isArray(inner)
+      ? typeof held === "string" && inner.includes(held)
+      : readable(held, inner as TagTree);
+  });
+}
+
 /** Applies a `servers` event for this server, returning an updated descriptor. */
 export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): Descriptor {
   if (event.server.serverId !== descriptor.serverId || event.server.revision < descriptor.revision) {

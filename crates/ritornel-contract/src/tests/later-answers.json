@@ -1,0 +1,150 @@
+{
+  "devices.get": {
+    "activity": "idle",
+    "attention": { "level": "none", "reasons": [] },
+    "capabilities": {
+      "coverSizes": [],
+      "eject": false,
+      "embeddedCover": false,
+      "id3v1": false,
+      "plays": false,
+      "removable": false,
+      "scrobble": false
+    },
+    "connection": { "attached": false },
+    "deviceId": "device_11111111111111111111111111111111",
+    "deviceRevision": 5,
+    "facts": { "albums": 0, "musicRoot": "", "tracks": 0 },
+    "family": "zune",
+    "icon": { "default": "zune" },
+    "kind": "portable",
+    "name": "Zune",
+    "rules": [
+      {
+        "albums": 1,
+        "bytes": 1000,
+        "cut": { "albums": 0, "bytes": 0, "tracks": 0 },
+        "list": "albums",
+        "query": {
+          "filter": {
+            "version": 1,
+            "where": {
+              "albums": [{ "id": "releasegroup_42424242424242424242424242424242", "type": "release_group" }],
+              "type": "albums"
+            }
+          }
+        },
+        "role": "in_order",
+        "syncRuleId": "syncrule_41414141414141414141414141414141",
+        "tracks": 10,
+        "unit": "tracks"
+      },
+      {
+        "albums": 2,
+        "bytes": 2000,
+        "cut": { "albums": 0, "bytes": 0, "tracks": 0 },
+        "list": "albums",
+        "query": { "filter": { "version": 1, "where": { "type": "mood", "mood": "calm" } } },
+        "role": "in_order",
+        "syncRuleId": "syncrule_43434343434343434343434343434343",
+        "tracks": 20,
+        "unit": "tracks"
+      },
+      {
+        "albums": 3,
+        "bytes": 3000,
+        "cut": { "albums": 0, "bytes": 0, "tracks": 0 },
+        "list": "albums",
+        "query": {},
+        "role": "shuffle",
+        "syncRuleId": "syncrule_44444444444444444444444444444444",
+        "tracks": 30,
+        "unit": "tracks"
+      }
+    ],
+    "rulesRevision": 2,
+    "settings": {
+      "coverPx": 300,
+      "format": { "target": { "bitrateKbps": 256, "type": "aac" }, "type": "encode" },
+      "id3v1": false,
+      "readPlays": false,
+      "scrobblePlays": false,
+      "whenFull": "fill"
+    },
+    "setup": "ready",
+    "start": { "canSync": false, "requiresAcceptCut": false, "requiresBeginAgain": false }
+  },
+  "jobs.list": {
+    "jobs": [
+      {
+        "bytes": 0,
+        "createdAtMs": 1700000000000,
+        "done": 0,
+        "failed": 0,
+        "jobId": "job_51515151515151515151515151515151",
+        "kind": "scan",
+        "skipped": 0,
+        "state": "running",
+        "target": { "sourceId": "source_52525252525252525252525252525252", "type": "source" }
+      },
+      {
+        "bytes": 0,
+        "createdAtMs": 1700000000000,
+        "done": 1,
+        "failed": 0,
+        "jobId": "job_53535353535353535353535353535353",
+        "kind": "export",
+        "label": "Writing the playlist",
+        "skipped": 0,
+        "state": "running",
+        "target": { "playlistId": "playlist_54545454545454545454545454545454", "type": "playlist" }
+      }
+    ]
+  },
+  "server.settings": {
+    "awake": { "setBy": "default", "value": { "type": "always" } },
+    "backupDir": { "setBy": "default" },
+    "cacheBudgetBytes": { "setBy": "default", "value": 1000000 },
+    "listen": { "setBy": "default", "value": { "network": "loopback", "port": 0 } },
+    "logLevel": { "setBy": "default", "value": "info" },
+    "name": { "setBy": "default", "value": "Hub" },
+    "transcode": {
+      "budgetBytes": { "setBy": "default", "value": 1000000 },
+      "derivatives": 0,
+      "encoders": [],
+      "profiles": {
+        "setBy": "file",
+        "value": {
+          "car": { "dsp": { "replayGain": "album" }, "target": { "bitrateKbps": 256, "type": "aac" } },
+          "lossless": { "dsp": { "replayGain": "off" }, "target": { "type": "flac" } }
+        }
+      },
+      "usedBytes": 0,
+      "workers": { "setBy": "default", "value": 2 }
+    }
+  },
+  "server.status": {
+    "freeDisk": {},
+    "name": "Hub",
+    "role": "hub",
+    "serverId": "server_55555555555555555555555555555555",
+    "transcode": {
+      "budgetBytes": { "setBy": "default", "value": 1000000 },
+      "derivatives": 0,
+      "encoders": [],
+      "profiles": {
+        "setBy": "file",
+        "value": {
+          "phone": {
+            "dsp": { "replayGain": "track" },
+            "target": { "mode": { "bitrateKbps": 192, "type": "abr" }, "type": "mp3" }
+          },
+          "portable": { "dsp": { "replayGain": "track" }, "target": { "mode": { "type": "v0" }, "type": "mp3" } }
+        }
+      },
+      "usedBytes": 0,
+      "workers": { "setBy": "default", "value": 2 }
+    },
+    "versions": { "contract": 19, "server": "0.3.0", "serverSchema": 1, "sqlite": "3.50.0" }
+  }
+}

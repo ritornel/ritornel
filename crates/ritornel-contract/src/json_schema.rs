@@ -42,6 +42,9 @@ mod open_params;
 #[path = "tests/stored_at_rest.rs"]
 mod stored_at_rest;
 
+#[path = "tests/open_values.rs"]
+mod open_values;
+
 /// Types that a call's params read strictly, though serde reads them
 /// tolerantly elsewhere, as from a stored row.
 const STRICT_WITHIN_PARAMS: &[&str] = &[
@@ -68,6 +71,34 @@ const OPEN_IN_ANSWERS: &[&str] = &["ListKind", "Permission", "SortKey", "TokenRo
 
 /// The file, from the repository root.
 const FILE: &str = "contract/contract.json";
+
+/// What [`document_for`] defines in `fromServer` apart from any call: the
+/// receipt, the greeting's words and the bodies of routes. Each is a root of
+/// its own, whatever else names it. `SUPPORT` in scripts/contract_schema.py
+/// lists the same.
+pub(super) const SUPPORT_ROOTS: &[&str] = &[
+    "Health",
+    "LinkGranted",
+    "Permission",
+    "PublicDescriptor",
+    "Receipt",
+    "SocketTicket",
+    "TokenRole",
+    "Topic",
+];
+
+/// The schema of `T` that an `OpenValue<T>` position holds, if `node` is
+/// one: `anyOf` it or any object, marked open.
+pub(super) fn open_value(node: &Value) -> Option<&Value> {
+    match node["anyOf"].as_array()?.as_slice() {
+        [known, any]
+            if node["x-ritornel-enum-class"] == "open" && *any == json!({ "type": "object" }) =>
+        {
+            Some(known)
+        }
+        _ => None,
+    }
+}
 
 /// The definitions of what a client sends a server: the params of a call
 /// and the body of a `POST`. Each is the type as serde reads it.
@@ -334,7 +365,7 @@ pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> V
     // the receipt, which each command's result holds as fields of its own.
     let event = sides.from_server.subschema_for::<Event>();
     let error = sides.from_server.subschema_for::<RpcError>();
-    // Keep these standalone roots in sync with `support` in scripts/contract_schema.py.
+    // Keep these standalone roots in sync with `SUPPORT_ROOTS`.
     sides.from_server.subschema_for::<Receipt>();
     sides.from_server.subschema_for::<Topic>();
     sides.from_server.subschema_for::<Permission>();

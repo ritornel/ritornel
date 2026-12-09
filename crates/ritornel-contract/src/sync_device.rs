@@ -11,7 +11,7 @@ use crate::transcode::{Mp3, Vbr};
 use crate::{
     CommandId, DeviceId, ImageId, JobId, ServerId, SyncActionId, SyncRuleId, SyncRunId, TrackId,
 };
-use crate::{Format, Job, ListKind, Patch, Query, Receipt, SortKey};
+use crate::{Format, Job, ListKind, OpenValue, Patch, Query, Receipt, SortKey};
 
 /// The most rows one `devices.actions`, `devices.music`, `devices.plays` or
 /// `devices.unmanaged` answers.
@@ -637,8 +637,9 @@ pub enum DeviceLogClock {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceSettings {
-    /// Its format.
-    pub format: DeviceFormat,
+    /// Its format, kept whole when it is one a newer server names that this
+    /// side cannot read.
+    pub format: OpenValue<DeviceFormat>,
     /// What a folder is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_purpose: Option<DevicePurpose>,
@@ -1112,8 +1113,9 @@ pub struct DeviceDetail {
     pub room: Option<DeviceRoom>,
     /// Its settings.
     pub settings: DeviceSettings,
-    /// What it holds, in order.
-    pub rules: Vec<SyncRule>,
+    /// What it holds, in order, each rule this side cannot read kept whole
+    /// in its place.
+    pub rules: Vec<OpenValue<SyncRule>>,
     /// Moves whenever `rules` changes; pass as `expectedRulesRevision` on
     /// `devices.set` when editing the rule list.
     pub rules_revision: u64,
@@ -1128,6 +1130,18 @@ pub struct DeviceDetail {
     /// The plays read from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plays: Option<DevicePlayCounts>,
+}
+
+impl DeviceDetail {
+    /// Its rules as they are set, to send back whole with `devices.set`, or
+    /// `None` when it holds one this side cannot read and so cannot send.
+    pub fn rule_specs(&self) -> Option<Vec<SyncRuleSpec>> {
+        let specs = self
+            .rules
+            .iter()
+            .map(|rule| Some(rule.known()?.spec.clone()));
+        specs.collect()
+    }
 }
 
 // -------------------------------------------------------- devices.formats
@@ -1149,8 +1163,9 @@ pub struct DeviceEncoder {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, ts(optional_fields))]
 pub struct DeviceFormatOffer {
-    /// The format.
-    pub format: DeviceFormat,
+    /// The format, kept whole when it is one a newer server names that this
+    /// side cannot read.
+    pub format: OpenValue<DeviceFormat>,
     /// The encoder it needs, where it needs one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder: Option<DeviceEncoder>,
@@ -2170,7 +2185,7 @@ mod tests {
             target: DeviceLossyTarget::Mp3 { mode: Mp3::V0 },
         };
         let mut settings = DeviceSettings {
-            format,
+            format: format.into(),
             folder_purpose: None,
             cover_px: Some(500),
             id3v1: false,
@@ -2558,10 +2573,9 @@ mod tests {
         wire
     }
 
-    #[test]
-    fn device_detail_tolerates_additive_rule_fields() {
-        let id = Id::from_bytes([0x11; 16]);
-        let mut detail_wire = serde_json::to_value(DeviceDetail {
+    /// A device as `devices.get` answers, with no rules.
+    fn zune_detail_wire(id: Id) -> serde_json::Value {
+        serde_json::to_value(DeviceDetail {
             device: Device {
                 device_id: DeviceId::from(id),
                 kind: DeviceKind::Portable,
@@ -2599,7 +2613,8 @@ mod tests {
             settings: DeviceSettings {
                 format: DeviceFormat::Lossless {
                     hi_res: DeviceHiRes::AsIs,
-                },
+                }
+                .into(),
                 folder_purpose: None,
                 cover_px: Some(300),
                 id3v1: false,
@@ -2620,10 +2635,35 @@ mod tests {
             run: None,
             plays: None,
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn device_detail_tolerates_additive_rule_fields() {
+        let id = Id::from_bytes([0x11; 16]);
+        let mut detail_wire = zune_detail_wire(id);
         detail_wire["rules"] = json!([zune_rule_wire_with_future_fields(id)]);
         let decoded = serde_json::from_value::<DeviceDetail>(detail_wire).unwrap();
         assert_eq!(decoded.rules.len(), 1);
+        assert!(decoded.rules[0].known().is_some());
+        assert_eq!(decoded.rule_specs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rule_specs_none_while_any_rule_is_unrecognized() {
+        let id = Id::from_bytes([0x11; 16]);
+        let mut detail_wire = zune_detail_wire(id);
+        let readable = zune_rule_wire_with_future_fields(id);
+        let mut later = readable.clone();
+        later["role"] = json!("shuffle");
+        detail_wire["rules"] = json!([readable, later]);
+        let decoded = serde_json::from_value::<DeviceDetail>(detail_wire).unwrap();
+        assert!(decoded.rules[0].known().is_some());
+        assert!(
+            matches!(&decoded.rules[1], OpenValue::Unrecognized(rule) if rule["role"] == "shuffle")
+        );
+        assert_eq!(serde_json::to_value(&decoded.rules[1]).unwrap(), later);
+        assert_eq!(decoded.rule_specs(), None);
     }
 
     #[test]

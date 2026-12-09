@@ -813,7 +813,7 @@ pub(crate) fn format_offers(
             &master,
         );
         offers.push(DeviceFormatOffer {
-            format,
+            format: format.into(),
             encoder: id.map(|id| ritornel_contract::DeviceEncoder {
                 family: id.family.to_owned(),
                 version: id.version,

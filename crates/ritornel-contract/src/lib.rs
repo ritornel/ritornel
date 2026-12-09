@@ -160,7 +160,7 @@ pub use methods::{
     HubOnly, LinkAccess, METHODS, Method, MethodInfo, MethodKind, MethodVisitor, OnSatellite,
     visit_methods,
 };
-pub use open::OpenEnum;
+pub use open::{OpenEnum, OpenValue};
 pub use pages::{
     AlbumGetParams, AlbumPage, AlbumVersion, ArtistGetParams, ArtistPage, DominantColor, RecordType,
 };

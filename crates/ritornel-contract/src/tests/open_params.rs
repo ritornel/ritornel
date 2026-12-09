@@ -2,6 +2,9 @@
 //! open enum to the places where a request must refuse an unknown word.
 //! The object probes populate optional fields, array items and tagged arms
 //! from the committed receiving schema, then exercise shape and field checks.
+//! Another follows every union params take that is tagged by `type`, however
+//! deep, to the places where a request must refuse a tag it does not know,
+//! though an answer may hold the same type open (an `OpenValue`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -77,16 +80,16 @@ fn committed() -> Value {
 struct Schema<'a> {
     defs: &'a Map<String, Value>,
     all_fields: bool,
-    /// The open enums params take: open where a server writes them, and
-    /// defined in `toServer` too.
-    open: BTreeSet<&'a str>,
+    /// The definitions the paths lead to: by default, the open enums params
+    /// take, open where a server writes them and defined in `toServer` too.
+    targets: BTreeSet<&'a str>,
 }
 
 impl<'a> Schema<'a> {
     fn new(document: &'a Value) -> Self {
         let defs = document["$defs"][TO_SERVER]["$defs"].as_object().unwrap();
         let answers = document["$defs"][FROM_SERVER]["$defs"].as_object().unwrap();
-        let open = answers
+        let targets = answers
             .iter()
             .filter(|(name, schema)| {
                 schema["x-ritornel-enum-class"] == "open" && defs.contains_key(*name)
@@ -95,7 +98,28 @@ impl<'a> Schema<'a> {
             .collect();
         Self {
             defs,
-            open,
+            targets,
+            all_fields: false,
+        }
+    }
+
+    /// Paths to the unions params take that are tagged by `type`.
+    fn tagged_unions(document: &'a Value) -> Self {
+        let defs = document["$defs"][TO_SERVER]["$defs"].as_object().unwrap();
+        let tagged = |schema: &Value| {
+            let variants = schema["oneOf"].as_array().into_iter().flatten();
+            let mut tags =
+                variants.map(|variant| variant["properties"]["type"]["const"].is_string());
+            schema["oneOf"].is_array() && tags.all(|tag| tag)
+        };
+        let targets = defs
+            .iter()
+            .filter(|(_, schema)| tagged(schema))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        Self {
+            defs,
+            targets,
             all_fields: false,
         }
     }
@@ -106,15 +130,17 @@ impl<'a> Schema<'a> {
         (name, schema)
     }
 
-    /// Every way from `schema` to an open enum within it. `within` holds
-    /// the definitions on the way, so a recursive one is followed once.
+    /// Every way from `schema` to a target within it, and on within the
+    /// target. `within` holds the definitions on the way, so a recursive one
+    /// is followed once.
     fn paths(&self, schema: &'a Value, within: &mut Vec<&'a str>) -> Vec<Vec<Step>> {
         let mut found = Vec::new();
         if let Some(reference) = schema["$ref"].as_str() {
             let (name, def) = self.named(reference);
-            if self.open.contains(name) {
+            if self.targets.contains(name) {
                 found.push(vec![Step::Word(name.to_owned())]);
-            } else if !within.contains(&name) {
+            }
+            if !within.contains(&name) {
                 within.push(name);
                 under(&mut found, &Step::Ref, self.paths(def, within));
                 within.pop();
@@ -351,7 +377,7 @@ fn every_open_word_in_params_is_refused_when_unknown() {
     }
     // What the schema says is open in params is what the generator opened.
     let generated: BTreeSet<&str> = OPEN_IN_ANSWERS.iter().copied().collect();
-    assert_eq!(schema.open, generated);
+    assert_eq!(schema.targets, generated);
     assert!(
         !types.is_empty() && tried >= types.len(),
         "{tried} in {types:?}"
@@ -522,4 +548,44 @@ fn a_positional_link_request_keeps_its_version_error_before_its_shape_error() {
         link_body(&body(19, 18), own),
         Err(LinkBodyError::Invalid(why)) if why == "body: expected an object"
     ));
+}
+
+#[test]
+fn every_tagged_union_in_params_refuses_an_unknown_type() {
+    let document = committed();
+    let schema = Schema::tagged_unions(&document);
+    let mut readers = Readers::default();
+    visit_methods(&mut readers);
+    let mut unions = BTreeSet::new();
+    for (method, row) in document["methods"].as_object().unwrap() {
+        let params = &row["params"];
+        let read = readers.0[method.as_str()];
+        for path in schema.paths(params, &mut Vec::new()) {
+            let Some(Step::Word(union)) = path.last() else {
+                unreachable!()
+            };
+            let least = |def: &Value| schema.value(def, &[], &|_| unreachable!());
+            let with_known = schema.value(params, &path, &least);
+            read(with_known.clone())
+                .unwrap_or_else(|why| panic!("{method} {path:?} {with_known}: {why}"));
+            let with_unknown = schema.value(params, &path, &|_| json!({ "type": UNKNOWN }));
+            let why = read(with_unknown.clone()).err().unwrap_or_else(|| {
+                panic!("{method} reads {union} of type {UNKNOWN:?} at {path:?}: {with_unknown}")
+            });
+            assert!(why.contains(UNKNOWN), "{method} {path:?}: {why}");
+            unions.insert(union.clone());
+        }
+    }
+    for union in [
+        "DeviceFormat",
+        "DeviceLossyTarget",
+        "Mp3",
+        "Predicate",
+        "AlbumRef",
+    ] {
+        assert!(
+            unions.contains(union),
+            "no params were tried with {union}: {unions:?}"
+        );
+    }
 }

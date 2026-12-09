@@ -236,6 +236,9 @@ fn field_type(s: &Value, types: &Names) -> String {
     if let Some(r) = s["$ref"].as_str() {
         return types.reference(r);
     }
+    if let Some(known) = json_schema::open_value(s) {
+        return format!("OpenValue<{}>", field_type(known, types));
+    }
     if let Some(inner) = nullable(s) {
         return format!("{}?", field_type(&inner, types));
     }

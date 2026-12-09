@@ -1628,8 +1628,7 @@ impl DevicesPage {
             });
             return (div().children(problem), None);
         };
-        let rules: Vec<_> = model.rules().into_iter().map(|(spec, _)| spec).collect();
-        let tiles = tiles::of(open, detail, settings, &rules, clock);
+        let tiles = tiles::of(open, detail, settings, &model.rules(), clock);
         let shown = match open.view() {
             View::Changes => self.changes_view(model, open, detail, clock, cx),
             View::OnDevice => self.on_device_view(open, detail, clock, cx),

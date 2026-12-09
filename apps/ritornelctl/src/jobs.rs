@@ -365,14 +365,28 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn job_of_newer_target_listed_and_passed_on_whole() {
+        let mut later = serde_json::to_value(job()).unwrap();
+        later["target"] = serde_json::json!({ "type": "playlist", "playlistId": "playlist_1" });
+        let list: JobsList =
+            serde_json::from_value(serde_json::json!({ "jobs": [later] })).unwrap();
+        assert!(render_list(&list).contains("scan  succeeded"));
+        // `--json` passes it on as it came.
+        assert_eq!(serde_json::to_value(&list.jobs[0]).unwrap(), later);
+    }
+
     /// A scan that has ended, as the server reports it.
     pub(crate) fn job() -> Job {
         Job {
             job_id: (Id::from_bytes([0x10; 16])).into(),
             kind: "scan".to_owned(),
-            target: Some(JobTarget::Source {
-                source_id: Id::from_bytes([0x50; 16]).into(),
-            }),
+            target: Some(
+                JobTarget::Source {
+                    source_id: Id::from_bytes([0x50; 16]).into(),
+                }
+                .into(),
+            ),
             state: JobState::Succeeded,
             done: 1500,
             total: Some(14_000),

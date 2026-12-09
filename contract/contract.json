@@ -2629,9 +2629,17 @@
               "description": "How much room it has."
             },
             "rules": {
-              "description": "What it holds, in order.",
+              "description": "What it holds, in order, each rule this side cannot read kept whole in its place.",
               "items": {
-                "$ref": "#/$defs/fromServer/$defs/SyncRule"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/fromServer/$defs/SyncRule"
+                  },
+                  {
+                    "type": "object"
+                  }
+                ],
+                "x-ritornel-enum-class": "open"
               },
               "type": "array"
             },
@@ -2884,8 +2892,16 @@
               "type": "boolean"
             },
             "format": {
-              "$ref": "#/$defs/fromServer/$defs/DeviceFormat",
-              "description": "The format."
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/DeviceFormat"
+                },
+                {
+                  "type": "object"
+                }
+              ],
+              "description": "The format, kept whole when it is one a newer server names that this side cannot read.",
+              "x-ritornel-enum-class": "open"
             },
             "overBytes": {
               "description": "How far they are from fitting, when they do not.",
@@ -3936,8 +3952,16 @@
               "description": "What a folder is for."
             },
             "format": {
-              "$ref": "#/$defs/fromServer/$defs/DeviceFormat",
-              "description": "Its format."
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/DeviceFormat"
+                },
+                {
+                  "type": "object"
+                }
+              ],
+              "description": "Its format, kept whole when it is one a newer server names that this side cannot read.",
+              "x-ritornel-enum-class": "open"
             },
             "id3v1": {
               "description": "Whether an MP3 also ends in an ID3v1 tag.",
@@ -7765,8 +7789,16 @@
               "description": "What a sync of an account's history has read so far, and at its end what came out."
             },
             "target": {
-              "$ref": "#/$defs/fromServer/$defs/JobTarget",
-              "description": "What it works on."
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/JobTarget"
+                },
+                {
+                  "type": "object"
+                }
+              ],
+              "description": "What it works on, kept whole when it is something a newer server names that this side cannot read.",
+              "x-ritornel-enum-class": "open"
             },
             "total": {
               "description": "Items in all. It is left out while that is not known.",
@@ -11260,8 +11292,16 @@
               "description": "Sample processing for this profile."
             },
             "target": {
-              "$ref": "#/$defs/fromServer/$defs/Target",
-              "description": "Output codec and encoder options."
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/fromServer/$defs/Target"
+                },
+                {
+                  "type": "object"
+                }
+              ],
+              "description": "Output codec and encoder options, kept whole when they are ones a newer server names that this side cannot read.",
+              "x-ritornel-enum-class": "open"
             }
           },
           "required": [

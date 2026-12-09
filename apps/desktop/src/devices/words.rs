@@ -10,9 +10,9 @@ use ritornel_contract::{
     DeviceHiRes, DeviceHow, DeviceKind, DeviceLogClock, DeviceLossyTarget, DeviceMode,
     DeviceNotSent, DeviceOnConnect, DeviceOnLibraryChange, DeviceOutcome, DevicePendingChange,
     DevicePlay, DeviceProbeNote, DeviceProblemReason, DevicePurpose, DeviceSetup, DeviceSpeed,
-    DeviceUnit, DeviceWhenFull, Filter, Format, ListKind, Predicate, Query, RecordType, SortKey,
-    SyncActionErrorCode, SyncActionKind, SyncActionReason, SyncActionState, SyncRuleSpec, SyncRun,
-    SyncRunErrorCode, SyncStepName, SyncStepState,
+    DeviceUnit, DeviceWhenFull, Filter, Format, ListKind, OpenValue, Predicate, Query, RecordType,
+    SortKey, SyncActionErrorCode, SyncActionKind, SyncActionReason, SyncActionState, SyncRuleSpec,
+    SyncRun, SyncRunErrorCode, SyncStepName, SyncStepState,
 };
 
 use crate::marks::Mark;
@@ -782,6 +782,17 @@ pub(crate) fn format(format: &DeviceFormat) -> String {
         DeviceFormat::Encode { target } => target_name(target),
     }
 }
+
+/// A device's format as the hub says it, which a newer hub may name in a way
+/// this version cannot read.
+pub(crate) fn open_format(format: &OpenValue<DeviceFormat>) -> String {
+    format
+        .known()
+        .map_or_else(|| "Not known to this version".to_owned(), self::format)
+}
+
+/// What a rule a newer hub holds, and this version cannot read, is shown as.
+pub(crate) const UNREADABLE_RULE: &str = "A rule this version of the app can’t show";
 
 fn target_name(target: &DeviceLossyTarget) -> String {
     match target {

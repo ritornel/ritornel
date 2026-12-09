@@ -7,11 +7,11 @@
 //! bytes and room the bar's.
 
 use ritornel_contract::{
-    DeviceDetail, DeviceOutcome, DeviceRole, DeviceSettings, DeviceUnit, SyncRuleSpec, SyncStepName,
+    DeviceDetail, DeviceOutcome, DeviceRole, DeviceSettings, DeviceUnit, SyncStepName,
 };
 
 use super::changes;
-use super::model::{Open, View};
+use super::model::{Open, ShownRule, View};
 use super::words::{self, size, span};
 use crate::settings::words::{Clock, when};
 use crate::theme::Status;
@@ -66,7 +66,7 @@ pub(super) fn of(
     open: &Open,
     detail: &DeviceDetail,
     settings: &DeviceSettings,
-    specs: &[SyncRuleSpec],
+    rules: &[ShownRule<'_>],
     clock: &Clock,
 ) -> Vec<Tile> {
     // What was last seen of a device that is away is said, and said quietly.
@@ -76,7 +76,7 @@ pub(super) fn of(
             stale,
             ..changes(open, detail)
         },
-        rules(detail, specs),
+        self::rules(detail, rules),
     ];
     if detail.capabilities.plays {
         tiles.push(history(detail, settings, clock));
@@ -239,10 +239,10 @@ fn on_device(detail: &DeviceDetail) -> Tile {
     }
 }
 
-fn rules(detail: &DeviceDetail, specs: &[SyncRuleSpec]) -> Tile {
-    let rules = specs
+fn rules(detail: &DeviceDetail, shown: &[ShownRule<'_>]) -> Tile {
+    let rules = shown
         .iter()
-        .filter(|spec| spec.role != DeviceRole::Exclude)
+        .filter(|rule| rule.role() != Some(DeviceRole::Exclude))
         .count() as u64;
     let value = if rules > 0 {
         plural(rules, "rule")

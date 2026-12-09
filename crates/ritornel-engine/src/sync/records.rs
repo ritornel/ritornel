@@ -568,7 +568,8 @@ fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
             settings: DeviceSettings {
                 format: DeviceFormat::Lossless {
                     hi_res: DeviceHiRes::AsIs,
-                },
+                }
+                .into(),
                 folder_purpose: None,
                 cover_px: px(10)?,
                 id3v1: row.get(11)?,
@@ -622,7 +623,8 @@ impl Bare {
         } = self;
         target.kind = of_word(words.kind)?;
         target.setup = of_word(words.setup)?;
-        target.settings.format = serde_json::from_str(&words.format)?;
+        // Read as the closed type: a stored format is one this server wrote.
+        target.settings.format = serde_json::from_str::<DeviceFormat>(&words.format)?.into();
         target.settings.folder_purpose = words.purpose.and_then(|word| match of_word(word.clone()) {
             Ok(purpose) => Some(purpose),
             Err(_) => {

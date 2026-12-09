@@ -84,11 +84,12 @@ pub enum Target {
 }
 
 /// An effective profile as reported by the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct Profile {
-    /// Output codec and encoder options.
-    pub target: Target,
+    /// Output codec and encoder options, kept whole when they are ones a
+    /// newer server names that this side cannot read.
+    pub target: crate::OpenValue<Target>,
     /// Sample processing for this profile.
     #[serde(default)]
     pub dsp: Dsp,

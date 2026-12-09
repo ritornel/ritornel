@@ -43,8 +43,10 @@
 # sessions refuse a word the server does not know.
 # 2026-12-08: 5 lines to read a link session's unknown stored role as none, with a warning,
 # rather than fail the hub's start.
-cutover_max_shipped_loc = 181886
-max_shipped_loc = 181886
+# 2026-12-08: 139 lines for `OpenValue` at the four outermost answer positions, with the clients
+# that show and keep what a newer server writes there.
+cutover_max_shipped_loc = 182025
+max_shipped_loc = 182025
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -84,7 +86,9 @@ max_rpcs = 116
 # Raised by 1 on 8 December for `Open`, the generated type through which
 # `SyncRule` and the response fields only a server writes read their open
 # word lists, so none is written by hand.
-max_wire_types = 501
+# 2026-12-08: raised by 1 for `OpenValue`, the generated type that keeps a whole value a newer
+# server writes at an outermost answer position.
+max_wire_types = 502
 
 [binaries]
 # Stripped arm64 Linux release binary ceilings in MiB (enforced by scripts/player-footprint.sh).

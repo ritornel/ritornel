@@ -72,6 +72,81 @@ pub(crate) fn check_known<T: OpenEnum, E: serde::de::Error>(
     }
 }
 
+/// A value of `T` where a server writes it whole as one answer's part: one
+/// this side reads, or an object a newer server writes that it cannot. `T`
+/// stays closed in params and at rest; only the place it sits in an answer is
+/// open.
+///
+/// Read from a JSON object: as `T` when `T` reads it, and otherwise kept
+/// whole as `Unrecognized`, whether its tag is one this side does not know
+/// or its body is one it cannot read. Anything but an object is refused.
+/// Written back as it came, so a value printed (`ritornelctl --json`) or
+/// relayed loses nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum OpenValue<T> {
+    /// A value this side reads.
+    #[cfg_attr(test, ts(untagged))]
+    Known(T),
+    /// An object a newer server writes, kept as it came.
+    #[cfg_attr(test, ts(untagged, type = "{ readonly [member: string]: unknown }"))]
+    Unrecognized(serde_json::Map<String, serde_json::Value>),
+}
+
+impl<T> OpenValue<T> {
+    /// The value, if this side reads it.
+    pub const fn known(&self) -> Option<&T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Unrecognized(_) => None,
+        }
+    }
+}
+
+impl<T> From<T> for OpenValue<T> {
+    fn from(value: T) -> Self {
+        Self::Known(value)
+    }
+}
+
+impl<T: serde::Serialize> serde::Serialize for OpenValue<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Known(value) => value.serialize(serializer),
+            Self::Unrecognized(object) => object.serialize(serializer),
+        }
+    }
+}
+
+impl<'de, T: serde::de::DeserializeOwned> serde::Deserialize<'de> for OpenValue<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let object = serde_json::Map::deserialize(deserializer)?;
+        Ok(match T::deserialize(&object) {
+            Ok(value) => Self::Known(value),
+            Err(_) => Self::Unrecognized(object),
+        })
+    }
+}
+
+/// Inline where it sits: `T`, or any object, marked open.
+#[cfg(test)]
+impl<T: schemars::JsonSchema> schemars::JsonSchema for OpenValue<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        format!("OpenValue_of_{}", T::schema_name()).into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [generator.subschema_for::<T>(), { "type": "object" }],
+            "x-ritornel-enum-class": "open",
+        })
+    }
+}
+
 /// A word of `T` as a server writes it: one of `T`, or one a newer server
 /// adds. Params take only `T`.
 // TypeScript's view of an `in_params` open enum where only a server writes
@@ -250,6 +325,56 @@ mod tests {
         // Only a string is a word.
         assert!(serde_json::from_value::<ErrorCode>(json!(3)).is_err());
         assert!(serde_json::from_value::<Topic>(json!({ "topic": "servers" })).is_err());
+    }
+
+    mod open_value {
+        use super::*;
+
+        fn read(wire: &Value) -> Result<OpenValue<DeviceFormat>, serde_json::Error> {
+            serde_json::from_value(wire.clone())
+        }
+
+        #[test]
+        fn known_is_read_and_written_as_its_type() {
+            let wire = json!({ "type": "lossless", "hiRes": "cd" });
+            let read = read(&wire).unwrap();
+            let lossless = DeviceFormat::Lossless {
+                hi_res: DeviceHiRes::Cd,
+            };
+            assert_eq!(read.known(), Some(&lossless));
+            assert_eq!(serde_json::to_value(&read).unwrap(), wire);
+        }
+
+        #[test]
+        fn unknown_variant_kept_whole() {
+            let wire = json!({ "type": "aac", "bitrateKbps": 256, "profile": { "he": true } });
+            let read = read(&wire).unwrap();
+            assert!(matches!(&read, OpenValue::Unrecognized(kept) if kept["type"] == "aac"));
+            assert_eq!(printed::<OpenValue<DeviceFormat>>(&wire), wire);
+        }
+
+        #[test]
+        fn known_variant_with_unreadable_body_kept_whole() {
+            let wire = json!({
+                "type": "encode",
+                "target": { "type": "mp3", "mode": { "type": "abr", "bitrateKbps": 192 } },
+            });
+            assert_eq!(read(&wire).unwrap().known(), None);
+            assert_eq!(printed::<OpenValue<DeviceFormat>>(&wire), wire);
+        }
+
+        #[test]
+        fn non_object_refused() {
+            for wire in [
+                json!(42),
+                json!("lossless"),
+                json!([]),
+                json!(null),
+                json!(true),
+            ] {
+                assert!(read(&wire).is_err(), "{wire}");
+            }
+        }
     }
 
     #[test]

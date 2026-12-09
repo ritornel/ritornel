@@ -1412,7 +1412,7 @@ fn purpose_brings_defaults_only_where_kept_one_differs() {
     change(car());
     let kept = at.library.sync_target(at.target).unwrap().unwrap().settings;
     assert_eq!(kept.folder_purpose, Some(CarStereo));
-    assert_eq!(kept.format, purpose_defaults(CarStereo).format);
+    assert_eq!(kept.format, purpose_defaults(CarStereo).format.into());
     assert_eq!(kept.cover_px, None);
 }
 
