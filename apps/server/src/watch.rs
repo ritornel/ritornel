@@ -1003,7 +1003,7 @@ pub(crate) struct Watcher {
     task: Option<JoinHandle<()>>,
 }
 
-const WATCHER_PANIC_STATUS: &str =
+pub(crate) const WATCHER_PANIC_STATUS: &str =
     "the folder watcher stopped unexpectedly; restart the server to watch again";
 
 impl Watcher {

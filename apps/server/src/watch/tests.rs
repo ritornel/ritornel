@@ -4,7 +4,7 @@
 
 use ritornel_contract::{CommandId, SourceId};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -97,7 +97,7 @@ impl Rig {
         Self::with(false)
     }
 
-    fn with(refuse: bool) -> Self {
+    fn before_library() -> Self {
         let clock = Arc::new(SetClock::at(T0));
         let scratch = Scratch::new();
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
@@ -123,8 +123,7 @@ impl Rig {
         .unwrap();
         let session = core.open_session(SessionGrant::OWNER).unwrap();
         let fake = Shared::default();
-        fake.0.lock().unwrap().refuse = refuse;
-        let mut rig = Self {
+        let rig = Self {
             watch: Watch::new(Box::new(fake.clone()), &run),
             core,
             clock,
@@ -144,6 +143,12 @@ impl Rig {
             "minContractVersion": ritornel_contract::MIN_CONTRACT_VERSION,
         });
         rig.call("server.hello", hello);
+        rig
+    }
+
+    fn with(refuse: bool) -> Self {
+        let mut rig = Self::before_library();
+        rig.fake.0.lock().unwrap().refuse = refuse;
         let key = rig.key();
         rig.call("library.create", key);
         rig.put("Tin Weather/01.flac", "a.flac");
@@ -621,6 +626,36 @@ fn set_watching_with_unreadable_last_auto_is_kept() {
         assert_eq!(rig.toggle_watching(on).enabled, on);
         assert_eq!(kept(&rig), on);
     }
+}
+
+#[test]
+fn library_create_reports_watching_before_the_next_watch_pass() {
+    let mut rig = Rig::before_library();
+    let pass = super::WatchPass {
+        state: None,
+        look: true,
+        looked_ms: i64::MIN,
+        seen_disabled: 0,
+    };
+    super::run_pass(&rig.core, pass, Vec::new(), &AtomicU64::new(0));
+    assert_eq!(rig.status()["off"], "this server is not the library's hub");
+
+    let key = rig.key();
+    rig.call("library.create", key);
+    let watch = rig.status();
+    assert!(watch["off"].is_null(), "{watch}");
+    assert_eq!(watch["on"], true);
+}
+
+#[test]
+fn disabling_watching_immediately_clears_the_folder_list() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.status()["folders"][0]["state"], "watching");
+
+    let watch = rig.toggle_watching(false);
+    assert!(!watch.on);
+    assert_eq!(watch.off.as_deref(), Some("watching is turned off"));
+    assert!(watch.folders.is_empty(), "{:?}", watch.folders);
 }
 
 #[test]
