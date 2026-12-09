@@ -103,7 +103,8 @@ fn without_trailing_notes(text: &str) -> &str {
 /// white space made one space. A symbol at either end stays, as a word of
 /// its own, so that "Night Drives +" is not "Night Drives". A name that is
 /// nothing but punctuation keeps it, so that `!!!` and `???` stay two
-/// names.
+/// names. A key never holds a NUL, and is never empty when the name has a
+/// character other than white space or NUL.
 pub fn normalize(text: &str) -> String {
     normalize_with(text, true)
 }
@@ -123,6 +124,7 @@ fn normalize_with(text: &str, edges: bool) -> String {
     // taken off, as Turkish reads it.
     let folded: String = text
         .replace('\u{0130}', "I")
+        .replace('\0', "")
         .nfkc()
         .flat_map(char::to_lowercase)
         .collect::<String>()
@@ -404,6 +406,24 @@ pub fn difference(a: &str, b: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nul_is_never_part_of_a_key() {
+        for (name, key) in [
+            ("\0", ""),
+            ("\0★", "★"),
+            ("★\0", "★"),
+            ("Moss Arcade\0", "moss arcade"),
+            ("\0Moss Arcade", "moss arcade"),
+            ("Moss\0Arcade", "mossarcade"),
+            ("!\0!", "!!"),
+        ] {
+            assert_eq!(normalize(name), key, "{name:?}");
+            for made in [words_key(name), artist_key(name), album_key(name)] {
+                assert!(!made.contains('\0'), "{name:?} made {made:?}");
+            }
+        }
+    }
 
     #[test]
     fn an_artist_heard_is_the_same_without_accents_a_leading_the_or_a_featured_credit() {

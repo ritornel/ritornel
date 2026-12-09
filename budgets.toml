@@ -49,8 +49,9 @@
 # lists and their IDs kept in place, join phrases read where they split no word, ID3v2.3
 # slash-joined lists split under a guard, tracks naming different IDs sharing no album credit,
 # and an album credit voted on by who it names, then taken, cleared and previewed as one group.
-cutover_max_shipped_loc = 182191
-max_shipped_loc = 182191
+# 2026-12-09: 4 lines to trim NUL terminators from tag values and keep NUL out of name keys.
+cutover_max_shipped_loc = 182195
+max_shipped_loc = 182195
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
