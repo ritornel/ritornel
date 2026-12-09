@@ -120,7 +120,7 @@ impl WallKind {
 
 /// An order of a wall: its key, its name in the menu, and whether it is
 /// laid out under headings of time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Order {
     pub key: SortKey,
     pub label: &'static str,
@@ -183,7 +183,7 @@ pub(crate) fn order_named(id: &str) -> Option<Order> {
         .iter()
         .chain(ARTIST_ORDERS)
         .find(|order| order.id == id)
-        .copied()
+        .cloned()
 }
 
 /// The order a wall opens in.
@@ -313,13 +313,13 @@ async fn read_wall<M: Method<Params = ListParams, Result = ritornel_contract::Pa
 async fn list_wall(
     client: &ritornel_client::Client,
     kind: WallKind,
-    sort: SortKey,
+    sort: &SortKey,
     offset: u64,
     limit: u64,
     include_sections: bool,
 ) -> Result<WallPage, ritornel_client::Error> {
     let params = ListParams {
-        sort: Some(sort),
+        sort: Some(sort.clone()),
         offset,
         limit: Some(limit),
         include_sections: include_sections.then_some(true),
@@ -342,7 +342,7 @@ async fn list_wall(
 async fn locate_wall(
     client: &ritornel_client::Client,
     kind: WallKind,
-    sort: SortKey,
+    sort: &SortKey,
     what: Result<Subject, String>,
 ) -> Result<Option<Located>, ritornel_client::Error> {
     match kind {
@@ -357,7 +357,7 @@ async fn locate_wall(
             let params = ArtistsLocateParams {
                 text: None,
                 filter: None,
-                sort: Some(sort),
+                sort: Some(sort.clone()),
                 as_of_at_ms: None,
                 target,
             };
@@ -372,7 +372,7 @@ async fn locate_wall(
             let params = AlbumsLocateParams {
                 text: None,
                 filter: None,
-                sort: Some(sort),
+                sort: Some(sort.clone()),
                 as_of_at_ms: None,
                 target,
             };
@@ -597,7 +597,7 @@ impl Wall {
         wall.order = orders(wall.kind)
             .iter()
             .find(|order| wall.kind == WallKind::Albums && order.id == remembered.albums_sort)
-            .copied()
+            .cloned()
             .unwrap_or(first_order(wall.kind));
         if let Some(net) = now {
             wall.start(net, cx);
@@ -799,17 +799,19 @@ impl Wall {
     /// Shows another wall or sort order from its top; the choice is
     /// remembered.
     pub(crate) fn choose(&mut self, kind: WallKind, order: Option<Order>, cx: &mut Context<Self>) {
-        let order = order.unwrap_or(if kind == self.kind {
-            self.order
-        } else {
-            first_order(kind)
+        let order = order.unwrap_or_else(|| {
+            if kind == self.kind {
+                self.order.clone()
+            } else {
+                first_order(kind)
+            }
         });
         let order = if kind == WallKind::Albums && order == BY_NAME {
             BY_ARTIST
         } else {
             order
         };
-        if (kind, order) == (self.kind, self.order) {
+        if kind == self.kind && order == self.order {
             return;
         }
         self.open = false;
@@ -819,6 +821,7 @@ impl Wall {
         }
         self.forget_asks();
         self.kind = kind;
+        let id = order.id;
         self.order = order;
         self.pages.clear();
         self.pages_in_flight = 0;
@@ -831,7 +834,7 @@ impl Wall {
         let mut remembered = crate::remember::load();
         remembered.wall = kind.name().to_owned();
         if kind == WallKind::Albums {
-            remembered.albums_sort = order.id.to_owned();
+            remembered.albums_sort = id.to_owned();
         }
         crate::remember::save(&remembered);
         self.open(cx);
@@ -907,10 +910,10 @@ impl Wall {
         }
         let client = Arc::clone(&net.client);
         let asked_epoch = self.epoch;
-        let sort = self.order.key;
+        let sort = self.order.key.clone();
         let kind = self.kind;
         let located = net.rt().spawn(async move {
-            locate_wall(&client, kind, sort, Ok(Subject::Artist(artist))).await
+            locate_wall(&client, kind, &sort, Ok(Subject::Artist(artist))).await
         });
         self.reveal_at = None;
         self.locating = Some(cx.spawn(async move |wall, cx| {
@@ -1213,18 +1216,18 @@ impl Wall {
         let client = Arc::clone(&net.client);
         let asked_epoch = self.epoch;
         let kind = self.kind;
-        let sort = self.order.key;
+        let sort = self.order.key.clone();
         let prefix = typed.clone();
         let located = net.rt().spawn(async move {
             for _ in 0..3 {
-                let Some(found) = locate_wall(&client, kind, sort, Err(prefix.clone())).await?
+                let Some(found) = locate_wall(&client, kind, &sort, Err(prefix.clone())).await?
                 else {
                     return Ok(None);
                 };
                 let Some(index) = found.index else {
                     return Ok(None);
                 };
-                let page = list_wall(&client, kind, sort, index, 1, false).await?;
+                let page = list_wall(&client, kind, &sort, index, 1, false).await?;
                 if page.catalog_revision == found.catalog_revision {
                     return Ok(Some((index as usize, page.rows, page.catalog_revision)));
                 }
@@ -1441,7 +1444,7 @@ impl Wall {
         };
         let client = Arc::clone(&net.client);
         let kind = self.kind;
-        let key = self.order.key;
+        let key = self.order.key.clone();
         self.opening += 1;
         let asked = self.opening;
         let heard_at_start = self.heard_revision;
@@ -1450,10 +1453,10 @@ impl Wall {
         let offset = (index / PAGE * PAGE) as u64;
         let replaced = net.rt().spawn(async move {
             for attempt in 0..3 {
-                let page = list_wall(&client, kind, key, offset, PAGE as u64, true).await?;
+                let page = list_wall(&client, kind, &key, offset, PAGE as u64, true).await?;
                 let rev = page.catalog_revision;
                 let anchor_loc = match anchor.as_ref() {
-                    Some(anchor) => locate_wall(&client, kind, key, Ok(anchor.subject))
+                    Some(anchor) => locate_wall(&client, kind, &key, Ok(anchor.subject))
                         .await
                         .ok()
                         .flatten(),
@@ -1466,13 +1469,15 @@ impl Wall {
                 let near = match anchor_index {
                     Some(at) if at / PAGE as u64 * PAGE as u64 != offset => {
                         let near_offset = at / PAGE as u64 * PAGE as u64;
-                        Some(list_wall(&client, kind, key, near_offset, PAGE as u64, false).await?)
+                        Some(list_wall(&client, kind, &key, near_offset, PAGE as u64, false).await?)
                     }
                     _ => None,
                 };
                 // The selection, found again in the refreshed list.
                 let found_loc = match &selected {
-                    Some(selected) => locate_wall(&client, kind, key, Ok(selected.subject)).await?,
+                    Some(selected) => {
+                        locate_wall(&client, kind, &key, Ok(selected.subject)).await?
+                    }
                     None => None,
                 };
                 let mut max_rev = rev;
@@ -1639,12 +1644,12 @@ impl Wall {
         }
         let client = Arc::clone(&net.client);
         let kind = self.kind;
-        let key = self.order.key;
+        let key = self.order.key.clone();
         self.opening += 1;
         let asked = self.opening;
         let heard_at_start = self.heard_revision;
         let opened = net.rt().spawn(async move {
-            let page = list_wall(&client, kind, key, 0, PAGE as u64, true).await?;
+            let page = list_wall(&client, kind, &key, 0, PAGE as u64, true).await?;
             let songs = songs_if_empty(&client, page.total).await;
             Ok::<_, ritornel_client::Error>((page, songs))
         });
@@ -1731,10 +1736,18 @@ impl Wall {
         let asked_epoch = self.epoch;
         let asked_revision = self.revision;
         let kind = self.kind;
-        let key = self.order.key;
+        let key = self.order.key.clone();
         let client = Arc::clone(&net.client);
         let read = net.rt().spawn(async move {
-            list_wall(&client, kind, key, (page * PAGE) as u64, PAGE as u64, false).await
+            list_wall(
+                &client,
+                kind,
+                &key,
+                (page * PAGE) as u64,
+                PAGE as u64,
+                false,
+            )
+            .await
         });
         cx.spawn(async move |this, cx| {
             let answer = read.await;
@@ -2678,7 +2691,7 @@ impl Wall {
     fn header(&self, gutter: f32, right: f32, y: f32, cx: &mut Context<Self>) -> AnyElement {
         let count = (self.open && self.total > 0).then(|| self.kind.count(self.total));
         let choices = orders(self.kind);
-        let order = self.order;
+        let order = self.order.clone();
         let empty = self.open && self.total == 0;
         let sort = (choices.len() > 1 && !empty).then(|| {
             div()
@@ -2704,7 +2717,7 @@ impl Wall {
                                 let chosen =
                                     crate::menu::choose(window, labels, checked, at, cx).await;
                                 if let Some(order) =
-                                    chosen.and_then(|index| choices.get(index)).copied()
+                                    chosen.and_then(|index| choices.get(index)).cloned()
                                 {
                                     let _ = wall.update(cx, |wall, cx| {
                                         wall.choose(WallKind::Albums, Some(order), cx)
@@ -3797,7 +3810,7 @@ mod tests {
             let by_year = ALBUM_ORDERS
                 .iter()
                 .find(|o| o.key == SortKey::Year)
-                .copied();
+                .cloned();
             wall.choose(WallKind::Albums, by_year, cx);
         });
         until(&wall, &fake, cx, |wall| wall.open && read(wall) == PAGES);

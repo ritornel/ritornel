@@ -267,7 +267,7 @@ async fn sections_are_letters_years_or_stretches_of_time(via: Via) {
     for sort in [SortKey::Artist, SortKey::Title] {
         check_letters(
             client
-                .call::<AlbumsList>(&list_params(Some(sort), Some((0, 0)), Some(true)))
+                .call::<AlbumsList>(&list_params(Some(sort.clone()), Some((0, 0)), Some(true)))
                 .await
                 .unwrap()
                 .sections
@@ -278,7 +278,7 @@ async fn sections_are_letters_years_or_stretches_of_time(via: Via) {
     for sort in [SortKey::Title, SortKey::Album] {
         check_letters(
             client
-                .call::<TracksList>(&list_params(Some(sort), Some((0, 0)), Some(true)))
+                .call::<TracksList>(&list_params(Some(sort.clone()), Some((0, 0)), Some(true)))
                 .await
                 .unwrap()
                 .sections

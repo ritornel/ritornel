@@ -612,7 +612,9 @@ fn bare(row: &Row<'_>) -> rusqlite::Result<Bare> {
 }
 
 impl Bare {
-    fn whole(self, connection: &Connection) -> Result<SyncTarget, Error> {
+    /// What the target is and where, with its row: its rules, counts and
+    /// last run are left empty.
+    fn place(self, connection: &Connection) -> Result<(i64, SyncTarget), Error> {
         let Self {
             row,
             mut target,
@@ -638,6 +640,11 @@ impl Bare {
             .transpose()?;
         target.identities = identities(connection, row)?;
         target.epoch = epoch(connection, row)?.map(|(_, number, root)| (number, root));
+        Ok((row, target))
+    }
+
+    fn whole(self, connection: &Connection) -> Result<SyncTarget, Error> {
+        let (row, mut target) = self.place(connection)?;
         target.rules = rules(connection, row)?;
         (target.tracks, target.albums) = connection.query_row(
             "SELECT count(DISTINCT now.id), count(DISTINCT rel.id)
@@ -723,7 +730,7 @@ fn rules(connection: &Connection, target: i64) -> Result<Vec<SyncRuleSpec>, Erro
     let mut found = Vec::new();
     for row in rows {
         let (rule_id, role, unit, query, limit) = row?;
-        let saved: SavedQuery = serde_json::from_str(&query)?;
+        let saved = SavedQuery::read(&query)?;
         found.push(SyncRuleSpec {
             sync_rule_id: rule_id.into(),
             role: of_word(role)?,
@@ -757,10 +764,11 @@ fn put_rules(write: &Write<'_>, target: i64, rules: &[SyncRuleSpec]) -> Result<(
                 target,
                 word(&rule.role)?,
                 i64::try_from(position).unwrap_or(i64::MAX),
-                serde_json::to_string(&SavedQuery {
-                    list: rule.list,
+                SavedQuery {
+                    list: rule.list.clone(),
                     query: rule.query.clone(),
-                })?,
+                }
+                .json()?,
                 word(&rule.unit)?,
                 rule.limit,
                 write.rev(),
@@ -910,14 +918,34 @@ fn end_epoch(write: &Write<'_>, target: i64, reason: &str) -> Result<(), Error> 
 }
 
 impl LibraryStore {
-    /// Every target that is not forgotten, from the first seen.
-    pub fn sync_targets(&self) -> Result<Vec<SyncTarget>, Error> {
+    /// The ID of every target that is not forgotten, from the first seen,
+    /// and nothing else of it: a list of many reads each alone, so that one
+    /// this server cannot read holds up no other.
+    pub fn sync_target_ids(&self) -> Result<Vec<Id>, Error> {
+        self.read_snapshot(|connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT public_uuid FROM device WHERE setup <> 'forgotten' ORDER BY id",
+            )?;
+            let ids = statement
+                .query_map([], |row| Ok(Id::from_bytes(row.get("public_uuid")?)))?
+                .collect::<Result<_, rusqlite::Error>>()?;
+            Ok(ids)
+        })
+    }
+
+    /// Every target that is not forgotten, from the first seen, as far as
+    /// what each is and where: its rules, counts and last run are left
+    /// empty, so a rule or run this server cannot read holds up no other.
+    pub fn sync_target_places(&self) -> Result<Vec<SyncTarget>, Error> {
         self.read_snapshot(|connection| {
             let mut statement = connection.prepare_cached(&format!("{TARGET} ORDER BY t.id"))?;
             let found: Vec<Bare> = statement
                 .query_map([], bare)?
                 .collect::<Result<_, rusqlite::Error>>()?;
-            found.into_iter().map(|one| one.whole(connection)).collect()
+            found
+                .into_iter()
+                .map(|one| Ok(one.place(connection)?.1))
+                .collect()
         })
     }
 

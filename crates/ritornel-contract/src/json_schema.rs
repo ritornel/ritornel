@@ -33,6 +33,9 @@ mod source_audit;
 #[path = "tests/wire_rules.rs"]
 mod wire_rules;
 
+#[path = "tests/open_params.rs"]
+mod open_params;
+
 #[path = "tests/stored_at_rest.rs"]
 mod stored_at_rest;
 
@@ -49,6 +52,10 @@ const STRICT_WITHIN_PARAMS: &[&str] = &[
     "Sort",
     "SyncRuleSpec",
 ];
+
+/// Open enums declared `in_params`: open where a server writes them, and
+/// closed in `toServer`, where a server refuses a word it does not know.
+const OPEN_IN_ANSWERS: &[&str] = &["ListKind", "Permission", "SortKey", "Topic"];
 
 /// The file, from the repository root.
 const FILE: &str = "contract/contract.json";
@@ -162,7 +169,7 @@ impl MethodVisitor for Table {
 }
 
 /// Permissions as they are written on the wire.
-fn names(permissions: &[Permission]) -> Vec<&'static str> {
+fn names(permissions: &'static [Permission]) -> Vec<&'static str> {
     permissions
         .iter()
         .map(|permission| permission.as_str())
@@ -335,10 +342,12 @@ pub(super) fn document_for(backwards: bool, include: impl Fn(&str) -> bool) -> V
 
     let mut input = sides.to_server.take_definitions(true);
     deny_unknown_on_to_server(&mut input, STRICT_WITHIN_PARAMS);
-    // A client passes over a topic a newer server writes, and a server
+    // A client passes over a word a newer server writes, and a server
     // refuses one it does not know in params.
     let mut output = sides.from_server.take_definitions(true);
-    output["Topic"]["x-ritornel-enum-class"] = json!("open");
+    for name in OPEN_IN_ANSWERS {
+        output[*name]["x-ritornel-enum-class"] = json!("open");
+    }
     // A server leaves out a member it may, and never writes it as `null`.
     output.values_mut().for_each(without_optional_null);
     in_name_order(json!({

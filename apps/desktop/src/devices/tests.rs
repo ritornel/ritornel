@@ -4369,6 +4369,17 @@ fn a_rule_says_what_it_names_in_words() {
 }
 
 #[test]
+fn rule_of_unknown_list_or_order_is_said_plainly() {
+    let mut rule = spec(1, DeviceRole::InOrder, None);
+    rule.list = ListKind::parse("playlists");
+    rule.query.sort = Some(vec![Sort {
+        key: SortKey::parse("tempo"),
+    }]);
+    rule.limit = Some(3);
+    assert_eq!(words::rule(&rule, None), "Everything, the first 3 items");
+}
+
+#[test]
 fn each_delivery_of_a_play_is_said_in_words_and_only_a_refusal_in_red() {
     use DeviceDelivery as D;
     use DeviceNotSent as Why;

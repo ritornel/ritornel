@@ -12,30 +12,27 @@ use serde::{Deserialize, Serialize};
 use crate::{ArtistId, ImageId, RecordingId, ReleaseGroupId, ReleaseId, ServerId, TrackId};
 use crate::{Id, RecordType};
 
-/// What a list holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ListKind {
-    /// The artists who have a record in the library: one [`ArtistRow`]
-    /// each.
-    Artists,
-    /// The library's records: one [`AlbumTile`] for each release group
-    /// shown as one tile, and one for each release of a group shown
-    /// expanded.
-    Albums,
-    /// Tracks: one [`TrackRow`] each.
-    Tracks,
+open_enum! { in_params
+    /// What a list holds.
+    pub enum ListKind {
+        /// The artists who have a record in the library: one [`ArtistRow`]
+        /// each.
+        Artists = "artists",
+        /// The library's records: one [`AlbumTile`] for each release group
+        /// shown as one tile, and one for each release of a group shown
+        /// expanded.
+        Albums = "albums",
+        /// Tracks: one [`TrackRow`] each.
+        Tracks = "tracks",
+    }
 }
 
 impl ListKind {
-    /// Every kind.
-    pub const ALL: &[Self] = &[Self::Artists, Self::Albums, Self::Tracks];
-
     /// The sort keys a list of this kind takes, the first being the one it
-    /// takes when none is named.
-    pub const fn sorts(self) -> &'static [SortKey] {
+    /// takes when none is named: none for a kind this side does not know.
+    pub const fn sorts(&self) -> &'static [SortKey] {
         match self {
+            Self::Unrecognized(_) => &[],
             Self::Artists => &[SortKey::Name],
             Self::Albums => &[
                 SortKey::Artist,
@@ -50,9 +47,9 @@ impl ListKind {
     }
 
     /// The predicates a filter on a list of this kind may use.
-    pub const fn predicates(self) -> &'static [PredicateName] {
+    pub const fn predicates(&self) -> &'static [PredicateName] {
         match self {
-            Self::Artists => &[],
+            Self::Artists | Self::Unrecognized(_) => &[],
             Self::Albums => &[
                 PredicateName::ByArtist,
                 PredicateName::WithArtist,
@@ -80,52 +77,53 @@ impl ListKind {
     }
 }
 
-/// An order a list can be read in. Every order ends in a fixed tiebreak,
-/// so that it is total and a read of the same query twice has the same
-/// order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SortKey {
-    /// Artists: by name, A to Z, as a person files them: a sort name where
-    /// there is one, a leading "The", "A" or "An" set aside, case and
-    /// accents ignored, and names that begin with no letter after Z.
-    Name,
-    /// Records: by artist, as [`SortKey::Name`] orders them, then by the
-    /// year each first came out, oldest first, then by title.
-    Artist,
-    /// Records and tracks: by title, A to Z, by the same rule as names.
-    Title,
-    /// Records: by the year each first came out, newest first, then by
-    /// artist and title. Records with no year come last.
-    Year,
-    /// Records: by when they came into the library, newest first.
-    Added,
-    /// Tracks: by record, as [`SortKey::Artist`] orders records, then by
-    /// disc and track number.
-    Album,
-    /// Records of one artist, filed as a discography the way a person who
-    /// knows the records would file them: their albums, with EPs and
-    /// records of no known kind among them, then singles, live
-    /// recordings, collections and rarities, and last the records of
-    /// others they appear on. Within each, newest first by the year each
-    /// first came out, records with no year last, then by title. Each
-    /// [`Shelf`] is a section. The list's filter names the artist, with
-    /// [`Predicate::ByArtist`] or [`Predicate::WithArtist`]; without one it
-    /// is refused as `invalid`.
-    Discography,
-    /// Records and tracks: by plays that count, most first. A track has its
-    /// recording's, and a record all its tracks'.
-    Plays,
+open_enum! { in_params
+    /// An order a list can be read in. Every order ends in a fixed tiebreak,
+    /// so that it is total and a read of the same query twice has the same
+    /// order.
+    pub enum SortKey {
+        /// Artists: by name, A to Z, as a person files them: a sort name where
+        /// there is one, a leading "The", "A" or "An" set aside, case and
+        /// accents ignored, and names that begin with no letter after Z.
+        Name = "name",
+        /// Records: by artist, as [`SortKey::Name`] orders them, then by the
+        /// year each first came out, oldest first, then by title.
+        Artist = "artist",
+        /// Records and tracks: by title, A to Z, by the same rule as names.
+        Title = "title",
+        /// Records: by the year each first came out, newest first, then by
+        /// artist and title. Records with no year come last.
+        Year = "year",
+        /// Records: by when they came into the library, newest first.
+        Added = "added",
+        /// Tracks: by record, as [`SortKey::Artist`] orders records, then by
+        /// disc and track number.
+        Album = "album",
+        /// Records of one artist, filed as a discography the way a person who
+        /// knows the records would file them: their albums, with EPs and
+        /// records of no known kind among them, then singles, live
+        /// recordings, collections and rarities, and last the records of
+        /// others they appear on. Within each, newest first by the year each
+        /// first came out, records with no year last, then by title. Each
+        /// [`Shelf`] is a section. The list's filter names the artist, with
+        /// [`Predicate::ByArtist`] or [`Predicate::WithArtist`]; without one it
+        /// is refused as `invalid`.
+        Discography = "discography",
+        /// Records and tracks: by plays that count, most first. A track has its
+        /// recording's, and a record all its tracks'.
+        Plays = "plays",
+    }
 }
 
 /// One key of a query's order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+// `K` is its word: closed in params, and open where only a server writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
+#[cfg_attr(test, schemars(rename = "Sort"))]
 #[serde(rename_all = "camelCase")]
-pub struct Sort {
+pub struct Sort<K = SortKey> {
     /// The order.
-    pub key: SortKey,
+    pub key: K,
 }
 
 /// The version of the filter language this server reads. A filter carries
@@ -288,7 +286,10 @@ pub(crate) fn check_strict_query<E: serde::de::Error>(val: &serde_json::Value) -
         check_strict_filter(f)?;
     }
     if let Some(sorts) = val.get("sort").and_then(serde_json::Value::as_array) {
-        sorts.iter().try_for_each(|s| check_fields(s, &["key"]))?;
+        for sort in sorts {
+            check_fields(sort, &["key"])?;
+            crate::open::check_known::<SortKey, _>(sort.get("key"))?;
+        }
     }
     Ok(())
 }
@@ -360,33 +361,32 @@ impl Predicate {
     }
 }
 
-/// The name of a predicate, as the descriptor lists what a list supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum PredicateName {
-    /// [`Predicate::ByArtist`].
-    ByArtist,
-    /// [`Predicate::WithArtist`].
-    WithArtist,
-    /// [`Predicate::NoRecord`].
-    NoRecord,
-    /// [`Predicate::RatedAtLeast`].
-    RatedAtLeast,
-    /// [`Predicate::AddedWithin`].
-    AddedWithin,
-    /// [`Predicate::PlayedWithin`].
-    PlayedWithin,
-    /// [`Predicate::OfKind`].
-    OfKind,
-    /// [`Predicate::Artists`].
-    Artists,
-    /// [`Predicate::Albums`].
-    Albums,
-    /// [`Predicate::Tracks`].
-    Tracks,
-    /// [`Predicate::All`].
-    All,
+open_enum! {
+    /// The name of a predicate, as the descriptor lists what a list supports.
+    pub enum PredicateName {
+        /// [`Predicate::ByArtist`].
+        ByArtist = "by_artist",
+        /// [`Predicate::WithArtist`].
+        WithArtist = "with_artist",
+        /// [`Predicate::NoRecord`].
+        NoRecord = "no_record",
+        /// [`Predicate::RatedAtLeast`].
+        RatedAtLeast = "rated_at_least",
+        /// [`Predicate::AddedWithin`].
+        AddedWithin = "added_within",
+        /// [`Predicate::PlayedWithin`].
+        PlayedWithin = "played_within",
+        /// [`Predicate::OfKind`].
+        OfKind = "of_kind",
+        /// [`Predicate::Artists`].
+        Artists = "artists",
+        /// [`Predicate::Albums`].
+        Albums = "albums",
+        /// [`Predicate::Tracks`].
+        Tracks = "tracks",
+        /// [`Predicate::All`].
+        All = "all",
+    }
 }
 
 impl Filter {
@@ -403,11 +403,14 @@ impl Filter {
 }
 
 /// What a list is of, and in what order.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+// `K` is its sort keys' word, as in `Sort`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, schemars(rename = "Query"))]
+// serde would ask `K: Default` for the fields it defaults, each an `Option`.
+#[serde(rename_all = "camelCase", bound(deserialize = "K: Deserialize<'de>"))]
 #[cfg_attr(test, ts(optional_fields))]
-pub struct Query {
+pub struct Query<K = SortKey> {
     /// A substring that the row's title, artist or album must contain,
     /// ignoring case and accents. A query of one or two characters matches
     /// the start of a word instead, since nearly every row contains a
@@ -420,7 +423,24 @@ pub struct Query {
     /// The order. At most one key in this version: each key carries its
     /// own tiebreak. Left out, a list takes its kind's first order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sort: Option<Vec<Sort>>,
+    pub sort: Option<Vec<Sort<K>>>,
+}
+
+impl<K> Default for Query<K> {
+    fn default() -> Self {
+        Self {
+            text: None,
+            filter: None,
+            sort: None,
+        }
+    }
+}
+
+impl Query {
+    /// Whether this side knows every word the query holds: its sort keys.
+    pub fn is_known(&self) -> bool {
+        self.sort.iter().flatten().all(|sort| sort.key.is_known())
+    }
 }
 
 /// The params of `artists.list`, `albums.list`, and `tracks.list`.
@@ -440,7 +460,11 @@ pub struct ListParams {
     )]
     pub filter: Option<Filter>,
     /// The order. Left out, the collection takes its default order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::open::known"
+    )]
     pub sort: Option<SortKey>,
     /// The index of the first item to return.
     #[serde(default)]
@@ -540,7 +564,11 @@ pub struct ArtistsLocateParams {
     )]
     pub filter: Option<Filter>,
     /// Sort order matching the list query.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::open::known"
+    )]
     pub sort: Option<SortKey>,
     /// Optional reference clock timestamp (Unix milliseconds) for relative-time
     /// predicates so a `.locate` after paginated reads uses the same instant.
@@ -591,7 +619,11 @@ pub struct AlbumsLocateParams {
     )]
     pub filter: Option<Filter>,
     /// Sort order matching the list query.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::open::known"
+    )]
     pub sort: Option<SortKey>,
     /// Optional reference clock timestamp (Unix milliseconds) for relative-time
     /// predicates so a `.locate` after paginated reads uses the same instant.
@@ -641,7 +673,11 @@ pub struct TracksLocateParams {
     )]
     pub filter: Option<Filter>,
     /// Sort order matching the list query.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::open::known"
+    )]
     pub sort: Option<SortKey>,
     /// Optional reference clock timestamp (Unix milliseconds) for relative-time
     /// predicates so a `.locate` after paginated reads uses the same instant.
@@ -952,9 +988,11 @@ pub struct TrackRow {
 #[serde(rename_all = "camelCase")]
 pub struct ListSupport {
     /// The kind.
+    #[cfg_attr(test, ts(as = "crate::open::Open<ListKind>"))]
     pub kind: ListKind,
     /// The orders it can be read in, the first being the one it takes
     /// when none is named.
+    #[cfg_attr(test, ts(as = "Vec<crate::open::Open<SortKey>>"))]
     pub sorts: Vec<SortKey>,
     /// The predicates a filter on it may use.
     pub predicates: Vec<PredicateName>,
@@ -966,7 +1004,7 @@ impl ListSupport {
         ListKind::ALL
             .iter()
             .map(|kind| Self {
-                kind: *kind,
+                kind: kind.clone(),
                 sorts: kind.sorts().to_vec(),
                 predicates: kind.predicates().to_vec(),
             })

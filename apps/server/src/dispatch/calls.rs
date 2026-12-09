@@ -304,7 +304,7 @@ impl Core {
         }
         let sessions: Vec<_> = lock(&self.sessions).open.values().cloned().collect();
         for session in sessions {
-            let show_paths = session.has(ritornel_contract::Permission::FoldersManage);
+            let show_paths = session.has(&ritornel_contract::Permission::FoldersManage);
             session.publish(Event::Jobs(Box::new(JobsEvent {
                 job: job_for(changed, show_paths),
             })));
@@ -683,7 +683,7 @@ impl Core {
                 ),
             ));
         }
-        let show_paths = session.has(ritornel_contract::Permission::FoldersManage);
+        let show_paths = session.has(&ritornel_contract::Permission::FoldersManage);
         let command = Command {
             id: params.command_id.into(),
             fingerprint: fingerprint::<JobsCancel>(params)?,

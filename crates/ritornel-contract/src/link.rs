@@ -38,8 +38,12 @@ pub struct LinkInviteParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TokenRole>,
     /// Explicit permissions to grant the joining satellite. Every requested
-    /// permission must be held by the caller.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// permission must be held by the caller, and be one the hub knows.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::open::known"
+    )]
     pub permissions: Option<Vec<Permission>>,
 }
 
@@ -235,6 +239,7 @@ pub struct SatelliteStatus {
     pub linked_at_ms: i64,
     /// The permissions granted to this satellite's link session.
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Vec<crate::open::Open<Permission>>"))]
     pub permissions: Vec<Permission>,
     /// The named role matching its permissions, if unchanged from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

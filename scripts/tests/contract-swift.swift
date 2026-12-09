@@ -66,15 +66,37 @@ struct ContractChecks {
         let (relayed, sent) = (try json(later), try read(JSONValue.self, data(#""quota_spent""#)))
         precondition(relayed == sent)
         precondition((try? read(ErrorData.self, data("3"))) == nil)
-        // A topic is open where a server writes it, and closed in params.
-        precondition((try? read(ToServer.Topic.self, #""future""#)) == nil)
-        let topic = try read(FromServer.Topic.self, #""future""#)
+        // A word list open where a server writes it is one type both ways,
+        // and keeps a word it does not know; the server refuses one in params.
+        let topic = try read(Topic.self, #""future""#)
         precondition(topic == .unrecognized("future"))
         let event = #"{"topic":"future","temp":72}"#
         guard case .unrecognized(let kept) = try read(Event.self, event) else {
             preconditionFailure("an event on an unknown topic is kept")
         }
         precondition(kept["temp"] == .integer(72) && kept["topic"] == .string("future"))
+        let permission = try read(Permission.self, #""future""#)
+        precondition(permission == .unrecognized("future"))
+        let support = #"{"kind":"future","sorts":["future","name"],"predicates":["future","all"]}"#
+        let lists = try read(ListSupport.self, support)
+        precondition(lists.kind == .unrecognized("future"))
+        precondition(lists.sorts == [.unrecognized("future"), .name])
+        precondition(lists.predicates == [.unrecognized("future"), .all])
+        let (listed, offered) = (try json(lists), try read(JSONValue.self, support))
+        precondition(listed == offered)
+        let satellite = #"{"linkedAtMs":1,"name":"desk","permissions":["future","library:read"],"#
+            + #""reachable":true,"serverId":"server_\#(raw)"}"#
+        let status = try read(SatelliteStatus.self, satellite)
+        precondition(status.permissions == [.unrecognized("future"), .libraryRead])
+        let (shown, linked) = (try json(status), try read(JSONValue.self, satellite))
+        precondition(shown == linked)
+        // A saved query read from the server keeps an order this client does
+        // not know, and is written back unchanged.
+        let query = #"{"sort":[{"key":"future"}],"text":"x"}"#
+        let saved = try read(Query.self, query)
+        precondition(saved.sort?.first?.key == .unrecognized("future"))
+        let (rewritten, stored) = (try json(saved), try read(JSONValue.self, query))
+        precondition(rewritten == stored)
         // Stars are never left out: null takes them away, a number sets them.
         let rate = #"{"commandId":"command_\#(raw)","recordingId":"recording_\#(raw)""#
         for (rating, text) in [(nil, "null"), (4, "4")] as [(Int64?, String)] {

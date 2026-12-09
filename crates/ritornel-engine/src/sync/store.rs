@@ -54,6 +54,33 @@ pub struct SavedQuery {
     pub query: Query,
 }
 
+impl SavedQuery {
+    /// A stored query, read back. Only this server writes one, so a word in
+    /// it this server does not know is refused, never read as `Unrecognized`.
+    pub(crate) fn read(json: &str) -> Result<Self, Error> {
+        let saved: Self = serde_json::from_str(json)?;
+        saved.known()?;
+        Ok(saved)
+    }
+
+    /// The query as it is stored. A word this server does not know is
+    /// refused, never stored.
+    pub(crate) fn json(&self) -> Result<String, Error> {
+        self.known()?;
+        Ok(serde_json::to_string(self)?)
+    }
+
+    fn known(&self) -> Result<(), Error> {
+        if self.list.is_known() && self.query.is_known() {
+            Ok(())
+        } else {
+            Err(Error::Corrupt(
+                "a saved query holds a word this server does not know",
+            ))
+        }
+    }
+}
+
 /// A target's settings, as a plan needs them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncSettings {
@@ -460,7 +487,7 @@ fn rules(connection: &Connection, target: i64, now_ms: i64) -> Result<Vec<Rule>,
     stored
         .into_iter()
         .map(|(id, role, unit, query, limit)| {
-            let saved: SavedQuery = serde_json::from_str(&query).map_err(Error::from)?;
+            let saved = SavedQuery::read(&query)?;
             let limit = limit.and_then(|limit| usize::try_from(limit).ok());
             Ok(Rule {
                 id,

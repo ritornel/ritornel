@@ -1745,7 +1745,7 @@ export type Descriptor = {
   /**
    * The permissions this session holds.
    */
-  permissions: Array<Permission>,
+  permissions: Array<Open<Permission>>,
   /**
    * The named role this session's permissions match, when unchanged from it.
    */
@@ -1753,7 +1753,7 @@ export type Descriptor = {
   /**
    * On a satellite, the permissions its hub link holds when known.
    */
-  hubPermissions?: Array<Permission>,
+  hubPermissions?: Array<Open<Permission>>,
   /**
    * On a satellite, the contract version its hub speaks when known.
    */
@@ -6548,7 +6548,7 @@ export type LinkInviteParams = {
   role?: TokenRole,
   /**
    * Explicit permissions to grant the joining satellite. Every requested
-   * permission must be held by the caller.
+   * permission must be held by the caller, and be one the hub knows.
    */
   permissions?: Array<Permission>,
 };
@@ -6938,12 +6938,12 @@ export type ListSupport = {
   /**
    * The kind.
    */
-  kind: ListKind,
+  kind: Open<ListKind>,
   /**
    * The orders it can be read in, the first being the one it takes
    * when none is named.
    */
-  sorts: Array<SortKey>,
+  sorts: Array<Open<SortKey>>,
   /**
    * The predicates a filter on it may use.
    */
@@ -7298,6 +7298,12 @@ export type OnThisDayParams = {
 };
 
 /**
+ * A word of `T` as a server writes it: one of `T`, or one a newer server
+ * adds. Params take only `T`.
+ */
+export type Open<T> = T | (string & {});
+
+/**
  * The params of `ops.conflicts`.
  */
 export type OpsConflictsParams = {
@@ -7622,6 +7628,11 @@ export type Penalties = {
 
 /**
  * One capability a session token may hold.
+ *
+ * The set is open where a server writes it, so a client reads a
+ * permission a newer server adds. A word this side does not know grants
+ * nothing: no [`PermissionSet`] holds it, a server refuses it in params,
+ * and never keeps it.
  */
 export type Permission = "library:read" | "library:write" | "playback:control" | "status:read" | "folders:manage" | "server:manage" | "services:connect" | "access:manage";
 
@@ -8441,7 +8452,7 @@ export type Predicate = { "type": "by_artist",
 /**
  * The name of a predicate, as the descriptor lists what a list supports.
  */
-export type PredicateName = "by_artist" | "with_artist" | "no_record" | "rated_at_least" | "added_within" | "played_within" | "of_kind" | "artists" | "albums" | "tracks" | "all";
+export type PredicateName = "by_artist" | "with_artist" | "no_record" | "rated_at_least" | "added_within" | "played_within" | "of_kind" | "artists" | "albums" | "tracks" | "all" | (string & {});
 
 /**
  * What a satellite announces on its own connection.
@@ -8798,7 +8809,7 @@ export type Quality = {
 /**
  * What a list is of, and in what order.
  */
-export type Query = {
+export type Query<K = SortKey> = {
   /**
    * A substring that the row's title, artist or album must contain,
    * ignoring case and accents. A query of one or two characters matches
@@ -8814,7 +8825,7 @@ export type Query = {
    * The order. At most one key in this version: each key carries its
    * own tiebreak. Left out, a list takes its kind's first order.
    */
-  sort?: Array<Sort>,
+  sort?: Array<Sort<K>>,
 };
 
 /**
@@ -9471,7 +9482,7 @@ export type SatelliteStatus = {
   /**
    * The permissions granted to this satellite's link session.
    */
-  permissions: Array<Permission>,
+  permissions: Array<Open<Permission>>,
   /**
    * The named role matching its permissions, if unchanged from it.
    */
@@ -9702,7 +9713,7 @@ export type SearchResults = {
    * records before tracks among equals. Return opens it. Omitted when
    * nothing matched.
    */
-  top?: ListKind,
+  top?: Open<ListKind>,
   /**
    * The library revision this was read at.
    */
@@ -9946,7 +9957,7 @@ export type ServersEvent = {
   /**
    * On a satellite whose hub is reachable, the permissions its hub link holds.
    */
-  hubPermissions?: Array<Permission>,
+  hubPermissions?: Array<Open<Permission>>,
   /**
    * On a satellite whose hub is reachable, the contract version its hub speaks.
    */
@@ -10004,7 +10015,7 @@ export type SetDeviceParams = {
   /**
    * What it holds: the whole list, in order.
    */
-  rules?: Array<SyncRuleSpec>,
+  rules?: Array<SyncRuleSpec<ListKind, SortKey>>,
   /**
    * Optimistic concurrency guard for `rules`: if given and `rules` is also
    * given, the server refuses with `conflict` (`details.currentRevision`)
@@ -10271,11 +10282,11 @@ export type SocketTicket = {
 /**
  * One key of a query's order.
  */
-export type Sort = {
+export type Sort<K = SortKey> = {
   /**
    * The order.
    */
-  key: SortKey,
+  key: K,
 };
 
 /**
@@ -10556,7 +10567,7 @@ export type Subscriptions = {
   /**
    * Topics held for the requested player, or local topics when the request omitted the player.
    */
-  topics: Array<Topic | (string & {})>,
+  topics: Array<Open<Topic>>,
   /**
    * Current server and hub snapshot returned when subscribing to the local
    * `servers` topic, closing any gap between `server.hello` and subscription.
@@ -10747,11 +10758,11 @@ export type SyncRule = {
   /**
    * What its query is over: albums or tracks.
    */
-  list: ListKind,
+  list: Open<ListKind>,
   /**
    * What it names, in order: a query as catalog list calls take one.
    */
-  query: Query,
+  query: Query<Open<SortKey>>,
   /**
    * What it is cut by.
    */
@@ -10777,7 +10788,7 @@ export type SyncRule = {
 /**
  * One rule of what a device holds, as it is set.
  */
-export type SyncRuleSpec = {
+export type SyncRuleSpec<L = ListKind, K = SortKey> = {
   /**
    * The rule. A new one's is made by the client.
    */
@@ -10789,11 +10800,11 @@ export type SyncRuleSpec = {
   /**
    * What its query is over: albums or tracks.
    */
-  list: ListKind,
+  list: L,
   /**
    * What it names, in order: a query as catalog list calls take one.
    */
-  query: Query,
+  query: Query<K>,
   /**
    * What it is cut by.
    */
@@ -11865,7 +11876,7 @@ export function can(descriptor: Descriptor, method: MethodName, link = false): b
     }
   }
   if (row.requiresHub && descriptor.role !== "hub") return false;
-  const supports = (version: number, minVersion: number, permissions: readonly Permission[]) =>
+  const supports = (version: number, minVersion: number, permissions: readonly string[]) =>
     contractsCompatible(CONTRACT_VERSION, MIN_CONTRACT_VERSION, version, minVersion) &&
     version >= row.since &&
     row.needs.every((need) => permissions.includes(need));

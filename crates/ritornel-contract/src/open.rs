@@ -4,17 +4,94 @@
 /// A word list declared with `open_enum!`, for code that keeps its words:
 /// a server stores and reads back only the words it knows.
 pub trait OpenEnum: Sized {
+    /// Every word this side knows, as the wire spells it.
+    const WORDS: &'static [&'static str];
+    /// The word as the wire spells it.
+    fn as_str(&self) -> &str;
     /// The word as the wire spells it, if this side knows it.
     fn known_str(&self) -> Option<&'static str>;
     /// The word `word` names, kept as it came if this side does not know it.
     fn parse(word: &str) -> Self;
 }
 
+/// What params hold of an open enum: a word, or a list of them.
+pub(crate) trait Words {
+    /// Every word this side knows of the enum, as the wire spells it.
+    const KNOWN: &'static [&'static str];
+    /// The first word held that this side does not know.
+    fn unknown(&self) -> Option<&str>;
+}
+
+impl<T: OpenEnum> Words for T {
+    const KNOWN: &'static [&'static str] = T::WORDS;
+
+    fn unknown(&self) -> Option<&str> {
+        self.known_str().is_none().then(|| self.as_str())
+    }
+}
+
+impl<T: Words> Words for Option<T> {
+    const KNOWN: &'static [&'static str] = T::KNOWN;
+
+    fn unknown(&self) -> Option<&str> {
+        self.as_ref().and_then(Words::unknown)
+    }
+}
+
+impl<T: OpenEnum> Words for Vec<T> {
+    const KNOWN: &'static [&'static str] = T::WORDS;
+
+    fn unknown(&self) -> Option<&str> {
+        self.iter().find_map(Words::unknown)
+    }
+}
+
+/// Reads an open enum's words as params do: a server refuses one it does
+/// not know.
+pub(crate) fn known<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Words + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let read = T::deserialize(deserializer)?;
+    if let Some(word) = read.unknown() {
+        return Err(serde::de::Error::unknown_variant(word, T::KNOWN));
+    }
+    Ok(read)
+}
+
+/// Refuses a word of `T` in params' JSON that this side does not know.
+pub(crate) fn check_known<T: OpenEnum, E: serde::de::Error>(
+    word: Option<&serde_json::Value>,
+) -> Result<(), E> {
+    match word.and_then(serde_json::Value::as_str) {
+        Some(word) if T::parse(word).known_str().is_none() => {
+            Err(E::unknown_variant(word, T::WORDS))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A word of `T` as a server writes it: one of `T`, or one a newer server
+/// adds. Params take only `T`.
+// TypeScript's view of an `in_params` open enum where only a server writes
+// it, through `ts(concrete)`. Rust reads both the same.
+#[cfg(test)]
+#[derive(Debug, ts_rs::TS)]
+pub enum Open<T> {
+    /// A word this side knows.
+    #[ts(untagged)]
+    Known(T),
+    /// A word a newer server adds.
+    #[ts(untagged, type = "(string & {})")]
+    Unrecognized(String),
+}
+
 /// Declares an open enum from one line per word: its variant and how the
 /// wire spells it. A word this side does not know is read as
 /// `Unrecognized` holding it as it came, and written back as it came, so a
 /// value passed on, printed or relayed loses nothing. A server refuses it
-/// where it reads params, by its `is_known`.
+/// where it reads params, with [`known`] or [`check_known`].
 ///
 /// `in_params` keeps the type closed in `toServer` and in TypeScript, for a
 /// type params take as well as answers carry.
@@ -80,6 +157,12 @@ macro_rules! open_enum {
         }
 
         impl $crate::OpenEnum for $name {
+            const WORDS: &'static [&'static str] = &[$($wire),*];
+
+            fn as_str(&self) -> &str {
+                Self::as_str(self)
+            }
+
             fn known_str(&self) -> Option<&'static str> {
                 Self::known_str(self)
             }

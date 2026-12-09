@@ -696,9 +696,18 @@ impl Devices {
     }
 
     /// The device, unless it is forgotten.
-    fn known_still(&self, id: Id) -> Option<Arc<Device>> {
+    pub(crate) fn known_still(&self, id: Id) -> Option<Arc<Device>> {
         let gone = lock(&self.gone);
         (!gone.contains(&id)).then(|| self.known(id))
+    }
+
+    /// The device if it is known and not forgotten. None is made known.
+    pub(crate) fn held(&self, id: Id) -> Option<Arc<Device>> {
+        let gone = lock(&self.gone);
+        if gone.contains(&id) {
+            return None;
+        }
+        self.get(id)
     }
 
     /// Says that a device is about to be forgotten, before the library is

@@ -838,6 +838,7 @@ pub(crate) fn rule(spec: &SyncRuleSpec, name: Option<&str>) -> String {
                 ListKind::Albums => "album",
                 ListKind::Artists => "artist",
                 ListKind::Tracks => "track",
+                ListKind::Unrecognized(_) => "item",
             };
             format!("{what}, the first {}", plural(u64::from(limit), one))
         }
@@ -850,7 +851,7 @@ fn query(query: &Query, name: Option<&str>) -> String {
         .sort
         .as_deref()
         .and_then(<[_]>::first)
-        .map(|sort| sort.key);
+        .map(|sort| &sort.key);
     let text = query
         .text
         .as_deref()

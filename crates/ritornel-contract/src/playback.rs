@@ -372,7 +372,11 @@ pub enum PlaySource {
         /// The collection queried (`tracks` for track rows).
         collection: QueryCollection,
         /// The sort order. Defaults to the collection's default when omitted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::open::known"
+        )]
         sort: Option<SortKey>,
         /// Filter narrowing the query.
         #[serde(

@@ -109,7 +109,7 @@ impl Catalog {
             kind,
             params.text.as_deref(),
             params.filter.as_ref(),
-            params.sort,
+            params.sort.clone(),
         )?;
         let include_sections = params.include_sections.unwrap_or(false);
         let now_ms = params.as_of_at_ms.unwrap_or_else(|| self.now_ms());
@@ -184,7 +184,7 @@ impl Catalog {
         };
         self.locate_in(
             ListKind::Artists,
-            (&p.text, &p.filter, p.sort, p.as_of_at_ms),
+            (&p.text, &p.filter, p.sort.clone(), p.as_of_at_ms),
             target,
         )
     }
@@ -200,7 +200,7 @@ impl Catalog {
         };
         self.locate_in(
             ListKind::Albums,
-            (&p.text, &p.filter, p.sort, p.as_of_at_ms),
+            (&p.text, &p.filter, p.sort.clone(), p.as_of_at_ms),
             target,
         )
     }
@@ -216,7 +216,7 @@ impl Catalog {
         };
         self.locate_in(
             ListKind::Tracks,
-            (&p.text, &p.filter, p.sort, p.as_of_at_ms),
+            (&p.text, &p.filter, p.sort.clone(), p.as_of_at_ms),
             target,
         )
     }
@@ -237,7 +237,7 @@ impl Catalog {
         self.read_snapshot(move |connection| {
             let resolved = open::resolve(connection, &plan, now_ms, None, false)?;
             let start = match start_track_id {
-                Some(tid) => match open::key_of(connection, ListKind::Tracks, tid.into(), None)? {
+                Some(tid) => match open::key_of(connection, &ListKind::Tracks, tid.into(), None)? {
                     None => return Ok(Err("that song is gone".to_owned())),
                     Some(k) => match resolved.ids.iter().position(|id| *id == k) {
                         None => return Ok(Err("that song is not in the query".to_owned())),
@@ -319,7 +319,7 @@ pub fn row_tracks(
             "a device's source is a list of albums or of songs".to_owned(),
         ));
     }
-    let plan = open::Plan::of(kind, query)?;
+    let plan = open::Plan::of(kind.clone(), query)?;
     let ids = open::resolve(
         connection,
         &plan,

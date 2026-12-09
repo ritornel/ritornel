@@ -673,7 +673,7 @@ fn a_new_epoch_ends_the_records_of_the_one_before_and_forgetting_ends_them_all()
     assert!(at.library.has_sync_targets().unwrap());
     at.library.forget_sync_target(request(), at.target).unwrap();
     assert!(!at.library.has_sync_targets().unwrap());
-    assert!(at.library.sync_targets().unwrap().is_empty());
+    assert!(at.library.sync_target_places().unwrap().is_empty());
     assert!(matches!(
         at.library.forget_sync_target(request(), at.target),
         Err(Error::NotFound(_))
@@ -1250,6 +1250,97 @@ fn unknown_sync_words_are_refused_when_read() {
         set(mend);
     }
     assert!(run().unwrap().is_some() && rows().unwrap().is_some());
+}
+
+#[test]
+fn saved_query_with_unknown_word_is_neither_stored_nor_read() {
+    use ritornel_contract::{ListKind, Query, Sort, SortKey};
+    let saved = |list: &str, key: &str| SavedQuery {
+        list: ListKind::parse(list),
+        query: Query {
+            sort: Some(vec![Sort {
+                key: SortKey::parse(key),
+            }]),
+            ..Query::default()
+        },
+    };
+    let known = saved("albums", "plays");
+    assert_eq!(SavedQuery::read(&known.json().unwrap()).unwrap(), known);
+    for unknown in [saved("playlists", "plays"), saved("albums", "tempo")] {
+        assert!(refused_unknown(unknown.json()), "{unknown:?}");
+        let kept = serde_json::to_string(&unknown).unwrap();
+        assert!(refused_unknown(SavedQuery::read(&kept)), "{kept}");
+    }
+}
+
+/// A stored rule holding a word this server does not know, as from a newer
+/// server on the same library, is refused wherever the rules are read: the
+/// target and its claims. Read one by one, only that target fails. Reads
+/// that do not take the rules, every target's identity and place among
+/// them, still answer, and mending the rule mends all.
+#[test]
+fn stored_rule_with_unknown_word_fails_reads_of_its_rules_only() {
+    use ritornel_contract::SyncRuleSpec;
+    use ritornel_contract::{DeviceRole, DeviceUnit, ListKind, ListParams, Query, Sort, SortKey};
+    let at = rig();
+    let spec = SyncRuleSpec {
+        sync_rule_id: (Id::from_bytes([0x56; 16])).into(),
+        role: DeviceRole::InOrder,
+        list: ListKind::Albums,
+        query: Query {
+            sort: Some(vec![Sort {
+                key: SortKey::Plays,
+            }]),
+            ..Query::default()
+        },
+        unit: DeviceUnit::Albums,
+        limit: None,
+    };
+    let rules = TargetChanges {
+        rules: Some(vec![spec]),
+        ..TargetChanges::default()
+    };
+    at.library
+        .change_sync_target(request(), at.target, rules)
+        .unwrap();
+    let set = |sql: &'static str| {
+        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+        let written = at.library.write(scoped, move |write| {
+            write.connection().execute_batch(sql)?;
+            Ok(String::new())
+        });
+        written.unwrap();
+    };
+    for (spoil, mend) in [
+        (
+            r#"UPDATE sync_rule SET query_json = replace(query_json, '"plays"', '"tempo"')"#,
+            r#"UPDATE sync_rule SET query_json = replace(query_json, '"tempo"', '"plays"')"#,
+        ),
+        (
+            r#"UPDATE sync_rule SET query_json = replace(query_json, '"albums"', '"playlists"')"#,
+            r#"UPDATE sync_rule SET query_json = replace(query_json, '"playlists"', '"albums"')"#,
+        ),
+    ] {
+        set(spoil);
+        assert!(
+            refused_unknown(at.library.sync_target(at.target)),
+            "{spoil}"
+        );
+        assert!(
+            refused_unknown(at.library.sync_rule_claims(at.target)),
+            "{spoil}"
+        );
+        let places = at.library.sync_target_places().unwrap();
+        assert!(
+            matches!(places.as_slice(), [target] if target.id == at.target),
+            "{spoil}"
+        );
+        at.library.list_albums(&ListParams::default()).unwrap();
+        assert!(at.library.sync_run(at.target, run_id(1)).is_ok(), "{spoil}");
+        set(mend);
+        let mended = at.library.sync_target(at.target).unwrap().unwrap();
+        assert_eq!(mended.rules.len(), 1);
+    }
 }
 
 #[test]

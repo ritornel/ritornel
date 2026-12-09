@@ -14,7 +14,7 @@ use ritornel_client::Client;
 use ritornel_client::contract::methods::{
     DevicesActions, DevicesAddFolder, DevicesEject, DevicesForget, DevicesFormats, DevicesGet,
     DevicesList, DevicesMusic, DevicesPlays, DevicesResolve, DevicesSet, DevicesSync,
-    DevicesUnmanaged, JobsCancel, JobsGet, LibraryCreate, LibraryScan, SourcesAdd,
+    DevicesUnmanaged, JobsCancel, JobsGet, LibraryCreate, LibraryScan, ServerStatus, SourcesAdd,
 };
 use ritornel_client::contract::{
     AddDeviceFolderParams, CONTRACT_VERSION, ClientKind, Device, DeviceActivity, DeviceAmount,
@@ -756,6 +756,79 @@ fn reasons(device: &Device) -> Vec<DeviceAttentionCode> {
 }
 
 // --------------------------------------------------------------- the folder
+
+/// A stored rule holding a word this server does not know, as a newer
+/// server on the same library may leave, fails the answer that holds the
+/// rule, and the list of devices leaves that device out rather than fail.
+#[tokio::test]
+async fn device_whose_stored_rule_holds_unknown_word_is_left_out_of_list() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (spoiled, _) = rig.folder("car").await;
+        let (kept, _) = rig.folder("bike").await;
+        rig.ready(spoiled).await;
+        rig.ready(kept).await;
+        rig.want_everything(spoiled).await;
+        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+        let spoil =
+            r#"UPDATE sync_rule SET query_json = replace(query_json, '"album"', '"tempo"')"#;
+        assert_eq!(db.execute(spoil, []).unwrap(), 1);
+        drop(db);
+        let listed: Vec<Id> = rig
+            .list()
+            .await
+            .iter()
+            .map(|d| d.device_id.into())
+            .collect();
+        assert_eq!(listed, [kept]);
+        let params = DeviceParams {
+            device_id: spoiled.into(),
+        };
+        assert!(rig.client.call::<DevicesGet>(&params).await.is_err());
+        rig.get(kept).await;
+        rig.client.call::<ServerStatus>(&NoParams {}).await.unwrap();
+    })
+    .await;
+}
+
+/// A device whose stored rule this server cannot read holds up no other:
+/// another still goes and comes back, and the folder it is at is still
+/// protected from being taken again as a device's or a source's, while a
+/// folder apart from it is taken.
+#[tokio::test]
+async fn unreadable_rule_holds_up_no_other_device() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (spoiled, spoiled_at) = rig.folder("car").await;
+        let (kept, kept_at) = rig.folder("bike").await;
+        rig.ready(spoiled).await;
+        rig.ready(kept).await;
+        rig.want_everything(spoiled).await;
+        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+        let spoil =
+            r#"UPDATE sync_rule SET query_json = replace(query_json, '"album"', '"tempo"')"#;
+        assert_eq!(db.execute(spoil, []).unwrap(), 1);
+        drop(db);
+        let moved = rig.scratch.0.join("bike moved");
+        std::fs::rename(&kept_at, &moved).unwrap();
+        rig.machine.say();
+        rig.until(kept, "away", |found| !found.device.connection.attached)
+            .await;
+        std::fs::rename(&moved, &kept_at).unwrap();
+        rig.machine.say();
+        rig.ready(kept).await;
+        let in_field = || (ErrorCode::Invalid, Some("path".to_owned()));
+        let inside = spoiled_at.join("in");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert_eq!(refusal(rig.try_add(&inside).await.unwrap_err()), in_field());
+        let refused = rig.try_source(&inside, "music").await.unwrap_err();
+        assert_eq!(refusal(refused), in_field());
+        let apart = rig.scratch.0.join("boat");
+        std::fs::create_dir_all(&apart).unwrap();
+        rig.try_add(&apart).await.unwrap();
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn a_folder_is_set_up_synced_and_the_second_sync_has_nothing_to_do() {
@@ -2631,6 +2704,55 @@ async fn a_folder_that_moved_is_bound_again_by_its_marker() {
             refusal(refused),
             (ErrorCode::Invalid, Some("path".to_owned()))
         );
+    })
+    .await;
+}
+
+/// A folder that moved, whose stored rule this server cannot read, is
+/// refused before anything is written: it keeps its place, its name and no
+/// receipt.
+#[tokio::test]
+async fn moved_folder_with_unreadable_rule_is_not_bound_again() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, path) = rig.set_up("car").await;
+        rig.want_everything(device).await;
+        let data = rig.scratch.data_dir();
+        let db = rusqlite::Connection::open(data.join("library.db")).unwrap();
+        let server = rusqlite::Connection::open(data.join("server.db")).unwrap();
+        let spoil =
+            r#"UPDATE sync_rule SET query_json = replace(query_json, '"album"', '"tempo"')"#;
+        assert_eq!(db.execute(spoil, []).unwrap(), 1);
+        let bound = || -> String {
+            let sql = "SELECT abs_path FROM root WHERE kind = 'sync'";
+            server.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        let before = bound();
+        let moved = rig.scratch.0.join("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        rig.machine.say();
+        let command = key();
+        rig.client
+            .call::<DevicesAddFolder>(&AddDeviceFolderParams {
+                command_id: command.into(),
+                path: moved.to_str().unwrap().to_owned(),
+                name: "Moved".to_owned(),
+                purpose: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bound(), before);
+        let name: String = db
+            .query_row("SELECT name FROM device", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, "car");
+        let uuid = [command.as_bytes().as_slice()];
+        let written = "SELECT count(*) FROM library_revision WHERE command_uuid = ?1";
+        let count: i64 = db.query_row(written, uuid, |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+        let receipts = "SELECT count(*) FROM command_receipt WHERE command_uuid = ?1";
+        let count: i64 = server.query_row(receipts, uuid, |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
     })
     .await;
 }

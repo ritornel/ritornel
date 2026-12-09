@@ -12,7 +12,7 @@ pub(super) async fn cached(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    if auth.peer().is_none() || !auth.has(Permission::LibraryRead) {
+    if auth.peer().is_none() || !auth.has(&Permission::LibraryRead) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(key) = hex::decode_array::<32>(&key) else {

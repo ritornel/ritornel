@@ -9,80 +9,40 @@
 
 use serde::{Deserialize, Serialize};
 
-/// One capability a session token may hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-pub enum Permission {
-    /// Read the library, listening history, covers, servers and players.
-    #[serde(rename = "library:read")]
-    LibraryRead,
-    /// Edit library metadata, ratings, scans, imports, corrections and library settings.
-    #[serde(rename = "library:write")]
-    LibraryWrite,
-    /// Control playback and queue state on reachable players.
-    #[serde(rename = "playback:control")]
-    PlaybackControl,
-    /// Read server health, jobs, link status, Last.fm status and settings (without paths).
-    #[serde(rename = "status:read")]
-    StatusRead,
-    /// See and manage folders and filesystem paths on the server's machine.
-    #[serde(rename = "folders:manage")]
-    FoldersManage,
-    /// Run server-level operations: settings, backups, library creation and transcode cache.
-    #[serde(rename = "server:manage")]
-    ServerManage,
-    /// Connect and configure external services such as Last.fm.
-    #[serde(rename = "services:connect")]
-    ServicesConnect,
-    /// Manage access: invites, links and tokens.
-    #[serde(rename = "access:manage")]
-    AccessManage,
+open_enum! { in_params
+    /// One capability a session token may hold.
+    ///
+    /// The set is open where a server writes it, so a client reads a
+    /// permission a newer server adds. A word this side does not know grants
+    /// nothing: no [`PermissionSet`] holds it, a server refuses it in params,
+    /// and never keeps it.
+    #[derive(PartialOrd, Ord)]
+    pub enum Permission {
+        /// Read the library, listening history, covers, servers and players.
+        LibraryRead = "library:read",
+        /// Edit library metadata, ratings, scans, imports, corrections and library settings.
+        LibraryWrite = "library:write",
+        /// Control playback and queue state on reachable players.
+        PlaybackControl = "playback:control",
+        /// Read server health, jobs, link status, Last.fm status and settings (without paths).
+        StatusRead = "status:read",
+        /// See and manage folders and filesystem paths on the server's machine.
+        FoldersManage = "folders:manage",
+        /// Run server-level operations: settings, backups, library creation and transcode cache.
+        ServerManage = "server:manage",
+        /// Connect and configure external services such as Last.fm.
+        ServicesConnect = "services:connect",
+        /// Manage access: invites, links and tokens.
+        AccessManage = "access:manage",
+    }
 }
 
 impl Permission {
-    /// Every permission in canonical order.
-    pub const ALL: &'static [Self] = &[
-        Self::LibraryRead,
-        Self::LibraryWrite,
-        Self::PlaybackControl,
-        Self::StatusRead,
-        Self::FoldersManage,
-        Self::ServerManage,
-        Self::ServicesConnect,
-        Self::AccessManage,
-    ];
-
-    /// The permission as written on the wire and in storage.
-    pub const fn as_str(self) -> &'static str {
+    /// The permission's bit in a [`PermissionSet`]: none for a word this
+    /// side does not know.
+    const fn bit(&self) -> u16 {
         match self {
-            Self::LibraryRead => "library:read",
-            Self::LibraryWrite => "library:write",
-            Self::PlaybackControl => "playback:control",
-            Self::StatusRead => "status:read",
-            Self::FoldersManage => "folders:manage",
-            Self::ServerManage => "server:manage",
-            Self::ServicesConnect => "services:connect",
-            Self::AccessManage => "access:manage",
-        }
-    }
-
-    /// Parses a wire permission name.
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "library:read" => Some(Self::LibraryRead),
-            "library:write" => Some(Self::LibraryWrite),
-            "playback:control" => Some(Self::PlaybackControl),
-            "status:read" => Some(Self::StatusRead),
-            "folders:manage" => Some(Self::FoldersManage),
-            "server:manage" => Some(Self::ServerManage),
-            "services:connect" => Some(Self::ServicesConnect),
-            "access:manage" => Some(Self::AccessManage),
-            _ => None,
-        }
-    }
-
-    const fn bit(self) -> u16 {
-        match self {
+            Self::Unrecognized(_) => 0,
             Self::LibraryRead => 1 << 0,
             Self::LibraryWrite => 1 << 1,
             Self::PlaybackControl => 1 << 2,
@@ -172,7 +132,8 @@ impl PermissionSet {
     /// Every permission.
     pub const ALL: Self = Self::from_slice(Permission::ALL);
 
-    /// A set containing every permission in `permissions`.
+    /// A set containing every permission in `permissions` this side knows.
+    /// A word it does not know is held by no set.
     pub const fn from_slice(mut permissions: &[Permission]) -> Self {
         let mut bits = 0u16;
         while let Some((first, rest)) = permissions.split_first() {
@@ -187,15 +148,22 @@ impl PermissionSet {
         Self::from_slice(role.permissions())
     }
 
-    /// Whether this set holds `permission`.
-    pub const fn contains(self, permission: Permission) -> bool {
+    /// Whether this set holds `permission`. It never holds one this side
+    /// does not know.
+    pub const fn contains(self, permission: &Permission) -> bool {
         (self.0 & permission.bit()) != 0
     }
 
-    /// Whether this set holds every permission in `required`.
-    pub const fn contains_all(self, required: &[Permission]) -> bool {
-        let need = Self::from_slice(required);
-        (self.0 & need.0) == need.0
+    /// Whether this set holds every permission in `required`: never when
+    /// one is a word this side does not know.
+    pub const fn contains_all(self, mut required: &[Permission]) -> bool {
+        while let Some((first, rest)) = required.split_first() {
+            if !self.contains(first) {
+                return false;
+            }
+            required = rest;
+        }
+        true
     }
 
     /// Whether this set holds at least one permission in `candidates`.
@@ -221,8 +189,8 @@ impl PermissionSet {
     pub fn to_vec(self) -> Vec<Permission> {
         Permission::ALL
             .iter()
-            .copied()
-            .filter(|permission| self.contains(*permission))
+            .filter(|permission| self.contains(permission))
+            .cloned()
             .collect()
     }
 
@@ -257,11 +225,28 @@ mod tests {
         for permission in Permission::ALL {
             let wire = serde_json::to_string(permission).unwrap();
             assert_eq!(wire, format!("\"{}\"", permission.as_str()));
-            assert_eq!(Permission::parse(permission.as_str()), Some(*permission));
+            assert_eq!(Permission::parse(permission.as_str()), *permission);
             let decoded: Permission = serde_json::from_str(&wire).unwrap();
             assert_eq!(decoded, *permission);
         }
-        assert_eq!(Permission::parse("unknown:read"), None);
+        assert!(!Permission::parse("unknown:read").is_known());
+    }
+
+    #[test]
+    fn unknown_permission_grants_nothing() {
+        let unknown = Permission::parse("mixes:write");
+        assert_eq!(unknown, serde_json::from_str("\"mixes:write\"").unwrap());
+        let held = PermissionSet::from_slice(&[unknown.clone(), Permission::LibraryRead]);
+        assert_eq!(held, PermissionSet::from_slice(&[Permission::LibraryRead]));
+        assert_eq!(held.to_vec(), [Permission::LibraryRead]);
+        assert!(PermissionSet::from_slice(std::slice::from_ref(&unknown)).is_empty());
+        for set in [held, PermissionSet::ALL] {
+            assert!(!set.contains(&unknown));
+            assert!(!set.contains_all(std::slice::from_ref(&unknown)));
+            assert!(!set.contains_all(&[Permission::LibraryRead, unknown.clone()]));
+            assert!(!set.contains_any(std::slice::from_ref(&unknown)));
+        }
+        assert!(!PermissionSet::ALL.to_vec().contains(&unknown));
     }
 
     #[test]
@@ -288,8 +273,8 @@ mod tests {
     #[test]
     fn permission_set_operations_hold() {
         let personal = PermissionSet::for_role(TokenRole::Personal);
-        assert!(personal.contains(Permission::LibraryRead));
-        assert!(!personal.contains(Permission::FoldersManage));
+        assert!(personal.contains(&Permission::LibraryRead));
+        assert!(!personal.contains(&Permission::FoldersManage));
         assert!(personal.contains_all(&[Permission::LibraryRead, Permission::StatusRead]));
         assert!(!personal.contains_all(&[Permission::LibraryRead, Permission::ServerManage]));
         assert!(personal.contains_any(&[Permission::FoldersManage, Permission::StatusRead]));

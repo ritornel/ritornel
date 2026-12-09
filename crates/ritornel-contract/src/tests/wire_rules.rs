@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
-use super::{FROM_SERVER, TO_SERVER, document};
+use super::{FROM_SERVER, OPEN_IN_ANSWERS, TO_SERVER, document};
 use crate::route::HealthStatus;
 use crate::transcode::{Mp3, ReplayGain, Target, Vbr};
 use crate::*;
@@ -1059,14 +1059,20 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         WatchState,
         WatchedKind
     ];
-    // Params refuse a topic the server does not know.
-    let unknown = json!({ "topics": [UNKNOWN] });
-    assert!(serde_json::from_value::<TopicsParams>(unknown).is_err());
-    rust.insert(("Topic".into(), "closed"));
+    // An open enum params take is closed in `toServer`: a server refuses a
+    // word it does not know there, as `open_params.rs` proves of each.
+    let document = document(false);
+    for name in OPEN_IN_ANSWERS {
+        let in_params = document["$defs"][TO_SERVER]["$defs"].get(*name).is_some();
+        assert!(
+            in_params,
+            "{name} is in OPEN_IN_ANSWERS but no params take it"
+        );
+        rust.insert(((*name).into(), "closed"));
+    }
     // An event on a topic this side does not know is passed over, not relayed.
     assert!(rust.remove(&("Event".into(), "read only")));
     rust.insert(("Event".into(), "open"));
-    let document = document(false);
     let read_open = open_in_to_server(&document);
     assert!(read_open.is_empty(), "open in toServer: {read_open:?}");
     let classes = enum_classes(&document);
