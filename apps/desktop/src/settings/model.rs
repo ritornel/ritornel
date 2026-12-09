@@ -1191,6 +1191,8 @@ impl Model {
         } else {
             words::today(clock)
         };
+        // The form's own keys are not the list's: nothing chosen above it.
+        self.chosen = None;
         self.adding = Some(Adding {
             zone: words::system_zone(),
             from: from.clone(),
@@ -2414,9 +2416,8 @@ mod tests {
             assert!(model.read_with(cx, |m, _| !m.problems.contains_key(&Group::Zones)));
         }
 
-        /// The Settings window on its Last.fm section, on `fake`'s zones,
-        /// with the form for a zone open and its date field clicked into.
-        fn date_clicked_into<'a>(
+        /// The Settings window on its Last.fm section, on `fake`'s zones.
+        fn lastfm_window<'a>(
             fake: &FakeServer,
             cx: &'a mut gpui::TestAppContext,
         ) -> (
@@ -2438,6 +2439,21 @@ mod tests {
                 crate::settings::Settings::new(shown, Section::Lastfm, false, window, cx)
             });
             cx.simulate_window_resize(cx.window_handle(), gpui::size(px(640.), px(1600.)));
+            assert!(cx.refresh().is_ok());
+            (settings, model, cx)
+        }
+
+        /// The Settings window on its Last.fm section, on `fake`'s zones,
+        /// with the form for a zone open and its date field clicked into.
+        fn date_clicked_into<'a>(
+            fake: &FakeServer,
+            cx: &'a mut gpui::TestAppContext,
+        ) -> (
+            Entity<crate::settings::Settings>,
+            Entity<Model>,
+            &'a mut gpui::VisualTestContext,
+        ) {
+            let (settings, model, cx) = lastfm_window(fake, cx);
             model.update(cx, |model, cx| model.start_adding(&test_clock(), cx));
             assert!(cx.refresh().is_ok());
             let Some(field) = cx.debug_bounds("zone-date") else {
@@ -2562,7 +2578,9 @@ mod tests {
             assert_eq!(fake.asked("history.setTimeZones"), 0);
             assert_eq!(model.read_with(cx, |m, _| m.chosen), Some(0));
 
-            // The list's own Backspace still removes it.
+            // Once the form is closed, the list's own Backspace removes it.
+            cx.simulate_keystrokes("escape");
+            assert!(model.read_with(cx, |m, _| m.adding.is_none()));
             cx.update(|window, cx| {
                 let list = settings.read(cx).zones_focus.clone();
                 window.focus(&list, cx);
@@ -2576,6 +2594,107 @@ mod tests {
                 fake.lock().sent_zones,
                 vec![vec![period("Asia/Tokyo", Some("2020-01-01"))]]
             );
+        }
+
+        #[gpui::test]
+        fn add_button_click_focuses_the_date(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            fake.lock().zones = vec![period("Europe/London", None)];
+            let (_, model, cx) = lastfm_window(&fake, cx);
+            let Some(add) = cx.debug_bounds("add-a-zone") else {
+                unreachable!("the list's + is drawn");
+            };
+            cx.simulate_click(add.center(), gpui::Modifiers::none());
+            assert!(model.read_with(cx, |m, _| m.adding.is_some()));
+            assert!(date_focused(&model, cx));
+            // Typing replaces the date the form opened with.
+            cx.simulate_input("2024-03-14");
+            assert_eq!(
+                model.read_with(cx, |m, _| m.adding.clone().map(|a| a.from)),
+                Some("2024-03-14".to_owned())
+            );
+        }
+
+        #[gpui::test]
+        fn add_button_key_focuses_the_date(cx: &mut gpui::TestAppContext) {
+            // No zones: the list's only stop is its +.
+            let fake = FakeServer::new(true);
+            let (settings, model, cx) = lastfm_window(&fake, cx);
+            let list = settings.read_with(cx, |s, _| s.zones_focus.clone());
+            let on_add = |cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, cx| {
+                    list.contains_focused(window, cx) && !list.is_focused(window)
+                })
+            };
+            for _ in 0..40 {
+                if on_add(cx) {
+                    break;
+                }
+                cx.simulate_keystrokes("tab");
+            }
+            assert!(on_add(cx), "Tab never reached the list's +");
+            // A focused button clicks on the key's release.
+            assert!(cx.refresh().is_ok());
+            cx.update(|window, cx| {
+                use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+                let keystroke = Keystroke::parse("space").unwrap_or_default();
+                let down = KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                let _ = window.dispatch_event(PlatformInput::KeyDown(down), cx);
+                let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            });
+            // The form drawn, its + disabled: the date still has the keys.
+            assert!(cx.refresh().is_ok());
+            assert!(model.read_with(cx, |m, _| m.adding.is_some()));
+            assert!(date_focused(&model, cx));
+            cx.simulate_input("2024-03-14");
+            assert_eq!(
+                model.read_with(cx, |m, _| m.adding.clone().map(|a| a.from)),
+                Some("2024-03-14".to_owned())
+            );
+        }
+
+        #[gpui::test]
+        fn add_button_lets_go_of_the_zone_chosen(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            fake.lock().zones = vec![period("Europe/London", None)];
+            let (_, model, cx) = lastfm_window(&fake, cx);
+            model.update(cx, |model, _| model.chosen = Some(0));
+            let Some(add) = cx.debug_bounds("add-a-zone") else {
+                unreachable!("the list's + is drawn");
+            };
+            cx.simulate_click(add.center(), gpui::Modifiers::none());
+            assert!(model.read_with(cx, |m, _| m.adding.is_some()));
+            assert_eq!(model.read_with(cx, |m, _| m.chosen), None);
+        }
+
+        #[gpui::test]
+        fn zone_list_backspace_ignored_while_adding(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            fake.lock().zones = vec![
+                period("Europe/London", None),
+                period("Asia/Tokyo", Some("2020-01-01")),
+            ];
+            let (settings, model, cx) = date_clicked_into(&fake, cx);
+            // A zone chosen in the list, with the form still open below it.
+            model.update(cx, |model, _| model.chosen = Some(0));
+            cx.update(|window, cx| {
+                let list = settings.read(cx).zones_focus.clone();
+                window.focus(&list, cx);
+            });
+            for keys in ["backspace", "delete"] {
+                cx.simulate_keystrokes(keys);
+                assert!(
+                    model.read_with(cx, |m, _| !m.is_busy(Busy::Zones)),
+                    "{keys}"
+                );
+            }
+            cx.run_until_parked();
+            assert_eq!(fake.asked("history.setTimeZones"), 0);
+            assert!(model.read_with(cx, |m, _| m.adding.is_some()));
         }
 
         #[gpui::test]
