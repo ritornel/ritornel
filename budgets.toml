@@ -27,8 +27,9 @@
 # and `cutover_max_shipped_loc` by the same line count in the same PR.
 # Raised by 133 on 8 December for the open value lists; comes back down by at least 133 when #642 lands.
 # 2026-12-08: one net line for watch status and backup folder display.
-cutover_max_shipped_loc = 181134
-max_shipped_loc = 181134
+# Raised by 63 on 8 December for the typed start date of a listening time zone (#668).
+cutover_max_shipped_loc = 181197
+max_shipped_loc = 181197
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.

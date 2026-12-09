@@ -397,6 +397,20 @@ pub(crate) fn today(clock: &Clock) -> String {
         .map_or_else(String::new, |date| date.to_string())
 }
 
+/// Whether `text` is a day as the server takes one: `YYYY-MM-DD`, on the
+/// calendar, from the year 1.
+pub(crate) fn is_day(text: &str) -> bool {
+    let shaped = text.len() == 10
+        && text.bytes().enumerate().all(|(at, byte)| match at {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        });
+    shaped
+        && text
+            .parse::<jiff::civil::Date>()
+            .is_ok_and(|day| day.year() > 0)
+}
+
 /// A zone's name as the list writes it: "America/New York".
 pub(crate) fn zone_name(zone: &str) -> String {
     zone.replace('_', " ")
@@ -514,6 +528,30 @@ mod tests {
             finished_at_ms: None,
             scan: None,
             sync: None,
+        }
+    }
+
+    #[test]
+    fn is_day_takes_only_calendar_days_as_yyyy_mm_dd() {
+        assert!(is_day("2024-02-29"));
+        assert!(is_day("2000-02-29"));
+        assert!(is_day("0001-01-01"));
+        for text in [
+            "2023-02-29",
+            "1900-02-29",
+            "2024-04-31",
+            "2024-00-10",
+            "2024-13-01",
+            "２０２４-03-14",
+            "٢٠٢٤-03-14",
+            "2024-3-14",
+            "14/03/2024",
+            "20240314",
+            "0000-01-01",
+            "2024-03-14 ",
+            "",
+        ] {
+            assert!(!is_day(text), "{text:?}");
         }
     }
 

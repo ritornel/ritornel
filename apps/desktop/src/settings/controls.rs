@@ -9,12 +9,14 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled,
-    Transformation, Window, div, percentage, prelude::FluentBuilder, px, rgba,
+    Animation, AnimationExt, App, ClickEvent, Div, ElementId, Entity, Focusable, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Rgba, SharedString,
+    StatefulInteractiveElement, Styled, Transformation, Window, div, percentage,
+    prelude::FluentBuilder, px, rgba,
 };
 
 use crate::icons::icon;
+use crate::input::Field;
 use crate::marks::Mark;
 use crate::theme::{self, Status};
 use ritornel_ui::InteractiveExt as _;
@@ -469,38 +471,37 @@ pub(crate) fn pop_up(
         .on_click(on_click)
 }
 
-/// A date field, as WebKit draws `<input type="date">`: month, day and year
-/// in a field. A stand-in: it shows the date but takes no typing yet, which
-/// waits for the app's text input.
-pub(crate) fn date_field(date: &str) -> impl IntoElement {
-    // `YYYY-MM-DD`, as an American field shows it: 11/18/2026.
-    let mut parts = date.split('-');
-    let shown = match (parts.next(), parts.next(), parts.next()) {
-        (Some(year), Some(month), Some(day)) => format!(
-            "{}/{}/{year}",
-            month.trim_start_matches('0'),
-            day.trim_start_matches('0')
-        ),
-        _ => "mm/dd/yyyy".to_owned(),
-    };
+/// A date field, as WebKit draws `<input type="date">`, holding the app's
+/// own text field (`input::Field`): the day is typed as the server takes
+/// it, `YYYY-MM-DD`, and the field is ringed in the accent while it has the
+/// keys.
+pub(crate) fn date_field(field: &Entity<Field>, focused: bool) -> impl IntoElement {
+    let pressed = field.clone();
     div()
+        .debug_selector(|| "zone-date".into())
         .flex()
         .flex_none()
         .items_center()
+        .w(px(112.))
         .h(px(21.))
         .px(px(5.))
         .rounded(px(5.))
         .border_1()
-        .border_color(pick(0xffffff26, 0x00000026))
+        .border_color(if focused {
+            theme::acc()
+        } else {
+            pick(0xffffff26, 0x00000026)
+        })
         .bg(pick(0xffffff0d, 0xffffffff))
         .text_size(px(13.))
         .line_height(px(16.))
-        .text_color(if date.is_empty() {
-            theme::faint()
-        } else {
-            control_text(true)
+        // A press on its edge, not on its text, still gives it the keys,
+        // and not to the list it sits in.
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            window.focus(&pressed.focus_handle(cx), cx);
+            window.prevent_default();
         })
-        .child(shown)
+        .child(field.clone())
 }
 
 /// The list's own + and −, as a Mac list has them at its foot.

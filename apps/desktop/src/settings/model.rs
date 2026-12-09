@@ -30,6 +30,7 @@ use ritornel_contract::{
     SourcesAddParams, TimeZonePeriod, TimeZonePeriods, WatchingParams,
 };
 
+use crate::input::{Field, FieldEvent};
 use crate::link::{Link, LinkEvent};
 use crate::net::{Net, no_library};
 use crate::settings::words::{self, folder_name, is_ended};
@@ -81,6 +82,9 @@ pub(crate) struct Adding {
     pub zone: String,
     /// `YYYY-MM-DD`, or empty for "always".
     pub from: String,
+    /// Add found `from` to be no day the server takes, and it has not been
+    /// changed since.
+    pub refused: bool,
 }
 
 /// Where the listening time zones stand: editing stays off until the list
@@ -138,12 +142,15 @@ pub(crate) struct Model {
     pub chosen: Option<usize>,
     /// The zone being added, while its form is open.
     pub adding: Option<Adding>,
+    /// The form's date, typed into, which `adding.from` follows.
+    pub date: Entity<Field>,
     /// The sign-in being waited for: dropping it stops the waiting.
     sign_in: Option<Task<()>>,
     /// Suppresses opening external apps (such as a browser) during scripted
     /// runs.
     pub quiet: bool,
     _link: Subscription,
+    _date: Subscription,
 }
 
 /// What a group says when it is used before there is a library.
@@ -161,6 +168,9 @@ fn trouble(error: &Error) -> String {
 /// What is said of an edit of the zones that found them changed.
 const ZONES_CHANGED: &str =
     "These time zones were changed somewhere else, and are shown as they are now. Try again.";
+
+/// What is said of a date in the form the server would not take.
+pub(crate) const BAD_DAY: &str = "Write the date as YYYY-MM-DD, such as 2019-06-01.";
 
 /// What went wrong, in the words the window shows.
 pub(crate) struct Trouble(String);
@@ -343,6 +353,29 @@ impl Model {
             LinkEvent::Server(Event::Jobs(event)) => model.heard_job(event.job.clone(), cx),
             LinkEvent::Server(_) => cx.notify(),
         });
+        let date = cx.new(|cx| {
+            let mut field = Field::new("YYYY-MM-DD", cx);
+            field.aria_label = "Start date".into();
+            field
+        });
+        let typed = cx.subscribe(
+            &date,
+            |model: &mut Self, _, event: &FieldEvent, cx| match event {
+                FieldEvent::Changed(text) => {
+                    if let Some(adding) = &mut model.adding {
+                        text.trim().clone_into(&mut adding.from);
+                        adding.refused = false;
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Entered => model.add(cx),
+                FieldEvent::Escaped => {
+                    model.adding = None;
+                    cx.notify();
+                }
+                FieldEvent::Moved(_) => {}
+            },
+        );
         let data_dir = link.read(cx).data_dir();
         let mut model = Self {
             link,
@@ -364,9 +397,11 @@ impl Model {
             problems: HashMap::new(),
             chosen: None,
             adding: None,
+            date,
             sign_in: None,
             quiet,
             _link: followed,
+            _date: typed,
         };
         model.read_all(cx);
         model
@@ -1151,19 +1186,22 @@ impl Model {
         if self.is_busy(Busy::Zones) {
             return;
         }
-        let first = zones.is_empty();
+        let from = if zones.is_empty() {
+            String::new()
+        } else {
+            words::today(clock)
+        };
         self.adding = Some(Adding {
             zone: words::system_zone(),
-            from: if first {
-                String::new()
-            } else {
-                words::today(clock)
-            },
+            from: from.clone(),
+            refused: false,
         });
+        self.date.update(cx, |field, cx| field.fill(from, cx));
         cx.notify();
     }
 
     /// Adds the zone of the form open, and closes it once the server keeps it.
+    /// A date the server would not take is said so here, and nothing is sent.
     pub(crate) fn add(&mut self, cx: &mut Context<Self>) {
         if self.is_busy(Busy::Zones) {
             return;
@@ -1171,6 +1209,13 @@ impl Model {
         let Some(adding) = self.adding.clone() else {
             return;
         };
+        if !adding.from.is_empty() && !words::is_day(&adding.from) {
+            if let Some(open) = &mut self.adding {
+                open.refused = true;
+            }
+            cx.notify();
+            return;
+        }
         let Some(zones) = self.zones.loaded() else {
             return;
         };
@@ -1441,6 +1486,8 @@ mod tests {
         use super::*;
         use crate::link::State;
         use crate::net::Net;
+        use crate::settings::Section;
+        use gpui::{VisualContext, px};
 
         /// A single-use gate that holds one RPC until a test releases it.
         #[derive(Clone)]
@@ -1922,6 +1969,7 @@ mod tests {
                 model.adding = Some(Adding {
                     zone: "Asia/Tokyo".to_owned(),
                     from: "2026-11-17".to_owned(),
+                    refused: false,
                 });
                 model.add(cx);
                 model.chosen = Some(0);
@@ -1941,6 +1989,7 @@ mod tests {
                 model.adding = Some(Adding {
                     zone: "Asia/Tokyo".to_owned(),
                     from: "2026-11-17".to_owned(),
+                    refused: false,
                 });
                 model.add(cx);
             });
@@ -1984,6 +2033,7 @@ mod tests {
                 model.adding = Some(Adding {
                     zone: "Europe/Berlin".to_owned(),
                     from: String::new(),
+                    refused: false,
                 });
                 model.add(cx);
                 model.chosen = Some(0);
@@ -2009,6 +2059,7 @@ mod tests {
                 model.adding = Some(Adding {
                     zone: "Europe/Berlin".to_owned(),
                     from: "2026-11-17".to_owned(),
+                    refused: false,
                 });
                 model.add(cx);
             });
@@ -2227,6 +2278,7 @@ mod tests {
                 model.adding = Some(Adding {
                     zone: "Europe/Berlin".to_owned(),
                     from: String::new(),
+                    refused: false,
                 });
                 model.add(cx);
             });
@@ -2271,6 +2323,7 @@ mod tests {
                 model.adding = Some(Adding {
                     zone: "Asia/Tokyo".to_owned(),
                     from: "2026-11-17".to_owned(),
+                    refused: false,
                 });
                 model.add(cx);
             });
@@ -2323,6 +2376,7 @@ mod tests {
             let adding = Adding {
                 zone: "Asia/Tokyo".to_owned(),
                 from: "2026-11-17".to_owned(),
+                refused: false,
             };
             model.update(cx, |model, cx| {
                 model.adding = Some(adding.clone());
@@ -2358,6 +2412,181 @@ mod tests {
                 ]]
             );
             assert!(model.read_with(cx, |m, _| !m.problems.contains_key(&Group::Zones)));
+        }
+
+        /// The Settings window on its Last.fm section, on `fake`'s zones,
+        /// with the form for a zone open and its date field clicked into.
+        fn date_clicked_into<'a>(
+            fake: &FakeServer,
+            cx: &'a mut gpui::TestAppContext,
+        ) -> (
+            Entity<crate::settings::Settings>,
+            Entity<Model>,
+            &'a mut gpui::VisualTestContext,
+        ) {
+            cx.executor().allow_parking();
+            cx.update(crate::input::bind_keys);
+            let (net, events) = fake.connect(ServerRole::Hub);
+            let link = cx.update(crate::link::unlinked);
+            link.update(cx, |link, cx| link.connect(net, events, cx));
+            let model = cx.update(|cx| super::super::new(link.clone(), true, cx));
+            wait_until(cx, "loaded zones", |cx| {
+                model.read_with(cx, |m, _| m.zones.is_loaded() && m.lastfm.is_some())
+            });
+            let shown = model.clone();
+            let (settings, cx) = cx.add_window_view(|window, cx| {
+                crate::settings::Settings::new(shown, Section::Lastfm, false, window, cx)
+            });
+            cx.simulate_window_resize(cx.window_handle(), gpui::size(px(640.), px(1600.)));
+            model.update(cx, |model, cx| model.start_adding(&test_clock(), cx));
+            assert!(cx.refresh().is_ok());
+            let Some(field) = cx.debug_bounds("zone-date") else {
+                unreachable!("the form's date field is drawn");
+            };
+            cx.simulate_click(field.center(), gpui::Modifiers::none());
+            assert!(date_focused(&model, cx));
+            (settings, model, cx)
+        }
+
+        fn date_focused(model: &Entity<Model>, cx: &mut gpui::VisualTestContext) -> bool {
+            cx.update(|window, cx| model.read(cx).date.read(cx).focused(window))
+        }
+
+        /// Types `text` over what the focused field holds.
+        fn retype(text: &str, cx: &mut gpui::VisualTestContext) {
+            cx.simulate_keystrokes("secondary-a");
+            cx.simulate_input(text);
+            assert!(cx.refresh().is_ok());
+        }
+
+        #[gpui::test]
+        fn date_field_sends_the_date_typed(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            fake.lock().zones = vec![period("Europe/London", None)];
+            let (_, model, cx) = date_clicked_into(&fake, cx);
+            let today = words::today(&test_clock());
+            assert_eq!(
+                model.read_with(cx, |m, cx| m.date.read(cx).text().to_string()),
+                today
+            );
+
+            retype("2024-03-14", cx);
+            assert_ne!(today, "2024-03-14");
+            let zone = model.read_with(cx, |m, _| {
+                assert_eq!(
+                    m.adding.as_ref().map(|a| a.from.as_str()),
+                    Some("2024-03-14")
+                );
+                m.adding
+                    .as_ref()
+                    .map(|a| a.zone.clone())
+                    .unwrap_or_default()
+            });
+            cx.simulate_keystrokes("enter");
+            wait_until(cx, "saved the zone", |cx| {
+                fake.asked("history.setTimeZones") == 1
+                    && model.read_with(cx, |m, _| !m.is_busy(Busy::Zones) && m.adding.is_none())
+            });
+            assert_eq!(
+                fake.lock().sent_zones,
+                vec![vec![
+                    period("Europe/London", None),
+                    period(&zone, Some("2024-03-14")),
+                ]]
+            );
+        }
+
+        #[gpui::test]
+        fn date_field_refuses_a_malformed_date_before_asking(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            fake.lock().zones = vec![period("Europe/London", None)];
+            let (_, model, cx) = date_clicked_into(&fake, cx);
+
+            retype("14/03/2024", cx);
+            // As the form's Add does.
+            model.update(cx, |model, cx| model.add(cx));
+            cx.run_until_parked();
+            assert!(cx.refresh().is_ok());
+            assert_eq!(fake.asked("history.setTimeZones"), 0);
+            assert!(model.read_with(cx, |m, _| m.adding.as_ref().is_some_and(|a| a.refused)));
+            assert!(cx.debug_bounds("zone-date-problem").is_some());
+
+            // Return asks no more, and the words go once the date is changed.
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert_eq!(fake.asked("history.setTimeZones"), 0);
+            retype("2024-03-14", cx);
+            assert!(model.read_with(cx, |m, _| m.adding.as_ref().is_some_and(|a| !a.refused)));
+            assert!(cx.debug_bounds("zone-date-problem").is_none());
+        }
+
+        #[gpui::test]
+        fn date_field_gives_the_keys_back_on_a_press_outside(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            let (_, model, cx) = date_clicked_into(&fake, cx);
+            let Some(field) = cx.debug_bounds("zone-date") else {
+                unreachable!("the form's date field is drawn");
+            };
+            // On the window's margin, beside the form.
+            cx.simulate_click(
+                gpui::point(px(4.), field.center().y),
+                gpui::Modifiers::none(),
+            );
+            assert!(!date_focused(&model, cx));
+            // Its edge, inside the border but not on the text, takes the keys.
+            cx.simulate_click(
+                gpui::point(field.left() + px(3.), field.center().y),
+                gpui::Modifiers::none(),
+            );
+            assert!(date_focused(&model, cx));
+        }
+
+        #[gpui::test]
+        fn date_field_keeps_modified_deletes_from_the_zone_chosen(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            fake.lock().zones = vec![
+                period("Europe/London", None),
+                period("Asia/Tokyo", Some("2020-01-01")),
+            ];
+            let (settings, model, cx) = date_clicked_into(&fake, cx);
+            model.update(cx, |model, _| model.chosen = Some(0));
+            for keys in ["shift-backspace", "alt-delete", "shift-delete"] {
+                cx.simulate_keystrokes(keys);
+                // A removal is under way from the moment it is asked for.
+                assert!(
+                    model.read_with(cx, |m, _| !m.is_busy(Busy::Zones)),
+                    "{keys}"
+                );
+            }
+            cx.run_until_parked();
+            assert_eq!(fake.asked("history.setTimeZones"), 0);
+            assert_eq!(model.read_with(cx, |m, _| m.chosen), Some(0));
+
+            // The list's own Backspace still removes it.
+            cx.update(|window, cx| {
+                let list = settings.read(cx).zones_focus.clone();
+                window.focus(&list, cx);
+            });
+            cx.simulate_keystrokes("backspace");
+            wait_until(cx, "removed the zone", |cx| {
+                fake.asked("history.setTimeZones") == 1
+                    && model.read_with(cx, |m, _| !m.is_busy(Busy::Zones))
+            });
+            assert_eq!(
+                fake.lock().sent_zones,
+                vec![vec![period("Asia/Tokyo", Some("2020-01-01"))]]
+            );
+        }
+
+        #[gpui::test]
+        fn date_field_cancels_the_form_on_esc(cx: &mut gpui::TestAppContext) {
+            let fake = FakeServer::new(true);
+            fake.lock().zones = vec![period("Europe/London", None)];
+            let (_, model, cx) = date_clicked_into(&fake, cx);
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(model.read_with(cx, |m, _| m.adding.is_none()));
+            assert_eq!(fake.asked("history.setTimeZones"), 0);
         }
 
         #[gpui::test]
