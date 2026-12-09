@@ -1,0 +1,22 @@
+{
+  "AlbumTile": {
+    "artistCredit": { "artistIds": [], "text": "Unattributed Players" },
+    "durationMs": 1800000,
+    "ref": { "id": "releasegroup_61616161616161616161616161616161", "type": "release_group" },
+    "title": "Field Notes",
+    "trackCount": 9,
+    "versionCount": 1
+  },
+  "TrackRow": {
+    "artistCredit": {
+      "artistIds": ["artist_62626262626262626262626262626262", "artist_62626262626262626262626262626262"],
+      "text": "Placeholder Duo feat. Placeholder Duo & Unnamed Guest"
+    },
+    "copies": [],
+    "loved": false,
+    "playCount": 0,
+    "recordingId": "recording_63636363636363636363636363636363",
+    "title": "Example Song",
+    "trackId": "track_64646464646464646464646464646464"
+  }
+}

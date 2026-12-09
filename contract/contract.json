@@ -1435,7 +1435,7 @@
           "description": "An artist credit as it is written, and the artists it names.",
           "properties": {
             "artistIds": {
-              "description": "The artists it names, in order.",
+              "description": "The artists it names, in order. It is not a parse of `text`: it may be empty, may hold fewer artists than `text` names, and may repeat one.",
               "items": {
                 "pattern": "^artist_[0-9a-f]{32}$",
                 "type": "string",
@@ -5841,7 +5841,7 @@
           "description": "One album heard, with files or not.",
           "properties": {
             "artistKey": {
-              "description": "Its artist's key and its own, which `history.album` takes.",
+              "description": "Its artist's key, which `history.album` takes. The key is opaque and not to be stored long-term: store `releaseGroupId` when there is one.",
               "type": "string"
             },
             "artistName": {
@@ -5853,6 +5853,7 @@
               "type": "string"
             },
             "key": {
+              "description": "Its own key, under its artist, which `history.album` takes. The key is opaque and not to be stored long-term: store `releaseGroupId` when there is one.",
               "type": "string"
             },
             "lastPlayedDate": {
@@ -5928,7 +5929,7 @@
               "type": "string"
             },
             "key": {
-              "description": "Their name's key, which `history.artist` takes.",
+              "description": "Their name's key, which `history.artist` takes. The key is opaque and not to be stored long-term: store `artistId` when there is one.",
               "type": "string"
             },
             "lastPlayedDate": {
@@ -10929,7 +10930,7 @@
           "description": "A condition on a row.",
           "oneOf": [
             {
-              "description": "Records whose artist credit names this artist, or tracks whose credit does: an artist's records and tracks.",
+              "description": "Records whose artist credit names this artist, or tracks whose credit does: an artist's records and tracks. The credit is the primary artist credit, never a role such as composer or remixer.",
               "properties": {
                 "artistId": {
                   "description": "The artist.",
@@ -10949,7 +10950,7 @@
               "type": "object"
             },
             {
-              "description": "Records whose artist credit names this artist, or that have a track whose credit does: everything of theirs, and the records of others they appear on. Records only.",
+              "description": "Records whose artist credit names this artist, or that have a track whose credit does: everything of theirs, and the records of others they appear on. Records only. The credit is the primary artist credit, never a role such as composer or remixer.",
               "properties": {
                 "artistId": {
                   "description": "The artist.",
@@ -11061,7 +11062,7 @@
               "type": "object"
             },
             {
-              "description": "Records whose artist credit names any of these artists, or tracks whose credit or record's does. It is a set, and so may stand beside another predicate that names an artist.",
+              "description": "Records whose artist credit names any of these artists, or tracks whose credit or record's does. It is a set, and so may stand beside another predicate that names an artist. The credit is the primary artist credit, never a role such as composer or remixer.",
               "properties": {
                 "artistIds": {
                   "description": "The artists, at most 1000.",
@@ -17241,14 +17242,14 @@
           "description": "The params of `history.album`: the library's album, by its record or one release, or an album heard, by its artist's key and its own, as `history.albums` gives them. Keys that name exactly one of the library's records answer with that record.",
           "properties": {
             "artistKey": {
-              "description": "An album heard: its artist's key.",
+              "description": "An album heard: its artist's key. The key is opaque and not to be stored long-term: store `ref` when there is one.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "key": {
-              "description": "An album heard: its own key, under its artist.",
+              "description": "An album heard: its own key, under its artist. The key is opaque and not to be stored long-term: store `ref` when there is one.",
               "type": [
                 "string",
                 "null"
@@ -17282,7 +17283,7 @@
               "x-ritornel-id-prefix": "artist"
             },
             "key": {
-              "description": "An artist heard, by their name's key.",
+              "description": "An artist heard, by their name's key. The key is opaque and not to be stored long-term: store `artistId` when there is one.",
               "type": [
                 "string",
                 "null"
@@ -19842,7 +19843,7 @@
           "oneOf": [
             {
               "additionalProperties": false,
-              "description": "Records whose artist credit names this artist, or tracks whose credit does: an artist's records and tracks.",
+              "description": "Records whose artist credit names this artist, or tracks whose credit does: an artist's records and tracks. The credit is the primary artist credit, never a role such as composer or remixer.",
               "properties": {
                 "artistId": {
                   "description": "The artist.",
@@ -19863,7 +19864,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Records whose artist credit names this artist, or that have a track whose credit does: everything of theirs, and the records of others they appear on. Records only.",
+              "description": "Records whose artist credit names this artist, or that have a track whose credit does: everything of theirs, and the records of others they appear on. Records only. The credit is the primary artist credit, never a role such as composer or remixer.",
               "properties": {
                 "artistId": {
                   "description": "The artist.",
@@ -19981,7 +19982,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Records whose artist credit names any of these artists, or tracks whose credit or record's does. It is a set, and so may stand beside another predicate that names an artist.",
+              "description": "Records whose artist credit names any of these artists, or tracks whose credit or record's does. It is a set, and so may stand beside another predicate that names an artist. The credit is the primary artist credit, never a role such as composer or remixer.",
               "properties": {
                 "artistIds": {
                   "description": "The artists, at most 1000.",

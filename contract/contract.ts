@@ -1578,7 +1578,8 @@ export type Credit = {
    */
   text: string,
   /**
-   * The artists it names, in order.
+   * The artists it names, in order. It is not a parse of `text`: it may
+   * be empty, may hold fewer artists than `text` names, and may repeat one.
    */
   artistIds: Array<`artist_${string}`>,
 };
@@ -4090,9 +4091,15 @@ export type HealthStatus = "ok";
  */
 export type HeardAlbum = {
   /**
-   * Its artist's key and its own, which `history.album` takes.
+   * Its artist's key, which `history.album` takes.
+   * The key is opaque and not to be stored long-term: store `releaseGroupId` when there is one.
    */
-  artistKey: string, key: string,
+  artistKey: string,
+  /**
+   * Its own key, under its artist, which `history.album` takes.
+   * The key is opaque and not to be stored long-term: store `releaseGroupId` when there is one.
+   */
+  key: string,
   /**
    * Its artist's name and its own.
    */
@@ -4139,6 +4146,7 @@ export type HeardAlbums = {
 export type HeardArtist = {
   /**
    * Their name's key, which `history.artist` takes.
+   * The key is opaque and not to be stored long-term: store `artistId` when there is one.
    */
   key: string,
   /**
@@ -4257,10 +4265,12 @@ export type HistoryAlbumParams = {
   ref?: AlbumRef,
   /**
    * An album heard: its artist's key.
+   * The key is opaque and not to be stored long-term: store `ref` when there is one.
    */
   artistKey?: string,
   /**
    * An album heard: its own key, under its artist.
+   * The key is opaque and not to be stored long-term: store `ref` when there is one.
    */
   key?: string,
 };
@@ -4280,6 +4290,7 @@ export type HistoryArtistParams = {
   artistId?: `artist_${string}`,
   /**
    * An artist heard, by their name's key.
+   * The key is opaque and not to be stored long-term: store `artistId` when there is one.
    */
   key?: string,
 };
