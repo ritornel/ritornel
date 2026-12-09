@@ -244,7 +244,7 @@ async fn get_linked(hub: &Server, path: &str, credential: &Credential) -> u16 {
         .status
 }
 
-async fn post(hub: &Server, asked: &LinkRequest) -> (u16, String) {
+async fn post(hub: &Server, asked: &impl serde::Serialize) -> (u16, String) {
     let answer =
         ritornel_client::post_over(tls(hub).await, hub.endpoint(), route::LINK, None, asked)
             .await
@@ -640,6 +640,22 @@ async fn a_satellite_of_another_contract_version_is_refused() {
         );
         tampered.min_contract_version = MIN_CONTRACT_VERSION - 1;
         assert_eq!(post(&hub, &tampered).await.0, 400);
+
+        // A field the hub does not know is refused, but a satellite outside
+        // its range is still told which side to update, not that it sent
+        // something unreadable.
+        let unknown = |request: &LinkRequest| {
+            let mut body = serde_json::to_value(request).unwrap();
+            body["fromTheFuture"] = serde_json::json!(true);
+            body
+        };
+        let (status, body) = post(&hub, &unknown(&incompatible)).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("update the hub"), "{body}");
+        let within = request(&parsed, desk.server_id(), 1);
+        let (status, body) = post(&hub, &unknown(&within)).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("not a request to link"), "{body}");
 
         // None of those refusals spent the invite; an overlapping newer satellite still joins.
         let overlapping = request_with_versions(

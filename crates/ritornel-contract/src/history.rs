@@ -167,8 +167,22 @@ pub struct HistoryRecentParams {
     pub limit: Option<u32>,
     /// Only plays after this one, newest first: the `next` of the page
     /// before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_play_cursor_opt"
+    )]
     pub before: Option<PlayCursor>,
+}
+
+/// `history.recent` reads its cursor strictly; a page's `next` is read as
+/// [`PlayCursor`] reads itself.
+fn strict_play_cursor_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<PlayCursor>, D::Error> {
+    crate::list::strict_opt_with(d, |val| {
+        crate::list::check_fields(val, &["playedAtMs", "playId"])
+    })
 }
 
 /// The result of `history.recent`.

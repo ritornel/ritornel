@@ -233,18 +233,27 @@ pub(crate) fn check_fields<E: serde::de::Error>(
 
 pub(crate) fn check_tagged<E: serde::de::Error>(
     val: &serde_json::Value,
-    tag: &str,
+    tag: &'static str,
     variants: &[(&str, &[&str])],
 ) -> Result<(), E> {
     if !val.is_object() {
         return Err(E::custom("expected an object"));
     }
-    if let Some(name) = val.get(tag).and_then(serde_json::Value::as_str)
-        && let Some((_, allowed)) = variants.iter().find(|(v, _)| *v == name)
-    {
-        return check_fields(val, allowed);
-    }
-    Ok(())
+    // Only a tag named as a string: serde would read a number as a
+    // variant's index, which the fields below would then not be checked by.
+    let name = match val.get(tag) {
+        None => return Err(E::missing_field(tag)),
+        Some(serde_json::Value::String(name)) => name,
+        Some(_) => return Err(E::custom(format!("`{tag}` is not a string"))),
+    };
+    let Some((_, allowed)) = variants.iter().find(|(v, _)| v == name) else {
+        let names: Vec<_> = variants.iter().map(|(v, _)| format!("`{v}`")).collect();
+        let names = names.join(", ");
+        return Err(E::custom(format!(
+            "unknown variant `{name}`, expected one of {names}"
+        )));
+    };
+    check_fields(val, allowed)
 }
 
 fn check_strict_predicate<E: serde::de::Error>(val: &serde_json::Value) -> Result<(), E> {

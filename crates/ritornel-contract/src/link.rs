@@ -181,6 +181,24 @@ impl Awake {
     }
 }
 
+/// `server.setSettings` reads its `awake` strictly; a stored one is read as
+/// [`Awake`] reads itself.
+pub(crate) fn strict_awake_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Awake>, D::Error> {
+    crate::list::strict_opt_with(d, |val| {
+        crate::list::check_tagged(
+            val,
+            "type",
+            &[
+                ("while_active", &["type", "minutes"]),
+                ("always", &["type"]),
+                ("never", &["type"]),
+            ],
+        )
+    })
+}
+
 impl Default for Awake {
     /// While active, for 30 minutes.
     fn default() -> Self {
@@ -471,10 +489,11 @@ pub fn link_renew_proof(hub: Id, satellite: Id, token_hash: &[u8; 32], command: 
 }
 
 /// What a satellite sends to `POST /v1/link` to join: the invite's secret
-/// and who it is.
+/// and who it is. A field it does not know is refused, after a hub has told
+/// a satellite outside its contract range so.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkRequest {
     /// The invite's secret, as hex.
     pub secret: SecretString,

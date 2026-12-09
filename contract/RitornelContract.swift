@@ -12,9 +12,9 @@ public struct RitornelID<Kind: RitornelIDKind>: RawRepresentable, Codable, Hasha
     public init?(rawValue: String) {
         let parts = rawValue.split(separator: "_", omittingEmptySubsequences: false)
         guard parts.count == 2, parts[0] == Kind.prefix, parts[1].utf8.count == 32,
-              parts[1].utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) })
+              parts[1].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
         else { return nil }
-        self.rawValue = rawValue.lowercased()
+        self.rawValue = rawValue
     }
 }
 

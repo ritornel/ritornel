@@ -391,6 +391,48 @@ fn below_floor_satellite_link_rejected_by_current_hub_without_burning_invite() {
     });
 }
 
+/// A join carrying a field the peer does not know is refused for its range
+/// first, as a hub refuses it, and spends no invite either way.
+#[test]
+fn link_request_with_unknown_field_is_refused_for_its_range_first() {
+    run_async(async {
+        for (config, status, why) in [
+            (
+                PeerConfig::below_floor_hub(15),
+                409,
+                "update the hub, which is the older",
+            ),
+            (
+                PeerConfig::newer_compatible_hub(33),
+                400,
+                "not a request to link",
+            ),
+        ] {
+            let hub = SyntheticPeer::start(config).await.unwrap();
+            let invite = hub.invite_link();
+            let body = json!({
+                "secret": hex::encode(&invite.secret),
+                "serverId": ServerId::from(test_id(22)),
+                "name": "future-sat",
+                "publicKey": hex::encode(&[0x44u8; 32]),
+                "proof": hex::encode(&[0x55u8; 64]),
+                "contractVersion": CONTRACT_VERSION,
+                "minContractVersion": MIN_CONTRACT_VERSION,
+                "fromTheFuture": true,
+            });
+            let (answered, text) = post_raw_link_body(hub.endpoint(), invite.key, &body)
+                .await
+                .unwrap();
+            assert_eq!(answered, status, "{text}");
+            assert!(text.contains(why), "{text}");
+            let stats = hub.stats().await;
+            assert_eq!(stats.link_grants, 0);
+            assert!(stats.invite_available);
+            hub.stop().await;
+        }
+    });
+}
+
 #[test]
 fn below_floor_client_hello_rejected_by_current_hub() {
     run_async(async {

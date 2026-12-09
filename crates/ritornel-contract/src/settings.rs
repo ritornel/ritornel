@@ -181,7 +181,11 @@ pub struct SetServerSettingsParams {
     /// The command's ID, made by the client.
     pub command_id: CommandId,
     /// When to keep the machine awake from now on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::link::strict_awake_opt"
+    )]
     #[cfg_attr(test, ts(optional))]
     pub awake: Option<Awake>,
 }

@@ -1823,7 +1823,11 @@ pub struct SetDeviceParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_rules_revision: Option<u64>,
     /// Its format.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "strict_format_opt"
+    )]
     pub format: Option<DeviceFormat>,
     /// What a folder is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2027,6 +2031,28 @@ pub struct DevicesEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub run: Option<SyncRun>,
+}
+
+/// `devices.set` reads its format strictly; a stored one is read as
+/// [`DeviceFormat`] reads itself.
+fn strict_format_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<DeviceFormat>, D::Error> {
+    use crate::list::check_tagged;
+    crate::list::strict_opt_with(d, |format| {
+        let lossless = ("lossless", &["type", "hiRes"][..]);
+        check_tagged(format, "type", &[lossless, ("encode", &["type", "target"])])?;
+        let Some(target) = format.get("target") else {
+            return Ok(());
+        };
+        let opus = ("opus", &["type", "bitrateKbps", "complexity", "vbr"][..]);
+        check_tagged(target, "type", &[("mp3", &["type", "mode"]), opus])?;
+        let Some(mode) = target.get("mode") else {
+            return Ok(());
+        };
+        let cbr = ("cbr", &["type", "bitrateKbps"][..]);
+        check_tagged(mode, "type", &[("v0", &["type"]), ("v2", &["type"]), cbr])
+    })
 }
 
 fn strict_rules_opt<'de, D: serde::Deserializer<'de>>(

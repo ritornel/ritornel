@@ -33,8 +33,11 @@ use crate::{
 /// The digest [`digest`] makes of [`STORED_AT_REST`]. Opening the word
 /// lists kept here changed none of their words: a server keeps and reads
 /// back only the words it knows, refusing any other where it writes or
-/// reads one, so nothing on disk is affected.
-const EXPECTED_DIGEST: &str = "03bf3c25806c3a67da254937dc90444d21dd55dd4cf6b73b20a6c54ef3cee738";
+/// reads one, so nothing on disk is affected. Closing [`Awake`] and
+/// [`DeviceFormat`] within params changed none of their rows either: only
+/// `server.setSettings` and `devices.set` read them strictly, and a stored
+/// one is still read as the type reads itself.
+const EXPECTED_DIGEST: &str = "0b51fee05d286c500d2127c08fc8224b37bcfbf21bf01a3305c6ab785b83ff0d";
 
 /// Adds a type's schema in both directions, and answers with each.
 type Define = fn(&mut Sides) -> (Schema, Schema);

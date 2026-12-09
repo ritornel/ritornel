@@ -245,7 +245,8 @@ pub struct EditMetadataParams {
 #[serde(
     tag = "type",
     rename_all = "snake_case",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum MetadataTarget {
     /// An artist.
