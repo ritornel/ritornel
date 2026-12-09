@@ -200,7 +200,10 @@ fn main() {
         settings::install(link.clone(), scripted, cx);
         let stop = link.read(cx).stop_started();
         let quitting = link.read(cx).quitting.clone();
-        platform::defer_native_quit(&stop, quitting.clone());
+        let native = cx.to_async();
+        platform::defer_native_quit(&stop, quitting.clone(), move || {
+            native.spawn(async |cx| cx.update(close_windows)).detach();
+        });
         install_quit(stop, quitting, cx);
         // A test that must not be seen opens on the display it names
         // (`scripts/desktop.sh` resolves one when `RITORNEL_OFFSCREEN=1`),
@@ -300,8 +303,7 @@ fn install_quit(stop: link::ServerStop, quitting: Rc<Cell<bool>>, cx: &mut App) 
         if requested.replace(true) {
             return;
         }
-        cx.set_quit_mode(gpui::QuitMode::Explicit);
-        platform::dismiss_windows_for_quit(cx);
+        close_windows(cx);
         let stop = on_action.clone();
         cx.spawn(async move |cx| {
             stop.await;
@@ -319,6 +321,18 @@ fn install_quit(stop: link::ServerStop, quitting: Rc<Cell<bool>>, cx: &mut App) 
         async {}
     })
     .detach();
+}
+
+/// Closes every window at Quit, for good: a hidden one would come back with
+/// the Dock's icon while the server stops. The app stays until `cx.quit()`.
+fn close_windows(cx: &mut App) {
+    cx.set_quit_mode(gpui::QuitMode::Explicit);
+    // The window dispatching Quit is still borrowed until the action returns.
+    cx.defer(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
 }
 
 /// Starts a `--script` run without stealing focus, or activates the app normally.

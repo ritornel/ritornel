@@ -76,16 +76,32 @@ pub(crate) fn start(_cx: &mut gpui::App) {
     watch_scrolls();
 }
 
+thread_local! {
+    /// The app's Quit flag, as `defer_native_quit` is given it.
+    static QUITTING: std::cell::RefCell<std::rc::Rc<std::cell::Cell<bool>>> =
+        std::cell::RefCell::default();
+}
+
+/// Whether the app is quitting: AppKit work queued for a window
+/// (`mac_window.rs`) must not bring it back.
+pub(super) fn quitting() -> bool {
+    QUITTING.with_borrow(|quitting| quitting.get())
+}
+
 /// The Dock and logout can ask AppKit to terminate directly, bypassing our
-/// Quit action. AppKit waits for a reply while it continues to dispatch events.
+/// Quit action. AppKit waits for a reply while it continues to dispatch events,
+/// and `close_windows` closes the windows as Quit does.
 pub(crate) fn defer_native_quit(
     stop: &crate::link::ServerStop,
     quitting: std::rc::Rc<std::cell::Cell<bool>>,
+    close_windows: impl Fn() + 'static,
 ) {
     use objc2::MainThreadMarker;
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSApplication, NSApplicationTerminateReply};
+    use objc2_core_foundation::{CFRunLoop, kCFRunLoopCommonModes};
 
+    QUITTING.set(quitting.clone());
     let Some(main) = MainThreadMarker::new() else {
         return;
     };
@@ -103,7 +119,13 @@ pub(crate) fn defer_native_quit(
             return NSApplicationTerminateReply::TerminateLater;
         }
         if !quitting.replace(true) {
-            app.hide(None);
+            // Asked from a main-queue callback, as `cx.quit()` asks, AppKit
+            // waits inside it and GPUI runs nothing more until the reply: put
+            // the windows out of sight now, for GPUI to close when it can.
+            for window in app.windows() {
+                window.orderOut(None);
+            }
+            close_windows();
         }
         let stop = stop.clone();
         crate::net::rt().spawn(async move {
@@ -113,17 +135,19 @@ pub(crate) fn defer_native_quit(
                     NSApplication::sharedApplication(main).replyToApplicationShouldTerminate(true);
                 }
             });
-            let run_loop = objc2_foundation::NSRunLoop::mainRunLoop();
-            // AppKit waits in the modal run loop, possibly inside a main-queue
-            // callback. Schedule the reply in that mode and wake the loop.
-            // SAFETY: the mode is AppKit's constant and the block captures nothing.
+            // AppKit waits in its modal run loop, possibly inside a main-queue
+            // callback. CoreFoundation's calls, unlike NSRunLoop's, may be made
+            // from this thread: schedule the reply in the common modes, which
+            // include the modal one, and wake the loop.
+            let Some(run_loop) = CFRunLoop::main() else {
+                return;
+            };
+            // SAFETY: the mode is CoreFoundation's constant, and the block
+            // captures nothing and runs on the main thread.
             unsafe {
-                let modes = objc2_foundation::NSArray::from_slice(&[
-                    objc2_app_kit::NSModalPanelRunLoopMode,
-                ]);
-                run_loop.performInModes_block(&modes, &reply);
+                run_loop.perform_block(kCFRunLoopCommonModes.map(|mode| &**mode), Some(&reply));
             }
-            run_loop.getCFRunLoop().wake_up();
+            run_loop.wake_up();
         });
         NSApplicationTerminateReply::TerminateLater
     });

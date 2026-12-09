@@ -30,6 +30,12 @@ fn soon(work: impl Fn() + 'static) {
     unsafe { NSRunLoop::mainRunLoop().performBlock(&block) };
 }
 
+/// Whether work queued for the window may still touch it: not once the app
+/// is quitting, and not once GPUI has closed it, which lets go of its delegate.
+fn alive(window: &NSWindow) -> bool {
+    !super::mac::quitting() && window.delegate().is_some()
+}
+
 thread_local! {
     /// Whether a fit is moving a window now.
     static FITTING: Cell<bool> = const { Cell::new(false) };
@@ -43,6 +49,9 @@ thread_local! {
 /// shown then, taking the keyboard unless `quietly`.
 pub(super) fn fit(window: Retained<NSWindow>, height: f64, quietly: bool) {
     soon(move || {
+        if !alive(&window) {
+            return;
+        }
         // The animation turns the run loop, so a fit asked for while it
         // runs arrives inside it: it is kept for when it ends, rather
         // than undone by it.
@@ -51,13 +60,15 @@ pub(super) fn fit(window: Retained<NSWindow>, height: f64, quietly: bool) {
             return;
         }
         FITTING.set(true);
+        // Quit can close the window while it animates: it stays closed.
+        let shown = window.isVisible();
         let mut asked = Some(height);
-        while let Some(height) = asked {
+        while let Some(height) = asked.filter(|_| alive(&window)) {
             resize(&window, height);
             asked = NEXT.take();
         }
         FITTING.set(false);
-        if !window.isVisible() {
+        if !shown && alive(&window) {
             if quietly {
                 window.orderFrontRegardless();
             } else {
@@ -107,6 +118,13 @@ pub(super) async fn choose_folder(
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
+        // No sheet on a window going away: the choice is cancelled.
+        if !alive(&window) {
+            if let Some(send) = send.take() {
+                let _ = send.send(None);
+            }
+            return;
+        }
         let panel = NSOpenPanel::openPanel(mtm);
         panel.setCanChooseDirectories(true);
         panel.setCanChooseFiles(false);
