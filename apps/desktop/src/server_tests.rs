@@ -132,7 +132,7 @@ impl RealServerRig {
     }
 
     fn stop(&self) {
-        let _ = self.launcher.stop_owned(STOP_WAIT);
+        let _ = self.launcher.shutdown(STOP_WAIT);
     }
 }
 
@@ -386,7 +386,7 @@ fn desktop_settings_wall_and_art_queries_run_against_real_server(cx: &mut gpui::
 #[gpui::test]
 fn link_recovers_when_real_server_restarts(cx: &mut gpui::TestAppContext) {
     cx.executor().allow_parking();
-    let owner = must(RealServerRig::new(), "real server rig setup");
+    let mut owner = must(RealServerRig::new(), "real server rig setup");
     let data_dir = owner.data_dir();
 
     // Start the real server via the first launcher before attaching `Link`.
@@ -436,7 +436,9 @@ fn link_recovers_when_real_server_restarts(cx: &mut gpui::TestAppContext) {
             })
     });
 
-    // Restart the real server on the same data directory and reconnect.
+    // A fresh launcher starts the next server in the same data directory.
+    let program = must(server_program(), "test server binary");
+    owner.launcher = Arc::new(Launcher::new(owner.data_dir(), Some(program)));
     must(
         rt().block_on(owner.launcher.find_or_start()),
         "server restart",

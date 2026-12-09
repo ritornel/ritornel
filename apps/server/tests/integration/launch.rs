@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ritornel_client::contract::methods::{
@@ -44,8 +45,14 @@ fn program() -> Program {
     program
 }
 
-fn launcher(data_dir: &Path) -> Launcher {
-    Launcher::new(data_dir.to_owned(), Some(program()))
+fn launcher(data_dir: &Path) -> Arc<Launcher> {
+    Arc::new(Launcher::new(data_dir.to_owned(), Some(program())))
+}
+
+async fn shutdown(launcher: Arc<Launcher>) -> Option<Stopped> {
+    tokio::task::spawn_blocking(move || launcher.shutdown(STOP_WAIT))
+        .await
+        .unwrap()
 }
 
 /// Finds or starts the server as the app does. Told that one is starting,
@@ -106,12 +113,12 @@ async fn the_first_launch_starts_and_owns_a_server_and_the_next_attaches_to_it()
         let attached = second.find_or_start().await.unwrap();
         assert_eq!(attached.descriptor.server_id, found.descriptor.server_id);
         assert_eq!(second.owned_pid(), None);
-        assert!(second.stop_owned(STOP_WAIT).is_none());
+        assert!(shutdown(second).await.is_none());
         // Finding again starts nothing new.
         first.find_or_start().await.unwrap();
         assert_eq!(first.owned_pid(), Some(pid));
 
-        assert_stopped_cleanly(first.stop_owned(STOP_WAIT), &data_dir);
+        assert_stopped_cleanly(shutdown(first.clone()).await, &data_dir);
         assert_eq!(first.owned_pid(), None);
     })
     .await
@@ -131,9 +138,7 @@ async fn two_launches_at_once_end_on_one_server_and_one_owns_it() {
             .flatten()
             .collect();
         assert_eq!(owners.len(), 1, "{owners:?}");
-        let stopped = one
-            .stop_owned(STOP_WAIT)
-            .or_else(|| other.stop_owned(STOP_WAIT));
+        let stopped = shutdown(one).await.or(shutdown(other).await);
         assert_stopped_cleanly(stopped, &data_dir);
     })
     .await
@@ -170,8 +175,7 @@ async fn a_server_started_by_hand_is_used_and_never_stopped() {
         let launcher = launcher(&data_dir);
         let found = launcher.find_or_start().await.unwrap();
         assert_eq!(launcher.owned_pid(), None);
-        assert!(launcher.stop_owned(STOP_WAIT).is_none());
-        drop(launcher);
+        assert!(shutdown(launcher).await.is_none());
         // Still there, for the app that comes next.
         let again = ritornel_client::local::find(&data_dir).await.unwrap();
         assert_eq!(again.descriptor.server_id, found.descriptor.server_id);
@@ -236,8 +240,8 @@ async fn quitting_pauses_what_plays_and_the_next_start_is_where_it_stopped() {
         let folder = scratch.0.join("music/Invented");
         long_track(&folder);
 
-        let launcher = launcher(&data_dir);
-        let mut client = launcher
+        let first = launcher(&data_dir);
+        let mut client = first
             .find_or_start()
             .await
             .unwrap()
@@ -310,16 +314,11 @@ async fn quitting_pauses_what_plays_and_the_next_start_is_where_it_stopped() {
 
         // The app quits.
         drop(client);
-        assert_stopped_cleanly(launcher.stop_owned(STOP_WAIT), &data_dir);
+        assert_stopped_cleanly(shutdown(first).await, &data_dir);
 
         // The next start finds the track paused where it was.
-        let client = launcher
-            .find_or_start()
-            .await
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
+        let next = launcher(&data_dir);
+        let client = next.find_or_start().await.unwrap().connect().await.unwrap();
         hello(&client).await;
         let state = client
             .call::<PlaybackGet>(&PlaybackGetParams::default())
@@ -332,7 +331,7 @@ async fn quitting_pauses_what_plays_and_the_next_start_is_where_it_stopped() {
             state.position_ms
         );
         drop(client);
-        assert_stopped_cleanly(launcher.stop_owned(STOP_WAIT), &data_dir);
+        assert_stopped_cleanly(shutdown(next).await, &data_dir);
     })
     .await
     .unwrap();

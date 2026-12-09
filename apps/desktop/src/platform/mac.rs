@@ -78,7 +78,10 @@ pub(crate) fn start(_cx: &mut gpui::App) {
 
 /// The Dock and logout can ask AppKit to terminate directly, bypassing our
 /// Quit action. AppKit waits for a reply while it continues to dispatch events.
-pub(crate) fn defer_native_quit(stop: &crate::link::ServerStop) {
+pub(crate) fn defer_native_quit(
+    stop: &crate::link::ServerStop,
+    quitting: std::rc::Rc<std::cell::Cell<bool>>,
+) {
     use objc2::MainThreadMarker;
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSApplication, NSApplicationTerminateReply};
@@ -92,14 +95,16 @@ pub(crate) fn defer_native_quit(stop: &crate::link::ServerStop) {
     };
     let stop = stop.clone();
     let replying = std::cell::Cell::new(false);
-    let should_terminate = block2::RcBlock::new(move |_: &AnyObject, _: &NSApplication| {
-        if replying.get() {
-            return NSApplicationTerminateReply::TerminateLater;
-        }
+    let should_terminate = block2::RcBlock::new(move |_: &AnyObject, app: &NSApplication| {
         if stop.peek().is_some() {
             return NSApplicationTerminateReply::TerminateNow;
         }
-        replying.set(true);
+        if replying.replace(true) {
+            return NSApplicationTerminateReply::TerminateLater;
+        }
+        if !quitting.replace(true) {
+            app.hide(None);
+        }
         let stop = stop.clone();
         crate::net::rt().spawn(async move {
             stop.await;
@@ -126,7 +131,8 @@ pub(crate) fn defer_native_quit(stop: &crate::link::ServerStop) {
     // SAFETY: GPUI 0.3.13 installs its own delegate before calling us. Add the
     // optional NSApplicationDelegate method to that class without replacing an
     // implementation. Its ABI is NSUInteger (self, _cmd, NSApplication *).
-    // The runtime copies the block for the lifetime of the method.
+    // The runtime copies the block for the lifetime of the method. AppKit calls
+    // it on the main thread, which also owns the shared Quit flag.
     let added = unsafe {
         let imp = objc2::ffi::imp_implementationWithBlock(
             block2::RcBlock::as_ptr(&should_terminate).cast(),
@@ -146,6 +152,12 @@ pub(crate) fn defer_native_quit(stop: &crate::link::ServerStop) {
         // Refresh AppKit's cached optional delegate methods.
         app.setDelegate(None);
         app.setDelegate(Some(&delegate));
+    } else {
+        crate::logs::event(
+            "warn",
+            "AppKit quit deferral could not be installed",
+            serde_json::json!({ "selector": "applicationShouldTerminate:" }),
+        );
     }
 }
 

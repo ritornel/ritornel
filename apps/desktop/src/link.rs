@@ -16,8 +16,10 @@
 //! the directory says it is preparing (`preparing.json`), such as updating
 //! the library after an upgrade, so that the window can say so.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::process::Child;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -173,6 +175,8 @@ pub(crate) enum LinkEvent {
 
 pub(crate) struct Link {
     pub(crate) state: State,
+    /// Shared with the native Quit handler, which can run outside a GPUI update.
+    pub(crate) quitting: Rc<Cell<bool>>,
     launcher: Option<Arc<Launcher>>,
     /// The server to start apart from the app, where it outlives it.
     apart: Option<Arc<Program>>,
@@ -207,6 +211,7 @@ impl Link {
     fn empty(launcher: Option<Arc<Launcher>>, apart: Option<Arc<Program>>) -> Self {
         Self {
             state: State::Looking,
+            quitting: Rc::default(),
             launcher,
             apart,
             pending: Arc::default(),
@@ -354,6 +359,9 @@ impl Link {
     }
 
     fn look(&mut self, cx: &mut Context<Self>) {
+        if self.quitting.get() {
+            return;
+        }
         self.watch_preparing(cx);
         let Some(launcher) = self.launcher.clone() else {
             self.state = State::Away {
@@ -369,11 +377,12 @@ impl Link {
         cx.notify();
         let apart = self.apart.clone();
         let pending = Arc::clone(&self.pending);
+        let quitting = self.quitting.clone();
         // Dropping the attempt before stops the looking it was doing.
         self.attempt = Some(cx.spawn(async move |link, cx| {
             let mut tries = 0usize;
             let mut last_failure = None;
-            loop {
+            while !quitting.get() {
                 // After a start fails, looking only finds: a server that
                 // fails once would fail again every two seconds.
                 let Ok(launch) = link.update(cx, |link, _| link.start_failed.is_none()) else {
@@ -395,6 +404,9 @@ impl Link {
                         Ok::<_, Error>((net, events, stops_on_quit))
                     })
                     .await;
+                if quitting.get() {
+                    return;
+                }
                 let failed = match found {
                     Ok(Ok((net, events, stops_on_quit))) => {
                         let _ = link.update(cx, |link, cx| {
@@ -530,11 +542,17 @@ impl Link {
         self.say_when_quiet_ends(&net, cx);
         cx.emit(LinkEvent::Connected(net));
         cx.notify();
+        let quitting = self.quitting.clone();
         // Read directly from the bounded client event receiver on the foreground
         // executor so a stalled UI triggers lag recovery instead of buffering
         // without bound.
         self.attempt = Some(cx.spawn(async move |link, cx| {
-            while let Some(item) = events.recv().await {
+            loop {
+                let item = events.recv().await;
+                if quitting.get() {
+                    return;
+                }
+                let Some(item) = item else { break };
                 let event = match item {
                     Ok(event) => event,
                     Err(EventError::Lagged { dropped }) => {
@@ -808,6 +826,7 @@ mod tests {
         let stop = link.stop_started();
         let (held, acquired) = mpsc::channel();
         let (release, released) = mpsc::channel();
+        let quitting = link.quitting.clone();
         let pending = link.pending;
         std::thread::scope(|scope| {
             scope.spawn(move || {
@@ -822,7 +841,7 @@ mod tests {
             });
             must(acquired.recv(), "launch lock acquired");
             cx.update(|cx| {
-                crate::install_quit(stop.clone(), cx);
+                crate::install_quit(stop.clone(), quitting, cx);
                 cx.dispatch_action(&crate::frame::Quit);
             });
             cx.run_until_parked();
@@ -907,7 +926,7 @@ mod tests {
 
         fn wait_for(
             cx: &mut gpui::TestAppContext,
-            check: impl Fn(&mut gpui::TestAppContext) -> bool,
+            mut check: impl FnMut(&mut gpui::TestAppContext) -> bool,
         ) {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -950,6 +969,45 @@ mod tests {
                 wait_for(cx, |cx| link.read_with(cx, |link, _| link.net().is_none()));
                 assert!(!link.read_with(cx, |link, _| link.quitting_stops_the_server()));
             }
+        }
+
+        #[gpui::test]
+        fn quit_suppresses_disconnect_recovery(cx: &mut gpui::TestAppContext) {
+            cx.executor().allow_parking();
+            let link = cx.update(unlinked);
+            let (net, events, peer) = rt().block_on(async {
+                let (send, _calls) = mpsc::channel(1);
+                let (peer, receive) = mpsc::channel(1);
+                let mut client = Client::over_memory(send, receive);
+                let events = client.take_events();
+                (
+                    Arc::new(Net::test_session(Arc::new(client), ServerRole::Hub)),
+                    events,
+                    peer,
+                )
+            });
+            let mut reader = link.update(cx, |link, cx| {
+                link.connect(net, events, cx);
+                link.attempt.take()
+            });
+            cx.update(|cx| {
+                let link = link.read(cx);
+                crate::install_quit(link.stop_started(), link.quitting.clone(), cx);
+                cx.dispatch_action(&crate::frame::Quit);
+            });
+            drop(peer);
+            // Wait for the event reader to process EOF before inspecting the link.
+            wait_for(cx, |_| {
+                reader
+                    .as_mut()
+                    .is_some_and(|task| task.now_or_never().is_some())
+            });
+            link.read_with(cx, |link, _| {
+                assert!(link.quitting.get());
+                assert!(matches!(link.state, State::Connected(_)));
+                assert!(!link.looking);
+                assert!(link.attempt.is_none());
+            });
         }
 
         #[gpui::test]

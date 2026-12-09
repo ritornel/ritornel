@@ -88,6 +88,7 @@ pub struct Launcher {
     /// One launch at a time. A second caller waits, and then finds the
     /// server the first one started.
     launching: tokio::sync::Mutex<()>,
+    /// Wakes readiness waits and prevents new launches once shutdown starts.
     closing: watch::Sender<bool>,
 }
 
@@ -233,7 +234,7 @@ impl Launcher {
     /// for it: it closes the server's standard input, and kills it if it
     /// has not ended after `wait`. A server that was found is left
     /// running. It blocks.
-    pub fn stop_owned(&self, wait: Duration) -> Option<Stopped> {
+    fn stop_owned(&self, wait: Duration) -> Option<Stopped> {
         let owned = self.live_owned().take()?;
         Some(owned.stop(wait))
     }

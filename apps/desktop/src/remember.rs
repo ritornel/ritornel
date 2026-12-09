@@ -227,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_write_keeps_previous_state() -> io::Result<()> {
+    fn failed_write_keeps_previous_state() -> io::Result<()> {
         let scratch = tempfile::tempdir()?;
         let path = scratch.path().join("remembered.json");
         let old = br#"{"wall":"artists"}"#;
@@ -235,7 +235,7 @@ mod tests {
         assert!(
             replace(&path, |file| {
                 file.write_all(b"{")?;
-                Err(io::ErrorKind::Interrupted.into())
+                Err(io::ErrorKind::PermissionDenied.into())
             })
             .is_err()
         );
