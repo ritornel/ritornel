@@ -32,6 +32,19 @@ fn on_path(program: &str) -> bool {
     std::env::split_paths(&path).any(|dir| dir.join(program).is_file())
 }
 
+/// Returns a [`Command`] for macOS CoreAudio's built-in `afconvert` AAC encoder
+/// when available on this system.
+pub(crate) fn aac_command() -> Option<Command> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = std::path::Path::new("/usr/bin/afconvert");
+        if path.is_file() {
+            return Some(Command::new(path));
+        }
+    }
+    None
+}
+
 /// Starts `command` with no console window of its own. Unix has none to hide.
 pub(crate) fn spawn_hidden(command: &mut Command) -> std::io::Result<Child> {
     command.spawn()

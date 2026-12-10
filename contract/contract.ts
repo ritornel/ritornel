@@ -402,7 +402,7 @@ export type ServerFrame = ResponseFrame | EventFrame;
 /**
  * Interactive actions accepted by `abx.control`.
  */
-export type AbxAction = "play" | "pause" | "toggle_play" | "switch" | "seek" | "set_loop" | "set_switch_mode" | "set_volume" | "vote" | "set_preference" | "reveal" | "reset_trials" | "close";
+export type AbxAction = "play" | "pause" | "toggle_play" | "switch" | "seek" | "set_loop" | "set_switch_mode" | "set_restart_on_switch" | "set_diff_boost" | "set_abxy" | "set_reference" | "set_volume" | "vote" | "set_preference" | "reveal" | "reset_trials" | "close";
 
 /**
  * Whether the identities of A and B are shown during the test.
@@ -417,13 +417,13 @@ export type AbxChoice = "a" | "b";
 /**
  * Parameters for `abx.control`.
  */
-export type AbxControlParams = { action: AbxAction, slot?: AbxSlot, positionMs?: number, loopFromPositionMs?: number, loopToPositionMs?: number, switchMode?: AbxSwitchMode, volume?: number, choice?: AbxChoice, blindMode?: AbxBlindMode, trialCount?: number, revealEachTrial?: boolean,
+export type AbxControlParams = { action: AbxAction, slot?: AbxSlot, positionMs?: number, loopFromPositionMs?: number, loopToPositionMs?: number, switchMode?: AbxSwitchMode, restartOnSwitch?: boolean, diffBoost?: boolean, abxyMode?: boolean, referenceProfile?: string, volume?: number, choice?: AbxChoice, blindMode?: AbxBlindMode, trialCount?: number, revealEachTrial?: boolean,
 };
 
 /**
- * Acoustic alignment, level-matching, and encode verification metrics.
+ * Acoustic alignment, K-weighted loudness matching, and residual metrics.
  */
-export type AbxDspStats = { outputSampleRateHz: number, outputChannels: number, alignmentLagSamples: number, alignmentCorrelation: number, loudnessDeltaDb: number, headroomScaleDb: number, lossySizeBytes: number, lossyBitrateKbps: number, encoderLabel: string,
+export type AbxDspStats = { outputSampleRateHz: number, outputChannels: number, alignmentLagSamples: number, alignmentCorrelation: number, loudnessDeltaDb: number, headroomScaleDb: number, residualRmsDb: number, lossySizeBytes: number, lossyBitrateKbps: number, encoderLabel: string,
 };
 
 /**
@@ -434,7 +434,7 @@ export type AbxPhase = "idle" | "preparing" | "ready" | "failed";
 /**
  * Parameters for `abx.prepare`.
  */
-export type AbxPrepareParams = { trackId: `track_${string}`, profile?: string, blindMode?: AbxBlindMode, trialCount?: number, revealEachTrial?: boolean,
+export type AbxPrepareParams = { trackId: `track_${string}`, profile?: string, referenceProfile?: string, blindMode?: AbxBlindMode, abxyMode?: boolean, trialCount?: number, revealEachTrial?: boolean,
 };
 
 /**
@@ -442,19 +442,19 @@ export type AbxPrepareParams = { trackId: `track_${string}`, profile?: string, b
  */
 export type AbxProfileInfo = {
   /**
-   * Stable preset key (e.g. `opus-128`, `mp3-v0`).
+   * Stable preset key (e.g. `opus-128`, `aac-256`, `mp3-v0`).
    */
   profile: string,
   /**
-   * Short display label (e.g. `Opus 128`, `MP3 V0`).
+   * Short display label (e.g. `Opus 128`, `AAC 256`, `MP3 V0`).
    */
   label: string,
   /**
-   * Target codec (`opus` or `mp3`).
+   * Target codec (`opus`, `aac`, or `mp3`).
    */
   codec: string,
   /**
-   * Short quality description (e.g. `128 kbps VBR`).
+   * Short quality description (e.g. `128 kbps VBR`, `256 kbps CVBR`).
    */
   detail: string,
   /**
@@ -462,7 +462,7 @@ export type AbxProfileInfo = {
    */
   bitrateKbps: number,
   /**
-   * Whether the required external encoder was detected on this server.
+   * Whether the required encoder was detected on this server.
    */
   available: boolean,
 };
@@ -472,28 +472,60 @@ export type AbxProfileInfo = {
  */
 export type AbxReveal = {
   /**
-   * Whether sample A was the lossless master (`false` means B was lossless).
+   * Whether sample A was the reference stream (`false` means B was reference).
    */
   aIsLossless: boolean, correctCount: number, totalCount: number,
   /**
    * Exact one-tailed binomial probability `P(X >= correct_count | p = 0.5)`.
    */
   pValue: number,
+  /**
+   * Server-formatted timestamped ABX report with BLAKE3 integrity digest.
+   */
+  reportText: string,
+};
+
+/**
+ * Completed revealed outcome cached for one rung during the current session.
+ */
+export type AbxRungSummary = { profile: string, referenceProfile?: string, correctCount: number, totalCount: number, pValue: number,
 };
 
 /**
  * Which audio slot is actively auditioned.
  */
-export type AbxSlot = "a" | "b" | "x";
+export type AbxSlot = "a" | "b" | "x" | "y" | "diff";
+
+/**
+ * Averaged 48-band log-frequency curves (`0..=100` mapped from `-96..=0 dB`).
+ */
+export type AbxSpectrumData = { referenceDb: Array<number>, targetDb: Array<number>, diffDb: Array<number>, minHz: number, maxHz: number,
+};
 
 /**
  * Full snapshot of the server's active ABX session.
  */
-export type AbxState = { phase: AbxPhase, error?: string, track?: AbxTrackInfo, profile?: string,
+export type AbxState = { phase: AbxPhase, error?: string, track?: AbxTrackInfo,
   /**
-   * Profile currently encoding in the background while playback stays live.
+   * Active target (lossy) profile once ready.
+   */
+  profile?: string,
+  /**
+   * Whether at least one aligned target rung is live for B/X/Y comparison.
+   */
+  lossyReady: boolean,
+  /**
+   * Optional shootout reference profile (`None` means Lossless Master).
+   */
+  referenceProfile?: string,
+  /**
+   * Target profile currently encoding in the background while playback stays live.
    */
   pendingProfile?: string,
+  /**
+   * Shootout reference profile currently encoding in the background.
+   */
+  pendingReferenceProfile?: string,
   /**
    * Profiles currently hot-cached in RAM for instant switching on this track.
    */
@@ -501,11 +533,27 @@ export type AbxState = { phase: AbxPhase, error?: string, track?: AbxTrackInfo, 
   /**
    * 200 normalized amplitude peak bars (`0..=100`) for the waveform scrubber.
    */
-  waveform: Array<number>, playing: boolean, positionMs: number, durationMs: number, activeSlot: AbxSlot, switchMode: AbxSwitchMode, loopFromPositionMs?: number, loopToPositionMs?: number, volume: number, blindMode: AbxBlindMode, trialCount: number, revealEachTrial: boolean, trials: Array<AbxTrialRecord>, preference?: AbxChoice, reveal?: AbxReveal,
+  waveform: Array<number>,
+  /**
+   * 200 symmetric codec-error divergence bars (`0..=100`) aligned to the waveform.
+   */
+  diffHeatmap: Array<number>,
+  /**
+   * Up to 3 peak codec-error timestamps (ms) for one-click hotspot looping.
+   */
+  hotspotsMs: Array<number>,
+  /**
+   * Averaged frequency curves (omitted while unrevealed in Double-Blind mode).
+   */
+  spectrum?: AbxSpectrumData, playing: boolean, positionMs: number, durationMs: number, activeSlot: AbxSlot, switchMode: AbxSwitchMode, restartOnSwitch: boolean, abxyMode: boolean, diffBoost: boolean, trialHeardA: boolean, trialHeardB: boolean, trialHeardX: boolean, trialHeardY: boolean, loopFromPositionMs?: number, loopToPositionMs?: number, volume: number, blindMode: AbxBlindMode, trialCount: number, revealEachTrial: boolean, trials: Array<AbxTrialRecord>, preference?: AbxChoice, reveal?: AbxReveal,
+  /**
+   * Revealed outcomes remembered per rung in this session.
+   */
+  sessionResults: Array<AbxRungSummary>,
 };
 
 /**
- * Transition curve applied on every A/B/X switch.
+ * Transition curve applied on every A/B/X/Y switch.
  */
 export type AbxSwitchMode = "seamless" | "gap";
 
@@ -518,7 +566,7 @@ export type AbxTrackInfo = { trackId: `track_${string}`, title: string, artist: 
 /**
  * One completed ABX trial. `xWas` and `correct` stay omitted while blind.
  */
-export type AbxTrialRecord = { trial: number, choice: AbxChoice, xWas?: AbxChoice, correct?: boolean,
+export type AbxTrialRecord = { trial: number, choice: AbxChoice, xWas?: AbxChoice, correct?: boolean, votedAtMs?: number,
 };
 
 /**

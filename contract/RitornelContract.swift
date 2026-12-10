@@ -613,6 +613,10 @@ public enum AbxAction: String, Codable, Hashable, Sendable {
     case seek = "seek"
     case setLoop = "set_loop"
     case setSwitchMode = "set_switch_mode"
+    case setRestartOnSwitch = "set_restart_on_switch"
+    case setDiffBoost = "set_diff_boost"
+    case setAbxy = "set_abxy"
+    case setReference = "set_reference"
     case setVolume = "set_volume"
     case vote = "vote"
     case setPreference = "set_preference"
@@ -632,24 +636,32 @@ public enum AbxChoice: String, Codable, Hashable, Sendable {
 }
 
 public struct AbxControlParams: Codable, Hashable, Sendable {
+    public var abxyMode: Bool?
     public var action: AbxAction
     public var blindMode: AbxBlindMode?
     public var choice: AbxChoice?
+    public var diffBoost: Bool?
     public var loopFromPositionMs: Int64?
     public var loopToPositionMs: Int64?
     public var positionMs: Int64?
+    public var referenceProfile: String?
+    public var restartOnSwitch: Bool?
     public var revealEachTrial: Bool?
     public var slot: AbxSlot?
     public var switchMode: AbxSwitchMode?
     public var trialCount: Int64?
     public var volume: Double?
-    public init(action: AbxAction, blindMode: AbxBlindMode? = nil, choice: AbxChoice? = nil, loopFromPositionMs: Int64? = nil, loopToPositionMs: Int64? = nil, positionMs: Int64? = nil, revealEachTrial: Bool? = nil, slot: AbxSlot? = nil, switchMode: AbxSwitchMode? = nil, trialCount: Int64? = nil, volume: Double? = nil) {
+    public init(abxyMode: Bool? = nil, action: AbxAction, blindMode: AbxBlindMode? = nil, choice: AbxChoice? = nil, diffBoost: Bool? = nil, loopFromPositionMs: Int64? = nil, loopToPositionMs: Int64? = nil, positionMs: Int64? = nil, referenceProfile: String? = nil, restartOnSwitch: Bool? = nil, revealEachTrial: Bool? = nil, slot: AbxSlot? = nil, switchMode: AbxSwitchMode? = nil, trialCount: Int64? = nil, volume: Double? = nil) {
+        self.abxyMode = abxyMode
         self.action = action
         self.blindMode = blindMode
         self.choice = choice
+        self.diffBoost = diffBoost
         self.loopFromPositionMs = loopFromPositionMs
         self.loopToPositionMs = loopToPositionMs
         self.positionMs = positionMs
+        self.referenceProfile = referenceProfile
+        self.restartOnSwitch = restartOnSwitch
         self.revealEachTrial = revealEachTrial
         self.slot = slot
         self.switchMode = switchMode
@@ -659,14 +671,18 @@ public struct AbxControlParams: Codable, Hashable, Sendable {
 }
 
 public struct AbxPrepareParams: Codable, Hashable, Sendable {
+    public var abxyMode: Bool?
     public var blindMode: AbxBlindMode?
     public var profile: String?
+    public var referenceProfile: String?
     public var revealEachTrial: Bool?
     public var trackId: RitornelID<IDKinds.track>
     public var trialCount: Int64?
-    public init(blindMode: AbxBlindMode? = nil, profile: String? = nil, revealEachTrial: Bool? = nil, trackId: RitornelID<IDKinds.track>, trialCount: Int64? = nil) {
+    public init(abxyMode: Bool? = nil, blindMode: AbxBlindMode? = nil, profile: String? = nil, referenceProfile: String? = nil, revealEachTrial: Bool? = nil, trackId: RitornelID<IDKinds.track>, trialCount: Int64? = nil) {
+        self.abxyMode = abxyMode
         self.blindMode = blindMode
         self.profile = profile
+        self.referenceProfile = referenceProfile
         self.revealEachTrial = revealEachTrial
         self.trackId = trackId
         self.trialCount = trialCount
@@ -677,6 +693,8 @@ public enum AbxSlot: String, Codable, Hashable, Sendable {
     case a = "a"
     case b = "b"
     case x = "x"
+    case y = "y"
+    case diff = "diff"
 }
 
 public enum AbxSwitchMode: String, Codable, Hashable, Sendable {
@@ -3519,7 +3537,7 @@ public enum ToServer {
 
 public struct AbxDspStats: Codable, Hashable, Sendable {
     public var alignmentCorrelation: Double
-    public var alignmentLagSamples: Int64
+    public var alignmentLagSamples: Double
     public var encoderLabel: String
     public var headroomScaleDb: Double
     public var lossyBitrateKbps: Int64
@@ -3527,7 +3545,8 @@ public struct AbxDspStats: Codable, Hashable, Sendable {
     public var loudnessDeltaDb: Double
     public var outputChannels: Int64
     public var outputSampleRateHz: Int64
-    public init(alignmentCorrelation: Double, alignmentLagSamples: Int64, encoderLabel: String, headroomScaleDb: Double, lossyBitrateKbps: Int64, lossySizeBytes: Int64, loudnessDeltaDb: Double, outputChannels: Int64, outputSampleRateHz: Int64) {
+    public var residualRmsDb: Double
+    public init(alignmentCorrelation: Double, alignmentLagSamples: Double, encoderLabel: String, headroomScaleDb: Double, lossyBitrateKbps: Int64, lossySizeBytes: Int64, loudnessDeltaDb: Double, outputChannels: Int64, outputSampleRateHz: Int64, residualRmsDb: Double) {
         self.alignmentCorrelation = alignmentCorrelation
         self.alignmentLagSamples = alignmentLagSamples
         self.encoderLabel = encoderLabel
@@ -3537,6 +3556,7 @@ public struct AbxDspStats: Codable, Hashable, Sendable {
         self.loudnessDeltaDb = loudnessDeltaDb
         self.outputChannels = outputChannels
         self.outputSampleRateHz = outputSampleRateHz
+        self.residualRmsDb = residualRmsDb
     }
 }
 
@@ -3568,60 +3588,120 @@ public struct AbxReveal: Codable, Hashable, Sendable {
     public var aIsLossless: Bool
     public var correctCount: Int64
     public var pValue: Double
+    public var reportText: String
     public var totalCount: Int64
-    public init(aIsLossless: Bool, correctCount: Int64, pValue: Double, totalCount: Int64) {
+    public init(aIsLossless: Bool, correctCount: Int64, pValue: Double, reportText: String, totalCount: Int64) {
         self.aIsLossless = aIsLossless
         self.correctCount = correctCount
         self.pValue = pValue
+        self.reportText = reportText
         self.totalCount = totalCount
     }
 }
 
+public struct AbxRungSummary: Codable, Hashable, Sendable {
+    public var correctCount: Int64
+    public var pValue: Double
+    public var profile: String
+    public var referenceProfile: String?
+    public var totalCount: Int64
+    public init(correctCount: Int64, pValue: Double, profile: String, referenceProfile: String? = nil, totalCount: Int64) {
+        self.correctCount = correctCount
+        self.pValue = pValue
+        self.profile = profile
+        self.referenceProfile = referenceProfile
+        self.totalCount = totalCount
+    }
+}
+
+public struct AbxSpectrumData: Codable, Hashable, Sendable {
+    public var diffDb: [Int64]
+    public var maxHz: Int64
+    public var minHz: Int64
+    public var referenceDb: [Int64]
+    public var targetDb: [Int64]
+    public init(diffDb: [Int64], maxHz: Int64, minHz: Int64, referenceDb: [Int64], targetDb: [Int64]) {
+        self.diffDb = diffDb
+        self.maxHz = maxHz
+        self.minHz = minHz
+        self.referenceDb = referenceDb
+        self.targetDb = targetDb
+    }
+}
+
 public struct AbxState: Codable, Hashable, Sendable {
+    public var abxyMode: Bool
     public var activeSlot: AbxSlot
     public var availableProfiles: [AbxProfileInfo]
     public var blindMode: AbxBlindMode
     public var cachedProfiles: [String]
+    public var diffBoost: Bool
+    public var diffHeatmap: [Int64]
     public var dsp: AbxDspStats?
     public var durationMs: Int64
     public var error: String?
+    public var hotspotsMs: [Int64]
     public var loopFromPositionMs: Int64?
     public var loopToPositionMs: Int64?
+    public var lossyReady: Bool
     public var pendingProfile: String?
+    public var pendingReferenceProfile: String?
     public var phase: AbxPhase
     public var playing: Bool
     public var positionMs: Int64
     public var preference: AbxChoice?
     public var profile: String?
+    public var referenceProfile: String?
+    public var restartOnSwitch: Bool
     public var reveal: AbxReveal?
     public var revealEachTrial: Bool
+    public var sessionResults: [AbxRungSummary]
+    public var spectrum: AbxSpectrumData?
     public var switchMode: AbxSwitchMode
     public var track: AbxTrackInfo?
     public var trialCount: Int64
+    public var trialHeardA: Bool
+    public var trialHeardB: Bool
+    public var trialHeardX: Bool
+    public var trialHeardY: Bool
     public var trials: [AbxTrialRecord]
     public var volume: Double
     public var waveform: [Int64]
-    public init(activeSlot: AbxSlot, availableProfiles: [AbxProfileInfo], blindMode: AbxBlindMode, cachedProfiles: [String], dsp: AbxDspStats? = nil, durationMs: Int64, error: String? = nil, loopFromPositionMs: Int64? = nil, loopToPositionMs: Int64? = nil, pendingProfile: String? = nil, phase: AbxPhase, playing: Bool, positionMs: Int64, preference: AbxChoice? = nil, profile: String? = nil, reveal: AbxReveal? = nil, revealEachTrial: Bool, switchMode: AbxSwitchMode, track: AbxTrackInfo? = nil, trialCount: Int64, trials: [AbxTrialRecord], volume: Double, waveform: [Int64]) {
+    public init(abxyMode: Bool, activeSlot: AbxSlot, availableProfiles: [AbxProfileInfo], blindMode: AbxBlindMode, cachedProfiles: [String], diffBoost: Bool, diffHeatmap: [Int64], dsp: AbxDspStats? = nil, durationMs: Int64, error: String? = nil, hotspotsMs: [Int64], loopFromPositionMs: Int64? = nil, loopToPositionMs: Int64? = nil, lossyReady: Bool, pendingProfile: String? = nil, pendingReferenceProfile: String? = nil, phase: AbxPhase, playing: Bool, positionMs: Int64, preference: AbxChoice? = nil, profile: String? = nil, referenceProfile: String? = nil, restartOnSwitch: Bool, reveal: AbxReveal? = nil, revealEachTrial: Bool, sessionResults: [AbxRungSummary], spectrum: AbxSpectrumData? = nil, switchMode: AbxSwitchMode, track: AbxTrackInfo? = nil, trialCount: Int64, trialHeardA: Bool, trialHeardB: Bool, trialHeardX: Bool, trialHeardY: Bool, trials: [AbxTrialRecord], volume: Double, waveform: [Int64]) {
+        self.abxyMode = abxyMode
         self.activeSlot = activeSlot
         self.availableProfiles = availableProfiles
         self.blindMode = blindMode
         self.cachedProfiles = cachedProfiles
+        self.diffBoost = diffBoost
+        self.diffHeatmap = diffHeatmap
         self.dsp = dsp
         self.durationMs = durationMs
         self.error = error
+        self.hotspotsMs = hotspotsMs
         self.loopFromPositionMs = loopFromPositionMs
         self.loopToPositionMs = loopToPositionMs
+        self.lossyReady = lossyReady
         self.pendingProfile = pendingProfile
+        self.pendingReferenceProfile = pendingReferenceProfile
         self.phase = phase
         self.playing = playing
         self.positionMs = positionMs
         self.preference = preference
         self.profile = profile
+        self.referenceProfile = referenceProfile
+        self.restartOnSwitch = restartOnSwitch
         self.reveal = reveal
         self.revealEachTrial = revealEachTrial
+        self.sessionResults = sessionResults
+        self.spectrum = spectrum
         self.switchMode = switchMode
         self.track = track
         self.trialCount = trialCount
+        self.trialHeardA = trialHeardA
+        self.trialHeardB = trialHeardB
+        self.trialHeardX = trialHeardX
+        self.trialHeardY = trialHeardY
         self.trials = trials
         self.volume = volume
         self.waveform = waveform
@@ -3657,11 +3737,13 @@ public struct AbxTrialRecord: Codable, Hashable, Sendable {
     public var choice: AbxChoice
     public var correct: Bool?
     public var trial: Int64
+    public var votedAtMs: Int64?
     public var xWas: AbxChoice?
-    public init(choice: AbxChoice, correct: Bool? = nil, trial: Int64, xWas: AbxChoice? = nil) {
+    public init(choice: AbxChoice, correct: Bool? = nil, trial: Int64, votedAtMs: Int64? = nil, xWas: AbxChoice? = nil) {
         self.choice = choice
         self.correct = correct
         self.trial = trial
+        self.votedAtMs = votedAtMs
         self.xWas = xWas
     }
 }

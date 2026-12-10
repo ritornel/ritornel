@@ -12,6 +12,11 @@ pub(crate) fn encoder_command(program: &str) -> Command {
     Command::new(program)
 }
 
+/// Built-in CoreAudio AAC is macOS-only.
+pub(crate) fn aac_command() -> Option<Command> {
+    None
+}
+
 /// Starts `command` with no console window of its own: a console program
 /// started by one without a console, as the background service is, gets one
 /// unless told not to. This replaces any creation flags the command was given.

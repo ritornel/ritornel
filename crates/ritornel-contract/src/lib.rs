@@ -81,7 +81,8 @@ mod typescript;
 
 pub use abx::{
     AbxAction, AbxBlindMode, AbxChoice, AbxControlParams, AbxDspStats, AbxPhase, AbxPrepareParams,
-    AbxProfileInfo, AbxReveal, AbxSlot, AbxState, AbxSwitchMode, AbxTrackInfo, AbxTrialRecord,
+    AbxProfileInfo, AbxReveal, AbxRungSummary, AbxSlot, AbxSpectrumData, AbxState, AbxSwitchMode,
+    AbxTrackInfo, AbxTrialRecord,
 };
 pub use command::{CommandResult, LibraryCreateParams, LibraryCreated, Receipt, ReceiptStatus};
 pub use corrections::{

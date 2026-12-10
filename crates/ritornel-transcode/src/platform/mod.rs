@@ -10,4 +10,4 @@ mod windows;
 #[cfg(windows)]
 use windows as system;
 
-pub(crate) use system::{encoder_command, spawn_hidden, spawn_in_background};
+pub(crate) use system::{aac_command, encoder_command, spawn_hidden, spawn_in_background};

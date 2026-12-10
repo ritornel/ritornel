@@ -37,6 +37,10 @@ fn abx_control_base(action: AbxAction) -> AbxControlParams {
         loop_from_position_ms: None,
         loop_to_position_ms: None,
         switch_mode: None,
+        restart_on_switch: None,
+        diff_boost: None,
+        abxy_mode: None,
+        reference_profile: None,
         volume: None,
         choice: None,
         blind_mode: None,
@@ -167,7 +171,9 @@ async fn abx_full_double_blind_flow_preserves_secrecy_and_never_records_history(
             .call::<AbxPrepare>(&AbxPrepareParams {
                 track_id: track.track_id,
                 profile: Some(chosen_profile.clone()),
+                reference_profile: None,
                 blind_mode: Some(AbxBlindMode::DoubleBlind),
+                abxy_mode: None,
                 trial_count: Some(6),
                 reveal_each_trial: Some(false),
             })
@@ -201,7 +207,9 @@ async fn abx_full_double_blind_flow_preserves_secrecy_and_never_records_history(
         .call::<AbxPrepare>(&AbxPrepareParams {
             track_id: lossless_id,
             profile: Some(chosen_profile.clone()),
+            reference_profile: None,
             blind_mode: Some(AbxBlindMode::DoubleBlind),
+            abxy_mode: Some(true),
             trial_count: Some(6),
             reveal_each_trial: Some(false),
         })
@@ -213,21 +221,29 @@ async fn abx_full_double_blind_flow_preserves_secrecy_and_never_records_history(
     let ready = loop {
         let state = client.call::<AbxGet>(&NoParams {}).await.unwrap();
         match state.phase {
-            AbxPhase::Ready => break state,
+            AbxPhase::Ready if state.lossy_ready => break state,
             AbxPhase::Failed => panic!("ABX preparation failed: {:?}", state.error),
             _ => {
                 assert!(Instant::now() < deadline, "timed out waiting for ABX ready");
+                // sleep: polling server background encode/alignment readiness
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
     };
 
     assert_eq!(ready.profile.as_deref(), Some(chosen_profile.as_str()));
+    assert!(ready.lossy_ready);
     assert_eq!(ready.blind_mode, AbxBlindMode::DoubleBlind);
+    assert!(ready.abxy_mode);
     assert_eq!(ready.trial_count, 6);
     assert!(!ready.reveal_each_trial);
     assert!(ready.reveal.is_none());
+    assert!(
+        ready.spectrum.is_none(),
+        "directional spectrum must stay hidden while Double-Blind is unrevealed"
+    );
     assert_eq!(ready.waveform.len(), 200);
+    assert_eq!(ready.diff_heatmap.len(), 200);
     assert!(ready.waveform.iter().any(|&v| v > 0));
 
     let dsp = ready.dsp.as_ref().expect("DSP report present when ready");
@@ -246,6 +262,44 @@ async fn abx_full_double_blind_flow_preserves_secrecy_and_never_records_history(
         .await
         .unwrap();
     assert!(state.playing);
+
+    let state = client
+        .call::<AbxControl>(&AbxControlParams {
+            slot: Some(AbxSlot::Y),
+            ..abx_control_base(AbxAction::Switch)
+        })
+        .await
+        .unwrap();
+    assert_eq!(state.active_slot, AbxSlot::Y);
+    assert!(state.trial_heard_y);
+
+    // Difference monitor + boost work during pre-trial training.
+    let state = client
+        .call::<AbxControl>(&AbxControlParams {
+            diff_boost: Some(true),
+            ..abx_control_base(AbxAction::SetDiffBoost)
+        })
+        .await
+        .unwrap();
+    assert!(state.diff_boost);
+
+    let state = client
+        .call::<AbxControl>(&AbxControlParams {
+            slot: Some(AbxSlot::Diff),
+            ..abx_control_base(AbxAction::Switch)
+        })
+        .await
+        .unwrap();
+    assert_eq!(state.active_slot, AbxSlot::Diff);
+
+    let state = client
+        .call::<AbxControl>(&AbxControlParams {
+            restart_on_switch: Some(true),
+            ..abx_control_base(AbxAction::SetRestartOnSwitch)
+        })
+        .await
+        .unwrap();
+    assert!(state.restart_on_switch);
 
     let state = client
         .call::<AbxControl>(&AbxControlParams {
@@ -307,7 +361,9 @@ async fn abx_full_double_blind_flow_preserves_secrecy_and_never_records_history(
             .call::<AbxPrepare>(&AbxPrepareParams {
                 track_id: lossless_id,
                 profile: Some(alt_profile.clone()),
+                reference_profile: None,
                 blind_mode: None,
+                abxy_mode: None,
                 trial_count: None,
                 reveal_each_trial: None,
             })
@@ -329,6 +385,7 @@ async fn abx_full_double_blind_flow_preserves_secrecy_and_never_records_history(
                 Instant::now() < swap_deadline,
                 "timed out waiting for hot-swap"
             );
+            // sleep: polling server background hot-swap completion
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         assert!(swapped.playing);
@@ -341,7 +398,9 @@ async fn abx_full_double_blind_flow_preserves_secrecy_and_never_records_history(
             .call::<AbxPrepare>(&AbxPrepareParams {
                 track_id: lossless_id,
                 profile: Some(chosen_profile.clone()),
+                reference_profile: None,
                 blind_mode: None,
+                abxy_mode: None,
                 trial_count: None,
                 reveal_each_trial: None,
             })
@@ -353,6 +412,81 @@ async fn abx_full_double_blind_flow_preserves_secrecy_and_never_records_history(
         assert!(instant.playing);
         assert_eq!(instant.loop_from_position_ms, Some(100));
         assert_eq!(instant.loop_to_position_ms, Some(400));
+
+        // Codec-vs-codec shootout via SetReference (instant cache hit on alt_profile),
+        // then restore Lossless Master reference.
+        let shootout = client
+            .call::<AbxControl>(&AbxControlParams {
+                reference_profile: Some(alt_profile.clone()),
+                ..abx_control_base(AbxAction::SetReference)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            shootout.reference_profile.as_deref(),
+            Some(alt_profile.as_str())
+        );
+        let restored = client
+            .call::<AbxControl>(&AbxControlParams {
+                reference_profile: None,
+                ..abx_control_base(AbxAction::SetReference)
+            })
+            .await
+            .unwrap();
+        assert!(restored.reference_profile.is_none());
+    }
+
+    // Exercise macOS CoreAudio AAC (`afconvert`) end-to-end when available.
+    if initial
+        .available_profiles
+        .iter()
+        .any(|p| p.profile == "aac-128" && p.available)
+    {
+        client
+            .call::<AbxPrepare>(&AbxPrepareParams {
+                track_id: lossless_id,
+                profile: Some("aac-128".to_owned()),
+                reference_profile: None,
+                blind_mode: None,
+                abxy_mode: None,
+                trial_count: None,
+                reveal_each_trial: None,
+            })
+            .await
+            .unwrap();
+        let aac_deadline = Instant::now() + WAIT;
+        let aac_state = loop {
+            let s = client.call::<AbxGet>(&NoParams {}).await.unwrap();
+            if s.profile.as_deref() == Some("aac-128") && s.pending_profile.is_none() {
+                break s;
+            }
+            assert!(
+                Instant::now() < aac_deadline,
+                "timed out waiting for CoreAudio AAC hot-swap"
+            );
+            // sleep: polling server background AAC encode/alignment completion
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let aac_dsp = aac_state.dsp.as_ref().expect("AAC DSP stats present");
+        assert!(aac_dsp.lossy_size_bytes > 0);
+        assert!(
+            aac_dsp.alignment_correlation > 0.85,
+            "expected strong AAC alignment correlation, got {}",
+            aac_dsp.alignment_correlation
+        );
+        // Switch back to the original profile before running the blind trials.
+        client
+            .call::<AbxPrepare>(&AbxPrepareParams {
+                track_id: lossless_id,
+                profile: Some(chosen_profile.clone()),
+                reference_profile: None,
+                blind_mode: None,
+                abxy_mode: None,
+                trial_count: None,
+                reveal_each_trial: None,
+            })
+            .await
+            .unwrap();
     }
 
     // Cast 5 blind votes: server must NOT leak xWas, correct, or reveal.
@@ -379,6 +513,18 @@ async fn abx_full_double_blind_flow_preserves_secrecy_and_never_records_history(
         }
     }
 
+    // Difference monitor must be locked out mid-blind-test.
+    let diff_mid = client
+        .call::<AbxControl>(&AbxControlParams {
+            slot: Some(AbxSlot::Diff),
+            ..abx_control_base(AbxAction::Switch)
+        })
+        .await;
+    assert!(matches!(
+        diff_mid,
+        Err(ritornel_client::Error::Call(err)) if err.data.code == ErrorCode::Conflict
+    ));
+
     // Record double-blind preference before final vote.
     let state = client
         .call::<AbxControl>(&AbxControlParams {
@@ -402,6 +548,13 @@ async fn abx_full_double_blind_flow_preserves_secrecy_and_never_records_history(
     assert_eq!(reveal.total_count, 6);
     assert!(reveal.correct_count <= 6);
     assert!((0.0..=1.0).contains(&reveal.p_value));
+    assert!(reveal.report_text.contains("BLAKE3:"));
+    assert!(
+        finished.spectrum.is_some(),
+        "spectrum unlocks once the session is revealed"
+    );
+    assert_eq!(finished.session_results.len(), 1);
+    assert_eq!(finished.session_results[0].profile, chosen_profile);
     let counted = finished
         .trials
         .iter()

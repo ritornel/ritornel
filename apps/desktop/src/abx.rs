@@ -1,10 +1,14 @@
-//! Blind ABX listening test studio modal.
+//! Blind ABX / ABXY listening test studio modal.
 //!
-//! Lets the listener compare a lossless master against an on-demand Opus or MP3
-//! transcode with sample-accurate alignment, loudness matching, seamless or
-//! switch-gap switching, interactive waveform looping, Classic or Double-Blind
-//! trials, and exact binomial `p`-value statistics—without recording plays or
-//! scrobbling.
+//! Opens immediately onto the decoded lossless master while encoding the first
+//! lossy rung in the background, then offers instant hot-swapping across Opus,
+//! CoreAudio AAC, and MP3 ladders (plus codec-vs-codec shootouts), a full-height
+//! waveform scrubber with direct loop-handle drag, loop zoom, and symmetric
+//! codec-error heatmap + "Hardest spot" locator, training/post-reveal `A − B`
+//! residual monitor (`+12 dB` boost) and 48-band log-frequency spectrum,
+//! Classic or Double-Blind ABX/ABXY trials with audition tracking and neutral
+//! vote resets, in-session ladder scoreboard, and BLAKE3-signed reports—without
+//! recording plays or scrobbling.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -12,17 +16,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Pixels, Render, Rgba, Role as A11yRole, SharedString,
+    AnyElement, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, Rgba, Role as A11yRole, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, canvas, div, img,
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, size,
 };
 use ritornel_contract::methods::{AbxControl, AbxGet, AbxPrepare};
 use ritornel_contract::{
     AbxAction, AbxBlindMode, AbxChoice, AbxControlParams, AbxDspStats, AbxPhase, AbxPrepareParams,
-    AbxProfileInfo, AbxReveal, AbxSlot, AbxState, AbxSwitchMode, AbxTrackInfo, Id, NoParams,
-    TrackId,
+    AbxProfileInfo, AbxReveal, AbxRungSummary, AbxSlot, AbxSpectrumData, AbxState, AbxSwitchMode,
+    AbxTrackInfo, Id, NoParams, TrackId,
 };
 use ritornel_ui::InteractiveExt as _;
 
@@ -37,15 +41,21 @@ use crate::theme::{self, Status};
 use crate::words::{clock, thousands};
 
 /// Polling cadence while the server encodes, aligns, and level-matches.
-const PREPARE_POLL: Duration = Duration::from_millis(120);
+const PREPARE_POLL: Duration = Duration::from_millis(100);
 /// Polling cadence while ABX audio is playing, for smooth waveform playhead motion.
-const PLAY_POLL: Duration = Duration::from_millis(80);
+const PLAY_POLL: Duration = Duration::from_millis(75);
 /// Minimum interval between seek RPCs while dragging across the waveform.
 const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(55);
 /// Default loop length when setting `[` or `]` without the opposite bound.
 const DEFAULT_LOOP_SPAN_MS: u64 = 6_000;
+/// Loop length auto-carved around a codec-error hotspot (`H`).
+const HOTSPOT_LOOP_SPAN_MS: u64 = 4_000;
+/// Minimum valid loop length (ms).
+const MIN_LOOP_SPAN_MS: u64 = 250;
 /// Keyboard arrow seek nudge in milliseconds.
 const NUDGE_MS: u64 = 3_000;
+/// Hit radius in pixels for grabbing loop start/end handles on the waveform.
+const LOOP_HANDLE_HIT_PX: f32 = 10.0;
 
 /// Trial count presets offered in the test bar.
 const TRIAL_PRESETS: [u32; 4] = [8, 10, 16, 20];
@@ -65,6 +75,10 @@ fn control_base(action: AbxAction) -> AbxControlParams {
         loop_from_position_ms: None,
         loop_to_position_ms: None,
         switch_mode: None,
+        restart_on_switch: None,
+        diff_boost: None,
+        abxy_mode: None,
+        reference_profile: None,
         volume: None,
         choice: None,
         blind_mode: None,
@@ -73,7 +87,30 @@ fn control_base(action: AbxAction) -> AbxControlParams {
     }
 }
 
-/// Interactive Blind ABX Studio overlay.
+/// Active pointer gesture on the waveform scrubber canvas.
+#[derive(Debug, Clone, Copy)]
+enum WaveDrag {
+    Scrub(u64),
+    LoopStart { start: u64, end: u64 },
+    LoopEnd { start: u64, end: u64 },
+    LoopCreate { anchor: u64, current: u64 },
+}
+
+/// Destructive mid-test action awaiting inline confirmation so unrevealed trials
+/// are never discarded by accident.
+#[derive(Debug, Clone)]
+enum PendingDiscard {
+    Close,
+    Profile(String),
+    Reference(Option<String>),
+    Reset {
+        blind_mode: Option<AbxBlindMode>,
+        trial_count: Option<u32>,
+        reveal_each_trial: Option<bool>,
+    },
+}
+
+/// Interactive Blind ABX / ABXY Studio overlay.
 pub(crate) struct AbxStudio {
     pub(crate) focus: FocusHandle,
     track_id: TrackId,
@@ -83,6 +120,7 @@ pub(crate) struct AbxStudio {
     error: Option<String>,
     selected_profile: Option<String>,
     blind_mode: AbxBlindMode,
+    abxy_mode: bool,
     trial_count: u32,
     reveal_each_trial: bool,
     /// Monotonic counter bumped on every local mutation so older in-flight
@@ -91,13 +129,24 @@ pub(crate) struct AbxStudio {
     /// Last rendered bounds of the waveform scrubber and volume track.
     wave_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Active drag preview on the waveform scrubber (`position_ms`).
-    scrub_drag_ms: Option<u64>,
+    /// Active drag interaction on the waveform (scrub, loop resize, Shift+drag).
+    wave_drag: Option<WaveDrag>,
     last_drag_seek: Option<Instant>,
+    /// Zoom waveform view tightly into the active loop region.
+    loop_zoom: bool,
+    /// Index for cycling through the top 3 codec-error hotspots (`H`).
+    hotspot_cursor: usize,
+    /// Expand the 48-band frequency spectrum analyzer drawer (`S`).
+    show_spectrum: bool,
+    /// Next clicked rung sets the Codec-vs-Codec shootout Reference (Stream A).
+    picking_reference: bool,
     /// Active drag on the compact volume slider.
     vol_dragging: bool,
-    /// Inline confirmation shown when closing mid-test with unrevealed trials.
-    confirm_close: bool,
+    /// Inline confirmation for closing or wiping unrevealed trials.
+    pending_discard: Option<PendingDiscard>,
+    /// Transient confirmation state after copying the verifiable ABX report.
+    copied_report: bool,
+    copy_reset: Option<Task<()>>,
     covers: crate::covers::ImageCache,
     poller: Option<Task<()>>,
     _link: Subscription,
@@ -143,15 +192,22 @@ impl AbxStudio {
             error: None,
             selected_profile: None,
             blind_mode: AbxBlindMode::Classic,
+            abxy_mode: false,
             trial_count: 16,
             reveal_each_trial: false,
             mutation_seq: 0,
             wave_bounds: Rc::default(),
             vol_bounds: Rc::default(),
-            scrub_drag_ms: None,
+            wave_drag: None,
             last_drag_seek: None,
+            loop_zoom: false,
+            hotspot_cursor: 0,
+            show_spectrum: false,
+            picking_reference: false,
             vol_dragging: false,
-            confirm_close: false,
+            pending_discard: None,
+            copied_report: false,
+            copy_reset: None,
             covers: crate::covers::ImageCache::prune_over(1).reject_unkept(),
             poller: None,
             _link: heard,
@@ -162,7 +218,7 @@ impl AbxStudio {
 
     /// Closes the studio immediately and stops any active server ABX audio stream.
     pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
-        self.confirm_close = false;
+        self.pending_discard = None;
         self.poller = None;
         if let Some(net) = self.net.take() {
             let client = Arc::clone(&net.client);
@@ -178,18 +234,36 @@ impl AbxStudio {
     /// Asks for inline confirmation before closing if unrevealed trials are in
     /// progress; otherwise closes immediately.
     pub(crate) fn request_close(&mut self, cx: &mut Context<Self>) {
-        if self.has_unrevealed_trials() {
-            self.confirm_close = true;
-            cx.notify();
-        } else {
-            self.close(cx);
-        }
+        self.guard_or_run(PendingDiscard::Close, cx);
     }
 
     fn has_unrevealed_trials(&self) -> bool {
         self.state.as_ref().is_some_and(|s| {
             s.phase == AbxPhase::Ready && !s.trials.is_empty() && s.reveal.is_none()
         })
+    }
+
+    fn guard_or_run(&mut self, action: PendingDiscard, cx: &mut Context<Self>) {
+        if self.has_unrevealed_trials() {
+            self.pending_discard = Some(action);
+            cx.notify();
+        } else {
+            self.execute_discard_action(action, cx);
+        }
+    }
+
+    fn execute_discard_action(&mut self, action: PendingDiscard, cx: &mut Context<Self>) {
+        self.pending_discard = None;
+        match action {
+            PendingDiscard::Close => self.close(cx),
+            PendingDiscard::Profile(id) => self.prepare(Some(id), cx),
+            PendingDiscard::Reference(ref_id) => self.set_reference_now(ref_id, cx),
+            PendingDiscard::Reset {
+                blind_mode,
+                trial_count,
+                reveal_each_trial,
+            } => self.reset_trials_now(blind_mode, trial_count, reveal_each_trial, cx),
+        }
     }
 
     fn prepare(&mut self, profile: Option<String>, cx: &mut Context<Self>) {
@@ -202,12 +276,16 @@ impl AbxStudio {
         let seq = self.mutation_seq;
         self.selected_profile = profile.clone();
         self.error = None;
-        self.scrub_drag_ms = None;
+        self.wave_drag = None;
+        self.picking_reference = false;
+        self.hotspot_cursor = 0;
 
         let params = AbxPrepareParams {
             track_id: self.track_id,
             profile,
+            reference_profile: None,
             blind_mode: Some(self.blind_mode),
+            abxy_mode: Some(self.abxy_mode),
             trial_count: Some(self.trial_count),
             reveal_each_trial: Some(self.reveal_each_trial),
         };
@@ -223,9 +301,7 @@ impl AbxStudio {
                     return;
                 }
                 match result {
-                    Ok(Ok(state)) => {
-                        abx.apply_state(state, cx);
-                    }
+                    Ok(Ok(state)) => abx.apply_state(state, cx),
                     Ok(Err(err)) => {
                         abx.error = Some(error_text(&err));
                         abx.poller = None;
@@ -273,20 +349,37 @@ impl AbxStudio {
         .detach();
     }
 
+    fn poll_cadence(state: &AbxState) -> Option<Duration> {
+        match state.phase {
+            AbxPhase::Preparing => Some(PREPARE_POLL),
+            AbxPhase::Ready if state.playing => Some(PLAY_POLL),
+            AbxPhase::Ready
+                if !state.lossy_ready
+                    || state.pending_profile.is_some()
+                    || state.pending_reference_profile.is_some() =>
+            {
+                Some(PREPARE_POLL)
+            }
+            _ => None,
+        }
+    }
+
     fn apply_state(&mut self, state: AbxState, cx: &mut Context<Self>) {
         if let Some(profile) = &state.profile {
             self.selected_profile = Some(profile.clone());
         }
         self.blind_mode = state.blind_mode;
+        self.abxy_mode = state.abxy_mode;
         self.trial_count = state.trial_count;
         self.reveal_each_trial = state.reveal_each_trial;
         self.error = state.error.clone();
-        let cadence = match state.phase {
-            AbxPhase::Preparing => Some(PREPARE_POLL),
-            AbxPhase::Ready if state.playing => Some(PLAY_POLL),
-            AbxPhase::Ready if state.pending_profile.is_some() => Some(PREPARE_POLL),
-            _ => None,
-        };
+        if state.loop_from_position_ms.is_none() || state.loop_to_position_ms.is_none() {
+            self.loop_zoom = false;
+        }
+        if state.spectrum.is_none() {
+            self.show_spectrum = false;
+        }
+        let cadence = Self::poll_cadence(&state);
         self.state = Some(state);
         self.sync_poller(cadence, cx);
         cx.notify();
@@ -322,21 +415,13 @@ impl AbxStudio {
                             return abx.needs_poll();
                         }
                         if let Ok(Ok(state)) = res {
-                            let phase = state.phase;
-                            let playing = state.playing;
-                            let has_pending = state.pending_profile.is_some();
+                            let next = Self::poll_cadence(&state);
                             abx.error = state.error.clone();
                             if let Some(p) = &state.profile {
                                 abx.selected_profile = Some(p.clone());
                             }
                             abx.state = Some(state);
                             cx.notify();
-                            let next = match phase {
-                                AbxPhase::Preparing => Some(PREPARE_POLL),
-                                AbxPhase::Ready if playing => Some(PLAY_POLL),
-                                AbxPhase::Ready if has_pending => Some(PREPARE_POLL),
-                                _ => None,
-                            };
                             if next != Some(interval) {
                                 abx.sync_poller(next, cx);
                                 return false;
@@ -354,10 +439,7 @@ impl AbxStudio {
     }
 
     fn needs_poll(&self) -> bool {
-        self.state.as_ref().is_some_and(|s| {
-            s.phase == AbxPhase::Preparing
-                || (s.phase == AbxPhase::Ready && (s.playing || s.pending_profile.is_some()))
-        })
+        self.state.as_ref().and_then(Self::poll_cadence).is_some()
     }
 
     fn poll_once(&mut self, cx: &mut Context<Self>) {
@@ -385,12 +467,53 @@ impl AbxStudio {
             .is_some_and(|s| s.phase == AbxPhase::Ready)
     }
 
+    fn is_lossy_ready(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|s| s.phase == AbxPhase::Ready && s.lossy_ready)
+    }
+
+    fn diff_allowed(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| {
+            s.phase == AbxPhase::Ready
+                && s.lossy_ready
+                && (s.trials.is_empty() || s.reveal.is_some())
+        })
+    }
+
+    fn can_vote_now(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| {
+            s.phase == AbxPhase::Ready
+                && s.lossy_ready
+                && s.reveal.is_none()
+                && (s.trial_heard_x || s.trial_heard_y)
+        })
+    }
+
     fn switch_slot(&mut self, slot: AbxSlot, cx: &mut Context<Self>) {
         if !self.is_ready() {
             return;
         }
+        if slot != AbxSlot::A && !self.is_lossy_ready() {
+            return;
+        }
+        if slot == AbxSlot::Y && !self.abxy_mode {
+            return;
+        }
+        if slot == AbxSlot::Diff && !self.diff_allowed() {
+            return;
+        }
         if let Some(state) = &mut self.state {
             state.active_slot = slot;
+            if state.playing && state.lossy_ready {
+                match slot {
+                    AbxSlot::A => state.trial_heard_a = true,
+                    AbxSlot::B => state.trial_heard_b = true,
+                    AbxSlot::X => state.trial_heard_x = true,
+                    AbxSlot::Y => state.trial_heard_y = true,
+                    AbxSlot::Diff => {}
+                }
+            }
         }
         self.control(
             AbxControlParams {
@@ -402,8 +525,46 @@ impl AbxStudio {
         cx.notify();
     }
 
+    fn toggle_diff_monitor(&mut self, cx: &mut Context<Self>) {
+        if !self.diff_allowed() {
+            return;
+        }
+        let next = if self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.active_slot == AbxSlot::Diff)
+        {
+            AbxSlot::A
+        } else {
+            AbxSlot::Diff
+        };
+        self.switch_slot(next, cx);
+    }
+
+    fn toggle_diff_boost(&mut self, cx: &mut Context<Self>) {
+        if !self.is_lossy_ready() {
+            return;
+        }
+        let next = !self.state.as_ref().is_some_and(|s| s.diff_boost);
+        if let Some(state) = &mut self.state {
+            state.diff_boost = next;
+        }
+        self.control(
+            AbxControlParams {
+                diff_boost: Some(next),
+                ..control_base(AbxAction::SetDiffBoost)
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        if !self.is_ready() {
+        let Some(state) = &self.state else { return };
+        if state.phase != AbxPhase::Ready {
+            return;
+        }
+        if !state.lossy_ready && state.blind_mode == AbxBlindMode::DoubleBlind {
             return;
         }
         self.control(control_base(AbxAction::TogglePlay), cx);
@@ -435,7 +596,7 @@ impl AbxStudio {
         if state.phase != AbxPhase::Ready {
             return;
         }
-        let cur = self.scrub_drag_ms.unwrap_or(state.position_ms);
+        let cur = self.displayed_pos_ms(state);
         let next = if delta_ms < 0 {
             cur.saturating_sub(delta_ms.unsigned_abs())
         } else {
@@ -449,9 +610,9 @@ impl AbxStudio {
         if state.phase != AbxPhase::Ready || state.duration_ms == 0 {
             return;
         }
-        let pos = self.scrub_drag_ms.unwrap_or(state.position_ms);
+        let pos = self.displayed_pos_ms(state);
         let to = match state.loop_to_position_ms {
-            Some(existing) if existing > pos + 250 => existing,
+            Some(existing) if existing > pos + MIN_LOOP_SPAN_MS => existing,
             _ => pos
                 .saturating_add(DEFAULT_LOOP_SPAN_MS)
                 .min(state.duration_ms),
@@ -467,9 +628,9 @@ impl AbxStudio {
         if state.phase != AbxPhase::Ready || state.duration_ms == 0 {
             return;
         }
-        let pos = self.scrub_drag_ms.unwrap_or(state.position_ms);
+        let pos = self.displayed_pos_ms(state);
         let from = match state.loop_from_position_ms {
-            Some(existing) if pos > existing + 250 => existing,
+            Some(existing) if pos > existing + MIN_LOOP_SPAN_MS => existing,
             _ => pos.saturating_sub(DEFAULT_LOOP_SPAN_MS),
         };
         if pos <= from {
@@ -478,7 +639,36 @@ impl AbxStudio {
         self.set_loop(Some(from), Some(pos), cx);
     }
 
+    fn jump_next_hotspot(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &self.state else { return };
+        if state.phase != AbxPhase::Ready || state.hotspots_ms.is_empty() || state.duration_ms == 0
+        {
+            return;
+        }
+        let idx = self.hotspot_cursor % state.hotspots_ms.len();
+        self.hotspot_cursor = idx.wrapping_add(1);
+        let Some(&center) = state.hotspots_ms.get(idx) else {
+            return;
+        };
+        let half = HOTSPOT_LOOP_SPAN_MS / 2;
+        let from = center.saturating_sub(half);
+        let to = from
+            .saturating_add(HOTSPOT_LOOP_SPAN_MS)
+            .min(state.duration_ms);
+        let from = to.saturating_sub(HOTSPOT_LOOP_SPAN_MS);
+        if to > from + MIN_LOOP_SPAN_MS {
+            self.set_loop(Some(from), Some(to), cx);
+        }
+    }
+
     fn set_loop(&mut self, from: Option<u64>, to: Option<u64>, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.state {
+            state.loop_from_position_ms = from;
+            state.loop_to_position_ms = to;
+        }
+        if from.is_none() || to.is_none() {
+            self.loop_zoom = false;
+        }
         self.control(
             AbxControlParams {
                 loop_from_position_ms: from,
@@ -487,6 +677,18 @@ impl AbxStudio {
             },
             cx,
         );
+        cx.notify();
+    }
+
+    fn toggle_loop_zoom(&mut self, cx: &mut Context<Self>) {
+        let has_loop = self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.loop_from_position_ms.is_some() && s.loop_to_position_ms.is_some());
+        if has_loop {
+            self.loop_zoom = !self.loop_zoom;
+            cx.notify();
+        }
     }
 
     fn set_switch_mode(&mut self, mode: AbxSwitchMode, cx: &mut Context<Self>) {
@@ -514,6 +716,62 @@ impl AbxStudio {
         self.set_switch_mode(next, cx);
     }
 
+    fn toggle_restart_on_switch(&mut self, cx: &mut Context<Self>) {
+        if !self.is_ready() {
+            return;
+        }
+        let next = !self.state.as_ref().is_some_and(|s| s.restart_on_switch);
+        if let Some(state) = &mut self.state {
+            state.restart_on_switch = next;
+        }
+        self.control(
+            AbxControlParams {
+                restart_on_switch: Some(next),
+                ..control_base(AbxAction::SetRestartOnSwitch)
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn set_abxy_mode(&mut self, abxy: bool, cx: &mut Context<Self>) {
+        self.abxy_mode = abxy;
+        if !self.is_ready() {
+            cx.notify();
+            return;
+        }
+        if let Some(state) = &mut self.state {
+            state.abxy_mode = abxy;
+            if !abxy && state.active_slot == AbxSlot::Y {
+                state.active_slot = AbxSlot::X;
+            }
+        }
+        self.control(
+            AbxControlParams {
+                abxy_mode: Some(abxy),
+                ..control_base(AbxAction::SetAbxy)
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn set_reference_now(&mut self, ref_profile: Option<String>, cx: &mut Context<Self>) {
+        self.picking_reference = false;
+        if !self.is_ready() {
+            cx.notify();
+            return;
+        }
+        self.control(
+            AbxControlParams {
+                reference_profile: ref_profile,
+                ..control_base(AbxAction::SetReference)
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     fn set_volume(&mut self, vol: f64, cx: &mut Context<Self>) {
         if !self.is_ready() {
             return;
@@ -533,14 +791,10 @@ impl AbxStudio {
     }
 
     fn vote(&mut self, choice: AbxChoice, cx: &mut Context<Self>) {
-        let can_vote = self
-            .state
-            .as_ref()
-            .is_some_and(|s| s.phase == AbxPhase::Ready && s.reveal.is_none());
-        if !can_vote {
+        if !self.can_vote_now() {
             return;
         }
-        self.confirm_close = false;
+        self.pending_discard = None;
         self.control(
             AbxControlParams {
                 choice: Some(choice),
@@ -551,7 +805,7 @@ impl AbxStudio {
     }
 
     fn set_preference(&mut self, choice: AbxChoice, cx: &mut Context<Self>) {
-        if !self.is_ready() {
+        if !self.is_lossy_ready() {
             return;
         }
         if let Some(state) = &mut self.state {
@@ -568,14 +822,14 @@ impl AbxStudio {
     }
 
     fn reveal(&mut self, cx: &mut Context<Self>) {
-        if !self.is_ready() {
+        if !self.is_lossy_ready() {
             return;
         }
-        self.confirm_close = false;
+        self.pending_discard = None;
         self.control(control_base(AbxAction::Reveal), cx);
     }
 
-    fn reset_trials(
+    fn reset_trials_now(
         &mut self,
         blind_mode: Option<AbxBlindMode>,
         trial_count: Option<u32>,
@@ -598,12 +852,27 @@ impl AbxStudio {
         self.control(
             AbxControlParams {
                 blind_mode: Some(self.blind_mode),
+                abxy_mode: Some(self.abxy_mode),
                 trial_count: Some(self.trial_count),
                 reveal_each_trial: Some(self.reveal_each_trial),
                 ..control_base(AbxAction::ResetTrials)
             },
             cx,
         );
+    }
+
+    fn copy_report(&mut self, report: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(report));
+        self.copied_report = true;
+        self.copy_reset = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |abx, cx| {
+                abx.copied_report = false;
+                abx.copy_reset = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// Handles keyboard shortcuts while the ABX studio modal is open.
@@ -614,8 +883,11 @@ impl AbxStudio {
         }
         let key = keys.key.as_str();
         if key == "escape" && !mods.shift {
-            if self.confirm_close {
-                self.confirm_close = false;
+            if self.pending_discard.is_some() {
+                self.pending_discard = None;
+                cx.notify();
+            } else if self.picking_reference {
+                self.picking_reference = false;
                 cx.notify();
             } else {
                 self.request_close(cx);
@@ -653,6 +925,46 @@ impl AbxStudio {
             }
             "x" | "3" => {
                 self.switch_slot(AbxSlot::X, cx);
+                true
+            }
+            "y" | "4" => {
+                if self.abxy_mode {
+                    self.switch_slot(AbxSlot::Y, cx);
+                }
+                true
+            }
+            "d" => {
+                self.toggle_diff_monitor(cx);
+                true
+            }
+            "+" | "=" => {
+                if self
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| s.active_slot == AbxSlot::Diff)
+                {
+                    self.toggle_diff_boost(cx);
+                    return true;
+                }
+                false
+            }
+            "h" => {
+                self.jump_next_hotspot(cx);
+                true
+            }
+            "r" => {
+                self.toggle_restart_on_switch(cx);
+                true
+            }
+            "z" => {
+                self.toggle_loop_zoom(cx);
+                true
+            }
+            "s" => {
+                if self.state.as_ref().is_some_and(|s| s.spectrum.is_some()) {
+                    self.show_spectrum = !self.show_spectrum;
+                    cx.notify();
+                }
                 true
             }
             "[" => {
@@ -702,15 +1014,70 @@ impl AbxStudio {
             .fetch(&net, art, side_px, cx, |abx| &mut abx.covers);
     }
 
+    fn view_window(&self, state: &AbxState) -> (u64, u64) {
+        let dur = state.duration_ms.max(1);
+        if self.loop_zoom
+            && let (Some(ls), Some(le)) = (state.loop_from_position_ms, state.loop_to_position_ms)
+            && le > ls
+        {
+            let span = le - ls;
+            let pad = (span / 6).max(300);
+            let start = ls.saturating_sub(pad);
+            let end = le.saturating_add(pad).min(dur);
+            if end > start {
+                return (start, end);
+            }
+        }
+        (0, dur)
+    }
+
+    fn displayed_pos_ms(&self, state: &AbxState) -> u64 {
+        match self.wave_drag {
+            Some(WaveDrag::Scrub(ms)) => ms.min(state.duration_ms),
+            _ => state.position_ms.min(state.duration_ms),
+        }
+    }
+
+    fn displayed_loop_ms(&self, state: &AbxState) -> Option<(u64, u64)> {
+        match self.wave_drag {
+            Some(WaveDrag::LoopStart { start, end }) | Some(WaveDrag::LoopEnd { start, end }) => {
+                (end > start).then_some((start, end))
+            }
+            Some(WaveDrag::LoopCreate { anchor, current }) => {
+                let (lo, hi) = if current >= anchor {
+                    (anchor, current)
+                } else {
+                    (current, anchor)
+                };
+                (hi > lo).then_some((lo, hi))
+            }
+            _ => match (state.loop_from_position_ms, state.loop_to_position_ms) {
+                (Some(s), Some(e)) if e > s => Some((s, e)),
+                _ => None,
+            },
+        }
+    }
+
     fn wave_ms_at(&self, x: Pixels) -> Option<u64> {
         let bounds = self.wave_bounds.get()?;
-        let duration = self.state.as_ref()?.duration_ms;
+        let state = self.state.as_ref()?;
         let width = f32::from(bounds.size.width);
-        if width <= 0. || duration == 0 {
+        if width <= 0. || state.duration_ms == 0 {
             return None;
         }
+        let (v0, v1) = self.view_window(state);
         let frac = (f32::from(x - bounds.origin.x) / width).clamp(0., 1.);
-        Some((f64::from(frac) * duration as f64).round() as u64)
+        let span = v1.saturating_sub(v0) as f64;
+        Some(v0.saturating_add((f64::from(frac) * span).round() as u64))
+    }
+
+    fn wave_x_of(&self, ms: u64) -> Option<f32> {
+        let bounds = self.wave_bounds.get()?;
+        let state = self.state.as_ref()?;
+        let (v0, v1) = self.view_window(state);
+        let span = v1.saturating_sub(v0).max(1) as f64;
+        let frac = ((ms as f64 - v0 as f64) / span) as f32;
+        Some(f32::from(bounds.origin.x) + frac * f32::from(bounds.size.width))
     }
 
     fn vol_at(&self, x: Pixels) -> Option<f64> {
@@ -758,12 +1125,19 @@ impl AbxStudio {
                 parts.push(format_bytes(t.master_size_bytes));
             }
             let base = parts.join(" · ");
-            if let Some(state) = &self.state
-                && let Some(dsp) = &state.dsp
-                && let Some(label) = active_profile_label(state)
-            {
-                let ratio =
-                    if dsp.lossy_size_bytes > 0 && t.master_size_bytes > dsp.lossy_size_bytes {
+            if let Some(state) = &self.state {
+                let ref_side = state
+                    .reference_profile
+                    .as_deref()
+                    .and_then(|id| profile_label(state, id))
+                    .unwrap_or(base);
+                if let Some(dsp) = &state.dsp
+                    && let Some(label) = active_profile_label(state)
+                {
+                    let ratio = if state.reference_profile.is_none()
+                        && dsp.lossy_size_bytes > 0
+                        && t.master_size_bytes > dsp.lossy_size_bytes
+                    {
                         let factor = t.master_size_bytes as f64 / dsp.lossy_size_bytes as f64;
                         if factor >= 1.05 {
                             format!(" · {factor:.1}× smaller")
@@ -773,15 +1147,30 @@ impl AbxStudio {
                     } else {
                         String::new()
                     };
-                format!(
-                    "{base}  →  {label} ({} kbps · {}{ratio})",
-                    dsp.lossy_bitrate_kbps,
-                    format_bytes(dsp.lossy_size_bytes)
-                )
+                    format!(
+                        "{ref_side}  →  {label} ({} kbps · {}{ratio})",
+                        dsp.lossy_bitrate_kbps,
+                        format_bytes(dsp.lossy_size_bytes)
+                    )
+                } else if let Some(pending) = state
+                    .pending_profile
+                    .as_deref()
+                    .and_then(|id| profile_label(state, id))
+                {
+                    format!("{ref_side}  →  Encoding {pending}…")
+                } else {
+                    ref_side
+                }
             } else {
                 base
             }
         });
+
+        let badge_label = if self.abxy_mode {
+            "Blind ABXY"
+        } else {
+            "Blind ABX"
+        };
 
         div()
             .flex()
@@ -819,7 +1208,7 @@ impl AbxStudio {
                                     .text_size(px(11.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(theme::dim())
-                                    .child("Blind ABX"),
+                                    .child(badge_label),
                             ),
                     )
                     .when_some(subtitle, |col, sub| {
@@ -842,9 +1231,14 @@ impl AbxStudio {
                         )
                     }),
             )
-            .child(if self.confirm_close && self.has_unrevealed_trials() {
+            .child(if let Some(pending) = &self.pending_discard {
                 let count = self.state.as_ref().map_or(0, |s| s.trials.len());
                 let noun = if count == 1 { "trial" } else { "trials" };
+                let confirm_label = match pending {
+                    PendingDiscard::Close => "Close",
+                    _ => "Discard",
+                };
+                let pending_clone = pending.clone();
                 div()
                     .flex()
                     .flex_none()
@@ -863,14 +1257,16 @@ impl AbxStudio {
                         Button::new("abx-keep", "Keep", Role::Secondary)
                             .compact()
                             .on_click(cx.listener(|abx, _, _, cx| {
-                                abx.confirm_close = false;
+                                abx.pending_discard = None;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        Button::new("abx-confirm-close", "Close", Role::Destructive)
+                        Button::new("abx-confirm-discard", confirm_label, Role::Destructive)
                             .compact()
-                            .on_click(cx.listener(|abx, _, _, cx| abx.close(cx))),
+                            .on_click(cx.listener(move |abx, _, _, cx| {
+                                abx.execute_discard_action(pending_clone.clone(), cx);
+                            })),
                     )
             } else {
                 div()
@@ -900,22 +1296,21 @@ impl AbxStudio {
     }
 
     fn render_ladder(&self, profiles: &[AbxProfileInfo], cx: &mut Context<Self>) -> AnyElement {
-        let active_id = self
-            .state
-            .as_ref()
+        let state = self.state.as_ref();
+        let active_id = state
             .and_then(|s| s.profile.as_deref())
             .or(self.selected_profile.as_deref());
-        let pending_id = self
-            .state
-            .as_ref()
-            .and_then(|s| s.pending_profile.as_deref());
-        let cached_ids: &[String] = self
-            .state
-            .as_ref()
-            .map_or(&[], |s| s.cached_profiles.as_slice());
+        let pending_id = state.and_then(|s| s.pending_profile.as_deref());
+        let ref_id = state.and_then(|s| s.reference_profile.as_deref());
+        let pending_ref_id = state.and_then(|s| s.pending_reference_profile.as_deref());
+        let cached_ids: &[String] = state.map_or(&[], |s| s.cached_profiles.as_slice());
+        let results: &[AbxRungSummary] = state.map_or(&[], |s| s.session_results.as_slice());
+        let picking_ref = self.picking_reference;
 
         let opus: Vec<&AbxProfileInfo> = profiles.iter().filter(|p| p.codec == "opus").collect();
+        let aac: Vec<&AbxProfileInfo> = profiles.iter().filter(|p| p.codec == "aac").collect();
         let mp3: Vec<&AbxProfileInfo> = profiles.iter().filter(|p| p.codec == "mp3").collect();
+        let has_aac = aac.iter().any(|p| p.available);
 
         let render_group = |codec_label: &'static str, rungs: Vec<&AbxProfileInfo>| {
             let pills = rungs.into_iter().map(|p| {
@@ -923,19 +1318,27 @@ impl AbxStudio {
                 let short = short_rung_label(p);
                 let active = active_id == Some(p.profile.as_str());
                 let pending = pending_id == Some(p.profile.as_str());
-                let cached = !active && !pending && cached_ids.iter().any(|c| c == &p.profile);
+                let is_ref = ref_id == Some(p.profile.as_str());
+                let pending_ref = pending_ref_id == Some(p.profile.as_str());
+                let cached =
+                    !active && !pending && !is_ref && cached_ids.iter().any(|c| c == &p.profile);
                 let avail = p.available;
+                // Find revealed outcome for this rung under the current reference.
+                let outcome = results
+                    .iter()
+                    .find(|r| r.profile == p.profile && r.reference_profile.as_deref() == ref_id);
                 let pill_id: SharedString = format!("abx-rung-{}", p.profile).into();
+                let clickable = avail && !(picking_ref && active);
                 div()
                     .id(pill_id)
-                    .h(px(26.))
-                    .px(px(8.5))
-                    .rounded(px(7.))
+                    .h(px(25.))
+                    .px(px(7.5))
+                    .rounded(px(6.5))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(4.))
-                    .text_size(px(12.5))
+                    .gap(px(3.5))
+                    .text_size(px(12.))
                     .font_features(tabular())
                     .whitespace_nowrap()
                     .role(A11yRole::Button)
@@ -945,46 +1348,96 @@ impl AbxStudio {
                             .text_color(theme::on_accent())
                             .font_weight(FontWeight(650.))
                     })
-                    .when(!active && pending, |el| {
+                    .when(!active && is_ref, |el| {
+                        el.bg(theme::ok_tint())
+                            .border_1()
+                            .border_color(theme::ok())
+                            .text_color(theme::ok_text())
+                            .font_weight(FontWeight(650.))
+                    })
+                    .when(!active && !is_ref && (pending || pending_ref), |el| {
                         el.bg(theme::lit())
                             .border_1()
                             .border_color(theme::acc())
                             .text_color(theme::lit_words())
                             .font_weight(FontWeight(600.))
                     })
-                    .when(!active && !pending && avail, |el| {
-                        el.bg(theme::fill())
-                            .text_color(theme::ink())
-                            .font_weight(FontWeight(500.))
-                            .keyboard_focus(theme::focus_ring())
-                            .hover(theme::hovered_on_fill)
-                            .active(theme::pressed)
-                            .on_click(cx.listener(move |abx, _, _, cx| {
-                                abx.prepare(Some(id_str.clone()), cx);
-                            }))
+                    .when(
+                        !active && !is_ref && !pending && !pending_ref && clickable,
+                        |el| {
+                            el.bg(theme::fill())
+                                .when(picking_ref, |el| el.border_1().border_color(theme::ok()))
+                                .text_color(theme::ink())
+                                .font_weight(FontWeight(500.))
+                                .keyboard_focus(theme::focus_ring())
+                                .hover(theme::hovered_on_fill)
+                                .active(theme::pressed)
+                        },
+                    )
+                    .when(clickable && !active, |el| {
+                        el.on_click(cx.listener(move |abx, _, _, cx| {
+                            if abx.picking_reference {
+                                abx.guard_or_run(
+                                    PendingDiscard::Reference(Some(id_str.clone())),
+                                    cx,
+                                );
+                            } else {
+                                abx.guard_or_run(PendingDiscard::Profile(id_str.clone()), cx);
+                            }
+                        }))
                     })
-                    .when(!active && !pending && !avail, |el| {
+                    .when(!avail, |el| {
                         el.bg(theme::fill())
                             .text_color(theme::faint())
                             .opacity(theme::DISABLED)
                     })
-                    .when(pending, |el| {
-                        el.child(Mark::here(Status::Working).draw_in(11., theme::working()))
+                    .when(pending || pending_ref, |el| {
+                        el.child(Mark::here(Status::Working).draw_in(10., theme::working()))
                     })
                     .child(short)
-                    .when(cached, |el| {
-                        el.child(div().size(px(4.)).rounded_full().bg(theme::faint()))
+                    .when(is_ref, |el| el.child(div().text_size(px(9.5)).child("REF")))
+                    .when_some(outcome, |el, res| {
+                        let audible = res.p_value < 0.05;
+                        let (mark, col) = if audible {
+                            (
+                                "✓",
+                                if active {
+                                    theme::on_accent()
+                                } else {
+                                    theme::ok_text()
+                                },
+                            )
+                        } else {
+                            (
+                                "≈",
+                                if active {
+                                    theme::on_accent()
+                                } else {
+                                    theme::dim()
+                                },
+                            )
+                        };
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(col)
+                                .child(mark),
+                        )
+                    })
+                    .when(cached && outcome.is_none(), |el| {
+                        el.child(div().size(px(3.5)).rounded_full().bg(theme::faint()))
                     })
             });
 
             div()
                 .flex()
                 .items_center()
-                .gap(px(5.))
+                .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight(600.))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight(650.))
                         .text_color(theme::faint())
                         .mr(px(2.))
                         .child(codec_label),
@@ -992,39 +1445,126 @@ impl AbxStudio {
                 .children(pills)
         };
 
-        div()
+        let master_codec = state
+            .and_then(|s| s.track.as_ref())
+            .map_or("Lossless", |t| t.master_codec.as_str());
+        let ref_label = ref_id
+            .and_then(|id| state.and_then(|s| profile_label(s, id)))
+            .unwrap_or_else(|| format!("Lossless ({master_codec})"));
+
+        let shootout_row = div()
             .flex()
-            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.))
+            .gap(px(8.))
+            .pt(px(6.))
+            .border_t_1()
+            .border_color(theme::line())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .child(div().text_color(theme::faint()).child("Reference A:"))
+                    .child(
+                        div()
+                            .font_weight(FontWeight(600.))
+                            .text_color(if ref_id.is_some() {
+                                theme::ok_text()
+                            } else {
+                                theme::ink()
+                            })
+                            .child(ref_label),
+                    )
+                    .when(picking_ref, |row| {
+                        row.child(
+                            div()
+                                .text_color(theme::ok_text())
+                                .child("· Click any rung above to pit codec vs. codec"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(ref_id.is_some(), |row| {
+                        row.child(
+                            Button::new("abx-ref-lossless", "Back to Lossless", Role::Quiet)
+                                .compact()
+                                .on_click(cx.listener(|abx, _, _, cx| {
+                                    abx.guard_or_run(PendingDiscard::Reference(None), cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(
+                            "abx-pick-ref",
+                            if picking_ref {
+                                "Cancel"
+                            } else {
+                                "Codec shootout…"
+                            },
+                            Role::Quiet,
+                        )
+                        .compact()
+                        .on_click(cx.listener(|abx, _, _, cx| {
+                            abx.picking_reference = !abx.picking_reference;
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
             .px(px(12.))
             .py(px(8.))
             .rounded(px(10.))
             .bg(theme::surf())
             .border_1()
-            .border_color(theme::line())
-            .child(render_group("OPUS", opus))
-            .child(div().w(px(1.)).h(px(18.)).bg(theme::line()))
-            .child(render_group("MP3", mp3))
+            .border_color(if picking_ref {
+                theme::ok()
+            } else {
+                theme::line()
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(render_group("OPUS", opus))
+                    .when(has_aac, |row| {
+                        row.child(div().w(px(1.)).h(px(16.)).bg(theme::line()))
+                            .child(render_group("AAC", aac))
+                    })
+                    .child(div().w(px(1.)).h(px(16.)).bg(theme::line()))
+                    .child(render_group("MP3", mp3)),
+            )
+            .child(shootout_row)
             .into_any_element()
     }
 
     fn render_waveform_deck(&self, state: &AbxState, cx: &mut Context<Self>) -> AnyElement {
         let waveform = state.waveform.clone();
+        let heatmap = state.diff_heatmap.clone();
+        let hotspots = state.hotspots_ms.clone();
         let duration = state.duration_ms.max(1);
-        let pos_ms = self
-            .scrub_drag_ms
-            .unwrap_or(state.position_ms)
-            .min(duration);
-        let progress = (pos_ms as f32 / duration as f32).clamp(0., 1.);
-        let loop_frac = match (state.loop_from_position_ms, state.loop_to_position_ms) {
-            (Some(s), Some(e)) if e > s => Some((
-                (s as f32 / duration as f32).clamp(0., 1.),
-                (e as f32 / duration as f32).clamp(0., 1.),
-            )),
-            _ => None,
-        };
+        let (view_start, view_end) = self.view_window(state);
+        let view_span = view_end.saturating_sub(view_start).max(1) as f64;
+        let pos_ms = self.displayed_pos_ms(state);
+        let progress = ((pos_ms as f64 - view_start as f64) / view_span).clamp(0., 1.) as f32;
+        let loop_ms = self.displayed_loop_ms(state);
+        let loop_frac = loop_ms.map(|(s, e)| {
+            (
+                ((s as f64 - view_start as f64) / view_span).clamp(0., 1.) as f32,
+                ((e as f64 - view_start as f64) / view_span).clamp(0., 1.) as f32,
+            )
+        });
         let bounds_slot = Rc::clone(&self.wave_bounds);
 
         let wave_canvas = canvas(
@@ -1042,9 +1582,11 @@ impl AbxStudio {
                 let played_color = Rgba { a: 0.90, ..acc };
                 let unplayed_color = theme::fill2();
                 let loop_fill = Rgba { a: 0.14, ..acc };
-                let loop_edge = Rgba { a: 0.85, ..acc };
+                let loop_edge = Rgba { a: 0.92, ..acc };
+                let heat_base = theme::need();
+                let heat_peak = theme::fail();
 
-                // Shaded loop region behind the bars.
+                // Shaded loop region behind the bars + grabbable handle caps.
                 if let Some((ls, le)) = loop_frac {
                     let x0 = w * ls;
                     let x1 = w * le;
@@ -1055,38 +1597,61 @@ impl AbxStudio {
                         ),
                         loop_fill,
                     ));
-                    // Loop start & end hairlines.
                     for edge_x in [x0, x1] {
                         window.paint_quad(gpui::fill(
                             Bounds::new(
-                                point(bounds.origin.x + px(edge_x - 0.75), bounds.origin.y),
-                                size(px(1.5), bounds.size.height),
+                                point(bounds.origin.x + px(edge_x - 1.), bounds.origin.y),
+                                size(px(2.), bounds.size.height),
                             ),
                             loop_edge,
                         ));
+                        // Handle grab tab at top of loop edge.
+                        window.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    point(bounds.origin.x + px(edge_x - 3.5), bounds.origin.y),
+                                    size(px(7.), px(6.)),
+                                ),
+                                loop_edge,
+                            )
+                            .corner_radii(gpui::Corners::all(px(1.5))),
+                        );
                     }
                 }
 
-                // 200 vertical amplitude bars centered vertically.
-                let count = waveform.len().max(1);
-                let step = w / count as f32;
+                // Draw amplitude bars mapped over the active view window (supports loop zoom).
+                let total_bins = waveform.len().max(1);
+                let draw_bars = 200_usize;
+                let step = w / draw_bars as f32;
                 let bar_w = (step * 0.68).clamp(1.2, 4.0);
-                let mid_y = f32::from(bounds.origin.y) + h / 2.;
-                let max_bar_h = (h - 6.).max(4.);
+                let heat_h = 5.0_f32;
+                let wave_area_h = (h - heat_h - 4.).max(8.);
+                let mid_y = f32::from(bounds.origin.y) + wave_area_h / 2. + 1.;
+                let max_bar_h = (wave_area_h - 4.).max(4.);
                 let play_x = w * progress;
 
-                for (i, &amp) in waveform.iter().enumerate() {
+                for i in 0..draw_bars {
+                    let bar_frac = (i as f64 + 0.5) / draw_bars as f64;
+                    let ms = view_start as f64 + bar_frac * view_span;
+                    let src_idx = ((ms / duration as f64) * total_bins as f64)
+                        .floor()
+                        .clamp(0., (total_bins - 1) as f64)
+                        as usize;
+                    let amp = waveform.get(src_idx).copied().unwrap_or(0);
+                    let heat = heatmap.get(src_idx).copied().unwrap_or(0);
+
                     let cx_pos = (i as f32 + 0.5) * step;
-                    let norm = f32::from(amp) / 255.;
+                    // Amplitude bins are normalized 0..=100.
+                    let norm = (f32::from(amp) / 100.).clamp(0., 1.);
                     let bar_h = (norm.powf(0.85) * max_bar_h).max(2.5);
                     let in_loop = loop_frac.is_some_and(|(ls, le)| {
-                        let f = (i as f32 + 0.5) / count as f32;
+                        let f = (i as f32 + 0.5) / draw_bars as f32;
                         f >= ls && f <= le
                     });
                     let color = if cx_pos <= play_x {
                         played_color
                     } else if in_loop {
-                        Rgba { a: 0.42, ..acc }
+                        Rgba { a: 0.45, ..acc }
                     } else {
                         unplayed_color
                     };
@@ -1103,6 +1668,48 @@ impl AbxStudio {
                         )
                         .corner_radii(gpui::Corners::all(px(1.))),
                     );
+
+                    // Symmetric codec-error heatmap strip along the bottom edge.
+                    if heat >= 18 {
+                        let h_norm = ((f32::from(heat) - 15.) / 85.).clamp(0., 1.);
+                        let base = if h_norm > 0.72 { heat_peak } else { heat_base };
+                        let heat_col = Rgba {
+                            a: 0.22 + h_norm * 0.72,
+                            ..base
+                        };
+                        let strip_h = 2.0 + h_norm * (heat_h - 1.5);
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(
+                                    bounds.origin.x + px(cx_pos - step * 0.5),
+                                    bounds.origin.y + px(h - strip_h),
+                                ),
+                                size(px(step.max(1.5)), px(strip_h)),
+                            ),
+                            heat_col,
+                        ));
+                    }
+                }
+
+                // Crisp peak hotspot ticks along the bottom edge.
+                for &hm in &hotspots {
+                    if hm >= view_start && hm <= view_end {
+                        let hx =
+                            (((hm - view_start) as f64 / view_span) as f32 * w).clamp(2., w - 2.);
+                        window.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    point(
+                                        bounds.origin.x + px(hx - 2.),
+                                        bounds.origin.y + px(h - 6.),
+                                    ),
+                                    size(px(4.), px(6.)),
+                                ),
+                                heat_peak,
+                            )
+                            .corner_radii(gpui::Corners::all(px(1.))),
+                        );
+                    }
                 }
 
                 // Crisp 2pt playhead needle.
@@ -1122,7 +1729,7 @@ impl AbxStudio {
 
         let waveform_interactive = div()
             .id("abx-waveform")
-            .h(px(56.))
+            .h(px(64.))
             .w_full()
             .rounded(px(8.))
             .overflow_hidden()
@@ -1132,31 +1739,86 @@ impl AbxStudio {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|abx, event: &MouseDownEvent, _, cx| {
-                    if let Some(ms) = abx.wave_ms_at(event.position.x) {
-                        abx.scrub_drag_ms = Some(ms);
-                        abx.last_drag_seek = Some(Instant::now());
-                        abx.seek_to(ms, cx);
+                    let Some(ms) = abx.wave_ms_at(event.position.x) else {
+                        return;
+                    };
+                    if event.modifiers.shift {
+                        abx.wave_drag = Some(WaveDrag::LoopCreate {
+                            anchor: ms,
+                            current: ms,
+                        });
+                        cx.notify();
+                        return;
                     }
+                    // Check if grabbing an existing loop start/end edge handle.
+                    if let Some(st) = &abx.state
+                        && let (Some(ls), Some(le)) =
+                            (st.loop_from_position_ms, st.loop_to_position_ms)
+                        && le > ls
+                    {
+                        let click_x = f32::from(event.position.x);
+                        let near_start = abx
+                            .wave_x_of(ls)
+                            .is_some_and(|lx| (click_x - lx).abs() <= LOOP_HANDLE_HIT_PX);
+                        let near_end = abx
+                            .wave_x_of(le)
+                            .is_some_and(|lx| (click_x - lx).abs() <= LOOP_HANDLE_HIT_PX);
+                        if near_start {
+                            abx.wave_drag = Some(WaveDrag::LoopStart { start: ls, end: le });
+                            cx.notify();
+                            return;
+                        }
+                        if near_end {
+                            abx.wave_drag = Some(WaveDrag::LoopEnd { start: ls, end: le });
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    abx.wave_drag = Some(WaveDrag::Scrub(ms));
+                    abx.last_drag_seek = Some(Instant::now());
+                    abx.seek_to(ms, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|abx, event: &MouseMoveEvent, _, cx| {
-                if abx.scrub_drag_ms.is_none() {
+                let Some(drag) = abx.wave_drag else {
                     return;
-                }
+                };
                 if !event.dragging() {
-                    abx.scrub_drag_ms = None;
+                    abx.wave_drag = None;
                     cx.notify();
                     return;
                 }
-                if let Some(ms) = abx.wave_ms_at(event.position.x) {
-                    abx.scrub_drag_ms = Some(ms);
-                    let should_send = abx
-                        .last_drag_seek
-                        .is_none_or(|t| t.elapsed() >= SEEK_DRAG_INTERVAL);
-                    if should_send {
-                        abx.last_drag_seek = Some(Instant::now());
-                        abx.seek_to(ms, cx);
-                    } else {
+                let Some(ms) = abx.wave_ms_at(event.position.x) else {
+                    return;
+                };
+                match drag {
+                    WaveDrag::Scrub(_) => {
+                        abx.wave_drag = Some(WaveDrag::Scrub(ms));
+                        let should_send = abx
+                            .last_drag_seek
+                            .is_none_or(|t| t.elapsed() >= SEEK_DRAG_INTERVAL);
+                        if should_send {
+                            abx.last_drag_seek = Some(Instant::now());
+                            abx.seek_to(ms, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    WaveDrag::LoopStart { end, .. } => {
+                        let start = ms.min(end.saturating_sub(MIN_LOOP_SPAN_MS));
+                        abx.wave_drag = Some(WaveDrag::LoopStart { start, end });
+                        cx.notify();
+                    }
+                    WaveDrag::LoopEnd { start, .. } => {
+                        let end = ms.max(start.saturating_add(MIN_LOOP_SPAN_MS));
+                        abx.wave_drag = Some(WaveDrag::LoopEnd { start, end });
+                        cx.notify();
+                    }
+                    WaveDrag::LoopCreate { anchor, .. } => {
+                        abx.wave_drag = Some(WaveDrag::LoopCreate {
+                            anchor,
+                            current: ms,
+                        });
                         cx.notify();
                     }
                 }
@@ -1164,10 +1826,43 @@ impl AbxStudio {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|abx, event: &MouseUpEvent, _, cx| {
-                    if abx.scrub_drag_ms.take().is_some()
-                        && let Some(ms) = abx.wave_ms_at(event.position.x)
-                    {
-                        abx.seek_to(ms, cx);
+                    let Some(drag) = abx.wave_drag.take() else {
+                        return;
+                    };
+                    let ms = abx.wave_ms_at(event.position.x);
+                    match drag {
+                        WaveDrag::Scrub(last) => {
+                            abx.seek_to(ms.unwrap_or(last), cx);
+                        }
+                        WaveDrag::LoopStart { start, end } => {
+                            let s = ms
+                                .unwrap_or(start)
+                                .min(end.saturating_sub(MIN_LOOP_SPAN_MS));
+                            if end > s + MIN_LOOP_SPAN_MS {
+                                abx.set_loop(Some(s), Some(end), cx);
+                            }
+                        }
+                        WaveDrag::LoopEnd { start, end } => {
+                            let e = ms
+                                .unwrap_or(end)
+                                .max(start.saturating_add(MIN_LOOP_SPAN_MS));
+                            if e > start + MIN_LOOP_SPAN_MS {
+                                abx.set_loop(Some(start), Some(e), cx);
+                            }
+                        }
+                        WaveDrag::LoopCreate { anchor, current } => {
+                            let cur = ms.unwrap_or(current);
+                            let (lo, hi) = if cur >= anchor {
+                                (anchor, cur)
+                            } else {
+                                (cur, anchor)
+                            };
+                            if hi >= lo + MIN_LOOP_SPAN_MS {
+                                abx.set_loop(Some(lo), Some(hi), cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
                     }
                 }),
             )
@@ -1175,45 +1870,66 @@ impl AbxStudio {
 
         let play_icon = if state.playing { "pause" } else { "play" };
         let play_label = if state.playing { "Pause" } else { "Play" };
+        let play_blocked = !state.lossy_ready && state.blind_mode == AbxBlindMode::DoubleBlind;
         let play_btn = div()
             .id("abx-play")
             .size(px(32.))
             .flex_none()
             .rounded_full()
-            .bg(theme::acc())
+            .bg(if play_blocked {
+                theme::fill2()
+            } else {
+                theme::acc()
+            })
             .flex()
             .items_center()
             .justify_center()
             .role(A11yRole::Button)
             .aria_label(play_label)
-            .keyboard_focus(theme::on_accent())
-            .hover(|s| s.bg(theme::primary_hover()))
-            .active(theme::pressed)
-            .on_click(cx.listener(|abx, _, _, cx| abx.toggle_play(cx)))
-            .child(icon(play_icon, 14., theme::on_accent()));
+            .when(!play_blocked, |el| {
+                el.keyboard_focus(theme::on_accent())
+                    .hover(|s| s.bg(theme::primary_hover()))
+                    .active(theme::pressed)
+                    .on_click(cx.listener(|abx, _, _, cx| abx.toggle_play(cx)))
+            })
+            .child(icon(
+                play_icon,
+                14.,
+                if play_blocked {
+                    theme::faint()
+                } else {
+                    theme::on_accent()
+                },
+            ));
 
-        let has_loop = state.loop_from_position_ms.is_some() && state.loop_to_position_ms.is_some();
-        let loop_readout = match (state.loop_from_position_ms, state.loop_to_position_ms) {
-            (Some(s), Some(e)) => Some(format!("Loop {}–{}", clock(s), clock(e))),
-            _ => None,
-        };
+        let has_loop = loop_ms.is_some();
+        let loop_readout = loop_ms.map(|(s, e)| format!("Loop {}–{}", clock(s), clock(e)));
 
-        let loop_chip = |id: &'static str, label: &'static str, tip: &'static str| {
+        let chip = |id: &'static str, label: &'static str, tip: &'static str, active: bool| {
             div()
                 .id(id)
-                .h(px(26.))
-                .px(px(9.))
-                .rounded(px(7.))
-                .bg(theme::fill())
+                .h(px(25.))
+                .px(px(8.5))
+                .rounded(px(6.5))
                 .flex()
                 .items_center()
-                .text_size(px(12.))
+                .text_size(px(11.5))
                 .font_weight(FontWeight(600.))
-                .text_color(theme::ink())
+                .whitespace_nowrap()
                 .role(A11yRole::Button)
                 .aria_label(tip)
                 .keyboard_focus(theme::focus_ring())
-                .hover(theme::hovered_on_fill)
+                .when(active, |el| {
+                    el.bg(theme::lit())
+                        .border_1()
+                        .border_color(theme::acc())
+                        .text_color(theme::lit_words())
+                })
+                .when(!active, |el| {
+                    el.bg(theme::fill())
+                        .text_color(theme::ink())
+                        .hover(theme::hovered_on_fill)
+                })
                 .active(theme::pressed)
                 .child(label)
         };
@@ -1242,7 +1958,7 @@ impl AbxStudio {
         let vol_slot = Rc::clone(&self.vol_bounds);
         let vol_track = div()
             .id("abx-vol-track")
-            .w(px(68.))
+            .w(px(62.))
             .h(px(22.))
             .flex()
             .items_center()
@@ -1323,10 +2039,18 @@ impl AbxStudio {
                 .size_full(),
             );
 
+        let has_hotspots = !state.hotspots_ms.is_empty();
+        let hotspot_label = if state.hotspots_ms.len() > 1 {
+            let idx = (self.hotspot_cursor % state.hotspots_ms.len()) + 1;
+            format!("Hardest {idx}/{} H", state.hotspots_ms.len())
+        } else {
+            "Hardest spot H".to_owned()
+        };
+
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(9.))
             .p(px(12.))
             .rounded(px(12.))
             .bg(theme::surf())
@@ -1339,12 +2063,13 @@ impl AbxStudio {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(8.))
                             .child(play_btn)
                             .child(
                                 div()
@@ -1364,23 +2089,62 @@ impl AbxStudio {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(
-                                        loop_chip("abx-loop-in", "In [", "Set loop start")
+                                        chip("abx-loop-in", "In [", "Set loop start", false)
                                             .on_click(
                                                 cx.listener(|abx, _, _, cx| abx.set_loop_in(cx)),
                                             ),
                                     )
                                     .child(
-                                        loop_chip("abx-loop-out", "Out ]", "Set loop end")
+                                        chip("abx-loop-out", "Out ]", "Set loop end", false)
                                             .on_click(
                                                 cx.listener(|abx, _, _, cx| abx.set_loop_out(cx)),
                                             ),
                                     )
                                     .when(has_loop, |row| {
                                         row.child(
-                                            loop_chip("abx-loop-clear", "Clear", "Clear loop")
+                                            chip(
+                                                "abx-loop-zoom",
+                                                "Zoom Z",
+                                                "Zoom into loop",
+                                                self.loop_zoom,
+                                            )
+                                            .on_click(
+                                                cx.listener(|abx, _, _, cx| {
+                                                    abx.toggle_loop_zoom(cx);
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            chip("abx-loop-clear", "Clear", "Clear loop", false)
                                                 .on_click(cx.listener(|abx, _, _, cx| {
                                                     abx.set_loop(None, None, cx);
                                                 })),
+                                        )
+                                    })
+                                    .when(has_hotspots, |row| {
+                                        row.child(
+                                            div()
+                                                .id("abx-hotspot")
+                                                .h(px(25.))
+                                                .px(px(8.5))
+                                                .rounded(px(6.5))
+                                                .bg(theme::need_tint())
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight(600.))
+                                                .font_features(tabular())
+                                                .text_color(theme::need_text())
+                                                .whitespace_nowrap()
+                                                .role(A11yRole::Button)
+                                                .aria_label("Loop hardest codec divergence spot")
+                                                .keyboard_focus(theme::focus_ring())
+                                                .hover(theme::hovered_on_fill)
+                                                .active(theme::pressed)
+                                                .on_click(cx.listener(|abx, _, _, cx| {
+                                                    abx.jump_next_hotspot(cx);
+                                                }))
+                                                .child(hotspot_label),
                                         )
                                     }),
                             )
@@ -1399,13 +2163,26 @@ impl AbxStudio {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.))
+                            .gap(px(8.))
                             .child(switch_picker)
+                            .child(
+                                chip(
+                                    "abx-restart-switch",
+                                    "Restart R",
+                                    "Restart loop on every A/B/X/Y switch",
+                                    state.restart_on_switch,
+                                )
+                                .on_click(cx.listener(
+                                    |abx, _, _, cx| {
+                                        abx.toggle_restart_on_switch(cx);
+                                    },
+                                )),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .gap(px(5.))
                                     .child(icon(vol_icon, 14., theme::dim()))
                                     .child(vol_track),
                             ),
@@ -1415,155 +2192,570 @@ impl AbxStudio {
     }
 
     fn render_switch_pads(&self, state: &AbxState, cx: &mut Context<Self>) -> AnyElement {
-        let preset_name = active_profile_label(state).unwrap_or_else(|| "Lossy".to_owned());
+        let preset_name = active_profile_label(state)
+            .or_else(|| {
+                state
+                    .pending_profile
+                    .as_deref()
+                    .and_then(|id| profile_label(state, id))
+            })
+            .unwrap_or_else(|| "Lossy".to_owned());
         let master_codec = state
             .track
             .as_ref()
             .map_or("Lossless", |t| t.master_codec.as_str());
+        let (ref_title, ref_sub) = match state
+            .reference_profile
+            .as_deref()
+            .and_then(|id| profile_label(state, id))
+        {
+            Some(label) => (label, "Reference".to_owned()),
+            None => ("Lossless".to_owned(), master_codec.to_owned()),
+        };
 
         let (a_title, a_sub, b_title, b_sub) = match (state.blind_mode, &state.reveal) {
             (AbxBlindMode::Classic, _) => (
-                "Lossless".to_owned(),
-                master_codec.to_owned(),
+                ref_title,
+                ref_sub,
                 preset_name.clone(),
-                "Transcode".to_owned(),
+                if state.lossy_ready {
+                    "Target".to_owned()
+                } else {
+                    "Encoding…".to_owned()
+                },
             ),
             (AbxBlindMode::DoubleBlind, None) => (
                 "Sample A".to_owned(),
-                "Hidden until reveal".to_owned(),
+                if state.lossy_ready {
+                    "Hidden until reveal".to_owned()
+                } else {
+                    "Encoding…".to_owned()
+                },
                 "Sample B".to_owned(),
-                "Hidden until reveal".to_owned(),
+                if state.lossy_ready {
+                    "Hidden until reveal".to_owned()
+                } else {
+                    "Encoding…".to_owned()
+                },
             ),
             (AbxBlindMode::DoubleBlind, Some(rev)) => {
                 if rev.a_is_lossless {
-                    (
-                        "Lossless".to_owned(),
-                        master_codec.to_owned(),
-                        preset_name.clone(),
-                        "Transcode".to_owned(),
-                    )
+                    (ref_title, ref_sub, preset_name.clone(), "Target".to_owned())
                 } else {
-                    (
-                        preset_name.clone(),
-                        "Transcode".to_owned(),
-                        "Lossless".to_owned(),
-                        master_codec.to_owned(),
-                    )
+                    (preset_name.clone(), "Target".to_owned(), ref_title, ref_sub)
                 }
             }
         };
 
-        let x_sub = if state.reveal.is_some() {
+        let x_sub = if !state.lossy_ready {
+            "Preparing…".to_owned()
+        } else if state.reveal.is_some() {
             "Session revealed".to_owned()
         } else {
             "Matches A or B".to_owned()
         };
 
-        let pads = [
-            (AbxSlot::A, "A", "1 / A", a_title, a_sub),
-            (AbxSlot::B, "B", "2 / B", b_title, b_sub),
-            (AbxSlot::X, "X", "3 / X", "Mystery".to_owned(), x_sub),
+        let mut pads = vec![
+            (
+                AbxSlot::A,
+                "A",
+                "1 / A",
+                a_title,
+                a_sub,
+                state.trial_heard_a,
+                true,
+            ),
+            (
+                AbxSlot::B,
+                "B",
+                "2 / B",
+                b_title,
+                b_sub,
+                state.trial_heard_b,
+                state.lossy_ready,
+            ),
+            (
+                AbxSlot::X,
+                "X",
+                "3 / X",
+                "Mystery".to_owned(),
+                x_sub,
+                state.trial_heard_x,
+                state.lossy_ready,
+            ),
         ];
+        if state.abxy_mode {
+            pads.push((
+                AbxSlot::Y,
+                "Y",
+                "4 / Y",
+                "Inverse".to_owned(),
+                if state.lossy_ready {
+                    "Opposite of X".to_owned()
+                } else {
+                    "Preparing…".to_owned()
+                },
+                state.trial_heard_y,
+                state.lossy_ready,
+            ));
+        }
 
-        div()
-            .flex()
-            .gap(px(12.))
-            .children(
-                pads.into_iter()
-                    .map(|(slot, letter, shortcut, title, sub)| {
-                        let active = state.active_slot == slot;
-                        let pad_id: SharedString = format!("abx-pad-{letter}").into();
-                        div()
-                            .id(pad_id)
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(84.))
-                            .px(px(16.))
-                            .py(px(12.))
-                            .rounded(px(12.))
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .role(A11yRole::Button)
-                            .aria_label(format!("Listen to {letter}: {title}"))
+        let show_heard = state.lossy_ready && state.reveal.is_none();
+
+        let pad_row = div().flex().gap(px(10.)).children(pads.into_iter().map(
+            |(slot, letter, shortcut, title, sub, heard, enabled)| {
+                let active = state.active_slot == slot;
+                let pad_id: SharedString = format!("abx-pad-{letter}").into();
+                div()
+                    .id(pad_id)
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(80.))
+                    .px(px(14.))
+                    .py(px(11.))
+                    .rounded(px(12.))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .role(A11yRole::Button)
+                    .aria_label(format!("Listen to {letter}: {title}"))
+                    .when(active, |el| {
+                        el.bg(theme::lit()).border_2().border_color(theme::acc())
+                    })
+                    .when(!active && enabled, |el| {
+                        el.bg(theme::surf())
+                            .border_1()
+                            .border_color(theme::line())
                             .keyboard_focus(theme::focus_ring())
-                            .when(active, |el| {
-                                el.bg(theme::lit()).border_2().border_color(theme::acc())
-                            })
-                            .when(!active, |el| {
-                                el.bg(theme::surf())
-                                    .border_1()
-                                    .border_color(theme::line())
-                                    .hover(theme::hovered_on_fill)
-                            })
+                            .hover(theme::hovered_on_fill)
                             .active(theme::pressed)
-                            .on_click(cx.listener(move |abx, _, _, cx| abx.switch_slot(slot, cx)))
+                    })
+                    .when(!enabled, |el| {
+                        el.bg(theme::surf())
+                            .border_1()
+                            .border_color(theme::line())
+                            .opacity(0.6)
+                    })
+                    .when(enabled, |el| {
+                        el.on_click(cx.listener(move |abx, _, _, cx| abx.switch_slot(slot, cx)))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
+                                    .gap(px(7.))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(24.))
-                                                    .line_height(px(26.))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(if active {
-                                                        theme::lit_words()
-                                                    } else {
-                                                        theme::ink()
-                                                    })
-                                                    .child(letter),
-                                            )
-                                            .when(active && state.playing, |row| {
-                                                row.child(
-                                                    div()
-                                                        .size(px(7.))
-                                                        .rounded_full()
-                                                        .bg(theme::acc()),
-                                                )
-                                            }),
+                                            .text_size(px(23.))
+                                            .line_height(px(25.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if active {
+                                                theme::lit_words()
+                                            } else {
+                                                theme::ink()
+                                            })
+                                            .child(letter),
                                     )
+                                    .when(active && state.playing, |row| {
+                                        row.child(
+                                            div().size(px(7.)).rounded_full().bg(theme::acc()),
+                                        )
+                                    })
+                                    .when(!enabled, |row| {
+                                        row.child(
+                                            Mark::here(Status::Working)
+                                                .draw_in(11., theme::working()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .when(show_heard && heard, |row| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::ok_text())
+                                                .child("✓"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .px(px(6.))
                                             .py(px(1.5))
                                             .rounded(px(5.))
                                             .bg(theme::fill())
-                                            .text_size(px(11.))
+                                            .text_size(px(10.5))
                                             .font_features(tabular())
                                             .text_color(theme::dim())
                                             .child(shortcut),
                                     ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(theme::ink())
+                                    .truncate()
+                                    .child(title),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_baseline()
-                                    .justify_between()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight(600.))
-                                            .text_color(theme::ink())
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(theme::dim())
-                                            .truncate()
-                                            .child(sub),
-                                    ),
-                            )
+                                    .text_size(px(11.))
+                                    .text_color(theme::dim())
+                                    .truncate()
+                                    .child(sub),
+                            ),
+                    )
+            },
+        ));
+
+        // Compact ear-training & forensic analysis strip directly below the pads.
+        let diff_active = state.active_slot == AbxSlot::Diff;
+        let diff_ok = self.diff_allowed();
+        let has_spec = state.spectrum.is_some();
+        let residual_text = state
+            .dsp
+            .as_ref()
+            .map(|d| format!("Residual {:.1} dB", d.residual_rms_db));
+
+        let tools_strip = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("abx-diff-pad")
+                            .h(px(26.))
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight(600.))
+                            .role(A11yRole::Button)
+                            .aria_label("Listen to codec residual A minus B")
+                            .when(diff_active, |el| {
+                                el.bg(theme::need_tint())
+                                    .border_1()
+                                    .border_color(theme::need())
+                                    .text_color(theme::need_text())
+                            })
+                            .when(!diff_active && diff_ok, |el| {
+                                el.bg(theme::fill())
+                                    .text_color(theme::ink())
+                                    .keyboard_focus(theme::focus_ring())
+                                    .hover(theme::hovered_on_fill)
+                                    .active(theme::pressed)
+                            })
+                            .when(!diff_ok, |el| {
+                                el.bg(theme::fill())
+                                    .text_color(theme::faint())
+                                    .opacity(theme::DISABLED)
+                            })
+                            .when(diff_ok, |el| {
+                                el.on_click(cx.listener(|abx, _, _, cx| {
+                                    abx.toggle_diff_monitor(cx);
+                                }))
+                            })
+                            .child(if diff_ok {
+                                "Hear Δ (A − B)  D"
+                            } else if !state.lossy_ready {
+                                "Hear Δ (preparing…)"
+                            } else {
+                                "Δ locked during trials"
+                            }),
+                    )
+                    .when(diff_active, |row| {
+                        row.child(
+                            div()
+                                .id("abx-diff-boost")
+                                .h(px(26.))
+                                .px(px(9.))
+                                .rounded(px(7.))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight(650.))
+                                .font_features(tabular())
+                                .role(A11yRole::Button)
+                                .aria_label("Boost residual by 12 dB")
+                                .keyboard_focus(theme::focus_ring())
+                                .when(state.diff_boost, |el| {
+                                    el.bg(theme::need()).text_color(theme::bg())
+                                })
+                                .when(!state.diff_boost, |el| {
+                                    el.bg(theme::fill())
+                                        .text_color(theme::ink())
+                                        .hover(theme::hovered_on_fill)
+                                })
+                                .active(theme::pressed)
+                                .on_click(cx.listener(|abx, _, _, cx| {
+                                    abx.toggle_diff_boost(cx);
+                                }))
+                                .child("+12 dB"),
+                        )
+                    })
+                    .when(has_spec, |row| {
+                        row.child(
+                            div()
+                                .id("abx-spectrum-toggle")
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(px(7.))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight(600.))
+                                .role(A11yRole::Button)
+                                .aria_label("Toggle frequency spectrum comparison")
+                                .keyboard_focus(theme::focus_ring())
+                                .when(self.show_spectrum, |el| {
+                                    el.bg(theme::lit())
+                                        .border_1()
+                                        .border_color(theme::acc())
+                                        .text_color(theme::lit_words())
+                                })
+                                .when(!self.show_spectrum, |el| {
+                                    el.bg(theme::fill())
+                                        .text_color(theme::ink())
+                                        .hover(theme::hovered_on_fill)
+                                })
+                                .active(theme::pressed)
+                                .on_click(cx.listener(|abx, _, _, cx| {
+                                    abx.show_spectrum = !abx.show_spectrum;
+                                    cx.notify();
+                                }))
+                                .child("Spectrum  S"),
+                        )
                     }),
+            )
+            .when_some(residual_text, |row, text| {
+                row.child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_features(tabular())
+                        .text_color(theme::faint())
+                        .child(text),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(pad_row)
+            .child(tools_strip)
+            .when_some(
+                (self.show_spectrum)
+                    .then_some(())
+                    .and(state.spectrum.as_ref()),
+                |col, spec| col.child(self.render_spectrum_card(spec, state)),
+            )
+            .into_any_element()
+    }
+
+    fn render_spectrum_card(&self, spec: &AbxSpectrumData, state: &AbxState) -> AnyElement {
+        let ref_db = spec.reference_db.clone();
+        let tgt_db = spec.target_db.clone();
+        let dif_db = spec.diff_db.clone();
+        let min_hz = f64::from(spec.min_hz.max(20));
+        let max_hz = f64::from(spec.max_hz.max(spec.min_hz + 100));
+
+        let target_label = active_profile_label(state).unwrap_or_else(|| "Target".to_owned());
+        let ref_label = state
+            .reference_profile
+            .as_deref()
+            .and_then(|id| profile_label(state, id))
+            .unwrap_or_else(|| "Lossless".to_owned());
+
+        let plot = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, window, _| {
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                if w <= 4. || h <= 4. {
+                    return;
+                }
+                let bands = ref_db.len().max(1);
+                let step = w / bands as f32;
+                let ref_col = Rgba {
+                    a: 0.28,
+                    ..theme::ink()
+                };
+                let ref_cap = theme::ink();
+                let tgt_col = Rgba {
+                    a: 0.34,
+                    ..theme::acc()
+                };
+                let tgt_cap = theme::acc();
+                let diff_col = Rgba {
+                    a: 0.65,
+                    ..theme::need()
+                };
+                let grid_col = theme::line();
+
+                // Vertical log-frequency grid lines (100, 1k, 5k, 10k, 16k, 20k Hz).
+                let log_min = min_hz.ln();
+                let log_max = max_hz.ln();
+                for &hz in &[100.0_f64, 1_000.0, 5_000.0, 10_000.0, 16_000.0, 20_000.0] {
+                    if hz > min_hz && hz < max_hz {
+                        let frac = ((hz.ln() - log_min) / (log_max - log_min)) as f32;
+                        let gx = w * frac;
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(bounds.origin.x + px(gx), bounds.origin.y),
+                                size(px(1.), bounds.size.height),
+                            ),
+                            grid_col,
+                        ));
+                    }
+                }
+
+                for i in 0..bands {
+                    let x = i as f32 * step;
+                    let bw = (step - 1.5).max(1.5);
+                    let r_h =
+                        (f32::from(ref_db.get(i).copied().unwrap_or(0)) / 100. * (h - 4.)).max(1.);
+                    let t_h =
+                        (f32::from(tgt_db.get(i).copied().unwrap_or(0)) / 100. * (h - 4.)).max(1.);
+                    let d_h =
+                        (f32::from(dif_db.get(i).copied().unwrap_or(0)) / 100. * (h - 4.)).max(0.);
+
+                    // Reference band fill + top crest.
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(x), bounds.origin.y + px(h - r_h)),
+                            size(px(bw), px(r_h)),
+                        ),
+                        ref_col,
+                    ));
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(x), bounds.origin.y + px(h - r_h)),
+                            size(px(bw), px(2.)),
+                        ),
+                        ref_cap,
+                    ));
+
+                    // Target band overlay + accent crest.
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(x), bounds.origin.y + px(h - t_h)),
+                            size(px(bw), px(t_h)),
+                        ),
+                        tgt_col,
+                    ));
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(x), bounds.origin.y + px(h - t_h)),
+                            size(px(bw), px(2.)),
+                        ),
+                        tgt_cap,
+                    ));
+
+                    // Residual (A - B) floor bar showing where codec error lives.
+                    if d_h > 1.5 {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(
+                                    bounds.origin.x + px(x + bw * 0.25),
+                                    bounds.origin.y + px(h - d_h),
+                                ),
+                                size(px((bw * 0.5).max(1.2)), px(d_h)),
+                            ),
+                            diff_col,
+                        ));
+                    }
+                }
+            },
+        )
+        .h(px(86.))
+        .w_full();
+
+        let legend_item = |dot: Rgba, label: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(div().size(px(7.)).rounded_full().bg(dot))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::dim())
+                        .child(label),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(px(10.))
+            .bg(theme::bg())
+            .border_1()
+            .border_color(theme::line())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight(600.))
+                            .text_color(theme::dim())
+                            .child("Averaged Spectrum (40 Hz – 20 kHz, −96..0 dB)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(legend_item(theme::ink(), ref_label))
+                            .child(legend_item(theme::acc(), target_label))
+                            .child(legend_item(theme::need(), "Δ Residual".to_owned())),
+                    ),
+            )
+            .child(plot)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_size(px(10.))
+                    .font_features(tabular())
+                    .text_color(theme::faint())
+                    .child("40 Hz")
+                    .child("250 Hz")
+                    .child("1 kHz")
+                    .child("4 kHz")
+                    .child("10 kHz")
+                    .child("16 kHz")
+                    .child("20 kHz"),
             )
             .into_any_element()
     }
@@ -1582,7 +2774,21 @@ impl AbxStudio {
             } else {
                 AbxBlindMode::DoubleBlind
             };
-            abx.reset_trials(Some(mode), None, None, cx);
+            if mode != abx.blind_mode {
+                abx.guard_or_run(
+                    PendingDiscard::Reset {
+                        blind_mode: Some(mode),
+                        trial_count: None,
+                        reveal_each_trial: None,
+                    },
+                    cx,
+                );
+            }
+        });
+
+        let proto_choices = [("ABX", !state.abxy_mode), ("ABXY", state.abxy_mode)];
+        let proto_picker = segmented("abx-proto-mode", &proto_choices, cx, |abx, idx, cx| {
+            abx.set_abxy_mode(idx == 1, cx);
         });
 
         let count_choices: [(&'static str, bool); 4] = [
@@ -1592,8 +2798,17 @@ impl AbxStudio {
             ("20", state.trial_count == TRIAL_PRESETS[3]),
         ];
         let count_picker = segmented("abx-trial-count", &count_choices, cx, |abx, idx, cx| {
-            if let Some(&count) = TRIAL_PRESETS.get(idx) {
-                abx.reset_trials(None, Some(count), None, cx);
+            if let Some(&count) = TRIAL_PRESETS.get(idx)
+                && count != abx.trial_count
+            {
+                abx.guard_or_run(
+                    PendingDiscard::Reset {
+                        blind_mode: None,
+                        trial_count: Some(count),
+                        reveal_each_trial: None,
+                    },
+                    cx,
+                );
             }
         });
 
@@ -1604,7 +2819,14 @@ impl AbxStudio {
             true,
             cx.listener(|abx, _, _, cx| {
                 let next = !abx.reveal_each_trial;
-                abx.reset_trials(None, None, Some(next), cx);
+                abx.guard_or_run(
+                    PendingDiscard::Reset {
+                        blind_mode: None,
+                        trial_count: None,
+                        reveal_each_trial: Some(next),
+                    },
+                    cx,
+                );
             }),
         );
 
@@ -1613,13 +2835,15 @@ impl AbxStudio {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.))
+            .gap(px(8.))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .child(mode_picker)
+                    .child(proto_picker)
                     .child(
                         div()
                             .flex()
@@ -1627,7 +2851,7 @@ impl AbxStudio {
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(12.))
                                     .text_color(theme::dim())
                                     .child("Trials"),
                             )
@@ -1655,8 +2879,8 @@ impl AbxStudio {
         let answered = state.trials.len() as u32;
         let total = state.trial_count.max(1);
         let current = answered.saturating_add(1).min(total);
+        let can_vote = self.can_vote_now();
 
-        // Progress dots for every trial 1..=N.
         let dots = (0..total).map(|idx| {
             let record = state.trials.get(idx as usize);
             let is_current = idx == answered;
@@ -1684,7 +2908,6 @@ impl AbxStudio {
                 .children(label)
         });
 
-        // Running visible score when reveal_each_trial is enabled.
         let running_score = (state.reveal_each_trial && answered > 0).then(|| {
             let right = state
                 .trials
@@ -1694,7 +2917,12 @@ impl AbxStudio {
             format!("{right} / {answered} correct")
         });
 
-        // Balanced vote buttons so neither A nor B visually leads the listener.
+        let (vote_a_label, vote_b_label) = if state.abxy_mode {
+            ("X is A · Y is B", "X is B · Y is A")
+        } else {
+            ("X is A", "X is B")
+        };
+
         let vote_btn =
             |id: &'static str, label: &'static str, hint: &'static str, choice: AbxChoice| {
                 div()
@@ -1711,13 +2939,16 @@ impl AbxStudio {
                     .justify_between()
                     .role(A11yRole::Button)
                     .aria_label(label)
-                    .keyboard_focus(theme::focus_ring())
-                    .hover(theme::hovered_on_fill)
-                    .active(theme::pressed)
-                    .on_click(cx.listener(move |abx, _, _, cx| abx.vote(choice, cx)))
+                    .when(can_vote, |el| {
+                        el.keyboard_focus(theme::focus_ring())
+                            .hover(theme::hovered_on_fill)
+                            .active(theme::pressed)
+                            .on_click(cx.listener(move |abx, _, _, cx| abx.vote(choice, cx)))
+                    })
+                    .when(!can_vote, |el| el.opacity(0.5))
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(px(13.5))
                             .font_weight(FontWeight(650.))
                             .text_color(theme::ink())
                             .child(label),
@@ -1734,7 +2965,18 @@ impl AbxStudio {
                     )
             };
 
-        // Optional preference selector in Double-Blind mode before reveal.
+        let gate_hint = if !state.lossy_ready {
+            Some("Lossless is live — voting unlocks as soon as the first lossy rung finishes.")
+        } else if !can_vote {
+            Some(if state.abxy_mode {
+                "Play X or Y on this trial to unlock voting."
+            } else {
+                "Play X on this trial to unlock voting."
+            })
+        } else {
+            None
+        };
+
         let pref_row = (state.blind_mode == AbxBlindMode::DoubleBlind).then(|| {
             let pref_pill = |id: &'static str, label: &'static str, choice: AbxChoice| {
                 let on = state.preference == Some(choice);
@@ -1765,6 +3007,11 @@ impl AbxStudio {
                     .on_click(cx.listener(move |abx, _, _, cx| abx.set_preference(choice, cx)))
                     .child(label)
             };
+            let guess_prompt = if state.reference_profile.is_some() {
+                "Guess which is the reference before reveal (optional):"
+            } else {
+                "Guess which is lossless before reveal (optional):"
+            };
             div()
                 .flex()
                 .items_center()
@@ -1774,9 +3021,9 @@ impl AbxStudio {
                 .border_color(theme::line())
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(12.))
                         .text_color(theme::dim())
-                        .child("Guess which is lossless before reveal (optional):"),
+                        .child(guess_prompt),
                 )
                 .child(
                     div()
@@ -1791,7 +3038,7 @@ impl AbxStudio {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(10.))
             .p(px(14.))
             .rounded(px(12.))
             .bg(theme::surf())
@@ -1824,6 +3071,14 @@ impl AbxStudio {
                                         .text_color(theme::dim())
                                         .child(score),
                                 )
+                            })
+                            .when_some(gate_hint, |row, hint| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::faint())
+                                        .child(hint),
+                                )
                             }),
                     )
                     .child(
@@ -1842,7 +3097,14 @@ impl AbxStudio {
                                     .compact()
                                     .disabled(answered == 0)
                                     .on_click(cx.listener(|abx, _, _, cx| {
-                                        abx.reset_trials(None, None, None, cx);
+                                        abx.guard_or_run(
+                                            PendingDiscard::Reset {
+                                                blind_mode: None,
+                                                trial_count: None,
+                                                reveal_each_trial: None,
+                                            },
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),
@@ -1852,8 +3114,8 @@ impl AbxStudio {
                 div()
                     .flex()
                     .gap(px(10.))
-                    .child(vote_btn("abx-vote-a", "X is A", "⇧A", AbxChoice::A))
-                    .child(vote_btn("abx-vote-b", "X is B", "⇧B", AbxChoice::B)),
+                    .child(vote_btn("abx-vote-a", vote_a_label, "⇧A", AbxChoice::A))
+                    .child(vote_btn("abx-vote-b", vote_b_label, "⇧B", AbxChoice::B)),
             )
             .children(pref_row)
             .into_any_element()
@@ -1874,24 +3136,29 @@ impl AbxStudio {
             statistical_verdict(reveal.total_count, reveal.p_value);
         let (pill_bg, pill_fg) = verdict_status.pill();
 
-        let preset_name = active_profile_label(state).unwrap_or_else(|| "Lossy".to_owned());
+        let preset_name = active_profile_label(state).unwrap_or_else(|| "Target".to_owned());
         let master_codec = state
             .track
             .as_ref()
             .map_or("Lossless", |t| t.master_codec.as_str());
+        let ref_name = state
+            .reference_profile
+            .as_deref()
+            .and_then(|id| profile_label(state, id))
+            .unwrap_or_else(|| format!("Lossless ({master_codec})"));
 
         let unmask_banner = (state.blind_mode == AbxBlindMode::DoubleBlind).then(|| {
             let mapping = if reveal.a_is_lossless {
-                format!("A was Lossless ({master_codec}) · B was {preset_name}")
+                format!("A was {ref_name} · B was {preset_name}")
             } else {
-                format!("A was {preset_name} · B was Lossless ({master_codec})")
+                format!("A was {preset_name} · B was {ref_name}")
             };
             let pref_note = state.preference.map(|pref| {
-                let picked_lossless = (pref == AbxChoice::A) == reveal.a_is_lossless;
+                let picked_ref = (pref == AbxChoice::A) == reveal.a_is_lossless;
                 let sample = if pref == AbxChoice::A { "A" } else { "B" };
-                if picked_lossless {
+                if picked_ref {
                     (
-                        format!("Your guess ({sample}) picked Lossless"),
+                        format!("Your guess ({sample}) picked {ref_name}"),
                         theme::ok_text(),
                     )
                 } else {
@@ -1931,6 +3198,23 @@ impl AbxStudio {
                 })
         });
 
+        let session_summary = (state.session_results.len() >= 2).then(|| {
+            let items: Vec<String> = state
+                .session_results
+                .iter()
+                .map(|r| {
+                    let lbl = profile_label(state, &r.profile).unwrap_or_else(|| r.profile.clone());
+                    let mark = if r.p_value < 0.05 { "✓" } else { "≈" };
+                    format!("{lbl} {}/{} {mark}", r.correct_count, r.total_count)
+                })
+                .collect();
+            div()
+                .text_size(px(11.5))
+                .font_features(tabular())
+                .text_color(theme::dim())
+                .child(format!("Session ladder: {}", items.join("  ·  ")))
+        });
+
         let trial_chips = state.trials.iter().map(|rec| {
             let ok = rec.correct == Some(true);
             let (bg, fg) = if ok {
@@ -1956,11 +3240,17 @@ impl AbxStudio {
         });
 
         let next_step = suggested_next_profile(state, reveal.p_value);
+        let report_for_copy = reveal.report_text.clone();
+        let copy_label = if self.copied_report {
+            "Copied ✓"
+        } else {
+            "Copy Report"
+        };
 
         div()
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(10.))
             .p(px(14.))
             .rounded(px(12.))
             .bg(theme::surf())
@@ -1972,12 +3262,12 @@ impl AbxStudio {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .child(
                         div()
                             .flex()
                             .items_baseline()
-                            .gap(px(12.))
+                            .gap(px(10.))
                             .child(
                                 div()
                                     .text_size(px(26.))
@@ -2017,7 +3307,14 @@ impl AbxStudio {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(6.))
+                            .child(
+                                Button::new("abx-copy-report", copy_label, Role::Quiet)
+                                    .compact()
+                                    .on_click(cx.listener(move |abx, _, _, cx| {
+                                        abx.copy_report(report_for_copy.clone(), cx);
+                                    })),
+                            )
                             .when_some(next_step, |row, (next_id, next_label)| {
                                 row.child(
                                     Button::new("abx-next-rung", next_label, Role::Primary)
@@ -2031,33 +3328,34 @@ impl AbxStudio {
                                 Button::new("abx-run-again", "Run again", Role::Secondary)
                                     .compact()
                                     .on_click(cx.listener(|abx, _, _, cx| {
-                                        abx.reset_trials(None, None, None, cx);
+                                        abx.reset_trials_now(None, None, None, cx);
                                     })),
                             ),
                     ),
             )
             .children(unmask_banner)
+            .children(session_summary)
             .child(div().flex().flex_wrap().gap(px(5.)).children(trial_chips))
             .into_any_element()
     }
 
     fn render_footer(&self, dsp: Option<&AbxDspStats>) -> AnyElement {
         let telemetry = dsp.map(|d| {
-            let lag_sign = if d.alignment_lag_samples >= 0 {
+            let lag_sign = if d.alignment_lag_samples >= 0.0 {
                 "+"
             } else {
                 "−"
             };
-            let lag_abs = thousands(d.alignment_lag_samples.unsigned_abs());
+            let lag_abs = d.alignment_lag_samples.abs();
             let rate = format_khz(d.output_sample_rate_hz);
             let ch = d.output_channels;
             let corr = d.alignment_correlation;
             let delta = d.loudness_delta_db;
             let enc = &d.encoder_label;
             format!(
-                "{rate} · {ch} ch · Aligned ±0 smp \
-                 (lag {lag_sign}{lag_abs} · r = {corr:.4}) \
-                 · Level matched (Δ {delta:+.2} dB) · {enc}"
+                "{rate} · {ch} ch · Sub-smp aligned \
+                 ({lag_sign}{lag_abs:.1} smp · r = {corr:.4}) \
+                 · K-weighted LUFS (Δ {delta:+.2} dB) · {enc}"
             )
         });
 
@@ -2070,12 +3368,13 @@ impl AbxStudio {
             .pt(px(8.))
             .border_t_1()
             .border_color(theme::line())
-            .text_size(px(11.5))
+            .text_size(px(11.))
             .text_color(theme::faint())
             .font_features(tabular())
             .children(telemetry.map(|text| div().truncate().child(text)))
             .child(div().whitespace_nowrap().child(
-                "A / B / X switch · Space play · [ ] loop · ⇧A / ⇧B vote · G gap · Esc close",
+                "A/B/X/Y switch · D diff · H hotspot · R restart · \
+                 Z zoom · Shift+drag loop · ⇧A/⇧B vote · G gap · Esc close",
             ))
             .into_any_element()
     }
@@ -2097,7 +3396,7 @@ impl Render for AbxStudio {
             gpui::rgba(0xdde1e9d6)
         };
         let viewport_h = f32::from(window.viewport_size().height);
-        let outer_pad_y = if viewport_h < 640. { 14. } else { 26. };
+        let outer_pad_y = if viewport_h < 680. { 12. } else { 22. };
 
         let state = self.state.as_ref();
         let track = state.and_then(|s| s.track.as_ref());
@@ -2127,7 +3426,7 @@ impl Render for AbxStudio {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(14.))
+                            .gap(px(12.))
                             .child(self.render_waveform_deck(ready, cx))
                             .child(self.render_switch_pads(ready, cx))
                             .child(self.render_trial_section(ready, cx))
@@ -2136,42 +3435,29 @@ impl Render for AbxStudio {
                         div().into_any_element()
                     }
                 }
-                _ => {
-                    let preset_name = state
-                        .and_then(active_profile_label)
-                        .or_else(|| self.selected_profile.clone())
-                        .unwrap_or_else(|| "lossy transcode".to_owned());
-                    div()
-                        .py(px(46.))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(12.))
-                        .child(Mark::here(Status::Working).draw_in(22., theme::working()))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(theme::ink())
-                                .child(format!(
-                                    "Encoding {preset_name}, aligning samples, \
-                                     and matching loudness…"
-                                )),
-                        )
-                        .child(div().text_size(px(12.5)).text_color(theme::dim()).child(
-                            "Both streams decode to identical rate, \
-                                     timing, and RMS loudness.",
-                        ))
-                        .into_any_element()
-                }
+                _ => div()
+                    .py(px(40.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .child(Mark::here(Status::Working).draw_in(20., theme::working()))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight(600.))
+                            .text_color(theme::ink())
+                            .child("Decoding lossless master…"),
+                    )
+                    .into_any_element(),
             }
         };
 
         let sheet = div()
             .id("abx-sheet")
             .w_full()
-            .max_w(px(860.))
+            .max_w(px(900.))
             .max_h_full()
             .overflow_y_scroll()
             .rounded(px(16.))
@@ -2179,11 +3465,10 @@ impl Render for AbxStudio {
             .border_1()
             .border_color(theme::line())
             .shadow(vec![theme::css_shadow(16., 48., gpui::rgba(0x00000058))])
-            .p(px(20.))
+            .p(px(18.))
             .flex()
             .flex_col()
-            .gap(px(14.))
-            // Stop clicks inside the sheet from closing the backdrop.
+            .gap(px(12.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(self.render_header(track, cx))
             .when(!profiles.is_empty(), |sheet| {
@@ -2203,7 +3488,7 @@ impl Render for AbxStudio {
             .flex()
             .items_center()
             .justify_center()
-            .px(px(24.))
+            .px(px(22.))
             .py(px(outer_pad_y))
             // Swallow clicks outside the sheet without closing—use × or Esc to close.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2219,19 +3504,23 @@ fn error_text(err: &ritornel_client::Error) -> String {
     }
 }
 
-fn active_profile_label(state: &AbxState) -> Option<String> {
-    let active = state.profile.as_deref()?;
+fn profile_label(state: &AbxState, id: &str) -> Option<String> {
     state
         .available_profiles
         .iter()
-        .find(|p| p.profile == active)
+        .find(|p| p.profile == id)
         .map(|p| p.label.clone())
+}
+
+fn active_profile_label(state: &AbxState) -> Option<String> {
+    profile_label(state, state.profile.as_deref()?)
 }
 
 fn short_rung_label(profile: &AbxProfileInfo) -> String {
     profile
         .label
         .strip_prefix("Opus ")
+        .or_else(|| profile.label.strip_prefix("AAC "))
         .or_else(|| profile.label.strip_prefix("MP3 "))
         .unwrap_or(&profile.label)
         .to_owned()
@@ -2347,16 +3636,29 @@ mod tests {
             error: None,
             track: None,
             profile: Some(profile.to_owned()),
+            lossy_ready: true,
+            reference_profile: None,
             pending_profile: None,
+            pending_reference_profile: None,
             cached_profiles: Vec::new(),
             available_profiles: sample_profiles(),
             dsp: None,
             waveform: Vec::new(),
+            diff_heatmap: Vec::new(),
+            hotspots_ms: Vec::new(),
+            spectrum: None,
             playing: false,
             position_ms: 0,
             duration_ms: 1000,
             active_slot: AbxSlot::A,
             switch_mode: AbxSwitchMode::Seamless,
+            restart_on_switch: false,
+            abxy_mode: false,
+            diff_boost: false,
+            trial_heard_a: false,
+            trial_heard_b: false,
+            trial_heard_x: false,
+            trial_heard_y: false,
             loop_from_position_ms: None,
             loop_to_position_ms: None,
             volume: 1.0,
@@ -2366,6 +3668,7 @@ mod tests {
             trials: Vec::new(),
             preference: None,
             reveal: None,
+            session_results: Vec::new(),
         }
     }
 

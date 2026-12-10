@@ -7,12 +7,12 @@
           "oneOf": [
             {
               "const": "classic",
-              "description": "A is labeled lossless and B is labeled lossy; X is blind.",
+              "description": "A is labeled Reference and B is labeled Target; X/Y are blind.",
               "type": "string"
             },
             {
               "const": "double_blind",
-              "description": "Neither A nor B reveals which is lossless until the session is revealed.",
+              "description": "Neither A nor B reveals which is Reference until the session is revealed.",
               "type": "string"
             }
           ]
@@ -26,15 +26,15 @@
           "type": "string"
         },
         "AbxDspStats": {
-          "description": "Acoustic alignment, level-matching, and encode verification metrics.",
+          "description": "Acoustic alignment, K-weighted loudness matching, and residual metrics.",
           "properties": {
             "alignmentCorrelation": {
               "format": "double",
               "type": "number"
             },
             "alignmentLagSamples": {
-              "format": "int64",
-              "type": "integer"
+              "format": "double",
+              "type": "number"
             },
             "encoderLabel": {
               "type": "string"
@@ -66,6 +66,10 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "residualRmsDb": {
+              "format": "double",
+              "type": "number"
             }
           },
           "required": [
@@ -75,6 +79,7 @@
             "alignmentCorrelation",
             "loudnessDeltaDb",
             "headroomScaleDb",
+            "residualRmsDb",
             "lossySizeBytes",
             "lossyBitrateKbps",
             "encoderLabel"
@@ -91,12 +96,12 @@
             },
             {
               "const": "preparing",
-              "description": "Encoding, decoding, sample-aligning, and level-matching the track.",
+              "description": "Decoding the lossless master before opening live playback.",
               "type": "string"
             },
             {
               "const": "ready",
-              "description": "Aligned buffers are loaded and ready for instant A/B/X switching.",
+              "description": "Master buffer is loaded; live playback and ABX controls are active.",
               "type": "string"
             },
             {
@@ -110,7 +115,7 @@
           "description": "One lossy preset on the ABX bitrate ladder.",
           "properties": {
             "available": {
-              "description": "Whether the required external encoder was detected on this server.",
+              "description": "Whether the required encoder was detected on this server.",
               "type": "boolean"
             },
             "bitrateKbps": {
@@ -120,19 +125,19 @@
               "type": "integer"
             },
             "codec": {
-              "description": "Target codec (`opus` or `mp3`).",
+              "description": "Target codec (`opus`, `aac`, or `mp3`).",
               "type": "string"
             },
             "detail": {
-              "description": "Short quality description (e.g. `128 kbps VBR`).",
+              "description": "Short quality description (e.g. `128 kbps VBR`, `256 kbps CVBR`).",
               "type": "string"
             },
             "label": {
-              "description": "Short display label (e.g. `Opus 128`, `MP3 V0`).",
+              "description": "Short display label (e.g. `Opus 128`, `AAC 256`, `MP3 V0`).",
               "type": "string"
             },
             "profile": {
-              "description": "Stable preset key (e.g. `opus-128`, `mp3-v0`).",
+              "description": "Stable preset key (e.g. `opus-128`, `aac-256`, `mp3-v0`).",
               "type": "string"
             }
           },
@@ -150,7 +155,7 @@
           "description": "Unblinded results published once all trials complete or the listener reveals.",
           "properties": {
             "aIsLossless": {
-              "description": "Whether sample A was the lossless master (`false` means B was lossless).",
+              "description": "Whether sample A was the reference stream (`false` means B was reference).",
               "type": "boolean"
             },
             "correctCount": {
@@ -163,6 +168,10 @@
               "format": "double",
               "type": "number"
             },
+            "reportText": {
+              "description": "Server-formatted timestamped ABX report with BLAKE3 integrity digest.",
+              "type": "string"
+            },
             "totalCount": {
               "format": "uint32",
               "minimum": 0,
@@ -171,6 +180,39 @@
           },
           "required": [
             "aIsLossless",
+            "correctCount",
+            "totalCount",
+            "pValue",
+            "reportText"
+          ],
+          "type": "object"
+        },
+        "AbxRungSummary": {
+          "description": "Completed revealed outcome cached for one rung during the current session.",
+          "properties": {
+            "correctCount": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pValue": {
+              "format": "double",
+              "type": "number"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "referenceProfile": {
+              "type": "string"
+            },
+            "totalCount": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "profile",
             "correctCount",
             "totalCount",
             "pValue"
@@ -182,24 +224,87 @@
           "oneOf": [
             {
               "const": "a",
-              "description": "Sample A (lossless in classic mode; secret in double-blind mode).",
+              "description": "Sample A (reference in classic mode; secret in double-blind mode).",
               "type": "string"
             },
             {
               "const": "b",
-              "description": "Sample B (lossy in classic mode; secret in double-blind mode).",
+              "description": "Sample B (target in classic mode; secret in double-blind mode).",
               "type": "string"
             },
             {
               "const": "x",
               "description": "Mystery sample X, freshly randomized per trial.",
               "type": "string"
+            },
+            {
+              "const": "y",
+              "description": "Mystery sample Y, always the exact opposite of X (active in ABXY mode).",
+              "type": "string"
+            },
+            {
+              "const": "diff",
+              "description": "Difference / residual monitor (`Reference − Target`), allowed only during pre-trial training or after reveal.",
+              "type": "string"
             }
           ]
+        },
+        "AbxSpectrumData": {
+          "description": "Averaged 48-band log-frequency curves (`0..=100` mapped from `-96..=0 dB`).",
+          "properties": {
+            "diffDb": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "maxHz": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "minHz": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "referenceDb": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "targetDb": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "referenceDb",
+            "targetDb",
+            "diffDb",
+            "minHz",
+            "maxHz"
+          ],
+          "type": "object"
         },
         "AbxState": {
           "description": "Full snapshot of the server's active ABX session.",
           "properties": {
+            "abxyMode": {
+              "type": "boolean"
+            },
             "activeSlot": {
               "$ref": "#/$defs/fromServer/$defs/AbxSlot"
             },
@@ -220,6 +325,20 @@
               },
               "type": "array"
             },
+            "diffBoost": {
+              "type": "boolean"
+            },
+            "diffHeatmap": {
+              "default": [],
+              "description": "200 symmetric codec-error divergence bars (`0..=100`) aligned to the waveform.",
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
             "dsp": {
               "$ref": "#/$defs/fromServer/$defs/AbxDspStats"
             },
@@ -231,6 +350,16 @@
             "error": {
               "type": "string"
             },
+            "hotspotsMs": {
+              "default": [],
+              "description": "Up to 3 peak codec-error timestamps (ms) for one-click hotspot looping.",
+              "items": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
             "loopFromPositionMs": {
               "format": "uint64",
               "minimum": 0,
@@ -241,8 +370,16 @@
               "minimum": 0,
               "type": "integer"
             },
+            "lossyReady": {
+              "description": "Whether at least one aligned target rung is live for B/X/Y comparison.",
+              "type": "boolean"
+            },
             "pendingProfile": {
-              "description": "Profile currently encoding in the background while playback stays live.",
+              "description": "Target profile currently encoding in the background while playback stays live.",
+              "type": "string"
+            },
+            "pendingReferenceProfile": {
+              "description": "Shootout reference profile currently encoding in the background.",
               "type": "string"
             },
             "phase": {
@@ -260,13 +397,33 @@
               "$ref": "#/$defs/fromServer/$defs/AbxChoice"
             },
             "profile": {
+              "description": "Active target (lossy) profile once ready.",
               "type": "string"
+            },
+            "referenceProfile": {
+              "description": "Optional shootout reference profile (`None` means Lossless Master).",
+              "type": "string"
+            },
+            "restartOnSwitch": {
+              "type": "boolean"
             },
             "reveal": {
               "$ref": "#/$defs/fromServer/$defs/AbxReveal"
             },
             "revealEachTrial": {
               "type": "boolean"
+            },
+            "sessionResults": {
+              "default": [],
+              "description": "Revealed outcomes remembered per rung in this session.",
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/AbxRungSummary"
+              },
+              "type": "array"
+            },
+            "spectrum": {
+              "$ref": "#/$defs/fromServer/$defs/AbxSpectrumData",
+              "description": "Averaged frequency curves (omitted while unrevealed in Double-Blind mode)."
             },
             "switchMode": {
               "$ref": "#/$defs/fromServer/$defs/AbxSwitchMode"
@@ -278,6 +435,18 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "trialHeardA": {
+              "type": "boolean"
+            },
+            "trialHeardB": {
+              "type": "boolean"
+            },
+            "trialHeardX": {
+              "type": "boolean"
+            },
+            "trialHeardY": {
+              "type": "boolean"
             },
             "trials": {
               "items": {
@@ -302,24 +471,35 @@
           },
           "required": [
             "phase",
+            "lossyReady",
             "cachedProfiles",
             "availableProfiles",
             "waveform",
+            "diffHeatmap",
+            "hotspotsMs",
             "playing",
             "positionMs",
             "durationMs",
             "activeSlot",
             "switchMode",
+            "restartOnSwitch",
+            "abxyMode",
+            "diffBoost",
+            "trialHeardA",
+            "trialHeardB",
+            "trialHeardX",
+            "trialHeardY",
             "volume",
             "blindMode",
             "trialCount",
             "revealEachTrial",
-            "trials"
+            "trials",
+            "sessionResults"
           ],
           "type": "object"
         },
         "AbxSwitchMode": {
-          "description": "Transition curve applied on every A/B/X switch.",
+          "description": "Transition curve applied on every A/B/X/Y switch.",
           "oneOf": [
             {
               "const": "seamless",
@@ -400,6 +580,11 @@
             },
             "trial": {
               "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "votedAtMs": {
+              "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
@@ -16109,6 +16294,10 @@
             "seek",
             "set_loop",
             "set_switch_mode",
+            "set_restart_on_switch",
+            "set_diff_boost",
+            "set_abxy",
+            "set_reference",
             "set_volume",
             "vote",
             "set_preference",
@@ -16123,12 +16312,12 @@
           "oneOf": [
             {
               "const": "classic",
-              "description": "A is labeled lossless and B is labeled lossy; X is blind.",
+              "description": "A is labeled Reference and B is labeled Target; X/Y are blind.",
               "type": "string"
             },
             {
               "const": "double_blind",
-              "description": "Neither A nor B reveals which is lossless until the session is revealed.",
+              "description": "Neither A nor B reveals which is Reference until the session is revealed.",
               "type": "string"
             }
           ]
@@ -16145,6 +16334,12 @@
           "additionalProperties": false,
           "description": "Parameters for `abx.control`.",
           "properties": {
+            "abxyMode": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "action": {
               "$ref": "#/$defs/toServer/$defs/AbxAction"
             },
@@ -16168,6 +16363,12 @@
                 }
               ]
             },
+            "diffBoost": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "loopFromPositionMs": {
               "format": "uint64",
               "minimum": 0,
@@ -16189,6 +16390,18 @@
               "minimum": 0,
               "type": [
                 "integer",
+                "null"
+              ]
+            },
+            "referenceProfile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "restartOnSwitch": {
+              "type": [
+                "boolean",
                 "null"
               ]
             },
@@ -16243,6 +16456,12 @@
           "additionalProperties": false,
           "description": "Parameters for `abx.prepare`.",
           "properties": {
+            "abxyMode": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "blindMode": {
               "anyOf": [
                 {
@@ -16254,6 +16473,12 @@
               ]
             },
             "profile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "referenceProfile": {
               "type": [
                 "string",
                 "null"
@@ -16289,23 +16514,33 @@
           "oneOf": [
             {
               "const": "a",
-              "description": "Sample A (lossless in classic mode; secret in double-blind mode).",
+              "description": "Sample A (reference in classic mode; secret in double-blind mode).",
               "type": "string"
             },
             {
               "const": "b",
-              "description": "Sample B (lossy in classic mode; secret in double-blind mode).",
+              "description": "Sample B (target in classic mode; secret in double-blind mode).",
               "type": "string"
             },
             {
               "const": "x",
               "description": "Mystery sample X, freshly randomized per trial.",
               "type": "string"
+            },
+            {
+              "const": "y",
+              "description": "Mystery sample Y, always the exact opposite of X (active in ABXY mode).",
+              "type": "string"
+            },
+            {
+              "const": "diff",
+              "description": "Difference / residual monitor (`Reference − Target`), allowed only during pre-trial training or after reveal.",
+              "type": "string"
             }
           ]
         },
         "AbxSwitchMode": {
-          "description": "Transition curve applied on every A/B/X switch.",
+          "description": "Transition curve applied on every A/B/X/Y switch.",
           "oneOf": [
             {
               "const": "seamless",

@@ -85,8 +85,10 @@ fn lame_args(spec: PcmSpec, mode: Mp3) -> io::Result<Vec<String>> {
     ]
     .map(String::from)
     .to_vec();
-    let rate = (f64::from(spec.rate) / 1000.0).to_string();
-    args.extend([rate.clone(), "--resample".into(), rate]);
+    let in_rate = (f64::from(spec.rate) / 1000.0).to_string();
+    let out_rate_hz = mp3_rate(spec.rate)?;
+    let out_rate = (f64::from(out_rate_hz) / 1000.0).to_string();
+    args.extend([in_rate, "--resample".into(), out_rate]);
     // -T also writes a seekable Info header for CBR, including encoder delay.
     args.push("-T".into());
     match mode {
@@ -541,6 +543,139 @@ pub fn encode_f32_pcm(
     status?;
     if std::fs::metadata(stage.path())?.len() == 0 {
         return Err(io::Error::other("encoder produced no audio"));
+    }
+    publish(stage, output, cancel)
+}
+
+/// Probes whether a built-in system AAC encoder (CoreAudio `afconvert` on macOS)
+/// is available for ephemeral ABX encoding.
+pub fn probe_aac() -> Option<EncoderId> {
+    crate::platform::aac_command()?;
+    Some(EncoderId {
+        family: "afconvert",
+        version: "CoreAudio AAC".to_owned(),
+    })
+}
+
+/// Encodes an already-decoded interleaved `f32` PCM buffer into an MPEG-4 AAC-LC
+/// file using macOS CoreAudio (`afconvert`) VBR Constrained strategy at maximum
+/// encoder quality (`-q 127`).
+pub fn encode_aac_f32_pcm(
+    samples: &[f32],
+    spec: PcmSpec,
+    bitrate_kbps: u16,
+    output: &Path,
+    cancel: &AtomicBool,
+    foreground: bool,
+) -> io::Result<()> {
+    check_cancel(cancel)?;
+    if !matches!(spec.channels, 1 | 2) {
+        return Err(master_error("AAC ABX requires mono or stereo PCM"));
+    }
+    if !(16..=320).contains(&bitrate_kbps) {
+        return Err(io::Error::other("AAC bitrate must be 16–320 kbps"));
+    }
+    let Some(mut cmd) = crate::platform::aac_command() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "system AAC encoder is not available on this platform",
+        ));
+    };
+
+    let data_bytes = samples
+        .len()
+        .checked_mul(4)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::other("audio buffer too large for WAV header"))?;
+    let riff_size = data_bytes
+        .checked_add(36)
+        .ok_or_else(|| io::Error::other("audio buffer too large for WAV header"))?;
+
+    let dir = super::output_dir(output);
+    let wav_tmp = tempfile::Builder::new()
+        .prefix("abx-pcm-")
+        .suffix(".wav")
+        .tempfile_in(dir)?;
+    {
+        let mut w = io::BufWriter::with_capacity(64 * 1024, wav_tmp.as_file());
+        let ch = u16::try_from(spec.channels).unwrap_or(2);
+        let block_align = ch.saturating_mul(4);
+        let byte_rate = spec.rate.saturating_mul(u32::from(block_align));
+        w.write_all(b"RIFF")?;
+        w.write_all(&riff_size.to_le_bytes())?;
+        w.write_all(b"WAVE")?;
+        w.write_all(b"fmt ")?;
+        w.write_all(&16u32.to_le_bytes())?;
+        w.write_all(&3u16.to_le_bytes())?; // WAVE_FORMAT_IEEE_FLOAT
+        w.write_all(&ch.to_le_bytes())?;
+        w.write_all(&spec.rate.to_le_bytes())?;
+        w.write_all(&byte_rate.to_le_bytes())?;
+        w.write_all(&block_align.to_le_bytes())?;
+        w.write_all(&32u16.to_le_bytes())?;
+        w.write_all(b"data")?;
+        w.write_all(&data_bytes.to_le_bytes())?;
+        let mut raw = Vec::with_capacity(16_384 * 4);
+        for chunk in samples.chunks(16_384) {
+            check_cancel(cancel)?;
+            raw.clear();
+            for &s in chunk {
+                raw.extend_from_slice(&s.to_le_bytes());
+            }
+            w.write_all(&raw)?;
+        }
+        w.flush()?;
+    }
+    check_cancel(cancel)?;
+
+    let stage = tempfile::Builder::new()
+        .prefix("abx-aac-")
+        .suffix(".m4a")
+        .tempfile_in(dir)?;
+    let mut stderr = tempfile::tempfile_in(dir)?;
+    let data_fmt = if spec.rate > 48_000 {
+        "aac@48000"
+    } else {
+        "aac"
+    };
+    let bitrate_bps = u32::from(bitrate_kbps).saturating_mul(1000).to_string();
+    cmd.args([
+        "-f",
+        "m4af",
+        "-d",
+        data_fmt,
+        "-s",
+        "2",
+        "-b",
+        &bitrate_bps,
+        "-q",
+        "127",
+        "--no-filler",
+    ])
+    .arg(std::path::absolute(wav_tmp.path())?)
+    .arg(std::path::absolute(stage.path())?)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(stderr.try_clone()?);
+
+    let child = if foreground {
+        crate::platform::spawn_hidden(&mut cmd)
+    } else {
+        crate::platform::spawn_in_background(&mut cmd)
+    };
+    cmd.stderr(Stdio::null());
+    let mut child = child?;
+    let status = wait(&mut child, || check_cancel(cancel))?;
+    drop(wav_tmp);
+    check_cancel(cancel)?;
+    if !status.success() {
+        stderr.rewind()?;
+        return Err(io::Error::other(format!(
+            "afconvert exited with {status}: {}",
+            diagnostic(&mut stderr)?
+        )));
+    }
+    if std::fs::metadata(stage.path())?.len() == 0 {
+        return Err(io::Error::other("afconvert produced no audio"));
     }
     publish(stage, output, cancel)
 }
