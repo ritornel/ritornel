@@ -6,11 +6,6 @@ name: Retry runner wait
 # cancellations are never retried, and retries are capped at run_attempt 3
 # (GITHUB_TOKEN-initiated reruns may suppress chained workflow_run events,
 # yielding one automatic retry in practice).
-#
-# Note: GitHub Actions triggers `workflow_run` workflows only from the
-# repository's default branch. While `v0.2` is not the default branch, this
-# workflow stays dormant until cutover unless the same file also lands on
-# `main`.
 on:
   workflow_run:
     workflows: [CI]

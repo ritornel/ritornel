@@ -21,11 +21,7 @@ META = "contract/version.toml"
 SCHEMA = "contract/contract.json"
 SQL = "schema/replica.sql"
 LEGACY = "contract/contract.version"
-TRUNKS = ("origin/main", "origin/v0.2")
-RELEASED = "origin/main"
-# The one version amended in place: it has not shipped while the release
-# branch carries an older one. Every later version is raised once instead.
-UNRELEASED = 18
+TRUNK = "origin/main"
 
 
 def fail(message: str) -> None:
@@ -42,39 +38,14 @@ def git(*args: str) -> str | None:
 
 
 def resolve_trunk_base() -> str:
-    """Find the trunk merge-base against origin/main or origin/v0.2."""
-    candidates: list[tuple[str, str]] = []
-    for ref in TRUNKS:
-        mb = (git("merge-base", "HEAD", ref) or "").strip()
-        if mb:
-            candidates.append((ref, mb))
-
-    if not candidates:
+    """Find the trunk merge-base against origin/main."""
+    mb = (git("merge-base", "HEAD", TRUNK) or "").strip()
+    if not mb:
         fail(
-            "cannot find where this leaves origin/main or origin/v0.2: "
-            "fetch them, or set RITORNEL_CONTRACT_BASE"
+            f"cannot find where this leaves {TRUNK}: "
+            "fetch it, or set RITORNEL_CONTRACT_BASE"
         )
-    if len(candidates) == 1:
-        return candidates[0][1]
-
-    (_, mb_a), (_, mb_b) = candidates[0], candidates[1]
-    if mb_a == mb_b:
-        return mb_a
-    if git("merge-base", "--is-ancestor", mb_a, mb_b) is not None:
-        return mb_b
-    if git("merge-base", "--is-ancestor", mb_b, mb_a) is not None:
-        return mb_a
-    fail(
-        f"ambiguous trunk base: HEAD has incomparable merge-bases with "
-        f"{candidates[0][0]} ({mb_a[:12]}) and {candidates[1][0]} ({mb_b[:12]}); "
-        f"set RITORNEL_CONTRACT_BASE"
-    )
-
-
-def released_version() -> int | None:
-    """The contract version the release branch carries, or None where it cannot be read."""
-    found = re.search(r"^version (\d+)$", source(LEGACY, RELEASED) or "", re.M)
-    return int(found[1]) if found else None
+    return mb
 
 
 def source(path, ref=None):
@@ -124,25 +95,20 @@ class Contract:
         data = schemas.canonical([wire, sorted(ddl.items()), fingerprint[1]]).encode()
         return cls(version, floor, pin, wire, ddl, hashlib.sha256(data).hexdigest())
 
-    def compare(self, old, ref, trunk, released=None):
+    def compare(self, old, ref, trunk):
         changed = (self.digest, self.floor) != (old.digest, old.floor)
-        # Before the release branch carries it, no peer at the unreleased
-        # version has shipped, so a change amends that version in place.
-        amended = (trunk and changed and released is not None and released < UNRELEASED
-                   and old.version == old.floor == self.version == self.floor == UNRELEASED)
-        if trunk and not amended and self.version != old.version + int(changed):
+        if trunk and self.version != old.version + int(changed):
             raise ValueError(f"expected CONTRACT_VERSION {old.version + int(changed)} against {ref}, got {self.version}")
         if not trunk and self.version == old.version and changed:
             raise ValueError(f"version {self.version} differs from pinned release {ref}")
         if self.floor < old.floor or self.version < old.version:
             raise ValueError(f"contract version or floor moved backwards against {ref}")
-        if self.floor > old.version or amended:
-            return amended  # Peers at that revision are outside the supported range, or never shipped.
+        if self.floor > old.version:
+            return  # Peers at that revision are outside the supported range.
         diff = schemas.Comparison(old.wire, self.wire, old.version, self.version)
         problems = list(diff.changes()) + list(replica.changes(old.replica, self.replica))
         if problems:
             raise ValueError(f"breaks supported version {old.version} at {ref}: " + "; ".join(problems[:10]))
-        return False
 
 
 def check_versions(current):
@@ -169,8 +135,7 @@ def main():
     if not ref.strip():
         raise ValueError("empty RITORNEL_CONTRACT_BASE")
     old = Contract.read(ref)
-    released = released_version()
-    amended = current.compare(old, ref, trunk=True, released=released)
+    current.compare(old, ref, trunk=True)
     if old.pin and not pin:
         raise ValueError("cannot clear the released floor_commit")
     if pin:
@@ -178,8 +143,7 @@ def main():
         if floor.version > current.floor:
             raise ValueError(f"floor_commit {pin} has version {floor.version}, above compatibility floor {current.floor}")
         current.compare(floor, pin, trunk=False)
-    note = f", amended in place above released {released}" if amended else ""
-    print(f"Contract version: ok ({current.version}, {ref} at {old.version}, floor {current.floor}{note}).")
+    print(f"Contract version: ok ({current.version}, {ref} at {old.version}, floor {current.floor}).")
 
 
 if __name__ == "__main__":

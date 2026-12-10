@@ -22,15 +22,14 @@ inputs:
   rust-cache:
     description: >-
       The Rust build cache the job uses. `own` restores the job's cache and,
-      on main or v0.2, saves it. `crates` keeps only the crates downloaded,
+      on main, saves it. `crates` keeps only the crates downloaded,
       for a job that rebuilds quickly enough to be worth no build cache.
       `none` skips rust-cache altogether, for jobs that compile nothing.
     default: own
   save-cache:
     description: >-
-      Whether this job may save caches when running on a trunk branch (`main`
-      or `v0.2`). Set to `false` on secondary matrix shards that share a cache
-      key with shard 1.
+      Whether this job may save caches when running on `main`. Set to `false`
+      on secondary matrix shards that share a cache key with shard 1.
     default: 'true'
   shared-key:
     description: >-
@@ -52,13 +51,13 @@ runs:
       env:
         PACKAGES: ${{ inputs.packages }}
       run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends $PACKAGES
-    # Only trunk branches (`main` and `v0.2`) save caches, so that PRs restore
-    # from them and do not fill the repository's 10 GB cache quota.
+    # Only `main` saves caches, so that PRs restore from them and do not fill
+    # the repository's 10 GB cache quota.
     - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
       with:
         # Keep CI on the same mise release until we update it here.
         version: 2026.11.16
-        cache_save: ${{ inputs.save-cache == 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0.2') }}
+        cache_save: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
     # Runner images preinstall a moving stable Rust toolchain alongside the
     # version `rust-toolchain.toml` pins. Swatinem/rust-cache hashes every
     # installed rustup toolchain into its restore-key prefix, so an image bump
@@ -89,4 +88,4 @@ runs:
         workspaces: ${{ inputs.workspaces }}
         shared-key: ${{ inputs.shared-key }}
         cache-targets: ${{ inputs.rust-cache != 'crates' }}
-        save-if: ${{ inputs.save-cache == 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v0.2') }}
+        save-if: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}

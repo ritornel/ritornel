@@ -8,7 +8,7 @@ on:
   workflow_run:
     workflows: [Post-merge]
     types: [completed]
-    branches: [main, v0.2]
+    branches: [main]
 
 permissions:
   actions: write
@@ -24,7 +24,7 @@ jobs:
     if: >-
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion != 'cancelled' &&
-      (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'v0.2')
+      github.event.workflow_run.head_branch == 'main'
     # One prune at a time per branch, so two never delete the same cache.
     concurrency:
       group: prune-caches-${{ github.event.workflow_run.head_branch }}

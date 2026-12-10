@@ -602,9 +602,6 @@ class GitChecks(unittest.TestCase):
         self.git("commit", "-qm", f"{version}, floor {floor}")
         self.git("tag", "-f", tag)
 
-    def released(self, ref):
-        self.git("update-ref", "refs/remotes/origin/main", ref)
-
     def test_inspection_changes_require_a_version_bump_only(self):
         defs = fixture()["$defs"]
         defs["toServer"]["$defs"]["Inspect"] = {"type": "string"}
@@ -627,37 +624,12 @@ class GitChecks(unittest.TestCase):
         self.snapshot(13, 13, methods=shared, **{"$defs": changed})
         self.check(True, base="shared")
 
-    def test_unreleased_v18_is_amended_in_place(self):
+    def test_v18_change_requires_version_bump(self):
         self.commit("v18", 18, 18, permissions=["read"])
         self.snapshot(18, 18, permissions=["read", "write"])
-        # Without a release branch to read, a change raises the version.
         self.check(False, base="v18")
-        self.released("release")
-        self.check(True, base="v18")
-        # No peer holds an unreleased version, so even a removal amends it.
-        self.snapshot(18, 18, permissions=[])
-        self.check(True, base="v18")
         self.snapshot(19, 18, permissions=["read", "write"])
         self.check(True, base="v18")
-        # Once the release branch carries 18, it is not amended again.
-        self.released("v18")
-        self.snapshot(18, 18, permissions=["read", "write"])
-        self.check(False, base="v18")
-
-    def test_only_v18_at_floor_18_is_amended(self):
-        self.commit("v18", 18, 18)
-        for version, floor in ((18, 17), (17, 17), (19, 19), (19, 18)):
-            with self.subTest(version=version, floor=floor):
-                self.commit("base", version, floor, permissions=["read"])
-                self.snapshot(version, floor, permissions=[])
-                for released in ("release", "v18"):
-                    self.released(released)
-                    self.check(False, base="base")
-        # Raising the floor to 18 in place would drop peers at 17 unseen.
-        self.commit("base", 18, 17, permissions=["read"])
-        self.snapshot(18, 18, permissions=["read", "write"])
-        self.released("release")
-        self.check(False, base="base")
 
     def test_real_wire_version_bump_preserves_owner_floor(self):
         path = "contract/contract.json"
@@ -711,12 +683,8 @@ class GitChecks(unittest.TestCase):
         path.write_text(path.read_text().replace('floor_commit = ""', 'floor_commit = "floor"'))
         self.check(False, base="HEAD")
 
-    def test_disjoint_trunks(self):
+    def test_default_origin_main_base(self):
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
-        self.git("checkout", "--quiet", "--orphan", "v0.2")
-        self.git("add", ".")
-        self.git("commit", "-qm", "v0.2")
-        self.git("update-ref", "refs/remotes/origin/v0.2", "HEAD")
         self.check(True, base=None)
 
 
