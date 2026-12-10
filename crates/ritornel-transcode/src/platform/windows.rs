@@ -1,4 +1,4 @@
-//! Windows process creation flags for hidden/background encoder children.
+//! Windows encoder lookup and process creation flags for hidden/background children.
 
 use std::process::{Child, Command};
 
@@ -6,6 +6,11 @@ use std::process::{Child, Command};
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 /// `CREATE_NO_WINDOW`: start a console program with no console window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Builds a [`Command`] for an external encoder program on `PATH`.
+pub(crate) fn encoder_command(program: &str) -> Command {
+    Command::new(program)
+}
 
 /// Starts `command` with no console window of its own: a console program
 /// started by one without a console, as the background service is, gets one

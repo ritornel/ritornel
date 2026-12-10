@@ -46,7 +46,7 @@ impl Encoder for LameEncoder {
         profile.dsp.max_rate_hz = Some(rate);
         let args = lame_args(pcm.spec(profile.dsp)?, mode)?;
         encode(
-            Command::new("lame").args(args),
+            crate::platform::encoder_command("lame").args(args),
             from_stdin,
             Feed {
                 pcm,
@@ -123,7 +123,7 @@ impl Encoder for OpusEncoder {
         let serial = u32::from_le_bytes([a, b, c, d]) & 0x7fff_ffff;
         let args = opus_args(pcm.spec(profile.dsp)?, profile, serial)?;
         encode(
-            Command::new("opusenc").args(args),
+            crate::platform::encoder_command("opusenc").args(args),
             from_stdin,
             Feed {
                 pcm,
@@ -167,7 +167,7 @@ impl Encoder for FlacEncoder {
         };
         let args = flac_args(pcm.spec(profile.dsp)?, width)?;
         encode(
-            Command::new("flac").args(args),
+            crate::platform::encoder_command("flac").args(args),
             |command, stage| {
                 command.arg("--output-name").arg(stage).arg("-");
             },
@@ -285,7 +285,7 @@ fn version(family: &'static str, banner: &str) -> io::Result<EncoderId> {
 
 fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
     let (banner, writer) = io::pipe()?;
-    let mut cmd = Command::new(family);
+    let mut cmd = crate::platform::encoder_command(family);
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
