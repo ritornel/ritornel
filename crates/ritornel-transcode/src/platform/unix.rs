@@ -61,7 +61,7 @@ fn augmented_path(
             dirs.push(dir.to_path_buf());
         }
     }
-    if path_env.is_some() && dirs.len() == before {
+    if dirs.len() == before {
         return None;
     }
     std::env::join_paths(dirs).ok()
@@ -101,12 +101,8 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn run_output(mut cmd: Command) -> String {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = spawn_hidden(&mut cmd).unwrap();
-        let out = child.wait_with_output().unwrap();
+    fn stdout_of(mut cmd: Command) -> String {
+        let out = cmd.stdin(Stdio::null()).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     }
@@ -136,106 +132,39 @@ mod tests {
     }
 
     #[test]
-    fn encoder_command_preserves_native_path_precedence_and_appends_fallbacks() {
+    fn missing_encoder_falls_back_in_order_including_symlinks() {
         let root = tempfile::tempdir().unwrap();
-        let path_a = root.path().join("path-a");
-        let path_b = root.path().join("path-b");
-        let cwd_dir = root.path().join("cwd");
+        let path_dir = root.path().join("path-bin");
         let first_fb = root.path().join("homebrew-arm64");
         let second_fb = root.path().join("homebrew-intel");
         let cellar = root.path().join("cellar");
-        for dir in [&path_a, &path_b, &cwd_dir, &first_fb, &second_fb, &cellar] {
+        for dir in [&path_dir, &first_fb, &second_fb, &cellar] {
             std::fs::create_dir(dir).unwrap();
         }
-
-        // Symlinked binary in first fallback (as Homebrew Cellar installs),
-        // direct binary in second fallback.
         script(&cellar.join("enc-a"), "first-fallback", 0o755);
         symlink(cellar.join("enc-a"), first_fb.join("enc-a")).unwrap();
         script(&second_fb.join("enc-a"), "second-fallback", 0o755);
         script(&second_fb.join("enc-b"), "second-fallback", 0o755);
 
         let fallbacks = [first_fb.as_path(), second_fb.as_path()];
-        let base_path = std::env::join_paths([path_a.as_path(), path_b.as_path()]).unwrap();
-
-        // Missing from PATH -> first fallback wins (including symlinked binaries).
+        let base_path = std::env::join_paths([path_dir.as_path()]).unwrap();
         assert_eq!(
-            run_output(command_with_fallback(
+            stdout_of(command_with_fallback(
                 "enc-a",
                 Some(base_path.as_os_str()),
                 &fallbacks,
             )),
             "first-fallback"
         );
-        // Missing in first fallback -> second fallback wins.
         assert_eq!(
-            run_output(command_with_fallback(
+            stdout_of(command_with_fallback(
                 "enc-b",
                 Some(base_path.as_os_str()),
                 &fallbacks,
             )),
             "second-fallback"
         );
-        // Unset PATH preserves /usr/bin:/bin ahead of fallbacks and still finds fallbacks.
-        let unset = augmented_path(None, &fallbacks).unwrap();
-        let unset_dirs: Vec<PathBuf> = std::env::split_paths(&unset).collect();
-        assert_eq!(
-            unset_dirs,
-            vec![
-                PathBuf::from("/usr/bin"),
-                PathBuf::from("/bin"),
-                first_fb.clone(),
-                second_fb.clone(),
-            ]
-        );
-        assert_eq!(
-            run_output(command_with_fallback("enc-a", None, &fallbacks)),
-            "first-fallback"
-        );
 
-        // Non-executable file in path_a does not mask a runnable encoder in path_b
-        // or in fallback directories.
-        script(&path_a.join("enc-a"), "non-exec", 0o644);
-        assert_eq!(
-            run_output(command_with_fallback(
-                "enc-a",
-                Some(base_path.as_os_str()),
-                &fallbacks,
-            )),
-            "first-fallback"
-        );
-        script(&path_b.join("enc-a"), "path-b", 0o755);
-        assert_eq!(
-            run_output(command_with_fallback(
-                "enc-a",
-                Some(base_path.as_os_str()),
-                &fallbacks,
-            )),
-            "path-b"
-        );
-
-        // Leading empty PATH entry preserves native cwd precedence over fallbacks.
-        script(&cwd_dir.join("enc-a"), "cwd", 0o755);
-        let leading_empty = std::env::join_paths([Path::new(""), path_a.as_path()]).unwrap();
-        let aug_empty = augmented_path(Some(leading_empty.as_os_str()), &fallbacks).unwrap();
-        let mut sh = Command::new("/bin/sh");
-        sh.current_dir(&cwd_dir)
-            .env("PATH", &aug_empty)
-            .args(["-c", "enc-a"]);
-        assert_eq!(run_output(sh), "cwd");
-
-        // Already-present fallback directories are not duplicated (PATH left untouched).
-        let already = std::env::join_paths([first_fb.as_path(), second_fb.as_path()]).unwrap();
-        assert_eq!(augmented_path(Some(already.as_os_str()), &fallbacks), None);
-
-        // Empty fallback list (non-macOS) leaves PATH untouched.
-        let no_fallbacks: [&Path; 0] = [];
-        assert_eq!(
-            augmented_path(Some(base_path.as_os_str()), &no_fallbacks),
-            None
-        );
-
-        // Missing everywhere still reports NotFound.
         let mut missing = command_with_fallback(
             "ritornel-no-such-encoder",
             Some(base_path.as_os_str()),
@@ -244,6 +173,89 @@ mod tests {
         assert_eq!(
             spawn_hidden(&mut missing).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn earlier_runnable_path_entry_wins_and_non_executable_does_not_mask() {
+        let root = tempfile::tempdir().unwrap();
+        let path_a = root.path().join("path-a");
+        let path_b = root.path().join("path-b");
+        let fallback = root.path().join("fallback");
+        for dir in [&path_a, &path_b, &fallback] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        script(&path_a.join("enc"), "non-exec", 0o644);
+        script(&fallback.join("enc"), "fallback", 0o755);
+
+        let fallbacks = [fallback.as_path()];
+        let base_path = std::env::join_paths([path_a.as_path(), path_b.as_path()]).unwrap();
+        assert_eq!(
+            stdout_of(command_with_fallback(
+                "enc",
+                Some(base_path.as_os_str()),
+                &fallbacks,
+            )),
+            "fallback"
+        );
+
+        script(&path_b.join("enc"), "path-b", 0o755);
+        assert_eq!(
+            stdout_of(command_with_fallback(
+                "enc",
+                Some(base_path.as_os_str()),
+                &fallbacks,
+            )),
+            "path-b"
+        );
+    }
+
+    #[test]
+    fn unset_and_empty_path_entries_preserve_native_search_order() {
+        let root = tempfile::tempdir().unwrap();
+        let path_a = root.path().join("path-a");
+        let fallback = root.path().join("fallback");
+        for dir in [&path_a, &fallback] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        script(&fallback.join("enc"), "fallback", 0o755);
+
+        let fallbacks = [fallback.as_path()];
+        let unset = augmented_path(None, &fallbacks).unwrap();
+        assert_eq!(
+            std::env::split_paths(&unset).collect::<Vec<_>>(),
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                fallback.clone(),
+            ]
+        );
+        assert_eq!(
+            stdout_of(command_with_fallback("enc", None, &fallbacks)),
+            "fallback"
+        );
+
+        let leading_empty = std::env::join_paths([Path::new(""), path_a.as_path()]).unwrap();
+        let aug_empty = augmented_path(Some(leading_empty.as_os_str()), &fallbacks).unwrap();
+        assert_eq!(
+            std::env::split_paths(&aug_empty).collect::<Vec<_>>(),
+            vec![PathBuf::from(""), path_a, fallback]
+        );
+    }
+
+    #[test]
+    fn present_or_empty_fallbacks_leave_path_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let fallbacks = [first.as_path(), second.as_path()];
+        let already = std::env::join_paths(fallbacks).unwrap();
+        assert_eq!(augmented_path(Some(already.as_os_str()), &fallbacks), None);
+
+        let no_fallbacks: [&Path; 0] = [];
+        assert_eq!(
+            augmented_path(Some(already.as_os_str()), &no_fallbacks),
+            None
         );
     }
 }

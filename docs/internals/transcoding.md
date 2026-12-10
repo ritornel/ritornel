@@ -4,7 +4,7 @@ The hub produces audio derivatives for linked clients, and tagged copies for the
 
 ## Profiles and capabilities
 
-A named profile selects MP3, Opus or FLAC. The built-in profiles are `mp3-v0`, `mp3-v2`, `opus-160`, `opus-192`, `passthrough-flac` and `flac-cd`, which brings a master above 16 bits or 44.1 kHz down to both. At startup the server reads version banners through a pipe when it probes `lame`, `opusenc` and `flac` via `platform::encoder_command` (preserving `PATH` order, and on macOS appending standard Homebrew prefixes when absent; see [`docs/internals/platforms.md`](platforms.md#macos)). `server.status` and `server.settings` expose the available programs and their versions and formats under `transcode.encoders`. A master sent as it is needs no external encoder.
+A named profile selects MP3, Opus or FLAC. The built-in profiles are `mp3-v0`, `mp3-v2`, `opus-160`, `opus-192`, `passthrough-flac` and `flac-cd`, which brings a master above 16 bits or 44.1 kHz down to both. At startup the server reads version banners through a pipe when it probes `lame`, `opusenc` and `flac` on its search path, which on macOS also includes the standard Homebrew prefixes (see "macOS" in [`docs/internals/platforms.md`](platforms.md#macos)). `server.status` and `server.settings` expose the available programs and their versions and formats under `transcode.encoders`. A master sent as it is needs no external encoder.
 
 Each server reports its local cache budget. The budget limits occupied bytes and reserves no disk space. The server reads these settings at startup. A flag takes precedence over the environment, then `config.toml`, then the default.
 
