@@ -357,14 +357,19 @@ impl Render for MainWindow {
                 }),
             )
             .on_action(window.listener_for(&self.shell, |s, _: &Find, w, cx| {
+                if s.abx.is_some() {
+                    return;
+                }
                 s.places.update(cx, |p, cx| p.close_picker(cx));
                 s.clear_lean(w, cx);
-                s.clear_abx(w, cx);
                 s.search.update(cx, |search, cx| search.find(w, cx));
             }))
-            .on_action(
-                window.listener_for(&self.shell, |s, _: &LeanBack, w, cx| s.toggle_lean(w, cx)),
-            )
+            .on_action(window.listener_for(&self.shell, |s, _: &LeanBack, w, cx| {
+                if s.abx.is_some() {
+                    return;
+                }
+                s.toggle_lean(w, cx);
+            }))
             .on_action(window.listener_for(&self.shell, |s, _: &BlindAbx, w, cx| {
                 s.toggle_abx_current(w, cx);
             }))
@@ -719,8 +724,8 @@ impl Shell {
 
     /// Toggles Blind ABX for the currently playing track (menu action `⇧⌘X`).
     pub(crate) fn toggle_abx_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.abx.is_some() {
-            self.close_abx(cx);
+        if let Some((abx, _)) = &self.abx {
+            abx.update(cx, |abx, cx| abx.request_close(cx));
             return;
         }
         let track_id = self
@@ -793,14 +798,6 @@ impl Shell {
         }
         ritornel_ui::set_modal(None, window, cx);
         cx.notify();
-    }
-
-    fn close_abx(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((abx, _)) = &self.abx else {
-            return false;
-        };
-        abx.update(cx, |abx, cx| abx.close(cx));
-        true
     }
 
     /// The album page open, if one is, and where its cover came from.
@@ -1585,8 +1582,13 @@ impl Shell {
     /// cover travels home: to its tile on the wall, or its record on the
     /// page before.
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Out of Blind ABX or Lean back, while open.
-        if self.close_abx(cx) || self.close_lean(cx) {
+        // Ignore Back / trackpad swipes while Blind ABX is open so a test is
+        // never accidentally dismissed.
+        if self.abx.is_some() {
+            return;
+        }
+        // Out of Lean back, while it is open.
+        if self.close_lean(cx) {
             return;
         }
         if !self.pages.can_go_back() {

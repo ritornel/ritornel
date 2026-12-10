@@ -96,6 +96,8 @@ pub(crate) struct AbxStudio {
     last_drag_seek: Option<Instant>,
     /// Active drag on the compact volume slider.
     vol_dragging: bool,
+    /// Inline confirmation shown when closing mid-test with unrevealed trials.
+    confirm_close: bool,
     covers: crate::covers::ImageCache,
     poller: Option<Task<()>>,
     _link: Subscription,
@@ -149,6 +151,7 @@ impl AbxStudio {
             scrub_drag_ms: None,
             last_drag_seek: None,
             vol_dragging: false,
+            confirm_close: false,
             covers: crate::covers::ImageCache::prune_over(1).reject_unkept(),
             poller: None,
             _link: heard,
@@ -157,8 +160,9 @@ impl AbxStudio {
         studio
     }
 
-    /// Closes the studio and stops any active server ABX audio stream.
+    /// Closes the studio immediately and stops any active server ABX audio stream.
     pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
+        self.confirm_close = false;
         self.poller = None;
         if let Some(net) = self.net.take() {
             let client = Arc::clone(&net.client);
@@ -169,6 +173,23 @@ impl AbxStudio {
             });
         }
         cx.emit(AbxEvent::Gone);
+    }
+
+    /// Asks for inline confirmation before closing if unrevealed trials are in
+    /// progress; otherwise closes immediately.
+    pub(crate) fn request_close(&mut self, cx: &mut Context<Self>) {
+        if self.has_unrevealed_trials() {
+            self.confirm_close = true;
+            cx.notify();
+        } else {
+            self.close(cx);
+        }
+    }
+
+    fn has_unrevealed_trials(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| {
+            s.phase == AbxPhase::Ready && !s.trials.is_empty() && s.reveal.is_none()
+        })
     }
 
     fn prepare(&mut self, profile: Option<String>, cx: &mut Context<Self>) {
@@ -519,6 +540,7 @@ impl AbxStudio {
         if !can_vote {
             return;
         }
+        self.confirm_close = false;
         self.control(
             AbxControlParams {
                 choice: Some(choice),
@@ -549,6 +571,7 @@ impl AbxStudio {
         if !self.is_ready() {
             return;
         }
+        self.confirm_close = false;
         self.control(control_base(AbxAction::Reveal), cx);
     }
 
@@ -591,7 +614,12 @@ impl AbxStudio {
         }
         let key = keys.key.as_str();
         if key == "escape" && !mods.shift {
-            self.close(cx);
+            if self.confirm_close {
+                self.confirm_close = false;
+                cx.notify();
+            } else {
+                self.request_close(cx);
+            }
             return true;
         }
         if !self.is_ready() {
@@ -814,7 +842,37 @@ impl AbxStudio {
                         )
                     }),
             )
-            .child(
+            .child(if self.confirm_close && self.has_unrevealed_trials() {
+                let count = self.state.as_ref().map_or(0, |s| s.trials.len());
+                let noun = if count == 1 { "trial" } else { "trials" };
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight(600.))
+                            .font_features(tabular())
+                            .text_color(theme::need_text())
+                            .whitespace_nowrap()
+                            .child(format!("Discard {count} {noun}?")),
+                    )
+                    .child(
+                        Button::new("abx-keep", "Keep", Role::Secondary)
+                            .compact()
+                            .on_click(cx.listener(|abx, _, _, cx| {
+                                abx.confirm_close = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("abx-confirm-close", "Close", Role::Destructive)
+                            .compact()
+                            .on_click(cx.listener(|abx, _, _, cx| abx.close(cx))),
+                    )
+            } else {
                 div()
                     .flex()
                     .flex_none()
@@ -835,9 +893,9 @@ impl AbxStudio {
                     .child(
                         icon_button("abx-close", "close", "Close Blind ABX")
                             .size(30.)
-                            .on_click(cx.listener(|abx, _, _, cx| abx.close(cx))),
-                    ),
-            )
+                            .on_click(cx.listener(|abx, _, _, cx| abx.request_close(cx))),
+                    )
+            })
             .into_any_element()
     }
 
@@ -2147,11 +2205,8 @@ impl Render for AbxStudio {
             .justify_center()
             .px(px(24.))
             .py(px(outer_pad_y))
-            // Swallow mouse events on the scrim; clicking outside closes cleanly.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|abx, _, _, cx| abx.close(cx)),
-            )
+            // Swallow clicks outside the sheet without closing—use × or Esc to close.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(sheet)
     }
