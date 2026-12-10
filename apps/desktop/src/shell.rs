@@ -23,7 +23,7 @@ use crate::album::{Album, AlbumEvent};
 use crate::artist::{Artist, ArtistEvent};
 use crate::bar::{PlayerBar, ScrubBar, ScrubSlot, scrub_overlay};
 use crate::devices::{Devices, DevicesPage};
-use crate::frame::{self, Back, Find, LeanBack, ToggleUpNext};
+use crate::frame::{self, Back, BlindAbx, Find, LeanBack, ToggleUpNext};
 use crate::frost;
 use crate::history::HistoryPage;
 use crate::link::Link;
@@ -291,6 +291,8 @@ pub(crate) struct Shell {
     move_frames: Vec<Instant>,
     /// Lean back, while it is open, its events, and its modal focus guards.
     lean: Option<(Entity<crate::lean::LeanBack>, [Subscription; 4])>,
+    /// Blind ABX studio modal, while it is open, its events, and modal focus guards.
+    abx: Option<(Entity<crate::abx::AbxStudio>, [Subscription; 4])>,
     /// The window's width as last drawn.
     width: f32,
     /// A devices page just left, whose field may have the keys still: it is
@@ -346,10 +348,10 @@ impl Render for MainWindow {
             .track_focus(&focus)
             .key_context("Ritornel")
             .on_action(window.listener_for(&self.shell, |s, _: &Back, w, cx| s.back(w, cx)))
-            // Disabled while Lean back is open or closing.
+            // Disabled while Lean back or Blind ABX is open or closing.
             .on_action(
                 window.listener_for(&self.shell, |s, _: &ToggleUpNext, _, cx| {
-                    if s.lean.is_none() {
+                    if s.lean.is_none() && s.abx.is_none() {
                         s.toggle_card(None, cx);
                     }
                 }),
@@ -357,11 +359,15 @@ impl Render for MainWindow {
             .on_action(window.listener_for(&self.shell, |s, _: &Find, w, cx| {
                 s.places.update(cx, |p, cx| p.close_picker(cx));
                 s.clear_lean(w, cx);
+                s.clear_abx(w, cx);
                 s.search.update(cx, |search, cx| search.find(w, cx));
             }))
             .on_action(
                 window.listener_for(&self.shell, |s, _: &LeanBack, w, cx| s.toggle_lean(w, cx)),
             )
+            .on_action(window.listener_for(&self.shell, |s, _: &BlindAbx, w, cx| {
+                s.toggle_abx_current(w, cx);
+            }))
             .relative()
             .size_full()
             .capture_any_mouse_down(
@@ -459,6 +465,7 @@ impl Shell {
             card: None,
             move_frames: Vec::new(),
             lean: None,
+            abx: None,
             width: 0.,
             left_devices: None,
             focus,
@@ -480,10 +487,13 @@ impl Shell {
     }
 
     pub(crate) fn bar_covered(&self) -> bool {
-        self.lean.is_some() || self.carry.is_some()
+        self.lean.is_some() || self.abx.is_some() || self.carry.is_some()
     }
 
     fn root_focus(&self, cx: &gpui::App) -> FocusHandle {
+        if let Some((abx, _)) = &self.abx {
+            return abx.read(cx).focus.clone();
+        }
         self.lean
             .as_ref()
             .map_or_else(|| self.focus.clone(), |(l, _)| l.read(cx).focus.clone())
@@ -500,9 +510,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scope = self.lean.as_ref().map(|(l, _)| l.read(cx).focus.clone());
+        let scope = self
+            .abx
+            .as_ref()
+            .map(|(a, _)| a.read(cx).focus.clone())
+            .or_else(|| self.lean.as_ref().map(|(l, _)| l.read(cx).focus.clone()));
         if ritornel_ui::handle_tab_navigation(event, scope.as_ref(), window, cx) {
             cx.stop_propagation();
+            return;
+        }
+        if let Some((abx, _)) = &self.abx {
+            if abx.update(cx, |abx, cx| abx.key(&event.keystroke, cx)) {
+                cx.stop_propagation();
+            }
             return;
         }
         // Typing in Search or a Devices field belongs to the field; an
@@ -613,6 +633,7 @@ impl Shell {
 
     /// Opens Lean back while something is playing, or closes it.
     pub(crate) fn toggle_lean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_abx(window, cx);
         self.places.update(cx, |p, cx| p.close_picker(cx));
         if let Some((lean, _)) = &self.lean {
             if !lean.read(cx).leaving() {
@@ -693,6 +714,92 @@ impl Shell {
             return false;
         };
         lean.update(cx, |lean, cx| lean.close(cx));
+        true
+    }
+
+    /// Toggles Blind ABX for the currently playing track (menu action `⇧⌘X`).
+    pub(crate) fn toggle_abx_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.abx.is_some() {
+            self.close_abx(cx);
+            return;
+        }
+        let track_id = self
+            .player
+            .read(cx)
+            .state
+            .as_ref()
+            .and_then(|s| s.track.as_ref())
+            .map(|t| t.track_id);
+        if let Some(track_id) = track_id {
+            self.open_abx(track_id, window, cx);
+        }
+    }
+
+    /// Opens the Blind ABX listening test studio for `track_id`.
+    pub(crate) fn open_abx(
+        &mut self,
+        track_id: ritornel_contract::TrackId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.net(cx).is_some_and(|net| net.abx) {
+            return;
+        }
+        self.places.update(cx, |p, cx| p.close_picker(cx));
+        self.clear_lean(window, cx);
+        self.clear_abx(window, cx);
+        self.search.update(cx, |s, cx| s.close(window, cx));
+
+        let abx = cx.new(|cx| crate::abx::AbxStudio::new(self.link.clone(), track_id, cx));
+        let abx_focus = abx.read(cx).focus.clone();
+        window.focus(&abx_focus, cx);
+        ritornel_ui::set_modal(Some(abx_focus.clone()), window, cx);
+        cx.defer(crate::drawn::dismiss);
+        let focus_guard = cx.on_focus_out(&abx_focus, window, |s, _, w, cx| s.confine_abx(w, cx));
+        let active_guard = cx.observe_window_activation(window, |s, w, cx| s.confine_abx(w, cx));
+        let win = window.window_handle();
+        let modal_target = abx_focus.clone();
+        let key_guard = cx.intercept_keystrokes(move |_, window, cx| {
+            if window.window_handle() == win && !modal_target.contains_focused(window, cx) {
+                window.focus(&modal_target, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        });
+        let heard =
+            cx.subscribe_in(
+                &abx,
+                window,
+                |shell: &mut Self, _, event, window, cx| match event {
+                    crate::abx::AbxEvent::Gone => shell.clear_abx(window, cx),
+                },
+            );
+        self.abx = Some((abx, [heard, focus_guard, active_guard, key_guard]));
+        cx.notify();
+    }
+
+    fn confine_abx(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((abx, _)) = &self.abx {
+            let target = abx.read(cx).focus.clone();
+            if !target.contains_focused(window, cx) {
+                window.focus(&target, cx);
+            }
+        }
+    }
+
+    fn clear_abx(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.abx.take().is_none() {
+            return;
+        }
+        ritornel_ui::set_modal(None, window, cx);
+        cx.notify();
+    }
+
+    fn close_abx(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((abx, _)) = &self.abx else {
+            return false;
+        };
+        abx.update(cx, |abx, cx| abx.close(cx));
         true
     }
 
@@ -1478,8 +1585,8 @@ impl Shell {
     /// cover travels home: to its tile on the wall, or its record on the
     /// page before.
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Out of Lean back, while it is open.
-        if self.close_lean(cx) {
+        // Out of Blind ABX or Lean back, while open.
+        if self.close_abx(cx) || self.close_lean(cx) {
             return;
         }
         if !self.pages.can_go_back() {
@@ -2325,7 +2432,11 @@ impl Render for Shell {
         if flying_card {
             window.request_animation_frame();
         }
-        let toast_priority = if self.lean.is_some() { 3 } else { 0 };
+        let toast_priority = if self.lean.is_some() || self.abx.is_some() {
+            3
+        } else {
+            0
+        };
         let toast = self
             .notices
             .read(cx)
@@ -2383,6 +2494,7 @@ impl Render for Shell {
             .children(flying)
             .children(card)
             .children(self.lean.as_ref().map(|(lean, _)| lean.clone()))
+            .children(self.abx.as_ref().map(|(abx, _)| abx.clone()))
             .children(toast.map(|t| gpui::deferred(t).with_priority(toast_priority)))
             .children(crate::drawn::layer(window, cx))
     }

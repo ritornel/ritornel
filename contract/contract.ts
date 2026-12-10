@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 18;
+export const CONTRACT_VERSION = 19;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 18;
@@ -214,6 +214,9 @@ export const METHODS = {
   "devices.sync": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 18 },
   "devices.eject": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 18 },
   "devices.forget": { kind: "command", needs: ["library:write"], linkOnly: false, linkAccess: "satellite_to_hub", playerRouted: false, requiresHub: false, requiresCapability: "devices", onSatellite: "forward", since: 18 },
+  "abx.get": { kind: "query", needs: ["playback:control"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 19 },
+  "abx.prepare": { kind: "session", needs: ["playback:control"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 19 },
+  "abx.control": { kind: "session", needs: ["playback:control"], linkOnly: false, linkAccess: "none", playerRouted: false, requiresHub: false, requiresCapability: "playback", onSatellite: "local", since: 19 },
 } as const;
 
 /** Every topic a client can subscribe to. */
@@ -337,6 +340,9 @@ export type MethodMap = {
   "devices.sync": { params: DeviceSyncParams; result: DeviceStarted };
   "devices.eject": { params: DeviceCommandParams; result: Receipt };
   "devices.forget": { params: DeviceCommandParams; result: Receipt };
+  "abx.get": { params: NoParams; result: AbxState };
+  "abx.prepare": { params: AbxPrepareParams; result: AbxState };
+  "abx.control": { params: AbxControlParams; result: AbxState };
 };
 
 /** The name of a method. */
@@ -392,6 +398,128 @@ type UnknownEvent = Record<"topic", string & {}> & Record<string, unknown>;
 
 /** A frame a server sends a client. */
 export type ServerFrame = ResponseFrame | EventFrame;
+
+/**
+ * Interactive actions accepted by `abx.control`.
+ */
+export type AbxAction = "play" | "pause" | "toggle_play" | "switch" | "seek" | "set_loop" | "set_switch_mode" | "set_volume" | "vote" | "set_preference" | "reveal" | "reset_trials" | "close";
+
+/**
+ * Whether the identities of A and B are shown during the test.
+ */
+export type AbxBlindMode = "classic" | "double_blind";
+
+/**
+ * Listener vote selecting A or B.
+ */
+export type AbxChoice = "a" | "b";
+
+/**
+ * Parameters for `abx.control`.
+ */
+export type AbxControlParams = { action: AbxAction, slot?: AbxSlot, positionMs?: number, loopFromPositionMs?: number, loopToPositionMs?: number, switchMode?: AbxSwitchMode, volume?: number, choice?: AbxChoice, blindMode?: AbxBlindMode, trialCount?: number, revealEachTrial?: boolean,
+};
+
+/**
+ * Acoustic alignment, level-matching, and encode verification metrics.
+ */
+export type AbxDspStats = { outputSampleRateHz: number, outputChannels: number, alignmentLagSamples: number, alignmentCorrelation: number, loudnessDeltaDb: number, headroomScaleDb: number, lossySizeBytes: number, lossyBitrateKbps: number, encoderLabel: string,
+};
+
+/**
+ * Lifecycle state of the server's active ABX session.
+ */
+export type AbxPhase = "idle" | "preparing" | "ready" | "failed";
+
+/**
+ * Parameters for `abx.prepare`.
+ */
+export type AbxPrepareParams = { trackId: `track_${string}`, profile?: string, blindMode?: AbxBlindMode, trialCount?: number, revealEachTrial?: boolean,
+};
+
+/**
+ * One lossy preset on the ABX bitrate ladder.
+ */
+export type AbxProfileInfo = {
+  /**
+   * Stable preset key (e.g. `opus-128`, `mp3-v0`).
+   */
+  profile: string,
+  /**
+   * Short display label (e.g. `Opus 128`, `MP3 V0`).
+   */
+  label: string,
+  /**
+   * Target codec (`opus` or `mp3`).
+   */
+  codec: string,
+  /**
+   * Short quality description (e.g. `128 kbps VBR`).
+   */
+  detail: string,
+  /**
+   * Nominal bitrate in kbps for ordering the ladder.
+   */
+  bitrateKbps: number,
+  /**
+   * Whether the required external encoder was detected on this server.
+   */
+  available: boolean,
+};
+
+/**
+ * Unblinded results published once all trials complete or the listener reveals.
+ */
+export type AbxReveal = {
+  /**
+   * Whether sample A was the lossless master (`false` means B was lossless).
+   */
+  aIsLossless: boolean, correctCount: number, totalCount: number,
+  /**
+   * Exact one-tailed binomial probability `P(X >= correct_count | p = 0.5)`.
+   */
+  pValue: number,
+};
+
+/**
+ * Which audio slot is actively auditioned.
+ */
+export type AbxSlot = "a" | "b" | "x";
+
+/**
+ * Full snapshot of the server's active ABX session.
+ */
+export type AbxState = { phase: AbxPhase, error?: string, track?: AbxTrackInfo, profile?: string,
+  /**
+   * Profile currently encoding in the background while playback stays live.
+   */
+  pendingProfile?: string,
+  /**
+   * Profiles currently hot-cached in RAM for instant switching on this track.
+   */
+  cachedProfiles: Array<string>, availableProfiles: Array<AbxProfileInfo>, dsp?: AbxDspStats,
+  /**
+   * 200 normalized amplitude peak bars (`0..=100`) for the waveform scrubber.
+   */
+  waveform: Array<number>, playing: boolean, positionMs: number, durationMs: number, activeSlot: AbxSlot, switchMode: AbxSwitchMode, loopFromPositionMs?: number, loopToPositionMs?: number, volume: number, blindMode: AbxBlindMode, trialCount: number, revealEachTrial: boolean, trials: Array<AbxTrialRecord>, preference?: AbxChoice, reveal?: AbxReveal,
+};
+
+/**
+ * Transition curve applied on every A/B/X switch.
+ */
+export type AbxSwitchMode = "seamless" | "gap";
+
+/**
+ * Track identity and master audio format for the active ABX session.
+ */
+export type AbxTrackInfo = { trackId: `track_${string}`, title: string, artist: string, album?: string, imageId?: `image_${string}`, masterCodec: string, masterSampleRateHz: number, masterBits?: number, masterBitrateKbps?: number, masterSizeBytes: number,
+};
+
+/**
+ * One completed ABX trial. `xWas` and `correct` stay omitted while blind.
+ */
+export type AbxTrialRecord = { trial: number, choice: AbxChoice, xWas?: AbxChoice, correct?: boolean,
+};
 
 /**
  * The result of a call that answers with nothing but that it was done: an

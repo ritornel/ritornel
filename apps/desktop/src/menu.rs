@@ -366,6 +366,20 @@ fn go_to_artist(credit: Option<&Credit>) -> Option<Entry> {
     })
 }
 
+fn blind_abx(track_id: Id, cx: &App) -> Option<Entry> {
+    let supported = shell(cx)
+        .and_then(|s| s.read(cx).net(cx))
+        .is_some_and(|net| net.abx);
+    if !supported {
+        return None;
+    }
+    item("Blind ABX Test…", move |window, cx| {
+        if let Some(shell) = shell(cx) {
+            shell.update(cx, |shell, cx| shell.open_abx(track_id.into(), window, cx));
+        }
+    })
+}
+
 /// A song of a list, as its row has it.
 pub(crate) struct Song {
     pub appearance: Id,
@@ -380,7 +394,7 @@ pub(crate) struct Song {
 /// A song of a list: what its row's double-click and + do, and the way to
 /// its album and artist. A double-click already plays a song, so queueing
 /// it leads.
-pub(crate) fn song_menu(song: Song, play: Run) -> Vec<Option<Entry>> {
+pub(crate) fn song_menu(song: Song, play: Run, cx: &App) -> Vec<Option<Entry>> {
     let add = |place: QueuePlace| {
         let (id, title, context) = (song.appearance, song.title.clone(), song.context);
         move |_: &mut Window, cx: &mut App| {
@@ -434,6 +448,8 @@ pub(crate) fn song_menu(song: Song, play: Run) -> Vec<Option<Entry>> {
         (!on_artist)
             .then(|| go_to_artist(song.credit.as_ref()))
             .flatten(),
+        SEPARATOR,
+        blind_abx(song.appearance, cx),
     ]
 }
 
@@ -545,6 +561,8 @@ pub(crate) fn entry_menu(
         SEPARATOR,
     ];
     entries.extend(track_places(track));
+    entries.push(SEPARATOR);
+    entries.push(blind_abx(track.track_id.into(), cx));
     entries
 }
 
@@ -580,6 +598,8 @@ pub(crate) fn now_menu(track: &TrackSummary, cx: &App) -> Vec<Option<Entry>> {
             items,
         }));
     }
+    entries.push(SEPARATOR);
+    entries.push(blind_abx(track.track_id.into(), cx));
     entries
 }
 

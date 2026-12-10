@@ -30,7 +30,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use cli::{FlacEncoder, LameEncoder, OpusEncoder};
+pub use cli::{FlacEncoder, LameEncoder, OpusEncoder, encode_f32_pcm};
 pub use profile::{Dsp, Mp3, Profile, ReplayGain, Target, Vbr};
 pub use ritornel_audio::decode::OutputSpec as PcmSpec;
 pub use ritornel_audio::gain::{GainTag, GainTags};

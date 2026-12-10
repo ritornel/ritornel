@@ -233,6 +233,7 @@ impl Tracks {
             Box::new(move |_, cx| {
                 let _ = list.update(cx, |list, cx| list.play_from(index, cx));
             }),
+            cx,
         );
         let key = format!("song:{}", song.track_id);
         crate::menu::popup(key, entries, at, window, cx);

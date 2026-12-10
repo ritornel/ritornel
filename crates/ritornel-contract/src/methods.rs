@@ -1002,6 +1002,21 @@ methods! {
     /// reason `busy` while a run is open.
     DevicesForget: "devices.forget", Command, needs: [LibraryWrite],
     DeviceCommandParams => Receipt, on_satellite: Forward, capability: Devices;
+
+    /// `abx.get`: current state of the server's ephemeral A/B & blind ABX
+    /// listening test session, including available lossy encoder presets.
+    AbxGet: "abx.get", Query, needs: [PlaybackControl],
+    NoParams => AbxState, on_satellite: Local, since: 19, capability: Playback;
+
+    /// `abx.prepare`: encodes, sample-aligns, and level-matches a lossless
+    /// track against a lossy preset for an isolated ABX listening session.
+    AbxPrepare: "abx.prepare", Session, needs: [PlaybackControl],
+    AbxPrepareParams => AbxState, on_satellite: Local, since: 19, capability: Playback;
+
+    /// `abx.control`: controls playback, A/B/X switching, loop bounds, blind
+    /// trial voting, reveal, and closing of the active ABX session.
+    AbxControl: "abx.control", Session, needs: [PlaybackControl],
+    AbxControlParams => AbxState, on_satellite: Local, since: 19, capability: Playback;
 }
 
 /// The row of the table for the method named `name`, if there is one.
@@ -1136,6 +1151,9 @@ mod tests {
                 "devices.sync",
                 "devices.eject",
                 "devices.forget",
+                "abx.get",
+                "abx.prepare",
+                "abx.control",
             ]
         );
         assert_eq!(method("server.status").unwrap().result, "ServerStatus");

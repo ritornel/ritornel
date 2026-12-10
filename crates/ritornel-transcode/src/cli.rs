@@ -46,7 +46,7 @@ impl Encoder for LameEncoder {
         profile.dsp.max_rate_hz = Some(rate);
         let args = lame_args(pcm.spec(profile.dsp)?, mode)?;
         encode(
-            Command::new("lame").args(args),
+            crate::platform::encoder_command("lame").args(args),
             from_stdin,
             Feed {
                 pcm,
@@ -123,7 +123,7 @@ impl Encoder for OpusEncoder {
         let serial = u32::from_le_bytes([a, b, c, d]) & 0x7fff_ffff;
         let args = opus_args(pcm.spec(profile.dsp)?, profile, serial)?;
         encode(
-            Command::new("opusenc").args(args),
+            crate::platform::encoder_command("opusenc").args(args),
             from_stdin,
             Feed {
                 pcm,
@@ -167,7 +167,7 @@ impl Encoder for FlacEncoder {
         };
         let args = flac_args(pcm.spec(profile.dsp)?, width)?;
         encode(
-            Command::new("flac").args(args),
+            crate::platform::encoder_command("flac").args(args),
             |command, stage| {
                 command.arg("--output-name").arg(stage).arg("-");
             },
@@ -285,7 +285,7 @@ fn version(family: &'static str, banner: &str) -> io::Result<EncoderId> {
 
 fn probe(family: &'static str) -> io::Result<Option<EncoderId>> {
     let (banner, writer) = io::pipe()?;
-    let mut cmd = Command::new(family);
+    let mut cmd = crate::platform::encoder_command(family);
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
@@ -428,6 +428,106 @@ pub(crate) fn encode(
     {
         return sent;
     }
+    if let Ok(status) = status
+        && !status.success()
+    {
+        stderr.rewind()?;
+        return Err(io::Error::other(format!(
+            "encoder exited with {status}: {}",
+            diagnostic(&mut stderr)?
+        )));
+    }
+    sent?;
+    status?;
+    if std::fs::metadata(stage.path())?.len() == 0 {
+        return Err(io::Error::other("encoder produced no audio"));
+    }
+    publish(stage, output, cancel)
+}
+
+/// Encodes an already-decoded interleaved `f32` PCM buffer directly through
+/// `opusenc` or `lame` without re-decoding the source file from disk.
+///
+/// Runs at normal scheduling priority when `foreground` is true (interactive
+/// ABX switching) or lowered priority when false (background pre-warming).
+pub fn encode_f32_pcm(
+    samples: &[f32],
+    spec: PcmSpec,
+    profile: Profile,
+    key: blake3::Hash,
+    output: &Path,
+    cancel: &AtomicBool,
+    foreground: bool,
+) -> io::Result<()> {
+    check_cancel(cancel)?;
+    profile.validate()?;
+    let (program, args) = match profile.target {
+        Target::Opus { .. } => {
+            let [a, b, c, d, ..] = *key.as_bytes();
+            let serial = u32::from_le_bytes([a, b, c, d]) & 0x7fff_ffff;
+            ("opusenc", opus_args(spec, profile, serial)?)
+        }
+        Target::Mp3 { mode } => ("lame", lame_args(spec, mode)?),
+        Target::Flac {} => return Err(io::Error::other("encode_f32_pcm expects Opus or MP3")),
+    };
+
+    let stage = staged(output)?;
+    let mut stderr = tempfile::tempfile_in(super::output_dir(output))?;
+    let mut cmd = crate::platform::encoder_command(program);
+    cmd.args(args);
+    from_stdin(&mut cmd, &std::path::absolute(stage.path())?);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(stderr.try_clone()?);
+    let child = if foreground {
+        crate::platform::spawn_hidden(&mut cmd)
+    } else {
+        crate::platform::spawn_in_background(&mut cmd)
+    };
+    cmd.stderr(Stdio::null());
+    let mut child = child?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing encoder stdin"))?;
+
+    let failed = AtomicBool::new(false);
+    let (sent, status) = std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            wait(&mut child, || {
+                check_cancel(cancel)?;
+                check_cancel(&failed)
+            })
+        });
+        let mut quant = Quantiser::wide();
+        let mut bytes = Vec::new();
+        let mut write_res: io::Result<()> = Ok(());
+        for chunk in samples.chunks(16_384) {
+            if let Err(err) = check_cancel(cancel) {
+                write_res = Err(err);
+                break;
+            }
+            quant.pack(chunk, &mut bytes);
+            if let Err(err) = input.write_all(&bytes) {
+                write_res = Err(err);
+                break;
+            }
+        }
+        drop(input);
+        if write_res
+            .as_ref()
+            .is_err_and(|e| e.kind() != io::ErrorKind::BrokenPipe)
+        {
+            failed.store(true, std::sync::atomic::Ordering::Release);
+        }
+        (
+            write_res,
+            waiter
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("encoder waiter panicked"))),
+        )
+    });
+    check_cancel(cancel)?;
     if let Ok(status) = status
         && !status.success()
     {

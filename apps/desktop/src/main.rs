@@ -6,6 +6,7 @@
 // prints them only where its output is redirected.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod abx;
 mod accent;
 mod album;
 mod artist;

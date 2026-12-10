@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 18
+public let CONTRACT_VERSION = 19
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -268,6 +268,9 @@ public let EVENT_METHOD = "event"
 public let PERMISSIONS: [String] = ["library:read", "library:write", "playback:control", "status:read", "folders:manage", "server:manage", "services:connect", "access:manage"]
 
 public enum MethodName: String, CaseIterable, Sendable {
+    case abxControl = "abx.control"
+    case abxGet = "abx.get"
+    case abxPrepare = "abx.prepare"
     case albumsGet = "albums.get"
     case albumsList = "albums.list"
     case albumsLocate = "albums.locate"
@@ -435,6 +438,9 @@ public let CAPABILITY_INFO: [Capability: CapabilityInfo] = [
 ]
 
 public let METHODS: [MethodName: MethodInfo] = [
+    .abxControl: .init(kind: .session, needs: ["playback:control"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 19),
+    .abxGet: .init(kind: .query, needs: ["playback:control"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 19),
+    .abxPrepare: .init(kind: .session, needs: ["playback:control"], linkOnly: false, linkAccess: .`none`, playerRouted: false, requiresHub: false, requiresCapability: .playback, onSatellite: .local, since: 19),
     .albumsGet: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .albumsList: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
     .albumsLocate: .init(kind: .query, needs: ["library:read"], linkOnly: false, linkAccess: .satelliteToHub, playerRouted: false, requiresHub: false, requiresCapability: nil, onSatellite: .forward, since: 18),
@@ -598,6 +604,85 @@ public enum IDKinds {
 public typealias SharedPlaybackEvent = PlaybackEvent
 
 public typealias SharedPlaybackState = PlaybackState
+
+public enum AbxAction: String, Codable, Hashable, Sendable {
+    case play = "play"
+    case pause = "pause"
+    case togglePlay = "toggle_play"
+    case `switch` = "switch"
+    case seek = "seek"
+    case setLoop = "set_loop"
+    case setSwitchMode = "set_switch_mode"
+    case setVolume = "set_volume"
+    case vote = "vote"
+    case setPreference = "set_preference"
+    case reveal = "reveal"
+    case resetTrials = "reset_trials"
+    case close = "close"
+}
+
+public enum AbxBlindMode: String, Codable, Hashable, Sendable {
+    case classic = "classic"
+    case doubleBlind = "double_blind"
+}
+
+public enum AbxChoice: String, Codable, Hashable, Sendable {
+    case a = "a"
+    case b = "b"
+}
+
+public struct AbxControlParams: Codable, Hashable, Sendable {
+    public var action: AbxAction
+    public var blindMode: AbxBlindMode?
+    public var choice: AbxChoice?
+    public var loopFromPositionMs: Int64?
+    public var loopToPositionMs: Int64?
+    public var positionMs: Int64?
+    public var revealEachTrial: Bool?
+    public var slot: AbxSlot?
+    public var switchMode: AbxSwitchMode?
+    public var trialCount: Int64?
+    public var volume: Double?
+    public init(action: AbxAction, blindMode: AbxBlindMode? = nil, choice: AbxChoice? = nil, loopFromPositionMs: Int64? = nil, loopToPositionMs: Int64? = nil, positionMs: Int64? = nil, revealEachTrial: Bool? = nil, slot: AbxSlot? = nil, switchMode: AbxSwitchMode? = nil, trialCount: Int64? = nil, volume: Double? = nil) {
+        self.action = action
+        self.blindMode = blindMode
+        self.choice = choice
+        self.loopFromPositionMs = loopFromPositionMs
+        self.loopToPositionMs = loopToPositionMs
+        self.positionMs = positionMs
+        self.revealEachTrial = revealEachTrial
+        self.slot = slot
+        self.switchMode = switchMode
+        self.trialCount = trialCount
+        self.volume = volume
+    }
+}
+
+public struct AbxPrepareParams: Codable, Hashable, Sendable {
+    public var blindMode: AbxBlindMode?
+    public var profile: String?
+    public var revealEachTrial: Bool?
+    public var trackId: RitornelID<IDKinds.track>
+    public var trialCount: Int64?
+    public init(blindMode: AbxBlindMode? = nil, profile: String? = nil, revealEachTrial: Bool? = nil, trackId: RitornelID<IDKinds.track>, trialCount: Int64? = nil) {
+        self.blindMode = blindMode
+        self.profile = profile
+        self.revealEachTrial = revealEachTrial
+        self.trackId = trackId
+        self.trialCount = trialCount
+    }
+}
+
+public enum AbxSlot: String, Codable, Hashable, Sendable {
+    case a = "a"
+    case b = "b"
+    case x = "x"
+}
+
+public enum AbxSwitchMode: String, Codable, Hashable, Sendable {
+    case seamless = "seamless"
+    case gap = "gap"
+}
 
 public struct AddDeviceFolderParams: Codable, Hashable, Sendable {
     public var commandId: RitornelID<IDKinds.command>
@@ -3430,6 +3515,155 @@ public enum ToServer {
         }
     }
 
+}
+
+public struct AbxDspStats: Codable, Hashable, Sendable {
+    public var alignmentCorrelation: Double
+    public var alignmentLagSamples: Int64
+    public var encoderLabel: String
+    public var headroomScaleDb: Double
+    public var lossyBitrateKbps: Int64
+    public var lossySizeBytes: Int64
+    public var loudnessDeltaDb: Double
+    public var outputChannels: Int64
+    public var outputSampleRateHz: Int64
+    public init(alignmentCorrelation: Double, alignmentLagSamples: Int64, encoderLabel: String, headroomScaleDb: Double, lossyBitrateKbps: Int64, lossySizeBytes: Int64, loudnessDeltaDb: Double, outputChannels: Int64, outputSampleRateHz: Int64) {
+        self.alignmentCorrelation = alignmentCorrelation
+        self.alignmentLagSamples = alignmentLagSamples
+        self.encoderLabel = encoderLabel
+        self.headroomScaleDb = headroomScaleDb
+        self.lossyBitrateKbps = lossyBitrateKbps
+        self.lossySizeBytes = lossySizeBytes
+        self.loudnessDeltaDb = loudnessDeltaDb
+        self.outputChannels = outputChannels
+        self.outputSampleRateHz = outputSampleRateHz
+    }
+}
+
+public enum AbxPhase: String, Codable, Hashable, Sendable {
+    case idle = "idle"
+    case preparing = "preparing"
+    case ready = "ready"
+    case failed = "failed"
+}
+
+public struct AbxProfileInfo: Codable, Hashable, Sendable {
+    public var available: Bool
+    public var bitrateKbps: Int64
+    public var codec: String
+    public var detail: String
+    public var label: String
+    public var profile: String
+    public init(available: Bool, bitrateKbps: Int64, codec: String, detail: String, label: String, profile: String) {
+        self.available = available
+        self.bitrateKbps = bitrateKbps
+        self.codec = codec
+        self.detail = detail
+        self.label = label
+        self.profile = profile
+    }
+}
+
+public struct AbxReveal: Codable, Hashable, Sendable {
+    public var aIsLossless: Bool
+    public var correctCount: Int64
+    public var pValue: Double
+    public var totalCount: Int64
+    public init(aIsLossless: Bool, correctCount: Int64, pValue: Double, totalCount: Int64) {
+        self.aIsLossless = aIsLossless
+        self.correctCount = correctCount
+        self.pValue = pValue
+        self.totalCount = totalCount
+    }
+}
+
+public struct AbxState: Codable, Hashable, Sendable {
+    public var activeSlot: AbxSlot
+    public var availableProfiles: [AbxProfileInfo]
+    public var blindMode: AbxBlindMode
+    public var cachedProfiles: [String]
+    public var dsp: AbxDspStats?
+    public var durationMs: Int64
+    public var error: String?
+    public var loopFromPositionMs: Int64?
+    public var loopToPositionMs: Int64?
+    public var pendingProfile: String?
+    public var phase: AbxPhase
+    public var playing: Bool
+    public var positionMs: Int64
+    public var preference: AbxChoice?
+    public var profile: String?
+    public var reveal: AbxReveal?
+    public var revealEachTrial: Bool
+    public var switchMode: AbxSwitchMode
+    public var track: AbxTrackInfo?
+    public var trialCount: Int64
+    public var trials: [AbxTrialRecord]
+    public var volume: Double
+    public var waveform: [Int64]
+    public init(activeSlot: AbxSlot, availableProfiles: [AbxProfileInfo], blindMode: AbxBlindMode, cachedProfiles: [String], dsp: AbxDspStats? = nil, durationMs: Int64, error: String? = nil, loopFromPositionMs: Int64? = nil, loopToPositionMs: Int64? = nil, pendingProfile: String? = nil, phase: AbxPhase, playing: Bool, positionMs: Int64, preference: AbxChoice? = nil, profile: String? = nil, reveal: AbxReveal? = nil, revealEachTrial: Bool, switchMode: AbxSwitchMode, track: AbxTrackInfo? = nil, trialCount: Int64, trials: [AbxTrialRecord], volume: Double, waveform: [Int64]) {
+        self.activeSlot = activeSlot
+        self.availableProfiles = availableProfiles
+        self.blindMode = blindMode
+        self.cachedProfiles = cachedProfiles
+        self.dsp = dsp
+        self.durationMs = durationMs
+        self.error = error
+        self.loopFromPositionMs = loopFromPositionMs
+        self.loopToPositionMs = loopToPositionMs
+        self.pendingProfile = pendingProfile
+        self.phase = phase
+        self.playing = playing
+        self.positionMs = positionMs
+        self.preference = preference
+        self.profile = profile
+        self.reveal = reveal
+        self.revealEachTrial = revealEachTrial
+        self.switchMode = switchMode
+        self.track = track
+        self.trialCount = trialCount
+        self.trials = trials
+        self.volume = volume
+        self.waveform = waveform
+    }
+}
+
+public struct AbxTrackInfo: Codable, Hashable, Sendable {
+    public var album: String?
+    public var artist: String
+    public var imageId: RitornelID<IDKinds.image>?
+    public var masterBitrateKbps: Int64?
+    public var masterBits: Int64?
+    public var masterCodec: String
+    public var masterSampleRateHz: Int64
+    public var masterSizeBytes: Int64
+    public var title: String
+    public var trackId: RitornelID<IDKinds.track>
+    public init(album: String? = nil, artist: String, imageId: RitornelID<IDKinds.image>? = nil, masterBitrateKbps: Int64? = nil, masterBits: Int64? = nil, masterCodec: String, masterSampleRateHz: Int64, masterSizeBytes: Int64, title: String, trackId: RitornelID<IDKinds.track>) {
+        self.album = album
+        self.artist = artist
+        self.imageId = imageId
+        self.masterBitrateKbps = masterBitrateKbps
+        self.masterBits = masterBits
+        self.masterCodec = masterCodec
+        self.masterSampleRateHz = masterSampleRateHz
+        self.masterSizeBytes = masterSizeBytes
+        self.title = title
+        self.trackId = trackId
+    }
+}
+
+public struct AbxTrialRecord: Codable, Hashable, Sendable {
+    public var choice: AbxChoice
+    public var correct: Bool?
+    public var trial: Int64
+    public var xWas: AbxChoice?
+    public init(choice: AbxChoice, correct: Bool? = nil, trial: Int64, xWas: AbxChoice? = nil) {
+        self.choice = choice
+        self.correct = correct
+        self.trial = trial
+        self.xWas = xWas
+    }
 }
 
 public struct Acknowledged: Codable, Hashable, Sendable {

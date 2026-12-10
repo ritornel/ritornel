@@ -383,6 +383,8 @@ impl Server {
                 external_start: Some((endpoint, boot_id)),
                 external_players: run.external_players,
                 keep_awake: run.keep_awake,
+                abx_output: run.playback.output,
+                abx_curve: run.playback.volume_curve,
                 #[cfg(feature = "portable-sync")]
                 devices: run.devices,
             },

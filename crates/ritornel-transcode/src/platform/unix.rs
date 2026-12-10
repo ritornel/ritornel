@@ -7,6 +7,31 @@ use rustix::process::{Pid, getpriority_process, setpriority_process};
 /// How nice a program in the background is, at least.
 const BACKGROUND_NICE: i32 = 10;
 
+/// Builds a [`Command`] for an external encoder program, checking standard
+/// Homebrew prefixes on macOS when launched outside a shell `PATH`.
+pub(crate) fn encoder_command(program: &str) -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        if !on_path(program) {
+            for prefix in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                let candidate = std::path::Path::new(prefix).join(program);
+                if candidate.is_file() {
+                    return Command::new(candidate);
+                }
+            }
+        }
+    }
+    Command::new(program)
+}
+
+#[cfg(target_os = "macos")]
+fn on_path(program: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| dir.join(program).is_file())
+}
+
 /// Starts `command` with no console window of its own. Unix has none to hide.
 pub(crate) fn spawn_hidden(command: &mut Command) -> std::io::Result<Child> {
     command.spawn()

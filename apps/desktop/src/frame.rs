@@ -37,7 +37,8 @@ actions!(
         GoToArtist,
         Find,
         LeanBack,
-        ToggleUpNext
+        ToggleUpNext,
+        BlindAbx
     ]
 );
 
@@ -113,6 +114,7 @@ pub(crate) fn menus(cx: &mut App) {
     bindings.extend(key("secondary-f", Find, None, cx));
     bindings.extend(key("shift-secondary-f", LeanBack, None, cx));
     bindings.extend(key("alt-secondary-u", ToggleUpNext, None, cx));
+    bindings.extend(key("shift-secondary-x", BlindAbx, None, cx));
     cx.bind_keys(bindings);
     // A menu bar's app menu has the system's own items; a menu opened from
     // the title bar has only the app's.
@@ -147,6 +149,8 @@ pub(crate) fn menus(cx: &mut App) {
         Menu::new("Controls").items([
             MenuItem::action("Play", Play),
             MenuItem::action("Shuffle", Shuffle),
+            MenuItem::separator(),
+            MenuItem::action("Blind ABX Test…", BlindAbx),
         ]),
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),

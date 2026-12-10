@@ -2,6 +2,417 @@
   "$defs": {
     "fromServer": {
       "$defs": {
+        "AbxBlindMode": {
+          "description": "Whether the identities of A and B are shown during the test.",
+          "oneOf": [
+            {
+              "const": "classic",
+              "description": "A is labeled lossless and B is labeled lossy; X is blind.",
+              "type": "string"
+            },
+            {
+              "const": "double_blind",
+              "description": "Neither A nor B reveals which is lossless until the session is revealed.",
+              "type": "string"
+            }
+          ]
+        },
+        "AbxChoice": {
+          "description": "Listener vote selecting A or B.",
+          "enum": [
+            "a",
+            "b"
+          ],
+          "type": "string"
+        },
+        "AbxDspStats": {
+          "description": "Acoustic alignment, level-matching, and encode verification metrics.",
+          "properties": {
+            "alignmentCorrelation": {
+              "format": "double",
+              "type": "number"
+            },
+            "alignmentLagSamples": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "encoderLabel": {
+              "type": "string"
+            },
+            "headroomScaleDb": {
+              "format": "double",
+              "type": "number"
+            },
+            "lossyBitrateKbps": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "lossySizeBytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "loudnessDeltaDb": {
+              "format": "double",
+              "type": "number"
+            },
+            "outputChannels": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "outputSampleRateHz": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "outputSampleRateHz",
+            "outputChannels",
+            "alignmentLagSamples",
+            "alignmentCorrelation",
+            "loudnessDeltaDb",
+            "headroomScaleDb",
+            "lossySizeBytes",
+            "lossyBitrateKbps",
+            "encoderLabel"
+          ],
+          "type": "object"
+        },
+        "AbxPhase": {
+          "description": "Lifecycle state of the server's active ABX session.",
+          "oneOf": [
+            {
+              "const": "idle",
+              "description": "No ABX session is open.",
+              "type": "string"
+            },
+            {
+              "const": "preparing",
+              "description": "Encoding, decoding, sample-aligning, and level-matching the track.",
+              "type": "string"
+            },
+            {
+              "const": "ready",
+              "description": "Aligned buffers are loaded and ready for instant A/B/X switching.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "Preparation or audio output failed.",
+              "type": "string"
+            }
+          ]
+        },
+        "AbxProfileInfo": {
+          "description": "One lossy preset on the ABX bitrate ladder.",
+          "properties": {
+            "available": {
+              "description": "Whether the required external encoder was detected on this server.",
+              "type": "boolean"
+            },
+            "bitrateKbps": {
+              "description": "Nominal bitrate in kbps for ordering the ladder.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "codec": {
+              "description": "Target codec (`opus` or `mp3`).",
+              "type": "string"
+            },
+            "detail": {
+              "description": "Short quality description (e.g. `128 kbps VBR`).",
+              "type": "string"
+            },
+            "label": {
+              "description": "Short display label (e.g. `Opus 128`, `MP3 V0`).",
+              "type": "string"
+            },
+            "profile": {
+              "description": "Stable preset key (e.g. `opus-128`, `mp3-v0`).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "profile",
+            "label",
+            "codec",
+            "detail",
+            "bitrateKbps",
+            "available"
+          ],
+          "type": "object"
+        },
+        "AbxReveal": {
+          "description": "Unblinded results published once all trials complete or the listener reveals.",
+          "properties": {
+            "aIsLossless": {
+              "description": "Whether sample A was the lossless master (`false` means B was lossless).",
+              "type": "boolean"
+            },
+            "correctCount": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pValue": {
+              "description": "Exact one-tailed binomial probability `P(X >= correct_count | p = 0.5)`.",
+              "format": "double",
+              "type": "number"
+            },
+            "totalCount": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "aIsLossless",
+            "correctCount",
+            "totalCount",
+            "pValue"
+          ],
+          "type": "object"
+        },
+        "AbxSlot": {
+          "description": "Which audio slot is actively auditioned.",
+          "oneOf": [
+            {
+              "const": "a",
+              "description": "Sample A (lossless in classic mode; secret in double-blind mode).",
+              "type": "string"
+            },
+            {
+              "const": "b",
+              "description": "Sample B (lossy in classic mode; secret in double-blind mode).",
+              "type": "string"
+            },
+            {
+              "const": "x",
+              "description": "Mystery sample X, freshly randomized per trial.",
+              "type": "string"
+            }
+          ]
+        },
+        "AbxState": {
+          "description": "Full snapshot of the server's active ABX session.",
+          "properties": {
+            "activeSlot": {
+              "$ref": "#/$defs/fromServer/$defs/AbxSlot"
+            },
+            "availableProfiles": {
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/AbxProfileInfo"
+              },
+              "type": "array"
+            },
+            "blindMode": {
+              "$ref": "#/$defs/fromServer/$defs/AbxBlindMode"
+            },
+            "cachedProfiles": {
+              "default": [],
+              "description": "Profiles currently hot-cached in RAM for instant switching on this track.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "dsp": {
+              "$ref": "#/$defs/fromServer/$defs/AbxDspStats"
+            },
+            "durationMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "error": {
+              "type": "string"
+            },
+            "loopFromPositionMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "loopToPositionMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pendingProfile": {
+              "description": "Profile currently encoding in the background while playback stays live.",
+              "type": "string"
+            },
+            "phase": {
+              "$ref": "#/$defs/fromServer/$defs/AbxPhase"
+            },
+            "playing": {
+              "type": "boolean"
+            },
+            "positionMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "preference": {
+              "$ref": "#/$defs/fromServer/$defs/AbxChoice"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "reveal": {
+              "$ref": "#/$defs/fromServer/$defs/AbxReveal"
+            },
+            "revealEachTrial": {
+              "type": "boolean"
+            },
+            "switchMode": {
+              "$ref": "#/$defs/fromServer/$defs/AbxSwitchMode"
+            },
+            "track": {
+              "$ref": "#/$defs/fromServer/$defs/AbxTrackInfo"
+            },
+            "trialCount": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "trials": {
+              "items": {
+                "$ref": "#/$defs/fromServer/$defs/AbxTrialRecord"
+              },
+              "type": "array"
+            },
+            "volume": {
+              "format": "double",
+              "type": "number"
+            },
+            "waveform": {
+              "description": "200 normalized amplitude peak bars (`0..=100`) for the waveform scrubber.",
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "phase",
+            "cachedProfiles",
+            "availableProfiles",
+            "waveform",
+            "playing",
+            "positionMs",
+            "durationMs",
+            "activeSlot",
+            "switchMode",
+            "volume",
+            "blindMode",
+            "trialCount",
+            "revealEachTrial",
+            "trials"
+          ],
+          "type": "object"
+        },
+        "AbxSwitchMode": {
+          "description": "Transition curve applied on every A/B/X switch.",
+          "oneOf": [
+            {
+              "const": "seamless",
+              "description": "Instantaneous 5 ms cosine crossfade at the aligned sample frame.",
+              "type": "string"
+            },
+            {
+              "const": "gap",
+              "description": "Identical brief fade-out, silence, and fade-in on every switch.",
+              "type": "string"
+            }
+          ]
+        },
+        "AbxTrackInfo": {
+          "description": "Track identity and master audio format for the active ABX session.",
+          "properties": {
+            "album": {
+              "type": "string"
+            },
+            "artist": {
+              "type": "string"
+            },
+            "imageId": {
+              "pattern": "^image_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "image"
+            },
+            "masterBitrateKbps": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "masterBits": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "masterCodec": {
+              "type": "string"
+            },
+            "masterSampleRateHz": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "masterSizeBytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "title": {
+              "type": "string"
+            },
+            "trackId": {
+              "pattern": "^track_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "track"
+            }
+          },
+          "required": [
+            "trackId",
+            "title",
+            "artist",
+            "masterCodec",
+            "masterSampleRateHz",
+            "masterSizeBytes"
+          ],
+          "type": "object"
+        },
+        "AbxTrialRecord": {
+          "description": "One completed ABX trial. `xWas` and `correct` stay omitted while blind.",
+          "properties": {
+            "choice": {
+              "$ref": "#/$defs/fromServer/$defs/AbxChoice"
+            },
+            "correct": {
+              "type": "boolean"
+            },
+            "trial": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "xWas": {
+              "$ref": "#/$defs/fromServer/$defs/AbxChoice"
+            }
+          },
+          "required": [
+            "trial",
+            "choice"
+          ],
+          "type": "object"
+        },
         "Acknowledged": {
           "description": "The result of a call that answers with nothing but that it was done: an empty object, to which a later contract may add fields.",
           "type": "object"
@@ -15688,6 +16099,226 @@
     },
     "toServer": {
       "$defs": {
+        "AbxAction": {
+          "description": "Interactive actions accepted by `abx.control`.",
+          "enum": [
+            "play",
+            "pause",
+            "toggle_play",
+            "switch",
+            "seek",
+            "set_loop",
+            "set_switch_mode",
+            "set_volume",
+            "vote",
+            "set_preference",
+            "reveal",
+            "reset_trials",
+            "close"
+          ],
+          "type": "string"
+        },
+        "AbxBlindMode": {
+          "description": "Whether the identities of A and B are shown during the test.",
+          "oneOf": [
+            {
+              "const": "classic",
+              "description": "A is labeled lossless and B is labeled lossy; X is blind.",
+              "type": "string"
+            },
+            {
+              "const": "double_blind",
+              "description": "Neither A nor B reveals which is lossless until the session is revealed.",
+              "type": "string"
+            }
+          ]
+        },
+        "AbxChoice": {
+          "description": "Listener vote selecting A or B.",
+          "enum": [
+            "a",
+            "b"
+          ],
+          "type": "string"
+        },
+        "AbxControlParams": {
+          "additionalProperties": false,
+          "description": "Parameters for `abx.control`.",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/toServer/$defs/AbxAction"
+            },
+            "blindMode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/AbxBlindMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "choice": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/AbxChoice"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "loopFromPositionMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "loopToPositionMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "positionMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "revealEachTrial": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "slot": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/AbxSlot"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "switchMode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/AbxSwitchMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "trialCount": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "volume": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        "AbxPrepareParams": {
+          "additionalProperties": false,
+          "description": "Parameters for `abx.prepare`.",
+          "properties": {
+            "blindMode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/toServer/$defs/AbxBlindMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "profile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "revealEachTrial": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "trackId": {
+              "pattern": "^track_[0-9a-f]{32}$",
+              "type": "string",
+              "x-ritornel-id-prefix": "track"
+            },
+            "trialCount": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "trackId"
+          ],
+          "type": "object"
+        },
+        "AbxSlot": {
+          "description": "Which audio slot is actively auditioned.",
+          "oneOf": [
+            {
+              "const": "a",
+              "description": "Sample A (lossless in classic mode; secret in double-blind mode).",
+              "type": "string"
+            },
+            {
+              "const": "b",
+              "description": "Sample B (lossy in classic mode; secret in double-blind mode).",
+              "type": "string"
+            },
+            {
+              "const": "x",
+              "description": "Mystery sample X, freshly randomized per trial.",
+              "type": "string"
+            }
+          ]
+        },
+        "AbxSwitchMode": {
+          "description": "Transition curve applied on every A/B/X switch.",
+          "oneOf": [
+            {
+              "const": "seamless",
+              "description": "Instantaneous 5 ms cosine crossfade at the aligned sample frame.",
+              "type": "string"
+            },
+            {
+              "const": "gap",
+              "description": "Identical brief fade-out, silence, and fade-in on every switch.",
+              "type": "string"
+            }
+          ]
+        },
         "AddDeviceFolderParams": {
           "additionalProperties": false,
           "description": "The params of `devices.addFolder`. The folder is on the server called.",
@@ -22057,7 +22688,7 @@
       "since": 18
     }
   },
-  "contractVersion": 18,
+  "contractVersion": 19,
   "description": "The Ritornel contract as JSON Schema: every call, event, error and route a client uses to talk to a server. Generated from the Rust types and the method table in crates/ritornel-contract. Do not edit it: change those, then run `mise run contract`. Fields are camelCase and enum values are snake_case. Instants are Unix milliseconds and durations are milliseconds. Every integer fits in 53 bits, whatever its format says.",
   "error": {
     "$ref": "#/$defs/fromServer/$defs/RpcError"
@@ -22081,6 +22712,63 @@
   "maxClientText": 100,
   "mediaTokenParam": "token",
   "methods": {
+    "abx.control": {
+      "kind": "session",
+      "linkAccess": "none",
+      "linkOnly": false,
+      "needs": [
+        "playback:control"
+      ],
+      "onSatellite": "local",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/AbxControlParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "playback",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/AbxState"
+      },
+      "since": 19
+    },
+    "abx.get": {
+      "kind": "query",
+      "linkAccess": "none",
+      "linkOnly": false,
+      "needs": [
+        "playback:control"
+      ],
+      "onSatellite": "local",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/NoParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "playback",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/AbxState"
+      },
+      "since": 19
+    },
+    "abx.prepare": {
+      "kind": "session",
+      "linkAccess": "none",
+      "linkOnly": false,
+      "needs": [
+        "playback:control"
+      ],
+      "onSatellite": "local",
+      "params": {
+        "$ref": "#/$defs/toServer/$defs/AbxPrepareParams"
+      },
+      "playerRouted": false,
+      "requiresCapability": "playback",
+      "requiresHub": false,
+      "result": {
+        "$ref": "#/$defs/fromServer/$defs/AbxState"
+      },
+      "since": 19
+    },
     "albums.get": {
       "kind": "query",
       "linkAccess": "satellite_to_hub",

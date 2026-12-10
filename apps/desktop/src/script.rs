@@ -326,6 +326,13 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                         }
                     });
                 }
+                "abx" => {
+                    let _ = window.update(cx, |root, window, cx| {
+                        if let Some(shell) = shell_of(root, cx) {
+                            shell.update(cx, |shell, cx| shell.toggle_abx_current(window, cx));
+                        }
+                    });
+                }
                 "back" => {
                     let _ = window.update(cx, |root, window, cx| {
                         if let Some(shell) = shell_of(root, cx) {

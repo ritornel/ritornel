@@ -88,6 +88,8 @@ pub(crate) struct Net {
     pub changes_library: bool,
     /// Whether this session may choose folders of the server's.
     pub manages_folders: bool,
+    /// Whether this server supports the blind ABX listening test (`abx.*`).
+    pub abx: bool,
 }
 
 /// Whether a session described so may do what `permission` allows, on this
@@ -141,6 +143,11 @@ impl Net {
         let changes_library = allowed(&descriptor, Permission::LibraryWrite);
         // A folder is this server's own: the link has nothing to do with it.
         let manages_folders = descriptor.permissions.contains(&Permission::FoldersManage);
+        let abx = descriptor.server.has(capability::PLAYBACK)
+            && descriptor.server.contract_version >= 19
+            && descriptor
+                .permissions
+                .contains(&Permission::PlaybackControl);
         client.subscribe(&topics).await?;
         let token = client
             .call::<MediaTokenCall>(&NoParams {})
@@ -171,6 +178,7 @@ impl Net {
                 reads_library,
                 changes_library,
                 manages_folders,
+                abx,
             },
             events,
         ))
@@ -194,6 +202,7 @@ impl Net {
             reads_library: self.reads_library,
             changes_library: self.changes_library,
             manages_folders: self.manages_folders,
+            abx: self.abx,
         }
     }
 
@@ -220,6 +229,7 @@ impl Net {
             reads_library: true,
             changes_library: true,
             manages_folders: true,
+            abx: true,
         }
     }
 
@@ -253,6 +263,7 @@ impl Net {
             reads_library: true,
             changes_library: true,
             manages_folders: true,
+            abx: false,
         }
     }
 

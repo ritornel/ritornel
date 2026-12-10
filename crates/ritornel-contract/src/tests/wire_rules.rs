@@ -1194,7 +1194,13 @@ fn every_enums_class_is_what_its_rust_reader_does() {
         TranscodeRunParams,
         Vbr,
         WatchState,
-        WatchedKind
+        WatchedKind,
+        AbxAction,
+        AbxBlindMode,
+        AbxChoice,
+        AbxPhase,
+        AbxSlot,
+        AbxSwitchMode
     ];
     // An open enum params take is closed in `toServer`: a server refuses a
     // word it does not know there, as `open_params.rs` proves of each.

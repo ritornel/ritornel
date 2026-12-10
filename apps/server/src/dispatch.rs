@@ -42,6 +42,7 @@ use crate::session::{Caller, Session, SessionGrant};
 use crate::transport::{self, Wire};
 use crate::{Bounds, Error};
 
+mod abx;
 mod backup;
 mod calls;
 #[cfg(feature = "invent")]
@@ -248,6 +249,8 @@ pub(crate) struct CoreServices {
     pub(crate) external_start: Option<(std::net::SocketAddr, Id)>,
     pub(crate) external_players: Option<Vec<url::Url>>,
     pub(crate) keep_awake: bool,
+    pub(crate) abx_output: Option<ritornel_playback::Output>,
+    pub(crate) abx_curve: ritornel_playback::VolumeCurve,
     #[cfg(feature = "portable-sync")]
     pub(crate) devices: crate::devices::DevicesRun,
 }
@@ -411,6 +414,8 @@ pub(crate) struct Core {
     /// The other player it shows and controls, if any.
     #[cfg(feature = "media-session")]
     media_target: media_target::MediaTargets,
+    /// Ephemeral A/B & blind ABX listening test session.
+    abx: Mutex<abx::AbxManager>,
 }
 
 /// How many threads make covers: enough to keep a screenful coming, and
@@ -588,6 +593,7 @@ impl Core {
             media_events: tokio::sync::broadcast::Sender::new(64),
             #[cfg(feature = "media-session")]
             media_target: media_target::MediaTargets::default(),
+            abx: Mutex::default(),
         });
         core.with_stores(|stores| core.follow_stored_awake(stores));
         Ok(core)
@@ -596,6 +602,7 @@ impl Core {
     /// Signals background server loops and media followers to wind down cleanly.
     pub(crate) fn begin_shutdown(&self) {
         self.shutdown.send_replace(true);
+        self.close_abx();
         #[cfg(feature = "media-session")]
         self.unfollow();
     }
@@ -1847,6 +1854,13 @@ impl Core {
             MethodId::DevicesSync => self.run_device(session, DeviceMethod::Sync, params),
             MethodId::DevicesEject => self.run_device(session, DeviceMethod::Eject, params),
             MethodId::DevicesForget => self.run_device(session, DeviceMethod::Forget, params),
+            MethodId::AbxGet => run::<methods::AbxGet>(params, |_| Ok(self.abx_get())),
+            MethodId::AbxPrepare => {
+                self.run_stored::<methods::AbxPrepare>(external, params, |stores, p| {
+                    self.abx_prepare(stores, &p)
+                })
+            }
+            MethodId::AbxControl => run::<methods::AbxControl>(params, |p| self.abx_control(&p)),
             MethodId::LibraryScan => {
                 self.run_stored::<methods::LibraryScan>(external, params, |stores, params| {
                     self.scan_start(stores, session, &params, show_paths)

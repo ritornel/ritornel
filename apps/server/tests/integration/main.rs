@@ -12,6 +12,8 @@
 
 mod support;
 
+#[cfg(feature = "transcode")]
+mod abx;
 mod attribution;
 mod backup_online;
 mod conformance_record;

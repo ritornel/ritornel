@@ -29,6 +29,7 @@
 
 #[macro_use]
 mod open;
+mod abx;
 mod command;
 mod corrections;
 mod device;
@@ -78,6 +79,10 @@ mod ticket;
 #[cfg(test)]
 mod typescript;
 
+pub use abx::{
+    AbxAction, AbxBlindMode, AbxChoice, AbxControlParams, AbxDspStats, AbxPhase, AbxPrepareParams,
+    AbxProfileInfo, AbxReveal, AbxSlot, AbxState, AbxSwitchMode, AbxTrackInfo, AbxTrialRecord,
+};
 pub use command::{CommandResult, LibraryCreateParams, LibraryCreated, Receipt, ReceiptStatus};
 pub use corrections::{
     AlbumShape, Answer, AnswerEvidence, AnswerGot, AnswerList, AnswerParams, AnswerVerb,
@@ -201,7 +206,7 @@ pub use ticket::{SocketTicket, TICKET_PARAM};
 /// It changes whenever the wire does: a test fails when `contract.ts`
 /// changes and this number has not. Peers negotiate compatibility using
 /// [`ContractRange::overlaps`] over `(CONTRACT_VERSION, MIN_CONTRACT_VERSION)`.
-pub const CONTRACT_VERSION: u32 = 18;
+pub const CONTRACT_VERSION: u32 = 19;
 
 /// The oldest contract version this build accepts from a peer.
 ///
