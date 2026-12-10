@@ -827,6 +827,50 @@ impl Player {
         self.entry().map(|entry| entry.appearance)
     }
 
+    /// Requests a live 512-frame audio tap from the local output if this player
+    /// is actively playing `appearance`, returning `(span, est_position_ms,
+    /// output_rate, output_channels, rx)`.
+    pub fn abx_live_tap(
+        &mut self,
+        appearance: Id,
+    ) -> Option<(
+        u64,
+        u64,
+        u32,
+        usize,
+        std::sync::mpsc::Receiver<crate::abx::LiveTapSnapshot>,
+    )> {
+        if self.status() != Status::Playing || self.current_appearance() != Some(appearance) {
+            return None;
+        }
+        let span = self.phase.loaded()?.span;
+        let rate = self.renderer.rate();
+        let channels = usize::try_from(self.renderer.channels()).unwrap_or(2);
+        if rate == 0 || channels == 0 {
+            return None;
+        }
+        let est_pos_ms = u64::try_from(self.position().max(0)).unwrap_or(0);
+        let rx = self.renderer.abx_tap()?;
+        Some((span, est_pos_ms, rate, channels, rx))
+    }
+
+    /// Attaches an inline [`crate::abx::AbxTakeover`] to the running local
+    /// audio callback when this player is still playing `appearance` on `span`.
+    pub fn abx_live_attach(
+        &mut self,
+        appearance: Id,
+        span: u64,
+        takeover: Box<crate::abx::AbxTakeover>,
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, Box<crate::abx::AbxTakeover>> {
+        let matches = self.status() == Status::Playing
+            && self.current_appearance() == Some(appearance)
+            && self.phase.loaded().is_some_and(|l| l.span == span);
+        if !matches {
+            return Err(takeover);
+        }
+        self.renderer.abx_attach(takeover)
+    }
+
     /// The track of the current entry while what it shows is not known: on a
     /// satellite, one restored or moved to that nothing here says it of. It is
     /// read off the player and handed back with [`show`](Self::show).

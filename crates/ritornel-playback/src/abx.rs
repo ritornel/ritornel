@@ -58,6 +58,9 @@ const NULL_SPEC: OutputSpec = OutputSpec {
 /// Crossfade duration in seamless switch mode, stream swaps, and loop wraps (ms).
 const CROSSFADE_MS: u32 = 5;
 
+/// Direct crossfade duration on seek and restart-on-switch (ms).
+const SEEK_CROSSFADE_MS: u32 = 8;
+
 /// Switch-gap fade-out / fade-in duration (ms).
 const GAP_FADE_MS: u32 = 25;
 
@@ -69,6 +72,86 @@ const PLAY_FADE_MS: u32 = 12;
 
 /// How long dropping the ABX output waits for its stream thread to close.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Duration over which initial live-handoff gain glides smoothly to headroom unity (ms).
+const HANDOFF_GLIDE_MS: u32 = 1_500;
+
+/// Live pre-volume mono sample snapshot taken from an active `AudioRenderer`
+/// callback so ABX can phase-lock to ±0 samples and 0.00 dB gain.
+#[derive(Debug)]
+pub struct LiveTapSnapshot {
+    pub span: u64,
+    pub consumed_end: u64,
+    pub rate: u32,
+    pub channels: usize,
+    pub samples: Vec<f32>,
+}
+
+/// Live in-callback takeover state handed to an already-running `AudioRenderer`
+/// so opening ABX on a playing track has zero gap, ±0-sample phase lock, and
+/// zero volume jump.
+pub struct AbxTakeover {
+    pub(crate) state: Box<AbxRendererState>,
+    pub(crate) expected_span: u64,
+    pub(crate) frame_offset: Option<i64>,
+    pub(crate) fallback_frame: usize,
+    pub(crate) blend_pos: usize,
+    pub(crate) blend_len: usize,
+    pub(crate) detach: Arc<AtomicBool>,
+    pub(crate) detaching: bool,
+    pub(crate) detach_pos: usize,
+    pub(crate) detach_len: usize,
+    pub(crate) retire_tx: mpsc::SyncSender<Box<AbxTakeover>>,
+}
+
+impl std::fmt::Debug for AbxTakeover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbxTakeover")
+            .field("expected_span", &self.expected_span)
+            .field("frame_offset", &self.frame_offset)
+            .field("detaching", &self.detaching)
+            .finish()
+    }
+}
+
+/// Control-side handle paired with [`AbxTakeover`] before attachment succeeds.
+#[derive(Debug)]
+pub struct AbxPendingAttach {
+    atomics: Arc<AbxAtomics>,
+    swap_tx: mpsc::SyncSender<SwapMessage>,
+    retire_rx: mpsc::Receiver<Arc<Vec<f32>>>,
+    spec: OutputSpec,
+    total_frames: usize,
+    dsp: AbxDspReport,
+    waveform: Vec<u8>,
+    curve: VolumeCurve,
+    volume: f32,
+    detach: Arc<AtomicBool>,
+    retired_rx: mpsc::Receiver<Box<AbxTakeover>>,
+}
+
+impl AbxPendingAttach {
+    /// Completes construction of an [`AbxPlayer`] after `Player::abx_attach`
+    /// accepted its paired [`AbxTakeover`].
+    pub fn finish(self, active_flag: Arc<AtomicBool>) -> AbxPlayer {
+        AbxPlayer {
+            atomics: self.atomics,
+            swap_tx: self.swap_tx,
+            retire_rx: self.retire_rx,
+            spec: self.spec,
+            total_frames: self.total_frames,
+            dsp: self.dsp,
+            waveform: self.waveform,
+            curve: self.curve,
+            volume: self.volume,
+            _output: AbxOutputHandle::Attached {
+                detach: self.detach,
+                retired_rx: self.retired_rx,
+                active_flag,
+            },
+        }
+    }
+}
 
 /// Which rendered audio stream the real-time callback outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +258,16 @@ impl AbxMaster {
         output: &Output,
     ) -> Result<Self, RenderError> {
         let spec = probe_output_spec(output)?;
+        Self::decode_to_spec(master, master_facts, spec)
+    }
+
+    /// Decodes `master` once to an explicit [`OutputSpec`] (such as an
+    /// already-open `AudioRenderer`'s exact rate and channel count).
+    pub fn decode_to_spec(
+        master: &Path,
+        master_facts: Option<FileFacts>,
+        spec: OutputSpec,
+    ) -> Result<Self, RenderError> {
         let mut pcm = decode_file_to_spec(master, master_facts, spec)?;
         let ch = spec.channels.max(1);
         let total_frames = pcm.len() / ch;
@@ -214,6 +307,129 @@ impl AbxMaster {
             duration_ms,
             waveform,
         })
+    }
+
+    /// Locates a short live pre-volume mono slice (captured from an active
+    /// `AudioRenderer` callback) inside this decoded master near `est_frame`,
+    /// returning `(matched_end_frame, handoff_gain, correlation)`.
+    pub fn locate_live_slice(
+        &self,
+        mono_samples: &[f32],
+        est_end_frame: usize,
+    ) -> Option<(usize, f32, f64)> {
+        let n = mono_samples.len();
+        let ch = self.spec.channels.max(1);
+        if n < 64 || self.total_frames < n {
+            return None;
+        }
+        let snap_f64: Vec<f64> = mono_samples.iter().map(|&s| f64::from(s)).collect();
+        let snap_rms = (snap_f64.iter().map(|&v| v * v).sum::<f64>() / n as f64).sqrt();
+        if snap_rms < 1e-5 {
+            return None;
+        }
+
+        let est_start = est_end_frame
+            .saturating_sub(n)
+            .min(self.total_frames.saturating_sub(n));
+        let radius = (self.spec.rate as usize / 2).max(2_048);
+        let lo = est_start.saturating_sub(radius);
+        let hi = est_start
+            .saturating_add(radius)
+            .min(self.total_frames.saturating_sub(n));
+        if hi < lo {
+            return None;
+        }
+
+        // Stage 1: stride-4 coarse scan across [lo, hi] using decimated 4x query.
+        let dec = 4_usize;
+        let q_len = n / dec;
+        let mut q_coarse = Vec::with_capacity(q_len);
+        for b in 0..q_len {
+            let mut acc = 0.0_f64;
+            for k in 0..dec {
+                acc += snap_f64.get(b * dec + k).copied().unwrap_or(0.0);
+            }
+            q_coarse.push(acc / dec as f64);
+        }
+
+        let mut peaks: [(usize, f64); 3] = [(est_start, -2.0); 3];
+        let mut pos = lo;
+        while pos <= hi {
+            let mut dot = 0.0_f64;
+            let mut ea = 0.0_f64;
+            let mut eb = 0.0_f64;
+            for (b, &x) in q_coarse.iter().enumerate() {
+                let base = pos + b * dec;
+                let mut m = 0.0_f64;
+                for k in 0..dec {
+                    m += mono_at(&self.pcm, ch, base + k);
+                }
+                let y = m / dec as f64;
+                dot += x * y;
+                ea += x * x;
+                eb += y * y;
+            }
+            let denom = (ea * eb).sqrt();
+            let r = if denom <= 1e-12 { 0.0 } else { dot / denom };
+            if let Some(worst_idx) = peaks
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+                .map(|(idx, _)| idx)
+                && let Some(slot) = peaks.get_mut(worst_idx)
+                && r > slot.1
+            {
+                *slot = (pos, r);
+            }
+            pos = pos.saturating_add(dec);
+        }
+
+        // Stage 2: exact single-sample refinement around the top coarse peaks.
+        let mut best_start = est_start;
+        let mut best_r = -2.0_f64;
+        for (center, _) in peaks {
+            let r_lo = center.saturating_sub(dec * 2).max(lo);
+            let r_hi = center.saturating_add(dec * 2).min(hi);
+            for s in r_lo..=r_hi {
+                let r = pearson_mono_against_interleaved(&snap_f64, &self.pcm, ch, s);
+                if r > best_r + 1e-6
+                    || ((r - best_r).abs() <= 1e-6
+                        && s.abs_diff(est_start) < best_start.abs_diff(est_start))
+                {
+                    best_r = r;
+                    best_start = s;
+                }
+            }
+        }
+
+        let master_energy = mono_energy(&self.pcm, ch, best_start, n);
+        let master_rms = (master_energy / n as f64).sqrt();
+        let handoff_gain = if master_rms > 1e-6 {
+            (snap_rms / master_rms).clamp(0.25, 1.5) as f32
+        } else {
+            1.0
+        };
+        Some((best_start.saturating_add(n), handoff_gain, best_r))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_pcm_for_test(pcm: Vec<f32>, spec: OutputSpec) -> Self {
+        let ch = spec.channels.max(1);
+        let total_frames = pcm.len() / ch;
+        let duration_ms = u64::try_from(total_frames)
+            .unwrap_or(0)
+            .saturating_mul(1000)
+            / u64::from(spec.rate.max(1));
+        Self {
+            rms: compute_rms(&pcm),
+            k_rms: compute_k_weighted_rms(&pcm, spec),
+            headroom_scale_db: 0.0,
+            spec,
+            total_frames,
+            duration_ms,
+            waveform: vec![0; WAVEFORM_BINS],
+            pcm: Arc::new(pcm),
+        }
     }
 
     pub fn pcm(&self) -> &[f32] {
@@ -353,9 +569,10 @@ struct AbxAtomics {
     diff_boost: AtomicBool,
     /// Current playback frame written by the audio callback / null clock.
     position_frames: AtomicU64,
-    /// Seek request target frame and sequence counter.
+    /// Seek request target frame and sequence counters.
     seek_target: AtomicU64,
     seek_seq: AtomicU64,
+    applied_seek_seq: AtomicU64,
     /// Active loop region (`loop_end > loop_start` enables looping).
     loop_start: AtomicU64,
     loop_end: AtomicU64,
@@ -377,6 +594,7 @@ impl AbxAtomics {
             position_frames: AtomicU64::new(initial_frame),
             seek_target: AtomicU64::new(initial_frame),
             seek_seq: AtomicU64::new(0),
+            applied_seek_seq: AtomicU64::new(0),
             loop_start: AtomicU64::new(0),
             loop_end: AtomicU64::new(0),
             volume_gain_bits: AtomicU32::new(volume_gain.to_bits()),
@@ -420,22 +638,19 @@ enum Transition {
         pos: usize,
         fade_len: usize,
     },
-    SeekFadeOut {
+    /// Direct click-free crossfade from `from_frame + pos` into `self.frame`
+    /// on seek or restart-on-switch (zero silence dip).
+    SeekCrossfade {
         from_stream: u8,
         to_stream: u8,
-        target_frame: usize,
-        pos: usize,
-        len: usize,
-    },
-    SeekFadeIn {
-        stream: u8,
+        from_frame: usize,
         pos: usize,
         len: usize,
     },
 }
 
 /// Real-time audio rendering state run exclusively on the callback thread.
-struct AbxRendererState {
+pub(crate) struct AbxRendererState {
     reference: Arc<Vec<f32>>,
     target: Arc<Vec<f32>>,
     prev_swapped: Option<Arc<Vec<f32>>>,
@@ -452,7 +667,10 @@ struct AbxRendererState {
     transition: Transition,
     play_gain: f32,
     vol_gain: f32,
+    handoff_gain: f32,
+    handoff_step: f32,
     crossfade_frames: usize,
+    seek_crossfade_frames: usize,
     gap_fade_frames: usize,
     gap_hold_frames: usize,
     play_fade_step: f32,
@@ -470,6 +688,8 @@ struct RendererInit {
     retire_tx: mpsc::SyncSender<Arc<Vec<f32>>>,
     initial_stream: u8,
     initial_frame: usize,
+    initial_play_gain: f32,
+    initial_handoff_gain: f32,
 }
 
 impl AbxRendererState {
@@ -484,6 +704,8 @@ impl AbxRendererState {
             retire_tx,
             initial_stream,
             initial_frame,
+            initial_play_gain,
+            initial_handoff_gain,
         } = init;
         let rate = spec.rate.max(1);
         let ms_to_frames = |ms: u32| -> usize {
@@ -492,7 +714,9 @@ impl AbxRendererState {
                 .max(1)
         };
         let play_frames = ms_to_frames(PLAY_FADE_MS);
+        let glide_frames = ms_to_frames(HANDOFF_GLIDE_MS);
         let vol_gain = f32::from_bits(atomics.volume_gain_bits.load(Ordering::Relaxed));
+        let handoff_step = (initial_handoff_gain - 1.0).abs() / (glide_frames as f32);
         Self {
             reference,
             target,
@@ -508,14 +732,31 @@ impl AbxRendererState {
             seen_neutral_seq: 0,
             seen_seek_seq: 0,
             transition: Transition::Idle,
-            play_gain: 0.0,
+            play_gain: initial_play_gain,
             vol_gain,
+            handoff_gain: initial_handoff_gain,
+            handoff_step,
             crossfade_frames: ms_to_frames(CROSSFADE_MS),
+            seek_crossfade_frames: ms_to_frames(SEEK_CROSSFADE_MS),
             gap_fade_frames: ms_to_frames(GAP_FADE_MS),
             gap_hold_frames: ms_to_frames(GAP_HOLD_MS),
             play_fade_step: 1.0 / (play_frames as f32),
             vol_step: 1.0 / (play_frames as f32),
         }
+    }
+
+    /// Locks the starting frame on the real-time callback thread at the exact
+    /// sample instant of an in-callback live takeover.
+    pub(crate) fn lock_live_frame(&mut self, frame: usize) {
+        self.frame = frame.min(self.total_frames.saturating_sub(1));
+        self.play_gain = 1.0;
+        self.atomics
+            .position_frames
+            .store(self.frame as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn total_frames(&self) -> usize {
+        self.total_frames
     }
 
     fn raw_sample(&self, buf: &[f32], frame: usize, ch: usize) -> f32 {
@@ -613,7 +854,7 @@ impl AbxRendererState {
     }
 
     /// Fills one interleaved `f32` output buffer with zero heap allocations.
-    fn render(&mut self, out: &mut [f32]) {
+    pub(crate) fn render(&mut self, out: &mut [f32]) {
         let channels = self.spec.channels.max(1);
         let total = self.total_frames;
         if total == 0 {
@@ -635,21 +876,40 @@ impl AbxRendererState {
             let raw_target =
                 usize::try_from(self.atomics.seek_target.load(Ordering::Relaxed)).unwrap_or(0);
             let target = raw_target.min(total.saturating_sub(1));
-            if self.play_gain > 0.0001 {
-                self.transition = Transition::SeekFadeOut {
+            let old_frame = self.frame;
+            let to_stream = match self.transition {
+                Transition::Crossfade { to_stream, .. }
+                | Transition::GapFadeOut { to_stream, .. }
+                | Transition::GapHold { to_stream, .. }
+                | Transition::GapFadeIn { to_stream, .. }
+                | Transition::SeekCrossfade { to_stream, .. } => to_stream,
+                Transition::StreamSwap { .. } => {
+                    if let Some(old) = self.prev_swapped.take() {
+                        self.retire(old);
+                    }
+                    self.current_stream
+                }
+                Transition::Idle => self.current_stream,
+            };
+            self.frame = target;
+            if self.play_gain > 0.0001 && old_frame != target {
+                self.transition = Transition::SeekCrossfade {
                     from_stream: self.current_stream,
-                    to_stream: self.current_stream,
-                    target_frame: target,
+                    to_stream,
+                    from_frame: old_frame,
                     pos: 0,
-                    len: self.crossfade_frames,
+                    len: self.seek_crossfade_frames,
                 };
             } else {
-                self.frame = target;
+                self.current_stream = to_stream;
                 self.transition = Transition::Idle;
-                self.atomics
-                    .position_frames
-                    .store(self.frame as u64, Ordering::Relaxed);
             }
+            self.atomics
+                .position_frames
+                .store(self.frame as u64, Ordering::Relaxed);
+            self.atomics
+                .applied_seek_seq
+                .store(seek_seq, Ordering::Release);
         }
 
         // Check for uniform neutral trial reset (vote while listening to X/Y).
@@ -703,12 +963,14 @@ impl AbxRendererState {
                     hold_len: self.gap_hold_frames,
                 };
             } else if let Some(target_frame) = jump_to {
-                self.transition = Transition::SeekFadeOut {
+                let old_frame = self.frame;
+                self.frame = target_frame.min(total.saturating_sub(1));
+                self.transition = Transition::SeekCrossfade {
                     from_stream,
                     to_stream,
-                    target_frame: target_frame.min(total.saturating_sub(1)),
+                    from_frame: old_frame,
                     pos: 0,
-                    len: self.crossfade_frames,
+                    len: self.seek_crossfade_frames,
                 };
             } else {
                 self.transition = Transition::Crossfade {
@@ -743,7 +1005,16 @@ impl AbxRendererState {
                 continue;
             }
 
-            let gain = self.play_gain * self.vol_gain;
+            // Imperceptible glide of live-handoff gain back to headroom unity (1.0),
+            // applied identically to Reference and Target so A/B stay matched.
+            let hg_diff = 1.0 - self.handoff_gain;
+            if hg_diff.abs() <= self.handoff_step {
+                self.handoff_gain = 1.0;
+            } else {
+                self.handoff_gain += hg_diff.signum() * self.handoff_step;
+            }
+
+            let gain = self.play_gain * self.vol_gain * self.handoff_gain;
             let f = self.frame.min(total.saturating_sub(1));
 
             let loop_blend = if has_loop
@@ -909,48 +1180,29 @@ impl AbxRendererState {
                         };
                     }
                 }
-                Transition::SeekFadeOut {
+                Transition::SeekCrossfade {
                     from_stream,
                     to_stream,
-                    target_frame,
+                    from_frame,
                     pos,
                     len,
                 } => {
-                    let env = 1.0 - cosine_ramp(pos, len);
+                    let t = cosine_ramp(pos, len);
+                    let old_f = from_frame.saturating_add(pos).min(total.saturating_sub(1));
                     for (ch, slot) in out_frame.iter_mut().enumerate() {
-                        *slot = self.sample_from(from_stream, f, ch, diff_boost) * env * gain;
+                        let old_s = self.sample_from(from_stream, old_f, ch, diff_boost);
+                        let new_s = self.sample_from(to_stream, f, ch, diff_boost);
+                        *slot = (old_s * (1.0 - t) + new_s * t) * gain;
                     }
                     let next_pos = pos.saturating_add(1);
                     if next_pos >= len {
-                        self.frame = target_frame;
                         self.current_stream = to_stream;
-                        advance = false;
-                        self.transition = Transition::SeekFadeIn {
-                            stream: to_stream,
-                            pos: 0,
-                            len,
-                        };
-                    } else {
-                        self.transition = Transition::SeekFadeOut {
-                            from_stream,
-                            to_stream,
-                            target_frame,
-                            pos: next_pos,
-                            len,
-                        };
-                    }
-                }
-                Transition::SeekFadeIn { stream, pos, len } => {
-                    let env = cosine_ramp(pos, len);
-                    for (ch, slot) in out_frame.iter_mut().enumerate() {
-                        *slot = self.sample_from(stream, f, ch, diff_boost) * env * gain;
-                    }
-                    let next_pos = pos.saturating_add(1);
-                    if next_pos >= len {
                         self.transition = Transition::Idle;
                     } else {
-                        self.transition = Transition::SeekFadeIn {
-                            stream,
+                        self.transition = Transition::SeekCrossfade {
+                            from_stream,
+                            to_stream,
+                            from_frame,
                             pos: next_pos,
                             len,
                         };
@@ -959,27 +1211,30 @@ impl AbxRendererState {
             }
 
             if advance {
+                let prev_frame = self.frame;
                 self.frame = self.frame.saturating_add(1);
-                if has_loop {
-                    if self.frame >= loop_end {
-                        let blended = self
-                            .crossfade_frames
-                            .min(loop_end.saturating_sub(loop_start));
-                        self.frame = loop_start
-                            .saturating_add(blended)
-                            .min(loop_end.saturating_sub(1));
-                    } else if self.frame < loop_start {
-                        self.frame = loop_start;
-                    }
+                if has_loop && prev_frame < loop_end && self.frame >= loop_end {
+                    let blended = self
+                        .crossfade_frames
+                        .min(loop_end.saturating_sub(loop_start));
+                    self.frame = loop_start
+                        .saturating_add(blended)
+                        .min(loop_end.saturating_sub(1));
                 } else if self.frame >= total {
                     self.frame = 0;
                 }
             }
         }
 
-        self.atomics
-            .position_frames
-            .store(self.frame as u64, Ordering::Relaxed);
+        // Only publish callback frame when no newer seek arrived mid-buffer.
+        if self.atomics.seek_seq.load(Ordering::Acquire) == self.seen_seek_seq {
+            self.atomics
+                .position_frames
+                .store(self.frame as u64, Ordering::Relaxed);
+        }
+        for s in out.iter_mut() {
+            *s = s.clamp(-1.0, 1.0);
+        }
     }
 }
 
@@ -989,7 +1244,7 @@ fn soft_limit(sample: f32) -> f32 {
 }
 
 /// Smooth S-curve in `0.0..=1.0` with zero slope at both ends.
-fn cosine_ramp(pos: usize, len: usize) -> f32 {
+pub(crate) fn cosine_ramp(pos: usize, len: usize) -> f32 {
     if len == 0 {
         return 1.0;
     }
@@ -999,15 +1254,36 @@ fn cosine_ramp(pos: usize, len: usize) -> f32 {
 
 /// Running output handle for an active ABX playback session.
 #[derive(Debug)]
-struct AbxOutputHandle {
-    stop: Option<mpsc::SyncSender<()>>,
-    closed: mpsc::Receiver<()>,
+enum AbxOutputHandle {
+    Standalone {
+        stop: Option<mpsc::SyncSender<()>>,
+        closed: mpsc::Receiver<()>,
+    },
+    Attached {
+        detach: Arc<AtomicBool>,
+        retired_rx: mpsc::Receiver<Box<AbxTakeover>>,
+        active_flag: Arc<AtomicBool>,
+    },
 }
 
 impl Drop for AbxOutputHandle {
     fn drop(&mut self) {
-        if self.stop.take().is_some() {
-            let _ = self.closed.recv_timeout(CLOSE_TIMEOUT);
+        match self {
+            Self::Standalone { stop, closed } => {
+                if stop.take().is_some() {
+                    let _ = closed.recv_timeout(CLOSE_TIMEOUT);
+                }
+            }
+            Self::Attached {
+                detach,
+                retired_rx,
+                active_flag,
+            } => {
+                detach.store(true, Ordering::Release);
+                // Receive & drop the retired `AbxTakeover` off the audio thread.
+                let _ = retired_rx.recv_timeout(CLOSE_TIMEOUT);
+                active_flag.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -1065,6 +1341,8 @@ impl AbxPlayer {
             retire_tx,
             initial_stream,
             initial_frame,
+            initial_play_gain: 0.0,
+            initial_handoff_gain: 1.0,
         };
         let handle = start_output(&config.output, init)?;
 
@@ -1080,6 +1358,82 @@ impl AbxPlayer {
             volume,
             _output: handle,
         })
+    }
+
+    /// Builds a live in-callback [`AbxTakeover`] and its paired control handle
+    /// so an already-playing `AudioRenderer` can phase-lock and crossfade into
+    /// ABX on the same `cpal` stream with zero silence gap.
+    pub fn prepare_takeover(
+        master: &AbxMaster,
+        volume: f32,
+        curve: VolumeCurve,
+        expected_span: u64,
+        frame_offset: Option<i64>,
+        fallback_position_ms: u64,
+        handoff_gain: f32,
+    ) -> (AbxTakeover, AbxPendingAttach) {
+        let volume = volume.clamp(0.0, 1.0);
+        let fallback_frame =
+            usize::try_from(u128::from(fallback_position_ms) * u128::from(master.spec.rate) / 1000)
+                .unwrap_or(0)
+                .min(master.total_frames.saturating_sub(1));
+        let atomics = Arc::new(AbxAtomics::new(
+            AbxOutputStream::Reference.as_u8(),
+            fallback_frame as u64,
+            curve.gain(volume),
+        ));
+        atomics.playing.store(true, Ordering::Release);
+        let (swap_tx, swap_rx) = mpsc::sync_channel::<SwapMessage>(8);
+        let (retire_tx, retire_rx) = mpsc::sync_channel::<Arc<Vec<f32>>>(16);
+        let state = Box::new(AbxRendererState::new(RendererInit {
+            reference: Arc::clone(&master.pcm),
+            target: Arc::clone(&master.pcm),
+            spec: master.spec,
+            total_frames: master.total_frames,
+            atomics: Arc::clone(&atomics),
+            swap_rx,
+            retire_tx,
+            initial_stream: AbxOutputStream::Reference.as_u8(),
+            initial_frame: fallback_frame,
+            initial_play_gain: 0.0,
+            initial_handoff_gain: handoff_gain.clamp(0.25, 1.5),
+        }));
+        let detach = Arc::new(AtomicBool::new(false));
+        let (takeover_retire_tx, retired_rx) = mpsc::sync_channel::<Box<AbxTakeover>>(1);
+        let rate = master.spec.rate.max(1);
+        let blend_len = usize::try_from(u64::from(rate) * u64::from(CROSSFADE_MS) / 1000)
+            .unwrap_or(1)
+            .max(1);
+        let detach_len = usize::try_from(u64::from(rate) * 10 / 1000)
+            .unwrap_or(1)
+            .max(1);
+        let takeover = AbxTakeover {
+            state,
+            expected_span,
+            frame_offset,
+            fallback_frame,
+            blend_pos: 0,
+            blend_len,
+            detach: Arc::clone(&detach),
+            detaching: false,
+            detach_pos: 0,
+            detach_len,
+            retire_tx: takeover_retire_tx,
+        };
+        let pending = AbxPendingAttach {
+            atomics,
+            swap_tx,
+            retire_rx,
+            spec: master.spec,
+            total_frames: master.total_frames,
+            dsp: master.master_only_dsp(),
+            waveform: master.waveform.clone(),
+            curve,
+            volume,
+            detach,
+            retired_rx,
+        };
+        (takeover, pending)
     }
 
     /// Hot-swaps the active target (lossy) buffer without stopping audio,
@@ -1116,7 +1470,13 @@ impl AbxPlayer {
     }
 
     pub fn position_ms(&self) -> u64 {
-        let frames = self.atomics.position_frames.load(Ordering::Relaxed);
+        let frames = if self.atomics.seek_seq.load(Ordering::Acquire)
+            != self.atomics.applied_seek_seq.load(Ordering::Acquire)
+        {
+            self.atomics.seek_target.load(Ordering::Relaxed)
+        } else {
+            self.atomics.position_frames.load(Ordering::Relaxed)
+        };
         frames.saturating_mul(1000) / u64::from(self.spec.rate.max(1))
     }
 
@@ -1182,9 +1542,6 @@ impl AbxPlayer {
             .min(self.total_frames.saturating_sub(1));
         self.atomics
             .seek_target
-            .store(target as u64, Ordering::Relaxed);
-        self.atomics
-            .position_frames
             .store(target as u64, Ordering::Relaxed);
         self.atomics.seek_seq.fetch_add(1, Ordering::AcqRel);
     }
@@ -1292,7 +1649,7 @@ fn start_null_output(init: RendererInit, speed: u32) -> AbxOutputHandle {
                 }
             }
         });
-    AbxOutputHandle {
+    AbxOutputHandle::Standalone {
         stop: Some(stop),
         closed,
     }
@@ -1352,7 +1709,7 @@ fn start_cpal_output(init: RendererInit) -> Result<AbxOutputHandle, RenderError>
         .map_err(|e| RenderError::new("output", e.to_string()))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(())) => Ok(AbxOutputHandle {
+        Ok(Ok(())) => Ok(AbxOutputHandle::Standalone {
             stop: Some(stop),
             closed,
         }),
@@ -2323,6 +2680,8 @@ mod tests {
             retire_tx,
             initial_stream: 0,
             initial_frame: 0,
+            initial_play_gain: 0.0,
+            initial_handoff_gain: 1.0,
         });
         let mut warmup = vec![0.0; 100 * 2];
         state.render(&mut warmup);
@@ -2366,6 +2725,8 @@ mod tests {
             retire_tx,
             initial_stream: 0,
             initial_frame: 0,
+            initial_play_gain: 0.0,
+            initial_handoff_gain: 1.0,
         });
         let mut buf = vec![0.0; 40 * 2];
         state.render(&mut buf);
@@ -2408,5 +2769,94 @@ mod tests {
         state.render(&mut swapped);
         assert!((swapped.last().copied().unwrap_or(0.0) + 0.25).abs() < 0.01);
         assert!(retire_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn live_slice_location_recovers_exact_sample_frame_and_gain() {
+        let spec = OutputSpec {
+            rate: 48_000,
+            channels: 2,
+        };
+        let frames = 48_000 * 2;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let t = f as f32 / spec.rate as f32;
+            let phase = 2.0 * PI_F32 * (220.0 * t + 1_400.0 * t * t);
+            let s = 0.35 * phase.sin() + 0.2 * (phase * 1.9).cos();
+            pcm.extend_from_slice(&[s, s * 0.85]);
+        }
+        let master = AbxMaster {
+            rms: compute_rms(&pcm),
+            k_rms: compute_k_weighted_rms(&pcm, spec),
+            headroom_scale_db: 0.0,
+            spec,
+            total_frames: frames,
+            duration_ms: 2_000,
+            waveform: vec![0; WAVEFORM_BINS],
+            pcm: Arc::new(pcm),
+        };
+        // Simulate a live 512-sample mono slice ending at frame 54_321 scaled by 1.25x,
+        // with a rough estimate that is off by 4_000 frames (~83 ms).
+        let true_end = 54_321_usize;
+        let true_start = true_end - 512;
+        let live_scale = 1.25_f32;
+        let snap: Vec<f32> = (true_start..true_end)
+            .map(|f| (mono_at(master.pcm(), 2, f) as f32) * live_scale)
+            .collect();
+
+        let (matched_end, handoff_gain, corr) = master
+            .locate_live_slice(&snap, true_end + 4_000)
+            .expect("should locate live slice");
+        assert_eq!(matched_end, true_end);
+        assert!((handoff_gain - live_scale).abs() < 0.01);
+        assert!(corr > 0.999);
+    }
+
+    #[test]
+    fn seek_crossfade_blends_without_silence_dip_and_tracks_applied_seek() {
+        let spec = OutputSpec {
+            rate: 1_000,
+            channels: 2,
+        };
+        let total = 500;
+        let atomics = Arc::new(AbxAtomics::new(0, 0, 1.0));
+        atomics.playing.store(true, Ordering::Release);
+        let (_swap_tx, swap_rx) = mpsc::sync_channel(4);
+        let (retire_tx, _retire_rx) = mpsc::sync_channel(4);
+
+        let mut buf_data = vec![0.5_f32; total * 2];
+        for s in buf_data.iter_mut().skip(200 * 2) {
+            *s = 0.6;
+        }
+        let mut state = AbxRendererState::new(RendererInit {
+            reference: Arc::new(buf_data.clone()),
+            target: Arc::new(buf_data),
+            spec,
+            total_frames: total,
+            atomics: Arc::clone(&atomics),
+            swap_rx,
+            retire_tx,
+            initial_stream: 0,
+            initial_frame: 0,
+            initial_play_gain: 1.0,
+            initial_handoff_gain: 1.0,
+        });
+        let mut warm = vec![0.0; 20 * 2];
+        state.render(&mut warm);
+
+        // Request a seek to frame 250.
+        atomics.seek_target.store(250, Ordering::Relaxed);
+        atomics.seek_seq.fetch_add(1, Ordering::AcqRel);
+        let mut out = vec![0.0; 20 * 2];
+        state.render(&mut out);
+
+        // Crossfade between 0.5 and 0.6 must NEVER dip to zero!
+        assert!(
+            out.iter().all(|&s| (0.49..=0.61).contains(&s)),
+            "seek crossfade dipped unexpectedly: min={:?}",
+            out.iter().copied().fold(f32::INFINITY, f32::min)
+        );
+        assert_eq!(atomics.applied_seek_seq.load(Ordering::Acquire), 1);
+        assert_eq!(atomics.position_frames.load(Ordering::Relaxed), 270);
     }
 }

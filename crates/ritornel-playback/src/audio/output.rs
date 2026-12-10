@@ -12,11 +12,12 @@
 //! into the next, to the frame.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Instant;
 
 use rtrb::{Consumer, Producer};
 
+use crate::abx::{AbxTakeover, LiveTapSnapshot, cosine_ramp};
 use crate::arriving::Starving;
 use crate::renderer::{End, Event, Played};
 
@@ -133,6 +134,14 @@ impl Gate {
     }
 }
 
+/// Pre-allocated mono sample tap captured during live playback for seamless
+/// ±0-sample ABX phase lock without allocating on the audio thread.
+pub(crate) struct LiveTapRequest {
+    pub(crate) buf: Vec<f32>,
+    pub(crate) target_frames: usize,
+    pub(crate) reply: mpsc::SyncSender<LiveTapSnapshot>,
+}
+
 /// What the control side tells the callback.
 pub(crate) enum Message {
     /// Play this feed as span `span` from now on, in place of whatever
@@ -151,6 +160,12 @@ pub(crate) enum Message {
     Pause,
     /// The player's volume as linear amplitude gain, 0 to 1, ramped to.
     Volume(f32),
+    /// Captures `target_frames` pre-volume mono samples from the playing ring
+    /// and sends them off-thread for sub-millisecond ABX alignment.
+    TapSnapshot(LiveTapRequest),
+    /// Takes over this same audio callback with a phase-locked 5 ms crossfade
+    /// into an in-RAM ABX studio session.
+    AttachAbx(Box<AbxTakeover>),
 }
 
 /// A time not yet stamped.
@@ -326,6 +341,10 @@ pub(crate) struct Callback {
     hard_start: bool,
     volume: f32,
     volume_target: f32,
+    /// Pending one-shot 512-frame mono tap for seamless ABX handoff.
+    tap: Option<LiveTapRequest>,
+    /// Active inline ABX session sharing this exact output callback.
+    abx: Option<Box<AbxTakeover>>,
     /// What a test's decoder does just after the callback looks at the
     /// markers for a frame.
     #[cfg(test)]
@@ -379,8 +398,17 @@ impl Callback {
             hard_start: false,
             volume: 1.0,
             volume_target: 1.0,
+            tap: None,
+            abx: None,
             #[cfg(test)]
             meanwhile: None,
+        }
+    }
+
+    fn retire_abx(&mut self) {
+        if let Some(abx) = self.abx.take() {
+            let tx = abx.retire_tx.clone();
+            let _ = tx.try_send(abx);
         }
     }
 
@@ -492,6 +520,7 @@ impl Callback {
                     feed,
                     fade_in,
                 } => {
+                    self.retire_abx();
                     self.replace(now);
                     self.feed = Some(feed);
                     self.read = 0;
@@ -500,10 +529,12 @@ impl Callback {
                     self.start(span);
                 }
                 Message::Clear => {
+                    self.retire_abx();
                     self.replace(now);
                     self.start(0);
                 }
                 Message::Play => {
+                    self.retire_abx();
                     self.target = 1.0;
                     self.shared.plays.fetch_add(1, Ordering::SeqCst);
                 }
@@ -517,6 +548,32 @@ impl Callback {
                     if self.gain <= 0.0 {
                         self.volume = self.volume_target;
                     }
+                }
+                Message::TapSnapshot(req) => {
+                    self.tap = Some(req);
+                }
+                Message::AttachAbx(mut takeover) => {
+                    self.retire_abx();
+                    self.tap = None;
+                    let live_match = self.feed.is_some()
+                        && self.began
+                        && !self.ended
+                        && self.gain > 0.0
+                        && self.span == takeover.expected_span;
+                    if live_match {
+                        let start_frame = match takeover.frame_offset {
+                            Some(offset) => (self.consumed as i64)
+                                .saturating_add(offset)
+                                .clamp(0, takeover.state.total_frames().saturating_sub(1) as i64)
+                                as usize,
+                            None => takeover.fallback_frame,
+                        };
+                        takeover.state.lock_live_frame(start_frame);
+                        takeover.blend_pos = 0;
+                    } else {
+                        takeover.blend_len = 0;
+                    }
+                    self.abx = Some(takeover);
                 }
             }
         }
@@ -597,6 +654,9 @@ impl Callback {
         self.shared
             .asked_until
             .store(asked_until, Ordering::Relaxed);
+        if self.abx.is_some() {
+            return self.render_abx(out, now);
+        }
         let channels = self.channels;
         let mut written = 0;
         // Whether the decoder waited for its file as the ring was last looked
@@ -635,7 +695,9 @@ impl Callback {
             }
             let scale = self.gain * self.volume;
             let (first, second) = chunk.as_slices();
+            let mut mono_sum = 0.0_f32;
             for (at, sample) in first.iter().chain(second).enumerate() {
+                mono_sum += *sample;
                 // Nothing goes over full scale. A sample within it, as
                 // every decoded one is, passes unchanged.
                 if let Some(slot) = frame.get_mut(at) {
@@ -643,6 +705,20 @@ impl Callback {
                 }
             }
             chunk.commit_all();
+            if let Some(tap) = &mut self.tap {
+                tap.buf.push(mono_sum / channels as f32);
+                if tap.buf.len() >= tap.target_frames
+                    && let Some(done) = self.tap.take()
+                {
+                    let _ = done.reply.try_send(LiveTapSnapshot {
+                        span: self.span,
+                        consumed_end: self.consumed.saturating_add(1),
+                        rate: self.rate,
+                        channels,
+                        samples: done.buf,
+                    });
+                }
+            }
             if !self.began {
                 self.began = true;
                 let (span, at) = (self.span, self.seamless.unwrap_or(at));
@@ -706,6 +782,114 @@ impl Callback {
             (missing, at),
             late.then_some(gap),
         );
+        written
+    }
+
+    /// Renders an attached ABX session directly inside this same `cpal`
+    /// callback—phase-locked crossfading over 5 ms from live main playback so
+    /// opening ABX on a playing track has zero gap and zero click.
+    fn render_abx(&mut self, out: &mut [f32], now: u64) -> usize {
+        let channels = self.channels;
+        let rate = self.rate;
+        let mut written = 0_usize;
+        let mut finished_detach = false;
+
+        if let Some(abx) = &mut self.abx {
+            if abx.detach.load(Ordering::Acquire) && !abx.detaching {
+                abx.detaching = true;
+                abx.detach_pos = 0;
+            }
+
+            if abx.blend_pos < abx.blend_len {
+                let mut abx_buf = [0.0_f32; 8];
+                let mut frame_idx = 0_usize;
+                let total_out_frames = out.len() / channels;
+                while frame_idx < total_out_frames && abx.blend_pos < abx.blend_len {
+                    let start = frame_idx * channels;
+                    let end = start + channels;
+                    let Some(out_frame) = out.get_mut(start..end) else {
+                        break;
+                    };
+                    let abx_slice = abx_buf.get_mut(..channels).unwrap_or(&mut []);
+                    if abx_slice.len() == channels {
+                        abx.state.render(abx_slice);
+                    } else {
+                        abx.state.render(out_frame);
+                    }
+                    let t = cosine_ramp(abx.blend_pos, abx.blend_len);
+                    let scale = self.gain * self.volume;
+                    let mut got_main = false;
+                    if let Some(feed) = &mut self.feed
+                        && !self.cut
+                        && feed.ring.slots() >= channels
+                        && let Ok(chunk) = feed.ring.read_chunk(channels)
+                    {
+                        let (first, second) = chunk.as_slices();
+                        for (c, (&main_raw, out_slot)) in first
+                            .iter()
+                            .chain(second)
+                            .zip(out_frame.iter_mut())
+                            .enumerate()
+                        {
+                            let main_s = (main_raw * scale).clamp(-1.0, 1.0);
+                            let abx_s = abx_slice.get(c).copied().unwrap_or(0.0);
+                            *out_slot = (main_s * (1.0 - t) + abx_s * t).clamp(-1.0, 1.0);
+                        }
+                        chunk.commit_all();
+                        got_main = true;
+                        written += 1;
+                        self.last =
+                            now.saturating_add(written as u64 * 1_000_000_000 / u64::from(rate));
+                        self.read += 1;
+                        self.consumed += 1;
+                    }
+                    if !got_main {
+                        for (out_slot, &abx_s) in out_frame.iter_mut().zip(abx_slice.iter()) {
+                            *out_slot = abx_s;
+                        }
+                    }
+                    abx.blend_pos = abx.blend_pos.saturating_add(1);
+                    frame_idx += 1;
+                    if abx.blend_pos >= abx.blend_len {
+                        self.gain = 0.0;
+                        self.target = 0.0;
+                        self.check_gap = false;
+                    }
+                }
+                if let Some(rest) = out.get_mut(frame_idx * channels..)
+                    && !rest.is_empty()
+                {
+                    abx.state.render(rest);
+                }
+            } else {
+                abx.state.render(out);
+            }
+
+            if abx.detaching {
+                for frame in out.chunks_exact_mut(channels) {
+                    if abx.detach_pos >= abx.detach_len {
+                        frame.fill(0.0);
+                    } else {
+                        let env = 1.0 - cosine_ramp(abx.detach_pos, abx.detach_len);
+                        for slot in frame.iter_mut() {
+                            *slot *= env;
+                        }
+                        abx.detach_pos = abx.detach_pos.saturating_add(1);
+                    }
+                }
+                if abx.detach_pos >= abx.detach_len {
+                    finished_detach = true;
+                }
+            }
+        }
+
+        if finished_detach {
+            self.retire_abx();
+        }
+
+        let at = self.time_of(now, written);
+        self.shared
+            .publish(self.span, self.consumed, self.last, (0, at), None);
         written
     }
 
@@ -1737,5 +1921,125 @@ mod tests {
             assert!(seen.values().all(|(_, ended)| *ended), "seed {seed}");
             assert_eq!(counted, handed, "seed {seed}");
         }
+    }
+
+    #[test]
+    fn abx_live_takeover_is_sample_accurate_with_zero_discontinuity() {
+        let channels = 2_usize;
+        let rate = 1_000_u32;
+        let spec = ritornel_audio::decode::OutputSpec { rate, channels };
+        let total_frames = 3_000_usize;
+        let mut master_pcm = Vec::with_capacity(total_frames * channels);
+        for f in 0..total_frames {
+            let t = f as f32 / rate as f32;
+            let phase = 2.0 * std::f32::consts::PI * (45.0 * t + 90.0 * t * t);
+            let l = 0.4 * phase.sin() + 0.15 * (phase * 1.7).cos();
+            let r = 0.35 * phase.sin() - 0.12 * (phase * 1.3).cos();
+            master_pcm.extend_from_slice(&[l, r]);
+        }
+        let master = crate::abx::AbxMaster::from_pcm_for_test(master_pcm.clone(), spec);
+
+        // Main player starts at an arbitrary seek offset (frame 500) with ReplayGain 0.8x.
+        let seek_offset = 500_usize;
+        let rg_scale = 0.8_f32;
+        let mut rig = Rig::new(channels);
+        let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(4_096 * channels);
+        let (_mark_tx, mark_rx) = rtrb::RingBuffer::new(8);
+        for f in seek_offset..total_frames {
+            let l = master_pcm[f * 2] * rg_scale;
+            let r = master_pcm[f * 2 + 1] * rg_scale;
+            ring_tx.push(l).unwrap();
+            ring_tx.push(r).unwrap();
+        }
+        rig.send(Message::Install {
+            span: 7,
+            feed: Feed {
+                ring: ring_rx,
+                markers: mark_rx,
+                gate: Arc::new(Gate::default()),
+                starving: Arc::new(Starving::default()),
+            },
+            fade_in: false,
+        });
+        rig.send(Message::Play);
+        // Play 100 frames so span 7 is live and running at full gain.
+        let mut pre = vec![0.0_f32; 100 * channels];
+        rig.render(&mut pre);
+
+        // Capture a 128-frame live tap and locate exact sample offset + gain.
+        let (tap_tx, tap_rx) = mpsc::sync_channel(1);
+        rig.send(Message::TapSnapshot(LiveTapRequest {
+            buf: Vec::with_capacity(128),
+            target_frames: 128,
+            reply: tap_tx,
+        }));
+        let mut during_tap = vec![0.0_f32; 200 * channels];
+        rig.render(&mut during_tap);
+        let snap = tap_rx.try_recv().expect("live tap snapshot captured");
+        assert_eq!(snap.span, 7);
+
+        let (matched_end, handoff_gain, corr) = master
+            .locate_live_slice(&snap.samples, seek_offset + 250)
+            .expect("exact live slice match");
+        assert!(corr > 0.999);
+        let frame_offset = matched_end as i64 - snap.consumed_end as i64;
+        assert_eq!(frame_offset, seek_offset as i64);
+
+        // Attach ABX + immediately pause main player in the SAME callback!
+        let (takeover, pending) = crate::abx::AbxPlayer::prepare_takeover(
+            &master,
+            1.0,
+            VolumeCurve::Cubic,
+            snap.span,
+            Some(frame_offset),
+            0,
+            handoff_gain,
+        );
+        let active_flag = Arc::new(AtomicBool::new(true));
+        let abx_player = pending.finish(Arc::clone(&active_flag));
+        let consumed_before_attach = rig.callback.consumed;
+        rig.send(Message::AttachAbx(Box::new(takeover)));
+        rig.send(Message::Pause);
+
+        // Render 40 frames across the 5 ms crossfade and into steady-state ABX.
+        let mut handoff_buf = vec![0.0_f32; 40 * channels];
+        rig.render(&mut handoff_buf);
+
+        // First 10 frames (including the entire 5-frame crossfade) must match the
+        // ideal continuous ReplayGain-scaled waveform to < 0.005 (zero gap/click)!
+        let start_track_frame = seek_offset + consumed_before_attach as usize;
+        for f in 0..10 {
+            let expected_l = master_pcm[(start_track_frame + f) * 2] * rg_scale;
+            let expected_r = master_pcm[(start_track_frame + f) * 2 + 1] * rg_scale;
+            let got_l = handoff_buf[f * 2];
+            let got_r = handoff_buf[f * 2 + 1];
+            assert!(
+                (got_l - expected_l).abs() < 0.005 && (got_r - expected_r).abs() < 0.005,
+                "discontinuity at frame {f}: \
+                 expected ({expected_l:.4}, {expected_r:.4}), \
+                 got ({got_l:.4}, {got_r:.4})"
+            );
+        }
+
+        // Main player's consumed frame count must freeze right after the 5-frame blend
+        // and NEVER advance during subsequent ABX callbacks!
+        let consumed_after_blend = rig.callback.consumed;
+        assert_eq!(consumed_after_blend, consumed_before_attach + 5);
+        let mut steady = vec![0.0_f32; 100 * channels];
+        rig.render(&mut steady);
+        assert_eq!(rig.callback.consumed, consumed_after_blend);
+
+        // Detaching fades cleanly and retires the takeover off the audio thread.
+        rig.callback
+            .abx
+            .as_ref()
+            .unwrap()
+            .detach
+            .store(true, Ordering::Release);
+        let mut fadeout = vec![0.0_f32; 30 * channels];
+        rig.render(&mut fadeout);
+        assert!(rig.callback.abx.is_none());
+        assert_eq!(fadeout.last().copied().unwrap_or(1.0), 0.0);
+        drop(abx_player);
     }
 }

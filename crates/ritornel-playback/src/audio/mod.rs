@@ -517,6 +517,8 @@ impl std::fmt::Debug for Message {
             Self::Play => "Play",
             Self::Pause => "Pause",
             Self::Volume(_) => "Volume",
+            Self::TapSnapshot(_) => "TapSnapshot",
+            Self::AttachAbx(_) => "AttachAbx",
         })
     }
 }
@@ -739,6 +741,43 @@ impl AudioRenderer {
     /// queue is far larger than the messages in flight; a full one waits
     /// for the callback to read, and one that stays full is an output that
     /// stopped answering.
+    /// Requests a 512-frame pre-volume mono tap from this output's live callback.
+    pub(crate) fn abx_tap(
+        &mut self,
+    ) -> Option<std::sync::mpsc::Receiver<crate::abx::LiveTapSnapshot>> {
+        if !self.playing || self.lost().is_some() || self.stale() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let req = output::LiveTapRequest {
+            buf: Vec::with_capacity(512),
+            target_frames: 512,
+            reply: tx,
+        };
+        if self.send(Message::TapSnapshot(req)) {
+            Some(rx)
+        } else {
+            None
+        }
+    }
+
+    /// Attaches an inline ABX takeover directly to this open output callback.
+    pub(crate) fn abx_attach_raw(
+        &mut self,
+        takeover: Box<crate::abx::AbxTakeover>,
+    ) -> Result<(), Box<crate::abx::AbxTakeover>> {
+        if self.lost().is_some() || self.stale() {
+            return Err(takeover);
+        }
+        self.ends
+            .control
+            .push(Message::AttachAbx(takeover))
+            .map_err(|err| match err {
+                rtrb::PushError::Full(Message::AttachAbx(t)) => t,
+                _ => unreachable!(),
+            })
+    }
+
     fn send(&mut self, mut message: Message) -> bool {
         let deadline = Instant::now() + OUTPUT_WAIT;
         loop {
@@ -1518,6 +1557,9 @@ pub struct LocalAudioBackend {
     /// The name, rate and channels of the output closed last, said until
     /// one is opened again.
     closed: Option<(String, u32, u32)>,
+    /// True while an inline ABX takeover is attached to `opened` so idle
+    /// output-close ticks leave the shared stream alive.
+    abx_active: Arc<AtomicBool>,
 }
 
 impl LocalAudioBackend {
@@ -1535,6 +1577,7 @@ impl LocalAudioBackend {
             volume: 1.0,
             said: Vec::new(),
             closed: None,
+            abx_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1724,12 +1767,31 @@ impl Renderer for LocalAudioBackend {
     }
 
     fn close(&mut self) -> bool {
+        if self.abx_active.load(Ordering::Acquire) {
+            return false;
+        }
         if let Some(mut opened) = self.opened.take() {
             self.closed = Some((opened.name(), opened.rate(), opened.channels()));
             opened.unload();
             self.said.extend(opened.drain());
         }
         true
+    }
+
+    fn abx_tap(&mut self) -> Option<std::sync::mpsc::Receiver<crate::abx::LiveTapSnapshot>> {
+        self.opened.as_mut()?.abx_tap()
+    }
+
+    fn abx_attach(
+        &mut self,
+        takeover: Box<crate::abx::AbxTakeover>,
+    ) -> Result<Arc<AtomicBool>, Box<crate::abx::AbxTakeover>> {
+        let Some(opened) = self.opened.as_mut() else {
+            return Err(takeover);
+        };
+        opened.abx_attach_raw(takeover)?;
+        self.abx_active.store(true, Ordering::Release);
+        Ok(Arc::clone(&self.abx_active))
     }
 
     fn stale(&self) -> bool {

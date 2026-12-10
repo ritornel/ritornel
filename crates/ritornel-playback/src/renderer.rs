@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 pub use ritornel_audio::{FileFacts, decode::Format, gain::ReplayGain};
 use ritornel_contract::{Id, OutputMode, OutputProblemReason};
 
+use crate::abx::{AbxTakeover, LiveTapSnapshot};
 use crate::arriving::Arriving;
 
 fn output_unreachable(msg: &str) -> RenderError {
@@ -865,6 +866,21 @@ pub trait Renderer: Debug + Send {
 
     /// The ReplayGain the tracks loaded or queued from now on play at.
     fn set_replay_gain(&mut self, _gain: ReplayGain) {}
+
+    /// Captures a one-shot 512-frame pre-volume mono snapshot from the active
+    /// output callback for ±0-sample ABX live handoff.
+    fn abx_tap(&mut self) -> Option<std::sync::mpsc::Receiver<LiveTapSnapshot>> {
+        None
+    }
+
+    /// Attaches an inline [`AbxTakeover`] directly to the open local audio
+    /// callback, returning a guard flag kept `true` while ABX owns the stream.
+    fn abx_attach(
+        &mut self,
+        takeover: Box<AbxTakeover>,
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, Box<AbxTakeover>> {
+        Err(takeover)
+    }
 
     /// The player's own volume, 0 to 1, taken up at once with a short
     /// ramp.

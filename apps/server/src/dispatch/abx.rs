@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(feature = "transcode")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "transcode")]
+use std::time::Duration;
 
 use ritornel_contract::{
     AbxAction, AbxBlindMode, AbxControlParams, AbxPhase, AbxPrepareParams, AbxProfileInfo, AbxSlot,
@@ -40,6 +42,8 @@ use ritornel_transcode::{
     encode_f32_pcm, probe_aac,
 };
 
+#[cfg(feature = "transcode")]
+use super::StoreHandles;
 use super::{Core, Stores, lock};
 
 /// Default trial count when the client leaves `trialCount` unset.
@@ -1248,12 +1252,6 @@ impl Core {
             let (track_info, master_path, master_facts) =
                 self.resolve_abx_master(stores, params.track_id)?;
 
-            // Capture main player's playhead and play state before pausing it, so
-            // opening ABX on the currently playing track hands off seamlessly.
-            let (initial_volume, initial_position_ms, was_playing_same_track) =
-                self.own_handoff_for_abx(params.track_id);
-            self.pause_own_for_abx(stores);
-
             let blind_mode = params.blind_mode.unwrap_or(AbxBlindMode::Classic);
             let abxy_mode = params.abxy_mode.unwrap_or(false);
             let trial_count = params
@@ -1261,6 +1259,19 @@ impl Core {
                 .unwrap_or(DEFAULT_TRIAL_COUNT)
                 .clamp(MIN_TRIALS, MAX_TRIALS);
             let reveal_each_trial = params.reveal_each_trial.unwrap_or(false);
+
+            // Inspect the local player before deciding whether to pause up front:
+            // if it is already playing this exact track in Classic mode, keep it
+            // running uninterrupted during decode and take over inside the exact
+            // same audio callback for a 0.00 ms, ±0-sample handoff.
+            let (initial_volume, initial_position_ms, was_playing_same_track, live_spec) =
+                self.own_handoff_for_abx(params.track_id);
+            let attempt_live_takeover =
+                blind_mode == AbxBlindMode::Classic && was_playing_same_track;
+            let handles = stores.handles();
+            if !attempt_live_takeover {
+                self.pause_own_with_handles(&handles);
+            }
 
             let cancel = Arc::new(AtomicBool::new(false));
             let gen_id = {
@@ -1285,20 +1296,25 @@ impl Core {
                 return Ok(snapshot);
             };
 
-            // Stage 1 (~40 ms): decode master and open live Lossless playback right
-            // away so the user sees the waveform and hears Lossless immediately;
-            // Stage 2 encodes the initial lossy rung in the background and hot-swaps.
+            let track_id = params.track_id;
+            // Stage 1 (~40 ms): decode master and seamlessly take over live
+            // playback (or open standalone Lossless playback); Stage 2 encodes
+            // the initial lossy rung in the background and hot-swaps.
             let _ = std::thread::Builder::new()
                 .name("ritornel-abx-prep".to_owned())
                 .spawn(move || {
                     let decoded = decode_master_and_start(MasterStartJob {
                         core: &core,
+                        handles: &handles,
+                        track_id,
                         master_path: &master_path,
                         master_facts,
                         output: &output,
+                        live_spec,
                         curve,
                         initial_volume,
                         initial_position_ms,
+                        attempt_live_takeover,
                         auto_play: blind_mode == AbxBlindMode::Classic && was_playing_same_track,
                         blind_mode,
                         cancel: &cancel,
@@ -1844,7 +1860,7 @@ impl Core {
     }
 
     #[cfg(feature = "transcode")]
-    fn pause_own_for_abx(&self, stores: &Stores) {
+    fn pause_own_with_handles(&self, handles: &StoreHandles) {
         if !self.has_player() {
             return;
         }
@@ -1855,14 +1871,16 @@ impl Core {
             player_id: None,
             command_id: cmd_id.into(),
         };
-        let handles = stores.handles();
-        let _ = self.playback_pause(&handles, &self.own, &params);
+        let _ = self.playback_pause(handles, &self.own, &params);
     }
 
-    /// Reads the local player's volume, plus playhead position and active play
-    /// state if it is currently parked on `track_id`.
+    /// Reads the local player's volume, playhead position, active play state,
+    /// and open output spec when it is currently parked on `track_id`.
     #[cfg(feature = "transcode")]
-    fn own_handoff_for_abx(&self, track_id: ritornel_contract::TrackId) -> (f32, u64, bool) {
+    fn own_handoff_for_abx(
+        &self,
+        track_id: ritornel_contract::TrackId,
+    ) -> (f32, u64, bool, Option<ritornel_transcode::PcmSpec>) {
         let appearance: Id = track_id.into();
         self.own
             .try_lock_player()
@@ -1871,7 +1889,11 @@ impl Core {
             .and_then(|guard| {
                 guard.as_ref().map(|p| {
                     let st = p.state();
-                    let vol = st.volume.clamp(0.0, 1.0) as f32;
+                    let vol = if st.muted {
+                        0.0
+                    } else {
+                        st.volume.clamp(0.0, 1.0) as f32
+                    };
                     let same_track = st
                         .current
                         .as_ref()
@@ -1883,10 +1905,16 @@ impl Core {
                         0
                     };
                     let playing = same_track && st.status == Status::Playing;
-                    (vol, pos, playing)
+                    let spec = (playing && st.output.1 > 0 && st.output.2 > 0).then_some(
+                        ritornel_transcode::PcmSpec {
+                            rate: st.output.1,
+                            channels: usize::try_from(st.output.2).unwrap_or(2),
+                        },
+                    );
+                    (vol, pos, playing, spec)
                 })
             })
-            .unwrap_or((1.0, 0, false))
+            .unwrap_or((1.0, 0, false, None))
     }
 }
 
@@ -2009,12 +2037,16 @@ fn encode_rung_from_master(job: RungEncodeJob<'_>) -> Result<(AbxLossyRung, AbxD
 #[cfg(feature = "transcode")]
 struct MasterStartJob<'a> {
     core: &'a Arc<Core>,
+    handles: &'a StoreHandles,
+    track_id: ritornel_contract::TrackId,
     master_path: &'a std::path::Path,
     master_facts: FileFacts,
     output: &'a Output,
+    live_spec: Option<ritornel_transcode::PcmSpec>,
     curve: VolumeCurve,
     initial_volume: f32,
     initial_position_ms: u64,
+    attempt_live_takeover: bool,
     auto_play: bool,
     blind_mode: AbxBlindMode,
     cancel: &'a Arc<AtomicBool>,
@@ -2024,24 +2056,86 @@ struct MasterStartJob<'a> {
 type MasterStarted = (Arc<AbxMaster>, AbxPlayer, bool, bool);
 
 #[cfg(feature = "transcode")]
+fn try_live_takeover(
+    core: &Arc<Core>,
+    handles: &StoreHandles,
+    master: &AbxMaster,
+    track_id: ritornel_contract::TrackId,
+    volume: f32,
+    curve: VolumeCurve,
+) -> Option<AbxPlayer> {
+    let appearance: Id = track_id.into();
+    let (span, est_pos_ms, rate, channels, rx) = {
+        let mut guard = core.own.try_lock_player().ok().flatten()?;
+        let p = guard.as_mut()?;
+        p.abx_live_tap(appearance)?
+    };
+    if rate != master.spec().rate || channels != master.spec().channels {
+        return None;
+    }
+    let snap = rx.recv_timeout(Duration::from_millis(180)).ok()?;
+    if snap.span != span || snap.rate != rate || snap.channels != channels {
+        return None;
+    }
+
+    let est_end_frame = usize::try_from(u128::from(est_pos_ms) * u128::from(rate) / 1000)
+        .unwrap_or(0)
+        .saturating_add(snap.samples.len());
+    let (frame_offset, handoff_gain) = match master.locate_live_slice(&snap.samples, est_end_frame)
+    {
+        Some((matched_end, gain, corr)) if corr > 0.85 => {
+            (Some(matched_end as i64 - snap.consumed_end as i64), gain)
+        }
+        _ => (None, 1.0),
+    };
+
+    let (takeover, pending) = AbxPlayer::prepare_takeover(
+        master,
+        volume,
+        curve,
+        snap.span,
+        frame_offset,
+        est_pos_ms,
+        handoff_gain,
+    );
+
+    let attached = {
+        let mut guard = core.own.try_lock_player().ok().flatten()?;
+        let p = guard.as_mut()?;
+        p.abx_live_attach(appearance, snap.span, Box::new(takeover))
+            .ok()?
+    };
+
+    // Pause the main player immediately behind the 5 ms in-callback crossfade
+    // so playback state and listening history stop cleanly at this exact frame.
+    core.pause_own_with_handles(handles);
+    Some(pending.finish(attached))
+}
+
+#[cfg(feature = "transcode")]
 fn decode_master_and_start(job: MasterStartJob<'_>) -> Result<MasterStarted, String> {
     let MasterStartJob {
         core,
+        handles,
+        track_id,
         master_path,
         master_facts,
         output,
+        live_spec,
         curve,
         initial_volume,
         initial_position_ms,
+        attempt_live_takeover,
         auto_play,
         blind_mode,
         cancel,
     } = job;
 
-    let master = Arc::new(
-        AbxMaster::decode(master_path, Some(master_facts), output)
-            .map_err(|e| format!("could not decode master: {}", e.message))?,
-    );
+    let decoded = match live_spec {
+        Some(spec) => AbxMaster::decode_to_spec(master_path, Some(master_facts), spec),
+        None => AbxMaster::decode(master_path, Some(master_facts), output),
+    };
+    let master = Arc::new(decoded.map_err(|e| format!("could not decode master: {}", e.message))?);
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled".to_owned());
     }
@@ -2051,6 +2145,17 @@ fn decode_master_and_start(job: MasterStartJob<'_>) -> Result<MasterStarted, Str
         AbxBlindMode::DoubleBlind => coin_flip(&*core.entropy).map_err(|e| e.message)?,
     };
     let current_x_is_a = coin_flip(&*core.entropy).map_err(|e| e.message)?;
+
+    if attempt_live_takeover
+        && let Some(player) =
+            try_live_takeover(core, handles, &master, track_id, initial_volume, curve)
+    {
+        return Ok((master, player, a_is_lossless, current_x_is_a));
+    }
+    if attempt_live_takeover {
+        // Fallback if the track stopped/changed during the ~40 ms decode.
+        core.pause_own_with_handles(handles);
+    }
 
     let player = AbxPlayer::start(
         &master,

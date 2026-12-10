@@ -45,7 +45,7 @@ const PREPARE_POLL: Duration = Duration::from_millis(100);
 /// Polling cadence while ABX audio is playing, for smooth waveform playhead motion.
 const PLAY_POLL: Duration = Duration::from_millis(75);
 /// Minimum interval between seek RPCs while dragging across the waveform.
-const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(55);
+const SEEK_DRAG_INTERVAL: Duration = Duration::from_millis(90);
 /// Default loop length when setting `[` or `]` without the opposite bound.
 const DEFAULT_LOOP_SPAN_MS: u64 = 6_000;
 /// Loop length auto-carved around a codec-error hotspot (`H`).
@@ -56,6 +56,8 @@ const MIN_LOOP_SPAN_MS: u64 = 250;
 const NUDGE_MS: u64 = 3_000;
 /// Hit radius in pixels for grabbing loop start/end handles on the waveform.
 const LOOP_HANDLE_HIT_PX: f32 = 10.0;
+/// Pointer travel in pixels before a waveform click becomes a drag scrub.
+const SCRUB_DRAG_DEADZONE_PX: f32 = 4.0;
 
 /// Trial count presets offered in the test bar.
 const TRIAL_PRESETS: [u32; 4] = [8, 10, 16, 20];
@@ -90,10 +92,23 @@ fn control_base(action: AbxAction) -> AbxControlParams {
 /// Active pointer gesture on the waveform scrubber canvas.
 #[derive(Debug, Clone, Copy)]
 enum WaveDrag {
-    Scrub(u64),
-    LoopStart { start: u64, end: u64 },
-    LoopEnd { start: u64, end: u64 },
-    LoopCreate { anchor: u64, current: u64 },
+    Scrub {
+        anchor_x: f32,
+        ms: u64,
+        dragged: bool,
+    },
+    LoopStart {
+        start: u64,
+        end: u64,
+    },
+    LoopEnd {
+        start: u64,
+        end: u64,
+    },
+    LoopCreate {
+        anchor: u64,
+        current: u64,
+    },
 }
 
 /// Destructive mid-test action awaiting inline confirmation so unrevealed trials
@@ -132,6 +147,7 @@ pub(crate) struct AbxStudio {
     /// Active drag interaction on the waveform (scrub, loop resize, Shift+drag).
     wave_drag: Option<WaveDrag>,
     last_drag_seek: Option<Instant>,
+    last_seek_sent_ms: Option<u64>,
     /// Zoom waveform view tightly into the active loop region.
     loop_zoom: bool,
     /// Index for cycling through the top 3 codec-error hotspots (`H`).
@@ -200,6 +216,7 @@ impl AbxStudio {
             vol_bounds: Rc::default(),
             wave_drag: None,
             last_drag_seek: None,
+            last_seek_sent_ms: None,
             loop_zoom: false,
             hotspot_cursor: 0,
             show_spectrum: false,
@@ -578,6 +595,7 @@ impl AbxStudio {
             .state
             .as_ref()
             .map_or(position_ms, |s| position_ms.min(s.duration_ms));
+        self.last_seek_sent_ms = Some(clamped);
         if let Some(state) = &mut self.state {
             state.position_ms = clamped;
         }
@@ -1033,7 +1051,7 @@ impl AbxStudio {
 
     fn displayed_pos_ms(&self, state: &AbxState) -> u64 {
         match self.wave_drag {
-            Some(WaveDrag::Scrub(ms)) => ms.min(state.duration_ms),
+            Some(WaveDrag::Scrub { ms, .. }) => ms.min(state.duration_ms),
             _ => state.position_ms.min(state.duration_ms),
         }
     }
@@ -1774,7 +1792,11 @@ impl AbxStudio {
                             return;
                         }
                     }
-                    abx.wave_drag = Some(WaveDrag::Scrub(ms));
+                    abx.wave_drag = Some(WaveDrag::Scrub {
+                        anchor_x: f32::from(event.position.x),
+                        ms,
+                        dragged: false,
+                    });
                     abx.last_drag_seek = Some(Instant::now());
                     abx.seek_to(ms, cx);
                 }),
@@ -1792,11 +1814,32 @@ impl AbxStudio {
                     return;
                 };
                 match drag {
-                    WaveDrag::Scrub(_) => {
-                        abx.wave_drag = Some(WaveDrag::Scrub(ms));
-                        let should_send = abx
-                            .last_drag_seek
-                            .is_none_or(|t| t.elapsed() >= SEEK_DRAG_INTERVAL);
+                    WaveDrag::Scrub {
+                        anchor_x,
+                        ms: prev,
+                        dragged,
+                    } => {
+                        let dragged = dragged
+                            || (f32::from(event.position.x) - anchor_x).abs()
+                                >= SCRUB_DRAG_DEADZONE_PX;
+                        if !dragged {
+                            return;
+                        }
+                        if ms == prev {
+                            return;
+                        }
+                        abx.wave_drag = Some(WaveDrag::Scrub {
+                            anchor_x,
+                            ms,
+                            dragged: true,
+                        });
+                        let far_enough = abx
+                            .last_seek_sent_ms
+                            .is_none_or(|sent| sent.abs_diff(ms) >= 120);
+                        let should_send = far_enough
+                            && abx
+                                .last_drag_seek
+                                .is_none_or(|t| t.elapsed() >= SEEK_DRAG_INTERVAL);
                         if should_send {
                             abx.last_drag_seek = Some(Instant::now());
                             abx.seek_to(ms, cx);
@@ -1831,8 +1874,18 @@ impl AbxStudio {
                     };
                     let ms = abx.wave_ms_at(event.position.x);
                     match drag {
-                        WaveDrag::Scrub(last) => {
-                            abx.seek_to(ms.unwrap_or(last), cx);
+                        WaveDrag::Scrub {
+                            ms: last, dragged, ..
+                        } => {
+                            // Single click (even with tiny pointer jitter) already sent
+                            // its one seek on mouse_down; only commit on mouse_up after
+                            // an intentional drag.
+                            if dragged {
+                                let target = ms.unwrap_or(last);
+                                if abx.last_seek_sent_ms != Some(target) {
+                                    abx.seek_to(target, cx);
+                                }
+                            }
                         }
                         WaveDrag::LoopStart { start, end } => {
                             let s = ms
