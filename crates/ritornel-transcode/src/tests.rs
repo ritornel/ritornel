@@ -181,6 +181,7 @@ fn fake_encoding_and_key_track_the_inputs_and_preserve_existing_files() {
                 blake3::hash(b"test"),
                 &path,
                 &AtomicBool::new(false),
+                Priority::Background,
             )
             .unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -212,7 +213,8 @@ fn fake_encoding_and_key_track_the_inputs_and_preserve_existing_files() {
                 mp3(),
                 blake3::hash(b"test"),
                 &path,
-                &AtomicBool::new(true)
+                &AtomicBool::new(true),
+                Priority::Background,
             )
             .unwrap_err()
             .kind(),
@@ -227,7 +229,8 @@ fn fake_encoding_and_key_track_the_inputs_and_preserve_existing_files() {
                 mp3(),
                 blake3::hash(b"test"),
                 &path,
-                &AtomicBool::new(false)
+                &AtomicBool::new(false),
+                Priority::Background,
             )
             .is_err()
     );
@@ -463,6 +466,7 @@ fn a_master_deeper_than_flac_holds_is_not_cut_short_unless_a_ceiling_says_so() {
             blake3::hash(b"key"),
             &out,
             &AtomicBool::new(false),
+            Priority::Background,
         )
     };
     let refused = encode(flac).unwrap_err();
@@ -565,6 +569,7 @@ fn floating_point_is_too_deep_whatever_the_decoder_says_of_its_bits() {
                 blake3::hash(b"key"),
                 &out,
                 &AtomicBool::new(false),
+                Priority::Background,
             )
             .unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
@@ -634,6 +639,7 @@ fn a_hi_res_master_is_brought_down_to_the_same_flac_every_time() {
                 blake3::hash(b"key"),
                 &path,
                 &AtomicBool::new(false),
+                Priority::Background,
             )
             .unwrap();
         path
@@ -661,6 +667,7 @@ fn a_hi_res_master_is_brought_down_to_the_same_flac_every_time() {
             blake3::hash(b"key"),
             &exact,
             &AtomicBool::new(false),
+            Priority::Background,
         )
         .unwrap();
     let samples = |path: &Path| {
@@ -708,6 +715,7 @@ fn installed_encoders_write_gapless_audio() {
                     blake3::hash(b"test"),
                     &path,
                     &AtomicBool::new(false),
+                    Priority::Background,
                 )
                 .unwrap();
             let bytes = std::fs::read(&path).unwrap();
@@ -745,6 +753,7 @@ fn installed_encoders_write_gapless_audio() {
                         blake3::hash(b"test"),
                         &path,
                         &AtomicBool::new(false),
+                        Priority::Background,
                     )
                     .unwrap();
                 assert_eq!(bytes, std::fs::read(&path).unwrap());

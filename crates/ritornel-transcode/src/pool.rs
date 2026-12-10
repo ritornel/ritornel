@@ -7,7 +7,7 @@ mod workers;
 use super::cache::Object;
 use super::{
     Artwork, AudioAsset, CacheEntry, Codec, Derivative, Encoder, EncoderId, GainTags, Package,
-    PackageSource, Pcm, Pin, PinOwner, Profile, ReplayGain, Tags, TranscodeCache,
+    PackageSource, Pcm, Pin, PinOwner, Priority, Profile, ReplayGain, Tags, TranscodeCache,
 };
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use futures_util::{StreamExt, stream};
@@ -178,6 +178,18 @@ struct KeyWork {
     keys: Arc<Keys>,
     future: Mutex<Option<WeakShared<Pending>>>,
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Elevated when an interactive caller starts or joins this flight.
+    interactive: AtomicBool,
+}
+
+impl KeyWork {
+    fn priority(&self, base: Priority) -> Priority {
+        if base == Priority::Interactive || self.interactive.load(Ordering::Acquire) {
+            Priority::Interactive
+        } else {
+            Priority::Background
+        }
+    }
 }
 
 impl Drop for KeyWork {
@@ -219,6 +231,7 @@ impl Context {
     fn flight<F: Future<Output = ResultEntry> + Send + 'static>(
         &self,
         key: blake3::Hash,
+        priority: Priority,
         make: impl FnOnce(Arc<KeyWork>) -> F,
     ) -> Shared<Pending> {
         let slot = {
@@ -237,6 +250,7 @@ impl Context {
                     keys: self.keys.clone(),
                     future: Mutex::default(),
                     gate: Arc::default(),
+                    interactive: AtomicBool::new(priority == Priority::Interactive),
                 });
                 keys.insert(key, Arc::downgrade(&slot));
                 slot
@@ -252,8 +266,15 @@ impl Context {
         if let Some(running) = current.as_ref().and_then(WeakShared::upgrade)
             && !matches!(running.peek(), Some(Err(_)))
         {
+            if priority == Priority::Interactive {
+                slot.interactive.store(true, Ordering::Release);
+                self.index.promote(key);
+                self.workers.promote(key);
+            }
             return running;
         }
+        slot.interactive
+            .store(priority == Priority::Interactive, Ordering::Release);
         let running = make(slot.clone()).boxed().shared();
         *current = running.downgrade();
         running
@@ -264,27 +285,30 @@ impl Context {
         master: Master,
         encoding: Encoding,
         object: Object,
+        priority: Priority,
     ) -> Shared<Pending> {
         let ctx = self.clone();
-        self.flight(object.key, move |slot| async move {
-            if let Some(hit) = ctx.lookup(slot.clone(), object).await? {
+        self.flight(object.key, priority, move |slot| async move {
+            if let Some(hit) = ctx.lookup(slot.clone(), object, priority).await? {
                 return Ok(hit);
             }
-            ctx.ensure(slot, object, move |out, cancel| {
+            let effective_slot = slot.clone();
+            ctx.ensure(slot, object, priority, move |out, cancel| {
+                let effective = effective_slot.priority(priority);
                 let pcm = Pcm::open(&master.path, Some(master.facts))?
                     .known_as(master.asset, master.gain.unwrap_or_default());
                 encoding
                     .backend
-                    .encode(pcm, encoding.profile, object.key, out, cancel)
+                    .encode(pcm, encoding.profile, object.key, out, cancel, effective)
             })
             .await
         })
     }
 
-    async fn encode(self: &Arc<Self>, item: EncodeItem) -> ResultEntry {
+    async fn encode(self: &Arc<Self>, item: EncodeItem, priority: Priority) -> ResultEntry {
         let EncodeItem { master, encoding } = item;
         let object = encoding.derivative(&master)?;
-        self.derivative(master, encoding, object).await
+        self.derivative(master, encoding, object, priority).await
     }
 
     /// A place among the copies that stand, waited for while all are taken.
@@ -312,12 +336,13 @@ impl Context {
         self: &Arc<Self>,
         slot: Arc<KeyWork>,
         object: Object,
+        priority: Priority,
         produce: impl FnOnce(&std::path::Path, &AtomicBool) -> std::io::Result<()> + Send + 'static,
     ) -> ResultEntry {
         let ctx = self.clone();
         Ok(self
             .workers
-            .run(Some(slot), move |cancel| {
+            .run(Some(slot), priority, move |cancel| {
                 let pin = ctx.pin()?;
                 let entry = ctx
                     .cache
@@ -331,10 +356,11 @@ impl Context {
         self: &Arc<Self>,
         slot: Arc<KeyWork>,
         object: Object,
+        priority: Priority,
     ) -> Result<Option<Arc<Lease>>, Error> {
         let ctx = self.clone();
         self.index
-            .run(Some(slot), move |_| {
+            .run(Some(slot), priority, move |_| {
                 let pin = ctx.pin()?;
                 let hit = ctx.cache.lookup(&ctx.store, object, pin)?;
                 Ok(hit.map(|entry| ctx.lease(pin, entry)))
@@ -662,9 +688,6 @@ impl TranscodePool {
         cache: TranscodeCache,
         workers: NonZeroUsize,
     ) -> Result<Self, Error> {
-        if workers.get() > tokio::sync::Semaphore::MAX_PERMITS {
-            return Err(Error::Invalid("too many transcode workers"));
-        }
         let (threads, join) = Workers::new(workers.get(), "transcode");
         let (index, join_index) = Workers::new(1, "transcode cache");
         Ok(Self {
@@ -690,7 +713,7 @@ impl TranscodePool {
         let lease = self
             .context
             .index
-            .run(None, move |_| {
+            .run(None, Priority::Interactive, move |_| {
                 let pin = Pin {
                     id: ctx.store.new_id()?,
                     owner: PinOwner::HttpTransfer,
@@ -728,7 +751,7 @@ impl TranscodePool {
         let context = self.context.clone();
         self.context
             .workers
-            .run(None, move |cancel| {
+            .run(None, Priority::Background, move |cancel| {
                 #[cfg(test)]
                 {
                     let hold = context.before_copy.lock().unwrap().take();
@@ -771,10 +794,13 @@ impl TranscodePool {
                 }
                 RecipeAudio::Encode(
                     self.context
-                        .encode(EncodeItem {
-                            master: master.clone(),
-                            encoding,
-                        })
+                        .encode(
+                            EncodeItem {
+                                master: master.clone(),
+                                encoding,
+                            },
+                            Priority::Background,
+                        )
                         .await?,
                 )
             }
@@ -832,6 +858,25 @@ impl TranscodePool {
         Some(self.prepare_in(slot, item).await)
     }
 
+    /// Ensures a single encode is in the cache at the given [`Priority`].
+    ///
+    /// Interactive requests are admitted ahead of queued background work (and
+    /// promote any matching queued background flight) and spawn external
+    /// encoders at the server's inherited OS priority; an encode already
+    /// spawned in the background keeps its lowered OS priority if joined
+    /// mid-run. Dropping this future withdraws the wait.
+    pub async fn encode<'pool>(
+        &'pool self,
+        item: EncodeItem,
+        priority: Priority,
+    ) -> Result<Encoded<'pool>, Arc<Error>> {
+        let lease = self.context.encode(item, priority).await?;
+        Ok(Encoded {
+            lease,
+            _pool: std::marker::PhantomData,
+        })
+    }
+
     /// Has each encode in the cache and hands `each` what came of it as it
     /// is known, by its place in `items`. One that fails says nothing of the
     /// others. An encode is held until what `each` was handed is dropped.
@@ -858,7 +903,9 @@ impl TranscodePool {
         mut each: impl FnMut(usize, Result<Encoded<'pool>, Arc<Error>>),
     ) -> Result<(), Error> {
         let mut pending = stream::iter(items.into_iter().enumerate())
-            .map(|(index, item)| async move { (index, self.context.encode(item).await) })
+            .map(|(index, item)| async move {
+                (index, self.context.encode(item, Priority::Background).await)
+            })
             .buffer_unordered(limit.min(self.workers).get());
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

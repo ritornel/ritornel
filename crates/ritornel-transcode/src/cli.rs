@@ -3,7 +3,8 @@
 use super::PcmSpec;
 use super::quantise::Quantiser;
 use super::{
-    Encoder, EncoderId, Mp3, Pcm, Profile, Target, Vbr, check_cancel, master_error, publish, staged,
+    Encoder, EncoderId, Mp3, Pcm, Priority, Profile, Target, Vbr, check_cancel, master_error,
+    publish, staged,
 };
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
@@ -32,6 +33,7 @@ impl Encoder for LameEncoder {
         _key: blake3::Hash,
         output: &Path,
         cancel: &AtomicBool,
+        priority: Priority,
     ) -> io::Result<()> {
         let Target::Mp3 { mode } = profile.target else {
             return Err(io::Error::other("expected MP3 profile"));
@@ -55,6 +57,7 @@ impl Encoder for LameEncoder {
             },
             output,
             cancel,
+            priority,
         )
     }
 }
@@ -116,6 +119,7 @@ impl Encoder for OpusEncoder {
         key: blake3::Hash,
         output: &Path,
         cancel: &AtomicBool,
+        priority: Priority,
     ) -> io::Result<()> {
         // opusenc chooses a random stream serial by default. Each derivative
         // is a single Ogg logical stream, with a reproducible serial.
@@ -132,6 +136,7 @@ impl Encoder for OpusEncoder {
             },
             output,
             cancel,
+            priority,
         )
     }
 }
@@ -150,6 +155,7 @@ impl Encoder for FlacEncoder {
         _key: blake3::Hash,
         output: &Path,
         cancel: &AtomicBool,
+        priority: Priority,
     ) -> io::Result<()> {
         if !self.supports(profile) {
             return Err(io::Error::other("expected FLAC profile"));
@@ -178,6 +184,7 @@ impl Encoder for FlacEncoder {
             },
             output,
             cancel,
+            priority,
         )
     }
 }
@@ -370,6 +377,7 @@ pub(crate) fn encode(
     feed: Feed,
     output: &Path,
     cancel: &AtomicBool,
+    priority: Priority,
 ) -> io::Result<()> {
     check_cancel(cancel)?;
     let Feed {
@@ -383,7 +391,10 @@ pub(crate) fn encode(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(stderr.try_clone()?);
-    let child = crate::platform::spawn_in_background(cmd);
+    let child = match priority {
+        Priority::Interactive => crate::platform::spawn_hidden(cmd),
+        Priority::Background => crate::platform::spawn_in_background(cmd),
+    };
     // Release the command's handle too, so Windows can remove the diagnostic file.
     cmd.stderr(Stdio::null());
     let mut child = child?;
@@ -594,12 +605,11 @@ mod tests {
         assert!(version("opusenc", "opusenc opus-tools 0.2").is_err());
     }
     #[cfg(unix)]
-    #[test]
-    fn an_encoder_runs_at_a_lower_priority() {
+    fn encoded_nice(priority: Priority) -> i32 {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("audio");
-        // It looks at its priority once it has read all it is fed, which is
-        // after the spawn, and writes it as what it encoded.
+        // The child reads its nice value after stdin closes, so any post-spawn
+        // priority adjustment has already taken effect.
         encode(
             Command::new("sh").args(["-c", r#"cat >/dev/null; ps -o nice= -p $$ >"$1""#]),
             from_stdin,
@@ -610,10 +620,30 @@ mod tests {
             },
             &output,
             &AtomicBool::new(false),
+            priority,
         )
         .unwrap();
-        let nice = std::fs::read_to_string(output).unwrap();
-        assert!(nice.trim().parse::<i32>().unwrap() >= 10, "{nice}");
+        std::fs::read_to_string(output)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_encoder_runs_at_a_lower_priority() {
+        let ours = rustix::process::getpriority_process(None).unwrap();
+        let nice = encoded_nice(Priority::Background);
+        assert!(nice >= ours.max(10), "nice={nice}, ours={ours}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_encoder_keeps_inherited_priority() {
+        let ours = rustix::process::getpriority_process(None).unwrap();
+        let nice = encoded_nice(Priority::Interactive);
+        assert_eq!(nice, ours, "nice={nice}, ours={ours}");
     }
 
     #[test]
@@ -638,6 +668,7 @@ mod tests {
                 },
                 &Path::new(&dir).join("audio"),
                 &AtomicBool::new(false),
+                Priority::Background,
             )
             .unwrap_err();
             assert!(error.to_string().contains("encoder exited"), "{error}");
@@ -683,7 +714,8 @@ mod tests {
                     from_stdin,
                     feed,
                     &output,
-                    &AtomicBool::new(false)
+                    &AtomicBool::new(false),
+                    Priority::Background,
                 )
                 .is_err()
             );

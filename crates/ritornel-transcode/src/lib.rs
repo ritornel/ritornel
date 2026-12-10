@@ -225,6 +225,17 @@ impl EncoderId {
     }
 }
 
+/// Scheduling priority for transcode work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    /// Admitted ahead of queued background work and spawned at the server's
+    /// inherited OS priority.
+    Interactive,
+    /// Yields queued worker slots to interactive work and spawns external
+    /// encoders at lowered OS priority.
+    Background,
+}
+
 /// An encoder consumes one PCM stream, publishing only a complete new file.
 /// Missing optional programs return Ok(None) at probe time.
 pub trait Encoder: Send + Sync {
@@ -238,6 +249,7 @@ pub trait Encoder: Send + Sync {
         key: blake3::Hash,
         output: &Path,
         cancel: &AtomicBool,
+        priority: Priority,
     ) -> io::Result<()>;
 }
 
@@ -264,6 +276,7 @@ impl Encoder for FakeEncoder {
         _key: blake3::Hash,
         output: &Path,
         cancel: &AtomicBool,
+        _priority: Priority,
     ) -> io::Result<()> {
         if !self.supports(profile) {
             return Err(io::Error::other("unsupported fake encoder profile"));

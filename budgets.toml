@@ -51,8 +51,9 @@
 # and an album credit voted on by who it names, then taken, cleared and previewed as one group.
 # 2026-12-09: 4 lines to trim NUL terminators from tag values and keep NUL out of name keys.
 # 2026-12-09: 49 lines for macOS Homebrew encoder PATH fallback in `ritornel-transcode` (#769).
-cutover_max_shipped_loc = 182244
-max_shipped_loc = 182244
+# 2026-12-09: 157 lines for two-lane Priority::Interactive/Background scheduling in `TranscodePool`.
+cutover_max_shipped_loc = 182401
+max_shipped_loc = 182401
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -217,10 +218,12 @@ baseline_loc = 0
 shipped = true
 max_loc = 100
 
+# 2026-12-09: raised from 3050 to 3150 (+157 shipped lines, measured 3104) for two-lane
+# Priority::Interactive/Background scheduling and single-flight promotion in `TranscodePool`.
 [crates."crates/ritornel-transcode"]
 baseline_loc = 0
 shipped = true
-max_loc = 3050
+max_loc = 3150
 
 [crates."crates/ritornel-windows"]
 baseline_loc = 1207

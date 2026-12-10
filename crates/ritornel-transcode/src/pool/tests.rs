@@ -88,6 +88,8 @@ async fn batch<'pool>(
 }
 
 struct Started {
+    key: blake3::Hash,
+    priority: Priority,
     finish: mpsc::Sender<io::Result<()>>,
     thread: std::thread::ThreadId,
 }
@@ -129,13 +131,16 @@ impl Encoder for Held {
         &self,
         _pcm: Pcm,
         _profile: Profile,
-        _key: blake3::Hash,
+        key: blake3::Hash,
         output: &Path,
         cancel: &AtomicBool,
+        priority: Priority,
     ) -> io::Result<()> {
         let (finish, result) = mpsc::channel();
         self.0
             .send(Started {
+                key,
+                priority,
                 finish,
                 thread: std::thread::current().id(),
             })
@@ -575,10 +580,13 @@ async fn a_rebuild_that_was_abandoned_keeps_its_place_until_its_worker_is_done()
         Some(Box::new(move || saw.store(true, Ordering::Release)));
     let mut retry = Box::pin(copy.reader());
     assert!(retry.as_mut().now_or_never().is_none());
-    tokio::time::timeout(WAIT, context.workers.run(None, |_| Ok(())))
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(
+        WAIT,
+        context.workers.run(None, Priority::Background, |_| Ok(())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(!again.load(Ordering::Acquire));
     assert_eq!(free(), 0);
     assert!(scratch_files(&setup) <= PREPARED);
@@ -738,6 +746,7 @@ impl Encoder for Copies {
         _: blake3::Hash,
         output: &Path,
         _: &AtomicBool,
+        _: Priority,
     ) -> io::Result<()> {
         fs::copy(fixture("a.mp3"), output).map(|_| ())
     }
@@ -789,6 +798,7 @@ async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
             _: blake3::Hash,
             out: &Path,
             cancel: &AtomicBool,
+            priority: Priority,
         ) -> io::Result<()> {
             use super::super::cli::{Feed, encode, from_stdin};
             encode(
@@ -803,6 +813,7 @@ async fn the_last_waiter_cancels_and_reaps_the_cli_and_removes_all_staging() {
                 },
                 out,
                 cancel,
+                priority,
             )
         }
     }
@@ -979,8 +990,9 @@ async fn a_retry_waits_for_cleanup_while_another_track_can_be_copied() {
             k: blake3::Hash,
             out: &Path,
             cancel: &AtomicBool,
+            priority: Priority,
         ) -> io::Result<()> {
-            let result = self.encoder.encode(pcm, p, k, out, cancel);
+            let result = self.encoder.encode(pcm, p, k, out, cancel, priority);
             if cancel.load(Ordering::Acquire) {
                 let (release, wait) = mpsc::channel();
                 self.unwinding.send(release).unwrap();
@@ -1019,4 +1031,369 @@ async fn a_retry_waits_for_cleanup_while_another_track_can_be_copied() {
         .unwrap();
     active.finish.send(Ok(())).unwrap();
     retry.await.unwrap();
+}
+
+async fn wait_for_queued(workers: &Workers, interactive: usize, background: usize) {
+    tokio::time::timeout(WAIT, async {
+        while workers.queued() != (interactive, background) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[expect(clippy::disallowed_methods)]
+fn spawn_encode(
+    pool: &Arc<TranscodePool>,
+    encode_item: EncodeItem,
+    priority: Priority,
+) -> tokio::task::JoinHandle<Result<blake3::Hash, Arc<Error>>> {
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        pool.encode(encode_item, priority)
+            .await
+            .map(|e| e.entry().key())
+    })
+}
+
+#[expect(clippy::disallowed_methods)]
+#[tokio::test]
+async fn interactive_encode_jumps_ahead_of_queued_background_work() {
+    let setup = Setup::new(1, u64::MAX);
+    let (encoder, mut started) = held();
+    let key_of = |n| {
+        let it = item(n, &encoder);
+        it.encoding.derivative(&it.master).unwrap().key
+    };
+
+    // Occupy the single worker with track 0, then queue background tracks 1 and 2.
+    let mut bg0 = Box::pin(setup.pool.encode(item(0, &encoder), Priority::Background));
+    let active0 = wait_for_encoder(&mut bg0, &mut started).await;
+    assert_eq!(active0.key, key_of(0));
+    assert_eq!(active0.priority, Priority::Background);
+
+    let bg1_task = spawn_encode(&setup.pool, item(1, &encoder), Priority::Background);
+    let bg2_task = spawn_encode(&setup.pool, item(2, &encoder), Priority::Background);
+    wait_for_queued(&setup.pool.context.workers, 0, 2).await;
+
+    // Queue an interactive encode for track 3 while the worker is still busy.
+    let fg_task = spawn_encode(&setup.pool, item(3, &encoder), Priority::Interactive);
+    wait_for_queued(&setup.pool.context.workers, 1, 2).await;
+
+    // Release track 0: interactive track 3 must run before queued background tracks 1 and 2.
+    active0.finish.send(Ok(())).unwrap();
+    bg0.await.unwrap();
+
+    let active3 = tokio::time::timeout(WAIT, started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active3.key, key_of(3));
+    assert_eq!(active3.priority, Priority::Interactive);
+    active3.finish.send(Ok(())).unwrap();
+    assert_eq!(fg_task.await.unwrap().unwrap(), key_of(3));
+
+    // Remaining background tracks then drain at Background priority.
+    let active1 = tokio::time::timeout(WAIT, started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active1.priority, Priority::Background);
+    active1.finish.send(Ok(())).unwrap();
+    let active2 = tokio::time::timeout(WAIT, started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active2.priority, Priority::Background);
+    active2.finish.send(Ok(())).unwrap();
+
+    assert_eq!(bg1_task.await.unwrap().unwrap(), key_of(1));
+    assert_eq!(bg2_task.await.unwrap().unwrap(), key_of(2));
+}
+
+#[expect(clippy::disallowed_methods)]
+#[tokio::test]
+async fn interactive_caller_promotes_matching_queued_background_flight() {
+    let setup = Setup::new(1, u64::MAX);
+    let (encoder, mut started) = held();
+    let key_of = |n| {
+        let it = item(n, &encoder);
+        it.encoding.derivative(&it.master).unwrap().key
+    };
+
+    let mut bg0 = Box::pin(setup.pool.encode(item(0, &encoder), Priority::Background));
+    let active0 = wait_for_encoder(&mut bg0, &mut started).await;
+
+    let bg1 = spawn_encode(&setup.pool, item(1, &encoder), Priority::Background);
+    wait_for_queued(&setup.pool.context.workers, 0, 1).await;
+    let bg2 = spawn_encode(&setup.pool, item(2, &encoder), Priority::Background);
+    wait_for_queued(&setup.pool.context.workers, 0, 2).await;
+
+    // Interactive caller asks for track 2, which is behind track 1 in the background queue.
+    let fg2 = spawn_encode(&setup.pool, item(2, &encoder), Priority::Interactive);
+    wait_for_queued(&setup.pool.context.workers, 1, 1).await;
+
+    // Track 2 must jump ahead of track 1 and run once with Interactive priority.
+    active0.finish.send(Ok(())).unwrap();
+    bg0.await.unwrap();
+
+    let next = tokio::time::timeout(WAIT, started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.key, key_of(2));
+    assert_eq!(next.priority, Priority::Interactive);
+    next.finish.send(Ok(())).unwrap();
+
+    assert_eq!(fg2.await.unwrap().unwrap(), key_of(2));
+    assert_eq!(bg2.await.unwrap().unwrap(), key_of(2));
+
+    let last = tokio::time::timeout(WAIT, started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.key, key_of(1));
+    assert_eq!(last.priority, Priority::Background);
+    last.finish.send(Ok(())).unwrap();
+    assert_eq!(bg1.await.unwrap().unwrap(), key_of(1));
+}
+
+#[expect(clippy::disallowed_methods)]
+#[tokio::test]
+async fn cancelled_interactive_waiter_never_leaks_worker_permit() {
+    let setup = Setup::new(1, u64::MAX);
+    let (encoder, mut started) = held();
+
+    let mut bg0 = Box::pin(setup.pool.encode(item(0, &encoder), Priority::Background));
+    let active0 = wait_for_encoder(&mut bg0, &mut started).await;
+
+    let fg = spawn_encode(&setup.pool, item(1, &encoder), Priority::Interactive);
+    wait_for_queued(&setup.pool.context.workers, 1, 0).await;
+    let bg2 = spawn_encode(&setup.pool, item(2, &encoder), Priority::Background);
+    wait_for_queued(&setup.pool.context.workers, 1, 1).await;
+
+    // Abort the queued interactive waiter before track 0 releases its permit.
+    fg.abort();
+    let _ = fg.await;
+
+    active0.finish.send(Ok(())).unwrap();
+    bg0.await.unwrap();
+
+    // Background track 2 must still acquire the worker permit without hanging.
+    let active2 = tokio::time::timeout(WAIT, started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    active2.finish.send(Ok(())).unwrap();
+    bg2.await.unwrap().unwrap();
+}
+
+#[expect(clippy::disallowed_methods)]
+#[tokio::test]
+async fn dropping_waiter_after_permit_handoff_passes_slot_to_next_waiter() {
+    let setup = Setup::new(1, u64::MAX);
+    let (encoder, mut started) = held();
+
+    let mut bg0 = Box::pin(setup.pool.encode(item(0, &encoder), Priority::Background));
+    let active0 = wait_for_encoder(&mut bg0, &mut started).await;
+
+    // Pin un-spawned futures so poll timing stays deterministic.
+    let mut fg = Box::pin(setup.pool.encode(item(1, &encoder), Priority::Interactive));
+    let mut bg2 = Box::pin(setup.pool.encode(item(2, &encoder), Priority::Background));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let _ = fg.as_mut().now_or_never();
+            let _ = bg2.as_mut().now_or_never();
+            if setup.pool.context.workers.queued() == (1, 1) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Release track 0 so its WorkerPermit is sent into `fg`'s oneshot channel,
+    // then drop `fg` before polling it again.
+    active0.finish.send(Ok(())).unwrap();
+    bg0.await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while setup.pool.context.workers.queued().0 != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(fg);
+
+    // Dropping `fg` must drop the buffered WorkerPermit and pass the slot to `bg2`.
+    let active2 = wait_for_encoder(&mut bg2, &mut started).await;
+    active2.finish.send(Ok(())).unwrap();
+    bg2.await.unwrap();
+}
+
+#[expect(clippy::disallowed_methods)]
+#[tokio::test]
+async fn background_retry_after_failed_interactive_flight_resets_priority() {
+    let setup = Setup::new(1, u64::MAX);
+    let (encoder, mut started) = held();
+
+    let mut failed_fg = Box::pin(setup.pool.encode(item(0, &encoder), Priority::Interactive));
+    let active = wait_for_encoder(&mut failed_fg, &mut started).await;
+    assert_eq!(active.priority, Priority::Interactive);
+    active
+        .finish
+        .send(Err(io::Error::other("transient encoder error")))
+        .unwrap();
+    assert!(failed_fg.await.is_err());
+
+    // A subsequent Background retry on the same key must reset to Background priority.
+    let mut retry_bg = Box::pin(setup.pool.encode(item(0, &encoder), Priority::Background));
+    let next = wait_for_encoder(&mut retry_bg, &mut started).await;
+    assert_eq!(next.priority, Priority::Background);
+    next.finish.send(Ok(())).unwrap();
+    retry_bg.await.unwrap();
+}
+
+#[expect(clippy::disallowed_methods)]
+#[tokio::test]
+async fn interactive_join_during_per_key_unwind_elevates_replacement_flight() {
+    struct Unwind {
+        encoder: Held,
+        unwinding: tokio::sync::mpsc::UnboundedSender<mpsc::Sender<()>>,
+    }
+    impl Encoder for Unwind {
+        fn probe(&self) -> io::Result<Option<EncoderId>> {
+            self.encoder.probe()
+        }
+        fn supports(&self, profile: Profile) -> bool {
+            self.encoder.supports(profile)
+        }
+        fn encode(
+            &self,
+            pcm: Pcm,
+            p: Profile,
+            k: blake3::Hash,
+            out: &Path,
+            cancel: &AtomicBool,
+            priority: Priority,
+        ) -> io::Result<()> {
+            let result = self.encoder.encode(pcm, p, k, out, cancel, priority);
+            if cancel.load(Ordering::Acquire) {
+                let (release, wait) = mpsc::channel();
+                self.unwinding.send(release).unwrap();
+                let _ = wait.recv_timeout(WAIT);
+            }
+            result
+        }
+    }
+
+    let setup = Setup::new(2, u64::MAX);
+    let (start, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (unwinding, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let encoder: Arc<dyn Encoder> = Arc::new(Unwind {
+        encoder: Held(start),
+        unwinding,
+    });
+
+    let mut old = Box::pin(setup.pool.encode(item(0, &encoder), Priority::Background));
+    let _old = wait_for_encoder(&mut old, &mut started).await;
+    drop(old);
+    let release = tokio::time::timeout(WAIT, stopped.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Background retry blocks on `KeyWork.gate` while the cancelled flight unwinds;
+    // an Interactive caller joining it must promote it before it acquires a worker.
+    let bg_retry = spawn_encode(&setup.pool, item(0, &encoder), Priority::Background);
+    tokio::task::yield_now().await;
+    let fg_join = spawn_encode(&setup.pool, item(0, &encoder), Priority::Interactive);
+    tokio::task::yield_now().await;
+    release.send(()).unwrap();
+
+    let active = tokio::time::timeout(WAIT, started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.priority, Priority::Interactive);
+    active.finish.send(Ok(())).unwrap();
+    bg_retry.await.unwrap().unwrap();
+    fg_join.await.unwrap().unwrap();
+}
+
+#[expect(clippy::disallowed_methods)]
+#[tokio::test]
+async fn transfer_and_promoted_lookup_jump_queued_background_index_work() {
+    let setup = Setup::new(1, u64::MAX);
+    let fast: Arc<dyn Encoder> = Arc::new(FakeEncoder);
+    let key = setup
+        .pool
+        .encode(item(0, &fast), Priority::Background)
+        .await
+        .unwrap()
+        .entry()
+        .key();
+
+    // Hold the single index thread busy so subsequent index tasks queue behind it.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let blocker = tokio::spawn({
+        let ctx = setup.pool.context.clone();
+        async move {
+            ctx.index
+                .run(None, Priority::Background, move |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(WAIT);
+                    Ok(())
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(WAIT, entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let bg_index = tokio::spawn({
+        let ctx = setup.pool.context.clone();
+        let order = order.clone();
+        async move {
+            ctx.index
+                .run(None, Priority::Background, move |_| {
+                    order.lock().unwrap().push("bg");
+                    Ok(())
+                })
+                .await
+        }
+    });
+    wait_for_queued(&setup.pool.context.index, 0, 1).await;
+
+    // Queue a background cache lookup for track 1, then promote it via an Interactive join,
+    // plus an Interactive HTTP transfer lookup.
+    let bg_lookup = spawn_encode(&setup.pool, item(1, &fast), Priority::Background);
+    wait_for_queued(&setup.pool.context.index, 0, 2).await;
+    let fg_promote = spawn_encode(&setup.pool, item(1, &fast), Priority::Interactive);
+    wait_for_queued(&setup.pool.context.index, 1, 1).await;
+
+    let transfer = tokio::spawn({
+        let pool = setup.pool.clone();
+        let order = order.clone();
+        async move {
+            let hit = pool.transfer(key).await.unwrap();
+            order.lock().unwrap().push("transfer");
+            hit.unwrap().entry().key()
+        }
+    });
+    wait_for_queued(&setup.pool.context.index, 2, 1).await;
+
+    release_tx.send(()).unwrap();
+    blocker.await.unwrap().unwrap();
+    assert_eq!(transfer.await.unwrap(), key);
+    bg_lookup.await.unwrap().unwrap();
+    fg_promote.await.unwrap().unwrap();
+    bg_index.await.unwrap().unwrap();
+    assert_eq!(*order.lock().unwrap(), vec!["transfer", "bg"]);
 }
