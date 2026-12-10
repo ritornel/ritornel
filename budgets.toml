@@ -218,12 +218,12 @@ baseline_loc = 0
 shipped = true
 max_loc = 100
 
-# 2026-12-09: raised from 3050 to 3150 (+157 shipped lines, measured 3104) for two-lane
+# 2026-12-09: raised from 3050 to 3104 (+157 shipped lines, exact) for two-lane
 # Priority::Interactive/Background scheduling and single-flight promotion in `TranscodePool`.
 [crates."crates/ritornel-transcode"]
 baseline_loc = 0
 shipped = true
-max_loc = 3150
+max_loc = 3104
 
 [crates."crates/ritornel-windows"]
 baseline_loc = 1207

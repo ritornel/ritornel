@@ -1306,21 +1306,30 @@ async fn interactive_join_during_per_key_unwind_elevates_replacement_flight() {
         .unwrap();
 
     // Background retry blocks on `KeyWork.gate` while the cancelled flight unwinds;
-    // an Interactive caller joining it must promote it before it acquires a worker.
-    let bg_retry = spawn_encode(&setup.pool, item(0, &encoder), Priority::Background);
-    tokio::task::yield_now().await;
-    let fg_join = spawn_encode(&setup.pool, item(0, &encoder), Priority::Interactive);
-    tokio::task::yield_now().await;
+    // polling each pinned future in order guarantees `bg_retry` creates the flight
+    // and `fg_join` elevates it before the unwinding flight releases the gate.
+    let mut bg_retry = Box::pin(setup.pool.encode(item(0, &encoder), Priority::Background));
+    assert!(bg_retry.as_mut().now_or_never().is_none());
+    let mut fg_join = Box::pin(setup.pool.encode(item(0, &encoder), Priority::Interactive));
+    assert!(fg_join.as_mut().now_or_never().is_none());
     release.send(()).unwrap();
 
-    let active = tokio::time::timeout(WAIT, started.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(active.priority, Priority::Interactive);
-    active.finish.send(Ok(())).unwrap();
-    bg_retry.await.unwrap().unwrap();
-    fg_join.await.unwrap().unwrap();
+    let (active, (bg_res, fg_res)) = tokio::time::timeout(WAIT, async {
+        let drive = async { tokio::join!(bg_retry, fg_join) };
+        let control = async {
+            let active = started.recv().await.unwrap();
+            assert_eq!(active.priority, Priority::Interactive);
+            active.finish.send(Ok(())).unwrap();
+            active.priority
+        };
+        let (res, priority) = tokio::join!(drive, control);
+        (priority, res)
+    })
+    .await
+    .unwrap();
+    assert_eq!(active, Priority::Interactive);
+    bg_res.unwrap();
+    fg_res.unwrap();
 }
 
 #[expect(clippy::disallowed_methods)]
@@ -1371,8 +1380,9 @@ async fn transfer_and_promoted_lookup_jump_queued_background_index_work() {
     });
     wait_for_queued(&setup.pool.context.index, 0, 1).await;
 
-    // Queue a background cache lookup for track 1, then promote it via an Interactive join,
-    // plus an Interactive HTTP transfer lookup.
+    // Queue a background cache lookup for track 1, promote it via an Interactive
+    // join, then queue an Interactive HTTP transfer and a trailing interactive
+    // marker so both order pushes happen sequentially on the single index thread.
     let bg_lookup = spawn_encode(&setup.pool, item(1, &fast), Priority::Background);
     wait_for_queued(&setup.pool.context.index, 0, 2).await;
     let fg_promote = spawn_encode(&setup.pool, item(1, &fast), Priority::Interactive);
@@ -1380,20 +1390,30 @@ async fn transfer_and_promoted_lookup_jump_queued_background_index_work() {
 
     let transfer = tokio::spawn({
         let pool = setup.pool.clone();
-        let order = order.clone();
-        async move {
-            let hit = pool.transfer(key).await.unwrap();
-            order.lock().unwrap().push("transfer");
-            hit.unwrap().entry().key()
-        }
+        async move { pool.transfer(key).await.unwrap().unwrap().entry().key() }
     });
     wait_for_queued(&setup.pool.context.index, 2, 1).await;
+
+    let marker = tokio::spawn({
+        let ctx = setup.pool.context.clone();
+        let order = order.clone();
+        async move {
+            ctx.index
+                .run(None, Priority::Interactive, move |_| {
+                    order.lock().unwrap().push("after_interactive");
+                    Ok(())
+                })
+                .await
+        }
+    });
+    wait_for_queued(&setup.pool.context.index, 3, 1).await;
 
     release_tx.send(()).unwrap();
     blocker.await.unwrap().unwrap();
     assert_eq!(transfer.await.unwrap(), key);
+    marker.await.unwrap().unwrap();
     bg_lookup.await.unwrap().unwrap();
     fg_promote.await.unwrap().unwrap();
     bg_index.await.unwrap().unwrap();
-    assert_eq!(*order.lock().unwrap(), vec!["transfer", "bg"]);
+    assert_eq!(*order.lock().unwrap(), vec!["after_interactive", "bg"]);
 }
