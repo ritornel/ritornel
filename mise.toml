@@ -99,10 +99,16 @@ env = { RUSTDOCFLAGS = "-D rustdoc::broken_intra_doc_links" }
 [tasks.licenses]
 description = "Check every dependency's licence and RustSec advisories, in the main workspace and the desktop app's"
 run = [
-    "cargo deny --manifest-path Cargo.toml --config deny.toml check licenses",
-    "cargo deny --manifest-path Cargo.toml --config deny.advisories.toml check advisories",
-    "cargo deny --manifest-path apps/desktop/Cargo.toml --config deny.toml check licenses",
-    "cargo deny --manifest-path apps/desktop/Cargo.toml --config apps/desktop/deny.advisories.toml check advisories",
+    "cargo deny --locked --workspace --manifest-path Cargo.toml --config deny.toml check licenses",
+    "cargo deny --locked --workspace --manifest-path apps/desktop/Cargo.toml --config deny.toml check licenses",
+    { task = "advisories" },
+]
+
+[tasks.advisories]
+description = "Check RustSec advisories for both Cargo lockfiles"
+run = [
+    "cargo deny --locked --workspace --manifest-path Cargo.toml --config deny.advisories.toml check advisories",
+    "cargo deny --locked --workspace --manifest-path apps/desktop/Cargo.toml --config apps/desktop/deny.advisories.toml check advisories",
 ]
 
 [tasks.lint]

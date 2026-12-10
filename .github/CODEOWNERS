@@ -9,6 +9,7 @@
 /scripts/contract_*.py @kelchm
 /scripts/pr-summary.py @kelchm
 /.github/CODEOWNERS @kelchm
+/.github/renovate.json5 @kelchm
 /.github/review-tiers.toml @kelchm
 /.github/workflows/ @kelchm
 /mise.toml @kelchm

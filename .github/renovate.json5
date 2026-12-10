@@ -1,0 +1,20 @@
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["config:recommended", "helpers:pinGitHubActionDigests"],
+
+  // Routine updates and lockfile maintenance share the Saturday window (UTC).
+  schedule: ["before 6am on saturday"],
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["before 6am on saturday"],
+  },
+  vulnerabilityAlerts: { enabled: true },
+  osvVulnerabilityAlerts: true,
+  rangeStrategy: "replace",
+
+  packageRules: [
+    // The Linux patch in apps/desktop/Cargo.toml follows these releases.
+    { matchPackageNames: ["gpui-pre", "gpui-pre-platform"], groupName: "GPUI" },
+    { matchManagers: ["github-actions"], groupName: "actions" },
+  ],
+}
