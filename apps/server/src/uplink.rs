@@ -148,8 +148,6 @@ pub(crate) struct Uplink {
     /// Set when reachability transitions from `Some(false)` to `Some(true)`,
     /// so backed-off outbox deliveries reschedule only after an actual outage.
     recovered: std::sync::atomic::AtomicBool,
-    /// Whether the delivery worker still needs to retry legacy refusals for this link.
-    rearm_outbox: AtomicBool,
     /// The server's own connection.
     own: Mutex<Option<Arc<Client>>>,
     /// The connections kept open for media, beside the sockets.
@@ -189,7 +187,6 @@ impl Uplink {
             cut: Arc::default(),
             changes: tokio::sync::watch::Sender::new(0),
             recovered: std::sync::atomic::AtomicBool::new(false),
-            rearm_outbox: AtomicBool::new(true),
             own: Mutex::default(),
             media: media::Pool::default(),
             stop_by: tokio::sync::watch::Sender::new(None),
@@ -324,15 +321,6 @@ impl Uplink {
     /// The library the hub holds.
     pub(crate) fn library_id(&self) -> Id {
         self.link.library_id
-    }
-
-    /// Claims this link's one retry of legacy outbox refusals.
-    pub(crate) fn take_rearm(&self) -> bool {
-        !self.ended() && !self.stopped() && self.rearm_outbox.swap(false, Ordering::AcqRel)
-    }
-
-    pub(crate) fn retry_rearm(&self) {
-        self.rearm_outbox.store(true, Ordering::Release);
     }
 
     /// The link session's token, as it now is.
@@ -1664,24 +1652,6 @@ pub(crate) mod wait_tests {
             std::sync::Arc::new(SystemClock),
             Duration::from_secs(8),
         )
-    }
-
-    #[tokio::test]
-    async fn only_a_live_link_claims_the_outbox_retry() {
-        let link = uplink();
-        assert!(link.take_rearm());
-        assert!(!link.take_rearm());
-        link.retry_rearm();
-        assert!(link.take_rearm());
-
-        let ended = uplink();
-        ended.end();
-        let stopped = uplink();
-        stopped.stop_by(tokio::time::Instant::now());
-        for link in [ended, stopped] {
-            assert!(!link.take_rearm());
-            assert!(link.rearm_outbox.load(super::Ordering::Acquire));
-        }
     }
 
     #[tokio::test]

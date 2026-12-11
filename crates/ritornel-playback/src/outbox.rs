@@ -504,18 +504,17 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_ranges_stay_quarantined_when_a_hub_refusal_is_retried() {
+    fn unreadable_heard_ranges_stay_quarantined_while_later_listens_drain() {
         const NOW: i64 = 1000;
         let clock = Arc::new(FixedClock::at(NOW));
         let server =
             ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
                 .unwrap();
         let library = Id::from_bytes([1; 16]);
-        let ids = [2, 3, 4, 5, 6].map(|byte| Id::from_bytes([byte; 16]));
-        let [corrupt, refused, unknown_kind, malformed, good] = ids;
-        for id in ids {
-            queue(&server, id, NOW);
-        }
+        let corrupt = Id::from_bytes([2; 16]);
+        let good = Id::from_bytes([3; 16]);
+        queue(&server, corrupt, NOW);
+        queue(&server, good, NOW);
         server
             .transact(move |tx, _, _| {
                 // Valid SQLite JSON with the wrong shape.
@@ -527,10 +526,16 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let pass = |ingest: Ingest<'_>| {
+        let pass = || {
             deliver_listens_to(
                 &server,
-                &Destination { library, ingest },
+                &Destination {
+                    library,
+                    ingest: &|record| {
+                        assert_eq!(Id::from(record.observation_id), good);
+                        Ok(DeliveryOutcome::Stored)
+                    },
+                },
                 &*clock,
                 &|| Ok(()),
                 MAX_BACKOFF_MS,
@@ -538,29 +543,16 @@ mod tests {
             )
             .unwrap()
         };
-        let first = pass(&|record| match Id::from(record.observation_id) {
-            id if id == good => Ok(DeliveryOutcome::Stored),
-            id if id == refused => Err(Error::RejectedListen(
-                "its listener is not in this library".into(),
-            )),
-            id if id == unknown_kind => Err(Error::RejectedListen(
-                "a reason, a context or a kind of copy it names is not one there is".into(),
-            )),
-            id if id == malformed => Err(Error::RejectedListen(
-                "that listen holds a number no clock or track reaches".into(),
-            )),
-            id => panic!("unexpected delivery {id}"),
-        });
-        assert_eq!(first.delivered, [good]);
-        assert!(first.failed.is_empty());
-        assert_eq!(first.quarantined.len(), 4);
+        let first = pass();
         let reason = Error::Corrupt("invalid heard_ranges_json in observation_outbox").to_string();
-        assert_eq!(first.quarantined[0], (Some(corrupt), reason));
-        assert_eq!(crate::rearm_hub_listens(&server, library).unwrap(), 2);
-        let second = pass(&|_| Ok(DeliveryOutcome::Stored));
-        assert_eq!(second.delivered, [refused, unknown_kind]);
-        assert!(second.quarantined.is_empty());
-        assert_eq!(outbox_depths(&server, NOW).unwrap().quarantined, 2);
+        assert_eq!(first.delivered, [good]);
+        assert_eq!(first.quarantined, [(Some(corrupt), reason.clone())]);
+        assert!(first.failed.is_empty());
+        assert_eq!(pass(), Delivered::default());
+        let parked = crate::outbox_listens(&server, true).unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].listen_id, Some(corrupt));
+        assert_eq!(parked[0].last_error.as_ref(), Some(&reason));
     }
 
     #[test]

@@ -796,19 +796,6 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         // Nor by the next run of this server.
         drop(desk_client);
         desk.stop().await.unwrap();
-        // An older satellite parked this listen when its hub could not read its version.
-        let refusal = "the hub rejected the listen: that listen is of record version 2, \
-                       and this hub reads 1";
-        assert_eq!(
-            server_db(&scratch, "desk")
-                .execute(
-                    "UPDATE observation_outbox SET next_attempt_at_ms = ?1, last_error = ?2
-                     WHERE observation_uuid = ?3",
-                    (ritornel_playback::QUARANTINED_AT_MS, refusal, &held),
-                )
-                .unwrap(),
-            1
-        );
         let desk = start_playing_with(&scratch, "desk", 100, None).await;
         let mut desk_client = client(&scratch, "desk", &desk).await;
         let theirs = song_ids(
@@ -831,7 +818,7 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         }
         // A pass ran, and took only the new ones there.
         assert_eq!(heard("other").len(), 2 * theirs.len());
-        assert_eq!(outbox(), (held.clone(), attempts, Some(refusal.to_owned())));
+        assert_eq!((outbox().0, outbox().1), (held.clone(), attempts));
         assert!(!heard("other").contains(&held));
 
         // Its own hub takes it, once it is joined again.
