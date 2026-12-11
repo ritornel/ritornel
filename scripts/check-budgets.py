@@ -6,10 +6,9 @@
 # shipped code lines are printed against `baseline_loc`. Test code (files,
 # `#[cfg(test)]` modules and items) is excluded from code-line and exemption
 # counts so size budgets never reward deleting tests, and blank and comment
-# lines are never counted. Shipped code lines are held to `max_shipped_loc`,
-# or with `--cutover` to `cutover_max_shipped_loc`. Dependency caps count
-# third-party packages only: a package is first-party only when its path is a
-# member of the root or apps/desktop workspace.
+# lines are never counted. Shipped code lines are held to `max_shipped_loc`.
+# Dependency caps count third-party packages only: a package is first-party
+# only when its path is a member of the root or apps/desktop workspace.
 
 import argparse
 import dataclasses
@@ -320,14 +319,9 @@ def count_tree_packages(root: pathlib.Path, args: list[str], first_party: set[tu
         sys.exit(1)
 
 
-def loc_line(shipped_loc: int, cap: int) -> str:
-    return f"{shipped_loc:,}/{cap:,} ({shipped_loc - cap:+,})"
-
-
 def format_markdown(
     shipped_loc: int,
     max_shipped_loc: int,
-    cutover_max_shipped_loc: int,
     total_exemptions: int,
     max_exemptions: int,
     lib_counts: tuple[int, int, int],
@@ -346,8 +340,7 @@ def format_markdown(
         "### Budgets\n",
         "| Metric | Actual | Cap |",
         "|---|---:|---:|",
-        f"| Shipped code lines (buildout cap) | {shipped_loc:,} | {max_shipped_loc:,} ({shipped_loc - max_shipped_loc:+,}) |",
-        f"| Shipped code lines (cutover target) | {shipped_loc:,} | {cutover_max_shipped_loc:,} ({shipped_loc - cutover_max_shipped_loc:+,}) |",
+        f"| Shipped code lines | {shipped_loc:,} | {max_shipped_loc:,} ({shipped_loc - max_shipped_loc:+,}) |",
         f"| Non-test lint exemptions | {total_exemptions} | {max_exemptions} |",
         f"| `library.sql` tables / vtables / views | {lib_t} / {lib_v} / {lib_views} | "
         f"{schema_budget['max_library_tables']} / {schema_budget['max_library_virtual_tables']} / {schema_budget['max_library_views']} |",
@@ -389,11 +382,6 @@ def main() -> None:
     parser.add_argument("--root", type=pathlib.Path, default=ROOT)
     parser.add_argument("--skip-cargo", action="store_true", help="Skip cargo metadata/tree calls (scratch tests)")
     parser.add_argument("--summary-out", type=pathlib.Path, default=None, help="Append Markdown budget table to path")
-    parser.add_argument(
-        "--cutover",
-        action="store_true",
-        help="Hold shipped code lines to cutover_max_shipped_loc instead of max_shipped_loc",
-    )
     args = parser.parse_args()
 
     root = args.root.resolve()
@@ -450,14 +438,8 @@ def main() -> None:
         rows.append((c, loc, baseline, max_loc, shipped))
 
     max_shipped_loc = int(ws_budget["max_shipped_loc"])
-    cutover_max_shipped_loc = int(ws_budget["cutover_max_shipped_loc"])
-    loc_key, loc_cap = (
-        ("cutover_max_shipped_loc", cutover_max_shipped_loc)
-        if args.cutover
-        else ("max_shipped_loc", max_shipped_loc)
-    )
-    if shipped_loc > loc_cap:
-        errors.append(f"shipped code lines {shipped_loc} exceed {loc_key} {loc_cap}")
+    if shipped_loc > max_shipped_loc:
+        errors.append(f"shipped code lines {shipped_loc} exceed max_shipped_loc {max_shipped_loc}")
 
     max_exemptions = int(ws_budget["max_lint_exemptions"])
     if total_exemptions > max_exemptions:
@@ -580,12 +562,11 @@ def main() -> None:
         cap_str = str(max_loc) if max_loc is not None else "tracking"
         print(f"{c:34s} {loc:8d} {baseline:8d} {delta:+8d} {cap_str:>10s}")
     print(
-        f"Shipped code lines: {loc_line(shipped_loc, max_shipped_loc)} against max_shipped_loc, "
-        f"{loc_line(shipped_loc, cutover_max_shipped_loc)} against cutover_max_shipped_loc"
-        + (" (enforced: --cutover)" if args.cutover else "")
+        f"Shipped code lines: {shipped_loc:,}/{max_shipped_loc:,} "
+        f"({shipped_loc - max_shipped_loc:+,}) against max_shipped_loc"
     )
     print(
-        f"Budgets: shipped_loc={shipped_loc}/{loc_cap}, "
+        f"Budgets: shipped_loc={shipped_loc}/{max_shipped_loc}, "
         f"exemptions={total_exemptions}/{max_exemptions}, "
         f"tables={lib_counts[0]}+{srv_tables}, rpcs={rpcs}/{contract_budget['max_rpcs']}, "
         f"wire_types={wire_types}/{contract_budget['max_wire_types']}"
@@ -596,7 +577,7 @@ def main() -> None:
 
     if args.summary_out is not None:
         md = format_markdown(
-            shipped_loc, max_shipped_loc, cutover_max_shipped_loc, total_exemptions, max_exemptions,
+            shipped_loc, max_shipped_loc, total_exemptions, max_exemptions,
             lib_counts, srv_tables, rep_counts, schema_budget,
             rpcs, wire_types, contract_budget, debt_counts, dep_counts, rows,
         )

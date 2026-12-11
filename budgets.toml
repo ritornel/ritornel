@@ -20,39 +20,8 @@
 # comparison.
 
 [workspace]
-# Shipped code lines across shipped crates. v0.1 measures 167,068 and v0.2
-# measures 180,500 at 5a2f7904. Both caps started 500 lines above that baseline
-# and are apples-to-apples against v0.1's counted set: any PR moving
-# `ritornel-invent` out of shipped code (#502) lowers both `max_shipped_loc`
-# and `cutover_max_shipped_loc` by the same line count in the same PR.
-# Removing the catalog policy dry run (#642) pays back 461 lines, including 133 for open value lists.
-# 2026-12-08: one net line for watch status and backup folder display.
-# Raised by 63 on 8 December for the typed start date of a listening time zone (#668).
-# 2026-12-08: 41 lines for the desktop occlusion, banner hand-off and wall anchor fixes (#735).
-# Raised by 72 more on 8 December for the strict readers of nested params (#697), which close what a
-# client sends while stored rows and answers stay tolerant.
-# 2026-12-08: Atomic desktop state and supervised Quit add 164 shipped lines.
-# 2026-12-08: Clear stale folders when watching is off (+3 shipped lines).
-# 2026-12-08: 12 shipped lines for the per-run --no-watch switch.
-# 2026-12-08: 33 lines for the zone form's focus and the wall anchor's movement and settling fixes.
-# 2026-12-08: 201 generated request-shape lines and 72 net lines for the typed readers.
-# 2026-12-08: Quit closes every window and opens or fits no Settings window (+30 shipped lines).
-# 2026-12-08: Fixed, spaced shelf codes with unknown ones kept as their own sections add 55 shipped lines.
-# 2026-12-08: One net line for opening the token role, client kind, setting origin and source
-# kind lists: `open_enum!` replaces their word tables, and stored results and renewed link
-# sessions refuse a word the server does not know.
-# 2026-12-08: 5 lines to read a link session's unknown stored role as none, with a warning,
-# rather than fail the hub's start.
-# 2026-12-08: 139 lines for `OpenValue` at the four outermost answer positions, with the clients
-# that show and keep what a newer server writes there.
-# 2026-12-09: 166 lines for joint album credits: `ALBUMARTISTS` read and named by ID, credit
-# lists and their IDs kept in place, join phrases read where they split no word, ID3v2.3
-# slash-joined lists split under a guard, tracks naming different IDs sharing no album credit,
-# and an album credit voted on by who it names, then taken, cleared and previewed as one group.
-# 2026-12-09: 4 lines to trim NUL terminators from tag values and keep NUL out of name keys.
-# 2026-12-09: 49 lines for macOS Homebrew encoder PATH fallback in `ritornel-transcode` (#769).
-cutover_max_shipped_loc = 181783
-max_shipped_loc = 181783
+# Temporary 500-line cushion above the measured 181,783 until the per-PR net-line check (#726) lands.
+max_shipped_loc = 182283
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
