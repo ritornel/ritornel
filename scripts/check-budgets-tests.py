@@ -3,7 +3,7 @@
 # skipping #[cfg(test)] items of every kind and #[cfg(test)] mod x; files while
 # keeping #[cfg(not(test))] ones, external-only dependency counting from
 # `cargo tree` output (colour, (*) and (proc-macro) markers, first-party
-# workspace paths), the --cutover cap, and, in a scratch repository, adversarial
+# workspace paths), the shipped-line cap, and, in a scratch repository, adversarial
 # lexical edge cases: multiline raw strings containing fake #[cfg(test)] blocks,
 # '"' char literals, cfg_attr(..., allow(...)), multi-lint allow(a, b),
 # Cargo.toml [lints] = "allow", quoted and commented CREATE TABLE, replica
@@ -504,7 +504,6 @@ def write(path: pathlib.Path, content: str) -> None:
 
 def base_budgets(
     max_shipped: int = 20,
-    cutover_max: int | None = None,
     max_exemptions: int = 0,
     extra_crate: str = "",
     replica_required: bool = False,
@@ -512,7 +511,6 @@ def base_budgets(
 ) -> str:
     return f"""[workspace]
 max_shipped_loc = {max_shipped}
-cutover_max_shipped_loc = {max_shipped if cutover_max is None else cutover_max}
 max_lint_exemptions = {max_exemptions}
 max_unmigrated_clippy_crates = {len(gl.LEGACY_UNMIGRATED_CRATES)}
 max_positional_row_gets = 0
@@ -579,10 +577,10 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
     write(root / "contract/contract.ts", "export type One = string;\n")
     write(root / "budgets.toml", base_budgets(max_shipped=6, max_exemptions=0))
 
-    def expect(want: bool, what: str, *extra: str) -> None:
+    def expect(want: bool, what: str) -> None:
         check(
-            (run_budgets(root, *extra).returncode == 0) == want,
-            f"check-budgets.py{''.join(' ' + e for e in extra)} should {'pass' if want else 'fail'} {what}",
+            (run_budgets(root).returncode == 0) == want,
+            f"check-budgets.py should {'pass' if want else 'fail'} {what}",
         )
 
     expect(True, "a clean crate with glob workspace, test cfg_attr, char literal, and quoted table")
@@ -650,27 +648,23 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
     write(root / "budgets.toml", base_budgets(max_shipped=20, max_exemptions=0, replica_required=True, max_replica_vtables=1))
     expect(True, "when replica.sql is within table and virtual-table budgets")
 
-    # The buildout cap is enforced by default, the cutover target with --cutover;
-    # both deltas are reported either way. The crate ships 4 code lines.
+    # The crate ships four code lines.
     (root / "schema/replica.sql").unlink()
-    write(root / "budgets.toml", base_budgets(max_shipped=4, cutover_max=3))
-    expect(True, "at max_shipped_loc while above cutover_max_shipped_loc")
-    expect(False, "above cutover_max_shipped_loc", "--cutover")
-    write(root / "budgets.toml", base_budgets(max_shipped=3, cutover_max=3))
+    write(root / "budgets.toml", base_budgets(max_shipped=4))
+    expect(True, "at max_shipped_loc")
+    write(root / "budgets.toml", base_budgets(max_shipped=3))
     expect(False, "above max_shipped_loc")
-    write(root / "budgets.toml", base_budgets(max_shipped=10, cutover_max=4))
-    expect(True, "at cutover_max_shipped_loc", "--cutover")
+    write(root / "budgets.toml", base_budgets(max_shipped=10))
     summary = root / "summary.md"
     done = run_budgets(root, "--summary-out", str(summary))
     check(
-        "4/10 (-6) against max_shipped_loc, 4/4 (+0) against cutover_max_shipped_loc" in done.stdout,
-        f"stdout must report both shipped-code-line deltas, got:\n{done.stdout}",
+        done.returncode == 0 and "Shipped code lines: 4/10 (-6) against max_shipped_loc" in done.stdout.splitlines(),
+        f"stdout must report the shipped-code-line delta, got:\n{done.stdout}",
     )
     md = summary.read_text(encoding="utf-8")
     check(
-        "| Shipped code lines (buildout cap) | 4 | 10 (-6) |" in md
-        and "| Shipped code lines (cutover target) | 4 | 4 (+0) |" in md,
-        f"the Markdown summary must report both shipped-code-line deltas, got:\n{md}",
+        "| Shipped code lines | 4 | 10 (-6) |" in md.splitlines(),
+        f"the Markdown summary must report the shipped-code-line delta, got:\n{md}",
     )
 
     # Nested workspace members under apps/desktop are discovered once and never
@@ -703,14 +697,14 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
     )
     write(
         root / "budgets.toml",
-        base_budgets(max_shipped=7, cutover_max=7)
+        base_budgets(max_shipped=7)
         + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
         + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
     )
     expect(True, "when nested desktop workspace member is registered and counted once (4+1+2=7)")
     write(
         root / "budgets.toml",
-        base_budgets(max_shipped=6, cutover_max=6)
+        base_budgets(max_shipped=6)
         + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
         + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
     )
@@ -730,21 +724,21 @@ with tempfile.TemporaryDirectory(prefix="ritornel-check-budgets-") as tmp:
     )
     write(
         root / "budgets.toml",
-        base_budgets(max_shipped=8, cutover_max=8, max_exemptions=1)
+        base_budgets(max_shipped=8, max_exemptions=1)
         + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
         + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
     )
     expect(False, "when stray Cargo.toml subdirectory pushes total shipped LOC over cap (9>8)")
     write(
         root / "budgets.toml",
-        base_budgets(max_shipped=9, cutover_max=9, max_exemptions=0)
+        base_budgets(max_shipped=9, max_exemptions=0)
         + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
         + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
     )
     expect(False, "when stray Cargo.toml subdirectory pushes lint exemptions over cap (1>0)")
     write(
         root / "budgets.toml",
-        base_budgets(max_shipped=9, cutover_max=9, max_exemptions=1)
+        base_budgets(max_shipped=9, max_exemptions=1)
         + '[crates."apps/desktop"]\nbaseline_loc = 1\nshipped = true\n'
         + '[crates."apps/desktop/crates/ui"]\nbaseline_loc = 0\nshipped = true\n',
     )
