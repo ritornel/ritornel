@@ -487,6 +487,11 @@ jobs:
       - name: Build workspace tests
         run: cargo nextest run --locked --workspace --all-features --no-run
       - name: Run workspace tests
+        # The default temporary folder is on C:, the runner's slow system disk,
+        # where the tests' database flushes can stall for a minute.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo nextest run --locked --workspace --all-features
 
   windows-desktop:
