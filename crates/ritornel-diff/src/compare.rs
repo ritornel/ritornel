@@ -15,7 +15,9 @@ pub(crate) struct Layout {
 
 impl Layout {
     pub(crate) fn new(db: &Connection, table: &str) -> Result<Self> {
-        let mut stmt = db.prepare("SELECT name, pk FROM pragma_table_info(?1) ORDER BY cid")?;
+        let mut stmt = db.prepare(
+            "SELECT name, pk FROM pragma_table_xinfo(?1) WHERE hidden != 1 ORDER BY cid",
+        )?;
         let rows = stmt.query_map([table], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
         })?;
@@ -155,7 +157,7 @@ impl Report {
         expected: (&Connection, &str),
         actual: (&Connection, &str),
         key: &[usize],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let read = |(db, sql)| {
             snapshot(db, sql, key).map_err(|error| format!("unable to compare {table}: {error}"))
         };
@@ -179,13 +181,15 @@ impl Report {
                 mismatched_keys.insert(entry.key.clone());
             }
         }
-        self.comparisons.push(Comparison {
+        let comparison = Comparison {
             table,
             expected,
             actual,
             mismatched_keys,
-        });
-        Ok(())
+        };
+        let matches = comparison.matches();
+        self.comparisons.push(comparison);
+        Ok(matches)
     }
 }
 
@@ -215,7 +219,7 @@ mod tests {
     fn digest_distinguishes_sqlite_storage_classes() -> Result<()> {
         let db = Connection::open_in_memory()?;
         let mut digests = BTreeSet::new();
-        for value in ["1", "1.0", "'1'", "x'31'", "NULL"] {
+        for value in ["1", "1.0", "'1'", "x'31'", "NULL", "0.0", "-0.0"] {
             let (summary, _) = snapshot(&db, &format!("SELECT {value}"), &[])?;
             assert!(digests.insert(summary.digest), "{value}");
         }

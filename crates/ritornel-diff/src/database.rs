@@ -111,14 +111,15 @@ impl Database {
         Ok(db)
     }
 
-    pub(crate) fn verify_schema(
+    /// Run all checks and return whether the schema supports row comparison.
+    pub(crate) fn verify(
         self,
         db: &Connection,
         reference: &Connection,
         label: &str,
         report: &mut Report,
         tables: &crate::Tables,
-    ) -> Result<BTreeSet<SchemaObject>> {
+    ) -> Result<bool> {
         let objects = |db: &Connection| -> rusqlite::Result<BTreeSet<SchemaObject>> {
             db.prepare(
                 "SELECT type,name,tbl_name,sql FROM sqlite_schema
@@ -151,10 +152,10 @@ impl Database {
                 false,
             );
         }
-        report.checks.insert(
-            format!("{label} {} schema", self.name()),
-            actual == expected,
-        );
+        let schema_matches = actual == expected;
+        report
+            .checks
+            .insert(format!("{label} {} schema", self.name()), schema_matches);
         // Every application table in the current reference must have a comparison rule.
         let names: BTreeSet<String> = reference
             .prepare(
@@ -163,22 +164,10 @@ impl Database {
             )?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        report.checks.insert(
-            format!("{} manifest coverage", self.name()),
-            names.iter().eq(tables.keys()),
-        );
-        Ok(actual)
-    }
-
-    pub(crate) fn verify(
-        self,
-        db: &Connection,
-        reference: &Connection,
-        label: &str,
-        report: &mut Report,
-        tables: &crate::Tables,
-    ) -> Result<()> {
-        let actual = self.verify_schema(db, reference, label, report, tables)?;
+        let covered = names.iter().eq(tables.keys());
+        report
+            .checks
+            .insert(format!("{} manifest coverage", self.name()), covered);
         let prefix = format!("{label} {}", self.name());
         if matches!(self, Self::Library) {
             let has_track = actual.iter().any(|o| o.0 == "table" && o.1 == "track");
@@ -239,13 +228,15 @@ impl Database {
         report
             .checks
             .insert(format!("{prefix} foreign_key_check"), ok);
-        Ok(())
+        Ok(schema_matches && covered)
     }
 }
 
 pub(crate) fn sidecars(dir: &Path, label: &str, report: &mut Report) -> Result<()> {
     let mut clean = true;
-    for entry in fs::read_dir(dir)? {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("reading {label} {}: {e}", dir.display()))?;
+    for entry in entries {
         let name = entry?.file_name().to_ascii_lowercase();
         clean &= !["-journal", "-shm", "-wal"]
             .iter()

@@ -54,12 +54,16 @@ fn manifest() -> Result<BTreeMap<String, Tables>> {
 pub struct Report {
     checks: BTreeMap<String, bool>,
     comparisons: Vec<Comparison>,
-    /// Observed, verified on-demand differences, counted by row within each table.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub allowed: BTreeMap<String, usize>,
+    allowed: BTreeMap<String, usize>,
 }
 
 impl Report {
+    /// Observed, verified on-demand differences, counted by row within each table.
+    pub fn allowed(&self) -> &BTreeMap<String, usize> {
+        &self.allowed
+    }
+
     pub fn clean(&self) -> bool {
         self.checks.values().all(|v| *v) && self.comparisons.iter().all(Comparison::matches)
     }

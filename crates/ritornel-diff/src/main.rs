@@ -44,7 +44,7 @@ enum Command {
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let report = match cli.command {
-        Command::OnDemand { source, restored } => Ok(ritornel_diff::on_demand(&source, &restored)),
+        Command::OnDemand { source, restored } => ritornel_diff::on_demand(&source, &restored),
         Command::Restore {
             source,
             backup,

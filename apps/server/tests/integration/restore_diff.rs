@@ -371,7 +371,7 @@ async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables()
         drop(client);
         server.stop(&restored_dir);
 
-        let report = ritornel_diff::on_demand(&source_dir, &restored_dir);
+        let report = ritornel_diff::on_demand(&source_dir, &restored_dir).unwrap();
         assert!(report.clean(), "{report}");
         let expected = [
             ("library.history_delivery", 1),
@@ -383,7 +383,7 @@ async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables()
             ("server.session", 2),
         ];
         let observed: BTreeMap<_, _> = report
-            .allowed
+            .allowed()
             .iter()
             .map(|(k, &v)| (k.as_str(), v))
             .collect();

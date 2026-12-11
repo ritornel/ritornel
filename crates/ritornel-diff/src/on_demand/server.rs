@@ -17,10 +17,11 @@ pub(super) fn expect_restore(db: &Connection, counts: &mut BTreeMap<&str, usize>
         )
     };
     let last: BackupTaken = serde_json::from_str(
-        &current("backup.last").map_err(|_| "server.server_setting: missing source backup.last")?,
+        &current("backup.last")
+            .map_err(|e| format!("server.server_setting: missing source backup.last: {e}"))?,
     )
-    .map_err(|_| "server.server_setting: invalid source backup.last")?;
-    if last.reason != "on_demand"
+    .map_err(|e| format!("server.server_setting: invalid source backup.last: {e}"))?;
+    if BackupReason::parse(&last.reason) != BackupReason::OnDemand
         || last.path.is_empty()
         || current("backup.failed").optional()?.is_some()
     {
@@ -51,26 +52,32 @@ pub(super) fn expect_restore(db: &Connection, counts: &mut BTreeMap<&str, usize>
     };
     if let Some(json) = previous("backup.last")? {
         let prior: BackupTaken = serde_json::from_str(&json)
-            .map_err(|_| "server.server_setting: invalid previous backup.last")?;
-        if prior.path.is_empty() || prior == last || !BackupReason::parse(&prior.reason).is_known()
+            .map_err(|e| format!("server.server_setting: invalid previous backup.last: {e}"))?;
+        if prior.at_ms > last.at_ms
+            || prior.path.is_empty()
+            || prior == last
+            || !BackupReason::parse(&prior.reason).is_known()
         {
             return Err("server.server_setting: expected an earlier backup.last".into());
         }
         db.execute(
             "UPDATE server_setting SET value_json=?1 WHERE key='backup.last'",
-            [json],
+            [serde_json::to_string(&prior)?],
         )?;
     } else {
         db.execute("DELETE FROM server_setting WHERE key='backup.last'", [])?;
     }
     settings += 1;
     if let Some(json) = previous("backup.failed")? {
-        serde_json::from_str::<BackupFailed>(&json)
-            .map_err(|_| "server.server_setting: invalid previous backup.failed")?;
+        let failed: BackupFailed = serde_json::from_str(&json)
+            .map_err(|e| format!("server.server_setting: invalid previous backup.failed: {e}"))?;
+        if failed.at_ms > last.at_ms || failed.message.is_empty() {
+            return Err("server.server_setting: invalid previous backup.failed".into());
+        }
         settings += db.execute(
-            "INSERT INTO server_setting SELECT * FROM restored.server_setting
-             WHERE key='backup.failed'",
-            [],
+            "INSERT INTO server_setting(id,key,value_json)
+             SELECT id,key,?1 FROM restored.server_setting WHERE key='backup.failed'",
+            [serde_json::to_string(&failed)?],
         )?;
     }
     counts.insert("server_setting", settings);
@@ -87,7 +94,7 @@ fn rotate_owner(db: &Connection) -> Result<usize> {
             [],
             |r| r.get(0),
         )
-        .map_err(|_| "server.session: missing active restored local owner")?;
+        .map_err(|e| format!("server.session: missing active restored local owner: {e}"))?;
     let revoked = db.execute(
         "UPDATE session SET revoked_at_ms=?1 WHERE is_local_owner=1 AND revoked_at_ms IS NULL",
         [issued],
@@ -105,6 +112,6 @@ fn rotate_owner(db: &Connection) -> Result<usize> {
          FROM restored.session WHERE is_local_owner=1 AND revoked_at_ms IS NULL",
         [permissions],
     )
-    .map_err(|_| "server.session: expected one newly issued local owner")?;
+    .map_err(|e| format!("server.session: expected one newly issued local owner: {e}"))?;
     Ok(revoked + 1)
 }
