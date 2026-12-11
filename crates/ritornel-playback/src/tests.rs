@@ -793,6 +793,59 @@ fn a_listen_the_library_has_not_got_is_continued_after_a_restore() {
 }
 
 #[test]
+fn resume_whose_id_another_endpoint_holds_is_forgotten() {
+    // A 4:00 track crashes ten seconds in, and the library already holds
+    // that listen's ID as another server's listen.
+    let mut rig = Rig::new();
+    rig.play(0);
+    rig.pass(10_000);
+    close_crashed_listens(&rig.server).unwrap();
+    let crashed = rig.staged()[0].clone();
+    let listen = crashed.started.listen_id;
+    let mut elsewhere = rig
+        .server
+        .read(|db| super::store::staged_record(db, &crashed))
+        .unwrap();
+    elsewhere.played_on_server_id = id(0xab).into();
+    elsewhere.player_id = None;
+    rig.library
+        .register_server(elsewhere.played_on_server_id.into(), "Room", None)
+        .unwrap();
+    let stored = History::new(&rig.library)
+        .ingest_listen(&elsewhere, rig.stamps(), None)
+        .unwrap();
+    assert!(matches!(stored, ritornel_history::Ingested::Stored(_)));
+    let theirs = rig.plays();
+    assert_eq!(theirs.len(), 1);
+
+    // At the start no resume continues it, and its entry is played to its
+    // end as a play of its own.
+    assert_eq!(
+        forget_resumes_in(&rig.server, &rig.library).unwrap(),
+        [listen]
+    );
+    rig.restart(0xb1);
+    rig.resume();
+    rig.pass(1_000);
+    let again = rig.staged().last().unwrap().clone();
+    assert_eq!(again.started.continues, None);
+    rig.pass(229_000);
+    let done = rig.deliver();
+    assert_eq!(done.delivered, [again.started.listen_id]);
+    let quarantined: Vec<_> = done.quarantined.iter().map(|(id, _)| *id).collect();
+    assert_eq!(quarantined, [Some(listen)]);
+
+    // The crashed listen is quarantined, and the other server's play is as
+    // it was.
+    let plays = rig.plays();
+    assert_eq!(plays.len(), 2);
+    assert_eq!(plays[0], theirs[0]);
+    assert_eq!(plays[1].listens.len(), 1);
+    assert_eq!(plays[1].listens[0].listen_id, again.started.listen_id);
+    assert_eq!(plays[1].played_ms, Some(230_000));
+}
+
+#[test]
 fn a_crash_delivered_and_not_yet_removed_is_continued_at_the_next_start() {
     // The run ends between the library's commit and the removal here, so
     // the next finds the listen staged and the library holding that record.

@@ -1002,6 +1002,35 @@ fn drop_plays_of(
     Ok(dropped_keys)
 }
 
+/// The payload this library holds of the listen `record` is of, under its
+/// own player's endpoint.
+fn stored_payload(connection: &Connection, record: &ListenRecord) -> Result<Option<String>, Error> {
+    let (player, key) = (record.played_by(), record.observation_id);
+    Ok(connection
+        .query_row(
+            "SELECT o.record FROM history_observation o
+             JOIN history_endpoint e ON e.id = o.endpoint_id
+             WHERE e.kind = 'player' AND e.player_uuid = ?1 AND o.external_key = ?2",
+            (player.as_bytes(), key.as_bytes()),
+            sql_row::scalar,
+        )
+        .optional()?)
+}
+
+/// Whether an observation already holds a listen's ID as its public ID. A capture
+/// keeps its own ID as its public ID, so one not under the listen's own
+/// player is of another endpoint: the ID was used again for another listen.
+/// The listen is well formed, and never this one. Only that tells the two
+/// apart, so a caller looks under the listen's own player first
+/// ([`stored_payload`]).
+fn id_taken(connection: &Connection, listen: &[u8]) -> Result<bool, Error> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM history_observation WHERE public_uuid = ?1)",
+        [listen],
+        sql_row::scalar,
+    )?)
+}
+
 /// Computes the deterministic 16-byte `history_observation.public_uuid` of an
 /// imported or device observation from `(endpoint, external_key)`.
 ///
@@ -2124,15 +2153,7 @@ fn ingest(
         )?;
         return Ok(Ingested::Conflict);
     }
-    // A capture keeps its own ID as its public ID, so an observation that
-    // already holds it is of another endpoint: the ID was used again for
-    // another listen. The listen is well formed, and never this one.
-    let id_taken: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM history_observation WHERE public_uuid = ?1)",
-        [record.observation_id.as_bytes()],
-        sql_row::scalar,
-    )?;
-    if id_taken {
+    if id_taken(connection, record.observation_id.as_bytes())? {
         return Err(Error::CommandMismatch {
             command: record.observation_id.into(),
         });
@@ -2488,29 +2509,16 @@ impl crate::History<'_> {
         }
     }
 
-    /// The payload this library holds of the listen `record` is of.
-    fn stored_payload(&self, record: &ListenRecord) -> Result<Option<String>, Error> {
-        let (player, key) = (record.played_by(), record.observation_id);
-        self.read(|connection| {
-            Ok(connection
-                .query_row(
-                    "SELECT o.record FROM history_observation o
-                     JOIN history_endpoint e ON e.id = o.endpoint_id
-                     WHERE e.kind = 'player' AND e.player_uuid = ?1 AND o.external_key = ?2",
-                    (player.as_bytes(), key.as_bytes()),
-                    sql_row::scalar,
-                )
-                .optional()?)
-        })
-    }
-
     /// Whether this library holds the listen `record` is of as another
-    /// record, so that ingesting this one would be a conflict.
+    /// record, so that ingesting this one would be a conflict, or holds its
+    /// ID as another endpoint's observation, so that ingesting it would be
+    /// refused.
     pub fn holds_another_record(&self, record: &ListenRecord) -> Result<bool, Error> {
         let payload = serde_json::to_string(record)?;
-        Ok(self
-            .stored_payload(record)?
-            .is_some_and(|stored| !same_listen(&stored, &payload, record)))
+        self.read_snapshot(|connection| match stored_payload(connection, record)? {
+            Some(stored) => Ok(!same_listen(&stored, &payload, record)),
+            None => id_taken(connection, record.observation_id.as_bytes()),
+        })
     }
 
     fn ingest_listen_with(
@@ -2541,7 +2549,7 @@ impl crate::History<'_> {
         // revision is taken for nothing.
         if read_first
             && self
-                .stored_payload(record)?
+                .read(|connection| stored_payload(connection, record))?
                 .is_some_and(|stored| same_listen(&stored, &payload, record))
         {
             return Ok(Ingested::Duplicate);

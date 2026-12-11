@@ -281,7 +281,8 @@ pub(crate) fn restore(
             warn!(
                 listens = forgotten.len(),
                 "the library holds another record of listens this server would have continued, \
-                 as after a restore from a backup: what is played next is a play of its own"
+                 as after a restore from a backup or an ID used again by another endpoint: \
+                 what is played next is a play of its own"
             );
         }
     }

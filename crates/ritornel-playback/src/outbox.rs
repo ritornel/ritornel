@@ -161,7 +161,9 @@ fn record_to_send(
 /// `server.db` put back from a backup can have a listen open that ended and
 /// was delivered before `library.db` was copied: closed as a crash, it is
 /// another record of that listen, and what is played next is a play of its
-/// own rather than more of the one that ended.
+/// own rather than more of the one that ended. A listen whose ID another
+/// endpoint's observation holds is forgotten too: it is quarantined rather
+/// than delivered, and a resume of it would join that endpoint's listen.
 ///
 /// For a server's start, once crashed listens are closed and before any
 /// player is restored. A listen delivered is no longer staged, so it is
