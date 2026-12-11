@@ -830,7 +830,10 @@ fn resume_whose_id_another_endpoint_holds_is_forgotten() {
     let again = rig.staged().last().unwrap().clone();
     assert_eq!(again.started.continues, None);
     rig.pass(229_000);
-    rig.deliver();
+    let done = rig.deliver();
+    assert_eq!(done.delivered, [again.started.listen_id]);
+    let quarantined: Vec<_> = done.quarantined.iter().map(|(id, _)| *id).collect();
+    assert_eq!(quarantined, [Some(listen)]);
 
     // The crashed listen is quarantined, and the other server's play is as
     // it was.
