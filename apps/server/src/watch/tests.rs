@@ -925,6 +925,74 @@ fn a_change_in_a_folder_inside_another_is_a_change_to_both() {
     assert_eq!(pending, [Some(T0 + 10 * SECOND), Some(T0 + 10 * SECOND)]);
 }
 
+// A change under a folder given through a link is named under the link alone, as `notify`
+// names it under the most specific folder watched over it.
+#[cfg(unix)]
+#[test]
+fn a_change_in_a_folder_given_through_a_link_inside_another_is_a_change_to_both() {
+    let mut rig = Rig::new();
+    let pictures = rig.music().join("Artist pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    let link = rig.scratch.path().join("pictures");
+    std::os::unix::fs::symlink(&pictures, &link).unwrap();
+    let folders = vec![
+        Folder {
+            name: "music".to_owned(),
+            path: rig.music(),
+            source: Some(rig.source),
+        },
+        Folder {
+            name: "pictures".to_owned(),
+            path: link.clone(),
+            source: None,
+        },
+    ];
+    rig.watch.refresh(folders, rig.now());
+    rig.at(T0 + 10 * SECOND);
+    rig.changed(&[link.join("someone/portrait.jpg")]);
+    let pending: Vec<Option<i64>> = rig
+        .watch
+        .shown()
+        .iter()
+        .map(|shown| shown.pending_since)
+        .collect();
+    assert_eq!(pending, [Some(T0 + 10 * SECOND), Some(T0 + 10 * SECOND)]);
+}
+
+#[test]
+fn a_part_of_a_root_that_cannot_be_watched_is_not_watched_afresh_again_and_again() {
+    let mut rig = Rig::new();
+    let asked = rig.fake.0.lock().unwrap().asked;
+    // As inotify says of a link inside the root that loops back above it,
+    // each time the root is watched.
+    let part = rig.music().join("Tin Weather/loop");
+    for second in 1..4 {
+        rig.at(T0 + second * SECOND);
+        let now = rig.now();
+        let unwatched = Signal::Unwatched(vec![part.clone()], "symbolic link loop".to_owned());
+        assert!(!rig.watch.signal(unwatched, now));
+        rig.look();
+    }
+    assert_eq!(
+        rig.fake.0.lock().unwrap().asked,
+        asked,
+        "never watched afresh"
+    );
+    assert_eq!(rig.watch.shown()[0].pending_since, None);
+    assert_eq!(rig.jobs().len(), 1);
+
+    // The root itself, or no path, is lost track of: watched afresh and
+    // rescanned.
+    for paths in [vec![rig.music()], Vec::new()] {
+        let now = rig.now();
+        let unwatched = Signal::Unwatched(paths, "the watch failed".to_owned());
+        assert!(rig.watch.signal(unwatched, now));
+        assert_eq!(rig.watch.shown()[0].pending_since, Some(now.wall_ms));
+        rig.look();
+    }
+    assert_eq!(rig.fake.0.lock().unwrap().asked, asked + 2);
+}
+
 #[test]
 fn a_picture_folder_with_a_music_roots_name_is_watched_beside_it() {
     let mut rig = Rig::new();

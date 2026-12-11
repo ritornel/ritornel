@@ -110,6 +110,10 @@ pub(crate) enum Signal {
     /// The system lost track of changes at or above these paths, or
     /// anywhere if it names none.
     Lost(Vec<PathBuf>, String),
+    /// The system could not watch these paths, and says why. One inside a
+    /// folder, such as a link that loops or a folder that cannot be read,
+    /// leaves the rest of it watched, and would fail again if watched afresh.
+    Unwatched(Vec<PathBuf>, String),
     /// Look again: the folders, the role or the setting may have changed,
     /// a scan or an import may have ended, or the server is stopping.
     Wake,
@@ -237,7 +241,7 @@ impl Native {
                 Ok(event) => Signal::Changed(event.paths),
                 Err(error) => {
                     let why = error.to_string();
-                    Signal::Lost(error.paths, why)
+                    Signal::Unwatched(error.paths, why)
                 }
             };
             signals.send(signal);
@@ -668,10 +672,18 @@ impl Watch {
         match signal {
             Signal::Changed(paths) => {
                 let mut look = false;
+                let skipped = |path: &PathBuf| self.skip.iter().any(|skip| path.starts_with(skip));
+                // A change is named under the most specific folder watched over it, as that
+                // folder was given: one given through a link is matched where the link leads too.
+                let paths: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|path| !skipped(path))
+                    .flat_map(|path| {
+                        let resolved = self.resolved(&path).filter(|path| !skipped(path));
+                        std::iter::once(path).chain(resolved)
+                    })
+                    .collect();
                 for path in paths {
-                    if self.skip.iter().any(|skip| path.starts_with(skip)) {
-                        continue;
-                    }
                     // A picture folder may be inside a music root: both.
                     for watched in self.folders.values_mut() {
                         if watched.below(&path) {
@@ -718,8 +730,33 @@ impl Watch {
                 }
                 true
             }
+            Signal::Unwatched(paths, why) => {
+                // Only inside a folder, and no folder's root or above one.
+                let part = |path: &PathBuf| {
+                    let folders = || self.folders.values();
+                    folders().any(|watched| watched.is_ancestor_of(path))
+                        && !folders().any(|watched| watched.is_root(path) || watched.below(path))
+                };
+                if paths.is_empty() || !paths.iter().all(part) {
+                    return self.signal(Signal::Lost(paths, why), now);
+                }
+                warn!(
+                    paths = ?paths,
+                    error = %why,
+                    "part of a folder cannot be watched: changes there wait for a rescan"
+                );
+                false
+            }
             Signal::Wake => true,
         }
+    }
+
+    /// `path` inside a folder given through a link, named where the link leads.
+    fn resolved(&self, path: &Path) -> Option<PathBuf> {
+        self.folders.values().find_map(|watched| {
+            let rest = path.strip_prefix(&watched.folder.path).ok()?;
+            (watched.real != watched.folder.path).then(|| watched.real.join(rest))
+        })
     }
 
     /// Takes in that the import `id` of the picture folder `key` ended, or
