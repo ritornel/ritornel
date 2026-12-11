@@ -1212,6 +1212,27 @@ fn delete_first_replace_old_gone_preserves_pending_replace_carry_for_retry_add()
         Some((5, TEST_HEART_RATING))
     );
 
+    // An error code this server does not know may stand for a cut off, so it
+    // keeps the carry here and through the next run's cleanup below. A known
+    // code that is no cut off has none.
+    let carry_with_code = |code: &'static str| {
+        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+        at.library
+            .write(scoped, move |write| {
+                write.connection().execute(
+                    "UPDATE sync_action SET error_code = ?1 WHERE kind = 'replace'",
+                    [code],
+                )?;
+                Ok(String::new())
+            })
+            .unwrap();
+        at.library
+            .pending_replace_carry(at.target, at.appearance_pid)
+            .unwrap()
+    };
+    assert_eq!(carry_with_code("write_failed"), None);
+    assert_eq!(carry_with_code("too_hot"), Some((5, TEST_HEART_RATING)));
+
     // An unissued failed retry Add (e.g. prepare/cover failure via `left_out`,
     // leaving `issued_at_ms IS NULL` and NULL carry) must NOT erase the pending
     // carry from the earlier OldGone Replace!

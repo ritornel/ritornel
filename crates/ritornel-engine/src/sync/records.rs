@@ -1765,6 +1765,10 @@ impl LibraryStore {
                 outcome,
                 DeviceOutcome::Complete | DeviceOutcome::FailedInPart
             ) {
+                // A replace cut off once its old file was gone holds the only
+                // copy of the values it carried, so one with an error code this
+                // server does not know is kept as well.
+                let known_codes = serde_json::to_string(SyncActionErrorCode::WORDS)?;
                 connection.execute(
                     "DELETE FROM sync_action AS earlier
                      WHERE device_id = ?1 AND run_id <> ?2 AND state <> 'issued'
@@ -1778,7 +1782,9 @@ impl LibraryStore {
                        AND NOT (earlier.carry_play_count IS NOT NULL
                                 AND earlier.state = 'failed'
                                 AND ((earlier.kind = 'replace'
-                                      AND earlier.error_code = 'cut_off'
+                                      AND (earlier.error_code = 'cut_off'
+                                           OR earlier.error_code NOT IN
+                                              (SELECT value FROM json_each(?3)))
                                       AND EXISTS (SELECT 1 FROM device_object so
                                                   WHERE so.id = earlier.object_id
                                                     AND so.end_reason = 'missing'))
@@ -1803,7 +1809,7 @@ impl LibraryStore {
                                            OR (own.kind = 'add'
                                                AND own.state = 'failed'
                                                AND own.issued_at_ms IS NOT NULL))))",
-                    [target, row],
+                    params![target, row, known_codes],
                 )?;
             }
             Ok(String::new())

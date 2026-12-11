@@ -182,11 +182,6 @@ fn stored_result<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// What `sources.add` answered, from its stored result.
-fn source_added(written: &ritornel_engine::Written) -> Result<SourceAdded, RpcError> {
-    stored_result(SourcesAdd::NAME, written)
-}
-
 /// A root's name, trimmed, after checking it and the folder's path.
 fn root(name: &str, path: &str) -> Result<String, RpcError> {
     let invalid = |field: &str, message: &str| {
@@ -382,7 +377,7 @@ impl Core {
             library.replay(&command).map_err(in_library)
         })?;
         if let Some(written) = replayed {
-            return source_added(&written);
+            return stored_result(SourcesAdd::NAME, &written);
         }
         let name = root(&params.name, &params.path)?;
         let folder = Path::new(&params.path);
@@ -465,7 +460,7 @@ impl Core {
         })?;
         // The library tells subscribers of the write itself, after it
         // commits (`lists::hook`).
-        source_added(&written)
+        stored_result(SourcesAdd::NAME, &written)
     }
 
     /// `images.folders`: each picture folder, with its path where

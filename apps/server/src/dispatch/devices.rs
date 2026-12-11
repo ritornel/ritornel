@@ -734,12 +734,7 @@ impl Shown<'_> {
                 },
                 mode: probe
                     .and_then(|probe| probe.mode.as_deref())
-                    .and_then(|mode| match mode {
-                        "rockbox_usb" => Some(DeviceMode::RockboxUsb),
-                        "disk_mode" => Some(DeviceMode::DiskMode),
-                        "mtpz" => Some(DeviceMode::Mtpz),
-                        _ => None,
-                    }),
+                    .map(DeviceMode::parse),
                 speed: now.speed.clone(),
                 problem: now.problem.clone().map(|reason| DeviceProblem { reason }),
             },

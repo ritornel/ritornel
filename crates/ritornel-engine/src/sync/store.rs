@@ -1470,11 +1470,15 @@ impl LibraryStore {
             let Some(row) = row else {
                 return Ok(None);
             };
+            // A code this server does not know may stand for a cut off, and the
+            // values are kept nowhere else.
+            let cut_off = matches!(
+                row.error_code.as_deref().map(SyncActionErrorCode::parse),
+                Some(SyncActionErrorCode::CutOff | SyncActionErrorCode::Unrecognized(_))
+            );
             let retryable = match row.kind.as_str() {
                 "replace" => {
-                    row.state == "failed"
-                        && row.error_code.as_deref() == Some(SyncActionErrorCode::CutOff.as_str())
-                        && row.end_reason.as_deref() == Some("missing")
+                    row.state == "failed" && cut_off && row.end_reason.as_deref() == Some("missing")
                 }
                 "add" => row.state == "failed",
                 _ => false,

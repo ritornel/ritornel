@@ -794,6 +794,21 @@ async fn device_with_unreadable_rule_is_left_out_of_list() {
     .await;
 }
 
+#[tokio::test]
+async fn unknown_probe_mode_is_shown_as_stored() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, _) = rig.folder("car").await;
+        rig.ready(device).await;
+        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+        let spoil = "UPDATE device SET probe_json = json_set(probe_json, '$.mode', 'warp')";
+        assert_eq!(db.execute(spoil, []).unwrap(), 1);
+        let mode = rig.get(device).await.device.connection.mode;
+        assert_eq!(mode, Some(DeviceMode::parse("warp")));
+    })
+    .await;
+}
+
 /// A device whose stored rule this server cannot read holds up no other:
 /// another still goes and comes back, and the folder it is at is still
 /// protected from being taken again as a device's or a source's, while a
