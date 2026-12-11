@@ -102,13 +102,10 @@ const ALBUM_MARKERS: &[&str] = &[
 
 /// The numbers and switches a policy decides by. The thresholds are Beets'
 /// defaults applied to a different scoring function: a starting point,
-/// tuned on a real library. The dry run takes other values to ask what
-/// they would change; only a named policy, [`Policy::current`], is applied
-/// by a scan.
+/// tuned on a real library. Scans apply [`Policy::current`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Policy {
-    /// The policy's number. Values
-    /// changed for a dry run keep the number of the policy they vary.
+    /// The named policy's version.
     pub version: i64,
     /// A tags-and-duration match binds at this distance or less.
     pub bind_max: f64,
@@ -197,8 +194,7 @@ impl Policy {
         }
     }
 
-    /// Policy 1, as it was first applied. Kept unchanged so that a dry run
-    /// can still compare it with the policy in force.
+    /// Policy 1, as it was first applied.
     pub fn v1() -> Self {
         Self {
             version: 1,

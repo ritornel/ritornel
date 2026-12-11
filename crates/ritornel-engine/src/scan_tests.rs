@@ -2036,17 +2036,13 @@ fn a_scrobble_bound_to_a_scanned_song_leaves_every_later_scan_and_the_identity_r
     );
     let (artist, title) = text.split_once('|').unwrap();
     let decisions = rig.library.stats().unwrap().decisions;
-    let dry_run = |rig: &Rig| {
-        let run = rig
-            .library
-            .dry_run(&ritornel_catalog::dry_run::DryRunParams {
-                policy: ritornel_catalog::dry_run::PolicyOverrides::default(),
-                detail: false,
-            })
-            .unwrap();
-        (run.items, run.unchanged, run.would_write)
+    let file_resolution = || {
+        let (library, _) = rig.library.load().unwrap();
+        ritornel_domain::resolve(&library, &ritornel_domain::Policy::current())
     };
-    let before = dry_run(&rig);
+    let before = file_resolution();
+    assert_eq!(before.items.len(), 1);
+    assert!(rig.library.plan().unwrap().is_none());
 
     // A scrobble of that song, imported, binds to it.
     let account = rig
@@ -2085,9 +2081,9 @@ fn a_scrobble_bound_to_a_scanned_song_leaves_every_later_scan_and_the_identity_r
         "1"
     );
 
-    // The resolver, the dry run, the review and the stats read files, as
-    // they did before the scrobble.
-    assert_eq!(dry_run(&rig), before);
+    // The scrobble leaves file resolution, projection and review unchanged.
+    assert_eq!(file_resolution(), before);
+    assert!(rig.library.plan().unwrap().is_none());
     rig.library.review().unwrap();
     assert_eq!(rig.library.stats().unwrap().decisions, decisions);
     rig.put("Moss Arcade/Tin Weather/b.flac", "b.flac");

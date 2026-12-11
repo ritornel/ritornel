@@ -25,12 +25,12 @@
 # and are apples-to-apples against v0.1's counted set: any PR moving
 # `ritornel-invent` out of shipped code (#502) lowers both `max_shipped_loc`
 # and `cutover_max_shipped_loc` by the same line count in the same PR.
-# Raised by 133 on 8 December for the open value lists; comes back down by at least 133 when #642 lands.
+# Removing the catalog policy dry run (#642) pays back 461 lines, including 133 for open value lists.
 # 2026-12-08: one net line for watch status and backup folder display.
 # Raised by 63 on 8 December for the typed start date of a listening time zone (#668).
 # 2026-12-08: 41 lines for the desktop occlusion, banner hand-off and wall anchor fixes (#735).
 # Raised by 72 more on 8 December for the strict readers of nested params (#697), which close what a
-# client sends while stored rows and answers stay tolerant; these are not among the 133 #642 takes back.
+# client sends while stored rows and answers stay tolerant.
 # 2026-12-08: Atomic desktop state and supervised Quit add 164 shipped lines.
 # 2026-12-08: Clear stale folders when watching is off (+3 shipped lines).
 # 2026-12-08: 12 shipped lines for the per-run --no-watch switch.
@@ -51,8 +51,8 @@
 # and an album credit voted on by who it names, then taken, cleared and previewed as one group.
 # 2026-12-09: 4 lines to trim NUL terminators from tag values and keep NUL out of name keys.
 # 2026-12-09: 49 lines for macOS Homebrew encoder PATH fallback in `ritornel-transcode` (#769).
-cutover_max_shipped_loc = 182244
-max_shipped_loc = 182244
+cutover_max_shipped_loc = 181783
+max_shipped_loc = 181783
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -60,7 +60,7 @@ max_lint_exemptions = 54
 # Legacy debt measured at 9512aca7. Positional SQLite reads outside
 # ritornel-store and lock-poison recovery in all shipped crates.
 max_unmigrated_clippy_crates = 9
-max_positional_row_gets = 1580
+max_positional_row_gets = 1551
 max_poison_into_inner = 117
 # Unique third-party normal dependency packages across all targets: every
 # package but the members of the root and apps/desktop workspaces (a path

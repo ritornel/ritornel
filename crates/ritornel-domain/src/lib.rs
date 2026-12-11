@@ -5,7 +5,7 @@
 //! - [`payload`] is what reading one file gives, stored verbatim.
 //! - [`extract`](mod@extract) turns a payload into claims.
 //! - [`resolve`](mod@resolve) decides which recording each source item is,
-//!   using the current file policy. Dry runs can also select earlier policies.
+//!   using the supplied file policy.
 //! - [`catalog`] forms releases, appearances, release groups and artists
 //!   from the same claims and projects what each shows. The disc numbers
 //!   the policy's two release rules imply are in `discs`.

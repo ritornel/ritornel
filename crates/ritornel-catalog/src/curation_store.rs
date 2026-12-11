@@ -1,5 +1,5 @@
 //! Durable curation decisions (`curation_decision`) and read-only identity
-//! diagnostics (`ops.identityReview` and a test-only policy dry run).
+//! diagnostics (`ops.identityReview`).
 //!
 //! Every owner curation input—proposal confirmations, declines, stop-asking
 //! rules, keep-apart rules, metadata edits, recording exclusions, owner-taught
@@ -40,9 +40,6 @@ use crate::resolver_task::{
     load_in, method, paths_of, reset_answers_for_undo, revision, rows, unsigned, watermarks,
 };
 use crate::{Catalog, Error, WriteRequest, Written};
-
-#[cfg(any(test, feature = "test-helpers"))]
-mod dry_run;
 
 const ANSWERS_PAGE: u32 = 50;
 const ANSWERS_PAGE_MAX: u32 = 500;
@@ -1600,7 +1597,7 @@ impl Catalog {
 }
 
 // ---------------------------------------------------------------------------
-// Read-only identity diagnostics: a policy dry run and `ops.identityReview`
+// Read-only identity diagnostics for `ops.identityReview`
 // ---------------------------------------------------------------------------
 
 struct DiagnosticRows {
@@ -1661,24 +1658,18 @@ struct Lookup<'a> {
     rows: &'a DiagnosticRows,
     decisions: std::cell::OnceCell<HashMap<SourceItemKey, Decision>>,
     policy: Policy,
-    index: HashMap<SourceItemKey, usize>,
+    items: HashMap<SourceItemKey, &'a Item>,
 }
 
 impl<'a> Lookup<'a> {
     fn new(library: &'a Library, shown: &'a Shown, rows: &'a DiagnosticRows) -> Self {
-        let index = library
-            .items
-            .iter()
-            .enumerate()
-            .map(|(at, item)| (item.id, at))
-            .collect();
         Self {
             library,
             shown,
             rows,
             decisions: Default::default(),
             policy: shown.resolver_policy(),
-            index,
+            items: library.items.iter().map(|item| (item.id, item)).collect(),
         }
     }
 
@@ -1724,55 +1715,28 @@ impl<'a> Lookup<'a> {
         })
     }
 
-    fn file_of(&self, id: SourceItemKey) -> Result<Option<FileFacts>, Error> {
-        match self
-            .index
-            .get(&id)
-            .and_then(|at| self.library.items.get(*at))
-        {
-            Some(item) => self.file(item).map(Some),
-            None => Ok(None),
-        }
-    }
-
     fn recording_id(&self, row: RecordingKey) -> Option<Id> {
         self.rows.recordings.get(&self.canonical(row)).copied()
     }
 
-    fn nearest_from_evidence(
-        &self,
-        evidence: &Evidence,
-        penalties: Option<&Penalties>,
-    ) -> Result<Option<Nearest>, Error> {
+    fn nearest(&self, evidence: &Evidence) -> Result<Option<Nearest>, Error> {
         let Some(first) = evidence.candidates.first() else {
             return Ok(None);
         };
-        let held = evidence
-            .withheld
-            .as_ref()
-            .map(|withheld| withheld.recording.and_then(Ref::row));
-        self.nearest(first.item, first.distance, penalties, held)
-    }
-
-    fn nearest(
-        &self,
-        item: SourceItemKey,
-        distance: f64,
-        penalties: Option<&Penalties>,
-        held: Option<Option<RecordingKey>>,
-    ) -> Result<Option<Nearest>, Error> {
-        let recording = held.unwrap_or_else(|| {
-            self.index
-                .get(&item)
-                .and_then(|at| self.library.items.get(*at))
-                .and_then(|item| item.current)
-                .map(|current| current.recording)
-        });
-        Ok(self.file_of(item)?.map(|file| Nearest {
-            file,
-            distance,
-            penalties: penalties.map(wire_penalties),
-            recording_id: (recording.and_then(|row| self.recording_id(row))).map(Into::into),
+        let Some(item) = self.items.get(&first.item) else {
+            return Ok(None);
+        };
+        let recording = match &evidence.withheld {
+            Some(withheld) => withheld.recording.and_then(Ref::row),
+            None => item.current.map(|current| current.recording),
+        };
+        Ok(Some(Nearest {
+            file: self.file(item)?,
+            distance: first.distance,
+            penalties: first.penalties.as_ref().map(wire_penalties),
+            recording_id: recording
+                .and_then(|row| self.recording_id(row))
+                .map(Into::into),
         }))
     }
 }
@@ -1819,7 +1783,7 @@ fn review_list(lookup: &Lookup<'_>) -> Result<ReviewList, Error> {
         let evidence = decision.map_or(&empty, |d| &d.evidence);
         let first = evidence.candidates.first();
         let penalties = first.and_then(|c| c.penalties.as_ref());
-        let nearest = lookup.nearest_from_evidence(evidence, penalties)?;
+        let nearest = lookup.nearest(evidence)?;
         reviews.push(Review {
             cause: review_cause(
                 &lookup.policy,
