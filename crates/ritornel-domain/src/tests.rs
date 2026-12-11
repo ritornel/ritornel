@@ -1582,7 +1582,7 @@ fn the_owners_assignment_is_kept_and_an_exclusion_removes_a_candidate() {
         across_albums: false,
     });
     let resolution = world.settle();
-    assert!(resolution.items[1].pinned && !resolution.items[1].changed);
+    assert!(!resolution.items[1].changed);
     assert_eq!(resolution.items[1].decision, None);
     assert_eq!(world.recording(second), other);
 
@@ -1806,33 +1806,18 @@ fn the_normalised_name_is_what_an_artist_row_is_found_by() {
 }
 
 #[test]
-fn a_resolution_names_what_the_owner_pinned_and_what_an_exclusion_blocked() {
+fn excluded_copy_settles_on_a_different_recording() {
     let mut world = World::default();
     let first = world.add(file("A/1.flac", 1).song("Glass Pier", "Ninefold", 200));
     let second = world.add(file("B/1.flac", 2).song("Glass Pier", "Ninefold", 200));
-    let third = world.add(file("C/1.flac", 3).song("Salt Road", "Ninefold", 200));
     world.settle();
     let shared = world.recording(first);
     assert_eq!(world.recording(second), shared);
 
-    // A confirmation: the owner's assignment to the recording it has.
-    world.library.items[2].current.as_mut().unwrap().by_user = true;
-    // A never-link, written with the re-resolution that a later slice's
-    // call will make: the second file is not the first's recording.
     world.library.exclusions.insert((second, shared));
     world.settle();
     assert_ne!(world.recording(second), shared);
 
-    // Asked again, nothing changes, and each is named.
-    let again = catalog::resolve(&world.library, &Policy::v1());
-    assert!(again.items.iter().all(|item| !item.changed));
-    let flags = |id: SourceItemKey| {
-        let out = again.items.iter().find(|out| out.item == id).unwrap();
-        (out.pinned, out.blocked)
-    };
-    assert_eq!(flags(first), (false, false));
-    assert_eq!(flags(second), (false, true));
-    assert_eq!(flags(third), (true, false));
     world.assert_settled();
 }
 
@@ -2447,7 +2432,7 @@ fn a_confirmed_file_stays_where_it_is_and_still_shows_what_its_tags_say() {
     world.library.items[0].facts.album = Some("Long Field (Expanded)".to_owned());
     let resolution = world.settle();
     let out = &resolution.items[0];
-    assert!(out.pinned && !out.changed);
+    assert!(!out.changed);
     assert_eq!(out.appearance, Some(Ref::Row(appearance)));
     assert_eq!(world.release(id), release);
     let shown = resolution

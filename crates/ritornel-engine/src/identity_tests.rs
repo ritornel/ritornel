@@ -67,12 +67,7 @@ fn resolving_scanned_files_preserves_the_catalog() {
     let (library, _) = rig.library.load().unwrap();
     let resolution = resolve(&library, &Policy::current());
     assert_eq!(resolution.items.len(), 3);
-    assert!(
-        resolution
-            .items
-            .iter()
-            .all(|out| !out.changed && !out.pinned && !out.blocked)
-    );
+    assert!(resolution.items.iter().all(|out| !out.changed));
     assert_eq!(resolution.recordings.len(), 1);
     assert_eq!(resolution.releases.len(), 1);
     let unreadable = item_key(&rig, "Elsewhere/broken.m4a");
@@ -281,15 +276,6 @@ fn a_plan_made_before_the_owner_confirms_a_binding_never_supersedes_it() {
     rig.library.resolve(request()).unwrap();
     assert_eq!(rig.one(&owners), "1");
     assert!(rig.library.plan().unwrap().is_none());
-    let (library, _) = rig.library.load().unwrap();
-    let resolution = resolve(&library, &Policy::current());
-    let pinned: Vec<_> = resolution
-        .items
-        .iter()
-        .filter(|out| out.pinned)
-        .map(|out| out.item)
-        .collect();
-    assert_eq!(pinned, [item_key(&rig, COPY)]);
 }
 
 #[test]

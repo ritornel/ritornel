@@ -2473,8 +2473,6 @@ pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
             appearance,
             decision,
             changed,
-            pinned: bound.pinned,
-            blocked: bound.blocked,
         });
     }
     Resolution {
