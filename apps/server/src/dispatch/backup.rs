@@ -49,22 +49,13 @@ fn backup_status(store: &ServerStore, place: Option<String>, show_paths: bool) -
         warn!(%error, "the last failed backup could not be read from server.db");
         None
     });
-    // A last backup whose reason this server does not know, which it never
-    // keeps, is not said, and hides no failure after it.
-    let last = last.and_then(|taken| match BackupReason::parse(&taken.reason) {
-        reason if reason.is_known() => Some((taken, reason)),
-        _ => {
-            warn!(reason = %taken.reason, "the last backup kept names an unknown reason");
-            None
-        }
-    });
     BackupStatus {
         place,
-        last: last.map(|(taken, reason)| BackupMade {
+        last: last.map(|taken| BackupMade {
             made_at_ms: taken.at_ms,
             present: std::path::Path::new(&taken.path).is_dir(),
             path: show_paths.then_some(taken.path),
-            reason,
+            reason: BackupReason::parse(&taken.reason),
         }),
         failed: failed.map(|failed| BackupFailure {
             failed_at_ms: failed.at_ms,
@@ -226,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_backup_reason_is_neither_kept_nor_said() {
+    fn unknown_backup_reason_is_not_kept_but_said_as_stored() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.db");
         let store = ServerStore::open(&path, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
@@ -238,7 +229,7 @@ mod tests {
         record_backup(&store, 1_000, Some(&taken), None);
         assert_eq!(store.last_backup().unwrap(), None);
         assert_eq!(store.last_backup_failure().unwrap(), None);
-        // One kept all the same is not said, and the failure after it is.
+        // One kept all the same is said as it is, as is the failure after it.
         let failed = BackupFailed {
             at_ms: 2_000,
             message: "the disk is full".to_owned(),
@@ -254,7 +245,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.last_backup().unwrap().unwrap().reason, "weekly");
         let status = backup_status(&store, None, true);
-        assert_eq!(status.last, None);
+        assert_eq!(status.last.unwrap().reason, taken.reason);
         assert_eq!(
             status
                 .failed

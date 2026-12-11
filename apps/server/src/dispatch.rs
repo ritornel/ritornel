@@ -2714,19 +2714,6 @@ fn fingerprint<M: Method>(params: &M::Params) -> Result<Fingerprint, RpcError> {
     Ok(Fingerprint::of(M::NAME, &written))
 }
 
-/// Refuses a stored result that holds a word this server does not know. It
-/// writes only words it knows, so such a result was not written as it reads
-/// now, and is never answered as if it had been.
-fn known_in_stored<T: ritornel_contract::OpenEnum>(method: &str, word: &T) -> Result<(), RpcError> {
-    match word.known_str() {
-        Some(_) => Ok(()),
-        None => Err(RpcError::new(
-            ErrorCode::Internal,
-            format!("the stored result of {method} holds a word this server does not know"),
-        )),
-    }
-}
-
 /// A write with a receipt: `M`'s command `key`, fingerprinted from `params`,
 /// on behalf of `session`'s client.
 fn command_write<M: Method>(
@@ -3820,6 +3807,53 @@ mod tests {
         );
     }
 
+    /// A stored link session that names a permission this server does not
+    /// know stops no start, and keeps the permissions it does know.
+    #[test]
+    fn core_starts_with_unknown_permission_in_link_session() {
+        let scratch = crate::testing::Scratch::new();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let store = ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+            .unwrap();
+        let (identity, issued) = store.ensure_identity("desk").unwrap();
+        let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
+        let status_read = ritornel_contract::PermissionSet::from_slice(&[Permission::StatusRead]);
+        for peer in [1, 2] {
+            store
+                .issue_link_session(
+                    Id::from_bytes([peer; 16]),
+                    [peer; 32],
+                    "desk",
+                    None,
+                    status_read,
+                )
+                .unwrap();
+        }
+        let spoil = r#"UPDATE session SET permissions_json = '["status:read","mixes:write"]'
+                       WHERE peer_server_uuid = ?1"#;
+        let db = rusqlite::Connection::open(dir.server_db()).unwrap();
+        assert_eq!(db.execute(spoil, [[1_u8; 16]]).unwrap(), 1);
+        let core = Core::new(
+            Stores::new(store, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices::default(),
+        )
+        .unwrap();
+        let held = core
+            .with_stores(|stores| stores.server().link_sessions())
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.len(), 2);
+        assert!(
+            held.iter()
+                .all(|session| session.permissions == status_read)
+        );
+    }
+
     #[test]
     fn a_backup_that_failed_is_said_until_one_works_and_one_since_removed_is_no_backup() {
         let scratch = crate::testing::Scratch::new();
@@ -4080,26 +4114,6 @@ mod tests {
             .with_stores(|stores| stores.server().roots().unwrap())
             .unwrap();
         assert_eq!(roots.len(), 1, "{roots:?}");
-    }
-
-    /// A stored answer holding a source kind this server does not know is
-    /// refused when the command is sent again, never answered as written.
-    #[test]
-    fn a_folder_added_again_is_refused_when_its_receipt_names_an_unknown_kind() {
-        let (core, scratch) = core();
-        let session = greeted(&core, SessionGrant::OWNER);
-        call(&core, &session, "library.create", Some(key(0xc0))).unwrap();
-        let music = scratch.path().join("music");
-        std::fs::create_dir(&music).unwrap();
-        let mut params = key(0xc1);
-        params["name"] = json!("music");
-        params["path"] = json!(music.to_str().unwrap());
-        call(&core, &session, "sources.add", Some(params.clone())).unwrap();
-        let library = scratch.path().join("data/library.db");
-        let (folder, network) = (r#""kind":"folder""#, r#""kind":"network""#);
-        crate::testing::rewrite_stored_result(&library, "sources.add", folder, network);
-        let refused = call(&core, &session, "sources.add", Some(params)).unwrap_err();
-        assert_eq!(refused.0, ErrorCode::Internal);
     }
 
     /// What an app does with the first folder on a server with no library:

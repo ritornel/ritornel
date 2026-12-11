@@ -42,39 +42,12 @@ pub(super) fn of_word<T: DeserializeOwned>(word: String) -> Result<T, Error> {
     Ok(serde_json::from_value(serde_json::Value::String(word))?)
 }
 
-/// A word of an open list, as it is stored. Only this server writes one, so
-/// one it does not know is refused, never stored.
+/// A word of an open list, as it is stored. One this server does not know is
+/// refused, never stored.
 pub(super) fn known_word<T: OpenEnum>(value: &T) -> Result<&'static str, Error> {
     (value.known_str()).ok_or(Error::Corrupt(
         "a word this server does not know is not stored",
     ))
-}
-
-/// A stored word of an open list, read back. Only this server writes one,
-/// so one it does not know is refused, never read as `Unrecognized`.
-pub(super) fn of_known_word<T: OpenEnum>(word: &str) -> Result<T, Error> {
-    let read = T::parse(word);
-    match read.known_str() {
-        Some(_) => Ok(read),
-        None => Err(Error::Corrupt(
-            "a stored word is one this server does not know",
-        )),
-    }
-}
-
-/// Refuses the stored error words of the actions `query` selects, before a
-/// write decides by them, where one is a word this server does not know.
-pub(super) fn known_action_codes(
-    connection: &Connection,
-    query: &str,
-    params: impl rusqlite::Params,
-) -> Result<(), Error> {
-    let mut statement = connection.prepare_cached(query)?;
-    let codes = statement.query_map(params, |row| row.get::<_, String>(0))?;
-    for code in codes {
-        of_known_word::<SyncActionErrorCode>(&code?)?;
-    }
-    Ok(())
 }
 
 fn unsigned(number: Option<i64>) -> Option<u64> {
@@ -516,15 +489,11 @@ fn with_outcome(
     (mut run, outcome, error_code, error_detail, last_step): RawRun,
 ) -> Result<SyncRunRecord, Error> {
     run.outcome = outcome.map(of_word).transpose()?;
-    run.error = error_code
-        .map(|code| -> Result<SyncRunError, Error> {
-            Ok(SyncRunError {
-                code: of_known_word::<SyncRunErrorCode>(&code)?,
-                detail: error_detail,
-            })
-        })
-        .transpose()?;
-    run.last_step = last_step.as_deref().map(of_known_word).transpose()?;
+    run.error = error_code.map(|code| SyncRunError {
+        code: SyncRunErrorCode::parse(&code),
+        detail: error_detail,
+    });
+    run.last_step = last_step.as_deref().map(SyncStepName::parse);
     Ok(run)
 }
 
@@ -732,7 +701,7 @@ fn rules(connection: &Connection, target: i64) -> Result<Vec<SyncRuleSpec>, Erro
     let mut found = Vec::new();
     for row in rows {
         let (rule_id, role, unit, query, limit) = row?;
-        let saved = SavedQuery::read(&query)?;
+        let saved = serde_json::from_str::<SavedQuery>(&query)?;
         found.push(SyncRuleSpec {
             sync_rule_id: rule_id.into(),
             role: of_word(role)?,
@@ -1796,12 +1765,6 @@ impl LibraryStore {
                 outcome,
                 DeviceOutcome::Complete | DeviceOutcome::FailedInPart
             ) {
-                known_action_codes(
-                    connection,
-                    "SELECT DISTINCT error_code FROM sync_action
-                     WHERE device_id = ?1 AND error_code IS NOT NULL",
-                    [target],
-                )?;
                 connection.execute(
                     "DELETE FROM sync_action AS earlier
                      WHERE device_id = ?1 AND run_id <> ?2 AND state <> 'issued'
@@ -2309,7 +2272,7 @@ fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {
     for read in rows {
         let (mut one, (kind, reason, state, code, choice), detail, said) = read?;
         one.kind = of_word(kind)?;
-        one.reason = of_known_word(&reason)?;
+        one.reason = Reason::parse(&reason);
         one.detail = serde_json::from_str(&detail)?;
         if let Some(choice) = choice {
             let choice: DeviceChoice = of_word(choice)?;
@@ -2318,9 +2281,7 @@ fn run_rows(connection: &Connection, run: i64) -> Result<Vec<PlanRow>, Error> {
             }
         }
         one.state = Some(state);
-        one.error = code
-            .map(|code| Ok::<_, Error>((of_known_word(&code)?, said)))
-            .transpose()?;
+        one.error = code.map(|code| (SyncActionErrorCode::parse(&code), said));
         found.push(one);
     }
     Ok(found)

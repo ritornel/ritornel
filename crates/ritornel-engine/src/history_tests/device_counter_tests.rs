@@ -1212,30 +1212,6 @@ fn delete_first_replace_old_gone_preserves_pending_replace_carry_for_retry_add()
         Some((5, TEST_HEART_RATING))
     );
 
-    // A stored error word this server does not know is refused, never read
-    // as "not cut off", which would let the carry go.
-    let set_code = |code: &'static str| {
-        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
-        at.library
-            .write(scoped, move |write| {
-                write.connection().execute(
-                    "UPDATE sync_action SET error_code = ?1 WHERE kind = 'replace'",
-                    [code],
-                )?;
-                Ok(String::new())
-            })
-            .unwrap();
-    };
-    fn refused<T>(result: Result<T, Error>) -> bool {
-        matches!(result, Err(Error::Corrupt(why)) if why.contains("does not know"))
-    }
-    set_code("too_hot");
-    assert!(refused(
-        at.library
-            .pending_replace_carry(at.target, at.appearance_pid)
-    ));
-    set_code("cut_off");
-
     // An unissued failed retry Add (e.g. prepare/cover failure via `left_out`,
     // leaving `issued_at_ms IS NULL` and NULL carry) must NOT erase the pending
     // carry from the earlier OldGone Replace!
@@ -1308,20 +1284,15 @@ fn delete_first_replace_old_gone_preserves_pending_replace_carry_for_retry_add()
             Vec::new(),
         )
         .unwrap();
-    let close = || {
-        at.library.close_sync_run(
+    at.library
+        .close_sync_run(
             run_prep_fail,
             ritornel_contract::DeviceOutcome::FailedInPart,
             None,
             None,
             None,
         )
-    };
-    // Nor does closing a run clear away what an unknown word stands beside.
-    set_code("too_hot");
-    assert!(refused(close()));
-    set_code("cut_off");
-    close().unwrap();
+        .unwrap();
     assert_eq!(
         at.library
             .pending_replace_carry(at.target, at.appearance_pid)

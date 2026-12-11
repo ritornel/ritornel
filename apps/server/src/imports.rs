@@ -117,30 +117,11 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Err
 }
 
 /// Whether every word of a report is one this server knows: it keeps no
-/// other, and reads no other back.
+/// other.
 fn known(report: &ImportReport) -> bool {
     report.problems.iter().all(ImportProblem::is_known)
         && report.tiers.iter().all(|joins| joins.tier.is_known())
         && report.samples.iter().all(|sample| sample.tier.is_known())
-}
-
-/// A report as it was kept, refused if it holds a word this server does
-/// not know.
-fn read_report(path: &Path) -> Result<Option<ImportReport>, Error> {
-    match read_json::<ImportReport>(path)? {
-        Some(report) if !known(&report) => Err(unknown_word("read", path)),
-        report => Ok(report),
-    }
-}
-
-fn unknown_word(doing: &'static str, path: &Path) -> Error {
-    let source = std::io::Error::other("a word this server does not know");
-    let path = path.to_owned();
-    Error::Io {
-        doing,
-        path,
-        source,
-    }
 }
 
 /// Writes `value` to `path` whole or not at all: to a new file only the OS
@@ -290,29 +271,38 @@ impl Staging {
             // A new piece makes the last report out of date.
             let _ = std::fs::remove_file(dir.join("report.json"));
         }
-        self.shown(run, &meta).map_err(Refused::Disk)
+        Ok(ImportRun {
+            report: self.report(run).map_err(Refused::Disk)?,
+            ..Self::shown(run, &meta)
+        })
     }
 
-    /// A run as it is shown, with its last report; one that cannot be read
-    /// is an error, never no report.
-    fn shown(&self, run: Id, meta: &Meta) -> Result<ImportRun, Error> {
-        Ok(ImportRun {
+    /// A run as it is shown, without a report.
+    fn shown(run: Id, meta: &Meta) -> ImportRun {
+        ImportRun {
             import_run_id: run.into(),
             pieces: meta.pieces,
             received: u32::try_from(meta.received.len()).unwrap_or(u32::MAX),
             streams: meta.received.values().sum(),
             expires_at_ms: meta.begun_at + KEEP_MS,
-            report: read_report(&self.run_dir(run).join("report.json"))?,
+            report: None,
             applied: None,
-        })
+        }
     }
 
-    /// A staged run that has not expired, with its last report.
+    /// A staged run that has not expired, without its report, so that one
+    /// that cannot be read holds up nothing that does not need it.
     pub(crate) fn run(&self, run: Id, now: i64) -> Result<Option<ImportRun>, Error> {
-        self.meta(run)?
+        let meta = self.meta(run)?;
+        Ok(meta
             .filter(|meta| now.saturating_sub(meta.begun_at) <= KEEP_MS)
-            .map(|meta| self.shown(run, &meta))
-            .transpose()
+            .map(|meta| Self::shown(run, &meta)))
+    }
+
+    /// The report of a run's last dry run, when one was kept. One that
+    /// cannot be read is an error, never no report.
+    pub(crate) fn report(&self, run: Id) -> Result<Option<ImportReport>, Error> {
+        read_json(&self.run_dir(run).join("report.json"))
     }
 
     /// What an apply reads of a staged run, in one look under the lock:
@@ -326,7 +316,7 @@ impl Staging {
         let Some((streams, begun_at)) = self.streams_held(run, now)? else {
             return Ok(None);
         };
-        let report = read_report(&self.run_dir(run).join("report.json"))?;
+        let report = self.report(run)?;
         Ok(Some(Whole {
             streams,
             begun_at,
@@ -415,7 +405,7 @@ impl Staging {
 
     /// The report of a run's apply, when one was kept.
     pub(crate) fn applied_report(&self, run: Id) -> Result<Option<ImportReport>, Error> {
-        read_report(&self.run_dir(run).join("applied.json"))
+        read_json(&self.run_dir(run).join("applied.json"))
     }
 
     fn save(
@@ -442,7 +432,8 @@ impl Staging {
             {
                 let path = self.run_dir(run).join(name);
                 if !known(report) {
-                    return Err(unknown_word("write", &path));
+                    let source = std::io::Error::other("a word this server does not know");
+                    return Err(io_error("write", &path)(source));
                 }
                 write_json(&path, report)?;
                 Ok(true)
@@ -794,7 +785,6 @@ fn undo_job(
 mod tests {
 
     use ritornel_contract::{JoinSample, StreamTier, TierJoins};
-    use serde_json::json;
 
     use super::*;
     use crate::platform::assert_private_mode;
@@ -987,10 +977,10 @@ mod tests {
         let report = report();
         assert!(!staging.save_report(run(), begun_at, &report).unwrap());
         let later = NOW + KEEP_MS + 2;
-        assert!(staging.run(run(), later).unwrap().unwrap().report.is_none());
+        assert!(staging.report(run()).unwrap().is_none());
         let (_, begun_again) = staging.streams(run(), later).unwrap().unwrap();
         assert!(staging.save_report(run(), begun_again, &report).unwrap());
-        assert!(staging.run(run(), later).unwrap().unwrap().report.is_some());
+        assert!(staging.report(run()).unwrap().is_some());
         // An apply's report is kept apart from the dry run's.
         assert!(staging.applied_report(run()).unwrap().is_none());
         assert!(staging.save_applied(run(), begun_again, &report).unwrap());
@@ -1021,11 +1011,12 @@ mod tests {
     }
 
     #[test]
-    fn report_with_unknown_word_is_neither_kept_nor_read() {
+    fn report_with_unknown_word_is_not_kept_but_read_as_stored() {
         let scratch = Scratch::new();
         let staging = Staging::start(scratch.path().join("imports")).unwrap();
-        let stage = || staging.stage(run(), 0, 1, READER, &[stream("Low Tide")], NOW);
-        stage().unwrap();
+        staging
+            .stage(run(), 0, 1, READER, &[stream("Low Tide")], NOW)
+            .unwrap();
         let (_, begun_at) = staging.streams(run(), NOW).unwrap().unwrap();
         let tier = |tier| TierJoins {
             tier,
@@ -1068,30 +1059,14 @@ mod tests {
             assert!(staging.save_report(run(), begun_at, unknown).is_err());
             assert!(staging.save_applied(run(), begun_at, unknown).is_err());
         }
-        assert!(staging.run(run(), NOW).unwrap().unwrap().report.is_none());
+        assert!(staging.report(run()).unwrap().is_none());
         assert!(staging.applied_report(run()).unwrap().is_none());
-        // One kept all the same is an error wherever it is read, never no
-        // report.
-        let spoiled = [
-            ("problems", 0, "", "no_passport"),
-            ("tiers", 0, "tier", "d"),
-            ("samples", 0, "tier", "d"),
-        ];
-        for (list, at, field, word) in spoiled {
-            let mut kept = serde_json::to_value(&known).unwrap();
-            let place = &mut kept[list][at];
-            *(if field.is_empty() {
-                place
-            } else {
-                &mut place[field]
-            }) = json!(word);
+        for kept in unknown {
             for name in ["report.json", "applied.json"] {
                 write_json(&staging.run_dir(run()).join(name), &kept).unwrap();
             }
-            assert!(staging.whole(run(), NOW).is_err(), "{list}");
-            assert!(staging.run(run(), NOW).is_err(), "{list}");
-            assert!(matches!(stage(), Err(Refused::Disk(_))), "{list}");
-            assert!(staging.applied_report(run()).is_err(), "{list}");
+            assert_eq!(staging.report(run()).unwrap().as_ref(), Some(&kept));
+            assert_eq!(staging.applied_report(run()).unwrap(), Some(kept));
         }
     }
 

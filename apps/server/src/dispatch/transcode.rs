@@ -268,10 +268,11 @@ impl Core {
                     outcome,
                 })
                 .collect();
-            if !items
-                .iter()
-                .all(|item| super::calls::known_transcode(&item.outcome))
-            {
+            let unknown = |item: &TranscodeItem| match &item.outcome {
+                TranscodeOutcome::Blocked { reason } => !reason.is_known(),
+                _ => false,
+            };
+            if items.iter().any(unknown) {
                 return Err(
                     Error::Corrupt("a reason this server does not know is not kept").into(),
                 );

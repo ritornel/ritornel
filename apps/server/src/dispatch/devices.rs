@@ -711,21 +711,10 @@ impl Shown<'_> {
                 .or_else(|| target.probe.as_ref().map(|_| self.core.server_id()))
         });
         let probe = target.probe.as_ref().filter(|_| attached);
-        let family = match target.family.as_str() {
-            "rockbox" => DeviceFamily::Rockbox,
-            "zune" => DeviceFamily::Zune,
-            "folder" => DeviceFamily::Folder,
-            other => {
-                return Err(RpcError::new(
-                    ErrorCode::Internal,
-                    format!("unknown sync device family: {other}"),
-                ));
-            }
-        };
         Ok(WireDevice {
             device_id: target.id.into(),
             kind: target.kind,
-            family,
+            family: DeviceFamily::parse(&target.family),
             name: target.name.clone(),
             icon: DeviceIcon {
                 key: target.icon_key.clone(),
@@ -1239,15 +1228,15 @@ impl Core {
     }
 
     /// Every device. One forgotten since the list was read is left out, and
-    /// one whose stored words this server does not know is left out with a
-    /// warning, rather than fail the list.
+    /// one whose stored JSON does not read is left out with a warning, rather
+    /// than fail the list.
     fn devices_list(&self, at: &Shown<'_>) -> Result<DeviceList, RpcError> {
         let mut devices = Vec::new();
         for id in at.library.sync_target_ids().map_err(in_library)? {
             match at.read(id) {
                 Ok(Some((now, target))) => devices.push(at.shown(&now, &target)?),
                 Ok(None) => {}
-                Err(error @ ritornel_engine::Error::Corrupt(_)) => {
+                Err(error @ ritornel_engine::Error::Json(_)) => {
                     tracing::warn!(device = %id, %error, "leaving out a device it cannot read");
                 }
                 Err(error) => return Err(in_library(error)),
@@ -2812,7 +2801,9 @@ mod tests {
     /// A device forgotten while a read of it is under way: the forget is
     /// said, and the device let go, before the library is told.
     mod forgotten {
-        use ritornel_contract::{DeviceId, DeviceList, ErrorCode, Id, SyncRuleId};
+        use ritornel_contract::{
+            Device, DeviceFamily, DeviceId, DeviceList, DeviceOutcome, ErrorCode, Id, SyncRuleId,
+        };
         use serde_json::{Value, json};
 
         use super::rig::Folder;
@@ -2862,42 +2853,73 @@ mod tests {
             assert!(folder.core.synced().get(Id::from(never)).is_none());
         }
 
-        #[test]
-        /// A device whose rule, or whose last run, holds a word this server
-        /// does not know is left out, as is one forgotten since the list was
-        /// read, and the healthy one is listed.
-        fn list_leaves_out_forgotten_and_unreadable_devices() {
-            let folder = Folder::new();
-            let gone = folder.add("gone");
-            let spoiled = folder.add("spoiled");
-            let melted = folder.add("melted");
+        /// Gives a new device called `name` a rule.
+        fn ruled(folder: &Folder, name: &str) -> DeviceId {
+            let device = folder.add(name);
             let rule = json!({
                 "syncRuleId": SyncRuleId::from(Id::from_bytes([0x51; 16])),
                 "role": "in_order", "list": "albums", "query": {}, "unit": "albums",
             });
-            folder.set_of(spoiled, json!({ "rules": [rule] }));
-            let db = folder.scratch.path().join("data").join("library.db");
-            let db = rusqlite::Connection::open(db).unwrap();
-            let spoil = r#"UPDATE sync_rule SET query_json =
-                replace(query_json, '"albums"', '"playlists"')"#;
-            assert_eq!(db.execute(spoil, []).unwrap(), 1);
-            let melt = "INSERT INTO sync_run (public_uuid, device_id, command_uuid, job_uuid,
+            folder.set_of(device, json!({ "rules": [rule] }));
+            device
+        }
+
+        fn library_db(folder: &Folder) -> rusqlite::Connection {
+            let data = folder.scratch.path().join("data");
+            rusqlite::Connection::open(data.join("library.db")).unwrap()
+        }
+
+        fn listed(folder: &Folder) -> Vec<Device> {
+            let listed = folder.call("devices.list", json!({}));
+            serde_json::from_value::<DeviceList>(listed)
+                .unwrap()
+                .devices
+        }
+
+        /// A device whose rule's filter does not read is left out, as is one
+        /// forgotten since the list was read, and the healthy one is listed.
+        #[test]
+        fn list_leaves_out_forgotten_and_unreadable_devices() {
+            let folder = Folder::new();
+            let gone = folder.add("gone");
+            let spoiled = ruled(&folder, "spoiled");
+            let spoil = r#"UPDATE sync_rule SET query_json = json_set(
+                query_json, '$.query.filter', json('{"version":1,"where":{"type":"by_mood"}}'))"#;
+            assert_eq!(library_db(&folder).execute(spoil, []).unwrap(), 1);
+            let got = folder.outcome("devices.get", json!({ "deviceId": spoiled }));
+            assert!(got.is_err());
+            forgetting(&folder, gone);
+            let listed: Vec<_> = listed(&folder).iter().map(|d| d.device_id).collect();
+            assert_eq!(listed, [folder.device]);
+            assert!(folder.core.synced().get(Id::from(gone)).is_none());
+        }
+
+        /// Words this server does not know, in a device's family, its rule
+        /// and its last run, are shown as they are stored.
+        #[test]
+        fn unknown_stored_words_are_shown_as_stored() {
+            let folder = Folder::new();
+            let melted = ruled(&folder, "melted");
+            let db = library_db(&folder);
+            db.execute_batch(
+                r#"UPDATE device SET family = 'minidisc' WHERE name = 'melted';
+                UPDATE sync_rule SET query_json = replace(query_json, '"albums"', '"playlists"');
+                INSERT INTO sync_run (public_uuid, device_id, command_uuid, job_uuid,
                     host_server_id, plan_revision, library_revision, begin_again, accept_cut,
                     skip_retags, outcome, error_code, opened_at_ms, ended_at_ms, rev)
                 SELECT randomblob(16), d.id, randomblob(16), randomblob(16),
                     (SELECT id FROM server LIMIT 1), 1, 1, 0, 0, 0, 'failed', 'melted', 1, 2, 1
-                FROM device d WHERE d.name = 'melted'";
-            assert_eq!(db.execute(melt, []).unwrap(), 1);
-            for unreadable in [spoiled, melted] {
-                let got = folder.outcome("devices.get", json!({ "deviceId": unreadable }));
-                assert!(got.is_err(), "{unreadable:?}");
-            }
-            forgetting(&folder, gone);
-            let listed: DeviceList =
-                serde_json::from_value(folder.call("devices.list", json!({}))).unwrap();
-            let listed: Vec<_> = listed.devices.iter().map(|d| d.device_id).collect();
-            assert_eq!(listed, [folder.device]);
-            assert!(folder.core.synced().get(Id::from(gone)).is_none());
+                FROM device d WHERE d.name = 'melted';"#,
+            )
+            .unwrap();
+            let listed = listed(&folder);
+            assert_eq!(listed.len(), 2);
+            let shown = listed.iter().find(|d| d.device_id == melted).unwrap();
+            assert_eq!(shown.family, DeviceFamily::parse("minidisc"));
+            let last = shown.last_sync.as_ref().unwrap();
+            assert_eq!(last.outcome, DeviceOutcome::Failed);
+            let got = folder.call("devices.get", json!({ "deviceId": melted }));
+            assert_eq!(got["rules"][0]["list"], "playlists");
         }
     }
 }

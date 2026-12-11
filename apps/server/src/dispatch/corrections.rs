@@ -21,7 +21,7 @@ use ritornel_engine::{Asked, Command, EntityKind, KeptReply, WriteRequest, reads
 use ritornel_source::Catalogue;
 
 use super::playback::refused;
-use super::{Core, Stores, command_write, fingerprint, known_in_stored, lock, revision};
+use super::{Core, Stores, command_write, fingerprint, lock, revision};
 use crate::session::Session;
 
 /// The library's settings, from whether a call let it be asked about.
@@ -420,9 +420,7 @@ impl Core {
                 })
                 .map_err(refused)
         })?;
-        let set: LibrarySettingsSet = stored(LibrarySetSettings::NAME, &written.result_json)?;
-        known_in_stored(LibrarySetSettings::NAME, &set.settings.lookups.set_by)?;
-        Ok(set)
+        stored(LibrarySetSettings::NAME, &written.result_json)
     }
 
     /// `library.editMetadata`: the library's own value for one field, or
@@ -955,20 +953,6 @@ mod tests {
             set["settings"]["lookups"],
             json!({ "value": enabled, "setBy": "call" })
         );
-    }
-
-    /// A stored answer holding a setting's origin this server does not know
-    /// is refused when the command is sent again, never answered as written.
-    #[test]
-    fn a_setting_sent_again_is_refused_when_its_receipt_names_an_unknown_origin() {
-        let (core, scratch, session) = hub(None);
-        let params = json!({ "commandId": CommandId::from(key(1)), "lookups": true });
-        call(&core, &session, "library.setSettings", params.clone()).unwrap();
-        let library = scratch.path().join("data/library.db");
-        let (by_call, by_policy) = (r#""setBy":"call""#, r#""setBy":"policy""#);
-        crate::testing::rewrite_stored_result(&library, "library.setSettings", by_call, by_policy);
-        let refused = call(&core, &session, "library.setSettings", params).unwrap_err();
-        assert_eq!(refused.0, ErrorCode::Internal);
     }
 
     #[tokio::test]

@@ -552,25 +552,6 @@ fn a_marker_that_names_a_run_that_did_not_do_all_of_it_leaves_it_so() {
             detail: None,
         })
     );
-    // An action's stored error word this server does not know is refused
-    // before the run is made complete by it.
-    let set_code = |code: &'static str| {
-        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
-        at.library
-            .write(scoped, move |write| {
-                write.connection().execute(
-                    "UPDATE sync_action SET error_code = ?1 WHERE error_code IS NOT NULL",
-                    [code],
-                )?;
-                Ok(String::new())
-            })
-            .unwrap();
-    };
-    set_code("too_hot");
-    assert!(refused_unknown(
-        at.library.sync_marker(at.target, Some(&marker))
-    ));
-    set_code("prepare_failed");
     assert!(matches!(
         at.library.sync_marker(at.target, Some(&marker)).unwrap(),
         MarkerState::Finished(_)
@@ -1203,7 +1184,7 @@ fn unknown_sync_words_are_refused_when_written() {
 }
 
 #[test]
-fn unknown_sync_words_are_refused_when_read() {
+fn unknown_sync_words_are_read_as_stored() {
     let at = rig();
     at.frozen(1, 1, true);
     at.issue(1, Vec::new(), &[0]).unwrap();
@@ -1216,44 +1197,34 @@ fn unknown_sync_words_are_refused_when_read() {
     at.library
         .close_sync_run(run_id(1), outcome, Some(error), step, None)
         .unwrap();
-    let write = |sql: &'static str| {
-        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
-        at.library.write(scoped, move |write| {
-            write.connection().execute_batch(sql)?;
+    let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+    at.library
+        .write(scoped, |write| {
+            write.connection().execute_batch(
+                "UPDATE sync_run SET error_code = 'melted';
+                 UPDATE sync_action SET reason = 'lyrics', error_code = 'too_hot';",
+            )?;
             Ok(String::new())
         })
-    };
-    let set = |sql| write(sql).unwrap();
-    let run = || at.library.sync_run(at.target, run_id(1));
-    let rows = || at.library.sync_run_rows(run_id(1));
-    assert!(run().unwrap().is_some() && rows().unwrap().is_some());
-    set("UPDATE sync_run SET error_code = 'melted'");
-    assert!(refused_unknown(run()));
-    set("UPDATE sync_run SET error_code = 'engine'");
-    // The table holds no step but those it lists, and a read refuses any
-    // other all the same.
-    assert!(write("UPDATE sync_run SET last_step = 'defrag'").is_err());
-    let step = crate::sync::records::of_known_word::<SyncStepName>("defrag");
-    assert!(refused_unknown(step));
-    for (spoil, mend) in [
-        (
-            "UPDATE sync_action SET reason = 'lyrics'",
-            "UPDATE sync_action SET reason = 'rule'",
-        ),
-        (
-            "UPDATE sync_action SET error_code = 'too_hot'",
-            "UPDATE sync_action SET error_code = NULL",
-        ),
-    ] {
-        set(spoil);
-        assert!(refused_unknown(rows()), "{spoil}");
-        set(mend);
-    }
-    assert!(run().unwrap().is_some() && rows().unwrap().is_some());
+        .unwrap();
+    let run = at.library.sync_run(at.target, run_id(1)).unwrap().unwrap();
+    assert_eq!(run.error.unwrap().code, SyncRunErrorCode::parse("melted"));
+    let rows = at.library.sync_run_rows(run_id(1)).unwrap().unwrap();
+    assert_eq!(rows[0].reason, Reason::parse("lyrics"));
+    let (code, _) = rows[0].error.clone().unwrap();
+    assert_eq!(code, SyncActionErrorCode::parse("too_hot"));
+    // A run that never started stands before it, and its outcome is still
+    // the last sync's.
+    at.open(2, false).unwrap();
+    at.library
+        .close_sync_run(run_id(2), DeviceOutcome::NotStarted, None, None, None)
+        .unwrap();
+    let last = at.library.last_sync(at.target).unwrap().unwrap();
+    assert_eq!(last.outcome, DeviceOutcome::Failed);
 }
 
 #[test]
-fn saved_query_with_unknown_word_is_neither_stored_nor_read() {
+fn saved_query_with_unknown_word_is_not_stored() {
     use ritornel_contract::{ListKind, Query, Sort, SortKey};
     let saved = |list: &str, key: &str| SavedQuery {
         list: ListKind::parse(list),
@@ -1264,22 +1235,17 @@ fn saved_query_with_unknown_word_is_neither_stored_nor_read() {
             ..Query::default()
         },
     };
-    let known = saved("albums", "plays");
-    assert_eq!(SavedQuery::read(&known.json().unwrap()).unwrap(), known);
+    assert!(saved("albums", "plays").json().is_ok());
     for unknown in [saved("playlists", "plays"), saved("albums", "tempo")] {
         assert!(refused_unknown(unknown.json()), "{unknown:?}");
-        let kept = serde_json::to_string(&unknown).unwrap();
-        assert!(refused_unknown(SavedQuery::read(&kept)), "{kept}");
     }
 }
 
-/// A stored rule holding a word this server does not know, as from a newer
-/// server on the same library, is refused wherever the rules are read: the
-/// target and its claims. Read one by one, only that target fails. Reads
-/// that do not take the rules, every target's identity and place among
-/// them, still answer, and mending the rule mends all.
+/// A stored rule whose filter does not read fails the target and its claims.
+/// Reads that do not take the rules, every target's identity and place among
+/// them, still answer.
 #[test]
-fn stored_rule_with_unknown_word_fails_reads_of_its_rules_only() {
+fn stored_rule_with_unreadable_filter_fails_reads_of_its_rules_only() {
     use ritornel_contract::SyncRuleSpec;
     use ritornel_contract::{DeviceRole, DeviceUnit, ListKind, ListParams, Query, Sort, SortKey};
     let at = rig();
@@ -1303,44 +1269,23 @@ fn stored_rule_with_unknown_word_fails_reads_of_its_rules_only() {
     at.library
         .change_sync_target(request(), at.target, rules)
         .unwrap();
-    let set = |sql: &'static str| {
-        let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
-        let written = at.library.write(scoped, move |write| {
-            write.connection().execute_batch(sql)?;
+    let scoped = request().scoped(WriteScope::Arbitrary, InvalidationSet::ALL_VISIBLE);
+    at.library
+        .write(scoped, |write| {
+            let spoil = r#"UPDATE sync_rule SET query_json = json_set(
+                query_json, '$.query.filter', json('{"version":1,"where":{"type":"by_mood"}}'))"#;
+            write.connection().execute(spoil, [])?;
             Ok(String::new())
-        });
-        written.unwrap();
-    };
-    for (spoil, mend) in [
-        (
-            r#"UPDATE sync_rule SET query_json = replace(query_json, '"plays"', '"tempo"')"#,
-            r#"UPDATE sync_rule SET query_json = replace(query_json, '"tempo"', '"plays"')"#,
-        ),
-        (
-            r#"UPDATE sync_rule SET query_json = replace(query_json, '"albums"', '"playlists"')"#,
-            r#"UPDATE sync_rule SET query_json = replace(query_json, '"playlists"', '"albums"')"#,
-        ),
-    ] {
-        set(spoil);
-        assert!(
-            refused_unknown(at.library.sync_target(at.target)),
-            "{spoil}"
-        );
-        assert!(
-            refused_unknown(at.library.sync_rule_claims(at.target)),
-            "{spoil}"
-        );
-        let places = at.library.sync_target_places().unwrap();
-        assert!(
-            matches!(places.as_slice(), [target] if target.id == at.target),
-            "{spoil}"
-        );
-        at.library.list_albums(&ListParams::default()).unwrap();
-        assert!(at.library.sync_run(at.target, run_id(1)).is_ok(), "{spoil}");
-        set(mend);
-        let mended = at.library.sync_target(at.target).unwrap().unwrap();
-        assert_eq!(mended.rules.len(), 1);
-    }
+        })
+        .unwrap();
+    let target = at.library.sync_target(at.target);
+    assert!(matches!(target, Err(Error::Json(_))), "{target:?}");
+    let claims = at.library.sync_rule_claims(at.target);
+    assert!(matches!(claims, Err(Error::Json(_))), "{claims:?}");
+    let places = at.library.sync_target_places().unwrap();
+    assert!(matches!(places.as_slice(), [target] if target.id == at.target));
+    at.library.list_albums(&ListParams::default()).unwrap();
+    assert!(at.library.sync_run(at.target, run_id(1)).is_ok());
 }
 
 #[test]

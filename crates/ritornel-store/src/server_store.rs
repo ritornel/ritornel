@@ -711,16 +711,10 @@ pub(crate) fn permissions_to_json(permissions: ritornel_contract::PermissionSet)
     serde_json::to_string(&permissions.to_vec()).unwrap_or_else(|_| "[]".to_owned())
 }
 
-/// Decodes a stored JSON array of permission names into a [`ritornel_contract::PermissionSet`].
-/// Only this server writes one, so a permission it does not know is refused,
-/// never dropped or read as granting anything.
+/// Decodes a stored JSON array of permission names into a [`ritornel_contract::PermissionSet`],
+/// which ignores a permission this server does not know.
 pub(crate) fn permissions_from_json(raw: &str) -> Result<ritornel_contract::PermissionSet, Error> {
     let parsed: Vec<ritornel_contract::Permission> = serde_json::from_str(raw)?;
-    if !parsed.iter().all(ritornel_contract::Permission::is_known) {
-        return Err(Error::Corrupt(
-            "a stored permission is one this server does not know",
-        ));
-    }
     Ok(ritornel_contract::PermissionSet::from_slice(&parsed))
 }
 

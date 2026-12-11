@@ -2,7 +2,7 @@
 //! and code generation" in docs/internals/contract.md.
 
 /// A word list declared with `open_enum!`, for code that keeps its words:
-/// a server stores and reads back only the words it knows.
+/// a server stores only the words it knows.
 pub trait OpenEnum: Sized {
     /// Every word this side knows, as the wire spells it.
     const WORDS: &'static [&'static str];

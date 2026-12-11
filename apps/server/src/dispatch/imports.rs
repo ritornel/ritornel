@@ -156,8 +156,8 @@ impl Core {
         })
     }
 
-    /// A staged run that holds every piece, or why there is none.
-    fn whole_run(&self, params: &ImportsRunParams) -> Result<ImportRun, RpcError> {
+    /// Refuses a run that is not staged or is missing a piece.
+    fn whole_run(&self, params: &ImportsRunParams) -> Result<(), RpcError> {
         let run = self
             .staging
             .run(params.import_run_id.into(), self.clock.now_ms())
@@ -171,7 +171,7 @@ impl Core {
             .with_detail("received", run.received.to_string())
             .with_detail("pieces", run.pieces.to_string()));
         }
-        Ok(run)
+        Ok(())
     }
 
     fn imports_dry_run(
@@ -214,7 +214,7 @@ impl Core {
         if let Some(replayed) = self.replayed(stores, params, show_paths)? {
             return Ok(replayed);
         }
-        let run = self.whole_run(params)?;
+        self.whole_run(params)?;
         // An applied run needs no dry run: its job ends as done.
         let applied = Self::library(stores, |library| {
             library
@@ -222,10 +222,11 @@ impl Core {
                 .stored_run(params.import_run_id.into())
                 .map_err(internal)
         })?;
-        if applied.is_none()
-            && let Some(why) = stale(run.report.as_ref())
-        {
-            return Err(RpcError::new(ErrorCode::Invalid, why).with_reason(ErrorReason::DryRun));
+        if applied.is_none() {
+            let report = self.staging.report(params.import_run_id.into());
+            if let Some(why) = stale(report.map_err(unreadable)?.as_ref()) {
+                return Err(RpcError::new(ErrorCode::Invalid, why).with_reason(ErrorReason::DryRun));
+            }
         }
         self.start_run_job(stores, session, params, APPLY_JOB, show_paths)
     }
@@ -291,11 +292,13 @@ impl Core {
         .map(applied);
         // An applied run shows what its apply did, or nothing: never its
         // dry run.
-        if run.applied.is_some() {
-            run.report = (self.staging)
-                .applied_report(params.import_run_id.into())
-                .map_err(unreadable)?;
+        let id = params.import_run_id.into();
+        run.report = if run.applied.is_some() {
+            self.staging.applied_report(id)
+        } else {
+            self.staging.report(id)
         }
+        .map_err(unreadable)?;
         Ok(run)
     }
 
@@ -527,6 +530,55 @@ mod tests {
         // ends as done.
         dry_run(&core, ritornel_engine::GROUPER_VERSION - 1);
         assert!(call(&core, &session, "imports.run", apply(7)).is_ok());
+    }
+
+    /// Writes a report no release reads as run 9's dry run's.
+    fn spoil_dry_run(core: &Core) {
+        let run = core.dir.imports().join(id(9).to_string());
+        std::fs::write(run.join("report.json"), r#"{"obsolete":true}"#).unwrap();
+    }
+
+    #[test]
+    fn unreadable_dry_run_report_is_replaced_by_another_dry_run() {
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, _scratch, session) = staged(&clock, 1);
+        spoil_dry_run(&core);
+        let get = json!({ "importRunId": ImportRunId::from(id(9)) });
+        let unread = call(&core, &session, "imports.get", get.clone());
+        assert_eq!(unread, Err(ErrorCode::Internal));
+        let apply = call(&core, &session, "imports.run", apply(3));
+        assert_eq!(apply, Err(ErrorCode::Internal));
+        call(&core, &session, "imports.run", acting("dry_run", 4)).unwrap();
+        let job = core
+            .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0xb0; 16])))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::imports::run_dry_run(&core, job, &shutdown);
+        let got = call(&core, &session, "imports.get", get).unwrap();
+        assert_eq!(got["report"]["streams"], 1);
+    }
+
+    #[test]
+    fn applied_run_never_reads_its_dry_run_report() {
+        let clock = Arc::new(SetClock::at(T0));
+        let (core, _scratch, session) = staged(&clock, 1);
+        dry_run(&core, ritornel_engine::GROUPER_VERSION);
+        call(&core, &session, "imports.run", apply(3)).unwrap();
+        let job = core
+            .with_stores(|stores| stores.server().claim_job(Id::from_bytes([0xb0; 16])))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::imports::run_apply(&core, job, &shutdown);
+        spoil_dry_run(&core);
+        let get = json!({ "importRunId": ImportRunId::from(id(9)) });
+        let got = call(&core, &session, "imports.get", get).unwrap();
+        assert!(got["applied"].is_object());
+        assert_eq!(got["report"]["streams"], 1);
+        assert!(call(&core, &session, "imports.run", apply(4)).is_ok());
     }
 
     #[test]
