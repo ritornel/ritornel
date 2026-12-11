@@ -16,7 +16,6 @@
 //! the next, which is what makes a second run over the same library decide
 //! the same thing.
 
-use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::extract::Facts;
@@ -277,8 +276,6 @@ pub(crate) struct Bound {
     /// The recording, as an index into [`Folded::recs`], that a match on
     /// tags alone was held back from because it is on another album.
     pub(crate) withheld: Option<usize>,
-    /// An exclusion took a candidate away from it.
-    pub(crate) blocked: bool,
     /// The item's assignment is not the resolver's to change at all.
     pub(crate) frozen: bool,
 }
@@ -547,9 +544,6 @@ struct Fold<'a> {
     title_alias: Aliases,
     artist_alias: Aliases,
     excluded: HashMap<SourceItemKey, HashSet<RecordingKey>>,
-    /// Set when an exclusion takes a candidate away from the item being
-    /// decided.
-    blocked: Cell<bool>,
     /// The release each item is on, by its key, when the policy tells two
     /// tracks of one release apart.
     releases: HashMap<SourceItemKey, String>,
@@ -681,7 +675,6 @@ impl<'a> Fold<'a> {
             title_alias,
             artist_alias,
             excluded,
-            blocked: Cell::new(false),
             releases: if policy.tracks_of_one_release_differ {
                 crate::catalog::release_keys(library)
             } else {
@@ -711,17 +704,13 @@ impl<'a> Fold<'a> {
     }
 
     fn is_excluded(&self, item: SourceItemKey, rec: usize) -> bool {
-        let excluded = match self.recs.get(rec).map(|rec| rec.key) {
+        match self.recs.get(rec).map(|rec| rec.key) {
             Some(RecKey::Row(row)) => self
                 .excluded
                 .get(&item)
                 .is_some_and(|recordings| recordings.contains(&row)),
             _ => false,
-        };
-        if excluded {
-            self.blocked.set(true);
         }
-        excluded
     }
 
     /// Whether two items' claims put them on the same album, by which
@@ -1228,9 +1217,7 @@ impl<'a> Fold<'a> {
                 self.releases.get(&item.id),
             );
             let current = item.current;
-            self.blocked.set(false);
             let outcome = self.decide(item, &probe, false);
-            let blocked = self.blocked.get();
             let mut withheld = None;
             let (rec, decision, pinned, frozen) = match outcome {
                 Outcome::Unbound => (None, None, false, true),
@@ -1305,7 +1292,6 @@ impl<'a> Fold<'a> {
                 rec_changed: !same,
                 pinned,
                 withheld,
-                blocked,
                 frozen,
             });
         }

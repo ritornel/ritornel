@@ -501,10 +501,6 @@ pub struct ItemOut {
     /// Whether the result differs from the current assignment, so that a
     /// new one is to be written.
     pub changed: bool,
-    /// Whether the owner's own assignment held it where it is.
-    pub pinned: bool,
-    /// Whether an exclusion of the owner's took a candidate away from it.
-    pub blocked: bool,
 }
 
 /// An artist the catalog should have.
