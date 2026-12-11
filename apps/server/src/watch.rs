@@ -673,15 +673,12 @@ impl Watch {
             Signal::Changed(paths) => {
                 let mut look = false;
                 let skipped = |path: &PathBuf| self.skip.iter().any(|skip| path.starts_with(skip));
-                // A change is named under the most specific folder watched over it, as that
-                // folder was given: one given through a link is matched where the link leads too.
+                // Skipped by either name, a change is left out.
                 let paths: Vec<PathBuf> = paths
                     .into_iter()
-                    .filter(|path| !skipped(path))
-                    .flat_map(|path| {
-                        let resolved = self.resolved(&path).filter(|path| !skipped(path));
-                        std::iter::once(path).chain(resolved)
-                    })
+                    .map(|path| self.spellings(path))
+                    .filter(|names| !names.iter().any(skipped))
+                    .flatten()
                     .collect();
                 for path in paths {
                     // A picture folder may be inside a music root: both.
@@ -706,6 +703,8 @@ impl Watch {
                 look
             }
             Signal::Lost(paths, why) => {
+                let paths: Vec<PathBuf> =
+                    paths.into_iter().flat_map(|p| self.spellings(p)).collect();
                 warn!(
                     paths = ?paths,
                     error = %why,
@@ -731,7 +730,9 @@ impl Watch {
                 true
             }
             Signal::Unwatched(paths, why) => {
-                // Only inside a folder, and no folder's root or above one.
+                let paths: Vec<PathBuf> =
+                    paths.into_iter().flat_map(|p| self.spellings(p)).collect();
+                // Only inside a folder, and no folder's root or above one, by either name.
                 let part = |path: &PathBuf| {
                     let folders = || self.folders.values();
                     folders().any(|watched| watched.is_ancestor_of(path))
@@ -751,12 +752,17 @@ impl Watch {
         }
     }
 
-    /// `path` inside a folder given through a link, named where the link leads.
-    fn resolved(&self, path: &Path) -> Option<PathBuf> {
-        self.folders.values().find_map(|watched| {
-            let rest = path.strip_prefix(&watched.folder.path).ok()?;
-            (watched.real != watched.folder.path).then(|| watched.real.join(rest))
-        })
+    /// `path`, and where it leads when the most specific folder it is inside was given through
+    /// a link: `notify` names a path under that folder, as the folder was given.
+    fn spellings(&self, path: PathBuf) -> Vec<PathBuf> {
+        let resolved = self
+            .folders
+            .values()
+            .filter_map(|watched| Some((watched, path.strip_prefix(&watched.folder.path).ok()?)))
+            .max_by_key(|(watched, _)| watched.folder.path.components().count())
+            .filter(|(watched, _)| watched.real != watched.folder.path)
+            .map(|(watched, rest)| watched.real.join(rest));
+        std::iter::once(path).chain(resolved).collect()
     }
 
     /// Takes in that the import `id` of the picture folder `key` ended, or

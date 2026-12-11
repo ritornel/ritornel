@@ -959,6 +959,109 @@ fn a_change_in_a_folder_given_through_a_link_inside_another_is_a_change_to_both(
     assert_eq!(pending, [Some(T0 + 10 * SECOND), Some(T0 + 10 * SECOND)]);
 }
 
+/// A picture folder by `name` at `path`.
+#[cfg(unix)]
+fn pictures(name: &str, path: PathBuf) -> Folder {
+    Folder {
+        name: name.to_owned(),
+        path,
+        source: None,
+    }
+}
+
+/// The music root, and the picture folders given.
+#[cfg(unix)]
+fn with_root(rig: &Rig, pictures: Vec<Folder>) -> Vec<Folder> {
+    let root = Folder {
+        name: "music".to_owned(),
+        path: rig.music(),
+        source: Some(rig.source),
+    };
+    std::iter::once(root).chain(pictures).collect()
+}
+
+#[cfg(unix)]
+fn pending(rig: &Rig) -> Vec<Option<i64>> {
+    rig.watch
+        .shown()
+        .iter()
+        .map(|shown| shown.pending_since)
+        .collect()
+}
+
+// A link inside a folder given through another link: the change is matched
+// through the more specific one.
+#[cfg(unix)]
+#[test]
+fn a_change_under_overlapping_links_follows_the_more_specific() {
+    let mut rig = Rig::new();
+    let (photos, shared) = (
+        rig.scratch.path().join("photos"),
+        rig.music().join("Shared"),
+    );
+    std::fs::create_dir_all(&photos).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::os::unix::fs::symlink(&shared, photos.join("shared")).unwrap();
+    let link = rig.scratch.path().join("pictures");
+    std::os::unix::fs::symlink(&photos, &link).unwrap();
+    let folders = with_root(
+        &rig,
+        vec![
+            pictures("photos", link.clone()),
+            pictures("shared", link.join("shared")),
+        ],
+    );
+    rig.watch.refresh(folders, rig.now());
+    rig.at(T0 + 10 * SECOND);
+    rig.changed(&[link.join("shared/portrait.jpg")]);
+    // The root and the folder the change is in, whatever the outer link's.
+    let (at, pending) = (Some(T0 + 10 * SECOND), pending(&rig));
+    assert_eq!((pending[0], pending[2]), (at, at));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_change_skipped_by_either_name_is_not_a_change() {
+    let mut rig = Rig::new();
+    let data = rig.music().join("ritornel-data");
+    std::fs::create_dir_all(&data).unwrap();
+    rig.watch.skip(&data);
+    let link = rig.scratch.path().join("pictures");
+    std::os::unix::fs::symlink(rig.music(), &link).unwrap();
+    rig.watch.refresh(
+        with_root(&rig, vec![pictures("pictures", link.clone())]),
+        rig.now(),
+    );
+    rig.at(T0 + 10 * SECOND);
+    rig.changed(&[link.join("ritornel-data/server.db-wal")]);
+    assert_eq!(pending(&rig), [None, None]);
+}
+
+// A path named through a link that is a watched folder, or above one, where
+// the link leads: that folder's watch is lost, not a part of the link's.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_watched_named_through_a_link_is_lost_track_of() {
+    for (child, unwatched) in [
+        ("Tin Weather", "Tin Weather"),
+        ("Tin Weather/Covers", "Tin Weather"),
+    ] {
+        let mut rig = Rig::new();
+        std::fs::create_dir_all(rig.music().join(child)).unwrap();
+        let link = rig.scratch.path().join("pictures");
+        std::os::unix::fs::symlink(rig.music(), &link).unwrap();
+        let folders = vec![
+            pictures("child", rig.music().join(child)),
+            pictures("pictures", link.clone()),
+        ];
+        rig.watch.refresh(with_root(&rig, folders), rig.now());
+        let now = rig.now();
+        let signal = Signal::Unwatched(vec![link.join(unwatched)], "unreadable".to_owned());
+        assert!(rig.watch.signal(signal, now), "{child}");
+        assert_eq!(pending(&rig)[1], Some(now.wall_ms), "{child}");
+    }
+}
+
 #[test]
 fn a_part_of_a_root_that_cannot_be_watched_is_not_watched_afresh_again_and_again() {
     let mut rig = Rig::new();
