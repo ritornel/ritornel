@@ -1437,8 +1437,12 @@ impl Core {
         let library = uplink.library_id();
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores.as_ref()?;
-        if let Err(error) = uplink.rearm_listens(&stores.server) {
-            return Some(Err(error));
+        if uplink.take_rearm()
+            && let Some(Err(error)) = uplink
+                .while_linked(|| ritornel_playback::rearm_hub_listens(&stores.server, library))
+        {
+            warn!(%error, "could not re-arm legacy hub refusals");
+            uplink.retry_rearm();
         }
         let send = |record: &ListenRecord| {
             let stamps = stamps();

@@ -737,8 +737,8 @@ pub fn reschedule_transient_deliveries(server: &ServerStore, now_ms: i64) -> Res
 }
 
 /// Makes quarantined listens due when a different hub or restored library may accept them.
-/// Older satellites stored only the hub's message, so recognize the shipped version and
-/// missing-reference refusals. Local corruption and permanent payload errors stay parked.
+/// Older satellites stored only the hub's message. Recognize their version, vocabulary,
+/// and missing-reference refusals. Local corruption and permanent payload errors stay parked.
 pub fn rearm_hub_listens(server: &ServerStore, library: Id) -> Result<usize, Error> {
     let library = library.to_string();
     server.transact(move |tx, now, _| {
@@ -748,6 +748,7 @@ pub fn rearm_hub_listens(server: &ServerStore, library: Id) -> Result<usize, Err
                      last_error = NULL
                  WHERE next_attempt_at_ms = ?2 AND {FOR_LIBRARY}
                    AND (last_error IN (
+                       ?5 || 'a reason, a context or a kind of copy it names is not one there is',
                        ?5 || 'its source item is not in this library',
                        ?5 || 'its listener is not in this library',
                        ?5 || 'its revision is not one of its source item''s',
@@ -1093,6 +1094,7 @@ pub(crate) fn staged_in(connection: &Connection, listen_id: Id) -> Result<Option
     }
 }
 
+/// Binds `?3` to `LISTEN_LIBRARY` and `?4` to the destination library UUID as text.
 const FOR_LIBRARY: &str = "NOT EXISTS (
         SELECT 1 FROM server_setting
         WHERE key = ?3 || hex(observation_outbox.observation_uuid)

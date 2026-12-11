@@ -367,6 +367,16 @@ mod tests {
 
         // Starting on a restored database must reach delivery despite the unreadable row.
         forget_superseded_resumes(&server, &|_| panic!("corrupt resume reached history")).unwrap();
+        let resume: Option<Vec<u8>> = server
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT resume_observation_uuid FROM playback_session",
+                    [],
+                    |row| row.get("resume_observation_uuid"),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(resume, None);
         let delivered = deliver_listens_to(
             &server,
             &Destination {
@@ -501,8 +511,8 @@ mod tests {
             ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
                 .unwrap();
         let library = Id::from_bytes([1; 16]);
-        let ids = [2, 3, 4, 5].map(|byte| Id::from_bytes([byte; 16]));
-        let [corrupt, refused, malformed, good] = ids;
+        let ids = [2, 3, 4, 5, 6].map(|byte| Id::from_bytes([byte; 16]));
+        let [corrupt, refused, unknown_kind, malformed, good] = ids;
         for id in ids {
             queue(&server, id, NOW);
         }
@@ -533,6 +543,9 @@ mod tests {
             id if id == refused => Err(Error::RejectedListen(
                 "its listener is not in this library".into(),
             )),
+            id if id == unknown_kind => Err(Error::RejectedListen(
+                "a reason, a context or a kind of copy it names is not one there is".into(),
+            )),
             id if id == malformed => Err(Error::RejectedListen(
                 "that listen holds a number no clock or track reaches".into(),
             )),
@@ -540,15 +553,12 @@ mod tests {
         });
         assert_eq!(first.delivered, [good]);
         assert!(first.failed.is_empty());
-        assert_eq!(first.quarantined.len(), 3);
+        assert_eq!(first.quarantined.len(), 4);
         let reason = Error::Corrupt("invalid heard_ranges_json in observation_outbox").to_string();
         assert_eq!(first.quarantined[0], (Some(corrupt), reason));
-        assert_eq!(crate::rearm_hub_listens(&server, library).unwrap(), 1);
-        let second = pass(&|record| {
-            assert_eq!(Id::from(record.observation_id), refused);
-            Ok(DeliveryOutcome::Stored)
-        });
-        assert_eq!(second.delivered, [refused]);
+        assert_eq!(crate::rearm_hub_listens(&server, library).unwrap(), 2);
+        let second = pass(&|_| Ok(DeliveryOutcome::Stored));
+        assert_eq!(second.delivered, [refused, unknown_kind]);
         assert!(second.quarantined.is_empty());
         assert_eq!(outbox_depths(&server, NOW).unwrap().quarantined, 2);
     }

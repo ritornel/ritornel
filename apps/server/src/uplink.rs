@@ -148,7 +148,7 @@ pub(crate) struct Uplink {
     /// Set when reachability transitions from `Some(false)` to `Some(true)`,
     /// so backed-off outbox deliveries reschedule only after an actual outage.
     recovered: std::sync::atomic::AtomicBool,
-    /// A hello on a new or recovered link, or with a changed contract range.
+    /// Whether the delivery worker still needs to retry legacy refusals for this link.
     rearm_outbox: AtomicBool,
     /// The server's own connection.
     own: Mutex<Option<Arc<Client>>>,
@@ -189,7 +189,7 @@ impl Uplink {
             cut: Arc::default(),
             changes: tokio::sync::watch::Sender::new(0),
             recovered: std::sync::atomic::AtomicBool::new(false),
-            rearm_outbox: AtomicBool::new(false),
+            rearm_outbox: AtomicBool::new(true),
             own: Mutex::default(),
             media: media::Pool::default(),
             stop_by: tokio::sync::watch::Sender::new(None),
@@ -326,19 +326,13 @@ impl Uplink {
         self.link.library_id
     }
 
-    /// Runs on the delivery worker before selecting due listens. A new link, a
-    /// changed contract, or the first hello after an outage rechecks old refusals.
-    pub(crate) fn rearm_listens(
-        &self,
-        server: &ritornel_engine::ServerStore,
-    ) -> Result<(), ritornel_engine::Error> {
-        if self.rearm_outbox.swap(false, Ordering::AcqRel)
-            && let Err(error) = ritornel_playback::rearm_hub_listens(server, self.library_id())
-        {
-            self.rearm_outbox.store(true, Ordering::Release);
-            return Err(error);
-        }
-        Ok(())
+    /// Claims this link's one retry of legacy outbox refusals.
+    pub(crate) fn take_rearm(&self) -> bool {
+        !self.ended() && !self.stopped() && self.rearm_outbox.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn retry_rearm(&self) {
+        self.rearm_outbox.store(true, Ordering::Release);
     }
 
     /// The link session's token, as it now is.
@@ -484,13 +478,6 @@ impl Uplink {
                     .iter()
                     .any(|flag| flag == ritornel_contract::capability::DEVICES),
             );
-            // After an outage the hub may have been restored or upgraded in place.
-            if reach.hub_info.as_ref().is_none_or(|held| {
-                held.contract_version != next_info.contract_version
-                    || held.min_contract_version != next_info.min_contract_version
-            }) {
-                self.rearm_outbox.store(true, Ordering::Release);
-            }
             info_changed = reach.hub_info.as_ref() != Some(&next_info);
             reach.hub_info = Some(next_info);
         } else if reach.hub_info.is_none() {
@@ -1238,8 +1225,6 @@ async fn notify_hub_changed(core: &Arc<crate::dispatch::Core>, uplink: &Uplink) 
     if uplink.take_recovered() {
         let core = Arc::clone(core);
         let _ = tokio::task::spawn_blocking(move || core.reschedule_deliveries()).await;
-    } else if uplink.rearm_outbox.load(Ordering::Acquire) {
-        core.deliveries().wake();
     }
 }
 
@@ -1682,34 +1667,21 @@ pub(crate) mod wait_tests {
     }
 
     #[tokio::test]
-    async fn hub_hello_rearms_delivery_once_per_contract_or_recovery() {
-        use super::HubInfo;
-        use std::sync::atomic::Ordering;
-
+    async fn only_a_live_link_claims_the_outbox_retry() {
         let link = uplink();
-        let mut info = HubInfo {
-            contract_version: 4,
-            min_contract_version: 2,
-            capabilities: Vec::new(),
-            permissions: Vec::new(),
-        };
-        let armed = || link.rearm_outbox.swap(false, Ordering::AcqRel);
-        assert!(!link.answered(None, None));
-        assert!(!armed());
-        link.answered_for_test(info.clone());
-        assert!(armed());
-        link.answered_for_test(info.clone());
-        assert!(!armed());
-        info.contract_version += 1;
-        link.answered_for_test(info.clone());
-        assert!(armed());
-        info.min_contract_version += 1;
-        link.answered_for_test(info.clone());
-        assert!(armed());
-        link.lost("connection closed");
-        assert!(!armed());
-        link.answered_for_test(info);
-        assert!(armed());
+        assert!(link.take_rearm());
+        assert!(!link.take_rearm());
+        link.retry_rearm();
+        assert!(link.take_rearm());
+
+        let ended = uplink();
+        ended.end();
+        let stopped = uplink();
+        stopped.stop_by(tokio::time::Instant::now());
+        for link in [ended, stopped] {
+            assert!(!link.take_rearm());
+            assert!(link.rearm_outbox.load(super::Ordering::Acquire));
+        }
     }
 
     #[tokio::test]
