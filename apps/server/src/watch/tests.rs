@@ -1022,19 +1022,27 @@ fn a_change_under_overlapping_links_follows_the_more_specific() {
 #[cfg(unix)]
 #[test]
 fn a_change_skipped_by_either_name_is_not_a_change() {
-    let mut rig = Rig::new();
-    let data = rig.music().join("ritornel-data");
-    std::fs::create_dir_all(&data).unwrap();
-    rig.watch.skip(&data);
-    let link = rig.scratch.path().join("pictures");
-    std::os::unix::fs::symlink(rig.music(), &link).unwrap();
-    rig.watch.refresh(
-        with_root(&rig, vec![pictures("pictures", link.clone())]),
-        rig.now(),
-    );
-    rig.at(T0 + 10 * SECOND);
-    rig.changed(&[link.join("ritornel-data/server.db-wal")]);
-    assert_eq!(pending(&rig), [None, None]);
+    // Skipped where the link leads, and only as named through the link.
+    for (as_linked, name) in [(false, "ritornel-data"), (true, "ritornel-cache")] {
+        let mut rig = Rig::new();
+        let link = rig.scratch.path().join("pictures");
+        std::os::unix::fs::symlink(rig.music(), &link).unwrap();
+        if as_linked {
+            // Not there, so skipped by this name alone.
+            rig.watch.skip(&link.join(name));
+        } else {
+            // There, so skipped by its resolved name too, as a data directory is.
+            std::fs::create_dir_all(rig.music().join(name)).unwrap();
+            rig.watch.skip(&rig.music().join(name));
+        }
+        rig.watch.refresh(
+            with_root(&rig, vec![pictures("pictures", link.clone())]),
+            rig.now(),
+        );
+        rig.at(T0 + 10 * SECOND);
+        rig.changed(&[link.join(name).join("server.db-wal")]);
+        assert_eq!(pending(&rig), [None, None], "{name}");
+    }
 }
 
 // A path named through a link that is a watched folder, or above one, where
@@ -1042,10 +1050,12 @@ fn a_change_skipped_by_either_name_is_not_a_change() {
 #[cfg(unix)]
 #[test]
 fn a_folder_that_cannot_be_watched_named_through_a_link_is_lost_track_of() {
-    for (child, unwatched) in [
+    let kinds: [fn(Vec<PathBuf>, String) -> Signal; 2] = [Signal::Unwatched, Signal::Lost];
+    let cases = [
         ("Tin Weather", "Tin Weather"),
         ("Tin Weather/Covers", "Tin Weather"),
-    ] {
+    ];
+    for (kind, (child, unwatched)) in kinds.iter().flat_map(|kind| cases.map(|case| (kind, case))) {
         let mut rig = Rig::new();
         std::fs::create_dir_all(rig.music().join(child)).unwrap();
         let link = rig.scratch.path().join("pictures");
@@ -1056,9 +1066,10 @@ fn a_folder_that_cannot_be_watched_named_through_a_link_is_lost_track_of() {
         ];
         rig.watch.refresh(with_root(&rig, folders), rig.now());
         let now = rig.now();
-        let signal = Signal::Unwatched(vec![link.join(unwatched)], "unreadable".to_owned());
+        let signal = kind(vec![link.join(unwatched)], "unreadable".to_owned());
         assert!(rig.watch.signal(signal, now), "{child}");
-        assert_eq!(pending(&rig)[1], Some(now.wall_ms), "{child}");
+        // The child, first by name, is rescanned.
+        assert_eq!(pending(&rig)[0], Some(now.wall_ms), "{child}");
     }
 }
 

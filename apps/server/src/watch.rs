@@ -705,29 +705,7 @@ impl Watch {
             Signal::Lost(paths, why) => {
                 let paths: Vec<PathBuf> =
                     paths.into_iter().flat_map(|p| self.spellings(p)).collect();
-                warn!(
-                    paths = ?paths,
-                    error = %why,
-                    "the system lost track of changes: the folder is rescanned"
-                );
-                // A path at or under a folder, or above it.
-                let lost = |watched: &Watched| {
-                    paths.is_empty()
-                        || paths.iter().any(|path| {
-                            path.starts_with(&watched.folder.path)
-                                || path.starts_with(&watched.real)
-                                || watched.below(path)
-                        })
-                };
-                // One offline is looked for anyway, and marked when it is back.
-                let folders = self.folders.values_mut();
-                for watched in
-                    folders.filter(|watched| watched.state != WatchState::Offline && lost(watched))
-                {
-                    watched.rearm = true;
-                    watched.mark(now, AutoTrigger::Lost);
-                }
-                true
+                self.lost(&paths, &why, now)
             }
             Signal::Unwatched(paths, why) => {
                 let paths: Vec<PathBuf> =
@@ -739,7 +717,7 @@ impl Watch {
                         && !folders().any(|watched| watched.is_root(path) || watched.below(path))
                 };
                 if paths.is_empty() || !paths.iter().all(part) {
-                    return self.signal(Signal::Lost(paths, why), now);
+                    return self.lost(&paths, &why, now);
                 }
                 warn!(
                     paths = ?paths,
@@ -750,6 +728,34 @@ impl Watch {
             }
             Signal::Wake => true,
         }
+    }
+
+    /// Takes in that the system lost track of changes at or above `paths`, both names of each
+    /// already, or anywhere if they are none: the folders are watched afresh and rescanned.
+    fn lost(&mut self, paths: &[PathBuf], why: &str, now: Now) -> bool {
+        warn!(
+            paths = ?paths,
+            error = %why,
+            "the system lost track of changes: the folder is rescanned"
+        );
+        // A path at or under a folder, or above it.
+        let lost = |watched: &Watched| {
+            paths.is_empty()
+                || paths.iter().any(|path| {
+                    path.starts_with(&watched.folder.path)
+                        || path.starts_with(&watched.real)
+                        || watched.below(path)
+                })
+        };
+        // One offline is looked for anyway, and marked when it is back.
+        let folders = self.folders.values_mut();
+        for watched in
+            folders.filter(|watched| watched.state != WatchState::Offline && lost(watched))
+        {
+            watched.rearm = true;
+            watched.mark(now, AutoTrigger::Lost);
+        }
+        true
     }
 
     /// `path`, and where it leads when the most specific folder it is inside was given through
