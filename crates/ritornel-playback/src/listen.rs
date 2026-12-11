@@ -89,13 +89,6 @@ impl Ranges {
     pub(crate) fn json(&self) -> String {
         serde_json::to_string(&self.pairs()).unwrap_or_else(|_| "[]".to_owned())
     }
-
-    /// The pairs `heard_ranges_json` holds. Whether they are approximate is
-    /// never read from how many there are: ranges joined past the cap can
-    /// later merge below it, and the cap's worth of ranges can be exact.
-    pub(crate) fn parse(json: &str) -> Vec<[i64; 2]> {
-        serde_json::from_str(json).unwrap_or_default()
-    }
 }
 
 /// What the player says of a span as it hands it down, before the output
@@ -551,7 +544,10 @@ mod tests {
             [[0, 20_000], [30_000, 70_000], [180_000, 192_000]]
         );
         assert!(!ranges.approximate());
-        assert_eq!(Ranges::parse(&ranges.json()), ranges.pairs());
+        assert_eq!(
+            serde_json::from_str::<Vec<[i64; 2]>>(&ranges.json()).unwrap(),
+            ranges.pairs()
+        );
     }
 
     #[test]

@@ -10,7 +10,6 @@
 //! so a crash between the two sends it again, and the hub, keyed on the
 //! listen's ID, writes nothing the second time.
 
-use crate::listen::Ranges;
 use crate::store::{
     Staged, delivered, delivery_failed, delivery_quarantined, due_deliveries, forget_resume,
     staged_in, staged_record, staged_resumes,
@@ -34,10 +33,8 @@ pub struct Delivered {
     pub duplicates: usize,
     /// Deliveries that failed transiently, each with why, to be tried again.
     pub failed: Vec<(crate::Id, String)>,
-    /// Deliveries permanently rejected by the hub, or whose staged listen
-    /// cannot be read here, quarantined until retried or discarded by an
-    /// operator (`None` when the row's `observation_uuid` itself is malformed on
-    /// disk).
+    /// Deliveries parked after a rejection or a local read error. The ID is
+    /// `None` when the row's `observation_uuid` itself is malformed.
     pub quarantined: Vec<(Option<crate::Id>, String)>,
     /// When the next delivery that is not due yet is due.
     pub next_due_ms: Option<i64>,
@@ -109,7 +106,8 @@ pub(crate) fn record(
         start_position_ms: started.start_position_ms,
         track_duration_ms: started.track_duration_ms,
         played_ms: staged.heard.played_ms,
-        heard_ranges: Ranges::parse(&staged.heard.ranges_json),
+        heard_ranges: serde_json::from_str(&staged.heard.ranges_json)
+            .map_err(|_| Error::Corrupt("invalid heard_ranges_json in observation_outbox"))?,
         heard_ranges_approximate: staged.heard.ranges_approximate,
         max_position_ms: staged.heard.max_position_ms,
         seek_count: staged.heard.seek_count,
@@ -125,12 +123,6 @@ pub(crate) fn record(
         output_name: started.output_name.clone(),
         platform: started.platform,
     })
-}
-
-/// The record a staged listen is sent as, with what `server` keeps of it
-/// elsewhere.
-fn record_of(server: &ServerStore, staged: &Staged) -> Result<ListenRecord, Error> {
-    server.read(|db| staged_record(db, staged))
 }
 
 /// The record the staged listen `listen_id` is sent as, read in one
@@ -173,20 +165,20 @@ pub fn forget_superseded_resumes(
     holds_another: &dyn Fn(&ListenRecord) -> Result<bool, Error>,
 ) -> Result<Vec<crate::Id>, Error> {
     let mut forgotten = Vec::new();
-    for staged in staged_resumes(server)? {
+    for listen_id in staged_resumes(server)? {
         // A listen no library would take cannot be held by this one, nor
         // continued: no resume names it, its row stays for delivery to
         // quarantine, and the start goes on.
-        let record = match record_of(server, &staged) {
-            Err(Error::BadListen(_)) => {
-                forget_resume(server, staged.started.listen_id)?;
+        let record = match record_to_send(server, listen_id)? {
+            Err(Error::BadListen(_) | Error::Corrupt(_)) => {
+                forget_resume(server, listen_id)?;
                 continue;
             }
             other => other?,
         };
         if holds_another(&record)? {
-            forget_resume(server, staged.started.listen_id)?;
-            forgotten.push(staged.started.listen_id);
+            forget_resume(server, listen_id)?;
+            forgotten.push(listen_id);
         }
     }
     Ok(forgotten)
@@ -363,10 +355,18 @@ mod tests {
                        1000, 'finished', ?2, ?2, ?2)",
                     (good_id.as_bytes(), T0),
                 )?;
+                tx.execute(
+                    "INSERT INTO playback_session
+                         (player_uuid, resume_observation_uuid, updated_at_ms)
+                     VALUES (zeroblob(16), ?1, ?2)",
+                    (bad_id.as_bytes(), T0),
+                )?;
                 Ok(())
             })
             .unwrap();
 
+        // Starting on a restored database must reach delivery despite the unreadable row.
+        forget_superseded_resumes(&server, &|_| panic!("corrupt resume reached history")).unwrap();
         let delivered = deliver_listens_to(
             &server,
             &Destination {
@@ -491,6 +491,66 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn corrupt_ranges_stay_quarantined_when_a_hub_refusal_is_retried() {
+        const NOW: i64 = 1000;
+        let clock = Arc::new(FixedClock::at(NOW));
+        let server =
+            ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
+                .unwrap();
+        let library = Id::from_bytes([1; 16]);
+        let ids = [2, 3, 4, 5].map(|byte| Id::from_bytes([byte; 16]));
+        let [corrupt, refused, malformed, good] = ids;
+        for id in ids {
+            queue(&server, id, NOW);
+        }
+        server
+            .transact(move |tx, _, _| {
+                // Valid SQLite JSON with the wrong shape.
+                tx.execute(
+                    "UPDATE observation_outbox SET heard_ranges_json = '[1]'
+                     WHERE observation_uuid = ?1",
+                    [corrupt.as_bytes()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let pass = |ingest: Ingest<'_>| {
+            deliver_listens_to(
+                &server,
+                &Destination { library, ingest },
+                &*clock,
+                &|| Ok(()),
+                MAX_BACKOFF_MS,
+                &|| false,
+            )
+            .unwrap()
+        };
+        let first = pass(&|record| match Id::from(record.observation_id) {
+            id if id == good => Ok(DeliveryOutcome::Stored),
+            id if id == refused => Err(Error::RejectedListen(
+                "its listener is not in this library".into(),
+            )),
+            id if id == malformed => Err(Error::RejectedListen(
+                "that listen holds a number no clock or track reaches".into(),
+            )),
+            id => panic!("unexpected delivery {id}"),
+        });
+        assert_eq!(first.delivered, [good]);
+        assert!(first.failed.is_empty());
+        assert_eq!(first.quarantined.len(), 3);
+        let reason = Error::Corrupt("invalid heard_ranges_json in observation_outbox").to_string();
+        assert_eq!(first.quarantined[0], (Some(corrupt), reason));
+        assert_eq!(crate::rearm_hub_listens(&server, library).unwrap(), 1);
+        let second = pass(&|record| {
+            assert_eq!(Id::from(record.observation_id), refused);
+            Ok(DeliveryOutcome::Stored)
+        });
+        assert_eq!(second.delivered, [refused]);
+        assert!(second.quarantined.is_empty());
+        assert_eq!(outbox_depths(&server, NOW).unwrap().quarantined, 2);
     }
 
     #[test]

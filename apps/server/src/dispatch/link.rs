@@ -1437,6 +1437,9 @@ impl Core {
         let library = uplink.library_id();
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores.as_ref()?;
+        if let Err(error) = uplink.rearm_listens(&stores.server) {
+            return Some(Err(error));
+        }
         let send = |record: &ListenRecord| {
             let stamps = stamps();
             let params = LinkObservationParams {

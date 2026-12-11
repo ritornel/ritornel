@@ -17,10 +17,9 @@ use crate::outbox::MAX_BACKOFF_MS;
 use crate::queue::{QueueWrite, Repeat};
 use crate::{Error, Id, ServerStore};
 
-/// Sentinel `next_attempt_at_ms` marking an outbox row as quarantined after a
-/// permanent rejection from the hub. Quarantined rows are skipped by automatic
-/// delivery passes until retried or discarded, while remaining visible in
-/// record health and outbox inspection.
+/// A quarantined row's `next_attempt_at_ms`. It stays visible in outbox
+/// inspection while delivery skips it. Operators can retry or discard it.
+/// [`rearm_hub_listens`] retries old hub-dependent refusals on a link change.
 pub const QUARANTINED_AT_MS: i64 = i64::MAX;
 
 /// Delivery state of a listen waiting in `server.db`'s outbox.
@@ -30,7 +29,7 @@ pub enum OutboxStatus {
     Pending,
     /// Backed off after a transient failure and will be retried automatically.
     Retrying,
-    /// Permanently rejected by the hub and paused until exported, retried, or discarded.
+    /// Parked after a hub rejection or an unreadable staged record.
     Quarantined,
 }
 
@@ -737,6 +736,38 @@ pub fn reschedule_transient_deliveries(server: &ServerStore, now_ms: i64) -> Res
     })
 }
 
+/// Makes quarantined listens due when a different hub or restored library may accept them.
+/// Older satellites stored only the hub's message, so recognize the shipped version and
+/// missing-reference refusals. Local corruption and permanent payload errors stay parked.
+pub fn rearm_hub_listens(server: &ServerStore, library: Id) -> Result<usize, Error> {
+    let library = library.to_string();
+    server.transact(move |tx, now, _| {
+        Ok(tx.execute(
+            &format!(
+                "UPDATE observation_outbox SET next_attempt_at_ms = ?1, attempts = 0,
+                     last_error = NULL
+                 WHERE next_attempt_at_ms = ?2 AND {FOR_LIBRARY}
+                   AND (last_error IN (
+                       ?5 || 'its source item is not in this library',
+                       ?5 || 'its listener is not in this library',
+                       ?5 || 'its revision is not one of its source item''s',
+                       ?5 || 'the server that played it is not in this library',
+                       ?5 || 'the server that played it has no player endpoint here',
+                       ?5 || 'the player that played it is another server''s')
+                     OR last_error GLOB (?5 || 'that listen is of record version *'
+                                            || ', and this hub reads *'))"
+            ),
+            (
+                now.min(QUARANTINED_AT_MS - 1),
+                QUARANTINED_AT_MS,
+                LISTEN_LIBRARY,
+                library,
+                "the hub rejected the listen: ",
+            ),
+        )?)
+    })
+}
+
 /// Lists waiting listens in `server.db`'s outbox, oldest first.
 /// The player's session, or where one starts if it has none stored.
 pub(crate) fn playback_session(server: &ServerStore, player: Id) -> Result<Session, Error> {
@@ -1009,15 +1040,17 @@ pub(crate) fn close_crashed_listens_of(server: &ServerStore, player: Id) -> Resu
 }
 
 /// The closed listens still staged here that a resume would continue.
-pub(crate) fn staged_resumes(server: &ServerStore) -> Result<Vec<Staged>, Error> {
+pub(crate) fn staged_resumes(server: &ServerStore) -> Result<Vec<Id>, Error> {
     server.read(|connection| {
-        let mut statement = connection.prepare(&format!(
-            "SELECT {STAGED_COLUMNS} FROM observation_outbox
+        let mut statement = connection.prepare(
+            "SELECT observation_uuid FROM observation_outbox
              WHERE ended_at_ms IS NOT NULL
                AND observation_uuid IN (SELECT resume_observation_uuid FROM playback_session)
-             ORDER BY id"
-        ))?;
-        Ok(statement.query_map([], staged)?.collect::<Result<_, _>>()?)
+             ORDER BY id",
+        )?;
+        Ok(statement
+            .query_map([], |row| id(row, 0))?
+            .collect::<Result<_, _>>()?)
     })
 }
 
@@ -1060,16 +1093,17 @@ pub(crate) fn staged_in(connection: &Connection, listen_id: Id) -> Result<Option
     }
 }
 
+const FOR_LIBRARY: &str = "NOT EXISTS (
+        SELECT 1 FROM server_setting
+        WHERE key = ?3 || hex(observation_outbox.observation_uuid)
+          AND value_json != json_quote(?4))";
+
 pub(crate) fn due_deliveries(
     server: &ServerStore,
     library: Id,
     now_ms: i64,
     limit: u32,
 ) -> Result<(Vec<Delivery>, Option<i64>), Error> {
-    const FOR_IT: &str = "NOT EXISTS (
-        SELECT 1 FROM server_setting
-        WHERE key = ?3 || hex(observation_outbox.observation_uuid)
-          AND value_json != json_quote(?4))";
     // No backoff waits longer than `MAX_BACKOFF_MS`: a delivery due further
     // out than that was put off while the clock ran ahead, and is due.
     let latest_due_ms = now_ms.saturating_add(MAX_BACKOFF_MS);
@@ -1080,7 +1114,7 @@ pub(crate) fn due_deliveries(
              WHERE next_attempt_at_ms IS NOT NULL
                AND (next_attempt_at_ms <= ?1 OR next_attempt_at_ms > ?6)
                AND next_attempt_at_ms < ?2
-               AND {FOR_IT}
+               AND {FOR_LIBRARY}
              ORDER BY id LIMIT ?5"
         ))?;
         let due = statement
@@ -1108,7 +1142,7 @@ pub(crate) fn due_deliveries(
                  WHERE next_attempt_at_ms IS NOT NULL
                    AND next_attempt_at_ms > ?1 AND next_attempt_at_ms <= ?5
                    AND next_attempt_at_ms < ?2
-                   AND {FOR_IT}"
+                   AND {FOR_LIBRARY}"
             ),
             (
                 now_ms,
