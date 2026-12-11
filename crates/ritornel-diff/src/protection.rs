@@ -80,12 +80,33 @@ impl Protection {
     }
 }
 
+pub(super) fn hold_keys(db: &Connection) -> Result<Vec<String>> {
+    let mut accounts = db.prepare("SELECT public_uuid FROM service_account ORDER BY id")?;
+    let keys = accounts.query_map([], |r| {
+        let account = Id::from_bytes(r.get(0)?);
+        Ok(format!("{HELD}.{account}"))
+    })?;
+    Ok(keys.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn hold_time(db: &Connection, key: &str, taken: i64) -> Result<i64> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value_json FROM library_setting WHERE key=?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let prior = raw
+        .map(|json| serde_json::from_str::<Taken>(&json))
+        .transpose()
+        .map_err(|_| "library.library_setting: invalid source hold")?;
+    Ok(prior.map_or(taken, |hold| taken.min(hold.taken_at_ms)))
+}
+
 fn holds(db: &Connection, backup: &Path) -> Result<Option<i64>> {
-    let accounts = db
-        .prepare("SELECT public_uuid FROM service_account ORDER BY id")?
-        .query_map([], |r| r.get::<_, [u8; 16]>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if accounts.is_empty() {
+    let keys = hold_keys(db)?;
+    if keys.is_empty() {
         return Ok(None);
     }
     let manifest = std::fs::File::open(backup.join("backup.json"))
@@ -96,27 +117,13 @@ fn holds(db: &Connection, backup: &Path) -> Result<Option<i64>> {
         id INTEGER PRIMARY KEY,key TEXT UNIQUE,value_json TEXT,rev INTEGER);
         INSERT INTO protected_library_setting SELECT id,key,value_json,rev FROM library_setting;",
     )?;
-    let earlier = |key: &str, fallback: i64| -> Result<i64> {
-        let json: Option<String> = db
-            .query_row(
-                "SELECT value_json FROM library_setting WHERE key=?1",
-                [key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(match json {
-            Some(json) => fallback.min(serde_json::from_str::<Taken>(&json)?.taken_at_ms),
-            None => fallback,
-        })
-    };
     let mut insert = db.prepare(
         "INSERT INTO protected_library_setting(key,value_json,rev)
         SELECT ?1,json_object('takenAtMs',?2),coalesce(max(rev),0) FROM library_revision WHERE true
         ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,rev=excluded.rev",
     )?;
-    for account in accounts {
-        let key = format!("{HELD}.{}", Id::from_bytes(account));
-        insert.execute((&key, earlier(&key, taken)?))?;
+    for key in keys {
+        insert.execute((&key, hold_time(db, &key, taken)?))?;
     }
     db.execute(
         "DELETE FROM protected_library_setting WHERE key>='scrobbling.restored.'

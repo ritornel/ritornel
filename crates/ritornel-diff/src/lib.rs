@@ -1,4 +1,4 @@
-//! Offline verification of durable-only restores.
+//! Offline verification of whole-database and durable-only restores.
 //!
 //! Supply stopped, sidecar-free snapshots. Restore applies the backup timestamp and account
 //! protections to expected durable rows. Rebuilt projections use the supplied expected
@@ -10,7 +10,10 @@
 mod compare;
 mod database;
 mod library;
+mod on_demand;
 mod protection;
+
+pub use on_demand::on_demand;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -51,9 +54,16 @@ fn manifest() -> Result<BTreeMap<String, Tables>> {
 pub struct Report {
     checks: BTreeMap<String, bool>,
     comparisons: Vec<Comparison>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    allowed: BTreeMap<String, usize>,
 }
 
 impl Report {
+    /// Observed, verified on-demand differences, counted by row within each table.
+    pub fn allowed(&self) -> &BTreeMap<String, usize> {
+        &self.allowed
+    }
+
     pub fn clean(&self) -> bool {
         self.checks.values().all(|v| *v) && self.comparisons.iter().all(Comparison::matches)
     }
@@ -63,6 +73,9 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (name, ok) in &self.checks {
             writeln!(f, "{name}: {}", if *ok { "ok" } else { "failed" })?;
+        }
+        for (table, rows) in &self.allowed {
+            writeln!(f, "{table}: {rows} allowed row differences")?;
         }
         for diff in &self.comparisons {
             writeln!(f, "{diff}")?;

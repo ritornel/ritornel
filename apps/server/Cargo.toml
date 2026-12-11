@@ -158,6 +158,7 @@ rustix = { version = "1.1.6", features = ["event"] }
 zbus = { version = "=6.3.0", default-features = false, features = ["tokio", "service"], optional = true }
 
 [dev-dependencies]
+ritornel-diff = { path = "../../crates/ritornel-diff" }
 # The server the tests build, and the binary they run, take the invented
 # library and the test hooks, which no shipped build has.
 ritornel-server = { path = ".", default-features = false, features = ["invent", "test-hooks"] }

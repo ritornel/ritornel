@@ -554,3 +554,6 @@ fn restore_json_report_omits_session_keys() {
         );
     }
 }
+
+#[path = "offline/on_demand.rs"]
+mod on_demand;

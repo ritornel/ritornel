@@ -8,7 +8,7 @@
 //! a post-restore window, a delivery an import marked to be sent again) is
 //! written into the stopped hub's library before the backup is taken.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,6 @@ use ritornel_lastfm::fake::{API_KEY, API_SECRET, FakeLastfm};
 use ritornel_server::{
     Bounds, HeldDir, LastfmRun, Listen, Output, PlaybackRun, Run, Server, WatchRun,
 };
-use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 
@@ -187,148 +186,6 @@ async fn backup(client: &Client) -> PathBuf {
     }
 }
 
-/// The tables `schema/tables.toml` lists for `db`, and whether each is
-/// backed up. The manifest lists base tables, so the library's FTS table,
-/// rebuilt with the catalog, is added as `ritornel-diff` adds it.
-fn tables(db: &str) -> Vec<(String, bool)> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/tables.toml");
-    let manifest: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    manifest[db]
-        .as_table()
-        .unwrap()
-        .iter()
-        .map(|(name, table)| (name.clone(), table["backup"].as_bool().unwrap()))
-        .chain((db == "library").then(|| ("search_text".to_owned(), false)))
-        .collect()
-}
-
-type Rows = BTreeMap<String, BTreeMap<String, Value>>;
-
-/// A table's columns as `SELECT *` reads them, generated ones included,
-/// and its rows by key: a setting's `key`, the FTS table's `rowid`, or else
-/// its primary key.
-fn rows(db: &Connection, table: &str) -> (Vec<String>, Rows) {
-    let key: Vec<String> = if table.ends_with("_setting") {
-        vec!["key".to_owned()]
-    } else if table == "search_text" {
-        vec!["rowid".to_owned()]
-    } else {
-        let mut info = db.prepare(&format!("PRAGMA table_xinfo({table})")).unwrap();
-        let mut key: Vec<(i64, String)> = info
-            .query_map([], |row| Ok((row.get(5)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        key.retain(|(at, _)| *at > 0);
-        key.sort();
-        key.into_iter().map(|(_, name)| name).collect()
-    };
-    assert!(!key.is_empty(), "{table} has no key");
-    let rowid = if table == "search_text" {
-        "rowid, "
-    } else {
-        ""
-    };
-    let mut select = db
-        .prepare(&format!("SELECT {rowid}* FROM {table}"))
-        .unwrap();
-    let names: Vec<String> = select.column_names().map(str::to_owned).collect();
-    for column in &key {
-        assert!(names.contains(column), "{table} reads no {column}");
-    }
-    let mut found = Rows::new();
-    let mut cursor = select.query([]).unwrap();
-    while let Some(row) = cursor.next().unwrap() {
-        let values: BTreeMap<String, Value> = names
-            .iter()
-            .enumerate()
-            .map(|(at, name)| (name.clone(), row.get(at).unwrap()))
-            .collect();
-        let at = key
-            .iter()
-            .map(|column| match &values[column] {
-                Value::Integer(n) => n.to_string(),
-                Value::Text(text) => text.clone(),
-                other => format!("{other:?}"),
-            })
-            .collect::<Vec<_>>()
-            .join("|");
-        assert!(
-            found.insert(at, values).is_none(),
-            "duplicate key in {table}"
-        );
-    }
-    (names, found)
-}
-
-/// How a table's rows in the restored copy differ from the source's.
-#[derive(Debug, Default, PartialEq)]
-struct Diff {
-    added: BTreeSet<String>,
-    removed: BTreeSet<String>,
-    changed: BTreeMap<String, BTreeSet<String>>,
-}
-
-fn diff(source: &Rows, restored: &Rows) -> Diff {
-    let mut diff = Diff::default();
-    for (key, before) in source {
-        let Some(after) = restored.get(key) else {
-            diff.removed.insert(key.clone());
-            continue;
-        };
-        let columns: BTreeSet<String> = before
-            .iter()
-            .filter(|(column, value)| after[*column] != **value)
-            .map(|(column, _)| column.clone())
-            .collect();
-        if !columns.is_empty() {
-            diff.changed.insert(key.clone(), columns);
-        }
-    }
-    for key in restored.keys().filter(|key| !source.contains_key(*key)) {
-        diff.added.insert(key.clone());
-    }
-    diff
-}
-
-fn set<const N: usize>(items: [&str; N]) -> BTreeSet<String> {
-    items.into_iter().map(str::to_owned).collect()
-}
-
-fn check_search_index(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("INSERT INTO search_text(search_text) VALUES('integrity-check')")
-}
-
-#[test]
-fn stale_search_index_fails_verification_with_identical_rows() {
-    let source = Connection::open_in_memory().unwrap();
-    let restored = Connection::open_in_memory().unwrap();
-    for db in [&source, &restored] {
-        db.execute_batch(
-            "CREATE VIRTUAL TABLE search_text USING fts5(
-                 title, artist, album, tokenize = 'trigram remove_diacritics 1'
-             );
-             INSERT INTO search_text(title) VALUES ('Kites');",
-        )
-        .unwrap();
-    }
-    // Change the indexed terms, then put only the stored text back.
-    restored
-        .execute_batch(
-            "UPDATE search_text SET title = 'Stones';
-             UPDATE search_text_content SET c0 = 'Kites';",
-        )
-        .unwrap();
-    assert_eq!(rows(&source, "search_text"), rows(&restored, "search_text"));
-    check_search_index(&source).unwrap();
-    assert_eq!(
-        check_search_index(&restored)
-            .unwrap_err()
-            .sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseCorrupt)
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables() {
     bounded(async {
@@ -452,6 +309,9 @@ async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables()
             ..Run::default()
         };
         let (server, client) = start(&source_dir, idle).await;
+        let startup_scans = "SELECT count(*) FROM job WHERE kind = 'scan'
+                             AND json_extract(params_json, '$.trigger') = 'start'";
+        let before = count(&read_only(&source_dir.join("server.db")), startup_scans);
         let taken = backup(&client).await;
         drop(client);
         server.stop().await.unwrap();
@@ -481,9 +341,6 @@ async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables()
         // Control: normal startup queues a durable scan absent from the source.
         let control_dir = scratch.0.join("watching");
         let control = restore(&control_dir, false);
-        let startup_scans = "SELECT count(*) FROM job WHERE kind = 'scan'
-                             AND json_extract(params_json, '$.trigger') = 'start'";
-        let before = count(&read_only(&source_dir.join("server.db")), startup_scans);
         until_counts(&control_dir.join("server.db"), startup_scans, before + 1).await;
         control.stop(&control_dir);
 
@@ -514,179 +371,56 @@ async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables()
         drop(client);
         server.stop(&restored_dir);
 
-        // The FTS5 check takes a writable connection to each stopped library's copy.
-        for (name, dir) in [("source", &source_dir), ("restored", &restored_dir)] {
-            assert!(!dir.join("library.db-wal").exists());
-            let copy = scratch.0.join(format!("{name}-verify.db"));
-            std::fs::copy(dir.join("library.db"), &copy).unwrap();
-            check_search_index(&Connection::open(copy).unwrap()).unwrap_or_else(|error| {
-                panic!("{name} search_text failed integrity-check: {error}")
-            });
-        }
+        let report = ritornel_diff::on_demand(&source_dir, &restored_dir).unwrap();
+        assert!(report.clean(), "{report}");
+        let expected = [
+            ("library.history_delivery", 1),
+            ("library.library_meta", 1),
+            ("library.library_revision", 1),
+            ("library.library_setting", 3),
+            ("server.server_setting", 3),
+            ("server.service_session", 1),
+            ("server.session", 2),
+        ];
+        let observed: BTreeMap<_, _> = report
+            .allowed()
+            .iter()
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect();
+        assert_eq!(observed, BTreeMap::from(expected));
 
-        let mut found = BTreeMap::new();
-        for db in ["server", "library"] {
-            let file = format!("{db}.db");
-            let (before, after) = (
-                read_only(&source_dir.join(&file)),
-                read_only(&restored_dir.join(&file)),
+        // Both history and catalog projections have rows to compare.
+        let source = read_only(&library_db);
+        for table in [
+            "play_event",
+            "heard_artist",
+            "heard_album",
+            "album_play_totals",
+            "listener_recording_state",
+            "search_text",
+        ] {
+            assert!(
+                count(&source, &format!("SELECT count(*) FROM {table}")) > 0,
+                "{table}"
             );
-            for (table, backed_up) in tables(db) {
-                if !backed_up && db == "server" {
-                    continue;
-                }
-                let ((columns, from), (restored_columns, to)) =
-                    (rows(&before, &table), rows(&after, &table));
-                assert_eq!(columns, restored_columns, "{db}.{table} columns differ");
-                let played = [
-                    "play_event",
-                    "heard_artist",
-                    "heard_album",
-                    "album_play_totals",
-                    "listener_recording_state",
-                    "search_text",
-                ];
-                if played.contains(&table.as_str()) {
-                    assert!(!from.is_empty(), "the source has no {table}");
-                }
-                if table == "listener_recording_state" {
-                    // A generated column, read and compared, and the last.
-                    assert!(columns.contains(&"loved".to_owned()));
-                    assert_eq!(columns.last().map(String::as_str), Some("rev"));
-                }
-                let changes = diff(&from, &to);
-                if changes != Diff::default() {
-                    assert!(backed_up, "derived {db}.{table} differs: {changes:?}");
-                    found.insert(format!("{db}.{table}"), (changes, from, to));
-                }
-            }
         }
-        assert_eq!(
-            found.keys().map(String::as_str).collect::<Vec<_>>(),
-            [
-                "library.history_delivery",
-                "library.library_meta",
-                "library.library_revision",
-                "library.library_setting",
-                "server.server_setting",
-                "server.service_session",
-                "server.session",
-            ],
-            "{found:#?}"
-        );
-
-        // 1. Scrobbling unbound: `scrobble_from_ms` and nothing else.
-        let (changes, from, to) = &found["server.service_session"];
-        assert!(changes.added.is_empty() && changes.removed.is_empty());
-        for (row, columns) in &changes.changed {
-            assert_eq!(columns, &set(["scrobble_from_ms"]));
-            assert!(matches!(from[row]["scrobble_from_ms"], Value::Integer(_)));
-            assert_eq!(to[row]["scrobble_from_ms"], Value::Null);
-        }
-        assert_eq!(changes.changed.len(), 1);
-
-        // 2. The place scrobbling was bound to, and the backup's own record:
-        // the copy keeps the earlier backup and the failure this one cleared.
-        let (changes, from, to) = &found["server.server_setting"];
-        assert_eq!(
-            changes,
-            &Diff {
-                added: set(["backup.failed"]),
-                removed: set(["lastfm.scrobbling_place"]),
-                changed: BTreeMap::from([("backup.last".to_owned(), set(["value_json"]))]),
-            }
-        );
-        let path = |rows: &Rows| {
-            let Value::Text(json) = &rows["backup.last"]["value_json"] else {
-                panic!("{rows:?}");
-            };
-            let last: serde_json::Value = serde_json::from_str(json).unwrap();
-            PathBuf::from(last["path"].as_str().unwrap())
+        // The source overwrote these two records. Only this fixture knows their old values.
+        let server = read_only(&restored_dir.join("server.db"));
+        let setting = |key| -> String {
+            server
+                .query_row(
+                    "SELECT value_json FROM server_setting WHERE key=?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .unwrap()
         };
-        assert_eq!((path(from), path(to)), (taken.clone(), earlier));
+        let prior: ritornel_store::BackupTaken =
+            serde_json::from_str(&setting("backup.last")).unwrap();
+        assert_eq!(PathBuf::from(prior.path), earlier);
         assert_eq!(
-            to["backup.failed"]["value_json"],
-            Value::Text(r#"{"at_ms":5000,"message":"the disk was full"}"#.to_owned())
-        );
-
-        // 3. The local owner's session revoked, and one new one issued.
-        let (changes, from, to) = &found["server.session"];
-        assert!(changes.removed.is_empty());
-        assert_eq!(changes.changed.len(), 1);
-        for (row, columns) in &changes.changed {
-            assert_eq!(columns, &set(["revoked_at_ms"]));
-            assert_eq!(from[row]["is_local_owner"], Value::Integer(1));
-            assert_eq!(from[row]["revoked_at_ms"], Value::Null);
-        }
-        assert_eq!(changes.added.len(), 1);
-        for row in &changes.added {
-            assert_eq!(to[row]["is_local_owner"], Value::Integer(1));
-            assert_eq!(to[row]["revoked_at_ms"], Value::Null);
-        }
-
-        // 4. A hold for each account, and no post-restore window.
-        let (changes, _, to) = &found["library.library_setting"];
-        let held = |id: &str| format!("scrobbling.held_until_import.{id}");
-        assert_eq!(changes.added, set([held(&someone).as_str()]));
-        assert_eq!(
-            changes.removed,
-            set([format!("scrobbling.restored.{someone}").as_str()])
-        );
-        assert_eq!(
-            changes.changed,
-            BTreeMap::from([(held(&former_id), set(["rev", "value_json"]))])
-        );
-        let Value::Text(dormant) = &to[&held(&former_id)]["value_json"] else {
-            panic!("{to:?}");
-        };
-        let dormant: serde_json::Value = serde_json::from_str(dormant).unwrap();
-        assert_eq!(dormant["takenAtMs"], 1000);
-        assert!(
-            dormant["sinceMs"]
-                .as_i64()
-                .is_some_and(|since| since > 2000)
-        );
-        let Value::Text(created) = &to[&held(&someone)]["value_json"] else {
-            panic!("{to:?}");
-        };
-        let created: serde_json::Value = serde_json::from_str(created).unwrap();
-        assert!(created["sinceMs"].as_i64().is_some());
-
-        // 5. The delivery marked to be sent again is unmarked; the
-        // accepted one is untouched.
-        let (changes, from, to) = &found["library.history_delivery"];
-        assert!(changes.added.is_empty() && changes.removed.is_empty());
-        assert_eq!(
-            changes.changed,
-            BTreeMap::from([(
-                marked.to_string(),
-                set(["detail", "next_attempt_at_ms", "rev", "updated_at_ms"])
-            )])
-        );
-        assert_eq!(from.len(), 2);
-        assert_eq!(to[&marked.to_string()]["next_attempt_at_ms"], Value::Null);
-
-        // 6 and 7. One write: the hold stamped at the first start.
-        let (changes, from, to) = &found["library.library_meta"];
-        assert_eq!(
-            changes.changed,
-            BTreeMap::from([("1".to_owned(), set(["rev"]))])
-        );
-        let (Value::Integer(before), Value::Integer(after)) = (&from["1"]["rev"], &to["1"]["rev"])
-        else {
-            panic!("{from:?} {to:?}");
-        };
-        assert_eq!(*after, before + 1);
-        let (_, _, settings) = &found["library.library_setting"];
-        for id in [&someone, &former_id] {
-            assert_eq!(settings[&held(id)]["rev"], Value::Integer(*after));
-        }
-        let (changes, _, to) = &found["library.library_revision"];
-        assert_eq!(changes.added, set([after.to_string().as_str()]));
-        assert!(changes.removed.is_empty() && changes.changed.is_empty());
-        assert_eq!(
-            to[&after.to_string()]["method"],
-            Value::Text("history.deliver".to_owned())
+            setting("backup.failed"),
+            r#"{"at_ms":5000,"message":"the disk was full"}"#
         );
     })
     .await;

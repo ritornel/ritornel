@@ -2489,6 +2489,7 @@ version = "0.2.0"
 dependencies = [
  "blake3",
  "clap",
+ "ritornel-contract",
  "ritornel-history",
  "ritornel-store",
  "rusqlite",
@@ -2632,6 +2633,7 @@ dependencies = [
  "ritornel-build",
  "ritornel-client",
  "ritornel-contract",
+ "ritornel-diff",
  "ritornel-engine",
  "ritornel-lastfm",
  "ritornel-musicbrainz",
