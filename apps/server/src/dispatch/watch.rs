@@ -208,7 +208,7 @@ impl Core {
             Ok(id) => id,
             Err(failed) => return Rescan::Failed(failed.to_string()),
         };
-        // The job keeps only a trigger this server knows, as it reads back.
+        // The job keeps only a trigger this server knows.
         if !trigger.is_known() {
             return Rescan::Failed(format!("no rescan is queued for the trigger {trigger}"));
         }

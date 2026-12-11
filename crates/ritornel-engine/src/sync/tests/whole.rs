@@ -1128,6 +1128,35 @@ fn only_albums(predicate: Predicate) -> Query {
     }
 }
 
+/// A stored rule with a list or an order this server does not know is read as
+/// it is stored, and no plan chooses tracks by it.
+#[test]
+fn stored_rule_with_unknown_word_is_read_but_not_planned() {
+    for (list, key) in [("playlists", "title"), ("tracks", "tempo")] {
+        let at = rig();
+        let query = Query {
+            sort: Some(vec![Sort {
+                key: SortKey::parse(key),
+            }]),
+            ..Query::default()
+        };
+        at.want_everything();
+        at.rule(
+            2,
+            "in_order",
+            "tracks",
+            ListKind::parse(list),
+            query.clone(),
+            "NULL",
+        );
+        let read = at.library.sync_target(TARGET).unwrap().unwrap();
+        assert_eq!(read.rules[1].list, ListKind::parse(list));
+        assert_eq!(read.rules[1].query, query);
+        assert!(matches!(at.inputs(), Err(ListError::Invalid(_))), "{list}");
+        assert!(at.library.sync_rule_claims(TARGET).unwrap().is_empty());
+    }
+}
+
 #[test]
 fn a_file_is_worked_out_from_the_library_with_the_best_that_is_known_of_its_size() {
     let at = rig();

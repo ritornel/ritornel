@@ -97,13 +97,6 @@ sql_row! {
 }
 
 sql_row! {
-    struct GrantRow {
-        role: Option<String>,
-        permissions_json: String,
-    }
-}
-
-sql_row! {
     struct HubLinkRow {
         hub_server_uuid: [u8; 16],
         hub_public_key: [u8; 32],
@@ -351,10 +344,6 @@ impl ServerStore {
             let Some(row) = held else {
                 return Ok(None);
             };
-            // Only a grant this server can read is carried on.
-            let granted = GrantRow::query_one(transaction, "FROM session WHERE id = ?1", [row])?;
-            granted.role.as_deref().map(known_role).transpose()?;
-            permissions_from_json(&granted.permissions_json)?;
             let token = SessionToken::generate(entropy)?;
             let session = new_id(now_ms, entropy)?;
             transaction.execute(
@@ -488,43 +477,21 @@ impl ServerStore {
             )?;
             let mut sessions = Vec::with_capacity(rows.len());
             for row in rows {
-                let session = Id::from_bytes(row.public_uuid);
-                // The role only names the permissions, which are kept beside
-                // it: one this server does not know is read as none, and
-                // costs the satellite nothing of its link.
-                let unknown = |_: &Error| tracing::warn!(%session, "a stored role is unknown");
-                let role = row
-                    .role
-                    .as_deref()
-                    .and_then(|name| known_role(name).inspect_err(unknown).ok());
-                let permissions = permissions_from_json(&row.permissions_json)?;
                 sessions.push(LinkSession {
-                    session,
+                    session: Id::from_bytes(row.public_uuid),
                     peer: Id::from_bytes(row.peer_server_uuid),
                     label: row.label,
                     token_hash: row.secret_token_hash,
                     created_at_ms: row.created_at_ms,
                     public_key: row.peer_public_key,
-                    role,
-                    permissions,
+                    role: row.role.as_deref().map(TokenRole::parse),
+                    permissions: permissions_from_json(&row.permissions_json)?,
                     has_player: row.has_player,
                 });
             }
             Ok(sessions)
         })
     }
-}
-
-/// A stored role, refused if this server does not know it: only this server
-/// writes one, and a role it does not know grants nothing.
-fn known_role(name: &str) -> Result<TokenRole, Error> {
-    let role = TokenRole::parse(name);
-    if !role.is_known() {
-        return Err(Error::Corrupt(
-            "a stored token role is one this server does not know",
-        ));
-    }
-    Ok(role)
 }
 
 /// What a library write that registers a satellite is recorded as.
@@ -926,15 +893,15 @@ mod tests {
         assert!(refused.is_err(), "server.db stored a `player` role");
     }
 
-    /// A role this server does not know is never written or carried on to
-    /// a renewed session, and one found stored is read as none.
+    /// A role this server does not know is never issued, and one found stored
+    /// is read as it is.
     #[test]
-    fn unknown_role_is_never_written_or_renewed_and_read_as_none() {
+    fn unknown_role_is_refused_when_issued_but_read_as_stored() {
         let store = store();
         let satellite = PermissionSet::for_role(&TokenRole::Satellite);
         let curator = Some(TokenRole::parse("curator"));
         let peer = Id::from_bytes([0x57; 16]);
-        let refused = store.issue_link_session(peer, [7; 32], "desk", curator, satellite);
+        let refused = store.issue_link_session(peer, [7; 32], "desk", curator.clone(), satellite);
         assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
         assert!(store.link_sessions().unwrap().is_empty());
 
@@ -948,15 +915,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let read = store.link_sessions().unwrap();
-        assert_eq!(
-            read.iter()
-                .map(|held| (held.session, &held.role))
-                .collect::<Vec<_>>(),
-            [(session, &None)]
-        );
-        let renewed = store.renew_link_session(session, command(1));
-        assert!(matches!(renewed, Err(Error::Corrupt(_))), "{renewed:?}");
+        assert_eq!(store.link_sessions().unwrap()[0].role, curator);
     }
 
     #[test]
@@ -1074,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_permission_is_never_stored_nor_read_back() {
+    fn unknown_permission_is_never_stored_and_ignored_when_read() {
         let store = store();
         let peer = Id::from_bytes([0x58; 16]);
         let asked = PermissionSet::from_slice(&[
@@ -1098,28 +1057,11 @@ mod tests {
                 Ok(transaction.execute(sql, [session.as_bytes()])?)
             })
             .unwrap();
-        assert!(matches!(store.link_sessions(), Err(Error::Corrupt(_))));
-    }
-
-    #[test]
-    fn renewal_of_unknown_permission_is_refused() {
-        let store = store();
-        let current = joined(&store, Id::from_bytes([0x59; 16]));
-        store
-            .transact(move |transaction, _, _| {
-                let sql = r#"UPDATE session SET permissions_json = '["library:read","mixes:write"]'
-                             WHERE public_uuid = ?1"#;
-                Ok(transaction.execute(sql, [current.as_bytes()])?)
-            })
-            .unwrap();
-        let renewed = store.renew_link_session(current, command(1));
-        assert!(matches!(renewed, Err(Error::Corrupt(_))), "{renewed:?}");
-        let links = store.read(|connection| {
-            let sql = "SELECT count(*) FROM session WHERE peer_server_uuid IS NOT NULL";
-            Ok(connection.query_row(sql, [], sql_row::scalar::<i64>)?)
-        });
-        assert_eq!(links.unwrap(), 1);
-        assert!(store.stored_result(command(1)).unwrap().is_none());
+        renewed(&store, session, 1);
+        let library_read = PermissionSet::from_slice(&[Permission::LibraryRead]);
+        for held in store.link_sessions().unwrap() {
+            assert_eq!(held.permissions, library_read);
+        }
     }
 
     #[test]

@@ -562,11 +562,13 @@ fn hidden_files_and_other_folders_are_not_changes() {
 }
 
 #[test]
-fn unknown_trigger_is_neither_kept_nor_read() {
+fn unknown_trigger_is_not_kept_but_read_as_stored() {
     let rig = Rig::new();
     let before = rig.jobs().len();
     let weekly = AutoTrigger::parse("weekly");
-    let queued = rig.core.auto_scan("music", rig.source, weekly, None);
+    let queued = rig
+        .core
+        .auto_scan("music", rig.source, weekly.clone(), None);
     assert!(matches!(queued, super::Rescan::Failed(_)));
     assert_eq!(rig.jobs().len(), before);
     let queued = rig
@@ -575,17 +577,14 @@ fn unknown_trigger_is_neither_kept_nor_read() {
     assert!(matches!(queued, super::Rescan::Started(_)));
     let mut job = rig.jobs().pop().unwrap();
     assert_eq!(super::auto_run(&job).unwrap().trigger, AutoTrigger::Change);
-    // Read back, it is an error, never no automatic run.
     job.params_json = job.params_json.replace("\"change\"", "\"weekly\"");
-    let read = super::auto_run(&job);
-    assert!(matches!(read, Err(ritornel_engine::Error::Corrupt(_))));
+    assert_eq!(super::auto_run(&job).unwrap().trigger, weekly);
 }
 
-/// Keeps an automatic rescan of `music` whose trigger this server does
-/// not know, as a newer server might have.
-fn keep_weekly_scan(rig: &Rig) {
+/// Keeps an automatic rescan of `music` whose trigger is no word.
+fn keep_unreadable_scan(rig: &Rig) {
     use ritornel_engine::{Command, Fingerprint, NewJob};
-    let params = json!({ "sourceId": SourceId::from(rig.source), "trigger": "weekly" });
+    let params = json!({ "sourceId": SourceId::from(rig.source), "trigger": 7 });
     let new = NewJob {
         kind: "scan",
         dedupe_key: "music".to_owned(),
@@ -596,7 +595,7 @@ fn keep_weekly_scan(rig: &Rig) {
     };
     let command = Command {
         id: Id::from_bytes([0xee; 16]),
-        fingerprint: Fingerprint::of("scan.auto", b"weekly"),
+        fingerprint: Fingerprint::of("scan.auto", b"unreadable"),
     };
     let kept = rig
         .core
@@ -607,7 +606,7 @@ fn keep_weekly_scan(rig: &Rig) {
 #[test]
 fn status_leaves_out_unreadable_last_auto_and_warns() {
     let rig = Rig::new();
-    keep_weekly_scan(&rig);
+    keep_unreadable_scan(&rig);
     let logs = Scratch::new();
     let mut status = Value::Null;
     let events = crate::logs::tests::events(logs.path(), || status = rig.status());
@@ -625,7 +624,7 @@ fn status_leaves_out_unreadable_last_auto_and_warns() {
 #[test]
 fn set_watching_with_unreadable_last_auto_is_kept() {
     let mut rig = Rig::new();
-    keep_weekly_scan(&rig);
+    keep_unreadable_scan(&rig);
     let kept = |rig: &Rig| {
         let watching = rig.core.with_stores(|stores| stores.server().watching());
         watching.unwrap().unwrap()

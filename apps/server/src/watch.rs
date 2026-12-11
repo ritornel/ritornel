@@ -1405,8 +1405,7 @@ async fn watch(core: Arc<Core>, mut signals: Receiver<Signal>, mut stop: watch::
 }
 
 /// An automatic run as the status shows it, from the job that is its
-/// rescan. A trigger this server does not know was never stored by it, and
-/// is refused.
+/// rescan.
 pub(crate) fn auto_run(job: &ritornel_engine::Job) -> Result<AutoRun, ritornel_engine::Error> {
     #[derive(serde::Deserialize)]
     struct Params {
@@ -1415,11 +1414,6 @@ pub(crate) fn auto_run(job: &ritornel_engine::Job) -> Result<AutoRun, ritornel_e
     let params = serde_json::from_str::<Params>(&job.params_json).map_err(|_| {
         ritornel_engine::Error::Corrupt("an automatic rescan's params are not a trigger's")
     })?;
-    if !params.trigger.is_known() {
-        return Err(ritornel_engine::Error::Corrupt(
-            "an automatic rescan's trigger is one this server does not know",
-        ));
-    }
     Ok(AutoRun {
         trigger: params.trigger,
         started_at_ms: job.started_at_ms.unwrap_or(job.created_at_ms),

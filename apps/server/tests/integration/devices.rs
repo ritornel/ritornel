@@ -757,11 +757,18 @@ fn reasons(device: &Device) -> Vec<DeviceAttentionCode> {
 
 // --------------------------------------------------------------- the folder
 
-/// A stored rule holding a word this server does not know, as a newer
-/// server on the same library may leave, fails the answer that holds the
+/// Gives the one stored rule a filter of a type there is none of.
+fn spoil_rule(rig: &Rig) {
+    let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+    let spoil = r#"UPDATE sync_rule SET query_json = json_set(
+        query_json, '$.query.filter', json('{"version":1,"where":{"type":"by_mood"}}'))"#;
+    assert_eq!(db.execute(spoil, []).unwrap(), 1);
+}
+
+/// A stored rule whose filter does not read fails the answer that holds the
 /// rule, and the list of devices leaves that device out rather than fail.
 #[tokio::test]
-async fn device_whose_stored_rule_holds_unknown_word_is_left_out_of_list() {
+async fn device_with_unreadable_rule_is_left_out_of_list() {
     bounded(async {
         let rig = Rig::new().await;
         let (spoiled, _) = rig.folder("car").await;
@@ -769,11 +776,7 @@ async fn device_whose_stored_rule_holds_unknown_word_is_left_out_of_list() {
         rig.ready(spoiled).await;
         rig.ready(kept).await;
         rig.want_everything(spoiled).await;
-        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
-        let spoil =
-            r#"UPDATE sync_rule SET query_json = replace(query_json, '"album"', '"tempo"')"#;
-        assert_eq!(db.execute(spoil, []).unwrap(), 1);
-        drop(db);
+        spoil_rule(&rig);
         let listed: Vec<Id> = rig
             .list()
             .await
@@ -791,6 +794,21 @@ async fn device_whose_stored_rule_holds_unknown_word_is_left_out_of_list() {
     .await;
 }
 
+#[tokio::test]
+async fn unknown_probe_mode_is_shown_as_stored() {
+    bounded(async {
+        let rig = Rig::new().await;
+        let (device, _) = rig.folder("car").await;
+        rig.ready(device).await;
+        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
+        let spoil = "UPDATE device SET probe_json = json_set(probe_json, '$.mode', 'warp')";
+        assert_eq!(db.execute(spoil, []).unwrap(), 1);
+        let mode = rig.get(device).await.device.connection.mode;
+        assert_eq!(mode, Some(DeviceMode::parse("warp")));
+    })
+    .await;
+}
+
 /// A device whose stored rule this server cannot read holds up no other:
 /// another still goes and comes back, and the folder it is at is still
 /// protected from being taken again as a device's or a source's, while a
@@ -804,11 +822,7 @@ async fn unreadable_rule_holds_up_no_other_device() {
         rig.ready(spoiled).await;
         rig.ready(kept).await;
         rig.want_everything(spoiled).await;
-        let db = rusqlite::Connection::open(rig.scratch.data_dir().join("library.db")).unwrap();
-        let spoil =
-            r#"UPDATE sync_rule SET query_json = replace(query_json, '"album"', '"tempo"')"#;
-        assert_eq!(db.execute(spoil, []).unwrap(), 1);
-        drop(db);
+        spoil_rule(&rig);
         let moved = rig.scratch.0.join("bike moved");
         std::fs::rename(&kept_at, &moved).unwrap();
         rig.machine.say();
@@ -2720,9 +2734,7 @@ async fn moved_folder_with_unreadable_rule_is_not_bound_again() {
         let data = rig.scratch.data_dir();
         let db = rusqlite::Connection::open(data.join("library.db")).unwrap();
         let server = rusqlite::Connection::open(data.join("server.db")).unwrap();
-        let spoil =
-            r#"UPDATE sync_rule SET query_json = replace(query_json, '"album"', '"tempo"')"#;
-        assert_eq!(db.execute(spoil, []).unwrap(), 1);
+        spoil_rule(&rig);
         let bound = || -> String {
             let sql = "SELECT abs_path FROM root WHERE kind = 'sync'";
             server.query_row(sql, [], |row| row.get(0)).unwrap()
