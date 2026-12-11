@@ -22,5 +22,8 @@ allow = [
     "CC0-1.0",
     # A permissive licence for data: the root certificates.
     "CDLA-Permissive-2.0",
+    # A permissive licence that asks nothing of binaries: the file watcher's
+    # hash, `xxhash-rust`.
+    "BSL-1.0",
 ]
 confidence-threshold = 0.8

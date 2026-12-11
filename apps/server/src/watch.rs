@@ -110,6 +110,10 @@ pub(crate) enum Signal {
     /// The system lost track of changes at or above these paths, or
     /// anywhere if it names none.
     Lost(Vec<PathBuf>, String),
+    /// The system could not watch these paths, and says why. One inside a
+    /// folder, such as a link that loops or a folder that cannot be read,
+    /// leaves the rest of it watched, and would fail again if watched afresh.
+    Unwatched(Vec<PathBuf>, String),
     /// Look again: the folders, the role or the setting may have changed,
     /// a scan or an import may have ended, or the server is stopping.
     Wake,
@@ -220,32 +224,44 @@ struct Native(notify::RecommendedWatcher);
 
 impl Native {
     fn start(signals: Signals) -> Result<Self, String> {
-        use notify::event::{AccessKind, AccessMode, EventKind};
-        let handler = move |event: notify::Result<notify::Event>| {
-            let signal = match event {
-                Ok(event) if event.need_rescan() => {
-                    Signal::Lost(event.paths, "events were dropped".to_owned())
-                }
-                // Reads are not changes: the scan and the player open files
-                // all the time.
-                Ok(event)
-                    if matches!(event.kind, EventKind::Access(kind)
-                        if kind != AccessKind::Close(AccessMode::Write)) =>
-                {
-                    return;
-                }
-                Ok(event) => Signal::Changed(event.paths),
-                Err(error) => {
-                    let why = error.to_string();
-                    Signal::Lost(error.paths, why)
-                }
-            };
-            signals.send(signal);
+        let handler = move |event| {
+            if let Some(signal) = heard(event) {
+                signals.send(signal);
+            }
         };
         notify::recommended_watcher(handler)
             .map(Self)
             .map_err(|error| error.to_string())
     }
+}
+
+/// What the system's watcher said, as a signal, or `None` for a read.
+fn heard(event: notify::Result<notify::Event>) -> Option<Signal> {
+    use notify::event::{AccessKind, AccessMode, EventKind};
+    Some(match event {
+        Ok(event) if event.need_rescan() => {
+            Signal::Lost(event.paths, "events were dropped".to_owned())
+        }
+        // Reads are not changes: the scan and the player open files all the
+        // time.
+        Ok(event)
+            if matches!(event.kind, EventKind::Access(kind)
+                if kind != AccessKind::Close(AccessMode::Write)) =>
+        {
+            return None;
+        }
+        Ok(event) => Signal::Changed(event.paths),
+        // Out of watches for a folder made inside a root, and for whatever
+        // else is made there: the root is watched afresh, which says so.
+        Err(error) if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) => {
+            let why = error.to_string();
+            Signal::Lost(error.paths, why)
+        }
+        Err(error) => {
+            let why = error.to_string();
+            Signal::Unwatched(error.paths, why)
+        }
+    })
 }
 
 impl Backend for Native {
@@ -668,10 +684,15 @@ impl Watch {
         match signal {
             Signal::Changed(paths) => {
                 let mut look = false;
+                let skipped = |path: &PathBuf| self.skip.iter().any(|skip| path.starts_with(skip));
+                // Skipped by either name, a change is left out.
+                let paths: Vec<PathBuf> = paths
+                    .into_iter()
+                    .map(|path| self.spellings(path))
+                    .filter(|names| !names.iter().any(skipped))
+                    .flatten()
+                    .collect();
                 for path in paths {
-                    if self.skip.iter().any(|skip| path.starts_with(skip)) {
-                        continue;
-                    }
                     // A picture folder may be inside a music root: both.
                     for watched in self.folders.values_mut() {
                         if watched.below(&path) {
@@ -694,32 +715,72 @@ impl Watch {
                 look
             }
             Signal::Lost(paths, why) => {
+                let paths: Vec<PathBuf> =
+                    paths.into_iter().flat_map(|p| self.spellings(p)).collect();
+                self.lost(&paths, &why, now)
+            }
+            Signal::Unwatched(paths, why) => {
+                let paths: Vec<PathBuf> =
+                    paths.into_iter().flat_map(|p| self.spellings(p)).collect();
+                // Only inside a folder, and no folder's root or above one, by either name.
+                let part = |path: &PathBuf| {
+                    let folders = || self.folders.values();
+                    folders().any(|watched| watched.is_ancestor_of(path))
+                        && !folders().any(|watched| watched.is_root(path) || watched.below(path))
+                };
+                if paths.is_empty() || !paths.iter().all(part) {
+                    return self.lost(&paths, &why, now);
+                }
                 warn!(
                     paths = ?paths,
                     error = %why,
-                    "the system lost track of changes: the folder is rescanned"
+                    "part of a folder cannot be watched: changes there wait for a rescan"
                 );
-                // A path at or under a folder, or above it.
-                let lost = |watched: &Watched| {
-                    paths.is_empty()
-                        || paths.iter().any(|path| {
-                            path.starts_with(&watched.folder.path)
-                                || path.starts_with(&watched.real)
-                                || watched.below(path)
-                        })
-                };
-                // One offline is looked for anyway, and marked when it is back.
-                let folders = self.folders.values_mut();
-                for watched in
-                    folders.filter(|watched| watched.state != WatchState::Offline && lost(watched))
-                {
-                    watched.rearm = true;
-                    watched.mark(now, AutoTrigger::Lost);
-                }
-                true
+                false
             }
             Signal::Wake => true,
         }
+    }
+
+    /// Takes in that the system lost track of changes at or above `paths`, both names of each
+    /// already, or anywhere if they are none: the folders are watched afresh and rescanned.
+    fn lost(&mut self, paths: &[PathBuf], why: &str, now: Now) -> bool {
+        warn!(
+            paths = ?paths,
+            error = %why,
+            "the system lost track of changes: the folder is rescanned"
+        );
+        // A path at or under a folder, or above it.
+        let lost = |watched: &Watched| {
+            paths.is_empty()
+                || paths.iter().any(|path| {
+                    path.starts_with(&watched.folder.path)
+                        || path.starts_with(&watched.real)
+                        || watched.below(path)
+                })
+        };
+        // One offline is looked for anyway, and marked when it is back.
+        let folders = self.folders.values_mut();
+        for watched in
+            folders.filter(|watched| watched.state != WatchState::Offline && lost(watched))
+        {
+            watched.rearm = true;
+            watched.mark(now, AutoTrigger::Lost);
+        }
+        true
+    }
+
+    /// `path`, and where it leads when the most specific folder it is inside was given through
+    /// a link: `notify` names a path under that folder, as the folder was given.
+    fn spellings(&self, path: PathBuf) -> Vec<PathBuf> {
+        let resolved = self
+            .folders
+            .values()
+            .filter_map(|watched| Some((watched, path.strip_prefix(&watched.folder.path).ok()?)))
+            .max_by_key(|(watched, _)| watched.folder.path.components().count())
+            .filter(|(watched, _)| watched.real != watched.folder.path)
+            .map(|(watched, rest)| watched.real.join(rest));
+        std::iter::once(path).chain(resolved).collect()
     }
 
     /// Takes in that the import `id` of the picture folder `key` ended, or

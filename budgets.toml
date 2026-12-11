@@ -40,8 +40,10 @@ max_poison_into_inner = 117
 # two new names (`windows-reference` and `windows-time`) and ten additional
 # versions alongside the 0.62 dependency tree. Lower it again
 # when those converge or `mtp-rs` gates its WPD backend behind a feature.
-max_workspace_deps = 376
-max_headless_hub_deps = 273
+# 2026-12-10: +1 for `xxhash-rust`, which `notify` 9.0.0 adds (#761).
+max_workspace_deps = 377
+# 2026-12-10: +1 for `xxhash-rust`, which `notify` 9.0.0 adds (#761).
+max_headless_hub_deps = 274
 max_desktop_deps = 556
 
 [schema]

@@ -15,7 +15,9 @@ use ritornel_contract::{
 use ritornel_engine::{JobState, OsEntropy, ScanSettings, ServerStore, scan_summary};
 use serde_json::{Value, json};
 
-use super::{Backend, Folder, Now, SIGNALS, Signal, Signals, Watch, WatchRun, receive, tick};
+use super::{
+    Backend, Folder, Now, SIGNALS, Signal, Signals, Watch, WatchRun, heard, receive, tick,
+};
 use crate::data_dir::DataDir;
 use crate::dispatch::{Core, Stores};
 use crate::session::{Session, SessionGrant};
@@ -35,6 +37,8 @@ const MOSS_ARCADE: &str = "12121212-3434-4565-8787-909090909090";
 struct Fake {
     watched: Vec<PathBuf>,
     refuse: bool,
+    /// Why it refuses, when not the default.
+    refused_with: Option<String>,
     /// Every watch asked for, kept or not.
     asked: usize,
 }
@@ -47,7 +51,11 @@ impl Backend for Shared {
         let mut fake = self.0.lock().unwrap();
         fake.asked += 1;
         if fake.refuse {
-            return Err("no events for this folder".to_owned());
+            let why = fake
+                .refused_with
+                .as_deref()
+                .unwrap_or("no events for this folder");
+            return Err(why.to_owned());
         }
         // The system keeps one watch for a path, as `notify` does.
         assert!(
@@ -923,6 +931,220 @@ fn a_change_in_a_folder_inside_another_is_a_change_to_both() {
         .map(|shown| shown.pending_since)
         .collect();
     assert_eq!(pending, [Some(T0 + 10 * SECOND), Some(T0 + 10 * SECOND)]);
+}
+
+// A change under a folder given through a link is named under the link alone, as `notify`
+// names it under the most specific folder watched over it.
+#[cfg(unix)]
+#[test]
+fn a_change_in_a_folder_given_through_a_link_inside_another_is_a_change_to_both() {
+    let mut rig = Rig::new();
+    let pictures = rig.music().join("Artist pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    let link = rig.scratch.path().join("pictures");
+    std::os::unix::fs::symlink(&pictures, &link).unwrap();
+    let folders = vec![
+        Folder {
+            name: "music".to_owned(),
+            path: rig.music(),
+            source: Some(rig.source),
+        },
+        Folder {
+            name: "pictures".to_owned(),
+            path: link.clone(),
+            source: None,
+        },
+    ];
+    rig.watch.refresh(folders, rig.now());
+    rig.at(T0 + 10 * SECOND);
+    rig.changed(&[link.join("someone/portrait.jpg")]);
+    let pending: Vec<Option<i64>> = rig
+        .watch
+        .shown()
+        .iter()
+        .map(|shown| shown.pending_since)
+        .collect();
+    assert_eq!(pending, [Some(T0 + 10 * SECOND), Some(T0 + 10 * SECOND)]);
+}
+
+/// A picture folder by `name` at `path`.
+#[cfg(unix)]
+fn pictures(name: &str, path: PathBuf) -> Folder {
+    Folder {
+        name: name.to_owned(),
+        path,
+        source: None,
+    }
+}
+
+/// The music root, and the picture folders given.
+#[cfg(unix)]
+fn with_root(rig: &Rig, pictures: Vec<Folder>) -> Vec<Folder> {
+    let root = Folder {
+        name: "music".to_owned(),
+        path: rig.music(),
+        source: Some(rig.source),
+    };
+    std::iter::once(root).chain(pictures).collect()
+}
+
+#[cfg(unix)]
+fn pending(rig: &Rig) -> Vec<Option<i64>> {
+    rig.watch
+        .shown()
+        .iter()
+        .map(|shown| shown.pending_since)
+        .collect()
+}
+
+// A link inside a folder given through another link: the change is matched
+// through the more specific one.
+#[cfg(unix)]
+#[test]
+fn a_change_under_overlapping_links_follows_the_more_specific() {
+    let mut rig = Rig::new();
+    let (photos, shared) = (
+        rig.scratch.path().join("photos"),
+        rig.music().join("Shared"),
+    );
+    std::fs::create_dir_all(&photos).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::os::unix::fs::symlink(&shared, photos.join("shared")).unwrap();
+    let link = rig.scratch.path().join("pictures");
+    std::os::unix::fs::symlink(&photos, &link).unwrap();
+    let folders = with_root(
+        &rig,
+        vec![
+            pictures("photos", link.clone()),
+            pictures("shared", link.join("shared")),
+        ],
+    );
+    rig.watch.refresh(folders, rig.now());
+    rig.at(T0 + 10 * SECOND);
+    rig.changed(&[link.join("shared/portrait.jpg")]);
+    // The root and the folder the change is in, whatever the outer link's.
+    let (at, pending) = (Some(T0 + 10 * SECOND), pending(&rig));
+    assert_eq!((pending[0], pending[2]), (at, at));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_change_skipped_by_either_name_is_not_a_change() {
+    // Skipped where the link leads, and only as named through the link.
+    for (as_linked, name) in [(false, "ritornel-data"), (true, "ritornel-cache")] {
+        let mut rig = Rig::new();
+        let link = rig.scratch.path().join("pictures");
+        std::os::unix::fs::symlink(rig.music(), &link).unwrap();
+        if as_linked {
+            // Not there, so skipped by this name alone.
+            rig.watch.skip(&link.join(name));
+        } else {
+            // There, so skipped by its resolved name too, as a data directory is.
+            std::fs::create_dir_all(rig.music().join(name)).unwrap();
+            rig.watch.skip(&rig.music().join(name));
+        }
+        rig.watch.refresh(
+            with_root(&rig, vec![pictures("pictures", link.clone())]),
+            rig.now(),
+        );
+        rig.at(T0 + 10 * SECOND);
+        rig.changed(&[link.join(name).join("server.db-wal")]);
+        assert_eq!(pending(&rig), [None, None], "{name}");
+    }
+}
+
+// A path named through a link that is a watched folder, or above one, where
+// the link leads: that folder's watch is lost, not a part of the link's.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_watched_named_through_a_link_is_lost_track_of() {
+    let kinds: [fn(Vec<PathBuf>, String) -> Signal; 2] = [Signal::Unwatched, Signal::Lost];
+    let cases = [
+        ("Tin Weather", "Tin Weather"),
+        ("Tin Weather/Covers", "Tin Weather"),
+    ];
+    for (kind, (child, unwatched)) in kinds.iter().flat_map(|kind| cases.map(|case| (kind, case))) {
+        let mut rig = Rig::new();
+        std::fs::create_dir_all(rig.music().join(child)).unwrap();
+        let link = rig.scratch.path().join("pictures");
+        std::os::unix::fs::symlink(rig.music(), &link).unwrap();
+        let folders = vec![
+            pictures("child", rig.music().join(child)),
+            pictures("pictures", link.clone()),
+        ];
+        rig.watch.refresh(with_root(&rig, folders), rig.now());
+        let now = rig.now();
+        let signal = kind(vec![link.join(unwatched)], "unreadable".to_owned());
+        assert!(rig.watch.signal(signal, now), "{child}");
+        // The child, first by name, is rescanned.
+        assert_eq!(pending(&rig)[0], Some(now.wall_ms), "{child}");
+    }
+}
+
+#[test]
+fn a_root_out_of_watches_for_a_folder_made_in_it_is_watched_afresh_and_says_why() {
+    let mut rig = Rig::new();
+    let asked = rig.fake.0.lock().unwrap().asked;
+    // As inotify says when it has no watch left for a folder made in a root.
+    let made = rig.music().join("Tin Weather/Bonus");
+    let full = notify::Error::new(notify::ErrorKind::MaxFilesWatch).add_path(made.clone());
+    let signal = heard(Err(full)).unwrap();
+    assert!(matches!(&signal, Signal::Lost(paths, _) if *paths == [made.clone()]));
+    let looped = notify::Error::generic("symbolic link loop").add_path(made);
+    assert!(matches!(heard(Err(looped)), Some(Signal::Unwatched(..))));
+
+    rig.at(T0 + 10 * SECOND);
+    let now = rig.now();
+    assert!(rig.watch.signal(signal, now));
+    // Watched afresh, it is refused for the same reason, as `Native::watch` says it, and is
+    // polled with that reason.
+    let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch).add_path(rig.music());
+    let limit = limit.to_string();
+    assert!(limit.contains("watch limit"), "{limit}");
+    {
+        let mut fake = rig.fake.0.lock().unwrap();
+        (fake.refuse, fake.refused_with) = (true, Some(limit.clone()));
+    }
+    rig.look();
+    assert_eq!(rig.fake.0.lock().unwrap().asked, asked + 1);
+    let shown = &rig.watch.shown()[0];
+    assert_eq!(shown.state, WatchState::Polling);
+    assert_eq!(shown.detail.as_deref(), Some(limit.as_str()));
+    assert_eq!(shown.pending_since, Some(now.wall_ms), "and rescanned");
+}
+
+#[test]
+fn a_part_of_a_root_that_cannot_be_watched_is_not_watched_afresh_again_and_again() {
+    let mut rig = Rig::new();
+    let asked = rig.fake.0.lock().unwrap().asked;
+    // As inotify says of a link inside the root that loops back above it,
+    // each time the root is watched.
+    let part = rig.music().join("Tin Weather/loop");
+    for second in 1..4 {
+        rig.at(T0 + second * SECOND);
+        let now = rig.now();
+        let unwatched = Signal::Unwatched(vec![part.clone()], "symbolic link loop".to_owned());
+        assert!(!rig.watch.signal(unwatched, now));
+        rig.look();
+    }
+    assert_eq!(
+        rig.fake.0.lock().unwrap().asked,
+        asked,
+        "never watched afresh"
+    );
+    assert_eq!(rig.watch.shown()[0].pending_since, None);
+    assert_eq!(rig.jobs().len(), 1);
+
+    // The root itself, or no path, is lost track of: watched afresh and
+    // rescanned.
+    for paths in [vec![rig.music()], Vec::new()] {
+        let now = rig.now();
+        let unwatched = Signal::Unwatched(paths, "the watch failed".to_owned());
+        assert!(rig.watch.signal(unwatched, now));
+        assert_eq!(rig.watch.shown()[0].pending_since, Some(now.wall_ms));
+        rig.look();
+    }
+    assert_eq!(rig.fake.0.lock().unwrap().asked, asked + 2);
 }
 
 #[test]
