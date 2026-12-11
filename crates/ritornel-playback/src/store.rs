@@ -17,10 +17,8 @@ use crate::outbox::MAX_BACKOFF_MS;
 use crate::queue::{QueueWrite, Repeat};
 use crate::{Error, Id, ServerStore};
 
-/// Sentinel `next_attempt_at_ms` marking an outbox row as quarantined after a
-/// permanent rejection from the hub. Quarantined rows are skipped by automatic
-/// delivery passes until retried or discarded, while remaining visible in
-/// record health and outbox inspection.
+/// A quarantined row's `next_attempt_at_ms`. It stays visible in outbox
+/// inspection while delivery skips it. Operators can retry or discard it.
 pub const QUARANTINED_AT_MS: i64 = i64::MAX;
 
 /// Delivery state of a listen waiting in `server.db`'s outbox.
@@ -30,7 +28,7 @@ pub enum OutboxStatus {
     Pending,
     /// Backed off after a transient failure and will be retried automatically.
     Retrying,
-    /// Permanently rejected by the hub and paused until exported, retried, or discarded.
+    /// Parked after a hub rejection or an unreadable staged record.
     Quarantined,
 }
 
@@ -1009,15 +1007,17 @@ pub(crate) fn close_crashed_listens_of(server: &ServerStore, player: Id) -> Resu
 }
 
 /// The closed listens still staged here that a resume would continue.
-pub(crate) fn staged_resumes(server: &ServerStore) -> Result<Vec<Staged>, Error> {
+pub(crate) fn staged_resumes(server: &ServerStore) -> Result<Vec<Id>, Error> {
     server.read(|connection| {
-        let mut statement = connection.prepare(&format!(
-            "SELECT {STAGED_COLUMNS} FROM observation_outbox
+        let mut statement = connection.prepare(
+            "SELECT observation_uuid FROM observation_outbox
              WHERE ended_at_ms IS NOT NULL
                AND observation_uuid IN (SELECT resume_observation_uuid FROM playback_session)
-             ORDER BY id"
-        ))?;
-        Ok(statement.query_map([], staged)?.collect::<Result<_, _>>()?)
+             ORDER BY id",
+        )?;
+        Ok(statement
+            .query_map([], |row| id(row, 0))?
+            .collect::<Result<_, _>>()?)
     })
 }
 
