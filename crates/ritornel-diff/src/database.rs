@@ -111,14 +111,14 @@ impl Database {
         Ok(db)
     }
 
-    pub(crate) fn verify(
+    pub(crate) fn verify_schema(
         self,
         db: &Connection,
         reference: &Connection,
         label: &str,
         report: &mut Report,
         tables: &crate::Tables,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<SchemaObject>> {
         let objects = |db: &Connection| -> rusqlite::Result<BTreeSet<SchemaObject>> {
             db.prepare(
                 "SELECT type,name,tbl_name,sql FROM sqlite_schema
@@ -167,6 +167,18 @@ impl Database {
             format!("{} manifest coverage", self.name()),
             names.iter().eq(tables.keys()),
         );
+        Ok(actual)
+    }
+
+    pub(crate) fn verify(
+        self,
+        db: &Connection,
+        reference: &Connection,
+        label: &str,
+        report: &mut Report,
+        tables: &crate::Tables,
+    ) -> Result<()> {
+        let actual = self.verify_schema(db, reference, label, report, tables)?;
         let prefix = format!("{label} {}", self.name());
         if matches!(self, Self::Library) {
             let has_track = actual.iter().any(|o| o.0 == "table" && o.1 == "track");

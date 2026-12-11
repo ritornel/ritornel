@@ -21,6 +21,13 @@ enum Format {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Verify the first startup of a whole-database, on-demand backup.
+    OnDemand {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        restored: PathBuf,
+    },
     Restore {
         #[arg(long)]
         source: PathBuf,
@@ -37,6 +44,7 @@ enum Command {
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let report = match cli.command {
+        Command::OnDemand { source, restored } => Ok(ritornel_diff::on_demand(&source, &restored)),
         Command::Restore {
             source,
             backup,
