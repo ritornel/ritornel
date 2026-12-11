@@ -37,6 +37,8 @@ const MOSS_ARCADE: &str = "12121212-3434-4565-8787-909090909090";
 struct Fake {
     watched: Vec<PathBuf>,
     refuse: bool,
+    /// Why it refuses, when not the default.
+    refused_with: Option<String>,
     /// Every watch asked for, kept or not.
     asked: usize,
 }
@@ -49,7 +51,11 @@ impl Backend for Shared {
         let mut fake = self.0.lock().unwrap();
         fake.asked += 1;
         if fake.refuse {
-            return Err("no events for this folder".to_owned());
+            let why = fake
+                .refused_with
+                .as_deref()
+                .unwrap_or("no events for this folder");
+            return Err(why.to_owned());
         }
         // The system keeps one watch for a path, as `notify` does.
         assert!(
@@ -1090,12 +1096,20 @@ fn a_root_out_of_watches_for_a_folder_made_in_it_is_watched_afresh_and_says_why(
     rig.at(T0 + 10 * SECOND);
     let now = rig.now();
     assert!(rig.watch.signal(signal, now));
-    // Watched afresh, it is refused for the same reason, and is polled.
-    rig.fake.0.lock().unwrap().refuse = true;
+    // Watched afresh, it is refused for the same reason, as `Native::watch` says it, and is
+    // polled with that reason.
+    let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch).add_path(rig.music());
+    let limit = limit.to_string();
+    assert!(limit.contains("watch limit"), "{limit}");
+    {
+        let mut fake = rig.fake.0.lock().unwrap();
+        (fake.refuse, fake.refused_with) = (true, Some(limit.clone()));
+    }
     rig.look();
     assert_eq!(rig.fake.0.lock().unwrap().asked, asked + 1);
     let shown = &rig.watch.shown()[0];
     assert_eq!(shown.state, WatchState::Polling);
+    assert_eq!(shown.detail.as_deref(), Some(limit.as_str()));
     assert_eq!(shown.pending_since, Some(now.wall_ms), "and rescanned");
 }
 
