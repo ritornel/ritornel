@@ -15,7 +15,9 @@ use ritornel_contract::{
 use ritornel_engine::{JobState, OsEntropy, ScanSettings, ServerStore, scan_summary};
 use serde_json::{Value, json};
 
-use super::{Backend, Folder, Now, SIGNALS, Signal, Signals, Watch, WatchRun, receive, tick};
+use super::{
+    Backend, Folder, Now, SIGNALS, Signal, Signals, Watch, WatchRun, heard, receive, tick,
+};
 use crate::data_dir::DataDir;
 use crate::dispatch::{Core, Stores};
 use crate::session::{Session, SessionGrant};
@@ -1071,6 +1073,30 @@ fn a_folder_that_cannot_be_watched_named_through_a_link_is_lost_track_of() {
         // The child, first by name, is rescanned.
         assert_eq!(pending(&rig)[0], Some(now.wall_ms), "{child}");
     }
+}
+
+#[test]
+fn a_root_out_of_watches_for_a_folder_made_in_it_is_watched_afresh_and_says_why() {
+    let mut rig = Rig::new();
+    let asked = rig.fake.0.lock().unwrap().asked;
+    // As inotify says when it has no watch left for a folder made in a root.
+    let made = rig.music().join("Tin Weather/Bonus");
+    let full = notify::Error::new(notify::ErrorKind::MaxFilesWatch).add_path(made.clone());
+    let signal = heard(Err(full)).unwrap();
+    assert!(matches!(&signal, Signal::Lost(paths, _) if *paths == [made.clone()]));
+    let looped = notify::Error::generic("symbolic link loop").add_path(made);
+    assert!(matches!(heard(Err(looped)), Some(Signal::Unwatched(..))));
+
+    rig.at(T0 + 10 * SECOND);
+    let now = rig.now();
+    assert!(rig.watch.signal(signal, now));
+    // Watched afresh, it is refused for the same reason, and is polled.
+    rig.fake.0.lock().unwrap().refuse = true;
+    rig.look();
+    assert_eq!(rig.fake.0.lock().unwrap().asked, asked + 1);
+    let shown = &rig.watch.shown()[0];
+    assert_eq!(shown.state, WatchState::Polling);
+    assert_eq!(shown.pending_since, Some(now.wall_ms), "and rescanned");
 }
 
 #[test]

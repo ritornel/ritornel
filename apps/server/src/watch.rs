@@ -224,32 +224,44 @@ struct Native(notify::RecommendedWatcher);
 
 impl Native {
     fn start(signals: Signals) -> Result<Self, String> {
-        use notify::event::{AccessKind, AccessMode, EventKind};
-        let handler = move |event: notify::Result<notify::Event>| {
-            let signal = match event {
-                Ok(event) if event.need_rescan() => {
-                    Signal::Lost(event.paths, "events were dropped".to_owned())
-                }
-                // Reads are not changes: the scan and the player open files
-                // all the time.
-                Ok(event)
-                    if matches!(event.kind, EventKind::Access(kind)
-                        if kind != AccessKind::Close(AccessMode::Write)) =>
-                {
-                    return;
-                }
-                Ok(event) => Signal::Changed(event.paths),
-                Err(error) => {
-                    let why = error.to_string();
-                    Signal::Unwatched(error.paths, why)
-                }
-            };
-            signals.send(signal);
+        let handler = move |event| {
+            if let Some(signal) = heard(event) {
+                signals.send(signal);
+            }
         };
         notify::recommended_watcher(handler)
             .map(Self)
             .map_err(|error| error.to_string())
     }
+}
+
+/// What the system's watcher said, as a signal, or `None` for a read.
+fn heard(event: notify::Result<notify::Event>) -> Option<Signal> {
+    use notify::event::{AccessKind, AccessMode, EventKind};
+    Some(match event {
+        Ok(event) if event.need_rescan() => {
+            Signal::Lost(event.paths, "events were dropped".to_owned())
+        }
+        // Reads are not changes: the scan and the player open files all the
+        // time.
+        Ok(event)
+            if matches!(event.kind, EventKind::Access(kind)
+                if kind != AccessKind::Close(AccessMode::Write)) =>
+        {
+            return None;
+        }
+        Ok(event) => Signal::Changed(event.paths),
+        // Out of watches for a folder made inside a root, and for whatever
+        // else is made there: the root is watched afresh, which says so.
+        Err(error) if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) => {
+            let why = error.to_string();
+            Signal::Lost(error.paths, why)
+        }
+        Err(error) => {
+            let why = error.to_string();
+            Signal::Unwatched(error.paths, why)
+        }
+    })
 }
 
 impl Backend for Native {
