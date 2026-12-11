@@ -1,4 +1,3 @@
-use ritornel_catalog::dry_run::DryRunParams;
 use ritornel_contract::ProposalId;
 use ritornel_domain::library::Kind;
 use ritornel_store::{InvalidationSet, WriteScope};
@@ -63,9 +62,8 @@ fn metadata_edit_projects_via_resident_resolver_and_matches_fresh_resolve() {
         rig.one("SELECT display_title FROM release ORDER BY id ASC LIMIT 1"),
         "Edited Album A"
     );
-    let run = rig.library.dry_run(&DryRunParams::default()).unwrap();
     assert!(
-        !run.would_write,
+        rig.library.plan().unwrap().is_none(),
         "resident projection diverged from fresh full resolve"
     );
 }
@@ -615,7 +613,7 @@ fn invented_library_rebuilds_facts_from_payload_and_projects_edits() {
         .set_metadata_edit(req("edit.set"), Kind::Release, rel_id, "album", "Rebuilt")
         .unwrap();
     assert!(edit.projected);
-    assert!(!store.dry_run(&DryRunParams::default()).unwrap().would_write);
+    assert!(store.plan().unwrap().is_none());
     let before_rebuild = projected_catalog_dump(&store);
     store.rebuild_display(req("test.rebuild")).unwrap();
     assert_eq!(before_rebuild, projected_catalog_dump(&store));

@@ -980,8 +980,7 @@ fn dated(value: Option<String>) -> (Option<String>, Option<i64>) {
 ///
 /// It is pure, and it reads the current assignments and member memory only
 /// to preserve identity across changes. Run on a library it has just
-/// resolved, it reports no change: that is what `re-resolve --dry-run`
-/// checks.
+/// resolved, it reports no change.
 pub fn resolve(library: &Library, policy: &Policy) -> Resolution {
     let implied = crate::discs::apply(library, policy);
     let library = implied.as_ref().unwrap_or(library);

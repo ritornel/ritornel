@@ -1,6 +1,5 @@
-//! Disc numbers that a release's files imply and do not claim. Two switches
-//! of the policy, both off in policy 1, which the dry run turns on to ask
-//! what they would change:
+//! Disc numbers that a release's files imply and do not claim. Policy 1 disables
+//! both rules.
 //!
 //! - [`Policy::disc_from_album_title`]: a trailing "Disc 2" or "CD 2" in an
 //!   album title is the disc number, and is left out of the title, so that

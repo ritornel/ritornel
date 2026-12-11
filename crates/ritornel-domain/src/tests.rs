@@ -2911,7 +2911,7 @@ fn under_policy_2_a_match_on_tags_alone_never_binds_across_albums() {
     assert_eq!((decided.method, decided.needs_review), (Method::New, true));
     assert!(decided.evidence.withheld.is_some());
 
-    // And the dry run can ask what binding across albums would do.
+    // Allowing tags to bind across albums restores the match.
     let across = Policy {
         tags_bind_across_albums: true,
         ..Policy::v2()
@@ -3733,9 +3733,7 @@ proptest! {
         world.assert_settled();
     }
 
-    /// Under any of the switches and thresholds the dry run can ask about,
-    /// a library settled by that policy asks for nothing when it is
-    /// resolved again.
+    /// Resolving a settled library with the same policy preserves its assignments.
     #[test]
     fn resolving_twice_under_any_variant_gives_the_same_result(
         files in files(),

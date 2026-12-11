@@ -1,8 +1,4 @@
-//! The dry run and the review listing against a library that a scan of the
-//! audio fixtures made: the checks for "Recording resolution" in
-//! docs/internals/identity.md that the calls built so far allow. A merge, a
-//! split, a confirmation and a never-link are calls a later slice adds;
-//! until then the domain's tests show them pinned and blocked.
+//! Recording resolution and the review listing for a scanned library.
 //!
 //! `02 Paper Kites.flac` (`a.flac`) and `copy.mp3` (`a.mp3`) are tagged as
 //! one invented song, with audio of their own, so the copy binds to the
@@ -14,9 +10,10 @@
 //! shorter than the AAC's (`a.m4a`), which policy 1 binds it to and policy
 //! 2 does not.
 
-use ritornel_catalog::dry_run::{DryRunParams, ItemOutcome, PolicyOverrides};
 use ritornel_contract::ReviewCause;
-use ritornel_domain::Policy;
+use ritornel_domain::key::SourceItemKey;
+use ritornel_domain::library::{ItemOut, Method, Ref, Resolution};
+use ritornel_domain::{Policy, resolve};
 use ritornel_store::{InvalidationSet, WriteScope};
 
 use crate::scan_tests::Rig;
@@ -26,11 +23,23 @@ const FLAC: &str = "Moss Arcade/Tin Weather/02 Paper Kites.flac";
 const COPY: &str = "Moss Arcade/Tin Weather/copy.mp3";
 const AAC: &str = "Moss Arcade/Tin Weather/copy.m4a";
 
-fn detail() -> DryRunParams {
-    DryRunParams {
-        detail: true,
-        ..DryRunParams::default()
-    }
+fn item_key(rig: &Rig, path: &str) -> SourceItemKey {
+    rig.library
+        .read(|conn| {
+            Ok(SourceItemKey::from_raw(conn.query_row(
+                "SELECT id FROM source_item WHERE provider_key = ?1",
+                [path],
+                ritornel_store::sql_row::scalar,
+            )?))
+        })
+        .unwrap()
+}
+
+fn only_change(resolution: &Resolution) -> &ItemOut {
+    let mut changed = resolution.items.iter().filter(|out| out.changed);
+    let change = changed.next().expect("one item should change");
+    assert_eq!(changed.next(), None);
+    change
 }
 
 fn scanned() -> Rig {
@@ -50,25 +59,30 @@ fn scanned() -> Rig {
 }
 
 #[test]
-fn straight_after_a_scan_the_dry_run_reports_no_change_and_writes_nothing() {
+fn resolving_scanned_files_preserves_the_catalog() {
     let rig = scanned();
     let (before, revision) = (rig.dump(), rig.revision());
-    let run = rig.library.dry_run(&detail()).unwrap();
-    assert!(run.policy.exact);
-    assert_eq!(run.policy.resolver_version, 3);
-    assert!(!run.would_write);
-    assert!(!run.claims_stale);
-    assert_eq!(run.items, 3);
-    // The file that cannot be read is held as it is, and counts as
-    // unchanged.
-    assert_eq!(
-        (run.unchanged, run.would_change, run.pinned, run.blocked),
-        (3, 0, 0, 0)
+    assert!(!rig.library.needs_resolving().unwrap());
+    assert!(rig.library.plan().unwrap().is_none());
+    let (library, _) = rig.library.load().unwrap();
+    let resolution = resolve(&library, &Policy::current());
+    assert_eq!(resolution.items.len(), 3);
+    assert!(
+        resolution
+            .items
+            .iter()
+            .all(|out| !out.changed && !out.pinned && !out.blocked)
     );
-    assert_eq!((run.merges, run.splits), (0, 0));
-    assert_eq!((run.reviews_now, run.reviews_after), (0, 0));
-    assert_eq!((run.releases_now, run.releases_after), (1, 1));
-    assert!(run.changes.is_empty());
+    assert_eq!(resolution.recordings.len(), 1);
+    assert_eq!(resolution.releases.len(), 1);
+    let unreadable = item_key(&rig, "Elsewhere/broken.m4a");
+    let held = resolution
+        .items
+        .iter()
+        .find(|out| out.item == unreadable)
+        .unwrap();
+    assert!(held.recording.is_none());
+    assert!(held.decision.is_none());
     assert_eq!(rig.library.review().unwrap().reviews, []);
     // Every row of every table is as it was, and no revision was taken.
     assert_eq!(rig.dump(), before);
@@ -76,12 +90,18 @@ fn straight_after_a_scan_the_dry_run_reports_no_change_and_writes_nothing() {
 }
 
 #[test]
-fn after_a_retag_the_dry_run_lists_exactly_the_file_that_was_retagged() {
+fn retag_splits_only_the_copy() {
     let mut rig = scanned();
-    let copy_recording = rig.one(&format!(
-        "SELECT r.public_uuid FROM source_item si JOIN recording r ON r.id = si.current_recording_id
-         WHERE si.provider_key = '{COPY}'"
-    ));
+    let (library, _) = rig.library.load().unwrap();
+    let copy = item_key(&rig, COPY);
+    let original = library
+        .items
+        .iter()
+        .find(|item| item.id == copy)
+        .unwrap()
+        .current
+        .unwrap();
+    assert_eq!(original.method, Method::TagsDuration);
     // The copy is retagged as another song, and a scan records its new
     // tags and is cut off before it resolves the library.
     rig.put(COPY, "a.retagged.mp3");
@@ -95,90 +115,61 @@ fn after_a_retag_the_dry_run_lists_exactly_the_file_that_was_retagged() {
     );
     assert!(matches!(cut, Err(Error::FailPoint)), "{cut:?}");
 
-    let run = rig.library.dry_run(&detail()).unwrap();
-    assert!(run.would_write);
+    let (library, _) = rig.library.load().unwrap();
+    let retagged = library.items.iter().find(|item| item.id == copy).unwrap();
     assert_eq!(
-        (
-            run.would_change,
-            run.recordings_changed,
-            run.splits,
-            run.merges
-        ),
-        (1, 1, 1, 0)
+        retagged.facts.title.as_deref(),
+        Some("Another Name Entirely")
     );
-    let [change] = &run.changes[..] else {
-        panic!("{:#?}", run.changes)
-    };
-    assert_eq!(change.outcome, ItemOutcome::WouldChange);
-    assert_eq!(change.file.path, COPY);
-    assert_eq!(change.file.title.as_deref(), Some("Another Name Entirely"));
-    let (now, after) = (change.now.as_ref().unwrap(), change.after.as_ref().unwrap());
-    assert_eq!(now.method.as_deref(), Some("tags_duration"));
-    assert_eq!(
-        now.recording_id
-            .unwrap()
-            .as_bytes()
+    assert_eq!(retagged.current, Some(original));
+    let resolution = resolve(&library, &Policy::current());
+    assert!(rig.library.plan().unwrap().is_some());
+    let change = only_change(&resolution);
+    assert_eq!(change.item, copy);
+    assert!(matches!(change.recording, Some(Ref::New(_))));
+    let decision = change.decision.as_ref().unwrap();
+    assert_eq!(decision.method, Method::New);
+    assert!(!decision.needs_review);
+    assert!(
+        resolution
+            .recordings
             .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>(),
-        copy_recording
+            .any(|out| out.r == Ref::Row(original.recording))
     );
-    assert_eq!(after.method.as_deref(), Some("new"));
-    assert_eq!(after.recording_id, None);
-    assert!(!after.needs_review);
 
-    // The scan, carried on, resolves exactly that, and after it the dry
-    // run reports no change.
+    // The resumed scan applies the split.
     let summary = rig.resume(ScanSettings::default()).unwrap();
     assert_eq!((summary.assignments, summary.recordings), (1, 1));
-    let run = rig.library.dry_run(&detail()).unwrap();
-    assert_eq!((run.would_change, run.would_write), (0, false));
+    assert!(rig.library.plan().unwrap().is_none());
 }
 
 #[test]
-fn with_other_policy_values_the_dry_run_lists_exactly_what_they_would_change() {
+fn strict_duration_match_splits_the_aac_copy_for_review() {
     let mut rig = scanned();
     // The AAC copy reads 64 ms longer than the flac, which policy 1's free
     // band of two seconds lets bind.
     rig.put(AAC, "a.m4a");
     rig.scan();
     let before = rig.dump();
-    let run = rig.library.dry_run(&detail()).unwrap();
-    assert_eq!((run.would_change, run.would_write), (0, false));
+    assert!(rig.library.plan().unwrap().is_none());
     // With no free band, and nothing above a distance of 0 binding, it
     // would be a recording of its own and marked for review.
-    let strict = DryRunParams {
-        policy: PolicyOverrides {
-            bind_max: Some(0.0),
-            duration_grace_ms: Some(0),
-            ..PolicyOverrides::default()
-        },
-        detail: true,
+    let strict = Policy {
+        bind_max: 0.0,
+        duration_grace_ms: 0,
+        ..Policy::current()
     };
-    let run = rig.library.dry_run(&strict).unwrap();
-    assert!(!run.policy.exact);
-    assert_eq!(run.policy.duration_grace_ms, 0);
-    assert_eq!(
-        (
-            run.would_change,
-            run.splits,
-            run.reviews_added,
-            run.reviews_after
-        ),
-        (1, 1, 1, 1)
-    );
-    let [change] = &run.changes[..] else {
-        panic!("{:#?}", run.changes)
-    };
-    assert_eq!(change.file.path, AAC);
-    let after = change.after.as_ref().unwrap();
-    assert_eq!(
-        (after.method.as_deref(), after.needs_review),
-        (Some("new"), true)
-    );
-    let nearest = after.nearest.as_ref().unwrap();
-    assert_eq!(nearest.file.path, FLAC);
-    let penalties = nearest.penalties.unwrap();
+    let (library, _) = rig.library.load().unwrap();
+    let resolution = resolve(&library, &strict);
+    let change = only_change(&resolution);
+    assert_eq!(change.item, item_key(&rig, AAC));
+    assert!(matches!(change.recording, Some(Ref::New(_))));
+    let decision = change.decision.as_ref().unwrap();
+    assert_eq!(decision.method, Method::New);
+    assert!(decision.needs_review);
+    let nearest = &decision.evidence.candidates[0];
+    assert_eq!(nearest.item, item_key(&rig, FLAC));
+    let penalties = nearest.penalties.as_ref().unwrap();
     assert!(penalties.duration > 0.0);
     assert_eq!(
         (penalties.title, penalties.artist, penalties.album),
@@ -186,17 +177,13 @@ fn with_other_policy_values_the_dry_run_lists_exactly_what_they_would_change() {
     );
 
     // Switches that find nothing to do here change nothing.
-    let switched = DryRunParams {
-        policy: PolicyOverrides {
-            fold_accents: Some(true),
-            discs_from_folders: Some(true),
-            disc_from_album_title: Some(true),
-            ..PolicyOverrides::default()
-        },
-        detail: true,
+    let switched = Policy {
+        fold_accents: true,
+        discs_from_folders: true,
+        disc_from_album_title: true,
+        ..Policy::current()
     };
-    let run = rig.library.dry_run(&switched).unwrap();
-    assert_eq!((run.would_change, run.would_write), (0, false));
+    assert!(rig.library.plan_by(&switched).unwrap().is_none());
     assert_eq!(rig.dump(), before);
 }
 
@@ -223,8 +210,7 @@ fn an_artist_row_is_known_by_the_id_its_files_claim() {
     // The artist with no ID has a durable name key and no MBID key.
     assert_eq!(name_keys.len(), 1);
     // And a library resolved again keeps every row where it is.
-    let run = rig.library.dry_run(&detail()).unwrap();
-    assert_eq!((run.would_change, run.would_write), (0, false));
+    assert!(rig.library.plan().unwrap().is_none());
 }
 
 /// Commits the owner's confirmation of a file's binding, as the call a
@@ -294,11 +280,16 @@ fn a_plan_made_before_the_owner_confirms_a_binding_never_supersedes_it() {
     // owner's assignment in force.
     rig.library.resolve(request()).unwrap();
     assert_eq!(rig.one(&owners), "1");
-    let run = rig.library.dry_run(&detail()).unwrap();
-    assert_eq!(
-        (run.would_change, run.pinned, run.would_write),
-        (0, 1, false)
-    );
+    assert!(rig.library.plan().unwrap().is_none());
+    let (library, _) = rig.library.load().unwrap();
+    let resolution = resolve(&library, &Policy::current());
+    let pinned: Vec<_> = resolution
+        .items
+        .iter()
+        .filter(|out| out.pinned)
+        .map(|out| out.item)
+        .collect();
+    assert_eq!(pinned, [item_key(&rig, COPY)]);
 }
 
 #[test]
@@ -320,13 +311,14 @@ fn a_retag_recorded_by_a_scan_that_was_cancelled_is_resolved_by_the_next_scan() 
     rig.server
         .finish_job(job.id, JobState::Canceled, None)
         .unwrap();
-    assert_eq!(rig.library.dry_run(&detail()).unwrap().would_change, 1);
+    let (library, _) = rig.library.load().unwrap();
+    let resolution = resolve(&library, &Policy::current());
+    assert_eq!(only_change(&resolution).item, item_key(&rig, COPY));
 
     // The next scan finds every file unchanged, and resolves all the same.
     let summary = rig.scan();
     assert_eq!((summary.unchanged, summary.assignments), (3, 1));
-    let run = rig.library.dry_run(&detail()).unwrap();
-    assert_eq!((run.would_change, run.would_write), (0, false));
+    assert!(rig.library.plan().unwrap().is_none());
     assert_eq!(
         rig.one(&format!(
             "SELECT ta.display_title FROM source_item si
@@ -398,64 +390,47 @@ fn an_earlier_policy_is_updated_at_the_next_scan() {
         recording_of(&rig, COMPILATION),
         recording_of(&rig, ON_ALBUM)
     );
-    let named = |version| DryRunParams {
-        policy: PolicyOverrides {
-            version: Some(version),
-            ..PolicyOverrides::default()
-        },
-        detail: true,
-    };
-    let run = rig.library.dry_run(&named(1)).unwrap();
-    assert!(run.policy.exact);
-    assert_eq!((run.would_change, run.would_write), (0, false));
+    assert!(rig.library.plan_by(&Policy::v1()).unwrap().is_none());
 
-    // Asked about the current policy, the dry run lists the compilation's song, and
-    // nothing else: a recording of its own, marked for review, nearest the
-    // album's file and its recording.
+    // The current policy splits just the compilation file and flags it for review.
     let before = rig.dump();
-    let run = rig.library.dry_run(&detail()).unwrap();
-    assert!(run.policy.exact);
-    assert_eq!(run.policy.resolver_version, 3);
-    assert!(!run.policy.tags_bind_across_albums);
-    assert!(run.would_write);
+    assert!(rig.library.plan().unwrap().is_some());
+    let (library, _) = rig.library.load().unwrap();
+    let resolution = resolve(&library, &Policy::current());
+    let change = only_change(&resolution);
+    let compilation = item_key(&rig, COMPILATION);
+    let album_track = item_key(&rig, ON_ALBUM);
+    assert_eq!(change.item, compilation);
+    assert!(matches!(change.recording, Some(Ref::New(_))));
+    let decision = change.decision.as_ref().unwrap();
+    assert_eq!(decision.method, Method::New);
+    assert!(decision.needs_review);
+    let nearest = &decision.evidence.candidates[0];
+    assert_eq!(nearest.item, album_track);
+    assert_eq!(nearest.penalties.as_ref().unwrap().album, 1.0);
+    let album_recording = library
+        .items
+        .iter()
+        .find(|item| item.id == album_track)
+        .unwrap()
+        .current
+        .unwrap()
+        .recording;
     assert_eq!(
-        (
-            run.would_change,
-            run.recordings_changed,
-            run.splits,
-            run.reviews_added,
-            run.reviews_after
-        ),
-        (1, 1, 1, 1, 1)
+        decision.evidence.withheld.unwrap().recording,
+        Some(Ref::Row(album_recording))
     );
-    let [change] = &run.changes[..] else {
-        panic!("{:#?}", run.changes)
+
+    let across = Policy {
+        tags_bind_across_albums: true,
+        ..Policy::current()
     };
-    assert_eq!(change.file.path, COMPILATION);
-    let after = change.after.as_ref().unwrap();
-    assert_eq!(
-        (after.method.as_deref(), after.needs_review),
-        (Some("new"), true)
+    assert!(
+        resolve(&library, &across)
+            .items
+            .iter()
+            .all(|out| !out.changed)
     );
-    assert_eq!(after.recording_id, None);
-    let nearest = after.nearest.as_ref().unwrap();
-    assert_eq!(nearest.file.path, ON_ALBUM);
-    assert_eq!(nearest.penalties.unwrap().album, 1.0);
-    assert_eq!(
-        hex(nearest.recording_id.unwrap().into()),
-        recording_of(&rig, ON_ALBUM)
-    );
-    // Policy 2 asked whether tags may bind across albums changes nothing.
-    let across = DryRunParams {
-        policy: PolicyOverrides {
-            tags_bind_across_albums: Some(true),
-            ..PolicyOverrides::default()
-        },
-        detail: true,
-    };
-    let run = rig.library.dry_run(&across).unwrap();
-    assert!(!run.policy.exact);
-    assert_eq!(run.would_change, 0);
     assert_eq!(rig.dump(), before);
 
     // The next scan finds every file unchanged, and resolves the library by
@@ -503,15 +478,16 @@ fn an_earlier_policy_is_updated_at_the_next_scan() {
         recording_of(&rig, ON_ALBUM)
     );
 
-    // After it the dry run under the current policy reports no change, and the scan
-    // after it writes nothing. Policy 1 would bind the song again.
-    let run = rig.library.dry_run(&detail()).unwrap();
-    assert_eq!((run.would_change, run.would_write), (0, false));
+    // Another scan is settled. Policy 1 would rebind the compilation to the album recording.
+    assert!(rig.library.plan().unwrap().is_none());
     let revision = rig.revision();
     rig.scan();
     assert_eq!(rig.revision(), revision);
-    let run = rig.library.dry_run(&named(1)).unwrap();
-    assert_eq!((run.would_change, run.recordings_changed), (1, 1));
+    let (library, _) = rig.library.load().unwrap();
+    let previous = resolve(&library, &Policy::v1());
+    let rebind = only_change(&previous);
+    assert_eq!(rebind.item, compilation);
+    assert_eq!(rebind.recording, Some(Ref::Row(album_recording)));
 }
 
 #[test]
@@ -530,16 +506,16 @@ fn policy_2_binds_across_albums_at_an_equal_length_and_says_so() {
     );
     assert_eq!(rig.library.review().unwrap().reviews, []);
     // With no exception it would be a recording of its own, for review.
-    let strict = DryRunParams {
-        policy: PolicyOverrides {
-            across_albums_within_ms: Some(0),
-            ..PolicyOverrides::default()
-        },
-        detail: true,
+    let strict = Policy {
+        across_albums_within_ms: 0,
+        ..Policy::current()
     };
-    let run = rig.library.dry_run(&strict).unwrap();
-    assert_eq!(run.policy.across_albums_within_ms, 0);
-    assert_eq!((run.would_change, run.reviews_added), (1, 1));
+    let (library, _) = rig.library.load().unwrap();
+    let resolution = resolve(&library, &strict);
+    let change = only_change(&resolution);
+    assert_eq!(change.item, item_key(&rig, COMPILATION));
+    assert!(matches!(change.recording, Some(Ref::New(_))));
+    assert!(change.decision.as_ref().unwrap().needs_review);
 }
 
 #[test]
@@ -850,8 +826,7 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
     assert_eq!(rig.library.stats().unwrap().artists, 1);
 
     // Rescan / re-resolve changes nothing and keeps the merge intact.
-    let run = rig.library.dry_run(&detail()).unwrap();
-    assert_eq!((run.would_change, run.would_write), (0, false));
+    assert!(rig.library.plan().unwrap().is_none());
     assert!(
         rig.library
             .resolve(WriteRequest {
@@ -888,11 +863,7 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
         )),
         ids[1].1
     );
-    let after_rebuild = rig.library.dry_run(&detail()).unwrap();
-    assert_eq!(
-        (after_rebuild.would_change, after_rebuild.would_write),
-        (0, false)
-    );
+    assert!(rig.library.plan().unwrap().is_none());
 
     // Undo the merge: both artists are back immediately with their original
     // rows, display names, and credits.
@@ -927,11 +898,7 @@ fn a_merged_artist_survives_rescan_and_rebuild_display_and_undoing_gives_both_ba
         )
         .unwrap();
     assert_eq!(rig.library.stats().unwrap().artists, 2);
-    let after_undo = rig.library.dry_run(&detail()).unwrap();
-    assert_eq!(
-        (after_undo.would_change, after_undo.would_write),
-        (0, false)
-    );
+    assert!(rig.library.plan().unwrap().is_none());
 }
 
 fn write_revision_claims(
@@ -2500,11 +2467,9 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
         )
         .unwrap();
 
-    // dry_run with the stale alias reports a pending write without advancing rev.
-    let rev_before_dry = rig.revision();
-    let dry_before = rig.library.dry_run(&DryRunParams::default()).unwrap();
-    assert!(dry_before.would_write);
-    assert_eq!(rig.revision(), rev_before_dry);
+    let revision = rig.revision();
+    assert!(rig.library.plan().unwrap().is_some());
+    assert_eq!(rig.revision(), revision);
 
     rig.library
         .resolve(WriteRequest {
@@ -2523,13 +2488,7 @@ fn learned_alias_stores_raw_spellings_and_owner_aliases_recompute_on_normalizer_
         ),
         "1"
     );
-    // A subsequent dry run sees everything settled.
-    assert!(
-        !rig.library
-            .dry_run(&DryRunParams::default())
-            .unwrap()
-            .would_write
-    );
+    assert!(rig.library.plan().unwrap().is_none());
 }
 
 #[test]

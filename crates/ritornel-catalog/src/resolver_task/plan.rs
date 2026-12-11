@@ -104,11 +104,6 @@ impl Plan {
         Self::build(resolution, library, shown, resolver, Vec::new(), false)
     }
 
-    #[cfg(any(test, feature = "test-helpers"))]
-    pub(crate) fn resolution(&self) -> &Resolution {
-        &self.resolution
-    }
-
     pub(super) fn build(
         resolution: Resolution,
         library: &Library,
