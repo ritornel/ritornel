@@ -1364,19 +1364,6 @@ impl LibraryStore {
         })
     }
 
-    /// Discards the payload of a completed job step once a later checkpoint
-    /// is durable. Its command ID and fingerprint still prevent re-execution.
-    pub fn prune_command_result(&self, command: Id) -> Result<(), Error> {
-        self.writer.call(move |connection| {
-            connection.execute(
-                "UPDATE library_revision SET result_json = NULL
-                 WHERE command_uuid = ?1 AND result_json IS NOT NULL",
-                [command.as_bytes()],
-            )?;
-            Ok(())
-        })
-    }
-
     /// Closes the database after a clean stop: moves the write-ahead log
     /// into the file and empties it.
     pub fn close(self) -> Result<(), Error> {
@@ -2624,7 +2611,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        store.prune_command_result(first.id).unwrap();
+        store.exec_for_test("UPDATE library_revision SET result_json = NULL WHERE rev = 2");
         assert_eq!(store.command_result(first.id).unwrap(), None);
         let before = bookkeeping(&store);
         assert!(matches!(

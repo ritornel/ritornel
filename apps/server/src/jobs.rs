@@ -378,13 +378,14 @@ fn scan_with(
             }
         }
         before_commit(&scan);
-        // A backup must see the checkpoint that lets this step prune the
-        // previous result. Take the paired lock only after reading the files.
-        // The library notifies subscribers after each commit (`dispatch::lists::hook`).
-        let step = core.writing_both(|server, library| {
+        // What the step wrote reaches subscribers from the library itself,
+        // after each commit (`dispatch::lists::hook`). Step receipts remain in
+        // `library.db`, so online backups do not need `Backups::writing_both`
+        // around scan work.
+        let step = core.with_library(|server, library| {
             let finished = scan.commit(library)?;
             server.add_job_items(row, scan.take_items())?;
-            Ok::<_, ritornel_engine::Error>((finished, scan.save_progress(server, library)?))
+            Ok::<_, ritornel_engine::Error>((finished, scan.save_progress(server)?))
         });
         let (finished, job) = match step {
             Some(Ok(step)) => step,
@@ -644,58 +645,39 @@ mod tests {
         assert_eq!(job.step, 0);
         let job_id = job.public_id;
         let first = step_command(job_id, 1);
-        // Observe the lock at the actual file commit, even if the worker
-        // isn't scheduled again until both copies are already complete.
-        let (commit, guarded) = std::sync::mpsc::channel();
-        core.with_library(|_, library| {
-            let core = Arc::downgrade(&core);
-            library.on_commit(Arc::new(move |change| {
-                if change.method == "scan.step" {
-                    let core = core.upgrade().unwrap();
-                    commit
-                        .send(core.backups().unwrap().paired_write_in_progress())
-                        .unwrap();
-                }
-            }));
-        })
-        .unwrap();
+        let second = step_command(job_id, 2);
         std::thread::scope(|scope| {
+            // Holding the backup's exclusive paired lock must not stall the
+            // scan: scan steps no longer take `Backups::writing_both` and retain
+            // their receipts instead of pruning earlier steps.
             let backup = core.backups().unwrap().alone();
             copy_durable_server(&dir.server_db(), &saved_server).unwrap();
-            let (walked, prepared) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
             let core = &core;
             scope.spawn(move || {
                 let stop = Arc::new(AtomicBool::new(false));
-                scan_with(core, job, settings, &stop, |scan| {
-                    let progress = scan.progress();
-                    if progress.total.is_none() {
-                        walked.send(progress.step).unwrap();
-                    }
-                });
+                scan_with(core, job, settings, &stop, |_| {});
+                done_tx.send(()).unwrap();
             });
-            // The walk can finish during a backup. Its replayed step cannot
-            // be checkpointed and superseded between the two snapshots.
-            assert_eq!(
-                prepared
-                    .recv_timeout(std::time::Duration::from_secs(60))
-                    .expect("the walk must finish while the backup holds both databases"),
-                1
-            );
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("scan must finish without blocking on the backup paired lock");
+            core.with_library(|_, library| {
+                assert!(library.catch_up_catalog_unbounded().unwrap().projected);
+            })
+            .unwrap();
             assert!(matches!(
                 copy_online_library(&dir.library_db(), &saved_library, core.now_ms()).unwrap(),
                 OnlineLibraryBackup::Copied(..)
             ));
             drop(backup);
         });
-        assert!(
-            guarded.try_recv().unwrap(),
-            "file commit ran outside the paired lock"
-        );
         core.with_library(|server, library| {
             let live = server.job(job_id).unwrap().unwrap();
             assert_eq!(live.state, JobState::Succeeded, "{live:?}");
             assert_eq!(live.done, 2);
-            assert!(library.command_result(first).unwrap().is_none());
+            assert!(library.command_result(first).unwrap().is_some());
+            assert!(library.command_result(second).unwrap().is_some());
         })
         .unwrap();
 
@@ -711,9 +693,200 @@ mod tests {
         let job = server.claim_job(id(7)).unwrap().unwrap();
         assert_eq!((job.public_id, job.step), (job_id, 0));
         assert!(library.command_result(first).unwrap().is_some());
-        std::fs::copy(fixtures.join("a.retagged.flac"), root.join("a.flac")).unwrap();
+        assert!(library.command_result(second).unwrap().is_some());
+        let before_rev = library.meta().unwrap().revision;
         let summary = run_scan(job, &server, &library, settings).unwrap();
-        assert_eq!((summary.files, summary.new, summary.changed), (2, 2, 1));
+        assert_eq!(summary.new, 2);
+        assert_eq!(library.stats().unwrap().files, 2);
+        assert_eq!(library.meta().unwrap().revision, before_rev);
+    }
+
+    #[test]
+    fn online_backup_multiple_steps_behind_resumes_without_paired_lock() {
+        use crate::backup::Backups;
+        use crate::data_dir::DataDir;
+        use crate::dispatch::{CoreServices, Stores};
+        use ritornel_engine::backup::{
+            OnlineLibraryBackup, copy_durable_server, copy_online_library,
+        };
+        use ritornel_engine::{
+            LibraryStore, OsEntropy, ServerStore, SystemClock, run_scan, step_command,
+        };
+
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let saved_server = scratch.path().join("server.db");
+        let saved_library = scratch.path().join("library.db");
+        let open = |path: &std::path::Path| {
+            ServerStore::open(path, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap()
+        };
+        let server = open(&dir.server_db());
+        let (identity, issued) = server.ensure_identity("desk").unwrap();
+        let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), issued).unwrap();
+        let core = Core::new(
+            Stores::new(server, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices {
+                backups: Some(Backups::default()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let root = scratch.path().join("music");
+        std::fs::create_dir(&root).unwrap();
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        let mut expected_bytes = 0u64;
+        for file in ["a.flac", "b.flac", "g1.flac"] {
+            let dst = root.join(file);
+            std::fs::copy(fixtures.join(file), &dst).unwrap();
+            expected_bytes += std::fs::metadata(&dst).unwrap().len();
+        }
+        start_scan(&core, &root);
+        let settings = ScanSettings {
+            batch_files: 1,
+            ..Default::default()
+        };
+        let job = core
+            .with_stores(|stores| stores.server().claim_job(id(8)).unwrap().unwrap())
+            .unwrap();
+        assert_eq!(job.step, 0);
+        let job_id = job.public_id;
+        // Snapshot server.db while the job is still at step 0, before any file
+        // step commits.
+        copy_durable_server(&dir.server_db(), &saved_server).unwrap();
+
+        let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+        core.with_library(|_, library| {
+            let core = Arc::downgrade(&core);
+            library.on_commit(Arc::new(move |change| {
+                if change.method == "scan.step" {
+                    let core = core.upgrade().unwrap();
+                    commit_tx
+                        .send(core.backups().unwrap().paired_write_in_progress())
+                        .unwrap();
+                }
+            }));
+        })
+        .unwrap();
+
+        let (at_two_tx, at_two_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let core = &core;
+            let mut paused = false;
+            scope.spawn(move || {
+                let stop = Arc::new(AtomicBool::new(false));
+                scan_with(core, job, settings, &stop, |scan| {
+                    if !paused && scan.progress().step == 2 {
+                        paused = true;
+                        at_two_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                    }
+                });
+            });
+            at_two_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("scan must commit and checkpoint two steps before pausing");
+            core.with_library(|_, library| {
+                assert!(library.catch_up_catalog_unbounded().unwrap().projected);
+            })
+            .unwrap();
+            assert!(matches!(
+                copy_online_library(&dir.library_db(), &saved_library, core.now_ms()).unwrap(),
+                OnlineLibraryBackup::Copied(..)
+            ));
+            resume_tx.send(()).unwrap();
+        });
+
+        let held: Vec<bool> = commit_rx.try_iter().collect();
+        assert!(
+            held.len() >= 3,
+            "expected at least three scan steps: {held:?}"
+        );
+        assert!(
+            held.iter().all(|&paired| !paired),
+            "scan steps must not hold Backups::writing_both: {held:?}"
+        );
+        core.with_library(|server, library| {
+            let live = server.job(job_id).unwrap().unwrap();
+            assert_eq!(live.state, JobState::Succeeded, "{live:?}");
+            assert_eq!(live.done, 3);
+            for step in 1..=3 {
+                assert!(
+                    library
+                        .command_result(step_command(job_id, step))
+                        .unwrap()
+                        .is_some(),
+                    "step {step} receipt should be retained"
+                );
+            }
+        })
+        .unwrap();
+
+        let server = open(&saved_server);
+        let library = LibraryStore::open(
+            &saved_library,
+            identity.server_id,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        assert_eq!(server.requeue_jobs_of_other_runs(id(9)).unwrap(), 1);
+        let job = server.claim_job(id(9)).unwrap().unwrap();
+        assert_eq!((job.public_id, job.step), (job_id, 0));
+        assert!(
+            library
+                .command_result(step_command(job_id, 1))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            library
+                .command_result(step_command(job_id, 2))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            library
+                .command_result(step_command(job_id, 3))
+                .unwrap()
+                .is_none()
+        );
+
+        let (resumed_tx, resumed_rx) = std::sync::mpsc::channel();
+        library.on_commit(Arc::new(move |change| {
+            if change.method == "scan.step" {
+                resumed_tx.send(change.revision).unwrap();
+            }
+        }));
+        let summary = run_scan(job, &server, &library, settings).unwrap();
+        let resumed_steps: Vec<i64> = resumed_rx.try_iter().collect();
+        assert!(
+            (1..=2).contains(&resumed_steps.len()),
+            "only remaining file step (and optional resolve) should commit: {resumed_steps:?}"
+        );
+        assert!(
+            library
+                .command_result(step_command(job_id, 3))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            (
+                summary.files,
+                summary.new,
+                summary.unchanged,
+                summary.changed
+            ),
+            (3, 3, 2, 0)
+        );
+        assert_eq!(summary.bytes_read, expected_bytes);
+        assert_eq!(library.stats().unwrap().files, 3);
     }
 
     #[test]

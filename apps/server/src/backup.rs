@@ -1258,6 +1258,12 @@ fn skip_invalid<T>(res: std::io::Result<T>) -> std::io::Result<Option<T>> {
     }
 }
 
+fn is_os_metadata_file(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".DS_Store")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
 fn validate_backup_dir(
     subdir: &OpenedSubdir,
     expected_from: &Path,
@@ -1310,10 +1316,14 @@ fn validate_backup_dir(
     let Some(actual) = skip_invalid(subdir.list_regular_files())? else {
         return Ok(None);
     };
-    let complete = actual.len() == files.len() + 2
-        && actual
+    let mut required = set;
+    required.insert("backup.json");
+    required.insert("README.txt");
+    let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+    let complete = required.is_subset(&actual_set)
+        && actual_set
             .iter()
-            .all(|a| a == "backup.json" || a == "README.txt" || set.contains(a.as_str()));
+            .all(|a| required.contains(a) || is_os_metadata_file(a));
     Ok(complete.then_some((m, actual)))
 }
 
@@ -4162,5 +4172,166 @@ mod tests {
         assert!(!older.path.exists());
         assert!(copy_sock.is_dir());
         assert!(newest.path.is_dir());
+    }
+
+    #[test]
+    fn pruning_allows_os_metadata_files() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        let place = elsewhere(&scratch);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
+            library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
+        };
+        let b0 = Backups::new(Some(place.clone()))
+            .take(&dir, AT, BackupReason::OnDemand, about)
+            .unwrap();
+        let b1 = Backups::new(Some(place.clone()))
+            .take(&dir, AT + 1_000, BackupReason::OnDemand, about)
+            .unwrap();
+        let b2 = Backups::new(Some(place.clone()))
+            .take(&dir, AT + 2_000, BackupReason::OnDemand, about)
+            .unwrap();
+        let b3 = Backups::new(Some(place.clone()))
+            .take(&dir, AT + 3_000, BackupReason::OnDemand, about)
+            .unwrap();
+
+        std::fs::write(b0.path.join(".DS_Store"), b"finder").unwrap();
+        std::fs::write(b1.path.join("Thumbs.db"), b"explorer").unwrap();
+        std::fs::write(b2.path.join("Desktop.ini"), b"[.ShellClassInfo]\n").unwrap();
+
+        for backup in [&b0, &b1, &b2] {
+            let subdir = open_root_subdir(&backup.path).unwrap();
+            let name = backup.path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                validate_backup_dir(&subdir, &resolved(dir.root()), about, name)
+                    .unwrap()
+                    .is_some(),
+                "{name} should validate with benign OS metadata"
+            );
+        }
+
+        // Keeping 2 keeps b3 (excluded) and b2 (which has Desktop.ini, proving
+        // it still counts toward `keep`) while pruning b0 (.DS_Store) and b1 (Thumbs.db).
+        assert_eq!(
+            prune(&place, dir.root(), about, 2, Some(&b3.path)).unwrap(),
+            2
+        );
+        assert!(!b0.path.exists());
+        assert!(!b1.path.exists());
+        assert!(b2.path.is_dir());
+        assert!(b3.path.is_dir());
+
+        // Pruning down to 1 removes b2 cleanly along with Desktop.ini.
+        assert_eq!(
+            prune(&place, dir.root(), about, 1, Some(&b3.path)).unwrap(),
+            1
+        );
+        assert!(!b2.path.exists());
+        assert!(b3.path.is_dir());
+
+        // Missing a required file is still refused even when `.DS_Store` keeps
+        // the total file count equal to `manifest.files.len() + 2`.
+        let missing_readme_name = format!("ritornel-backup-{}-2", stamp(b3.at_ms));
+        let missing_readme = place.join(&missing_readme_name);
+        copy_all(&b3.path, &missing_readme);
+        std::fs::remove_file(missing_readme.join("README.txt")).unwrap();
+        std::fs::write(missing_readme.join(".DS_Store"), b"finder").unwrap();
+        let subdir = open_subdir_no_follow(&place, &missing_readme_name).unwrap();
+        assert!(
+            validate_backup_dir(&subdir, &resolved(dir.root()), about, &missing_readme_name)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            prune(&place, dir.root(), about, 1, Some(&b3.path)).unwrap(),
+            0
+        );
+        assert!(missing_readme.is_dir());
+    }
+
+    #[test]
+    fn pruning_refuses_unknown_file_or_non_regular_os_metadata() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let (server_id, library_id) = with_library(&dir);
+        let place = elsewhere(&scratch);
+        let about = About {
+            server_id: Some(server_id),
+            library_id: Some(library_id),
+            server_schema: Some(ritornel_engine::SERVER_SCHEMA_VERSION),
+            library_schema: Some(ritornel_engine::LIBRARY_SCHEMA_VERSION),
+        };
+        let older = Backups::new(Some(place.clone()))
+            .take(&dir, AT, BackupReason::OnDemand, about)
+            .unwrap();
+        let newest = Backups::new(Some(place.clone()))
+            .take(&dir, AT + 1_000, BackupReason::OnDemand, about)
+            .unwrap();
+
+        // Unknown regular file alongside `.DS_Store` is refused.
+        let unknown_name = format!("ritornel-backup-{}-2", stamp(older.at_ms));
+        let unknown_dir = place.join(&unknown_name);
+        copy_all(&older.path, &unknown_dir);
+        std::fs::write(unknown_dir.join(".DS_Store"), b"finder").unwrap();
+        std::fs::write(unknown_dir.join("notes.txt"), b"keep me").unwrap();
+        let subdir = open_subdir_no_follow(&place, &unknown_name).unwrap();
+        assert!(
+            validate_backup_dir(&subdir, &resolved(dir.root()), about, &unknown_name)
+                .unwrap()
+                .is_none()
+        );
+
+        // Subdirectory (even named `.DS_Store`) is refused.
+        let sub_name = format!("ritornel-backup-{}-3", stamp(older.at_ms));
+        let sub_dir = place.join(&sub_name);
+        copy_all(&older.path, &sub_dir);
+        std::fs::create_dir(sub_dir.join(".DS_Store")).unwrap();
+        let subdir = open_subdir_no_follow(&place, &sub_name).unwrap();
+        assert!(
+            validate_backup_dir(&subdir, &resolved(dir.root()), about, &sub_name)
+                .unwrap()
+                .is_none()
+        );
+
+        // Symlink named `.DS_Store` is refused on Unix.
+        #[cfg(unix)]
+        let (sym_dir, outside) = {
+            use std::os::unix::fs::symlink;
+            let outside = scratch.path().join("outside-meta.txt");
+            std::fs::write(&outside, b"outside").unwrap();
+            let sym_name = format!("ritornel-backup-{}-4", stamp(older.at_ms));
+            let sym_dir = place.join(&sym_name);
+            copy_all(&older.path, &sym_dir);
+            symlink(&outside, sym_dir.join(".DS_Store")).unwrap();
+            let subdir = open_subdir_no_follow(&place, &sym_name).unwrap();
+            assert!(
+                validate_backup_dir(&subdir, &resolved(dir.root()), about, &sym_name)
+                    .unwrap()
+                    .is_none()
+            );
+            (sym_dir, outside)
+        };
+
+        // Only `older` is pruned; all three invalid copies remain untouched.
+        assert_eq!(
+            prune(&place, dir.root(), about, 1, Some(&newest.path)).unwrap(),
+            1
+        );
+        assert!(!older.path.exists());
+        assert!(newest.path.is_dir());
+        assert_eq!(
+            std::fs::read(unknown_dir.join("notes.txt")).unwrap(),
+            b"keep me"
+        );
+        assert!(sub_dir.join(".DS_Store").is_dir());
+        #[cfg(unix)]
+        {
+            assert!(sym_dir.is_dir());
+            assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        }
     }
 }
