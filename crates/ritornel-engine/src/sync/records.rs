@@ -994,6 +994,17 @@ impl LibraryStore {
                     return Err(Error::StaleSyncRules { current });
                 }
             }
+            let scrobbling = || {
+                connection.query_row(
+                    "SELECT setup = 'ready' AND read_plays AND scrobble_plays
+                     FROM device WHERE id = ?1",
+                    [row],
+                    |r| r.get::<_, bool>(0),
+                )
+            };
+            let enabling = (changes.scrobble_plays == Some(true)
+                || changes.read_plays == Some(true))
+                && !scrobbling()?;
             let rev = write.rev();
             let set = |column: &str, value: &dyn rusqlite::ToSql| -> Result<(), Error> {
                 connection.execute(
@@ -1093,6 +1104,9 @@ impl LibraryStore {
                 )?;
             }
             connection.execute("UPDATE device SET rev = ?2 WHERE id = ?1", [row, rev])?;
+            if enabling && scrobbling()? {
+                ritornel_history::reconcile_enabled_player(write, row)?;
+            }
             Ok(target.to_string())
         })
     }

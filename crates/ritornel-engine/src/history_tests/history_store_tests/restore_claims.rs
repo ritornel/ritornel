@@ -36,6 +36,107 @@ fn confirmed_listen(at: &Library) -> Id {
 }
 
 #[test]
+fn rebooted_competitor_keeps_a_correction_ambiguous_after_release() {
+    for late in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 10 * MINUTE;
+        let mut rebooted = at.listen(1, 0, start + 2_000, 200_000);
+        rebooted.boot_id = Id::from_bytes([0x92; 16]).into();
+        at.send(&rebooted, PlayRule::CURRENT);
+        let other = at.listen(2, 1, start, 300_000);
+        if !late {
+            at.send(&other, PlayRule::CURRENT);
+        }
+        restore(&at, account);
+        scrobble_of(
+            &at,
+            account,
+            start / 1000,
+            "Moss Arcade",
+            "Paper Kites (Single)",
+        );
+        assert!(h.release_hold(account).unwrap());
+        assert!(h.delivery_counts(account).unwrap().is_empty());
+        if late {
+            arrive_late(&at, &other);
+        }
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1, "late={late}");
+        let due = h.take_due_deliveries(account, 0, 50).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].title, "Lanternfish");
+    }
+}
+
+#[test]
+fn spare_exact_echo_cannot_confirm_a_different_track_by_the_same_artist() {
+    for (queued, late) in [(true, false), (false, false), (false, true)] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 10 * MINUTE;
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        let due = h.take_due_deliveries(account, 0, 1).unwrap();
+        let corrected = "Paper Kites (Single)";
+        h.settle_deliveries(vec![(
+            due[0].delivery,
+            crate::Settled::Accepted {
+                artist: due[0].artist.clone(),
+                title: corrected.to_owned(),
+            },
+        )])
+        .unwrap();
+        let other = at.listen(2, 1, start + 300, 300_000);
+        if !late {
+            at.send(&other, PlayRule::CURRENT);
+        }
+        if queued {
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        }
+        restore(&at, account);
+        for key in [b"one", b"two"] {
+            scrobble_keyed(&at, account, key, start / 1000, "Moss Arcade", corrected);
+        }
+        assert!(h.release_hold(account).unwrap());
+        if late {
+            arrive_late(&at, &other);
+        }
+        h.plan_deliveries(account, 0).unwrap();
+        let due = h.take_due_deliveries(account, 0, 50).unwrap();
+        assert_eq!(due.len(), 1, "late={late}, queued={queued}");
+        assert_eq!(due[0].title, "Lanternfish");
+    }
+}
+
+#[test]
+fn unanswered_send_also_contests_a_possible_name_correction() {
+    for queued in [false, true] {
+        let (at, account, start) = unanswered(&[0]);
+        let h = at.library.history();
+        arrive_late(&at, &at.listen(2, 1, start + 300, 300_000));
+        if queued {
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        }
+        restore(&at, account);
+        scrobble_of(
+            &at,
+            account,
+            start / 1000,
+            "Moss Arcade",
+            "Paper Kites (Single)",
+        );
+        assert!(h.release_hold(account).unwrap());
+        h.plan_deliveries(account, 0).unwrap();
+        let due = h.take_due_deliveries(account, 0, 50).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].title, "Lanternfish");
+        assert_eq!(unknown_lost(&at), 1);
+    }
+}
+
+#[test]
 fn exact_echo_beats_a_shared_artist_on_restore() {
     for corrected_twin in [false, true] {
         for (queued, late) in [(true, false), (false, false), (false, true)] {

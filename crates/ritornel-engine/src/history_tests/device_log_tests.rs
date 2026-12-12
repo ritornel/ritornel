@@ -1050,37 +1050,59 @@ fn enabling_a_restored_player_rechecks_plays_sent_after_the_backup() {
 #[test]
 fn disabled_player_does_not_compete_for_an_enabled_players_correction() {
     for late in [false, true] {
-        let at = rig();
-        let enabled = Id::from_bytes([0xd2; 16]);
-        at.player(2, enabled, "second");
-        at.write_file(2, 2, LANTERN, T0 - DAY);
-        scrobbling(&at, false);
-        let read = || {
-            at.read(&line(T0 - HOUR, 240_000, KITES));
-            at.read_by(enabled, &line(T0 - HOUR, 240_000, LANTERN), None);
-        };
-        if !late {
-            read();
+        for exact in [false, true] {
+            let at = rig();
+            let enabled = Id::from_bytes([0xd2; 16]);
+            at.player(2, enabled, "second");
+            at.write_file(2, 2, LANTERN, T0 - DAY);
+            scrobbling(&at, false);
+            let read = || {
+                at.read(&line(T0 - HOUR, 240_000, KITES));
+                at.read_by(enabled, &line(T0 - HOUR, 240_000, LANTERN), None);
+            };
+            if !late {
+                read();
+            }
+            restore(&at);
+            if exact {
+                at.scrobbled(T0 - HOUR - 240_000, "Paper Kites");
+            }
+            at.scrobbled(T0 - HOUR - 240_000, "Lanternfish (Single)");
+            assert!(at.library.history().release_hold(at.account).unwrap());
+            if late {
+                at.clock.set(T0 + HOUR);
+                read();
+            }
+            assert_eq!(at.plan(), 0, "late={late}");
+            assert!(at.due().is_empty());
+            assert_eq!(
+                at.rows("SELECT title, state FROM history_delivery"),
+                ["Lanternfish accepted"]
+            );
+            scrobbling(&at, true);
+            assert_eq!(at.plan(), usize::from(!exact));
+            let due = at.due();
+            assert_eq!(due.len(), usize::from(!exact));
+            if !exact {
+                assert_eq!(due[0].title, "Paper Kites");
+            }
         }
-        restore(&at);
-        at.scrobbled(T0 - HOUR - 240_000, "Lanternfish (Single)");
-        assert!(at.library.history().release_hold(at.account).unwrap());
-        if late {
-            at.clock.set(T0 + HOUR);
-            read();
-        }
-        assert_eq!(at.plan(), 0, "late={late}");
-        assert!(at.due().is_empty());
-        assert_eq!(
-            at.rows("SELECT title, state FROM history_delivery"),
-            ["Lanternfish accepted"]
-        );
-        scrobbling(&at, true);
-        assert_eq!(at.plan(), 1);
-        let due = at.due();
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].title, "Paper Kites");
     }
+}
+
+#[test]
+fn opting_back_in_reconciles_an_already_queued_play() {
+    let at = rig();
+    at.read(&line(T0 - HOUR, 240_000, KITES));
+    assert_eq!(at.plan(), 1);
+    scrobbling(&at, false);
+    restore(&at);
+    at.scrobbled(T0 - HOUR - 240_000, "Paper Kites (Single)");
+    assert!(at.library.history().release_hold(at.account).unwrap());
+    assert_eq!(at.rows("SELECT state FROM history_delivery"), ["pending"]);
+    scrobbling(&at, true);
+    assert!(at.due().is_empty());
+    assert_eq!(at.rows("SELECT state FROM history_delivery"), ["accepted"]);
 }
 
 #[test]

@@ -505,6 +505,21 @@ fn link_requires_a_unique_scrobble_of_the_destination() {
 }
 
 #[test]
+fn migration_functions_leave_the_connection_after_success_or_failure() {
+    let db = library();
+    for sql in ["SELECT 1", "SELECT missing_column"] {
+        assert_eq!(pair_scrobbles(&db, sql).is_ok(), sql == "SELECT 1");
+        for call in [
+            "first_hold_revision('{}')",
+            "scrobble_matches('{}','a','b')",
+        ] {
+            let result = db.prepare(&format!("SELECT {call}"));
+            assert!(result.is_err(), "still registered: {call}");
+        }
+    }
+}
+
+#[test]
 fn failed_ledger_write_rolls_back_schema_and_links() {
     let mut db = library();
     delivery(&db, 1, "unknown", 10);
