@@ -1607,7 +1607,7 @@ mod tests {
         library
             .execute_batch(
                 "DROP TRIGGER schema_migration_no_update;
-                 UPDATE schema_migration SET checksum = zeroblob(32)",
+                 UPDATE schema_migration SET checksum = zeroblob(32) WHERE version = 1",
             )
             .unwrap();
         let server = rusqlite::Connection::open(dir.server_db()).unwrap();
@@ -1641,7 +1641,10 @@ mod tests {
         assert!(marker.exists());
 
         library
-            .execute("UPDATE schema_migration SET checksum = ?1", [checksum])
+            .execute(
+                "UPDATE schema_migration SET checksum = ?1 WHERE version = 1",
+                [checksum],
+            )
             .unwrap();
         library.execute_batch(&trigger).unwrap();
         drop(library);
