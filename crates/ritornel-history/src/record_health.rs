@@ -253,8 +253,8 @@ impl crate::History<'_> {
                      WHERE ?1 = 'refused' AND state = 'accepted' AND detail IS NULL
                      GROUP BY endpoint_id) taken
                      ON taken.endpoint_id = d.endpoint_id
-                   WHERE d.state = ?1 AND d.rev > ?2 AND coalesce(d.detail, '') <> ?3
-                     AND NOT (d.state = 'withdrawn' AND d.detail IS ?7)
+                   WHERE d.state = ?1 AND d.rev > ?2
+                     AND NOT (d.state = 'withdrawn' AND (d.detail IS ?3 OR d.detail IS ?7))
                      -- One an import found missing waits to be sent again.
                      AND NOT (?6 AND d.state = 'unknown' AND coalesce(d.detail, '') = ?5
                               AND d.endpoint_id IS (SELECT endpoint_id FROM service_account

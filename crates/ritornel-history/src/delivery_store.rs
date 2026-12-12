@@ -463,23 +463,23 @@ impl EligiblePlay {
 
 /// A resumption can be queued before its predecessor arrives. Check only
 /// those saved snapshots, one at a time, using the usual one-import rule.
-/// A former primary draining first may claim only its own queued scrobble.
+/// A superseded row still names a possible match until this play is covered.
 fn queued_scrobble(
     connection: &Connection,
     whole: &HistorySnapshotToken,
     endpoint: i64,
     play: i64,
-    only: Option<i64>,
 ) -> Result<Option<PendingCheck>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT d.sent_at_s, d.artist, d.title
          FROM play_event_observation x
          JOIN history_delivery d ON d.observation_id = x.observation_id
          WHERE x.play_event_id = ?1 AND x.role <> 'primary'
-           AND d.endpoint_id = ?2 AND d.state = 'pending' AND (?3 IS NULL OR d.id = ?3)
+           AND d.endpoint_id = ?2
+           AND (d.state = 'pending' OR (d.state = 'withdrawn' AND d.detail = ?3))
          ORDER BY d.id",
     )?;
-    let mut rows = statement.query((play, endpoint, only))?;
+    let mut rows = statement.query((play, endpoint, SUPERSEDED))?;
     while let Some(row) = rows.next()? {
         let timestamp_s = row.get("sent_at_s")?;
         let artist: String = row.get("artist")?;
@@ -589,13 +589,13 @@ fn check_pending(
         // This unanswered send itself prevents planning a replacement.
         return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
     }
-    if play.covered {
+    if play.covered || (!play.primary && play.account_has_it) {
         return Ok(PendingCheck::Withdraw(SUPERSEDED));
     }
+    if play.account_has_it {
+        return Ok(PendingCheck::Withdraw("the account already has this play"));
+    }
     if !play.primary {
-        if play.account_has_it {
-            return Ok(PendingCheck::Withdraw(SUPERSEDED));
-        }
         let replacement = play
             .elig
             .check(
@@ -620,9 +620,7 @@ fn check_pending(
         {
             return Ok(PendingCheck::Withdraw(SUPERSEDED));
         }
-        if let Some(claim) =
-            queued_scrobble(connection, whole, endpoint, play.play_id, Some(delivery))?
-        {
+        if let Some(claim) = queued_scrobble(connection, whole, endpoint, play.play_id)? {
             return Ok(claim);
         }
         return Ok(PendingCheck::Withdraw(if replacement.is_some() {
@@ -682,9 +680,7 @@ fn check_pending(
             title: check_title.to_owned(),
         });
     }
-    if !play.unknown
-        && let Some(claim) = queued_scrobble(connection, whole, endpoint, play.play_id, None)?
-    {
+    if let Some(claim) = queued_scrobble(connection, whole, endpoint, play.play_id)? {
         return Ok(claim);
     }
     let mut periods = None;
@@ -716,9 +712,6 @@ fn check_pending(
             }));
         }
     };
-    if play.account_has_it {
-        return Ok(PendingCheck::Withdraw("the account already has this play"));
-    }
     let play_seconds = at.div_euclid(1000);
     let names_changed = play.artist.as_deref() != Some(queued.snapshot.artist.as_str())
         || play.title.as_deref() != Some(queued.snapshot.title.as_str())
@@ -789,10 +782,11 @@ fn not_sent_again(
     from_ms: i64,
     now_ms: i64,
 ) -> Result<Option<&'static str>, Error> {
-    if let PendingCheck::Withdraw(why) =
-        check_pending(connection, whole, delivery, endpoint, from_ms, now_ms)?
-    {
-        return Ok(Some(why));
+    const AMBIGUOUS: &str = "the account has a scrobble that may be this play";
+    match check_pending(connection, whole, delivery, endpoint, from_ms, now_ms)? {
+        PendingCheck::Withdraw(why) => return Ok(Some(why)),
+        PendingCheck::Scrobbled { .. } => return Ok(Some(AMBIGUOUS)),
+        PendingCheck::Refresh(_) | PendingCheck::Send { .. } => {}
     }
     let (seconds, artist, title): (i64, String, String) = connection
         .prepare_cached("SELECT sent_at_s, artist, title FROM history_delivery WHERE id = ?1")?
@@ -825,7 +819,7 @@ fn not_sent_again(
         )
     };
     if unclaimed || !near()?.is_empty() {
-        return Ok(Some("the account has a scrobble that may be this play"));
+        return Ok(Some(AMBIGUOUS));
     }
     Ok(None)
 }
