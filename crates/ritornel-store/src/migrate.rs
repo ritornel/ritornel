@@ -50,23 +50,20 @@ fn pair_scrobbles(connection: &Connection, sql: &str) -> rusqlite::Result<()> {
             .eq_ignore_ascii_case(args.get_raw(1).as_str()?)
             && record.title.eq_ignore_ascii_case(args.get_raw(2).as_str()?))
     })?;
-    let result = connection
-        .create_scalar_function("first_hold_revision", 1, flags, |args| {
-            #[derive(serde::Deserialize)]
-            struct Hold {
-                #[serde(rename = "firstRevision")]
-                first_revision: Option<i64>,
-            }
-            let hold: Hold = serde_json::from_slice(args.get_raw(0).as_bytes()?)
-                .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
-            Ok(hold.first_revision)
-        })
-        .and_then(|()| {
-            let applied = connection.execute_batch(sql);
-            connection.remove_function("first_hold_revision", 1)?;
-            applied
-        });
+    let hold = connection.create_scalar_function("first_hold_revision", 1, flags, |args| {
+        #[derive(serde::Deserialize)]
+        struct Hold {
+            #[serde(rename = "firstRevision")]
+            first_revision: Option<i64>,
+        }
+        let hold: Hold = serde_json::from_slice(args.get_raw(0).as_bytes()?)
+            .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+        Ok(hold.first_revision)
+    });
+    // A registration or SQL error still goes through cleanup.
+    let result = hold.and_then(|()| connection.execute_batch(sql));
     connection.remove_function("scrobble_matches", 3)?;
+    connection.remove_function("first_hold_revision", 1)?;
     result
 }
 

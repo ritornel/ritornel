@@ -60,6 +60,8 @@ impl Deref for History<'_> {
     }
 }
 
+#[cfg(feature = "portable-sync")]
+pub use delivery_store::reconcile_enabled_player;
 pub use delivery_store::{
     DELIVERY_METHOD, Due, ELIGIBILITY_VERSION, Held, LONGEST_RETRY_MS, Playing, RECHECK_AFTER_MS,
     SEND_WITHIN_MS, Settled, hold_sending,
