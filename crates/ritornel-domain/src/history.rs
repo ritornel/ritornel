@@ -1233,8 +1233,8 @@ pub enum ScrobbleClockScope {
     /// Only clocks proved against the hub (`hub_age`, or `device_wall` whose
     /// player is actively scrobbling and whose read clock agreed).
     Trusted,
-    /// Also allows `server_wall` and unverified `device_wall` (used when
-    /// releasing a post-restore hold on older plays).
+    /// Also allows `server_wall` and unverified `device_wall` when restoring
+    /// older plays. The player still needs scrobbling enabled.
     OrWall,
 }
 
@@ -1356,18 +1356,16 @@ pub fn scrobble_eligibility(
     }
     match (scope, input.clock_basis) {
         (_, ClockBasis::HubAge) => {}
-        (ScrobbleClockScope::Trusted, ClockBasis::DeviceWall) => {
-            if !input.device_scrobbles {
-                return Err(ScrobbleIneligibleReason::DeviceScrobblingOff);
-            }
-            match input.device_clock {
-                DeviceClockCheck::Ok => {}
-                DeviceClockCheck::Wrong => return Err(ScrobbleIneligibleReason::DeviceClockWrong),
-                DeviceClockCheck::Uncheckable => {
-                    return Err(ScrobbleIneligibleReason::DeviceClockUncheckable);
-                }
-            }
+        (_, ClockBasis::DeviceWall) if !input.device_scrobbles => {
+            return Err(ScrobbleIneligibleReason::DeviceScrobblingOff);
         }
+        (ScrobbleClockScope::Trusted, ClockBasis::DeviceWall) => match input.device_clock {
+            DeviceClockCheck::Ok => {}
+            DeviceClockCheck::Wrong => return Err(ScrobbleIneligibleReason::DeviceClockWrong),
+            DeviceClockCheck::Uncheckable => {
+                return Err(ScrobbleIneligibleReason::DeviceClockUncheckable);
+            }
+        },
         (ScrobbleClockScope::OrWall, ClockBasis::ServerWall | ClockBasis::DeviceWall) => {}
         _ => return Err(ScrobbleIneligibleReason::UntrustedClock),
     }

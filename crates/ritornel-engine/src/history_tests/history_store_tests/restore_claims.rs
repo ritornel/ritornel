@@ -118,51 +118,55 @@ fn unbound_play_or_reassigned_retry_leaves_the_import_for_its_twin() {
 
 #[test]
 fn only_the_still_eligible_play_can_confirm_a_corrected_echo() {
-    for change in [
-        "counts = 0",
-        "listener_id = (SELECT id FROM listener WHERE name = 'Another listener')",
-        "clock_basis = 'device_wall'",
-    ] {
-        let at = library();
-        let h = at.library.history();
-        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
-        let start = T0 + 10 * MINUTE;
-        let second = at.listen(2, 0, start + 300, 200_000);
-        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
-        at.send(&second, PlayRule::CURRENT);
-        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
-        restore(&at, account);
-        scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kite");
-        // Vary just the first play's projection at release. A device clock
-        // without a ready scrobbling target represents a disabled player.
-        at.library
-            .write(
-                WriteRequest {
-                    method: "test.changePlay",
-                    command: None,
-                    client: None,
-                }
-                .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
-                move |write| {
-                    write.connection().execute(
-                        "INSERT INTO listener (public_uuid, name, rev)
+    for queued in [false, true] {
+        for change in [
+            "counts = 0",
+            "listener_id = (SELECT id FROM listener WHERE name = 'Another listener')",
+            "clock_basis = 'device_wall'",
+        ] {
+            let at = library();
+            let h = at.library.history();
+            let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+            let start = T0 + 10 * MINUTE;
+            let second = at.listen(2, 0, start + 300, 200_000);
+            at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+            at.send(&second, PlayRule::CURRENT);
+            if queued {
+                assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+            }
+            restore(&at, account);
+            scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kite");
+            // Vary just the first play's projection at release. A device clock
+            // without a ready scrobbling target represents a disabled player.
+            at.library
+                .write(
+                    WriteRequest {
+                        method: "test.changePlay",
+                        command: None,
+                        client: None,
+                    }
+                    .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
+                    move |write| {
+                        write.connection().execute(
+                            "INSERT INTO listener (public_uuid, name, rev)
                          VALUES (randomblob(16), 'Another listener', ?1)",
-                        [write.rev()],
-                    )?;
-                    let sql = format!(
-                        "UPDATE play_event SET {change} WHERE is_ours AND event_at_ms = ?1"
-                    );
-                    assert_eq!(write.connection().execute(&sql, [start])?, 1);
-                    Ok(String::new())
-                },
-            )
-            .unwrap();
-        assert!(h.release_hold(account).unwrap());
-        assert_eq!(
-            confirmed_listen(&at),
-            second.observation_id.into(),
-            "{change}"
-        );
+                            [write.rev()],
+                        )?;
+                        let sql = format!(
+                            "UPDATE play_event SET {change} WHERE is_ours AND event_at_ms = ?1"
+                        );
+                        assert_eq!(write.connection().execute(&sql, [start])?, 1);
+                        Ok(String::new())
+                    },
+                )
+                .unwrap();
+            assert!(h.release_hold(account).unwrap());
+            assert_eq!(
+                confirmed_listen(&at),
+                second.observation_id.into(),
+                "{change}, queued={queued}"
+            );
+        }
     }
 }
 
