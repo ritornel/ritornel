@@ -229,6 +229,111 @@ fn unaffected_rebooted_play_cannot_reserve_an_import_during_a_late_read() {
 }
 
 #[test]
+fn known_twins_share_an_exact_import_without_losing_a_correction() {
+    for queued in [false, true] {
+        for offset in [-1, 1] {
+            for reverse in [false, true] {
+                let at = library();
+                let h = at.library.history();
+                let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+                let start = T0 + 30 * MINUTE;
+                let corrected = at.listen(1, 1, start, 300_000);
+                let other = at.listen(2, 1, start + offset * 2000, 300_000);
+                let mut plays = [corrected.clone(), other];
+                if reverse {
+                    plays.reverse();
+                }
+                for play in &plays {
+                    at.send(play, PlayRule::CURRENT);
+                }
+                if queued {
+                    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+                }
+                restore(&at, account);
+                scrobble_of(
+                    &at,
+                    account,
+                    start / 1000,
+                    "Moss Arcade",
+                    "Lanternfish (Single)",
+                );
+                scrobble_of(
+                    &at,
+                    account,
+                    start / 1000 + offset,
+                    "Moss Arcade",
+                    "Lanternfish",
+                );
+                assert!(h.release_hold(account).unwrap());
+                h.plan_deliveries(account, 0).unwrap();
+                assert!(
+                    due_seconds(&at, account).is_empty(),
+                    "{queued} {offset} {reverse}"
+                );
+                assert_eq!(scrobble_claims(&at), 1);
+                assert_eq!(confirmed_listen(&at), corrected.observation_id.into());
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_import_wins_before_a_late_twin_reveals_a_possible_correction() {
+    for plan_first in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 30 * MINUTE;
+        at.send(&at.listen(1, 1, start, 300_000), PlayRule::CURRENT);
+        restore(&at, account);
+        scrobble_of(
+            &at,
+            account,
+            start / 1000,
+            "Moss Arcade",
+            "Lanternfish (Single)",
+        );
+        scrobble_of(&at, account, start / 1000 + 1, "Moss Arcade", "Lanternfish");
+        assert!(h.release_hold(account).unwrap());
+        if plan_first {
+            h.plan_deliveries(account, 0).unwrap();
+        }
+        arrive_late(&at, &at.listen(2, 1, start + 1000, 300_000));
+        h.plan_deliveries(account, 0).unwrap();
+        // With no second listen yet, the adjacent exact name wins over
+        // the possible correction. The first plan determines which
+        // twin holds that import. The other goes out again (see #822).
+        let expected = start / 1000 + i64::from(plan_first);
+        assert_eq!(due_seconds(&at, account), [expected]);
+    }
+}
+
+#[test]
+fn discarded_match_still_contests_a_correction_within_clock_tolerance() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 30 * MINUTE;
+    let mut rebooted = at.listen(1, 0, start - 3000, 200_000);
+    rebooted.boot_id = Id::from_bytes([0x92; 16]).into();
+    at.send(&rebooted, PlayRule::CURRENT);
+    restore(&at, account);
+    assert!(h.release_hold(account).unwrap());
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    scrobble_of(
+        &at,
+        account,
+        start / 1000 + 1,
+        "Moss Arcade",
+        "Paper Kites (Single)",
+    );
+    arrive_late(&at, &at.listen(2, 0, start - 1000, 200_000));
+    arrive_late(&at, &at.listen(3, 1, start + 1000, 200_000));
+    h.plan_deliveries(account, 0).unwrap();
+    assert_eq!(due_seconds(&at, account), [start / 1000 + 1]);
+}
+
+#[test]
 fn shared_exact_import_covers_one_play_before_a_title_correction() {
     let at = library();
     let h = at.library.history();

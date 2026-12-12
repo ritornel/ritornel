@@ -300,7 +300,7 @@ fn withdrawals(
         plays.insert(primary, (start, primary, None));
     }
 
-    match_withdrawals(connection, whole, endpoint, plays)
+    match_withdrawals(connection, whole, endpoint, plays, &BTreeMap::new())
 }
 
 fn match_withdrawals(
@@ -308,6 +308,7 @@ fn match_withdrawals(
     whole: &HistorySnapshotToken,
     endpoint: i64,
     plays: BTreeMap<i64, (Start, i64, Option<i64>)>,
+    corrections: &ReconcileMatches<'_>,
 ) -> Result<Withdrawals, Error> {
     // Start from this batch and follow only claims it can reach. A prior
     // withdrawal has first choice of its own import. It can move to a
@@ -369,7 +370,9 @@ fn match_withdrawals(
             offer(&other)?;
         }
         if !choices.is_empty() {
-            let priority = (preferred.is_none(), !direct);
+            // A shared exact import goes first to a play with no correction.
+            let fallback = corrections.contains_key(&current.observation);
+            let priority = (preferred.is_none(), fallback, !direct);
             // Only a persisted withdrawal has an owner to update on a move.
             let owner = prior.zip(preferred);
             candidates.push((priority, (current.observation, owner), choices));
@@ -2563,6 +2566,7 @@ fn match_corrected<'a>(
     account: (i64, i64),
     affected: Option<&BTreeSet<i64>>,
 ) -> Result<(), Error> {
+    matched.retain(|id, _| affected.is_none_or(|batch| batch.contains(id)));
     let mut claims: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
     let mut starts = BTreeMap::new();
     for (primary, sends) in restore_plays(candidates) {
@@ -2577,23 +2581,12 @@ fn match_corrected<'a>(
             }
         }
     }
-    matched.retain(|id, _| starts.contains_key(id));
+    by_second.retain(|second, _| claims.get(second).map(BTreeSet::len) == Some(1));
     if starts.len() == matched.len() || (matched.is_empty() && by_second.is_empty()) {
         return Ok(());
     }
 
-    // A different exact assignment belongs to the ordinary sender.
-    // Never freeze one half of a swap as a restore confirmation.
-    let exact = match_withdrawals(connection, whole, account.0, starts)?.new;
-    matched.retain(|id, (row, _)| {
-        exact
-            .get(id)
-            .is_some_and(|(used, _)| *used == row.observation)
-    });
-    by_second.retain(|second, _| claims.get(second).map(BTreeSet::len) == Some(1));
-    if by_second.is_empty() {
-        return Ok(());
-    }
+    let mut corrections = BTreeMap::new();
     reserve_exact_names(connection, whole, account, &mut by_second)?;
     let mut unanswered = connection.prepare_cached(
         "SELECT 1 FROM history_delivery WHERE endpoint_id = ?1 AND sent_at_s = ?2
@@ -2601,7 +2594,7 @@ fn match_corrected<'a>(
     )?;
     for (primary, sends) in restore_plays(candidates) {
         let id = primary.observation;
-        if exact.contains_key(&id) || affected.is_some_and(|batch| !batch.contains(&id)) {
+        if matched.contains_key(&id) || !starts.contains_key(&id) {
             continue;
         }
         for send in sends {
@@ -2619,11 +2612,21 @@ fn match_corrected<'a>(
                     &found.title,
                 )
             {
-                matched.insert(id, (found, send));
+                corrections.insert(id, (found, send));
                 break;
             }
         }
     }
+    // Every provisional exact match keeps coverage. If the sender
+    // finds a different match, leave both halves of the swap to it.
+    // A correction can stand only where no exact match remained.
+    let exact = match_withdrawals(connection, whole, account.0, starts, &corrections)?.new;
+    matched.extend(corrections);
+    matched.retain(|id, (row, _)| {
+        exact
+            .get(id)
+            .is_none_or(|(used, _)| *used == row.observation)
+    });
     Ok(())
 }
 
