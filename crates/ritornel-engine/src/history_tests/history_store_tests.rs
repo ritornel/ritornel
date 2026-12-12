@@ -4573,8 +4573,20 @@ fn uncovered_resumption_remains_visible_if_the_new_start_expires_before_planning
             .count
     };
     assert_eq!(losses(), 1);
+    let dismissed = at.library.meta().unwrap().revision;
     assert!(due_seconds(&at, accounts[0]).is_empty());
     assert_eq!(losses(), 2);
+    // This is a new loss on the primary, not a stale resumption draining.
+    let new = h
+        .lost_scrobbles(dismissed, None, false)
+        .unwrap()
+        .withdrawn
+        .unwrap();
+    assert_eq!(new.count, 1);
+    assert_eq!(
+        new.detail.as_deref(),
+        Some("its play is too old for Last.fm to take")
+    );
     at.rebuild(PlayRule::CURRENT, false);
     assert_eq!(losses(), 2);
 }
@@ -4623,36 +4635,54 @@ fn three_listens(at: &Library, start: i64) -> [ListenRecord; 3] {
 }
 
 #[test]
-fn deferred_resumption_cannot_hide_a_withdrawn_primary() {
-    let at = library();
-    let h = at.library.history();
-    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
-    let start = T0 + 10 * MINUTE;
-    let (first, last) = continued_listens(&at, start, false);
-    at.send(&last, PlayRule::CURRENT);
-    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
-    let due = h.take_due_deliveries(account, 0, 1).unwrap();
-    let later = start + HOUR;
-    h.settle_deliveries(vec![(
-        due[0].delivery,
-        crate::Settled::Later {
-            detail: "try later".to_owned(),
-            at_ms: later,
-        },
-    )])
-    .unwrap();
-    at.send(&first, PlayRule::CURRENT);
-    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
-    exclude_listen(&at, first.observation_id.into());
-    for now in [later - 1, later] {
-        at.clock.set(now);
-        assert!(due_seconds(&at, account).is_empty());
-        assert_eq!(
-            at.count("SELECT count(*) FROM history_delivery WHERE state = 'pending'"),
-            i64::from(now < later)
-        );
-        let lost = h.lost_scrobbles(0, Some("someone"), true).unwrap();
-        assert_eq!(lost.withdrawn.map(|loss| loss.count), Some(1));
+fn deferred_resumption_cannot_change_or_revive_a_withdrawal() {
+    for primary_queued in [true, false] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 10 * MINUTE;
+        let [first, middle, last] = three_listens(&at, start);
+        at.send(&last, PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        let due = h.take_due_deliveries(account, 0, 1).unwrap();
+        let later = start + HOUR;
+        h.settle_deliveries(vec![(
+            due[0].delivery,
+            crate::Settled::Later {
+                detail: "try later".to_owned(),
+                at_ms: later,
+            },
+        )])
+        .unwrap();
+        at.send(&middle, PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        if !primary_queued {
+            // The play now has two queued resumptions and no queued primary.
+            at.send(&first, PlayRule::CURRENT);
+        }
+        exclude_listen(&at, middle.observation_id.into());
+        let mut dismissed = None;
+        for now in [later - 1, later] {
+            at.clock.set(now);
+            assert!(due_seconds(&at, account).is_empty());
+            assert_eq!(
+                at.count("SELECT count(*) FROM history_delivery WHERE state = 'pending'"),
+                i64::from(now < later)
+            );
+            let through = *dismissed.get_or_insert_with(|| at.library.meta().unwrap().revision);
+            for (signed_in, on) in [
+                (Some("someone"), true),
+                (Some("someone"), false),
+                (None, false),
+            ] {
+                let lost = |after| h.lost_scrobbles(after, signed_in, on).unwrap().withdrawn;
+                assert_eq!(lost(through), None);
+                let lost = lost(0).unwrap();
+                assert_eq!(lost.count, 1);
+                assert_eq!(lost.since_ms, later - 1, "primary queued: {primary_queued}");
+                assert_eq!(lost.detail.as_deref(), Some("its play is excluded"));
+            }
+        }
     }
 }
 

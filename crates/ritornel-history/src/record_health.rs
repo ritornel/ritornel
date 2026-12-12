@@ -254,8 +254,9 @@ impl crate::History<'_> {
                      ON taken.endpoint_id = d.endpoint_id
                    WHERE d.state = ?1 AND d.rev > ?2
                      AND NOT (d.state = 'withdrawn' AND d.detail IS ?3)
-                     -- An eligible replacement can expire before it is
-                     -- queued. Only actual coverage clears the newest loss.
+                     -- Prefer the primary's withdrawal, or the first loss
+                     -- if it has no delivery. A deferred resumption cannot
+                     -- replace the reason or revive a dismissed loss.
                      AND (d.state <> 'withdrawn' OR NOT EXISTS (
                        SELECT 1 FROM play_event_observation mine
                        JOIN play_event_observation part ON part.play_event_id = mine.play_event_id
@@ -265,7 +266,9 @@ impl crate::History<'_> {
                          AND (other.state NOT IN ('pending', 'withdrawn')
                               OR (other.state = 'pending' AND part.role = 'primary')
                               OR (other.state = 'withdrawn' AND
-                                  (other.detail IS ?3 OR (other.rev, other.id) > (d.rev, d.id))))))
+                                  (other.detail IS ?3
+                                   OR (part.role <> 'primary', other.rev, other.id)
+                                    < (mine.role <> 'primary', d.rev, d.id))))))
                      -- One an import found missing waits to be sent again.
                      AND NOT (?6 AND d.state = 'unknown' AND coalesce(d.detail, '') = ?5
                               AND d.endpoint_id IS (SELECT endpoint_id FROM service_account
