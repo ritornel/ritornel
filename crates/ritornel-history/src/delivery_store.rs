@@ -461,9 +461,8 @@ impl EligiblePlay {
     }
 }
 
-/// A resumption can be queued before its predecessor arrives. Check only
-/// those saved snapshots, one at a time, using the usual one-import rule.
-/// A superseded row still names a possible match until this play is covered.
+/// A resumption may have been queued before its predecessor arrived.
+/// Its saved names and second still identify the play after withdrawal.
 fn queued_scrobble(
     connection: &Connection,
     whole: &HistorySnapshotToken,
@@ -476,10 +475,9 @@ fn queued_scrobble(
          JOIN history_delivery d ON d.observation_id = x.observation_id
          WHERE x.play_event_id = ?1 AND x.role <> 'primary'
            AND d.endpoint_id = ?2
-           AND (d.state = 'pending' OR (d.state = 'withdrawn' AND d.detail = ?3))
          ORDER BY d.id",
     )?;
-    let mut rows = statement.query((play, endpoint, SUPERSEDED))?;
+    let mut rows = statement.query((play, endpoint))?;
     while let Some(row) = rows.next()? {
         let timestamp_s = row.get("sent_at_s")?;
         let artist: String = row.get("artist")?;
@@ -589,7 +587,7 @@ fn check_pending(
         // This unanswered send itself prevents planning a replacement.
         return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
     }
-    if play.covered || (!play.primary && play.account_has_it) {
+    if play.covered {
         return Ok(PendingCheck::Withdraw(SUPERSEDED));
     }
     if play.account_has_it {

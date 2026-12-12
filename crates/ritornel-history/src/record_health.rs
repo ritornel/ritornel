@@ -255,6 +255,17 @@ impl crate::History<'_> {
                      ON taken.endpoint_id = d.endpoint_id
                    WHERE d.state = ?1 AND d.rev > ?2
                      AND NOT (d.state = 'withdrawn' AND (d.detail IS ?3 OR d.detail IS ?7))
+                     -- A chain can gain a new primary after a withdrawal.
+                     -- Report only the newest loss on an uncovered play.
+                     AND (d.state <> 'withdrawn' OR NOT EXISTS (
+                       SELECT 1 FROM play_event_observation mine
+                       JOIN play_event_observation part ON part.play_event_id = mine.play_event_id
+                       JOIN history_delivery other ON other.observation_id = part.observation_id
+                       WHERE mine.observation_id = d.observation_id
+                         AND other.endpoint_id = d.endpoint_id AND other.id <> d.id
+                         AND (other.state <> 'withdrawn' OR other.detail IS ?3
+                              OR (other.detail IS NOT ?7
+                                  AND (other.rev, other.id) > (d.rev, d.id)))))
                      -- One an import found missing waits to be sent again.
                      AND NOT (?6 AND d.state = 'unknown' AND coalesce(d.detail, '') = ?5
                               AND d.endpoint_id IS (SELECT endpoint_id FROM service_account
