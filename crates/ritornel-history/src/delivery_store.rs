@@ -1848,7 +1848,7 @@ fn upsert_setting<T: serde::Serialize>(
     Ok(())
 }
 
-fn held_of(connection: &Connection, account: Id) -> Result<Option<Held>, Error> {
+pub(crate) fn held_of(connection: &Connection, account: Id) -> Result<Option<Held>, Error> {
     setting(connection, &held_key(account))
 }
 
@@ -1917,7 +1917,6 @@ pub fn hold_sending(connection: &Connection, taken_at_ms: i64) -> Result<bool, E
             rev,
         )?;
     }
-    unmark_restored(connection, None, taken_at_ms, rev)?;
     // Clear any post-restore window from an earlier restore so a restore of
     // this new backup reconciles cleanly after its own import finishes.
     connection.execute(
@@ -2379,48 +2378,30 @@ fn restored_at(connection: &Connection, account: Id) -> Result<Option<i64>, Erro
     )
 }
 
-/// Takes back every mark to send an `unknown` delivery again, to the account
-/// of `endpoint` or to all, as of a restore: the server the library is
-/// restored from may have sent it since. Another import has to show that it
-/// is missing.
+/// Takes back every mark to send an `unknown` delivery again on `endpoint`
+/// when its restore hold is released: the server the library was restored
+/// from may have sent it since, so another import has to show that it is
+/// still missing.
 fn unmark_restored(
     connection: &Connection,
-    endpoint: Option<i64>,
+    endpoint: i64,
     now_ms: i64,
     rev: i64,
 ) -> Result<(), Error> {
-    // Pre-migration backups copy a v1 `library.db` before `0002` runs, so
-    // `history_delivery.reason_code` may not exist yet on the backup copy.
-    let has_reason_code: bool = connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('history_delivery') \
-         WHERE name = 'reason_code') AS has_col",
-        [],
-        |row| row.get("has_col"),
+    connection.execute(
+        "UPDATE history_delivery
+         SET reason_code = ?5,
+             detail = 'the library was restored before it was sent again',
+             next_attempt_at_ms = NULL, updated_at_ms = ?2, rev = ?3
+         WHERE state = 'unknown' AND reason_code = ?4 AND endpoint_id = ?1",
+        (
+            endpoint,
+            now_ms,
+            rev,
+            reason::SEND_AGAIN,
+            reason::RESTORED_UNMARKED,
+        ),
     )?;
-    if has_reason_code {
-        connection.execute(
-            "UPDATE history_delivery
-             SET reason_code = ?5,
-                 detail = 'the library was restored before it was sent again',
-                 next_attempt_at_ms = NULL, updated_at_ms = ?2, rev = ?3
-             WHERE state = 'unknown' AND reason_code = ?4 AND (?1 IS NULL OR endpoint_id = ?1)",
-            (
-                endpoint,
-                now_ms,
-                rev,
-                reason::SEND_AGAIN,
-                reason::RESTORED_UNMARKED,
-            ),
-        )?;
-    } else {
-        connection.execute(
-            "UPDATE history_delivery
-             SET detail = 'the library was restored before it was sent again',
-                 next_attempt_at_ms = NULL, updated_at_ms = ?2, rev = ?3
-             WHERE state = 'unknown' AND detail = ?4 AND (?1 IS NULL OR endpoint_id = ?1)",
-            (endpoint, now_ms, rev, SEND_AGAIN),
-        )?;
-    }
     Ok(())
 }
 
@@ -2746,7 +2727,7 @@ impl crate::History<'_> {
                     return Ok("0".to_owned());
                 };
                 let (endpoint, listener) = endpoint_of(connection, account)?;
-                unmark_restored(connection, Some(endpoint), write.now_ms(), write.rev())?;
+                unmark_restored(connection, endpoint, write.now_ms(), write.rev())?;
 
                 // 1. Gather all pending deliveries (on any observation of a
                 //    counted, non-excluded play, including continuations whose

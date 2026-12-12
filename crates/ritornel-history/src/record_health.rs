@@ -242,6 +242,28 @@ impl crate::History<'_> {
     ) -> Result<LostScrobbles, Error> {
         let signed_in = signed_in.map(str::to_owned);
         self.read(move |connection| {
+            // While a restore hold is active for the signed-in account,
+            // `send_again` marks will be cleared by `release_hold` instead of
+            // sent, so do not hide those `unknown` deliveries.
+            let scrobbling = if scrobbling && let Some(name) = signed_in.as_deref() {
+                let account_uuid: Option<[u8; 16]> = connection
+                    .query_row(
+                        "SELECT public_uuid FROM service_account
+                         WHERE service = 'lastfm' AND account_name = ?1 COLLATE NOCASE",
+                        [name],
+                        |row| row.get("public_uuid"),
+                    )
+                    .optional()?;
+                match account_uuid {
+                    Some(bytes) => {
+                        crate::delivery_store::held_of(connection, crate::Id::from_bytes(bytes))?
+                            .is_none()
+                    }
+                    None => true,
+                }
+            } else {
+                scrobbling
+            };
             let mut statement = connection.prepare(
                 "WITH lost AS (
                    SELECT d.id, d.updated_at_ms, d.detail FROM history_delivery d
@@ -309,7 +331,8 @@ impl crate::History<'_> {
                          -- Deliberately broader than `contested_by_legacy_withdrawal`:
                          -- SQL lacks Unicode track normalization, so any nearby unpaired
                          -- legacy `already_scrobbled` withdrawal on another play keeps
-                         -- this echo contested until the next recheck resolves it.
+                         -- this echo contested until a recheck, which compares track
+                         -- names, can tell them apart.
                          AND NOT EXISTS (
                            SELECT 1 FROM history_delivery legacy
                            WHERE legacy.endpoint_id = d.endpoint_id

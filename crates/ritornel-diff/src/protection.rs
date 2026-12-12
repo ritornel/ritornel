@@ -20,15 +20,15 @@ struct Taken {
 
 pub(super) struct Protection {
     pub(super) db: Connection,
-    taken: Option<i64>,
+    has_holds: bool,
 }
 
 impl Protection {
     pub(super) fn new(kind: Database, source: &Input, backup: &Path) -> Result<Self> {
         let db = crate::database::scratch()?;
         source.attach(&db, "source")?;
-        let taken = match kind {
-            Database::Library => holds(&db, backup)?,
+        let has_holds = match kind {
+            Database::Library => holds(&db, backup)?.is_some(),
             Database::Server => {
                 db.execute_batch(
                     "CREATE TEMP TABLE protected_server_setting (
@@ -40,15 +40,15 @@ impl Protection {
                     WHERE scrobble_from_ms IS NOT NULL
                     ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json;",
                 )?;
-                None
+                false
             }
         };
         db.execute_batch("PRAGMA query_only=ON")?;
-        Ok(Self { db, taken })
+        Ok(Self { db, has_holds })
     }
 
     pub(super) fn select(&self, table: &str, layout: &Layout) -> String {
-        if table == "server_setting" || (table == "library_setting" && self.taken.is_some()) {
+        if table == "server_setting" || (table == "library_setting" && self.has_holds) {
             return layout.select(&format!("protected_{table}"));
         }
         let columns = layout
@@ -63,18 +63,7 @@ impl Protection {
         if table == "service_session" && column == "scrobble_from_ms" {
             return "NULL".into();
         }
-        let Some(taken) = self.taken.filter(|_| table == "history_delivery") else {
-            return column.into();
-        };
-        let after = match column {
-            "detail" => "'the library was restored before it was sent again'".into(),
-            "reason_code" => "'restored_unmarked'".into(),
-            "next_attempt_at_ms" => "NULL".into(),
-            "updated_at_ms" => taken.to_string(),
-            "rev" => "(SELECT coalesce(max(rev),0) FROM library_revision)".into(),
-            _ => return column.into(),
-        };
-        format!("iif(state='unknown' AND reason_code='send_again', {after},{column})")
+        column.into()
     }
 }
 

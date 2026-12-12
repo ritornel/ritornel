@@ -1796,8 +1796,8 @@ mod tests {
         };
 
         // Starting on the v1 hub must take the pre-migration backup (calling
-        // `hold_sending` -> `unmark_restored` on the still-v1 copy) and then
-        // migrate the live database to v2 cleanly.
+        // `hold_sending` on the still-v1 copy without touching
+        // `history_delivery`) and then migrate the live database to v2 cleanly.
         start(dir.root().to_owned())
             .await
             .unwrap()
@@ -1818,9 +1818,10 @@ mod tests {
         assert_eq!(reason_code.as_deref(), Some("send_again"));
         drop(live);
 
-        // Restoring the pre-migration v1 backup copy (where `hold_sending`
-        // cleared the legacy SEND_AGAIN mark) must also start and migrate to v2
-        // with `reason_code = 'restored_unmarked'`.
+        // Restoring the pre-migration v1 backup copy must migrate cleanly to
+        // v2, keep the per-account restore hold active so nothing is sent and
+        // `lost_scrobbles` still surfaces the row, and unmark it to
+        // `restored_unmarked` when `release_hold` lifts the hold.
         let snapshots = finished(&dir.backups());
         assert_eq!(snapshots.len(), 1, "expected one pre-migration backup");
         let snapshot = &snapshots[0];
@@ -1830,6 +1831,44 @@ mod tests {
         std::fs::copy(snapshot.join("library.db"), restored.join("library.db")).unwrap();
 
         start(restored.clone()).await.unwrap().stop().await.unwrap();
+
+        let account = Id::from_bytes([0x16u8; 16]);
+        let restored_lib = ritornel_engine::LibraryStore::open(
+            &restored.join("library.db"),
+            identity.server_id,
+            clock.clone(),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        assert!(
+            restored_lib
+                .history()
+                .held_for_import(account)
+                .unwrap()
+                .and_then(|h| h.since_ms)
+                .is_some(),
+            "restored backup must keep stamped restore hold"
+        );
+        assert!(
+            restored_lib
+                .history()
+                .take_due_deliveries(account, 0, 50)
+                .unwrap()
+                .is_empty(),
+            "held account must not take send_again deliveries"
+        );
+        assert_eq!(
+            restored_lib
+                .history()
+                .lost_scrobbles(0, Some("someone"), true)
+                .unwrap()
+                .unknown
+                .map(|f| f.count),
+            Some(1),
+            "held send_again row stays surfaced in lost_scrobbles"
+        );
+        assert!(restored_lib.history().release_hold(account).unwrap());
+        drop(restored_lib);
 
         let restored_db = rusqlite::Connection::open(restored.join("library.db")).unwrap();
         let (restored_v, restored_reason): (i64, Option<String>) = restored_db

@@ -6979,8 +6979,10 @@ fn a_scrobble_to_be_sent_again_when_a_backup_was_taken_is_not_sent_by_the_librar
                 .unwrap();
         }
         // The server it was taken from may send it now. The library restored
-        // sends nothing while it is held, and nothing once it is not.
+        // sends nothing while it is held, keeps surfacing it in lost_scrobbles
+        // even with scrobbling on, and sends nothing once released.
         assert!(due_seconds(&at, account).is_empty());
+        assert_eq!(unknown_lost(&at), 1);
         let released = start + 10 * HOUR;
         at.clock.set(released);
         assert!(at.library.history().release_hold(account).unwrap());

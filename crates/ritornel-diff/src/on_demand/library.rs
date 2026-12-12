@@ -27,11 +27,6 @@ pub(super) fn expect_restore(
             |r| r.get(0),
         )
         .map_err(|_| "library.library_revision: missing first-start revision")?;
-    let backup_rev: i64 = db.query_row(
-        "SELECT coalesce(max(rev),0) FROM library_revision",
-        [],
-        |r| r.get(0),
-    )?;
     counts.insert("library_meta", 1);
     counts.insert(
         "library_revision",
@@ -57,13 +52,5 @@ pub(super) fn expect_restore(
         [],
     )?;
     counts.insert("library_setting", settings);
-    let deliveries = db.execute(
-        "UPDATE history_delivery SET reason_code='restored_unmarked',
-            detail='the library was restored before it was sent again',
-            next_attempt_at_ms=NULL,updated_at_ms=?1,rev=?2
-         WHERE state='unknown' AND reason_code='send_again'",
-        (taken, backup_rev),
-    )?;
-    counts.insert("history_delivery", deliveries);
     Ok(())
 }
