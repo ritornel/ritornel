@@ -70,6 +70,15 @@ FROM candidates
 JOIN history_observation AS o ON o.id = candidates.scrobble
 WHERE delivery.id = candidates.delivery
   AND candidates.imports = 1 AND candidates.deliveries = 1
+  -- A version 1 library may have stopped halfway through its restore
+  -- import. Leave those rows for the account's joint matching at release.
+  AND NOT EXISTS (
+    SELECT 1 FROM service_account a
+    JOIN library_setting h ON a.public_uuid = unhex(substr(h.key, -36), '-')
+    WHERE a.endpoint_id = delivery.endpoint_id
+      AND h.key GLOB 'scrobbling.held_until_import.*'
+      AND o.ingested_at_revision > h.rev
+  )
   AND NOT EXISTS (
     SELECT 1 FROM history_adjustment_target t
     JOIN history_adjustment a ON a.observation_id = t.adjustment_id

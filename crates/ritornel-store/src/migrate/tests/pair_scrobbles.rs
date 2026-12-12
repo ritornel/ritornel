@@ -238,6 +238,42 @@ fn stricter_name_check_cannot_create_a_unique_match() {
 }
 
 #[test]
+fn interrupted_restore_leaves_new_evidence_for_the_held_account() {
+    for endpoint in [2, 3] {
+        let mut db = library();
+        let account = crate::Id::from_bytes([0xab; 16]);
+        db.execute(
+            "INSERT INTO source(id,public_uuid,role,kind,name,created_at_ms,rev)
+             VALUES (2,randomblob(16),'items','lastfm','Account',10,5)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO service_account VALUES (1,?1,'lastfm','Account',1,?2,2,10,5)",
+            (account.as_bytes(), endpoint),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO library_setting(key,value_json,rev) VALUES (?1,?2,7)",
+            (
+                format!("scrobbling.held_until_import.{account}"),
+                r#"{"takenAtMs":100,"sinceMs":200}"#,
+            ),
+        )
+        .unwrap();
+        delivery(&db, 1, "unknown", 10);
+        delivery(&db, 2, "pending", 10);
+        delivery(&db, 3, "accepted", 20);
+        // Only the first import arrived in the incomplete read. The
+        // second was already present when the backup was made.
+        import(&db, 11, 10_000, 8, "North Window", "Blue Glass");
+        import(&db, 12, 20_000, 6, "South Window", "Green Glass");
+        run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
+        assert_eq!(links(&db), [(endpoint != 2).then_some(11), None, Some(12)]);
+    }
+}
+
+#[test]
 fn legacy_sends_require_evidence_newer_than_the_dispatch_bound() {
     let mut db = library();
     for (id, state) in [(1, "unknown"), (2, "accepted"), (3, "sending")] {
