@@ -63,39 +63,16 @@ pub fn pending_migrations(path: &Path, database: Database) -> Result<Option<Pend
 /// read. A file that is missing or empty is accepted, and one that is not a
 /// SQLite database is left for opening it to report.
 ///
-/// A database with no write-ahead log to replay is read as immutable, and
-/// nothing on disk is made or changed. One with a non-empty `-wal` beside
-/// it or beside the file a link names, or with a path SQLite cannot be
-/// given as text, is read in place, read-only: SQLite reads through the log
-/// and cannot checkpoint it, so the database and its log stay as they were,
-/// and only the `-shm` index beside them may be made or updated.
+/// The file is read in place ([`crate::sqlite::open_read_only_in_place`]):
+/// the database and any log it has stay as they were.
 pub fn check_schema(path: &Path, database: Database) -> Result<(), Error> {
-    let file = match path.canonicalize() {
+    match std::fs::metadata(path) {
+        Ok(file) if file.len() == 0 => return Ok(()),
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        found => found.map_err(Error::Io)?,
-    };
-    if std::fs::metadata(&file).map_err(Error::Io)?.len() == 0 {
-        return Ok(());
+        Err(error) => return Err(Error::Io(error)),
     }
-    let mut logged = false;
-    for db in [path, file.as_path()] {
-        let mut wal = db.as_os_str().to_owned();
-        wal.push("-wal");
-        match std::fs::metadata(&wal) {
-            Ok(meta) => logged |= meta.len() > 0,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::Io(error)),
-        }
-    }
-    let connection = match path.to_str().filter(|_| !logged) {
-        Some(text) => Connection::open_with_flags(
-            format!("{}&immutable=1", crate::sqlite::read_only_uri(text)),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        )
-        .map_err(Error::from),
-        None => Location::File(path.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY),
-    };
-    let checked = connection
+    let checked = crate::sqlite::open_read_only_in_place(path)
         .and_then(|connection| migrate::check_compatible(&connection, database.migrations()));
     match checked {
         Err(Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _)))

@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -145,6 +145,37 @@ pub fn read_only_uri(path: &str) -> String {
     }
     uri.push_str("?mode=ro");
     uri
+}
+
+/// Opens the database at `path`, which nothing is writing, read-only and
+/// leaves no new `-wal` or `-shm` beside one that was closed cleanly.
+///
+/// A database with no write-ahead log to replay is read as immutable, and
+/// nothing on disk is made or changed. An immutable read ignores a log, so
+/// a database with a non-empty `-wal` beside it or beside the file a link
+/// names is read through its log instead, as is one whose path SQLite
+/// cannot be given as text. That read cannot checkpoint, so the database
+/// and its log stay as they were, and only the `-shm` index beside them may
+/// be made or updated.
+pub fn open_read_only_in_place(path: &Path) -> Result<Connection, Error> {
+    let file = path.canonicalize().map_err(Error::Io)?;
+    let mut logged = false;
+    for db in [path, file.as_path()] {
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        match std::fs::metadata(&wal) {
+            Ok(meta) => logged |= meta.len() > 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
+    match path.to_str().filter(|_| !logged) {
+        Some(text) => Ok(Connection::open_with_flags(
+            format!("{}&immutable=1", read_only_uri(text)),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?),
+        None => Location::File(path.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY),
+    }
 }
 
 /// Policy used if rolling back an active transaction after a writer panic fails.

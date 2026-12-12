@@ -1524,6 +1524,10 @@ async fn interrupted_creation_blocks_join() {
             let refused = join_as(&desk_client, command, &link).await.unwrap_err();
             assert_eq!(code(&refused), Some(ErrorCode::Conflict), "{refused}");
             assert_eq!(reason(&refused), None);
+            assert!(
+                refused.to_string().contains("interrupted creation"),
+                "{refused}"
+            );
             assert!(status(&hub_client).await.satellites.is_empty());
             assert_eq!(active(&scratch), 0);
         }
@@ -1539,6 +1543,55 @@ async fn interrupted_creation_blocks_join() {
         assert_eq!(status(&desk_client).await.role, ServerRole::Hub);
         let created = desk_client.call::<LibraryCreate>(&create).await.unwrap();
         assert_eq!(created.library_id, local.library_id.into());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_claim_is_finished_by_sending_creation_again() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (_hub, _hub_client, desk, desk_client) = two(&scratch).await;
+        let create = interrupt_creation(&scratch, &desk_client).await;
+        let path = scratch.data_dir("desk").join("library.db");
+        let local = ritornel_engine::LibraryStore::check(&path, desk.server_id()).unwrap();
+
+        let created = desk_client.call::<LibraryCreate>(&create).await.unwrap();
+        assert_eq!(created.library_id, local.library_id.into());
+        assert_eq!(status(&desk_client).await.role, ServerRole::Hub);
+        drop(desk_client);
+        desk.stop().await.unwrap();
+
+        // `server.db` holds the claim, so the next start opens it as a hub.
+        let desk = start(&scratch, "desk").await;
+        let desk_client = client(&scratch, "desk", &desk).await;
+        assert_eq!(status(&desk_client).await.role, ServerRole::Hub);
+        let again = desk_client.call::<LibraryCreate>(&create).await.unwrap();
+        assert_eq!(again, created);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hub_is_told_it_has_its_own_library_when_it_joins() {
+    bounded(async {
+        let scratch = Scratch::new();
+        let (hub, hub_client, _desk, desk_client) = two(&scratch).await;
+        desk_client
+            .call::<LibraryCreate>(&LibraryCreateParams {
+                command_id: key().into(),
+            })
+            .await
+            .unwrap();
+        let link = invite(&hub, &hub_client).await;
+        let refused = join(&desk_client, &link).await.unwrap_err();
+        assert_eq!(code(&refused), Some(ErrorCode::Conflict), "{refused}");
+        assert_eq!(reason(&refused), None);
+        let said = refused.to_string();
+        assert!(said.contains("is the hub of its own library"), "{said}");
+        assert!(!said.contains("library.db"), "{said}");
+        assert_eq!(status(&desk_client).await.role, ServerRole::Hub);
+        assert!(status(&hub_client).await.satellites.is_empty());
     })
     .await;
 }
@@ -1586,9 +1639,9 @@ async fn local_creation_wins_while_join_waits_for_the_hub() {
             let scratch = Scratch::new();
             let (hub, hub_client, desk, desk_client) = two(&scratch).await;
             let (relay, joining) = delayed_join(&scratch, &hub, &hub_client, &desk).await;
-            let role = if interrupted {
+            let (role, why) = if interrupted {
                 interrupt_creation(&scratch, &desk_client).await;
-                ServerRole::Unassigned
+                (ServerRole::Unassigned, "interrupted creation")
             } else {
                 desk_client
                     .call::<LibraryCreate>(&LibraryCreateParams {
@@ -1596,7 +1649,7 @@ async fn local_creation_wins_while_join_waits_for_the_hub() {
                     })
                     .await
                     .unwrap();
-                ServerRole::Hub
+                (ServerRole::Hub, "is the hub of its own library")
             };
             relay.hold(false);
             let refused = joining.await.unwrap().unwrap_err();
@@ -1606,6 +1659,7 @@ async fn local_creation_wins_while_join_waits_for_the_hub() {
                 Some("link_changed"),
                 "{refused}"
             );
+            assert!(refused.to_string().contains(why), "{refused}");
             let held = status(&desk_client).await;
             assert_eq!((held.role, held.hub), (role, None));
             ritornel_engine::LibraryStore::check(

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -849,9 +849,9 @@ impl LibraryStore {
 
     /// What `library_meta` says in the library at `path`, if the server
     /// `server_id` may write it. It refuses with [`Error::NotTheHub`] and
-    /// [`Error::NoLibrary`] as [`open`](Self::open) does, and reads on a
-    /// read-only connection, so nothing in the file changes, its journal
-    /// mode included.
+    /// [`Error::NoLibrary`] as [`open`](Self::open) does, and reads the file
+    /// in place ([`sqlite::open_read_only_in_place`]), so nothing in it
+    /// changes, its journal mode included.
     pub fn check(path: &Path, server_id: Id) -> Result<LibraryMeta, Error> {
         sqlite::assert_version()?;
         // SQLite would make the file, and a library is never made by
@@ -859,7 +859,7 @@ impl LibraryStore {
         if !path.try_exists().unwrap_or(true) {
             return Err(Error::NoLibrary);
         }
-        let connection = Location::File(path.to_owned()).open(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = sqlite::open_read_only_in_place(path)?;
         let meta = read_meta(&connection)?.ok_or(Error::NoLibrary)?;
         if meta.hub != Some(server_id) {
             return Err(not_the_hub(&meta, server_id));
@@ -2837,6 +2837,84 @@ mod tests {
         let written = store.write(setting_request(None), set("more")).unwrap();
         assert_eq!(written.revision, 3);
         assert_eq!(settings(&store), ["kept|2", "more|3"]);
+    }
+
+    #[test]
+    fn check_leaves_nothing_beside_a_closed_library() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
+        let (store, _) = create_on_disk(&path).unwrap();
+        let created = store.meta().unwrap();
+        store.close().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        // Bytes 18 and 19 of the header say the file is in WAL mode.
+        assert_eq!(before.get(18..20), Some(&[2, 2][..]));
+
+        assert_eq!(LibraryStore::check(&path, id(0x11)).unwrap(), created);
+        let refused = LibraryStore::check(&path, id(0x22));
+        assert!(
+            matches!(refused, Err(Error::NotTheHub { .. })),
+            "{refused:?}"
+        );
+        assert!(std::fs::read(&path).unwrap() == before);
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, ["library.db"]);
+    }
+
+    /// A copy of a new library whose `library_meta` row is only in its
+    /// `-wal`, as a server killed before a checkpoint leaves it.
+    fn library_in_its_log(dir: &tempfile::TempDir) -> PathBuf {
+        let live = tempfile::TempDir::new().unwrap();
+        let store = create_on_disk(&library_db(&live)).unwrap().0;
+        let path = library_db(dir);
+        for suffix in ["", "-wal"] {
+            let name = format!("library.db{suffix}");
+            std::fs::copy(live.path().join(&name), dir.path().join(&name)).unwrap();
+        }
+        drop(store);
+        let uri = format!(
+            "{}&immutable=1",
+            sqlite::read_only_uri(path.to_str().unwrap())
+        );
+        let main = Connection::open(uri).unwrap();
+        assert_eq!(read_meta(&main).unwrap(), None);
+        path
+    }
+
+    #[test]
+    fn check_reads_through_an_uncheckpointed_log() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_in_its_log(&dir);
+        let read = || {
+            let wal = std::fs::read(dir.path().join("library.db-wal")).unwrap();
+            (std::fs::read(&path).unwrap(), wal)
+        };
+        let before = read();
+
+        let meta = LibraryStore::check(&path, id(0x11)).unwrap();
+        assert_eq!(meta.hub, Some(id(0x11)));
+        let refused = LibraryStore::check(&path, id(0x22));
+        assert!(
+            matches!(refused, Err(Error::NotTheHub { .. })),
+            "{refused:?}"
+        );
+        assert!(read() == before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_reads_the_log_beside_the_file_a_link_names() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_in_its_log(&dir);
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let link = library_db(&elsewhere);
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        let meta = LibraryStore::check(&link, id(0x11)).unwrap();
+        assert_eq!(meta.hub, Some(id(0x11)));
     }
 
     #[test]
