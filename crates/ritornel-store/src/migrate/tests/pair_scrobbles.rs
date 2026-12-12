@@ -136,8 +136,10 @@ fn only_links_change_once() {
     delivery(&db, 3, "sending", 30);
     delivery(&db, 4, "accepted", 40);
     delivery(&db, 5, "accepted", 50);
-    // Two separate tracks can still be distinguished at the same second.
+    // Even different titles leave a shared second unpaired during upgrade.
     delivery(&db, 6, "unknown", 40);
+    delivery(&db, 7, "accepted", 70);
+    delivery(&db, 8, "unknown", 80);
     db.execute(
         "UPDATE history_delivery SET title = 'Sea Fire' WHERE id = 6",
         [],
@@ -145,19 +147,30 @@ fn only_links_change_once() {
     .unwrap();
     import(&db, 11, 9_000, 5, "North Window", "Blue Glass");
     import(&db, 12, 21_999, 4, "North Window", "Blue Glass");
-    import(&db, 13, 30_000, 6, "NORTH WINDOW", "Blue Glass +");
+    import(&db, 13, 30_000, 6, "NORTH WINDOW", "Blue Glass");
     import(&db, 14, 40_000, 6, "South Window", "Green Glass");
     import(&db, 15, 50_000, 6, "North Window", "Blue Glass");
     import(&db, 16, 40_000, 6, "North Window", "Sea Fire");
     // Later evidence cannot have caused the withdrawal, even at its exact second.
     import(&db, 17, 10_000, 6, "North Window", "Blue Glass");
+    import(&db, 18, 70_000, 6, "South Window", "Green Glass");
+    import(&db, 19, 80_000, 6, "North Window", "Blue Glass");
     let before = [
         "history_delivery",
         "history_observation",
         "library_revision",
     ]
     .map(|table| (table, old_rows(&db, table)));
-    let expected = [11, 12, 13, 14, 15, 16].map(Some);
+    let expected = [
+        Some(11),
+        Some(12),
+        Some(13),
+        None,
+        Some(15),
+        None,
+        Some(18),
+        Some(19),
+    ];
     for applied in [1, 0] {
         let result = run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
         assert_eq!(
@@ -179,7 +192,7 @@ fn only_links_change_once() {
 }
 
 #[test]
-fn active_corrections_remove_candidates_even_without_plays() {
+fn backfill_leaves_previously_excluded_and_contested_imports_unpaired() {
     let mut db = library();
     delivery(&db, 1, "unknown", 10);
     delivery(&db, 2, "withdrawn", 20);
@@ -194,13 +207,34 @@ fn active_corrections_remove_candidates_even_without_plays() {
         import(&db, id, ms, rev, "North Window", "Blue Glass");
         correction(&db, id + 10, "exclude", id);
     }
-    // The phantom must neither claim the delivery nor hide its genuine twin.
+    // Neither removing a phantom nor revoking an exclusion makes a
+    // contested or previously excluded import certain during upgrade.
     import(&db, 15, 10_000, 6, "North Window", "Blue Glass");
     correction(&db, 31, "revoke", 23);
     correction(&db, 32, "revoke", 24);
     correction(&db, 33, "revoke", 32);
     run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
-    assert_eq!(links(&db), [Some(15), None, Some(13), None]);
+    assert_eq!(links(&db), [None; 4]);
+}
+
+#[test]
+fn stricter_name_check_cannot_create_a_unique_match() {
+    let mut db = library();
+    delivery(&db, 1, "unknown", 10);
+    delivery(&db, 2, "unknown", 20);
+    delivery(&db, 3, "unknown", 30);
+    delivery(&db, 4, "unknown", 30);
+    db.execute(
+        "UPDATE history_delivery SET title='Blue Glass +' WHERE id=4",
+        [],
+    )
+    .unwrap();
+    import(&db, 11, 10_000, 6, "North Window", "Blue Glass +");
+    import(&db, 12, 20_000, 6, "North Window", "Blue Glass +");
+    import(&db, 13, 20_000, 6, "North Window", "Blue Glass");
+    import(&db, 14, 30_000, 6, "North Window", "Blue Glass");
+    run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
+    assert_eq!(links(&db), [None; 4]);
 }
 
 #[test]

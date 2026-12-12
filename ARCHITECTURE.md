@@ -66,7 +66,7 @@ Dependencies point strictly one way, enforced by `scripts/check-deps.py` in CI:
 
 ```text
 ritornel-contract ◄── ritornel-domain ◄── ritornel-audio ◄── ritornel-catalog ◄── ritornel-engine ◄── ritornel-server
-ritornel-contract, ritornel-domain ◄── ritornel-store ◄── ritornel-catalog, ritornel-history, ritornel-transcode, ritornel-playback, ritornel-engine
+ritornel-contract ◄── ritornel-store  ◄── ritornel-catalog, ritornel-history, ritornel-transcode, ritornel-playback, ritornel-engine
 ritornel-domain   ◄── ritornel-catalog, ritornel-history, ritornel-transcode, ritornel-playback, ritornel-engine
 ritornel-audio    ◄── ritornel-transcode, ritornel-playback
 ritornel-history  ◄── ritornel-engine
@@ -85,7 +85,7 @@ Key boundary rules:
 
 - No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`, `ritornel-ui`) links `ritornel-engine`, `ritornel-playback`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, or `rusqlite`. `ritornel-ui` also forbids `ritornel-client`.
 - `ritornel-audio` depends directly only on `ritornel-domain` and (behind `confinement`, on Windows) `ritornel-windows`. It has no SQLite, async runtime, or platform audio dependency.
-- `ritornel-store` depends on `ritornel-contract` and `ritornel-domain` among workspace crates. The library migration that pairs scrobbles uses the domain’s track comparison. It has no async runtime (`tokio`), audio, or network dependency.
+- `ritornel-store` depends directly only on `ritornel-contract` among workspace crates (`scripts/check-deps.py` caps its workspace dependencies to `ritornel-domain` and `ritornel-contract`). It has no async runtime (`tokio`), audio, or network dependency.
 - `ritornel-catalog` and `ritornel-history` never depend on each other; both sit over `ritornel-store`, `ritornel-domain`, and `ritornel-contract`.
 - `ritornel-history` never depends on `ritornel-engine`, `ritornel-audio`, `tokio`, platform audio, or networking.
 - `ritornel-transcode` depends only on `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract` among workspace crates.

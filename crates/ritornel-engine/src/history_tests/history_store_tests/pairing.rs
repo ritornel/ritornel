@@ -462,6 +462,58 @@ fn restored_twin_cannot_prove_an_unanswered_send_was_missing() {
 }
 
 #[test]
+fn corrected_acceptance_releases_the_original_spelling_in_any_order() {
+    for corrected_first in [false, true] {
+        for before_answer in 0..=2 {
+            let at = library();
+            let h = at.library.history();
+            let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+            let start = T0 + 10 * MINUTE;
+            at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+            let due = h.take_due_deliveries(account, 0, 1).unwrap();
+            let corrected = "Paper Kites (Single)";
+            let mut titles = ["Paper Kites", corrected];
+            if corrected_first {
+                titles.reverse();
+            }
+            let import = |title: &&str| {
+                scrobble_keyed(
+                    &at,
+                    account,
+                    title.as_bytes(),
+                    start / 1000,
+                    "Moss Arcade",
+                    title,
+                );
+            };
+            let (early, late) = titles.split_at(before_answer);
+            early.iter().for_each(import);
+            h.settle_deliveries(vec![(
+                due[0].delivery,
+                crate::Settled::Accepted {
+                    artist: due[0].artist.clone(),
+                    title: corrected.to_owned(),
+                },
+            )])
+            .unwrap();
+            late.iter().for_each(import);
+            at.send(&at.listen(2, 0, start + 100, 200_000), PlayRule::CURRENT);
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+            assert!(due_seconds(&at, account).is_empty());
+            assert_eq!(
+                at.count(
+                    "SELECT count(*) FROM history_delivery d
+                     JOIN history_observation o ON o.id = d.scrobble_observation_id
+                     WHERE CAST(o.external_key AS TEXT) = coalesce(d.accepted_title, d.title)"
+                ),
+                2
+            );
+        }
+    }
+}
+
+#[test]
 fn corrected_echo_leaves_the_sent_title_for_a_pending_play() {
     for restored in [false, true] {
         let at = library();
@@ -878,6 +930,35 @@ fn foreign_claim_cannot_move_onto_an_echo() {
         ),
         1
     );
+}
+
+#[test]
+fn short_batch_does_not_strand_a_later_second_or_hide_a_blocked_retry() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    for (key, offset) in [(1, 0), (2, 0), (3, 2000)] {
+        at.send(
+            &at.listen(key, 0, start + offset, 200_000),
+            PlayRule::CURRENT,
+        );
+    }
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 3);
+    let first = h.take_due_deliveries(account, 0, 2).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].timestamp_s, start / 1000);
+    assert_eq!(h.abandon_sending().unwrap(), 1);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    // Arriving after the retry was marked, this evidence blocks only
+    // the retry. An empty first page would stop the sender's loop.
+    scrobble_of(&at, account, start / 1000, "Other artist", "Other title");
+    let remaining = h.take_due_deliveries(account, 0, 1).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_ne!(remaining[0].delivery, first[0].delivery);
+    assert_eq!(due_seconds(&at, account), [start / 1000 + 2]);
+    assert!(due_seconds(&at, account).is_empty());
 }
 
 #[test]

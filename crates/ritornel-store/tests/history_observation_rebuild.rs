@@ -11,6 +11,7 @@ const INITIAL: Migration = *LIBRARY.first().expect("initial library migration");
 const REBUILD: Migration = Migration {
     version: 2,
     name: "0002_rebuild_history_observation",
+    execute: None,
     sql: include_str!("fixtures/rebuild_history_observation.sql"),
 };
 

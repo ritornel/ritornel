@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 ritornel-contract.workspace = true
-ritornel-domain.workspace = true
 blake3.workspace = true
 ed25519-dalek = "3.0.0"
 getrandom = "0.4.3"

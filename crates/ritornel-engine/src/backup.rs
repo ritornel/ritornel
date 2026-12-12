@@ -1148,6 +1148,7 @@ mod tests {
         newer.push(Migration {
             version: current + 1,
             name: "next",
+            execute: None,
             sql: "",
         });
         assert_eq!(
