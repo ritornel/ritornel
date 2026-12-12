@@ -268,6 +268,168 @@ fn corrected_name_reserves_only_one_of_two_exact_imports() {
 }
 
 #[test]
+fn answer_after_two_imports_can_identify_the_earlier_echo() {
+    for corrected_first in [false, true] {
+        let (at, account, start) = unanswered(&[0]);
+        let h = at.library.history();
+        at.send(&at.listen(2, 0, start + 300, 200_000), PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        let due = h.take_due_deliveries(account, 0, 50).unwrap();
+        let corrected = "Paper Kites (Single)";
+        let mut titles = [corrected, "Paper Kites"];
+        if !corrected_first {
+            titles.reverse();
+        }
+        for title in titles {
+            scrobble_keyed(
+                &at,
+                account,
+                title.as_bytes(),
+                start / 1000,
+                "Moss Arcade",
+                title,
+            );
+        }
+        assert_eq!(unknown_lost(&at), 1);
+        h.settle_deliveries(vec![(
+            due[0].delivery,
+            crate::Settled::Accepted {
+                artist: "Moss Arcade".to_owned(),
+                title: corrected.to_owned(),
+            },
+        )])
+        .unwrap();
+        assert_eq!(unknown_lost(&at), 0);
+        assert_eq!(recheck_now(&at, account, None), 0);
+        assert_eq!(
+            h.delivery_counts(account).unwrap(),
+            [("accepted".to_owned(), 2)]
+        );
+        assert_eq!(
+            at.count(
+                "SELECT count(*) FROM history_delivery d
+                 JOIN history_observation o ON o.id = d.scrobble_observation_id
+                 WHERE d.send_revision < o.ingested_at_revision
+                   AND CAST(o.external_key AS TEXT) = d.accepted_title"
+            ),
+            2
+        );
+    }
+}
+
+#[test]
+fn released_echo_can_cover_a_send_that_settled_after_the_import() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    for key in 1..=2 {
+        at.send(&at.listen(key, 0, start, 200_000), PlayRule::CURRENT);
+    }
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+    let take = || h.take_due_deliveries(account, 0, 50).unwrap()[0].delivery;
+    let first = take();
+    let second = take();
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    h.settle_deliveries(vec![
+        (second, crate::Settled::Unknown("timeout".to_owned())),
+        (first, crate::Settled::Refused("refused".to_owned())),
+    ])
+    .unwrap();
+    assert_eq!(recheck_now(&at, account, None), 0);
+    assert_eq!(
+        h.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("refused".to_owned(), 1)]
+    );
+}
+
+#[test]
+fn correction_cannot_claim_an_import_from_before_the_first_send() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    let title = "Paper Kites (Single)";
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", title);
+    let dispatch = || h.take_due_deliveries(account, 0, 50).unwrap()[0].delivery;
+    let id = dispatch();
+    let sent = || at.count("SELECT send_revision FROM history_delivery");
+    let first = sent();
+    h.settle_deliveries(vec![(
+        id,
+        crate::Settled::Later {
+            detail: "try later".to_owned(),
+            at_ms: at.clock.now_ms(),
+        },
+    )])
+    .unwrap();
+    assert_eq!(dispatch(), id);
+    assert_eq!(sent(), first);
+    h.settle_deliveries(vec![(
+        id,
+        crate::Settled::Accepted {
+            artist: "Moss Arcade".to_owned(),
+            title: title.to_owned(),
+        },
+    )])
+    .unwrap();
+    assert_eq!(
+        at.count("SELECT count(scrobble_observation_id) FROM history_delivery"),
+        0
+    );
+    scrobble_keyed(&at, account, b"new", start / 1000, "Moss Arcade", title);
+    assert_eq!(
+        at.count("SELECT count(scrobble_observation_id) FROM history_delivery"),
+        1
+    );
+}
+
+#[test]
+fn corrected_echo_of_an_accepted_twin_still_blocks_a_retry() {
+    let (at, account, start) = unanswered(&[0]);
+    let h = at.library.history();
+    at.send(&at.listen(2, 0, start + 300, 200_000), PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    let delivery = h.take_due_deliveries(account, 0, 50).unwrap()[0].delivery;
+    let title = "Paper Kites (Single)";
+    h.settle_deliveries(vec![(
+        delivery,
+        crate::Settled::Accepted {
+            artist: "Moss Arcade".to_owned(),
+            title: title.to_owned(),
+        },
+    )])
+    .unwrap();
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", title);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(unknown_lost(&at), 1);
+}
+
+#[test]
+fn restore_defers_unknown_echoes_until_the_hold_is_released() {
+    let (at, account, start) = unanswered(&[0]);
+    let h = at.library.history();
+    hold(&at, start + 8 * HOUR);
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(
+        h.delivery_counts(account).unwrap(),
+        [("unknown".to_owned(), 1)]
+    );
+    assert_eq!(unknown_lost(&at), 1);
+    assert!(h.release_hold(account).unwrap());
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(
+        h.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1)]
+    );
+}
+
+#[test]
 fn excluded_pending_play_cannot_claim_a_scrobble() {
     let at = library();
     let h = at.library.history();
@@ -451,6 +613,37 @@ fn import_before_a_late_predecessor_still_covers_the_resume() {
             crate::LostScrobbles::default()
         );
     }
+}
+
+#[test]
+fn small_send_batch_does_not_split_competing_claims() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    for key in 1..=4 {
+        let when = start + i64::from(key) * 1000;
+        at.send(&at.listen(key, 0, when, 200_000), PlayRule::CURRENT);
+    }
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 4);
+    for offset in [0, 1] {
+        scrobble_of(
+            &at,
+            account,
+            start / 1000 + offset,
+            "Moss Arcade",
+            "Paper Kites",
+        );
+    }
+    for offset in [3, 4] {
+        let due = h.take_due_deliveries(account, 0, 1).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].timestamp_s, start / 1000 + offset);
+    }
+    assert_eq!(
+        at.count("SELECT count(scrobble_observation_id) FROM history_delivery"),
+        2
+    );
 }
 
 #[test]
