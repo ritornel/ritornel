@@ -6,9 +6,12 @@
 //! each database creates. A database's schema version is the highest number
 //! in it.
 
+use ritornel_domain::scrobble::same_track;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
+use crate::history_record::ScrobbleRecord;
 use crate::sql_row;
 use crate::sql_row::SelectSpec;
 use crate::{Clock, Error};
@@ -30,6 +33,30 @@ impl Migration {
     fn checksum(&self) -> [u8; 32] {
         Sha256::digest(self.sql.as_bytes()).into()
     }
+
+    /// Keep the pairing rules in the checksummed migration. Only that migration
+    /// needs the domain's track comparison over a typed observation record.
+    fn execute(&self, connection: &Connection) -> rusqlite::Result<()> {
+        if self.name != PAIR_SCROBBLES.name {
+            return connection.execute_batch(self.sql);
+        }
+        let flags = FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY;
+        connection.create_scalar_function("scrobble_matches", 3, flags, |args| {
+            let record: ScrobbleRecord = serde_json::from_slice(args.get_raw(0).as_bytes()?)
+                .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+            Ok(same_track(
+                &record.artist,
+                &record.title,
+                args.get_raw(1).as_str()?,
+                args.get_raw(2).as_str()?,
+            ))
+        })?;
+        let result = connection.execute_batch(self.sql);
+        connection.remove_function("scrobble_matches", 3)?;
+        result
+    }
 }
 
 /// The migrations of `server.db`.
@@ -39,13 +66,22 @@ pub const SERVER: &[Migration] = &[Migration {
     sql: include_str!("../migrations/server/0001_initial.sql"),
 }];
 
+const PAIR_SCROBBLES: Migration = Migration {
+    version: 2,
+    name: "0002_pair_scrobbles",
+    sql: include_str!("../migrations/library/0002_pair_scrobbles.sql"),
+};
+
 /// The migrations of `library.db`. A `v0.1` library is not migrated in
 /// place: its ledger is not this one, and it is refused.
-pub const LIBRARY: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_initial",
-    sql: include_str!("../migrations/library/0001_initial.sql"),
-}];
+pub const LIBRARY: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_initial",
+        sql: include_str!("../migrations/library/0001_initial.sql"),
+    },
+    PAIR_SCROBBLES,
+];
 
 /// What a run did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +224,7 @@ fn apply<'a>(
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
-        transaction.execute_batch(migration.sql).map_err(failed)?;
+        migration.execute(&transaction).map_err(failed)?;
         let dangling = transaction
             .query_row(
                 "PRAGMA foreign_key_check",
@@ -253,6 +289,8 @@ pub fn recorded(connection: &Connection) -> Result<Vec<MigrationRecord>, Error> 
 
 #[cfg(test)]
 mod tests {
+    mod pair_scrobbles;
+
     use super::*;
     use crate::testing::FixedClock;
 

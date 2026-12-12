@@ -66,7 +66,7 @@ Dependencies point strictly one way, enforced by `scripts/check-deps.py` in CI:
 
 ```text
 ritornel-contract ◄── ritornel-domain ◄── ritornel-audio ◄── ritornel-catalog ◄── ritornel-engine ◄── ritornel-server
-ritornel-contract ◄── ritornel-store  ◄── ritornel-catalog, ritornel-history, ritornel-transcode, ritornel-playback, ritornel-engine
+ritornel-contract, ritornel-domain ◄── ritornel-store ◄── ritornel-catalog, ritornel-history, ritornel-transcode, ritornel-playback, ritornel-engine
 ritornel-domain   ◄── ritornel-catalog, ritornel-history, ritornel-transcode, ritornel-playback, ritornel-engine
 ritornel-audio    ◄── ritornel-transcode, ritornel-playback
 ritornel-history  ◄── ritornel-engine
@@ -85,7 +85,7 @@ Key boundary rules:
 
 - No client (`ritornel-client`, `ritornelctl`, `ritornel-desktop-gpui`, `ritornel-ui`) links `ritornel-engine`, `ritornel-playback`, `ritornel-catalog`, `ritornel-history`, `ritornel-transcode`, `ritornel-store`, `ritornel-audio`, or `rusqlite`. `ritornel-ui` also forbids `ritornel-client`.
 - `ritornel-audio` depends directly only on `ritornel-domain` and (behind `confinement`, on Windows) `ritornel-windows`. It has no SQLite, async runtime, or platform audio dependency.
-- `ritornel-store` depends directly only on `ritornel-contract` among workspace crates (`scripts/check-deps.py` caps its workspace dependencies to `ritornel-domain` and `ritornel-contract`). It has no async runtime (`tokio`), audio, or network dependency.
+- `ritornel-store` depends on `ritornel-contract` and `ritornel-domain` among workspace crates. The library migration that pairs scrobbles uses the domain’s track comparison. It has no async runtime (`tokio`), audio, or network dependency.
 - `ritornel-catalog` and `ritornel-history` never depend on each other; both sit over `ritornel-store`, `ritornel-domain`, and `ritornel-contract`.
 - `ritornel-history` never depends on `ritornel-engine`, `ritornel-audio`, `tokio`, platform audio, or networking.
 - `ritornel-transcode` depends only on `ritornel-store`, `ritornel-audio`, `ritornel-domain`, and `ritornel-contract` among workspace crates.
@@ -133,6 +133,7 @@ Key boundary rules:
 | Mixed-version contract negotiation and additive wire tolerance | `crates/ritornel-conformance-server/tests/mixed_version.rs::current_satellite_joins_floor_compatible_hub_with_capability_degradation`, `crates/ritornel-conformance-server/tests/mixed_version.rs::current_satellite_joins_newer_hub_with_additive_wire_tolerance`, `crates/ritornel-conformance-server/tests/mixed_version.rs::strict_deny_unknown_fields_enforced_against_real_hub` | Uses synthetic peers; live older-floor binary testing is deferred while `MIN_CONTRACT_VERSION == CONTRACT_VERSION`. |
 | Transport and credential gating (TLS required for link tokens and off-loopback owner auth) | `apps/server/src/listener/auth_tests.rs::rejects_owner_credential`, `apps/server/src/listener/auth_tests.rs::revokes_link_credential` | Link tokens seen over plain HTTP are revoked immediately. |
 | Real-time audio callback heap-allocation ban | `crates/ritornel-playback-alloc-test/tests/callback_zero_alloc.rs::audio_callback_does_zero_heap_allocations_across_full_lifecycle` | Counting `#[global_allocator]` checks zero heap allocations and deallocations in the callback; it does not check locks or syscalls. |
+| One imported scrobble per delivery and one delivery per import | `crates/ritornel-store/src/migrate/tests/pair_scrobbles.rs::link_requires_a_unique_scrobble_of_the_destination`, `crates/ritornel-engine/src/history_tests/history_store_tests/pairing.rs::restore_reserves_the_pre_backup_withdrawal` | The library checks the observation kind, endpoint and uniqueness. Both restore paths preserve prior pairings. |
 | Backup/restore verification | `crates/ritornel-diff/tests/offline.rs::restore_accepts_protected_backup`, `crates/ritornel-diff/tests/offline.rs::restore_accepts_durable_only_backup`, `apps/server/tests/integration/restore_diff.rs::restored_on_demand_backup_differs_only_in_the_seven_documented_tables` | Offline verification of durable-only backups and the first start of a whole-database on-demand restore. |
 | Replica snapshot export fails closed during pending rebuilds | `crates/ritornel-store/src/replica.rs::export_catalog_replica_refuses_mid_rebuild`, `crates/ritornel-store/src/replica.rs::export_catalog_replica_refuses_unprojected_library` | Covers snapshot export only; offline satellite browsing is not shipped. |
 | Test timing hygiene, doc citations, build versions, commit trailers, and licences/advisories | `scripts/check-test-sleeps.py`, `scripts/check-docs.py`, `scripts/check-build-version.py`, `scripts/check-commit-trailers.py`, `mise run licenses` | Run as part of `mise run check`. |

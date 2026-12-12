@@ -252,7 +252,7 @@ impl crate::History<'_> {
                      WHERE ?1 = 'refused' AND state = 'accepted' AND detail IS NULL
                      GROUP BY endpoint_id) taken
                      ON taken.endpoint_id = d.endpoint_id
-                   WHERE d.state = ?1 AND d.rev > ?2
+                   WHERE d.state = ?1 AND d.rev > ?2 AND d.scrobble_observation_id IS NULL
                      AND NOT (d.state = 'withdrawn' AND d.detail IS ?3)
                      -- Prefer the primary's withdrawal, or the first loss
                      -- if it has no delivery. A deferred resumption cannot
@@ -280,14 +280,7 @@ impl crate::History<'_> {
                        d.endpoint_id = (SELECT endpoint_id FROM service_account
                                         WHERE service = 'lastfm'
                                           AND account_name = ?4 COLLATE NOCASE)
-                       AND d.rev > coalesce(taken.rev, 0)))
-                     -- Its echo, imported from the account it was sent to, joined its play.
-                     AND NOT EXISTS (
-                       SELECT 1 FROM play_event_observation mine
-                       JOIN play_event_observation theirs ON theirs.play_event_id = mine.play_event_id
-                       JOIN history_observation echo ON echo.id = theirs.observation_id
-                       WHERE mine.observation_id = d.observation_id
-                         AND echo.endpoint_id = d.endpoint_id AND echo.kind = 'scrobble_import'))
+                       AND d.rev > coalesce(taken.rev, 0))))
                  SELECT count(*), min(updated_at_ms),
                         (SELECT detail FROM lost ORDER BY updated_at_ms DESC, id DESC LIMIT 1)
                  FROM lost",

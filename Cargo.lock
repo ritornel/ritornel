@@ -2678,6 +2678,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "ritornel-contract",
+ "ritornel-domain",
  "rusqlite",
  "serde",
  "serde_json",

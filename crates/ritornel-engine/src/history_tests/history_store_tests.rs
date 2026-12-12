@@ -8,6 +8,7 @@
 
 use ritornel_store::{InvalidationSet, WriteScope};
 mod external;
+mod pairing;
 
 use std::sync::Arc;
 
