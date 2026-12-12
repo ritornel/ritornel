@@ -4623,6 +4623,40 @@ fn three_listens(at: &Library, start: i64) -> [ListenRecord; 3] {
 }
 
 #[test]
+fn deferred_resumption_cannot_hide_a_withdrawn_primary() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    let (first, last) = continued_listens(&at, start, false);
+    at.send(&last, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    let due = h.take_due_deliveries(account, 0, 1).unwrap();
+    let later = start + HOUR;
+    h.settle_deliveries(vec![(
+        due[0].delivery,
+        crate::Settled::Later {
+            detail: "try later".to_owned(),
+            at_ms: later,
+        },
+    )])
+    .unwrap();
+    at.send(&first, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    exclude_listen(&at, first.observation_id.into());
+    for now in [later - 1, later] {
+        at.clock.set(now);
+        assert!(due_seconds(&at, account).is_empty());
+        assert_eq!(
+            at.count("SELECT count(*) FROM history_delivery WHERE state = 'pending'"),
+            i64::from(now < later)
+        );
+        let lost = h.lost_scrobbles(0, Some("someone"), true).unwrap();
+        assert_eq!(lost.withdrawn.map(|loss| loss.count), Some(1));
+    }
+}
+
+#[test]
 fn retired_resumption_is_lost_when_an_untrusted_start_preempts_its_replacement() {
     let at = library();
     let h = at.library.history();

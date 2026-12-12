@@ -262,8 +262,10 @@ impl crate::History<'_> {
                        JOIN history_delivery other ON other.observation_id = part.observation_id
                        WHERE mine.observation_id = d.observation_id
                          AND other.endpoint_id = d.endpoint_id AND other.id <> d.id
-                         AND (other.state <> 'withdrawn' OR other.detail IS ?3
-                              OR (other.rev, other.id) > (d.rev, d.id))))
+                         AND (other.state NOT IN ('pending', 'withdrawn')
+                              OR (other.state = 'pending' AND part.role = 'primary')
+                              OR (other.state = 'withdrawn' AND
+                                  (other.detail IS ?3 OR (other.rev, other.id) > (d.rev, d.id))))))
                      -- One an import found missing waits to be sent again.
                      AND NOT (?6 AND d.state = 'unknown' AND coalesce(d.detail, '') = ?5
                               AND d.endpoint_id IS (SELECT endpoint_id FROM service_account
