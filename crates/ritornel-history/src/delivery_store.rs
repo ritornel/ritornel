@@ -172,6 +172,15 @@ struct Start {
 }
 
 impl Start {
+    fn saved(observation: i64, snapshot: &Snapshot) -> Self {
+        Self {
+            observation,
+            second: snapshot.timestamp_s,
+            artist: snapshot.artist.clone(),
+            title: snapshot.title.clone(),
+        }
+    }
+
     fn of(play: &UnplannedListen) -> Self {
         Self {
             observation: play.observation,
@@ -180,6 +189,12 @@ impl Start {
             title: play.title.clone(),
         }
     }
+}
+
+/// Exact names match in the start's whole second and either adjacent second.
+fn exact_window_ms(second: i64) -> (i64, i64) {
+    let at = second.saturating_mul(1000);
+    (at.saturating_sub(1000), at.saturating_add(1999))
 }
 
 /// A withdrawal can now name a different start than its own listen's.
@@ -278,12 +293,7 @@ fn withdrawals(
         let PendingCheck::Send(snapshot) = &row.check else {
             return None;
         };
-        (!row.again).then(|| Start {
-            observation: row.observation,
-            second: snapshot.timestamp_s,
-            artist: snapshot.artist.clone(),
-            title: snapshot.title.clone(),
-        })
+        (!row.again).then(|| Start::saved(row.observation, snapshot))
     });
     for start in new.iter().map(Start::of).chain(pending) {
         let primary = start.observation;
@@ -310,9 +320,8 @@ fn withdrawals(
             choices.push((id, current.clone()));
         }
         let mut offer = |start: &Start| -> Result<bool, Error> {
-            let at = start.second.saturating_mul(1000);
-            let mut rows =
-                imports.query((endpoint, at.saturating_sub(1000), at.saturating_add(1999)))?;
+            let (from, to) = exact_window_ms(start.second);
+            let mut rows = imports.query((endpoint, from, to))?;
             let before = choices.len();
             while let Some(row) = rows.next()? {
                 let id = row.get("id")?;
@@ -1004,12 +1013,7 @@ fn may_have_arrived(
     sent: &Snapshot,
     checked_at_ms: i64,
 ) -> Result<bool, Error> {
-    let start = Start {
-        observation,
-        second: sent.timestamp_s,
-        artist: sent.artist.clone(),
-        title: sent.title.clone(),
-    };
+    let start = Start::saved(observation, sent);
     if possible_import(connection, endpoint, &start, checked_at_ms)? {
         return Ok(true);
     }
@@ -1038,12 +1042,12 @@ fn possible_import(
                     OR (owner.state IN ('unknown', 'accepted') AND owner.updated_at_ms > ?5)
                     OR (owner.state = 'accepted' AND owner.detail IS NOT ?6))))",
     )?;
-    let start = sent.second.saturating_mul(1000);
+    let (from, to) = exact_window_ms(sent.second);
     let mut rows = statement.query((
         endpoint,
-        start.saturating_sub(1000),
-        start.saturating_add(1999),
-        start,
+        from,
+        to,
+        sent.second.saturating_mul(1000),
         checked_at_ms.saturating_sub(RECHECK_AFTER_MS),
         ECHO_IMPORTED,
     ))?;
@@ -2436,14 +2440,13 @@ fn match_exact<'a>(
 
 /// An exact copy of a play cannot prove the service renamed another
 /// track. This includes covered plays and players with scrobbling off.
-fn correction_import(
+fn correction_import<'a>(
     connection: &Connection,
     endpoint: i64,
     listener: i64,
     second: i64,
-    choices: &[usize],
-    imports: &[RestoreImport],
-) -> Result<Option<usize>, Error> {
+    choices: &[(usize, &'a RestoreImport)],
+) -> Result<Option<(usize, &'a RestoreImport)>, Error> {
     if connection
         .prepare_cached(
             "SELECT 1 FROM history_delivery WHERE endpoint_id = ?1 AND sent_at_s = ?2
@@ -2453,44 +2456,35 @@ fn correction_import(
     {
         return Ok(None);
     }
-    let at = second.saturating_mul(1000);
+    let (from, to) = exact_window_ms(second);
     let mut played = connection.prepare_cached(&format!(
         "{} AND pe.event_at_ms BETWEEN ?2 AND ?3
             AND pe.counts = 1 AND pe.excluded = 0",
         listener_plays()
     ))?;
     let mut names = played
-        .query_map((listener, at, at.saturating_add(999)), UnplannedRow::read)?
+        .query_map((listener, from, to), UnplannedRow::read)?
         .filter_map(|row| row.map(|r| r.artist.zip(r.title)).transpose())
         .collect::<Result<Vec<_>, _>>()?;
     // A play can have moved or been renamed since its delivery was queued.
     let mut saved = connection.prepare_cached(
-        "SELECT artist, title FROM history_delivery WHERE endpoint_id = ?1 AND sent_at_s = ?2
+        "SELECT artist, title FROM history_delivery
+         WHERE endpoint_id = ?1 AND sent_at_s BETWEEN ?2 AND ?3
          UNION ALL
          SELECT accepted_artist, accepted_title FROM history_delivery
-         WHERE endpoint_id = ?1 AND sent_at_s = ?2 AND state = 'accepted'",
+         WHERE endpoint_id = ?1 AND sent_at_s BETWEEN ?2 AND ?3 AND state = 'accepted'",
     )?;
-    for row in saved.query_map((endpoint, second), |row| {
-        Ok((row.get("artist")?, row.get("title")?))
-    })? {
+    let seconds = (endpoint, from.div_euclid(1000), to.div_euclid(1000));
+    for row in saved.query_map(seconds, |row| Ok((row.get("artist")?, row.get("title")?)))? {
         names.push(row?);
     }
-    let mut only = None;
-    for &index in choices {
-        let Some(import) = imports.get(index) else {
-            continue;
-        };
-        if names
+    let mut available = choices.iter().copied().filter(|(_, import)| {
+        !names
             .iter()
             .any(|(artist, title)| same_track(artist, title, &import.artist, &import.title))
-        {
-            continue;
-        }
-        if only.replace(index).is_some() {
-            return Ok(None);
-        }
-    }
-    Ok(only)
+    });
+    let first = available.next();
+    Ok(first.filter(|_| available.next().is_none()))
 }
 
 /// A correction requires one remaining play and one remaining import
@@ -2498,17 +2492,33 @@ fn correction_import(
 /// including those within a rebooted server's clock tolerance.
 fn match_corrected<'a>(
     connection: &Connection,
+    whole: &HistorySnapshotToken,
     candidates: &'a [Vec<RestoreSend>],
-    imports: &[RestoreImport],
-    by_second: &BTreeMap<i64, Vec<usize>>,
+    mut by_second: BTreeMap<i64, Vec<(usize, &RestoreImport)>>,
     matched: &mut ReconcileMatches<'a>,
     account: (i64, i64),
 ) -> Result<(), Error> {
     let (endpoint, listener) = account;
+    if by_second.is_empty() {
+        return Ok(());
+    }
     let mut claims: BTreeMap<i64, BTreeSet<usize>> = BTreeMap::new();
     for (index, sends) in candidates.iter().enumerate() {
         if matched.contains_key(&index) {
             continue;
+        }
+        // The sender can also withdraw on a trusted resumption that
+        // never had a delivery. Leave its exact matches for that check.
+        if let Some(primary) = sends.first() {
+            let start = Start::saved(primary.observation, &primary.snapshot);
+            for other in alternative_starts(connection, whole, endpoint, &start)? {
+                let (from, to) = exact_window_ms(other.second);
+                for (_, rows) in by_second.range_mut(from.div_euclid(1000)..=to.div_euclid(1000)) {
+                    rows.retain(|(_, row)| {
+                        !same_track(&other.artist, &other.title, &row.artist, &row.title)
+                    });
+                }
+            }
         }
         for send in sends {
             for near in send.seconds() {
@@ -2532,12 +2542,9 @@ fn match_corrected<'a>(
             if choices.is_empty() {
                 continue;
             }
-            let Some(import) =
-                correction_import(connection, endpoint, listener, second, choices, imports)?
+            let Some((import, found)) =
+                correction_import(connection, endpoint, listener, second, choices)?
             else {
-                continue;
-            };
-            let Some(found) = imports.get(import) else {
                 continue;
             };
             if !corrected_track(
@@ -2577,9 +2584,12 @@ fn reconcile(
         Some((lo, hi)) => reconciliation_imports(connection, whole, endpoint, lo, hi, &echoes)?,
         None => Vec::new(),
     };
-    let mut by_second: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    let mut by_second = BTreeMap::<_, Vec<_>>::new();
     for (idx, import) in imports.iter().enumerate() {
-        by_second.entry(import.seconds).or_default().push(idx);
+        by_second
+            .entry(import.seconds)
+            .or_default()
+            .push((idx, import));
     }
     let mut edges = Vec::with_capacity(candidates.len());
     for sends in candidates {
@@ -2589,15 +2599,13 @@ fn reconcile(
             let snapshot = &send.snapshot;
             let mut found = Vec::new();
             for (&sec, indices) in by_second.range(send.seconds()) {
-                for &index in indices {
-                    if let Some(import) = imports.get(index)
-                        && same_track(
-                            &snapshot.artist,
-                            &snapshot.title,
-                            &import.artist,
-                            &import.title,
-                        )
-                    {
+                for &(index, import) in indices {
+                    if same_track(
+                        &snapshot.artist,
+                        &snapshot.title,
+                        &import.artist,
+                        &import.title,
+                    ) {
                         found.push((
                             sec.abs_diff(snapshot.timestamp_s),
                             import.observation,
@@ -2622,18 +2630,15 @@ fn reconcile(
         .chain(edges.iter().flatten().map(|(id, ..)| *id))
         .collect();
     let mut matched = match_exact(connection, echoes, edges)?;
-    for indices in by_second.values_mut() {
-        indices.retain(|&i| {
-            imports
-                .get(i)
-                .is_some_and(|row| !exact.contains(&row.observation))
-        });
-    }
+    by_second.retain(|_, rows| {
+        rows.retain(|(_, row)| !exact.contains(&row.observation));
+        !rows.is_empty()
+    });
     match_corrected(
         connection,
+        whole,
         candidates,
-        &imports,
-        &by_second,
+        by_second,
         &mut matched,
         account,
     )?;
