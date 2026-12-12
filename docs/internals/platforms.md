@@ -119,7 +119,7 @@ What differs between systems sits in a `platform` module in each crate that need
 - Changing the default output moves the stream with no gap.
 - MPRIS handles every call and reports the right track and position.
 - The desktop app follows the server, and menus, shortcuts, and closing the window while playing were verified in the running app.
-- The coast's arithmetic is tested in ritornel/gpui's CI.
+- The coast's arithmetic and Wayland scroll-frame state machine are tested in ritornel/gpui's CI.
 - The server uses 2–3% CPU and 28 MB while playing.
 
 **Windows** (Windows 11, Realtek speakers, 48 kHz shared-mode mix):
