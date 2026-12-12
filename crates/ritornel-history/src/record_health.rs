@@ -217,9 +217,8 @@ fn held_dismissal(connection: &rusqlite::Connection) -> Result<Option<Held>, Err
 pub struct LostScrobbles {
     /// Sent, and never answered: the service may or may not have them.
     pub unknown: Option<Failing>,
-    /// Never sent because their play stopped being eligible. Excludes plays
-    /// the account already has and queue entries superseded by another
-    /// delivery or an eligible new primary.
+    /// Uncovered plays with a withdrawn delivery, once per play and account.
+    /// A new primary can cover an older withdrawal once it has a delivery.
     pub withdrawn: Option<Failing>,
     /// Refused with the request that carried them, which is never sent
     /// again: a key the service no longer takes, or a request it cannot
@@ -254,9 +253,9 @@ impl crate::History<'_> {
                      GROUP BY endpoint_id) taken
                      ON taken.endpoint_id = d.endpoint_id
                    WHERE d.state = ?1 AND d.rev > ?2
-                     AND NOT (d.state = 'withdrawn' AND (d.detail IS ?3 OR d.detail IS ?7))
-                     -- A chain can gain a new primary after a withdrawal.
-                     -- Report only the newest loss on an uncovered play.
+                     AND NOT (d.state = 'withdrawn' AND d.detail IS ?3)
+                     -- An eligible replacement can expire before it is
+                     -- queued. Only actual coverage clears the newest loss.
                      AND (d.state <> 'withdrawn' OR NOT EXISTS (
                        SELECT 1 FROM play_event_observation mine
                        JOIN play_event_observation part ON part.play_event_id = mine.play_event_id
@@ -264,8 +263,7 @@ impl crate::History<'_> {
                        WHERE mine.observation_id = d.observation_id
                          AND other.endpoint_id = d.endpoint_id AND other.id <> d.id
                          AND (other.state <> 'withdrawn' OR other.detail IS ?3
-                              OR (other.detail IS NOT ?7
-                                  AND (other.rev, other.id) > (d.rev, d.id)))))
+                              OR (other.rev, other.id) > (d.rev, d.id))))
                      -- One an import found missing waits to be sent again.
                      AND NOT (?6 AND d.state = 'unknown' AND coalesce(d.detail, '') = ?5
                               AND d.endpoint_id IS (SELECT endpoint_id FROM service_account
@@ -298,7 +296,6 @@ impl crate::History<'_> {
                         signed_in.as_deref(),
                         crate::delivery_store::SEND_AGAIN,
                         scrobbling,
-                        crate::delivery_store::SUPERSEDED,
                     ),
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;

@@ -142,9 +142,6 @@ test_helper! {
     const ALREADY_SCROBBLED: &str = "the account already has this play from another player";
 }
 
-/// Another delivery covers this play or its new primary can be queued.
-pub(crate) const SUPERSEDED: &str = "this queue entry is no longer needed for the play";
-
 const NOT_PRIMARY: &str = "this listen is no longer the start of the play";
 
 test_helper! {
@@ -344,10 +341,9 @@ enum PendingCheck {
     /// Its play is no longer eligible (or its track names changed after an
     /// earlier send attempt): withdraw it and never send.
     Withdraw(&'static str),
-    /// The account has its play from another player, at this second and
-    /// under these names, which a never-tried delivery takes from its play
-    /// as it is now: withdraw it under them, so that the scrobble it claims
-    /// is known by them ([`already_scrobbled`]), and never send.
+    /// The account has this play from another player. Withdraw it under the
+    /// second and names that matched, which may come from a resumption's
+    /// saved snapshot, so [`already_scrobbled`] can honor the claim.
     Scrobbled {
         timestamp_s: i64,
         artist: String,
@@ -461,20 +457,20 @@ impl EligiblePlay {
     }
 }
 
-/// A resumption may have been queued before its predecessor arrived.
-/// Its saved names and second still identify the play after withdrawal.
+/// Every delivery snapshot can identify a sendable play, even after a
+/// withdrawal. Skip the names and second already checked for the primary.
 fn queued_scrobble(
     connection: &Connection,
     whole: &HistorySnapshotToken,
     endpoint: i64,
     play: i64,
+    primary: &Snapshot,
 ) -> Result<Option<PendingCheck>, Error> {
     let mut statement = connection.prepare_cached(
         "SELECT d.sent_at_s, d.artist, d.title
          FROM play_event_observation x
          JOIN history_delivery d ON d.observation_id = x.observation_id
-         WHERE x.play_event_id = ?1 AND x.role <> 'primary'
-           AND d.endpoint_id = ?2
+         WHERE x.play_event_id = ?1 AND d.endpoint_id = ?2
          ORDER BY d.id",
     )?;
     let mut rows = statement.query((play, endpoint))?;
@@ -482,6 +478,10 @@ fn queued_scrobble(
         let timestamp_s = row.get("sent_at_s")?;
         let artist: String = row.get("artist")?;
         let title: String = row.get("title")?;
+        if (timestamp_s, &artist, &title) == (primary.timestamp_s, &primary.artist, &primary.title)
+        {
+            continue;
+        }
         if already_scrobbled(connection, whole, endpoint, timestamp_s, &artist, &title)? {
             return Ok(Some(PendingCheck::Scrobbled {
                 timestamp_s,
@@ -525,6 +525,7 @@ fn check_pending(
         unknown: bool,
         covered: bool,
         primary_available: bool,
+        queued: Option<(i64, Snapshot)>,
     }
     let play: Option<PlayNow> = connection
         .prepare_cached(&format!(
@@ -544,7 +545,9 @@ fn check_pending(
                           AND other.id <> d.id
                           AND (other.state NOT IN ('pending', 'withdrawn')
                                OR (other.state = 'withdrawn' AND other.detail = ?3))
-                    ) AS covered
+                    ) AS covered,
+                    planned.attempts, planned.sent_at_s, planned.artist, planned.title,
+                    planned.album, planned.album_artist, planned.track_number, planned.duration_ms
              FROM history_delivery d
              JOIN play_event_observation peo ON peo.observation_id = d.observation_id
              JOIN play_event pe ON pe.id = peo.play_event_id
@@ -560,6 +563,7 @@ fn check_pending(
              WHERE d.id = ?1",
         ))?
         .query_row((delivery, endpoint, ALREADY_SCROBBLED), |row| {
+            let attempts: Option<i64> = row.get("attempts")?;
             Ok(PlayNow {
                 elig: EligiblePlay::read(row, 0)?,
                 title: row.get(14)?,
@@ -574,6 +578,22 @@ fn check_pending(
                 unknown: row.get("unanswered")?,
                 covered: row.get("covered")?,
                 primary_available: row.get("primary_available")?,
+                queued: if let Some(attempts) = attempts {
+                    Some((
+                        attempts,
+                        Snapshot {
+                            timestamp_s: row.get("sent_at_s")?,
+                            artist: row.get("artist")?,
+                            title: row.get("title")?,
+                            album: row.get("album")?,
+                            album_artist: row.get("album_artist")?,
+                            track_number: row.get("track_number")?,
+                            duration_ms: row.get("duration_ms")?,
+                        },
+                    ))
+                } else {
+                    None
+                },
             })
         })
         .optional()?;
@@ -588,99 +608,18 @@ fn check_pending(
         return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
     }
     if play.covered {
-        return Ok(PendingCheck::Withdraw(SUPERSEDED));
+        return Ok(PendingCheck::Withdraw("another delivery covers this play"));
     }
     if play.account_has_it {
         return Ok(PendingCheck::Withdraw("the account already has this play"));
     }
-    if !play.primary {
-        let replacement = play
-            .elig
-            .check(
-                connection,
-                &mut None,
-                play.artist.is_some() && play.title.is_some(),
-                ScrobbleClockScope::Trusted,
-            )?
-            .ok()
-            .filter(|at| play.primary_available && *at >= from_ms.max(now_ms - SEND_WITHIN_MS));
-        // Give an eligible primary first choice of its own import even
-        // if the old queue entry comes due before the next planning pass.
-        if let (Some(at), Some(artist), Some(title)) = (replacement, play.artist, play.title)
-            && already_scrobbled(
-                connection,
-                whole,
-                endpoint,
-                at.div_euclid(1000),
-                &artist,
-                &title,
-            )?
-        {
-            return Ok(PendingCheck::Withdraw(SUPERSEDED));
-        }
-        if let Some(claim) = queued_scrobble(connection, whole, endpoint, play.play_id)? {
-            return Ok(claim);
-        }
-        return Ok(PendingCheck::Withdraw(if replacement.is_some() {
-            SUPERSEDED
-        } else {
-            NOT_PRIMARY
-        }));
+    if !play.primary_available {
+        return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
     }
-    struct Queued {
-        attempts: i64,
-        snapshot: Snapshot,
-    }
-    let queued = connection
-        .prepare_cached(
-            "SELECT attempts, sent_at_s, artist, title, album, album_artist,
-                    track_number, duration_ms
-             FROM history_delivery WHERE id = ?1",
-        )?
-        .query_row([delivery], |row| {
-            Ok(Queued {
-                attempts: row.get(0)?,
-                snapshot: Snapshot {
-                    timestamp_s: row.get(1)?,
-                    artist: row.get(2)?,
-                    title: row.get(3)?,
-                    album: row.get(4)?,
-                    album_artist: row.get(5)?,
-                    track_number: row.get(6)?,
-                    duration_ms: row.get(7)?,
-                },
-            })
-        })?;
-    let (check_seconds, check_artist, check_title) = match (
-        queued.attempts,
-        play.elig.at,
-        play.artist.as_deref(),
-        play.title.as_deref(),
-    ) {
-        (0, Some(at), Some(artist), Some(title)) => (at.div_euclid(1000), artist, title),
-        _ => (
-            queued.snapshot.timestamp_s,
-            queued.snapshot.artist.as_str(),
-            queued.snapshot.title.as_str(),
-        ),
-    };
-    if already_scrobbled(
-        connection,
-        whole,
-        endpoint,
-        check_seconds,
-        check_artist,
-        check_title,
-    )? {
-        return Ok(PendingCheck::Scrobbled {
-            timestamp_s: check_seconds,
-            artist: check_artist.to_owned(),
-            title: check_title.to_owned(),
-        });
-    }
-    if let Some(claim) = queued_scrobble(connection, whole, endpoint, play.play_id)? {
-        return Ok(claim);
-    }
+
+    // The current primary decides whether the play can be sent, even
+    // when a queued resumption comes due first. Its own attempt, if
+    // any, also pins the names and second for a retry.
     let mut periods = None;
     let has_names = play.artist.is_some() && play.title.is_some();
     let at = match play.elig.check(
@@ -710,22 +649,39 @@ fn check_pending(
             }));
         }
     };
-    let play_seconds = at.div_euclid(1000);
-    let names_changed = play.artist.as_deref() != Some(queued.snapshot.artist.as_str())
-        || play.title.as_deref() != Some(queued.snapshot.title.as_str())
-        || play.album != queued.snapshot.album
-        || play.album_artist != queued.snapshot.album_artist
-        || play.track_number != queued.snapshot.track_number;
-    if queued.attempts > 0 && names_changed {
-        return Ok(PendingCheck::Withdraw(
-            "its play's track changed since it was queued",
-        ));
-    }
-    // What is sent again keeps the second it was first sent at, which a zone
-    // set since may have moved its play from: that second is then held to the
-    // same bounds as its play is. A play still in that second says when in it.
-    let sent_at = if queued.attempts > 0 && queued.snapshot.timestamp_s != play_seconds {
-        at.min(queued.snapshot.timestamp_s.saturating_mul(1000))
+    let (Some(artist), Some(title)) = (play.artist, play.title) else {
+        return Ok(PendingCheck::Withdraw("its play lacks artist or title"));
+    };
+    let current = Snapshot {
+        timestamp_s: at.div_euclid(1000),
+        artist,
+        title,
+        album: play.album,
+        album_artist: play.album_artist,
+        track_number: play.track_number,
+        duration_ms: play.duration_ms,
+    };
+    let (snapshot, refresh) = match play.queued {
+        Some((attempts, queued)) if attempts > 0 => {
+            if queued.artist != current.artist
+                || queued.title != current.title
+                || queued.album != current.album
+                || queued.album_artist != current.album_artist
+                || queued.track_number != current.track_number
+            {
+                return Ok(PendingCheck::Withdraw(
+                    "its play's track changed since it was queued",
+                ));
+            }
+            (queued, false)
+        }
+        Some((_, queued)) if queued != current => (current, true),
+        _ => (current, false),
+    };
+    // A time-zone edit can move the play. A retry must still be in
+    // bounds at both its original second and the current start.
+    let sent_at = if snapshot.timestamp_s != at.div_euclid(1000) {
+        at.min(snapshot.timestamp_s.saturating_mul(1000))
     } else {
         at
     };
@@ -739,29 +695,37 @@ fn check_pending(
             "its play is from before scrobbling was turned on",
         ));
     }
-    if queued.attempts == 0 {
-        let Some(current) = (match (play.artist, play.title) {
-            (Some(artist), Some(title)) => Some(Snapshot {
-                timestamp_s: play_seconds,
-                artist,
-                title,
-                album: play.album,
-                album_artist: play.album_artist,
-                track_number: play.track_number,
-                duration_ms: play.duration_ms,
-            }),
-            _ => None,
-        }) else {
-            return Ok(PendingCheck::Withdraw(
-                "its play's track changed since it was queued",
-            ));
-        };
-        if current != queued.snapshot {
-            return Ok(PendingCheck::Refresh(current));
+
+    // Only a sendable play can make a new claim. Give the primary first
+    // choice, then consult the saved starts, including retired rows.
+    if already_scrobbled(
+        connection,
+        whole,
+        endpoint,
+        snapshot.timestamp_s,
+        &snapshot.artist,
+        &snapshot.title,
+    )? {
+        if !play.primary {
+            return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
         }
+        return Ok(PendingCheck::Scrobbled {
+            timestamp_s: snapshot.timestamp_s,
+            artist: snapshot.artist,
+            title: snapshot.title,
+        });
+    }
+    if let Some(claim) = queued_scrobble(connection, whole, endpoint, play.play_id, &snapshot)? {
+        return Ok(claim);
+    }
+    if !play.primary {
+        return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
+    }
+    if refresh {
+        return Ok(PendingCheck::Refresh(snapshot));
     }
     Ok(PendingCheck::Send {
-        timestamp_s: queued.snapshot.timestamp_s,
+        timestamp_s: snapshot.timestamp_s,
     })
 }
 
@@ -1241,6 +1205,7 @@ impl crate::History<'_> {
                 let is_held = held_of(connection, account)?.is_some();
                 // Read again inside the transaction: what was eligible a
                 // moment ago and is still.
+                let from_ms = from_ms.max(write.now_ms() - SEND_WITHIN_MS);
                 let found = eligible(connection, &whole, endpoint, listener, from_ms)?;
                 let mut pending = 0;
                 for play in &found {
@@ -1351,6 +1316,7 @@ impl crate::History<'_> {
                 let connection = write.connection();
                 let whole = HistorySnapshotToken::take(connection)?;
                 let (endpoint, _) = endpoint_of(connection, account)?;
+                let now = write.now_ms();
                 let mut seconds = std::collections::BTreeSet::new();
                 let mut taken = Vec::new();
                 for (delivery, again) in due(connection, &whole)? {

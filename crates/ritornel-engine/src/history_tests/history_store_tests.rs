@@ -4159,17 +4159,7 @@ fn queued_resumption_keeps_its_import_in_either_drain_order() {
     }
 }
 
-#[test]
-fn primary_claim_uses_the_queued_resumptions_original_title() {
-    let at = library();
-    seed_metadata_claims(&at);
-    let h = at.library.history();
-    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
-    let start = T0 + 10 * MINUTE;
-    let (previous, resumed) = continued_listens(&at, start, false);
-    at.send(&resumed, PlayRule::CURRENT);
-    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
-    at.send(&previous, PlayRule::CURRENT);
+fn edit_lanternfish_title(at: &Library) {
     at.library
         .set_metadata_edit(
             WriteRequest {
@@ -4183,6 +4173,88 @@ fn primary_claim_uses_the_queued_resumptions_original_title() {
             "Lanternfish (Edited)",
         )
         .unwrap();
+}
+
+#[test]
+fn edited_primary_prefers_current_names_but_can_claim_its_saved_title() {
+    for replacement in [false, true] {
+        for (old, new) in [(false, false), (true, false), (false, true), (true, true)] {
+            let at = library();
+            seed_metadata_claims(&at);
+            let h = at.library.history();
+            let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+            let start = T0 + 10 * MINUTE;
+            let (first, last) = continued_listens(&at, start, false);
+            if replacement {
+                at.send(&last, PlayRule::CURRENT);
+                assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+            }
+            at.send(&first, PlayRule::CURRENT);
+            if replacement {
+                assert!(due_seconds(&at, account).is_empty());
+            }
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+            edit_lanternfish_title(&at);
+            // Only the primary's own saved row has the old title at this second.
+            let second = start / 1000;
+            if old {
+                scrobble_keyed(&at, account, b"old", second, "Moss Arcade", "Lanternfish");
+            }
+            if new {
+                scrobble_keyed(
+                    &at,
+                    account,
+                    b"new",
+                    second,
+                    "Moss Arcade",
+                    "Lanternfish (Edited)",
+                );
+            }
+            let due = h.take_due_deliveries(account, 0, 50).unwrap();
+            if old || new {
+                assert!(due.is_empty(), "{due:?}");
+                assert_eq!(scrobble_claims(&at), 1);
+                let title = at
+                    .library
+                    .read(|connection| {
+                        Ok(connection.query_row(
+                            "SELECT title FROM history_delivery
+                             WHERE state = 'withdrawn' AND detail = ?1",
+                            [ritornel_history::test_helpers::ALREADY_SCROBBLED],
+                            |row| row.get::<_, String>(0),
+                        )?)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    title,
+                    if new {
+                        "Lanternfish (Edited)"
+                    } else {
+                        "Lanternfish"
+                    }
+                );
+            } else {
+                assert_eq!(due.len(), 1);
+                assert_eq!(due[0].timestamp_s, second);
+                assert_eq!(due[0].title, "Lanternfish (Edited)");
+            }
+            assert!(due_seconds(&at, account).is_empty());
+        }
+    }
+}
+
+#[test]
+fn primary_claim_uses_the_queued_resumptions_original_title() {
+    let at = library();
+    seed_metadata_claims(&at);
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    let (previous, resumed) = continued_listens(&at, start, false);
+    at.send(&resumed, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    at.send(&previous, PlayRule::CURRENT);
+    edit_lanternfish_title(&at);
     assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
     assert_eq!(
         at.count("SELECT count(*) FROM history_delivery WHERE title = 'Lanternfish (Edited)'"),
@@ -4354,7 +4426,7 @@ fn ineligible_predecessor_keeps_the_unsent_play_in_record_health() {
 }
 
 #[test]
-fn ineligible_predecessor_keeps_the_queued_claim_for_the_resumption() {
+fn ineligible_predecessor_leaves_the_import_for_an_eligible_play() {
     for reason in [
         IneligibleStart::OtherBoot,
         IneligibleStart::BeforeSwitch,
@@ -4367,21 +4439,144 @@ fn ineligible_predecessor_keeps_the_queued_claim_for_the_resumption() {
         let now = at.clock.now_ms();
         scrobble_of(&at, account, resumed / 1000, "Moss Arcade", "Lanternfish");
         assert!(h.take_due_deliveries(account, from, 50).unwrap().is_empty());
-        assert_eq!(
-            h.lost_scrobbles(0, Some("someone"), true)
-                .unwrap()
-                .withdrawn,
-            None
-        );
-        // One import already accounts for the resumption. A separate
-        // listen in its second still has to be sent.
+        assert_eq!(scrobble_claims(&at), 0, "{reason:?}");
+        // The queued time alone cannot reserve the import. The separate
+        // play in that second is eligible and takes it.
         at.send(&at.listen(5, 1, resumed + 300, 300_000), PlayRule::CURRENT);
         at.clock.set(now.max(at.clock.now_ms()));
-        assert_eq!(h.plan_deliveries(account, from).unwrap(), 1, "{reason:?}");
-        let due = h.take_due_deliveries(account, from, 50).unwrap();
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].timestamp_s, resumed / 1000);
+        assert_eq!(h.plan_deliveries(account, from).unwrap(), 0, "{reason:?}");
+        assert!(h.take_due_deliveries(account, from, 50).unwrap().is_empty());
+        assert_eq!(scrobble_claims(&at), 1, "{reason:?}");
+        let lost = h.lost_scrobbles(0, Some("someone"), true).unwrap();
+        assert_eq!(lost.withdrawn.unwrap().count, 1, "{reason:?}");
     }
+}
+
+fn scrobble_claims(at: &Library) -> i64 {
+    at.library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT count(*) FROM history_delivery WHERE state = 'withdrawn' AND detail = ?1",
+                [ritornel_history::test_helpers::ALREADY_SCROBBLED],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn excluded_pending_play_leaves_the_import_for_the_next_delivery() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    let excluded = at.listen(1, 0, start, 200_000);
+    at.send(&excluded, PlayRule::CURRENT);
+    at.send(&at.listen(2, 0, start + 300, 200_000), PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+    exclude_listen(&at, excluded.observation_id.into());
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(scrobble_claims(&at), 1);
+    let lost = h
+        .lost_scrobbles(0, Some("someone"), true)
+        .unwrap()
+        .withdrawn
+        .unwrap();
+    assert_eq!(lost.count, 1);
+    assert_eq!(lost.detail.as_deref(), Some("its play is excluded"));
+}
+
+#[test]
+fn expiry_while_waiting_for_the_writer_prevents_a_claim() {
+    for queued in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 10 * MINUTE;
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        if queued {
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        }
+        scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+        at.clock.set(start + crate::SEND_WITHIN_MS);
+        at.clock
+            .writer_lag_ms
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        if queued {
+            assert!(due_seconds(&at, account).is_empty());
+            assert_eq!(
+                h.delivery_counts(account).unwrap(),
+                [("withdrawn".to_owned(), 1)]
+            );
+        } else {
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+            assert!(h.delivery_counts(account).unwrap().is_empty());
+        }
+        assert_eq!(scrobble_claims(&at), 0);
+    }
+}
+
+#[test]
+fn exclusion_keeps_an_established_claim() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let (first, last) = continued_listens(&at, T0 + 10 * MINUTE, false);
+    at.send(&last, PlayRule::CURRENT);
+    let second = last.started_at_ms / 1000;
+    scrobble_of(&at, account, second, "Moss Arcade", "Lanternfish");
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+    assert_eq!(scrobble_claims(&at), 1);
+    at.send(&first, PlayRule::CURRENT);
+    exclude_listen(&at, first.observation_id.into());
+    at.send(
+        &at.listen(5, 1, last.started_at_ms + 300, 300_000),
+        PlayRule::CURRENT,
+    );
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    assert_eq!(due_seconds(&at, account), [second]);
+    assert_eq!(scrobble_claims(&at), 1);
+    assert_eq!(
+        h.lost_scrobbles(0, Some("someone"), true)
+            .unwrap()
+            .withdrawn,
+        None
+    );
+}
+
+#[test]
+fn uncovered_resumption_remains_visible_if_the_new_start_expires_before_planning() {
+    let at = library();
+    let h = at.library.history();
+    let start = T0 + 10 * MINUTE;
+    let (first, last) = continued_listens(&at, start, false);
+    let accounts = ["someone", "someone-else"]
+        .map(|name| h.ensure_service_account("lastfm", name, None).unwrap());
+    at.send(&last, PlayRule::CURRENT);
+    for account in accounts {
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    }
+    at.send(&first, PlayRule::CURRENT);
+    for account in accounts {
+        assert!(due_seconds(&at, account).is_empty());
+    }
+    // Only the first account plans the replacement in time.
+    assert_eq!(h.plan_deliveries(accounts[0], 0).unwrap(), 1);
+    at.clock.set(start + crate::SEND_WITHIN_MS + 1);
+    assert_eq!(h.plan_deliveries(accounts[1], 0).unwrap(), 0);
+    let losses = || {
+        h.lost_scrobbles(0, None, false)
+            .unwrap()
+            .withdrawn
+            .unwrap()
+            .count
+    };
+    assert_eq!(losses(), 1);
+    assert!(due_seconds(&at, accounts[0]).is_empty());
+    assert_eq!(losses(), 2);
+    at.rebuild(PlayRule::CURRENT, false);
+    assert_eq!(losses(), 2);
 }
 
 #[test]
@@ -4428,6 +4623,35 @@ fn three_listens(at: &Library, start: i64) -> [ListenRecord; 3] {
 }
 
 #[test]
+fn retired_resumption_is_lost_when_an_untrusted_start_preempts_its_replacement() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let [mut first, middle, last] = three_listens(&at, T0 + 10 * MINUTE);
+    first.boot_id = Id::from_bytes([0x92; 16]).into();
+    at.send(&last, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+
+    // The trusted middle now leads. Retire the last row before planning the middle.
+    at.send(&middle, PlayRule::CURRENT);
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(
+        h.delivery_counts(account).unwrap(),
+        [("withdrawn".to_owned(), 1)]
+    );
+    at.send(&first, PlayRule::CURRENT);
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE clock_basis = 'server_wall'"),
+        1
+    );
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(scrobble_claims(&at), 0);
+    let lost = h.lost_scrobbles(0, Some("someone"), true).unwrap();
+    assert_eq!(lost.withdrawn.unwrap().count, 1);
+}
+
+#[test]
 fn superseded_snapshot_still_identifies_a_late_import() {
     for competing in [false, true] {
         let at = library();
@@ -4469,6 +4693,44 @@ fn superseded_snapshot_still_identifies_a_late_import() {
 }
 
 #[test]
+fn changed_retry_blocks_claims_at_the_primary_and_resumption_starts() {
+    let at = library();
+    seed_metadata_claims(&at);
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    let [first, middle, last] = three_listens(&at, start);
+    at.send(&first, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    let due = h.take_due_deliveries(account, 0, 50).unwrap();
+    assert_eq!(due.len(), 1);
+    h.settle_deliveries(vec![(
+        due[0].delivery,
+        crate::Settled::Later {
+            detail: "busy".to_owned(),
+            at_ms: start + HOUR,
+        },
+    )])
+    .unwrap();
+    at.send(&last, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    at.send(&middle, PlayRule::CURRENT);
+    edit_lanternfish_title(&at);
+    for at_ms in [start, last.started_at_ms] {
+        scrobble_of(&at, account, at_ms / 1000, "Moss Arcade", "Lanternfish");
+    }
+    // The unattempted resumption drains first. The primary's original
+    // attempt and changed title already prevent this play being sent.
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(scrobble_claims(&at), 0);
+    at.clock.set(start + HOUR);
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(scrobble_claims(&at), 0);
+    let lost = h.lost_scrobbles(0, Some("someone"), true).unwrap();
+    assert_eq!(lost.withdrawn.unwrap().count, 1);
+}
+
+#[test]
 fn queued_resumption_blocks_retry_of_an_unanswered_primary() {
     for recheck_first in [true, false] {
         let at = library();
@@ -4506,7 +4768,7 @@ fn queued_resumption_blocks_retry_of_an_unanswered_primary() {
 }
 
 #[test]
-fn claim_on_the_last_resumption_covers_the_middle_one() {
+fn excluded_chain_makes_no_new_claim_and_counts_as_one_loss() {
     let at = library();
     let h = at.library.history();
     let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
@@ -4525,15 +4787,25 @@ fn claim_on_the_last_resumption_covers_the_middle_one() {
         "Lanternfish",
     );
     assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(scrobble_claims(&at), 0);
     assert_eq!(
-        h.lost_scrobbles(0, Some("someone"), true).unwrap(),
-        crate::LostScrobbles::default()
+        h.delivery_counts(account).unwrap(),
+        [("withdrawn".to_owned(), 2)]
     );
+    let lost = h.lost_scrobbles(0, Some("someone"), true).unwrap();
+    assert_eq!(lost.withdrawn.unwrap().count, 1);
+    assert_eq!(lost.unknown, None);
+    assert_eq!(lost.refused, None);
 }
 
 #[test]
 fn earlier_trusted_start_recovers_a_withdrawn_resumption() {
-    for imported in [None, Some(0), Some(8 * MINUTE)] {
+    for (imported, early) in [
+        (None, false),
+        (Some(0), false),
+        (Some(8 * MINUTE), false),
+        (Some(8 * MINUTE), true),
+    ] {
         let at = library();
         let h = at.library.history();
         let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
@@ -4544,7 +4816,17 @@ fn earlier_trusted_start_recovers_a_withdrawn_resumption() {
         assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
         at.send(&middle, PlayRule::CURRENT);
         assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+        if early {
+            scrobble_of(
+                &at,
+                account,
+                last.started_at_ms / 1000,
+                "Moss Arcade",
+                "Lanternfish",
+            );
+        }
         assert!(due_seconds(&at, account).is_empty());
+        assert_eq!(scrobble_claims(&at), 0);
         let lost = || {
             h.lost_scrobbles(0, Some("someone"), true)
                 .unwrap()
@@ -4553,7 +4835,9 @@ fn earlier_trusted_start_recovers_a_withdrawn_resumption() {
         assert_eq!(lost().unwrap().count, 1);
 
         at.send(&first, PlayRule::CURRENT);
-        if let Some(offset) = imported {
+        if let Some(offset) = imported
+            && !early
+        {
             scrobble_of(
                 &at,
                 account,
@@ -4566,6 +4850,7 @@ fn earlier_trusted_start_recovers_a_withdrawn_resumption() {
         let due = due_seconds(&at, account);
         if imported.is_some() {
             assert!(due.is_empty(), "{imported:?}: {due:?}");
+            assert_eq!(scrobble_claims(&at), 1);
         } else {
             assert_eq!(due, [start / 1000]);
         }
@@ -4602,7 +4887,7 @@ fn one_delivery_per_chain_in_every_arrival_order() {
                     1,
                     "{case}"
                 );
-                let covered = if let Some(i) = import {
+                let matching_snapshot = if let Some(i) = import {
                     let second = parts[i].started_at_ms / 1000;
                     scrobble_of(&at, account, second, "Moss Arcade", "Lanternfish");
                     at.count(&format!(
@@ -4612,20 +4897,14 @@ fn one_delivery_per_chain_in_every_arrival_order() {
                     false
                 };
                 let sent = due_seconds(&at, account);
-                let claimed = at.count(
-                    "SELECT count(*) FROM history_delivery
-                     WHERE state = 'withdrawn' AND detail LIKE '%already%'",
-                );
-                assert!(
-                    sent.len() + usize::try_from(claimed).unwrap() <= 1,
+                let claimed = scrobble_claims(&at);
+                let sendable = trusted & 1 != 0;
+                assert_eq!(claimed, i64::from(sendable && matching_snapshot), "{case}");
+                assert_eq!(
+                    sent.len(),
+                    usize::from(sendable && !matching_snapshot),
                     "{case}"
                 );
-                if covered {
-                    assert!(sent.is_empty(), "{case}");
-                    assert_eq!(claimed, 1, "{case}");
-                } else if import.is_none() {
-                    assert_eq!(sent.len(), usize::from(trusted & 1 != 0), "{case}");
-                }
                 let lost = h.lost_scrobbles(0, Some("someone"), true).unwrap();
                 let queued = at.count("SELECT count(*) FROM history_delivery") > 0;
                 assert_eq!(
