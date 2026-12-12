@@ -299,7 +299,7 @@ impl Player {
         self.display = None;
         self.fetched.clear();
         self.start_reason = StartReason::Resume;
-        self.failures_in_a_row = 0;
+        self.begin_run();
         self.phase = if s.playing {
             Phase::Buffering {
                 fetching: None,
