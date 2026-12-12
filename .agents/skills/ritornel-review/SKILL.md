@@ -57,7 +57,7 @@ The caps in [`budgets.toml`](../../../budgets.toml) (shipped lines, wire types, 
 
 Ritornel serves one listener on personal hardware.
 
-- **Single-listener scrobble policy:** One Last.fm account represents one listener. Do not add machinery to split same-track plays recorded 0–1 seconds apart into separate sends (existing matching predating this rule is being replaced). Recorded times can still collide through clock error or coarse device dates, so never lose or merge the local plays.
+- **Single-listener scrobble policy:** One Last.fm account represents one listener. Do not add machinery to split same-track plays recorded 0–1 seconds apart into separate sends. Recorded times can still collide through clock error or coarse device dates, so never lose or merge the local plays.
 - **External scrobble ambiguity fails safe:** Last.fm returns no scrobble ID, accepts no idempotency key, and may rewrite metadata, so Last.fm delivery and restore reconciliation err on the side of **never duplicating an irreversible external scrobble**—preserving uncertainty rather than resending on ambiguous matches.
 - **Reachable sequences govern complexity:** A blocking *correctness* finding—and algorithmic complexity such as bipartite matchers or multi-pass heuristics—must defend a reachable user, device, or crash sequence under this usage model and the threat model below. When a synthetic coincidence conflicts with simple, deterministic behavior, challenge the premise rather than layering heuristics to satisfy it.
 

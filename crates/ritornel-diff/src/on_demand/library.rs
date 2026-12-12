@@ -58,9 +58,10 @@ pub(super) fn expect_restore(
     )?;
     counts.insert("library_setting", settings);
     let deliveries = db.execute(
-        "UPDATE history_delivery SET detail='the library was restored before it was sent again',
+        "UPDATE history_delivery SET reason_code='restored_unmarked',
+            detail='the library was restored before it was sent again',
             next_attempt_at_ms=NULL,updated_at_ms=?1,rev=?2
-         WHERE state='unknown' AND detail='an import found that the service does not have it'",
+         WHERE state='unknown' AND reason_code='send_again'",
         (taken, backup_rev),
     )?;
     counts.insert("history_delivery", deliveries);

@@ -41,11 +41,18 @@ pub const SERVER: &[Migration] = &[Migration {
 
 /// The migrations of `library.db`. A `v0.1` library is not migrated in
 /// place: its ledger is not this one, and it is refused.
-pub const LIBRARY: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_initial",
-    sql: include_str!("../migrations/library/0001_initial.sql"),
-}];
+pub const LIBRARY: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_initial",
+        sql: include_str!("../migrations/library/0001_initial.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "0002_delivery_pairing",
+        sql: include_str!("../migrations/library/0002_delivery_pairing.sql"),
+    },
+];
 
 /// What a run did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

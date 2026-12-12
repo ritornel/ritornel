@@ -68,15 +68,13 @@ impl Protection {
         };
         let after = match column {
             "detail" => "'the library was restored before it was sent again'".into(),
+            "reason_code" => "'restored_unmarked'".into(),
             "next_attempt_at_ms" => "NULL".into(),
             "updated_at_ms" => taken.to_string(),
             "rev" => "(SELECT coalesce(max(rev),0) FROM library_revision)".into(),
             _ => return column.into(),
         };
-        format!(
-            "iif(state='unknown' AND detail=
-            'an import found that the service does not have it', {after},{column})"
-        )
+        format!("iif(state='unknown' AND reason_code='send_again', {after},{column})")
     }
 }
 

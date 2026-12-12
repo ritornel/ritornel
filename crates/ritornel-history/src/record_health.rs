@@ -4,10 +4,12 @@
 //! the player could not save at all is known only to the running server.
 //! See "Record health" in docs/internals/server.md.
 
-use ritornel_store::ServerStore;
+use ritornel_store::sql_row::SelectSpec;
+use ritornel_store::{ServerStore, sql_row};
 use rusqlite::OptionalExtension;
 
 use crate::Error;
+use crate::delivery_store::reason;
 
 /// The `server_setting` row that says which scrobbles that ended unknown
 /// or withdrawn have been seen and set aside: those that ended by a
@@ -227,6 +229,15 @@ pub struct LostScrobbles {
     pub refused: Option<Failing>,
 }
 
+sql_row! {
+    struct LostSummaryRow {
+        count: i64 = "count(*)",
+        since_ms: Option<i64> = "min(updated_at_ms)",
+        detail: Option<String> = "(SELECT detail FROM lost \
+                                   ORDER BY updated_at_ms DESC, id DESC LIMIT 1)",
+    }
+}
+
 impl crate::History<'_> {
     /// The scrobbles that ended unknown, withdrawn or refused after the
     /// library revision `after`, and whose echo has not come back. Those
@@ -245,16 +256,16 @@ impl crate::History<'_> {
                 "WITH lost AS (
                    SELECT d.id, d.updated_at_ms, d.detail FROM history_delivery d
                    LEFT JOIN (
-                     -- The last each account took, found once and not for each row. One
-                     -- an import found there says why it is accepted, and is no answer
-                     -- since the refusal.
+                     -- The last each account directly accepted, found once and
+                     -- not for each row. One an import or restore confirmed is
+                     -- no service answer since the refusal.
                      SELECT endpoint_id, max(rev) AS rev FROM history_delivery
-                     WHERE ?1 = 'refused' AND state = 'accepted' AND detail IS NULL
+                     WHERE ?1 = 'refused' AND state = 'accepted' AND reason_code = ?7
                      GROUP BY endpoint_id) taken
                      ON taken.endpoint_id = d.endpoint_id
-                   WHERE d.state = ?1 AND d.rev > ?2 AND coalesce(d.detail, '') <> ?3
+                   WHERE d.state = ?1 AND d.rev > ?2 AND coalesce(d.reason_code, '') <> ?3
                      -- One an import found missing waits to be sent again.
-                     AND NOT (?6 AND d.state = 'unknown' AND coalesce(d.detail, '') = ?5
+                     AND NOT (?6 AND d.state = 'unknown' AND coalesce(d.reason_code, '') = ?5
                               AND d.endpoint_id IS (SELECT endpoint_id FROM service_account
                                                     WHERE service = 'lastfm'
                                                       AND account_name = ?4 COLLATE NOCASE))
@@ -265,33 +276,68 @@ impl crate::History<'_> {
                                         WHERE service = 'lastfm'
                                           AND account_name = ?4 COLLATE NOCASE)
                        AND d.rev > coalesce(taken.rev, 0)))
-                     -- Its echo, imported from the account it was sent to, joined its play.
+                     -- A withdrawal is not lost when a sibling observation of
+                     -- the same play was accepted or covered as already_scrobbled,
+                     -- and a superseded withdrawal yields to any sibling
+                     -- delivery that took over the play.
+                     AND NOT (
+                       d.state = 'withdrawn'
+                       AND EXISTS (
+                         SELECT 1 FROM play_event_observation mine
+                         JOIN play_event_observation theirs
+                           ON theirs.play_event_id = mine.play_event_id
+                         JOIN history_delivery sib
+                           ON sib.observation_id = theirs.observation_id
+                         WHERE mine.observation_id = d.observation_id
+                           AND sib.id <> d.id AND sib.endpoint_id = d.endpoint_id
+                           AND (sib.state = 'accepted'
+                                OR (sib.state = 'withdrawn' AND sib.reason_code = ?3)
+                                OR (d.reason_code = ?8
+                                    AND (sib.state <> 'withdrawn'
+                                         OR coalesce(sib.reason_code, '') <> ?8)))
+                       )
+                     )
+                     -- Its echo, imported from the account it was sent to,
+                     -- joined its play and is not paired to another play.
                      AND NOT EXISTS (
                        SELECT 1 FROM play_event_observation mine
-                       JOIN play_event_observation theirs ON theirs.play_event_id = mine.play_event_id
+                       JOIN play_event_observation theirs
+                         ON theirs.play_event_id = mine.play_event_id
                        JOIN history_observation echo ON echo.id = theirs.observation_id
                        WHERE mine.observation_id = d.observation_id
-                         AND echo.endpoint_id = d.endpoint_id AND echo.kind = 'scrobble_import'))
+                         AND echo.endpoint_id = d.endpoint_id AND echo.kind = 'scrobble_import'
+                         AND NOT EXISTS (
+                           SELECT 1 FROM history_delivery paired
+                           WHERE paired.scrobble_observation_id = echo.id
+                             AND NOT EXISTS (
+                               SELECT 1 FROM play_event_observation owner
+                               WHERE owner.play_event_id = mine.play_event_id
+                                 AND owner.observation_id = paired.observation_id
+                             )
+                         )
+                     ))
                  SELECT count(*), min(updated_at_ms),
                         (SELECT detail FROM lost ORDER BY updated_at_ms DESC, id DESC LIMIT 1)
                  FROM lost",
             )?;
             let mut of = |state: &str| -> Result<Option<Failing>, Error> {
-                let (n, since, detail): (i64, Option<i64>, Option<String>) = statement.query_row(
+                let row = statement.query_row(
                     (
                         state,
                         after,
-                        crate::delivery_store::ALREADY_SCROBBLED,
+                        reason::ALREADY_SCROBBLED,
                         signed_in.as_deref(),
-                        crate::delivery_store::SEND_AGAIN,
+                        reason::SEND_AGAIN,
                         scrobbling,
+                        reason::SERVICE_ACCEPTED,
+                        reason::SUPERSEDED,
                     ),
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    LostSummaryRow::decode,
                 )?;
-                Ok(since.map(|since_ms| Failing {
+                Ok(row.since_ms.map(|since_ms| Failing {
                     since_ms,
-                    count: count(n),
-                    detail,
+                    count: count(row.count),
+                    detail: row.detail,
                 }))
             };
             Ok(LostScrobbles {

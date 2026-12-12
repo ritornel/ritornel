@@ -5,6 +5,7 @@
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
 --   0001_initial  fbd75e7965aacd83bbb9224b65644ca24f4d3261ed4307d65e5825e42726ea2d
+--   0002_delivery_pairing  33c1b7047f200ae1f3909f917f3830c174d7dbc898a6c1be5923b37f470b5429
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -410,40 +411,6 @@ CREATE TABLE history_ingest_conflict (
   received_at_ms           INTEGER NOT NULL,
   rev                      INTEGER NOT NULL
 ) STRICT;
-
-CREATE TABLE history_delivery (
-  id                  INTEGER PRIMARY KEY,
-  observation_id      INTEGER NOT NULL REFERENCES history_observation(id),   -- the play's primary observation: a listen
-  endpoint_id         INTEGER NOT NULL REFERENCES history_endpoint(id),      -- the destination, a service account's endpoint
-  state               TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'accepted', 'ignored', 'refused', 'unknown', 'withdrawn')),   -- 'sending' is written before the request leaves; 'accepted' and 'ignored' are the service's answers, final and apart; 'withdrawn' was never sent, because its play was no longer eligible when its turn came
-  sent_at_s    INTEGER NOT NULL,   -- the time it is sent with, in seconds: what its echo is matched on
-  artist              TEXT NOT NULL,      -- what it is sent as
-  title               TEXT NOT NULL,
-  album               TEXT,
-  album_artist        TEXT,
-  track_number        INTEGER,
-  duration_ms         INTEGER,
-  accepted_artist     TEXT,               -- the names the service took it under, which it may have corrected
-  accepted_title      TEXT,
-  ignored_code        INTEGER,            -- the service's reason, as it sent it
-  detail              TEXT,               -- the service's message, or why it was not sent or was withdrawn
-  attempts            INTEGER NOT NULL DEFAULT 0,
-  next_attempt_at_ms  INTEGER,            -- when a pending row is next due
-  created_at_ms       INTEGER NOT NULL,
-  updated_at_ms       INTEGER NOT NULL,
-  rev                 INTEGER NOT NULL,
-  sent_by_server_id   INTEGER REFERENCES server(id),
-  UNIQUE (observation_id, endpoint_id),
-  CHECK ((state = 'accepted') = (accepted_artist IS NOT NULL AND accepted_title IS NOT NULL)),
-  CHECK ((state = 'ignored') = (ignored_code IS NOT NULL))
-) STRICT;
-
-CREATE INDEX history_delivery_endpoint_state ON history_delivery (endpoint_id, state);
-
-CREATE INDEX history_delivery_echo ON history_delivery (endpoint_id, sent_at_s);
-
-CREATE INDEX history_delivery_due ON history_delivery (endpoint_id, next_attempt_at_ms)
-  WHERE state = 'pending';
 
 CREATE TABLE play_event (
   id                  INTEGER PRIMARY KEY,
@@ -1724,4 +1691,99 @@ CREATE TRIGGER schema_migration_no_delete
 BEFORE DELETE ON schema_migration
 BEGIN
   SELECT RAISE(ABORT, 'schema_migration is immutable');
+END;
+
+CREATE TABLE "history_delivery" (
+  id                      INTEGER PRIMARY KEY,
+  observation_id          INTEGER NOT NULL REFERENCES history_observation(id),   -- the play's primary observation: a listen
+  endpoint_id             INTEGER NOT NULL REFERENCES history_endpoint(id),      -- the destination, a service account's endpoint
+  state                   TEXT NOT NULL CHECK (state IN ('pending', 'sending', 'accepted', 'ignored', 'refused', 'unknown', 'withdrawn')),   -- 'sending' is written before the request leaves; 'accepted' and 'ignored' are the service's answers, final and apart; 'withdrawn' was never sent, because its play was no longer eligible when its turn came
+  sent_at_s               INTEGER NOT NULL,   -- the time it is sent with, in seconds: what its echo is matched on
+  artist                  TEXT NOT NULL,      -- what it is sent as
+  title                   TEXT NOT NULL,
+  album                   TEXT,
+  album_artist            TEXT,
+  track_number            INTEGER,
+  duration_ms             INTEGER,
+  accepted_artist         TEXT,               -- the names the service took it under, which it may have corrected
+  accepted_title          TEXT,
+  ignored_code            INTEGER,            -- the service's reason, as it sent it
+  detail                  TEXT,               -- human-readable service message or transition note
+  attempts                INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at_ms      INTEGER,            -- when a pending or retried unknown row is next due
+  created_at_ms           INTEGER NOT NULL,
+  updated_at_ms           INTEGER NOT NULL,
+  rev                     INTEGER NOT NULL,
+  sent_by_server_id       INTEGER REFERENCES server(id),
+  scrobble_observation_id INTEGER REFERENCES history_observation(id),            -- paired scrobble_import on endpoint_id that accounts for this delivery
+  send_revision           INTEGER CHECK (send_revision IS NULL OR send_revision > 0),   -- library revision when last dispatched to 'sending'
+  reason_code             TEXT CHECK (reason_code IS NULL OR reason_code IN (
+    'retry_later',
+    'service_accepted',
+    'echo_imported',
+    'restored',
+    'service_ignored',
+    'service_refused',
+    'unanswered',
+    'abandoned',
+    'send_again',
+    'resend_blocked',
+    'restored_unmarked',
+    'already_scrobbled',
+    'superseded',
+    'ineligible'
+  )),
+  UNIQUE (observation_id, endpoint_id),
+  CHECK ((state = 'accepted') = (accepted_artist IS NOT NULL AND accepted_title IS NOT NULL)),
+  CHECK ((state = 'ignored') = (ignored_code IS NOT NULL)),
+  CHECK (
+    scrobble_observation_id IS NULL
+    OR state = 'accepted'
+    OR (state = 'withdrawn' AND reason_code = 'already_scrobbled')
+  ),
+  CHECK (
+    reason_code IS NULL
+    OR (state = 'pending' AND reason_code = 'retry_later')
+    OR (state = 'sending' AND reason_code = 'send_again')
+    OR (state = 'accepted' AND reason_code IN ('service_accepted', 'echo_imported', 'restored'))
+    OR (state = 'ignored' AND reason_code = 'service_ignored')
+    OR (state = 'refused' AND reason_code = 'service_refused')
+    OR (state = 'unknown' AND reason_code IN ('unanswered', 'abandoned', 'send_again', 'resend_blocked', 'restored_unmarked'))
+    OR (state = 'withdrawn' AND reason_code IN ('already_scrobbled', 'superseded', 'ineligible'))
+  )
+) STRICT;
+
+CREATE INDEX history_delivery_endpoint_state ON history_delivery (endpoint_id, state);
+
+CREATE INDEX history_delivery_echo ON history_delivery (endpoint_id, sent_at_s);
+
+CREATE INDEX history_delivery_due ON history_delivery (endpoint_id, next_attempt_at_ms)
+  WHERE state = 'pending';
+
+CREATE UNIQUE INDEX history_delivery_scrobble_observation
+  ON history_delivery (scrobble_observation_id)
+  WHERE scrobble_observation_id IS NOT NULL;
+
+CREATE TRIGGER history_delivery_scrobble_observation_insert
+BEFORE INSERT ON history_delivery
+WHEN NEW.scrobble_observation_id IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM history_observation o
+  WHERE o.id = NEW.scrobble_observation_id
+    AND o.kind = 'scrobble_import'
+    AND o.endpoint_id = NEW.endpoint_id
+)
+BEGIN
+  SELECT RAISE(ABORT, 'history_delivery.scrobble_observation_id must reference a scrobble_import of the same endpoint');
+END;
+
+CREATE TRIGGER history_delivery_scrobble_observation_update
+BEFORE UPDATE OF scrobble_observation_id, endpoint_id ON history_delivery
+WHEN NEW.scrobble_observation_id IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM history_observation o
+  WHERE o.id = NEW.scrobble_observation_id
+    AND o.kind = 'scrobble_import'
+    AND o.endpoint_id = NEW.endpoint_id
+)
+BEGIN
+  SELECT RAISE(ABORT, 'history_delivery.scrobble_observation_id must reference a scrobble_import of the same endpoint');
 END;

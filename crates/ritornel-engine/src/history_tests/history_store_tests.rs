@@ -6970,7 +6970,7 @@ fn a_scrobble_to_be_sent_again_when_a_backup_was_taken_is_not_sent_by_the_librar
                     .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
                     |write| {
                         write.connection().execute(
-                            "UPDATE history_delivery SET detail = ?1",
+                            "UPDATE history_delivery SET reason_code = 'send_again', detail = ?1",
                             [ritornel_history::test_helpers::SEND_AGAIN],
                         )?;
                         Ok(String::new())
@@ -7206,4 +7206,469 @@ fn expiry_while_waiting_for_the_writer_prevents_a_claim() {
             assert!(h.delivery_counts(account).unwrap().is_empty());
         }
     }
+}
+
+#[test]
+fn late_predecessor_keeps_already_scrobbled_continuation_covered_in_both_orders() {
+    // Arrival order 1 (#790): continuation + matching scrobble arrive and are
+    // planned first, then the 400 ms crash predecessor arrives 1 second earlier.
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+
+    let mut previous = at.listen(1, 0, start, 400);
+    previous.end_reason = "crash".to_owned();
+    let mut resumed = at.listen(2, 0, start + 1_000, 200_000);
+    resumed.start_reason = "resume".to_owned();
+    resumed.continues_observation_id = Some(previous.observation_id);
+    resumed.start_position_ms = 400;
+
+    at.send(&resumed, PlayRule::CURRENT);
+    scrobble_of(&at, account, start / 1000 + 1, "Moss Arcade", "Paper Kites");
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 0);
+    let paired_before: (Option<i64>, Option<String>, Option<i64>) = at
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT scrobble_observation_id, reason_code, send_revision
+                 FROM history_delivery",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert!(paired_before.0.is_some());
+    assert_eq!(paired_before.1.as_deref(), Some("already_scrobbled"));
+    assert_eq!(paired_before.2, None);
+
+    // Late predecessor shifts the play's primary observation: still 1 local play,
+    // still covered, zero due deliveries, zero lost scrobbles.
+    at.send(&previous, PlayRule::CURRENT);
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE is_ours = 1"),
+        1
+    );
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 0);
+    assert!(h.take_due_deliveries(account, 0, 50).unwrap().is_empty());
+    assert_eq!(
+        h.lost_scrobbles(0, Some("someone"), true).unwrap(),
+        crate::LostScrobbles::default()
+    );
+
+    // A genuinely separate play of the same track is still planned and sent.
+    let separate = at.listen(3, 0, start + 1_000, 200_000);
+    at.send(&separate, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+    assert_eq!(h.take_due_deliveries(account, 0, 50).unwrap().len(), 1);
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+
+    // Arrival order 2: predecessor first, then continuation + scrobble.
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let mut previous = at.listen(1, 0, start, 400);
+    previous.end_reason = "crash".to_owned();
+    let mut resumed = at.listen(2, 0, start + 1_000, 200_000);
+    resumed.start_reason = "resume".to_owned();
+    resumed.continues_observation_id = Some(previous.observation_id);
+    resumed.start_position_ms = 400;
+
+    at.send(&previous, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 0);
+    at.send(&resumed, PlayRule::CURRENT);
+    scrobble_of(&at, account, start / 1000 + 1, "Moss Arcade", "Paper Kites");
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 0);
+    assert!(h.take_due_deliveries(account, 0, 50).unwrap().is_empty());
+    let separate = at.listen(3, 0, start + 1_000, 200_000);
+    at.send(&separate, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+    assert_eq!(h.take_due_deliveries(account, 0, 50).unwrap().len(), 1);
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+}
+
+#[test]
+fn restore_and_late_listens_never_reuse_import_paired_to_withdrawal() {
+    // Part A (#811): two listens 300 ms apart, one external scrobble leaves
+    // one paired withdrawal and one pending delivery. After restore + release,
+    // the pending delivery must stay pending without a distinct second import.
+    for with_second_import in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start_s = (T0 + 10 * MINUTE) / 1000;
+        let start = start_s * 1000;
+
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        at.send(&at.listen(2, 0, start + 300, 200_000), PlayRule::CURRENT);
+        scrobble_keyed(
+            &at,
+            account,
+            b"ext-1",
+            start_s,
+            "Moss Arcade",
+            "Paper Kites",
+        );
+        assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+        assert_eq!(
+            h.delivery_counts(account).unwrap(),
+            [("pending".to_owned(), 1), ("withdrawn".to_owned(), 1)]
+        );
+
+        hold(&at, start + MINUTE);
+        // Re-importing the same scrobble is a no-op; optionally add a distinct
+        // second scrobble from a send that succeeded after the backup.
+        scrobble_keyed(
+            &at,
+            account,
+            b"ext-1",
+            start_s,
+            "Moss Arcade",
+            "Paper Kites",
+        );
+        if with_second_import {
+            scrobble_keyed(
+                &at,
+                account,
+                b"sent-2",
+                start_s,
+                "Moss Arcade",
+                "Paper Kites",
+            );
+        }
+        assert!(h.release_hold(account).unwrap());
+        if with_second_import {
+            assert_eq!(
+                h.delivery_counts(account).unwrap(),
+                [("accepted".to_owned(), 1), ("withdrawn".to_owned(), 1)]
+            );
+            assert!(h.take_due_deliveries(account, 0, 50).unwrap().is_empty());
+            assert_eq!(
+                at.count(
+                    "SELECT count(DISTINCT scrobble_observation_id) FROM history_delivery
+                     WHERE scrobble_observation_id IS NOT NULL"
+                ),
+                2
+            );
+        } else {
+            assert_eq!(
+                h.delivery_counts(account).unwrap(),
+                [("pending".to_owned(), 1), ("withdrawn".to_owned(), 1)]
+            );
+            assert_eq!(h.take_due_deliveries(account, 0, 50).unwrap().len(), 1);
+        }
+        assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+    }
+
+    // Part B (#811 late-listen path): second listen arrives after release_hold.
+    for with_second_import in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start_s = (T0 + 10 * MINUTE) / 1000;
+        let start = start_s * 1000;
+
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        scrobble_keyed(
+            &at,
+            account,
+            b"ext-1",
+            start_s,
+            "Moss Arcade",
+            "Paper Kites",
+        );
+        assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 0);
+        hold(&at, start + MINUTE);
+        if with_second_import {
+            scrobble_keyed(
+                &at,
+                account,
+                b"sent-2",
+                start_s,
+                "Moss Arcade",
+                "Paper Kites",
+            );
+        }
+        at.clock.set(start + 2 * MINUTE);
+        assert!(h.release_hold(account).unwrap());
+
+        // Second listen arrives late inside the post-restore window.
+        let late = at.listen(2, 0, start + 300, 200_000);
+        ingest_listen_by(
+            &h,
+            &late,
+            SendStamps {
+                sent_at_ms: start + 2 * MINUTE,
+                sent_mono_ms: late.started_mono_ms + (start + 2 * MINUTE - (start + 300)),
+                sent_boot: BOOT,
+            },
+            PlayRule::CURRENT,
+        )
+        .unwrap();
+        if with_second_import {
+            assert_eq!(
+                h.delivery_counts(account).unwrap(),
+                [("accepted".to_owned(), 1), ("withdrawn".to_owned(), 1)]
+            );
+            assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 0);
+        } else {
+            assert_eq!(
+                h.delivery_counts(account).unwrap(),
+                [("withdrawn".to_owned(), 1)]
+            );
+            assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+            assert_eq!(h.take_due_deliveries(account, 0, 50).unwrap().len(), 1);
+        }
+        assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+    }
+}
+
+#[test]
+fn withdrawal_import_does_not_confirm_unknown_delivery_until_distinct_echo_arrives() {
+    use crate::Settled;
+
+    // #208 regression: queue two plays 300 ms apart, import one scrobble before
+    // taking the batch. One withdraws (paired), the other goes out and ends
+    // unknown. Recheck must keep it unknown until a distinct second scrobble
+    // arrives.
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start_s = (T0 + 10 * MINUTE) / 1000;
+    let start = start_s * 1000;
+
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    at.send(&at.listen(2, 0, start + 300, 200_000), PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+
+    scrobble_keyed(
+        &at,
+        account,
+        b"ext-1",
+        start_s,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    let due = h.take_due_deliveries(account, 0, 50).unwrap();
+    assert_eq!(due.len(), 1);
+    let send_rev = at.library.meta().unwrap().revision;
+    h.settle_deliveries(vec![(
+        due[0].delivery,
+        Settled::Unknown("timed out".to_owned()),
+    )])
+    .unwrap();
+
+    // Verify send_revision was stamped at dispatch and preserved through settle.
+    let stored_send_rev: Option<i64> = at
+        .library
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT send_revision FROM history_delivery WHERE id = ?1",
+                [due[0].delivery],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(stored_send_rev, Some(send_rev));
+
+    // Recheck without a second import: must remain unknown, not accepted, not
+    // resent, and still visible in lost_scrobbles.
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(
+        h.delivery_counts(account).unwrap(),
+        [("unknown".to_owned(), 1), ("withdrawn".to_owned(), 1)]
+    );
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(unknown_lost(&at), 1);
+
+    // Once a distinct second scrobble arrives, recheck confirms the unknown
+    // delivery and pairs it to the second import.
+    scrobble_keyed(
+        &at,
+        account,
+        b"echo-2",
+        start_s,
+        "Moss Arcade",
+        "Paper Kites",
+    );
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(
+        h.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("withdrawn".to_owned(), 1)]
+    );
+    assert_eq!(unknown_lost(&at), 0);
+    assert_eq!(
+        at.count(
+            "SELECT count(DISTINCT scrobble_observation_id) FROM history_delivery
+             WHERE scrobble_observation_id IS NOT NULL"
+        ),
+        2
+    );
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+}
+
+#[test]
+fn lost_scrobbles_suppresses_superseded_sibling_without_hiding_newer_loss() {
+    use crate::Settled;
+
+    // 1. Superseded withdrawal on resumed listen is hidden once predecessor is
+    //    accepted (even before an echo arrives).
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    let (previous, resumed) = continued_listens(&at, start, false);
+    at.send(&resumed, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+    at.send(&previous, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+    let due = h.take_due_deliveries(account, 0, 50).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(
+        h.lost_scrobbles(0, Some("someone"), true).unwrap(),
+        crate::LostScrobbles::default(),
+        "superseded withdrawal stays quiet while predecessor is sending"
+    );
+    h.settle_deliveries(vec![(
+        due[0].delivery,
+        Settled::Accepted {
+            artist: due[0].artist.clone(),
+            title: due[0].title.clone(),
+        },
+    )])
+    .unwrap();
+    assert_eq!(
+        h.lost_scrobbles(0, Some("someone"), true).unwrap(),
+        crate::LostScrobbles::default(),
+        "superseded withdrawal stays quiet once predecessor is accepted"
+    );
+
+    // 2. Older dismissed loss on one observation must NOT hide a newer
+    //    undismissed loss on another observation of the same play.
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let (previous, resumed) = continued_listens(&at, start, false);
+    at.send(&resumed, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+    // Withdraw resumed as ineligible (before scrobbling was turned on), then
+    // dismiss at that revision.
+    assert!(
+        h.take_due_deliveries(account, start + 10 * MINUTE, 50)
+            .unwrap()
+            .is_empty()
+    );
+    let dismissed_rev = at.library.meta().unwrap().revision;
+    assert_eq!(
+        h.lost_scrobbles(0, Some("someone"), true)
+            .unwrap()
+            .withdrawn
+            .map(|f| f.count),
+        Some(1)
+    );
+    assert_eq!(
+        h.lost_scrobbles(dismissed_rev, Some("someone"), true)
+            .unwrap(),
+        crate::LostScrobbles::default()
+    );
+    // Predecessor arrives later, is planned, then excluded and withdrawn.
+    at.send(&previous, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+    exclude_listen(&at, previous.observation_id.into());
+    assert!(h.take_due_deliveries(account, 0, 50).unwrap().is_empty());
+    let after_new_loss = h
+        .lost_scrobbles(dismissed_rev, Some("someone"), true)
+        .unwrap()
+        .withdrawn
+        .expect("newer loss on predecessor must remain visible after earlier dismissal");
+    assert_eq!(after_new_loss.count, 1);
+    assert_eq!(
+        after_new_loss.detail.as_deref(),
+        Some("its play is excluded")
+    );
+}
+
+#[test]
+fn send_revision_tracks_dispatch_and_resend_and_leaves_unsent_null() {
+    use crate::Settled;
+
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    let read_state = |delivery: i64| -> (String, Option<String>, Option<i64>) {
+        at.library
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT state, reason_code, send_revision
+                     FROM history_delivery WHERE id = ?1",
+                    [delivery],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })
+            .unwrap()
+    };
+    let delivery_id: i64 = at.count("SELECT id FROM history_delivery");
+    assert_eq!(read_state(delivery_id), ("pending".to_owned(), None, None));
+
+    let due = h.take_due_deliveries(account, 0, 50).unwrap();
+    let rev1 = at.library.meta().unwrap().revision;
+    assert_eq!(
+        read_state(due[0].delivery),
+        ("sending".to_owned(), None, Some(rev1))
+    );
+    h.settle_deliveries(vec![(
+        due[0].delivery,
+        Settled::Unknown("timeout".to_owned()),
+    )])
+    .unwrap();
+    assert_eq!(
+        read_state(due[0].delivery),
+        (
+            "unknown".to_owned(),
+            Some("unanswered".to_owned()),
+            Some(rev1)
+        )
+    );
+
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(
+        read_state(due[0].delivery),
+        (
+            "unknown".to_owned(),
+            Some("send_again".to_owned()),
+            Some(rev1)
+        )
+    );
+    let retry = h.take_due_deliveries(account, 0, 50).unwrap();
+    let rev2 = at.library.meta().unwrap().revision;
+    assert!(rev2 > rev1);
+    assert_eq!(
+        read_state(retry[0].delivery),
+        (
+            "sending".to_owned(),
+            Some("send_again".to_owned()),
+            Some(rev2)
+        )
+    );
+    h.settle_deliveries(vec![(
+        retry[0].delivery,
+        Settled::Accepted {
+            artist: retry[0].artist.clone(),
+            title: retry[0].title.clone(),
+        },
+    )])
+    .unwrap();
+    assert_eq!(
+        read_state(retry[0].delivery),
+        (
+            "accepted".to_owned(),
+            Some("service_accepted".to_owned()),
+            Some(rev2)
+        )
+    );
 }
