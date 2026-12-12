@@ -91,7 +91,7 @@ const RESTART_AFTER_MS: i64 = 3_000;
 /// forgotten first.
 pub(crate) const RESTARTS_REMEMBERED: usize = 64;
 
-/// Entries that fail one after another before the player stops.
+/// Entries that fail in a row without playing a frame before the player stops.
 const FAILURES_BEFORE_STOP: u32 = 3;
 
 /// What the player is doing.
@@ -1115,6 +1115,11 @@ impl Player {
     }
 
     fn follow(&mut self, event: &Event, heard: bool) {
+        // Opening a file or joining a prepared span can still leave the
+        // decoder unable to play even the first frame.
+        if matches!(event, Event::Began { .. }) {
+            self.failures_in_a_row = 0;
+        }
         let Event::Ended {
             span, played, end, ..
         } = event
@@ -1202,7 +1207,6 @@ impl Player {
                 self.current = Some(index);
                 self.position_ms = 0;
                 self.resume_listen = None;
-                self.failures_in_a_row = 0;
                 self.changed();
             }
             _ => {
@@ -1523,7 +1527,6 @@ impl Player {
                     self.renderer.play();
                     self.phase.resume_paused();
                     self.progress = self.renderer.progress();
-                    self.failures_in_a_row = 0;
                     self.last_progress_mono = self.setup.timekeeper.mono_ms();
                     return Ok(());
                 }
@@ -1553,8 +1556,7 @@ impl Player {
                         entry: entry.entry_id,
                         reason: failure.to_string(),
                     });
-                    self.mark_failed(server, failure.reason)?;
-                    self.failures_in_a_row += 1;
+                    self.failed_unheard(server, failure.reason)?;
                     let next = self.current.and_then(|index| self.queue.after(index));
                     // With repeat all the last goes round to the first, as at
                     // the end of a track, but never to itself.
@@ -1562,15 +1564,7 @@ impl Player {
                         next.is_none() && self.repeat == Repeat::All && self.queue.len() > 1;
                     if self.failures_in_a_row >= FAILURES_BEFORE_STOP || (next.is_none() && !round)
                     {
-                        self.phase = Phase::Stopped;
-                        self.position_ms = 0;
-                        self.resume_listen = None;
-                        save_player_place(
-                            server,
-                            self.setup.player_id,
-                            (self.entry_row(), 0, None),
-                        )?;
-                        return Ok(());
+                        return self.stop_here(server);
                     }
                     if round {
                         self.phase = Phase::buffering(None);
@@ -2217,6 +2211,7 @@ impl Player {
         let mut restarting = false;
         if let (true, Some(index)) = (on_it, self.current) {
             let library = library.ok_or(no_library())?;
+            self.failures_in_a_row = 0;
             let before = match self.repeat {
                 Repeat::All => self.queue.before(index).or_else(|| self.queue.last()),
                 Repeat::Off | Repeat::One => self.queue.before(index),
@@ -2350,7 +2345,7 @@ impl Player {
                 let marked = if heard {
                     Ok(())
                 } else {
-                    self.mark_failed(server, "unreadable")
+                    self.failed_unheard(server, "unreadable")
                 };
                 marked.and_then(|()| self.advance(false, server, library))
             }
@@ -2582,6 +2577,14 @@ impl Player {
         Ok(())
     }
 
+    /// An open failure and a decoder that failed before the first frame
+    /// count toward the same stop, even across a repeat-all wrap.
+    fn failed_unheard(&mut self, server: &ServerStore, reason: &str) -> Result<(), Error> {
+        self.mark_failed(server, reason)?;
+        self.failures_in_a_row += 1;
+        Ok(())
+    }
+
     /// Marks the current entry with why it could not be played, here and
     /// in the store, and says the queue changed.
     fn mark_failed(&mut self, server: &ServerStore, reason: &str) -> Result<(), Error> {
@@ -2672,6 +2675,13 @@ impl Player {
         self.advance(false, server, library)
     }
 
+    fn stop_here(&mut self, server: &ServerStore) -> Result<(), Error> {
+        self.phase = Phase::Stopped;
+        self.position_ms = 0;
+        self.resume_listen = None;
+        save_player_place(server, self.setup.player_id, (self.entry_row(), 0, None))
+    }
+
     /// Moves on from a track that ended, played to its end (`finished`)
     /// or not: to the same entry again with repeat one, to the next in play
     /// order, round to the first with repeat all, or to a stop at the end.
@@ -2688,6 +2698,7 @@ impl Player {
             self.current.and_then(|index| self.queue.after(index))
         };
         match (next, library) {
+            _ if self.failures_in_a_row >= FAILURES_BEFORE_STOP => self.stop_here(server)?,
             (Some(next), Some(library)) => {
                 let reason = self.follows_by(next);
                 self.go_to(next, reason, server, library)?;
@@ -2700,12 +2711,7 @@ impl Player {
             {
                 self.wrap(StartReason::AutoAdvance, server, library)?;
             }
-            _ => {
-                self.phase = Phase::Stopped;
-                self.position_ms = 0;
-                self.resume_listen = None;
-                save_player_place(server, self.setup.player_id, (self.entry_row(), 0, None))?;
-            }
+            _ => self.stop_here(server)?,
         }
         self.changed();
         Ok(())
