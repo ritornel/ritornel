@@ -13,7 +13,8 @@ Review every non-trivial change adversarially against the shipped architecture i
 ## Review mindset
 
 - **Try to break the code.** Construct concrete failing inputs, crash points, concurrent races, restart sequences, and boundary values against the actual implementation rather than summarizing or rubber-stamping the author's description.
-- **Judge taste and simplicity alongside correctness.** Check naming, module boundaries, control flow, and readability. Ask what can be simplified, consolidated, or deleted—prefer the smallest design that preserves every invariant.
+- **Judge taste, seams, and simplicity alongside correctness.** Check naming, module boundaries, control flow, and readability. Ask what can be simplified, consolidated, or deleted—prefer the smallest design that preserves every invariant. Flag localized workarounds that hide a broken seam (stuffing entity-owned typed state into untyped KV tables like `server_setting`, prose `detail` strings, or ephemeral run ledgers; holding coarse locks across slow I/O instead of fixing the underlying boundary; or landing transitional stopgaps onto `main` when the real fix requires a schema migration).
+- **Challenge synthetic premises before adding machinery.** On high-risk two-vendor PRs, pair one reviewer focused on deletion, taste, user-visible semantics, and compatibility with a second reviewer constructing concrete crash, concurrency, and replay counterexamples. A blocking finding must demonstrate a reachable failure under the usage model and threat model below rather than forcing graph solvers or multi-pass heuristics for unreachable coincidences.
 - **Weigh findings against code.** Treat review feedback, CI notes, and automated summaries as evidence to verify against the actual diff and tests, not authority to obey blindly.
 
 ## High-risk paths and review depth
@@ -47,10 +48,18 @@ Changes touching these paths require two independent reviews and explicit verifi
 
 The caps in [`budgets.toml`](../../../budgets.toml) (shipped lines, wire types, RPC methods, tables, lint exemptions, and dependencies) exist to make growth visible, not to decide design. The same rules apply to every one of them:
 
-1. **No cap justifies a shape.** Never hand-write what a generator should produce, merge two types, calls, or tables to avoid a count, drop documentation or error text, or move code to where a counter cannot see it.
-2. **Crossing a cap is a report, not a failure.** Stop and measure, then report what crossed, by how much, and why. Choose between a real deletion elsewhere and an exact measured raise, with the reason recorded beside the cap in `budgets.toml`.
+1. **No cap justifies a shape.** Never hand-write what a generator should produce, merge two types, calls, or tables to avoid a count, drop documentation or error text, make unrelated deletions solely to manufacture room, or move code to where a counter cannot see it.
+2. **Crossing a cap is a report, not a failure.** Stop and measure, then report what crossed, by how much, and why. Choose between a real deletion elsewhere and an exact measured raise, with the reason recorded beside the cap in `budgets.toml` (never silently loosen a cap or alter CI/guardrail controls to bypass a gate).
 3. **Near any cap, ask "would this be written this way with no cap?"** Code shaped to fit a budget is a blocking finding.
 4. **A PR at or near a cap reports it.** Give the before and after figures, and name anything shaped to fit, or confirm that nothing was.
+
+## Usage model
+
+Ritornel is a personal music library and player serving a single listener per external scrobble account on personal hardware, not a high-concurrency multi-tenant service.
+
+- **Realistic playback timing:** A single listener does not start two distinct countable plays of the same track 0–1 seconds apart on the same Last.fm account (a countable track exceeds 30 seconds, so genuine repeats are separated by track playback, not milliseconds).
+- **External scrobble ambiguity fails safe:** Because Last.fm provides no scrobble ID, no client idempotency key, and opaquely mutates metadata, Last.fm delivery and restore reconciliation err on the side of **never duplicating an irreversible external scrobble**—preserving uncertainty rather than resending on ambiguous matches.
+- **Reachable sequences govern complexity:** Blocking findings and algorithmic complexity (such as bipartite matchers or multi-pass heuristics) must defend reachable user, device, or crash sequences under this usage model. When a synthetic coincidence conflicts with simple, deterministic behavior, challenge the premise rather than layering heuristics to satisfy it.
 
 ## Threat model
 
