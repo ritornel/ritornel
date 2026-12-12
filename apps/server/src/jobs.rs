@@ -378,9 +378,10 @@ fn scan_with(
             }
         }
         before_commit(&scan);
-        // What the step wrote reaches subscribers from the library itself,
-        // after each commit (`dispatch::lists::hook`).
-        let step = core.with_library(|server, library| {
+        // A backup must see the checkpoint that lets this step prune the
+        // previous result. Take the paired lock only after reading the files.
+        // The library notifies subscribers after each commit (`dispatch::lists::hook`).
+        let step = core.writing_both(|server, library| {
             let finished = scan.commit(library)?;
             server.add_job_items(row, scan.take_items())?;
             Ok::<_, ritornel_engine::Error>((finished, scan.save_progress(server, library)?))
@@ -472,12 +473,10 @@ mod tests {
         Id::from_bytes([byte; 16])
     }
 
-    #[test]
-    fn a_scan_cancelled_before_commit_does_not_commit_the_prepared_step() {
-        let (core, scratch) = crate::testing::core();
+    fn start_scan(core: &Core, root: &std::path::Path) -> (Arc<Session>, String) {
         let session = core.open_session(SessionGrant::OWNER).unwrap();
         call(
-            &core,
+            core,
             &session,
             "server.hello",
             json!({
@@ -489,16 +488,13 @@ mod tests {
             }),
         );
         call(
-            &core,
+            core,
             &session,
             "library.create",
             json!({ "commandId": CommandId::from(id(1)) }),
         );
-        let root = scratch.path().join("music");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("track.flac"), b"not real audio").unwrap();
         let added = call(
-            &core,
+            core,
             &session,
             "sources.add",
             json!({
@@ -509,12 +505,22 @@ mod tests {
         );
         let source_id = added["source"]["sourceId"].as_str().unwrap();
         let started = call(
-            &core,
+            core,
             &session,
             "library.scan",
             json!({ "commandId": CommandId::from(id(3)), "sourceId": source_id }),
         );
         let job_id = started["job"]["jobId"].as_str().unwrap().to_owned();
+        (session, job_id)
+    }
+
+    #[test]
+    fn a_scan_cancelled_before_commit_does_not_commit_the_prepared_step() {
+        let (core, scratch) = crate::testing::core();
+        let root = scratch.path().join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("track.flac"), b"not real audio").unwrap();
+        let (session, job_id) = start_scan(&core, &root);
         let before_revision = core
             .with_library(|_, library| library.meta().unwrap().revision)
             .unwrap();
@@ -568,6 +574,146 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.state, JobState::Canceled);
+    }
+
+    #[test]
+    fn backup_preserves_an_uncheckpointed_scan_step() {
+        use crate::backup::Backups;
+        use crate::data_dir::DataDir;
+        use crate::dispatch::{CoreServices, Stores};
+        use ritornel_engine::backup::{
+            OnlineLibraryBackup, copy_durable_server, copy_online_library,
+        };
+        use ritornel_engine::{
+            LibraryStore, OsEntropy, ServerStore, SystemClock, run_scan, step_command,
+        };
+
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let saved_server = scratch.path().join("server.db");
+        let saved_library = scratch.path().join("library.db");
+        let open = |path: &std::path::Path| {
+            ServerStore::open(path, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap()
+        };
+        let server = open(&dir.server_db());
+        let (identity, issued) = server.ensure_identity("desk").unwrap();
+        let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), issued).unwrap();
+        let core = Core::new(
+            Stores::new(server, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices {
+                backups: Some(Backups::default()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let root = scratch.path().join("music");
+        std::fs::create_dir(&root).unwrap();
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
+        for file in ["a.flac", "b.flac"] {
+            std::fs::copy(fixtures.join(file), root.join(file)).unwrap();
+        }
+        start_scan(&core, &root);
+        let settings = ScanSettings {
+            batch_files: 1,
+            ..Default::default()
+        };
+        // The first file committed just before a crash. Step zero in server.db
+        // still needs that result to count it, even after the catalog settles.
+        let job = core
+            .with_library(|server, library| {
+                let job = server.claim_job(id(5)).unwrap().unwrap();
+                let crash = ScanSettings {
+                    fail_after_step: Some(1),
+                    ..settings
+                };
+                assert!(matches!(
+                    run_scan(job, server, library, crash),
+                    Err(ritornel_engine::Error::FailPoint)
+                ));
+                assert!(library.catch_up_catalog_unbounded().unwrap().projected);
+                assert_eq!(server.requeue_jobs_of_other_runs(id(6)).unwrap(), 1);
+                server.claim_job(id(6)).unwrap().unwrap()
+            })
+            .unwrap();
+        assert_eq!(job.step, 0);
+        let job_id = job.public_id;
+        let first = step_command(job_id, 1);
+        // Observe the lock at the actual file commit, even if the worker
+        // isn't scheduled again until both copies are already complete.
+        let (commit, guarded) = std::sync::mpsc::channel();
+        core.with_library(|_, library| {
+            let core = Arc::downgrade(&core);
+            library.on_commit(Arc::new(move |change| {
+                if change.method == "scan.step" {
+                    let core = core.upgrade().unwrap();
+                    commit
+                        .send(core.backups().unwrap().paired_write_in_progress())
+                        .unwrap();
+                }
+            }));
+        })
+        .unwrap();
+        std::thread::scope(|scope| {
+            let backup = core.backups().unwrap().alone();
+            copy_durable_server(&dir.server_db(), &saved_server).unwrap();
+            let (walked, prepared) = std::sync::mpsc::channel();
+            let core = &core;
+            scope.spawn(move || {
+                let stop = Arc::new(AtomicBool::new(false));
+                scan_with(core, job, settings, &stop, |scan| {
+                    let progress = scan.progress();
+                    if progress.total.is_none() {
+                        walked.send(progress.step).unwrap();
+                    }
+                });
+            });
+            // The walk can finish during a backup. Its replayed step cannot
+            // be checkpointed and superseded between the two snapshots.
+            assert_eq!(
+                prepared
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("the walk must finish while the backup holds both databases"),
+                1
+            );
+            assert!(matches!(
+                copy_online_library(&dir.library_db(), &saved_library, core.now_ms()).unwrap(),
+                OnlineLibraryBackup::Copied(..)
+            ));
+            drop(backup);
+        });
+        assert!(
+            guarded.try_recv().unwrap(),
+            "file commit ran outside the paired lock"
+        );
+        core.with_library(|server, library| {
+            let live = server.job(job_id).unwrap().unwrap();
+            assert_eq!(live.state, JobState::Succeeded, "{live:?}");
+            assert_eq!(live.done, 2);
+            assert!(library.command_result(first).unwrap().is_none());
+        })
+        .unwrap();
+
+        let server = open(&saved_server);
+        let library = LibraryStore::open(
+            &saved_library,
+            identity.server_id,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        assert_eq!(server.requeue_jobs_of_other_runs(id(7)).unwrap(), 1);
+        let job = server.claim_job(id(7)).unwrap().unwrap();
+        assert_eq!((job.public_id, job.step), (job_id, 0));
+        assert!(library.command_result(first).unwrap().is_some());
+        std::fs::copy(fixtures.join("a.retagged.flac"), root.join("a.flac")).unwrap();
+        let summary = run_scan(job, &server, &library, settings).unwrap();
+        assert_eq!((summary.files, summary.new, summary.changed), (2, 2, 1));
     }
 
     #[test]
