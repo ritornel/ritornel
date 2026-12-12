@@ -4953,22 +4953,25 @@ fn one_delivery_per_chain_in_every_arrival_order() {
                     1,
                     "{case}"
                 );
-                let matching_snapshot = if let Some(i) = import {
+                let matching_start = if let Some(i) = import {
                     let second = parts[i].started_at_ms / 1000;
                     scrobble_of(&at, account, second, "Moss Arcade", "Lanternfish");
-                    at.count(&format!(
-                        "SELECT count(*) FROM history_delivery WHERE sent_at_s={second}"
-                    )) > 0
+                    // A trusted continuation contributes its own start
+                    // even if no delivery was ever planned for it.
+                    trusted & (1 << i) != 0
+                        || at.count(&format!(
+                            "SELECT count(*) FROM history_delivery WHERE sent_at_s={second}"
+                        )) > 0
                 } else {
                     false
                 };
                 let sent = due_seconds(&at, account);
                 let claimed = scrobble_claims(&at);
                 let sendable = trusted & 1 != 0;
-                assert_eq!(claimed, i64::from(sendable && matching_snapshot), "{case}");
+                assert_eq!(claimed, i64::from(sendable && matching_start), "{case}");
                 assert_eq!(
                     sent.len(),
-                    usize::from(sendable && !matching_snapshot),
+                    usize::from(sendable && !matching_start),
                     "{case}"
                 );
                 let lost = h.lost_scrobbles(0, Some("someone"), true).unwrap();
