@@ -74,7 +74,15 @@ pub(crate) fn open(
             }
             Err(error) => return Err(Error::Library(error)),
         },
-        Role::Satellite => return Ok((identity, None)),
+        Role::Satellite => {
+            if LibraryStore::check(&path, identity.server_id).is_ok() {
+                warn!(
+                    "this satellite also owns a local library.db. Unlinking and restarting \
+                     will make it the hub of that library"
+                );
+            }
+            return Ok((identity, None));
+        }
     };
     let meta = library.meta().map_err(Error::Library)?;
     info!(
