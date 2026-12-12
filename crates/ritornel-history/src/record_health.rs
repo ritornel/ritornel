@@ -217,8 +217,9 @@ fn held_dismissal(connection: &rusqlite::Connection) -> Result<Option<Held>, Err
 pub struct LostScrobbles {
     /// Sent, and never answered: the service may or may not have them.
     pub unknown: Option<Failing>,
-    /// Never sent, because their play stopped being one to send. Those the
-    /// account already had from another player are not among them.
+    /// Never sent because their play stopped being eligible. Excludes plays
+    /// the account already has and queue entries superseded by another
+    /// delivery or an eligible new primary.
     pub withdrawn: Option<Failing>,
     /// Refused with the request that carried them, which is never sent
     /// again: a key the service no longer takes, or a request it cannot

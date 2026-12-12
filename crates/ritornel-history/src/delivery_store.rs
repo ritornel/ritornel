@@ -142,9 +142,10 @@ test_helper! {
     const ALREADY_SCROBBLED: &str = "the account already has this play from another player";
 }
 
-/// This queue entry no longer leads its play, or another listen already
-/// covers the play. It neither claims an import nor counts as a lost send.
-pub(crate) const SUPERSEDED: &str = "another listen of this play handles its scrobble";
+/// Another delivery covers this play or its new primary can be queued.
+pub(crate) const SUPERSEDED: &str = "this queue entry is no longer needed for the play";
+
+const NOT_PRIMARY: &str = "this listen is no longer the start of the play";
 
 test_helper! {
     /// What an `unknown` delivery waiting to be sent again says. It stays
@@ -460,6 +461,40 @@ impl EligiblePlay {
     }
 }
 
+/// A resumption can be queued before its predecessor arrives. Check only
+/// those saved snapshots, one at a time, using the usual one-import rule.
+/// A former primary draining first may claim only its own queued scrobble.
+fn queued_scrobble(
+    connection: &Connection,
+    whole: &HistorySnapshotToken,
+    endpoint: i64,
+    play: i64,
+    only: Option<i64>,
+) -> Result<Option<PendingCheck>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT d.sent_at_s, d.artist, d.title
+         FROM play_event_observation x
+         JOIN history_delivery d ON d.observation_id = x.observation_id
+         WHERE x.play_event_id = ?1 AND x.role <> 'primary'
+           AND d.endpoint_id = ?2 AND d.state = 'pending' AND (?3 IS NULL OR d.id = ?3)
+         ORDER BY d.id",
+    )?;
+    let mut rows = statement.query((play, endpoint, only))?;
+    while let Some(row) = rows.next()? {
+        let timestamp_s = row.get("sent_at_s")?;
+        let artist: String = row.get("artist")?;
+        let title: String = row.get("title")?;
+        if already_scrobbled(connection, whole, endpoint, timestamp_s, &artist, &title)? {
+            return Ok(Some(PendingCheck::Scrobbled {
+                timestamp_s,
+                artist,
+                title,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Checks a delivery about to be sent, a pending one or an unknown one, against
 /// its play as it is now, its age against what Last.fm takes, and `from_ms`,
 /// the time scrobbling was last turned on.
@@ -487,7 +522,11 @@ fn check_pending(
         track_number: Option<i64>,
         duration_ms: Option<i64>,
         account_has_it: bool,
-        superseded: bool,
+        play_id: i64,
+        primary: bool,
+        unknown: bool,
+        covered: bool,
+        primary_available: bool,
     }
     let play: Option<PlayNow> = connection
         .prepare_cached(&format!(
@@ -495,18 +534,27 @@ fn check_pending(
                     EXISTS (SELECT 1 FROM play_event_observation x
                             JOIN history_observation xo ON xo.id = x.observation_id
                             WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2),
-                    peo.role <> 'primary' OR EXISTS (
+                    pe.id AS play_id, peo.role = 'primary' AS is_primary,
+                    d.state = 'unknown' AS unanswered,
+                    planned.state IS NOT 'withdrawn' AND pe.listener_id = (
+                        SELECT listener_id FROM service_account WHERE endpoint_id = ?2
+                    ) AS primary_available,
+                    EXISTS (
                         SELECT 1 FROM history_delivery other
                         JOIN play_event_observation y ON y.observation_id = other.observation_id
                         WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
                           AND other.id <> d.id
                           AND (other.state NOT IN ('pending', 'withdrawn')
                                OR (other.state = 'withdrawn' AND other.detail = ?3))
-                    ) AS superseded
+                    ) AS covered
              FROM history_delivery d
              JOIN play_event_observation peo ON peo.observation_id = d.observation_id
              JOIN play_event pe ON pe.id = peo.play_event_id
-             JOIN history_observation o ON o.id = d.observation_id
+             JOIN play_event_observation lead
+               ON lead.play_event_id = pe.id AND lead.role = 'primary'
+             JOIN history_observation o ON o.id = lead.observation_id
+             LEFT JOIN history_delivery planned
+               ON planned.observation_id = o.id AND planned.endpoint_id = ?2
              {ELIGIBLE_JOINS}
              LEFT JOIN recording r ON r.id = pe.recording_id
              LEFT JOIN track ta ON ta.id = pe.track_id
@@ -523,7 +571,11 @@ fn check_pending(
                 track_number: row.get(18)?,
                 duration_ms: row.get(19)?,
                 account_has_it: row.get(20)?,
-                superseded: row.get("superseded")?,
+                play_id: row.get("play_id")?,
+                primary: row.get("is_primary")?,
+                unknown: row.get("unanswered")?,
+                covered: row.get("covered")?,
+                primary_available: row.get("primary_available")?,
             })
         })
         .optional()?;
@@ -533,8 +585,51 @@ fn check_pending(
             "its play is no longer derived from this listen",
         ));
     };
-    if play.superseded {
+    if !play.primary && play.unknown {
+        // This unanswered send itself prevents planning a replacement.
+        return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
+    }
+    if play.covered {
         return Ok(PendingCheck::Withdraw(SUPERSEDED));
+    }
+    if !play.primary {
+        if play.account_has_it {
+            return Ok(PendingCheck::Withdraw(SUPERSEDED));
+        }
+        let replacement = play
+            .elig
+            .check(
+                connection,
+                &mut None,
+                play.artist.is_some() && play.title.is_some(),
+                ScrobbleClockScope::Trusted,
+            )?
+            .ok()
+            .filter(|at| play.primary_available && *at >= from_ms.max(now_ms - SEND_WITHIN_MS));
+        // Give an eligible primary first choice of its own import even
+        // if the old queue entry comes due before the next planning pass.
+        if let (Some(at), Some(artist), Some(title)) = (replacement, play.artist, play.title)
+            && already_scrobbled(
+                connection,
+                whole,
+                endpoint,
+                at.div_euclid(1000),
+                &artist,
+                &title,
+            )?
+        {
+            return Ok(PendingCheck::Withdraw(SUPERSEDED));
+        }
+        if let Some(claim) =
+            queued_scrobble(connection, whole, endpoint, play.play_id, Some(delivery))?
+        {
+            return Ok(claim);
+        }
+        return Ok(PendingCheck::Withdraw(if replacement.is_some() {
+            SUPERSEDED
+        } else {
+            NOT_PRIMARY
+        }));
     }
     struct Queued {
         attempts: i64,
@@ -586,6 +681,11 @@ fn check_pending(
             artist: check_artist.to_owned(),
             title: check_title.to_owned(),
         });
+    }
+    if !play.unknown
+        && let Some(claim) = queued_scrobble(connection, whole, endpoint, play.play_id, None)?
+    {
+        return Ok(claim);
     }
     let mut periods = None;
     let has_names = play.artist.is_some() && play.title.is_some();
