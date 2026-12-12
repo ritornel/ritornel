@@ -7134,3 +7134,76 @@ fn a_play_begun_in_the_second_scrobbling_was_turned_on_is_sent_again_after_a_try
         [("withdrawn".to_owned(), 1)]
     );
 }
+
+#[test]
+fn excluded_pending_play_leaves_the_import_for_the_next_delivery() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    let excluded = at.listen(1, 0, start, 200_000);
+    at.send(&excluded, PlayRule::CURRENT);
+    at.send(&at.listen(2, 0, start + 2_000, 200_000), PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+    exclude_listen(&at, excluded.observation_id.into());
+    scrobble_of(&at, account, start / 1000 + 1, "Moss Arcade", "Paper Kites");
+    assert!(h.take_due_deliveries(account, 0, 50).unwrap().is_empty());
+    let claims: i64 = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT count(*) FROM history_delivery
+                 WHERE state = 'withdrawn' AND detail = ?1",
+                [ritornel_history::test_helpers::ALREADY_SCROBBLED],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(claims, 1);
+    let lost = h
+        .lost_scrobbles(0, Some("someone"), true)
+        .unwrap()
+        .withdrawn
+        .unwrap();
+    assert_eq!(lost.count, 1);
+    assert_eq!(lost.detail.as_deref(), Some("its play is excluded"));
+}
+
+#[test]
+fn expiry_while_waiting_for_the_writer_prevents_a_claim() {
+    for queued in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 10 * MINUTE;
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        if queued {
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        }
+        scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+        at.clock.set(start + crate::SEND_WITHIN_MS);
+        at.clock
+            .writer_lag_ms
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        if queued {
+            assert!(h.take_due_deliveries(account, 0, 50).unwrap().is_empty());
+            assert_eq!(
+                h.delivery_counts(account).unwrap(),
+                [("withdrawn".to_owned(), 1)]
+            );
+            let lost = h
+                .lost_scrobbles(0, Some("someone"), true)
+                .unwrap()
+                .withdrawn
+                .unwrap();
+            assert_eq!(lost.count, 1);
+            assert_eq!(
+                lost.detail.as_deref(),
+                Some("its play is too old for Last.fm to take")
+            );
+        } else {
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+            assert!(h.delivery_counts(account).unwrap().is_empty());
+        }
+    }
+}

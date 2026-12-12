@@ -544,35 +544,6 @@ fn check_pending(
                 },
             })
         })?;
-    let (check_seconds, check_artist, check_title) = play
-        .as_ref()
-        .filter(|_| queued.attempts == 0)
-        .and_then(|play| {
-            Some((
-                play.elig.at?.div_euclid(1000),
-                play.artist.as_deref()?,
-                play.title.as_deref()?,
-            ))
-        })
-        .unwrap_or((
-            queued.snapshot.timestamp_s,
-            queued.snapshot.artist.as_str(),
-            queued.snapshot.title.as_str(),
-        ));
-    if already_scrobbled(
-        connection,
-        whole,
-        endpoint,
-        check_seconds,
-        check_artist,
-        check_title,
-    )? {
-        return Ok(PendingCheck::Scrobbled {
-            timestamp_s: check_seconds,
-            artist: check_artist.to_owned(),
-            title: check_title.to_owned(),
-        });
-    }
     let Some(play) = play else {
         return Ok(PendingCheck::Withdraw(
             "its play is no longer derived from this listen",
@@ -644,7 +615,7 @@ fn check_pending(
             "its play is from before scrobbling was turned on",
         ));
     }
-    if queued.attempts == 0 {
+    let current = if queued.attempts == 0 {
         let Some(current) = (match (play.artist, play.title) {
             (Some(artist), Some(title)) => Some(Snapshot {
                 timestamp_s: play_seconds,
@@ -661,9 +632,30 @@ fn check_pending(
                 "its play's track changed since it was queued",
             ));
         };
-        if current != queued.snapshot {
-            return Ok(PendingCheck::Refresh(current));
-        }
+        Some(current)
+    } else {
+        None
+    };
+    // Only a play still eligible to send can claim another player's scrobble.
+    let check = current.as_ref().unwrap_or(&queued.snapshot);
+    if already_scrobbled(
+        connection,
+        whole,
+        endpoint,
+        check.timestamp_s,
+        &check.artist,
+        &check.title,
+    )? {
+        return Ok(PendingCheck::Scrobbled {
+            timestamp_s: check.timestamp_s,
+            artist: check.artist.clone(),
+            title: check.title.clone(),
+        });
+    }
+    if let Some(current) = current
+        && current != queued.snapshot
+    {
+        return Ok(PendingCheck::Refresh(current));
     }
     Ok(PendingCheck::Send {
         timestamp_s: queued.snapshot.timestamp_s,
@@ -1109,11 +1101,11 @@ impl crate::History<'_> {
     /// [`SEND_WITHIN_MS`] of now. Returns how many it recorded; with none
     /// it writes nothing.
     pub fn plan_deliveries(&self, account: Id, from_ms: i64) -> Result<usize, Error> {
-        let from_ms = from_ms.max(self.clock_now_ms() - SEND_WITHIN_MS);
+        let read_from_ms = from_ms.max(self.clock_now_ms() - SEND_WITHIN_MS);
         let found = self.read_snapshot(move |connection| {
             let whole = HistorySnapshotToken::take(connection)?;
             let (endpoint, listener) = endpoint_of(connection, account)?;
-            eligible(connection, &whole, endpoint, listener, from_ms)
+            eligible(connection, &whole, endpoint, listener, read_from_ms)
         })?;
         if found.is_empty() {
             return Ok(0);
@@ -1137,6 +1129,7 @@ impl crate::History<'_> {
                 // server sent after the backup, which `release_hold` reconciles
                 // as `accepted` instead of leaving separate from the listen.
                 let is_held = held_of(connection, account)?.is_some();
+                let from_ms = from_ms.max(write.now_ms() - SEND_WITHIN_MS);
                 // Read again inside the transaction: what was eligible a
                 // moment ago and is still.
                 let found = eligible(connection, &whole, endpoint, listener, from_ms)?;
@@ -1207,11 +1200,12 @@ impl crate::History<'_> {
         from_ms: i64,
         limit: usize,
     ) -> Result<Vec<Due>, Error> {
-        let now = self.clock_now_ms();
-        let latest_due_ms = now.saturating_add(LONGEST_RETRY_MS);
+        let read_now = self.clock_now_ms();
         let due = move |connection: &Connection,
-                        _: &HistorySnapshotToken|
+                        _: &HistorySnapshotToken,
+                        now: i64|
               -> Result<Vec<(i64, bool)>, Error> {
+            let latest_due_ms = now.saturating_add(LONGEST_RETRY_MS);
             let (endpoint, _) = endpoint_of(connection, account)?;
             if held_of(connection, account)?.is_some() {
                 return Ok(Vec::new());
@@ -1233,7 +1227,7 @@ impl crate::History<'_> {
         if self.read_snapshot(move |connection| {
             // Never send or withdraw against plays a rebuild has half derived.
             let whole = HistorySnapshotToken::take(connection)?;
-            Ok(due(connection, &whole)?.is_empty())
+            Ok(due(connection, &whole, read_now)?.is_empty())
         })? {
             return Ok(Vec::new());
         }
@@ -1249,9 +1243,10 @@ impl crate::History<'_> {
                 let connection = write.connection();
                 let whole = HistorySnapshotToken::take(connection)?;
                 let (endpoint, _) = endpoint_of(connection, account)?;
+                let now = write.now_ms();
                 let mut seconds = std::collections::BTreeSet::new();
                 let mut taken = Vec::new();
-                for (delivery, again) in due(connection, &whole)? {
+                for (delivery, again) in due(connection, &whole, now)? {
                     if taken.len() == limit {
                         break;
                     }
