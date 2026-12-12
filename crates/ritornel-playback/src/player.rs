@@ -1139,11 +1139,9 @@ impl Player {
         };
         active.loaded.ended = Some(*played);
         match end {
-            End::Skipped { next } => {
-                self.begin_run();
-                self.joined(*next);
-            }
-            End::Joined { next } => self.joined(*next),
+            // A device can advance early on its own. Only a skip command
+            // is known to be deliberate.
+            End::Skipped { next } | End::Joined { next } => self.joined(*next),
             End::Drained | End::Failed(_) => active.ran_out = Some((end.clone(), heard)),
             End::Replaced => {}
         }

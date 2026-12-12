@@ -600,6 +600,29 @@ fn what_is_done_at_the_device_is_followed_and_is_no_fault() {
 }
 
 #[test]
+fn device_advance_preserves_the_error_count() {
+    let mut rig = Rig::new();
+    let mut device = Device::restore(&rig);
+    device.fake.gapless();
+    device.fake.broken(file(0), "missing");
+    device.fake.cut(file(2), 0);
+    // Two failed opens, a device advance and a third failure, then a good track.
+    rig.tracks.insert(0, rig.tracks[0]);
+    device.play(&mut rig, 0);
+    device.pass(&mut rig, 1_000);
+    assert_eq!(device.fake.queued(), Some(file(2)));
+    device.fake.skip_to_next();
+    device.tick(&rig);
+    assert_eq!(device.player.status(), Status::Playing);
+    device.pass(&mut rig, 10);
+    let state = device.player.state();
+    assert_eq!(state.status, Status::Stopped);
+    assert_eq!(state.current.unwrap().index, 3);
+    let [listen] = listens(&rig).1.try_into().unwrap();
+    assert_eq!(listen.ended.unwrap().end_reason, EndReason::Next);
+}
+
+#[test]
 fn remote_seeks_move_the_playhead_and_preserve_only_the_heard_ranges() {
     use crate::Event;
     let mut rig = Rig::new();
