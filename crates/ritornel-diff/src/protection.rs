@@ -89,19 +89,34 @@ pub(super) fn hold_keys(db: &Connection) -> Result<Vec<String>> {
     Ok(keys.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn hold_time(db: &Connection, key: &str, taken: i64) -> Result<i64> {
-    let raw: Option<String> = db
+pub(super) fn hold_boundary(
+    db: &Connection,
+    key: &str,
+    taken: i64,
+    backup_rev: i64,
+) -> Result<(i64, i64)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Prior {
+        first_revision: Option<i64>,
+        taken_at_ms: i64,
+    }
+    let prior: Option<(String, i64)> = db
         .query_row(
-            "SELECT value_json FROM library_setting WHERE key=?1",
+            "SELECT value_json,rev FROM library_setting WHERE key=?1",
             [key],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let prior = raw
-        .map(|json| serde_json::from_str::<Taken>(&json))
-        .transpose()
-        .map_err(|_| "library.library_setting: invalid source hold")?;
-    Ok(prior.map_or(taken, |hold| taken.min(hold.taken_at_ms)))
+    let Some((json, rev)) = prior else {
+        return Ok((backup_rev, taken));
+    };
+    let hold: Prior =
+        serde_json::from_str(&json).map_err(|_| "library.library_setting: invalid source hold")?;
+    Ok((
+        hold.first_revision.unwrap_or(rev),
+        taken.min(hold.taken_at_ms),
+    ))
 }
 
 fn holds(db: &Connection, backup: &Path) -> Result<Option<i64>> {
@@ -117,13 +132,19 @@ fn holds(db: &Connection, backup: &Path) -> Result<Option<i64>> {
         id INTEGER PRIMARY KEY,key TEXT UNIQUE,value_json TEXT,rev INTEGER);
         INSERT INTO protected_library_setting SELECT id,key,value_json,rev FROM library_setting;",
     )?;
+    let rev: i64 = db.query_row(
+        "SELECT coalesce(max(rev),0) FROM library_revision",
+        [],
+        |r| r.get(0),
+    )?;
     let mut insert = db.prepare(
         "INSERT INTO protected_library_setting(key,value_json,rev)
-        SELECT ?1,json_object('takenAtMs',?2),coalesce(max(rev),0) FROM library_revision WHERE true
+        VALUES(?1,json_object('firstRevision',?2,'takenAtMs',?3),?4)
         ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,rev=excluded.rev",
     )?;
     for key in keys {
-        insert.execute((&key, hold_time(db, &key, taken)?))?;
+        let (first, earlier) = hold_boundary(db, &key, taken, rev)?;
+        insert.execute((key, first, earlier, rev))?;
     }
     db.execute(
         "DELETE FROM protected_library_setting WHERE key>='scrobbling.restored.'

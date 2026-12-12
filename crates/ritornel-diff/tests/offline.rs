@@ -162,6 +162,22 @@ fn restore_accepts_durable_only_backup() {
 }
 
 #[test]
+fn restore_rejects_a_hold_reset_to_the_last_startup_revision() {
+    let r = Restore::new();
+    // The source first held at 5 and opened at 6. Both copies instead
+    // use 6, which would be correct only for a legacy source hold.
+    Connection::open(r.source.join("library.db"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE library_setting SET value_json=json_set(value_json,'$.firstRevision',5)
+             WHERE key GLOB 'scrobbling.held_until_import.*'",
+        )
+        .unwrap();
+    let out = output(r.check(None), false);
+    assert!(out.contains("source/backup library.library_setting:"));
+}
+
+#[test]
 fn restore_requires_per_account_hold() {
     let r = Restore::new();
     Connection::open(r.backup.join("library.db"))
@@ -299,6 +315,35 @@ fn restore_checks_pruned_receipt_identity() {
     let out = output(r.check(None), false);
     for leg in ["source/backup", "backup/restored"] {
         mismatches(&out, &format!("{leg} library.library_revision"));
+    }
+}
+
+#[test]
+fn restore_detects_a_lost_scrobble_pairing_on_both_legs() {
+    let r = Restore::new();
+    for dir in [&r.source, &r.backup, &r.restored] {
+        Connection::open(dir.join("library.db"))
+            .unwrap()
+            .execute_batch(
+                r#"INSERT INTO history_observation
+                     (id,public_uuid,endpoint_id,external_key,kind,listener_id,captured_at_ms,
+                      received_at_ms,zone_basis,played_at_ms,ingested_at_revision,
+                      record_version,record,rev)
+                   VALUES(8,unhex('01010101010101010101010101010101'),2,x'01',
+                          'scrobble_import',1,1000,1000,'none',1000,7,1,
+                          '{"playedAtMs":1000,"artist":"Artist","title":"Title"}',7);
+                   UPDATE history_delivery SET scrobble_observation_id = 8 WHERE id = 5;"#,
+            )
+            .unwrap();
+    }
+    output(r.check(None), true);
+    change_evidence(
+        &r.backup,
+        "UPDATE history_delivery SET scrobble_observation_id = NULL",
+    );
+    let out = output(r.check(None), false);
+    for leg in ["source/backup", "backup/restored"] {
+        mismatches(&out, &format!("{leg} library.history_delivery"));
     }
 }
 

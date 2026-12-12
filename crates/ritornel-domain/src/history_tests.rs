@@ -2133,6 +2133,18 @@ fn scrobble_eligibility_covers_all_rules() {
         scrobble_eligibility(&device_ok, ScrobbleClockScope::Trusted),
         Ok(WALL * 1000)
     );
+    for scope in [ScrobbleClockScope::Trusted, ScrobbleClockScope::OrWall] {
+        assert_eq!(
+            scrobble_eligibility(
+                &ScrobbleEligibilityInput {
+                    device_scrobbles: false,
+                    ..device_ok
+                },
+                scope
+            ),
+            Err(ScrobbleIneligibleReason::DeviceScrobblingOff)
+        );
+    }
     let wrong_clock = device_read_clock_check(
         DeviceReadClock {
             listener: lis(1),

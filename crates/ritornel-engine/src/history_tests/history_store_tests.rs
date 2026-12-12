@@ -8,6 +8,10 @@
 
 use ritornel_store::{InvalidationSet, WriteScope};
 mod external;
+mod moved_claims;
+mod nested_hold;
+mod pairing;
+mod restore_claims;
 
 use std::sync::Arc;
 
@@ -4924,6 +4928,15 @@ fn earlier_trusted_start_recovers_a_withdrawn_resumption() {
 
 #[test]
 fn one_delivery_per_chain_in_every_arrival_order() {
+    check_chain_orders(50);
+}
+
+#[test]
+fn single_entry_batches_keep_one_delivery_per_chain() {
+    check_chain_orders(1);
+}
+
+fn check_chain_orders(limit: usize) {
     for order in [
         [0, 1, 2],
         [0, 2, 1],
@@ -4951,24 +4964,35 @@ fn one_delivery_per_chain_in_every_arrival_order() {
                     1,
                     "{case}"
                 );
-                let matching_snapshot = if let Some(i) = import {
+                let matching_start = if let Some(i) = import {
                     let second = parts[i].started_at_ms / 1000;
                     scrobble_of(&at, account, second, "Moss Arcade", "Lanternfish");
-                    at.count(&format!(
-                        "SELECT count(*) FROM history_delivery WHERE sent_at_s={second}"
-                    )) > 0
+                    // A trusted continuation contributes its own start
+                    // even if no delivery was ever planned for it.
+                    trusted & (1 << i) != 0
+                        || at.count(&format!(
+                            "SELECT count(*) FROM history_delivery WHERE sent_at_s={second}"
+                        )) > 0
                 } else {
                     false
                 };
-                let sent = due_seconds(&at, account);
+                let sent = h.take_due_deliveries(account, 0, limit).unwrap();
+                assert!(due_seconds(&at, account).is_empty(), "{case}");
                 let claimed = scrobble_claims(&at);
                 let sendable = trusted & 1 != 0;
-                assert_eq!(claimed, i64::from(sendable && matching_snapshot), "{case}");
+                assert_eq!(claimed, i64::from(sendable && matching_start), "{case}");
                 assert_eq!(
                     sent.len(),
-                    usize::from(sendable && !matching_snapshot),
+                    usize::from(sendable && !matching_start),
                     "{case}"
                 );
+                if let Some(delivery) = sent.first() {
+                    assert_eq!(
+                        delivery.timestamp_s,
+                        parts[0].started_at_ms / 1000,
+                        "{case}"
+                    );
+                }
                 let lost = h.lost_scrobbles(0, Some("someone"), true).unwrap();
                 let queued = at.count("SELECT count(*) FROM history_delivery") > 0;
                 assert_eq!(

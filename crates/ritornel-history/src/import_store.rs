@@ -22,6 +22,7 @@ use ritornel_source::{Batch, Love, LovesStored, Stored};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 
+use crate::delivery_store::{EchoChange, claim_echoes};
 use crate::history_store::{INGEST_METHOD, SHIFTED_READ, record_of, rederive_new};
 use crate::history_streams::IN_FORCE;
 use crate::library_store::Write;
@@ -785,7 +786,9 @@ fn recheck(
                               ON p.id = primary_of.observation_id AND p.kind = 'stream_import'
                             WHERE primary_of.play_event_id = pe.id
                               AND primary_of.role = 'primary')),
-                NOT EXISTS (SELECT 1 FROM history_adjustment_target t
+                NOT EXISTS (SELECT 1 FROM history_delivery d
+                            WHERE d.scrobble_observation_id = o.id)
+                AND NOT EXISTS (SELECT 1 FROM history_adjustment_target t
                             JOIN history_adjustment c ON c.observation_id = t.adjustment_id
                             WHERE t.target_observation_id = o.id AND c.verb = 'exclude')
                 AND NOT EXISTS (SELECT 1 FROM play_event_observation mine
@@ -886,6 +889,7 @@ pub(crate) fn ingest_imports(
     let relisted = relisted(connection, rows.endpoint, batch, &held, set_aside)?;
     held.extend(relisted.keys);
     let mut observations = BTreeSet::new();
+    let mut seconds = BTreeSet::new();
     let mut new_items = Vec::new();
     for record in &batch.records {
         if held.contains(&record.source_key) {
@@ -952,12 +956,20 @@ pub(crate) fn ingest_imports(
                 write.rev(),
             ))?;
         observations.insert(observation);
+        if record.played_at_ms % 1000 == 0 {
+            seconds.insert(record.played_at_ms / 1000);
+        }
     }
     if observations.is_empty() {
         return Ok(0);
     }
     if !new_items.is_empty() {
         match_items(write, &catalog(connection)?, &new_items)?;
+    }
+    if crate::delivery_store::held_of(connection, account)?.is_none() {
+        for second in seconds {
+            claim_echoes(write, rows.endpoint, second, EchoChange::Imported)?;
+        }
     }
     rederive_new(write, &observations, rule)?;
     connection

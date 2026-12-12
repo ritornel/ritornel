@@ -143,6 +143,7 @@ Migrations (`crates/ritornel-store/src/migrate.rs`) are append-only numbered SQL
 
 - A shipped migration is never edited; startup refuses databases with mismatched checksums or newer schema versions.
 - `server.db` starts from `crates/ritornel-store/migrations/server/0001_initial.sql` (14 tables, verified against `schema/tables.toml` by `scripts/check-schema.py`).
+- `library.db` migration `0002_pair_scrobbles` records which imported scrobble accounts for a delivery. The migration registers two functions only while it runs. `first_hold_revision` reads the original restore boundary from a hold setting. `scrobble_matches` reads the typed `ScrobbleRecord` and checks the artist and title for equality ignoring ASCII case. This comparison stays fixed even if matching for new imports changes. The pairing and ledger entry commit together. See [the library schema](schema.md).
 - Startup takes a pre-migration snapshot before migrating any non-empty database.
 - Every `library.db` base table carries a non-null integer `rev` column except `schema_migration` and virtual `search_text` (verified in `schema_snapshot.rs`).
 
@@ -162,7 +163,7 @@ Ritornel uses ordinary SQLite tables with idempotent command receipts and per-tr
 
 ## Record health
 
-`crates/ritornel-history/src/record_health.rs` surfaces ingestion and scrobbling problems in `ritornelctl status` and Settings: failing outbox deliveries (`failing_deliveries`), failed `lastfm.sync` jobs since the last success (`failing_jobs`), refused Last.fm sessions (`session_refused`), and uncorroborated `unknown`/`withdrawn`/`refused` `history_delivery` rows (`lost_scrobbles`, excluding `unknown` rows queued for resend). `health.dismiss` (`ritornelctl status --dismiss`) stores a monotonic dismissed library revision and the last 64 command IDs in `server_setting` (`health.dismissed`).
+`crates/ritornel-history/src/record_health.rs` surfaces ingestion and scrobbling problems in `ritornelctl status` and Settings: failing outbox deliveries (`failing_deliveries`), failed `lastfm.sync` jobs since the last success (`failing_jobs`), refused Last.fm sessions (`session_refused`), and `unknown`, `withdrawn` and `refused` deliveries without a paired import (`lost_scrobbles`, counting withdrawn plays once per account and excluding covered plays and active retries). `health.dismiss` (`ritornelctl status --dismiss`) stores a monotonic dismissed library revision and the last 64 command IDs in `server_setting` (`health.dismissed`).
 
 ## Configuration and logging
 

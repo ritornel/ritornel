@@ -10,9 +10,9 @@
 //! is `unknown`, and is sent again only once an import has shown that the
 //! service does not have it ([`crate::History::recheck_unknown_deliveries`]).
 //! One whose play is no longer eligible when its turn comes is `withdrawn`,
-//! with why, and is never sent. Because it is recorded before it
-//! is sent, its echo, when the import brings it back, is matched to it
-//! exactly (`history_store::echo_candidates`).
+//! with why, and is never sent. Each import can account for one delivery:
+//! a withdrawal before sending, or an echo when it comes back. The row
+//! keeps that import's ID independently of how the listens form plays.
 //!
 //! Eligible to scrobble: counted, dated, a trusted clock, `observed`, not
 //! excluded, with no observation from that same account, and recent enough
@@ -23,7 +23,7 @@
 //! The rule is its own, pinned to the service's, and equals play rule 1 today
 //! because a play counts by that rule.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
@@ -33,11 +33,11 @@ use ritornel_domain::history::{
     ScrobbleClockScope, ScrobbleEligibilityInput, ScrobbleIneligibleReason, TimeZonePeriod,
     device_read_clock_check, scrobble_eligibility,
 };
-use ritornel_domain::key::ListenerKey;
+use ritornel_domain::key::{ListenerKey, ObservationKey};
 use ritornel_domain::scrobble::{corrected_track, same_track};
 use ritornel_source::Span;
 
-use crate::history_store::{record_of, rederive_delivery, rederive_delivery_by};
+use crate::history_store::{record_of, rederive_delivery, rederive_delivery_by, trusted_start};
 use crate::{Error, Id, WriteRequest};
 use ritornel_store::HistorySnapshotToken;
 use ritornel_store::history_record::ScrobbleRecord;
@@ -144,6 +144,12 @@ test_helper! {
 
 const NOT_PRIMARY: &str = "this listen is no longer the start of the play";
 
+/// Shared by dispatch, planning and late reconciliation. Even without
+/// a unique legacy pairing, an established withdrawal covers its play.
+const COVERS_PLAY: &str = "(other.state NOT IN ('pending', 'withdrawn')
+    OR other.scrobble_observation_id IS NOT NULL
+    OR (other.state = 'withdrawn' AND other.detail = :already_scrobbled))";
+
 test_helper! {
     /// What an `unknown` delivery waiting to be sent again says. It stays
     /// `unknown`, so that its echo still joins its play should one come back
@@ -155,172 +161,457 @@ test_helper! {
 /// echo was the answer.
 const ECHO_IMPORTED: &str = "an import brought it back from the service";
 
-/// Whether the account already has an active scrobble of this track within a
-/// second of `seconds` that is not an echo of ours: one another player
-/// sent. Matched by normalised artist and title, as an echo is. An import
-/// that is excluded (such as a `shifted_read` duplicate) or that is already
-/// part of a play some listen here made, as its echo or beside it, says
-/// nothing of another play. This is not cross-source grouping by a window of
-/// time; it only keeps a play from being scrobbled twice.
-///
-/// One such scrobble stands for one play: plays already withdrawn as
-/// [`ALREADY_SCROBBLED`] claim the scrobbles first, one each, and this play
-/// is already scrobbled only if one is left for it. The matching takes in
-/// every scrobble and withdrawn play linked to this one by a chain of
-/// seconds a second apart, so no claim is missed at its edge.
-fn already_scrobbled(
+/// The observation whose delivery can claim a match and the snapshot
+/// that justifies it. A resumption can have been queued under older names.
+#[derive(Clone)]
+struct Start {
+    observation: i64,
+    second: i64,
+    artist: String,
+    title: String,
+}
+
+impl Start {
+    fn saved(observation: i64, snapshot: &Snapshot) -> Self {
+        Self {
+            observation,
+            second: snapshot.timestamp_s,
+            artist: snapshot.artist.clone(),
+            title: snapshot.title.clone(),
+        }
+    }
+
+    fn of(play: &UnplannedListen) -> Self {
+        Self {
+            observation: play.observation,
+            second: play.at_ms.div_euclid(1000),
+            artist: play.artist.clone(),
+            title: play.title.clone(),
+        }
+    }
+}
+
+/// Exact names match in the start's whole second and either adjacent second.
+fn exact_window_ms(second: i64) -> (i64, i64) {
+    let at = second.saturating_mul(1000);
+    (at.saturating_sub(1000), at.saturating_add(1999))
+}
+
+/// A withdrawal can now name a different start than its own listen's.
+/// Keep both the saved snapshots and the trusted starts of the whole chain,
+/// including a late primary that never needed a delivery.
+fn alternative_starts(
     connection: &Connection,
     whole: &HistorySnapshotToken,
     endpoint: i64,
-    seconds: i64,
-    artist: &str,
-    title: &str,
-) -> Result<bool, Error> {
-    if foreign_scrobbles(
-        connection,
-        whole,
-        endpoint,
-        seconds - 1,
-        seconds + 1,
-        artist,
-        title,
-    )?
-    .is_empty()
-    {
-        return Ok(false);
-    }
-    // The scrobbles and the plays withdrawn for them that this play's
-    // claim can reach: each within a second of another, as far as they go.
-    let (mut lo, mut hi) = (seconds, seconds);
-    let (scrobbled, mut plays) = loop {
-        let scrobbled =
-            foreign_scrobbles(connection, whole, endpoint, lo - 1, hi + 1, artist, title)?;
-        let plays = withdrawn_plays(connection, endpoint, lo - 1, hi + 1, artist, title)?;
-        let (wide_lo, wide_hi) = scrobbled
-            .iter()
-            .chain(&plays)
-            .fold((lo, hi), |(lo, hi), at| (lo.min(*at), hi.max(*at)));
-        if (wide_lo, wide_hi) == (lo, hi) {
-            break (scrobbled, plays);
+    current: &Start,
+) -> Result<Vec<Start>, Error> {
+    let mut continuations = connection.prepare_cached(&format!(
+        "SELECT x.observation_id, d.sent_at_s, d.artist, d.title, x.joined_by IS 'chain' AS resumed,
+                CASE WHEN x.role = 'primary' AND pe.clock_basis = 'hub_age'
+                     THEN pe.event_at_ms END AS primary_ms,
+                coalesce(ta.display_title, r.display_title) AS current_title,
+                ac.display_text AS current_artist
+         FROM play_event_observation head
+         JOIN play_event_observation x ON x.play_event_id = head.play_event_id
+         JOIN play_event pe ON pe.id = x.play_event_id
+         LEFT JOIN recording r ON r.id = pe.recording_id
+         LEFT JOIN track ta ON ta.id = pe.track_id
+         {NAME_JOINS}
+         LEFT JOIN history_delivery d
+           ON d.observation_id = x.observation_id AND d.endpoint_id = ?2
+         WHERE head.observation_id = ?1
+           AND (d.id IS NOT NULL OR x.joined_by = 'chain'
+                OR (x.role = 'primary' AND x.observation_id <> ?1))
+         ORDER BY x.role <> 'primary', d.id IS NULL, d.id, x.observation_id"
+    ))?;
+    let mut rows = continuations.query((current.observation, endpoint))?;
+    let mut starts = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut add = |second, artist, title| {
+        if (second, &artist, &title) != (current.second, &current.artist, &current.title)
+            && seen.insert((second, artist.clone(), title.clone()))
+        {
+            starts.push(Start {
+                observation: current.observation,
+                second,
+                artist,
+                title,
+            });
         }
-        (lo, hi) = (wide_lo, wide_hi);
     };
-    plays.push(seconds);
-    let edges: Vec<Vec<usize>> = plays
-        .iter()
-        .map(|play| {
-            scrobbled
-                .iter()
-                .enumerate()
-                .filter(|(_, at)| at.abs_diff(*play) <= 1)
-                .map(|(index, _)| index)
-                .collect()
-        })
+    while let Some(row) = rows.next()? {
+        if let Some(second) = row.get("sent_at_s")? {
+            add(second, row.get("artist")?, row.get("title")?);
+        }
+        let trusted = if row.get("resumed")? {
+            trusted_start(connection, whole, row.get("observation_id")?)?
+        } else {
+            row.get::<_, Option<i64>>("primary_ms")?
+                .map(|ms| ms.div_euclid(1000))
+        };
+        if let (Some(second), Some(title), Some(artist)) = (
+            trusted,
+            row.get("current_title")?,
+            row.get("current_artist")?,
+        ) {
+            add(second, artist, title);
+        }
+    }
+    Ok(starts)
+}
+
+#[derive(Default)]
+struct Withdrawals {
+    new: BTreeMap<i64, (i64, Start)>,
+    moved: Vec<(i64, i64, Option<Start>)>,
+}
+
+/// One candidate per play, even if several of its listens were queued.
+/// The current primary has first choice of its own import. It can also
+/// claim a saved resumption's import or one at a trusted continuation
+/// start. When resumptions drain before their primary, the first can
+/// claim a sibling's match. A direct match is left for the primary.
+fn withdrawals(
+    connection: &Connection,
+    whole: &HistorySnapshotToken,
+    endpoint: i64,
+    new: &[UnplannedListen],
+    queue: &[Checked],
+) -> Result<Withdrawals, Error> {
+    // A play represented only by resumptions may claim through one of
+    // those due rows. A primary being planned or checked takes their place.
+    let mut plays = BTreeMap::new();
+    for row in queue {
+        if let PendingCheck::Resumption(replacement) = &row.check {
+            plays
+                .entry(replacement.observation)
+                .or_insert_with(|| (replacement.clone(), row.observation, None));
+        }
+    }
+    let pending = queue.iter().filter_map(|row| {
+        let PendingCheck::Send(snapshot) = &row.check else {
+            return None;
+        };
+        (!row.again).then(|| Start::saved(row.observation, snapshot))
+    });
+    for start in new.iter().map(Start::of).chain(pending) {
+        let primary = start.observation;
+        plays.insert(primary, (start, primary, None));
+    }
+
+    match_withdrawals(connection, whole, endpoint, plays, &BTreeMap::new())
+}
+
+fn match_withdrawals(
+    connection: &Connection,
+    whole: &HistorySnapshotToken,
+    endpoint: i64,
+    plays: BTreeMap<i64, (Start, i64, Option<i64>)>,
+    corrections: &ReconcileMatches<'_>,
+) -> Result<Withdrawals, Error> {
+    // Start from this batch and follow only claims it can reach. A prior
+    // withdrawal has first choice of its own import. It can move to a
+    // different one only if that lets another play match as well.
+    let mut pending: VecDeque<_> = plays
+        .into_values()
+        .map(|(start, claimant, preferred)| (start, claimant, preferred, None))
         .collect();
-    Ok(last_is_matched(&edges))
-}
-
-/// The seconds, from `lo` to `hi`, of the account's active scrobbles of
-/// this track that no listen here made, as [`already_scrobbled`] counts
-/// them.
-fn foreign_scrobbles(
-    connection: &Connection,
-    _: &HistorySnapshotToken,
-    endpoint: i64,
-    lo: i64,
-    hi: i64,
-    artist: &str,
-    title: &str,
-) -> Result<Vec<i64>, Error> {
-    let mut statement = connection.prepare_cached(
-        "SELECT o.played_at_ms, o.record FROM history_observation o
-         WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1
-           AND o.played_at_ms BETWEEN ?2 AND ?3
-           AND NOT EXISTS (
-             SELECT 1 FROM play_event_observation x
-             JOIN play_event pe ON pe.id = x.play_event_id
-             WHERE x.observation_id = o.id
-               AND (pe.excluded = 1 OR pe.is_ours = 1)
-           )
-         ORDER BY o.played_at_ms, o.id",
-    )?;
-    let rows = statement.query_map((endpoint, lo * 1000, hi * 1000 + 999), |row| {
-        Ok((row.get::<_, i64>(0)?, record_of::<ScrobbleRecord>(row, 1)?))
-    })?;
-    let mut found = Vec::new();
-    for row in rows {
-        let (at_ms, theirs) = row?;
-        if same_track(artist, title, &theirs.artist, &theirs.title) {
-            found.push(at_ms.div_euclid(1000));
+    let mut seen = BTreeSet::new();
+    let mut imports = connection.prepare_cached(&format!(
+        "SELECT o.id, o.record, d.id AS owner, d.observation_id, d.sent_at_s, d.artist, d.title
+         {IMPORTS} AND (d.id IS NULL OR d.state = 'withdrawn') ORDER BY o.played_at_ms, o.id"
+    ))?;
+    let mut excluded = None;
+    let mut candidates = Vec::new();
+    while let Some((current, claimant, preferred, prior)) = pending.pop_front() {
+        let mut choices = Vec::new();
+        if let Some(id) = preferred {
+            choices.push((id, current.clone()));
+        }
+        let mut offer = |start: &Start| -> Result<bool, Error> {
+            let (from, to) = exact_window_ms(start.second);
+            let mut rows = imports.query((endpoint, from, to))?;
+            let before = choices.len();
+            while let Some(row) = rows.next()? {
+                let id = row.get("id")?;
+                if preferred == Some(id) {
+                    continue;
+                }
+                let exclusions = match &excluded {
+                    Some(set) => set,
+                    None => excluded.insert(excluded_imports(connection)?),
+                };
+                if exclusions.contains(&ObservationKey::from_raw(id)) {
+                    continue;
+                }
+                let theirs: ScrobbleRecord = record_of(row, 1)?;
+                if same_track(&start.artist, &start.title, &theirs.artist, &theirs.title) {
+                    if let Some(owner) = row.get::<_, Option<i64>>("owner")?
+                        && seen.insert(owner)
+                    {
+                        let observation = row.get("observation_id")?;
+                        let previous = Start {
+                            observation,
+                            second: row.get("sent_at_s")?,
+                            artist: row.get("artist")?,
+                            title: row.get("title")?,
+                        };
+                        pending.push_back((previous, observation, Some(id), Some(owner)));
+                    }
+                    choices.push((id, start.clone()));
+                }
+            }
+            Ok(choices.len() > before)
+        };
+        let direct = offer(&current)?;
+        for mut other in alternative_starts(connection, whole, endpoint, &current)? {
+            other.observation = claimant;
+            offer(&other)?;
+        }
+        if !choices.is_empty() {
+            // A shared exact import goes first to a play with no correction.
+            let fallback = corrections.contains_key(&current.observation);
+            let priority = (preferred.is_none(), fallback, !direct);
+            // Only a persisted withdrawal has an owner to update on a move.
+            let owner = prior.zip(preferred);
+            candidates.push((priority, (current.observation, owner), choices));
         }
     }
-    Ok(found)
-}
-
-/// The seconds, from `lo` to `hi`, of plays of this track withdrawn as
-/// [`ALREADY_SCROBBLED`] to the account.
-fn withdrawn_plays(
-    connection: &Connection,
-    endpoint: i64,
-    lo: i64,
-    hi: i64,
-    artist: &str,
-    title: &str,
-) -> Result<Vec<i64>, Error> {
-    let mut statement = connection.prepare_cached(
-        "SELECT sent_at_s, artist, title FROM history_delivery
-         WHERE endpoint_id = ?1 AND state = 'withdrawn' AND detail = ?2
-           AND sent_at_s BETWEEN ?3 AND ?4
-         ORDER BY sent_at_s, id",
-    )?;
-    let rows = statement.query_map((endpoint, ALREADY_SCROBBLED, lo, hi), |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut found = Vec::new();
-    for row in rows {
-        let (at, their_artist, their_title) = row?;
-        if same_track(artist, title, &their_artist, &their_title) {
-            found.push(at);
+    candidates.sort_by_key(|(priority, ..)| *priority);
+    let (plays, edges): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .map(|(_, primary, choices)| (primary, choices))
+        .unzip();
+    let mut claims = Withdrawals::default();
+    for (index, (import, start)) in maximum_matching(&edges) {
+        match plays.get(index) {
+            Some((_, Some((delivery, old)))) if *old != import => {
+                claims.moved.push((*delivery, import, Some(start)));
+            }
+            Some((primary, None)) => {
+                claims.new.insert(*primary, (import, start));
+            }
+            _ => {}
         }
     }
-    Ok(found)
+    Ok(claims)
 }
 
-/// Whether, matching each left vertex in turn to a right one of its own
-/// along `edges`, as many as can be, the last is matched. Those before it
-/// keep theirs: an augmenting path never unmatches a vertex.
-fn last_is_matched(edges: &[Vec<usize>]) -> bool {
-    fn augment(
-        left: usize,
-        edges: &[Vec<usize>],
-        seen: &mut BTreeSet<usize>,
-        owner: &mut HashMap<usize, usize>,
-    ) -> bool {
-        for &right in edges.get(left).into_iter().flatten() {
-            if !seen.insert(right) {
+/// An import can be displayed on an excluded listen without itself being
+/// excluded. Read the active adjustments on the import to tell them apart.
+fn excluded_imports(connection: &Connection) -> Result<BTreeSet<ObservationKey>, Error> {
+    Ok(ritornel_domain::history::excluded(
+        &crate::history_store::corrections(connection)?,
+    ))
+}
+
+const IMPORTS: &str = "FROM history_observation o
+    LEFT JOIN history_delivery d ON d.scrobble_observation_id = o.id
+    WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1
+      AND o.played_at_ms BETWEEN ?2 AND ?3
+      AND NOT EXISTS (
+        SELECT 1 FROM play_event_observation x
+        WHERE x.observation_id = o.id AND x.joined_by = 'pin'
+      )";
+
+/// Only new evidence can start a match. An answer can identify an import
+/// received while sending, or free the import of a request that failed.
+pub(crate) enum EchoChange {
+    Imported,
+    Restored { since: i64 },
+    Accepted(i64),
+    Released(i64),
+}
+
+struct Echo {
+    delivery: i64,
+    prior: Option<i64>,
+    choices: Vec<i64>,
+}
+
+pub(crate) fn claim_echoes(
+    write: &crate::library_store::Write<'_>,
+    endpoint: i64,
+    second: i64,
+    change: EchoChange,
+) -> Result<(), Error> {
+    let echoes = echo_choices(write, endpoint, second, change)?;
+    match_exact(write.connection(), echoes, &[], &mut ImportsBySecond::new())?;
+    Ok(())
+}
+
+/// Prefer the spelling the service accepted. Only an unclaimed echo
+/// under that spelling can replace a direct acceptance's current match.
+fn echo_choices(
+    write: &crate::library_store::Write<'_>,
+    endpoint: i64,
+    second: i64,
+    change: EchoChange,
+) -> Result<Vec<Echo>, Error> {
+    struct Send {
+        id: i64,
+        sent: i64,
+        artist: String,
+        title: String,
+        accepted_artist: Option<String>,
+        accepted_title: Option<String>,
+        claim: Option<i64>,
+    }
+    let connection = write.connection();
+    let mut sent = connection.prepare_cached(
+        "SELECT id, send_revision, artist, title, accepted_artist, accepted_title,
+                scrobble_observation_id
+         FROM history_delivery
+         WHERE endpoint_id = ?1 AND sent_at_s = ?2
+           AND send_revision IS NOT NULL
+           AND ((state = 'accepted' AND detail IS NULL)
+                OR (state IN ('sending', 'unknown') AND scrobble_observation_id IS NULL))
+         ORDER BY scrobble_observation_id IS NULL, state = 'unknown', observation_id",
+    )?;
+    let sends = sent
+        .query_map((endpoint, second), |row| {
+            Ok(Send {
+                id: row.get("id")?,
+                sent: row.get("send_revision")?,
+                artist: row.get("artist")?,
+                title: row.get("title")?,
+                accepted_artist: row.get("accepted_artist")?,
+                accepted_title: row.get("accepted_title")?,
+                claim: row.get("scrobble_observation_id")?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if sends.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut imports = connection.prepare_cached(
+        "SELECT o.id, o.ingested_at_revision, o.record, d.id IS NOT NULL AS claimed
+         FROM history_observation o
+         LEFT JOIN history_delivery d ON d.scrobble_observation_id = o.id
+         WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1 AND o.played_at_ms = ?2
+           AND (d.id IS NULL OR (d.state = 'accepted' AND d.detail IS NULL AND d.sent_at_s = ?3))
+         ORDER BY o.id",
+    )?;
+    let mut rows = imports.query((endpoint, second.saturating_mul(1000), second))?;
+    let mut edges = vec![Vec::new(); sends.len()];
+    let mut excluded = None;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get("id")?;
+        let rev: i64 = row.get("ingested_at_revision")?;
+        let claimed: bool = row.get("claimed")?;
+        let record: ScrobbleRecord = record_of(row, 2)?;
+        if rev != write.rev() && excluded.is_none() {
+            excluded = Some(excluded_imports(connection)?);
+        }
+        let active = !excluded
+            .as_ref()
+            .is_some_and(|set| set.contains(&ObservationKey::from_raw(id)));
+        for (send, choices) in sends.iter().zip(&mut edges) {
+            let own = send.claim == Some(id);
+            let eligible = claimed
+                || match change {
+                    EchoChange::Accepted(delivery) => send.id == delivery,
+                    EchoChange::Imported => rev == write.rev(),
+                    EchoChange::Restored { since } => rev > since,
+                    EchoChange::Released(freed) => id == freed,
+                };
+            if !own && (!active || send.sent >= rev || !eligible) {
                 continue;
             }
-            let free = match owner.get(&right).copied() {
-                None => true,
-                Some(other) => augment(other, edges, seen, owner),
+            let matches = |artist: &str, title: &str| {
+                same_track(&record.artist, &record.title, artist, title)
             };
-            if free {
-                owner.insert(right, left);
-                return true;
+            let accepted = send
+                .accepted_artist
+                .as_deref()
+                .zip(send.accepted_title.as_deref())
+                .is_some_and(|(artist, title)| matches(artist, title));
+            if send.claim.is_some() && !own && (claimed || !accepted) {
+                continue;
+            }
+            if own || accepted || matches(&send.artist, &send.title) {
+                choices.push((id, (!accepted, !own)));
             }
         }
-        false
     }
-    let mut owner = HashMap::new();
-    let mut matched = false;
-    for left in 0..edges.len() {
-        matched = augment(left, edges, &mut BTreeSet::new(), &mut owner);
+    Ok(sends
+        .into_iter()
+        .zip(edges)
+        .map(|(send, mut choices)| {
+            choices.sort_by_key(|(_, priority)| *priority);
+            Echo {
+                delivery: send.id,
+                prior: send.claim,
+                choices: choices.into_iter().map(|(id, _)| id).collect(),
+            }
+        })
+        .collect())
+}
+
+/// Free moved claims before assigning their replacements in the same
+/// transaction. Matching evidence is not a new delivery decision. In
+/// particular, the revision of an acceptance still predates later refusals.
+fn assign_imports(
+    connection: &Connection,
+    changes: Vec<(i64, i64, Option<Start>)>,
+) -> Result<(), Error> {
+    for (delivery, ..) in &changes {
+        connection
+            .prepare_cached(
+                "UPDATE history_delivery SET scrobble_observation_id = NULL
+                 WHERE id = ?1 AND scrobble_observation_id IS NOT NULL",
+            )?
+            .execute([delivery])?;
     }
-    matched
+    for (delivery, id, start) in changes {
+        if let Some(start) = start {
+            connection
+                .prepare_cached(
+                    "UPDATE history_delivery SET scrobble_observation_id = ?2,
+                        sent_at_s = ?3, artist = ?4, title = ?5 WHERE id = ?1",
+                )?
+                .execute((delivery, id, start.second, start.artist, start.title))?;
+        } else {
+            connection
+                .prepare_cached(
+                    "UPDATE history_delivery SET scrobble_observation_id = ?2 WHERE id = ?1",
+                )?
+                .execute((delivery, id))?;
+        }
+    }
+    Ok(())
+}
+
+/// During a hold the service can return an echo of an earlier send
+/// alongside imports of plays sent by the server after the backup.
+fn held_echoes(
+    write: &crate::library_store::Write<'_>,
+    endpoint: i64,
+    since: i64,
+) -> Result<Vec<Echo>, Error> {
+    let connection = write.connection();
+    let seconds = connection
+        .prepare(
+            "SELECT DISTINCT d.sent_at_s FROM history_delivery d
+             JOIN history_observation o ON o.endpoint_id = d.endpoint_id
+              AND o.played_at_ms = d.sent_at_s * 1000 AND o.kind = 'scrobble_import'
+             WHERE d.endpoint_id = ?1 AND o.ingested_at_revision > ?2
+               AND d.send_revision IS NOT NULL",
+        )?
+        .query_map((endpoint, since), |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut echoes = Vec::new();
+    for second in seconds {
+        echoes.extend(echo_choices(
+            write,
+            endpoint,
+            second,
+            EchoChange::Restored { since },
+        )?);
+    }
+    Ok(echoes)
 }
 
 /// A play's scrobble metadata snapshot, used when refreshing a never-attempted
@@ -341,19 +632,20 @@ enum PendingCheck {
     /// Its play is no longer eligible (or its track names changed after an
     /// earlier send attempt): withdraw it and never send.
     Withdraw(&'static str),
-    /// The account has this play from another player. Withdraw it under the
-    /// second and names that matched, which may come from a resumption's
-    /// saved snapshot, so [`already_scrobbled`] can honor the claim.
-    Scrobbled {
-        timestamp_s: i64,
-        artist: String,
-        title: String,
-    },
-    /// Eligible to send at `timestamp_s` with the queued snapshot as stored.
-    Send { timestamp_s: i64 },
-    /// Eligible to send after refreshing the never-attempted delivery's stored
-    /// snapshot in place.
-    Refresh(Snapshot),
+    /// An eligible primary has taken over this listen's play.
+    Resumption(Start),
+    /// Eligible under these names, refreshed only before the first attempt.
+    Send(Snapshot),
+}
+
+impl PendingCheck {
+    fn into_send(self) -> Result<Snapshot, &'static str> {
+        match self {
+            Self::Withdraw(why) => Err(why),
+            Self::Resumption(_) => Err(NOT_PRIMARY),
+            Self::Send(snapshot) => Ok(snapshot),
+        }
+    }
 }
 
 const ELIGIBLE_COLS: &str = "pe.is_ours, pe.counts, pe.excluded, pe.event_at_ms,
@@ -457,45 +749,69 @@ impl EligiblePlay {
     }
 }
 
-/// Every delivery snapshot can identify a sendable play, even after a
-/// withdrawal. Skip the names and second already checked for the primary.
-fn queued_scrobble(
+const DUE: &str = "endpoint_id = ?1 AND scrobble_observation_id IS NULL
+    AND (state = 'pending' OR (state = 'unknown' AND detail = ?3))
+    AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?2 OR next_attempt_at_ms > ?4)";
+
+struct Checked {
+    delivery: i64,
+    observation: i64,
+    again: bool,
+    check: PendingCheck,
+}
+
+/// Check eligibility first so a stale queue entry cannot consume an import.
+fn checked_due(
     connection: &Connection,
     whole: &HistorySnapshotToken,
     endpoint: i64,
-    play: i64,
-    primary: &Snapshot,
-) -> Result<Option<PendingCheck>, Error> {
-    let mut statement = connection.prepare_cached(
-        "SELECT d.sent_at_s, d.artist, d.title
-         FROM play_event_observation x
-         JOIN history_delivery d ON d.observation_id = x.observation_id
-         WHERE x.play_event_id = ?1 AND d.endpoint_id = ?2
-         ORDER BY d.id",
-    )?;
-    let mut rows = statement.query((play, endpoint))?;
+    from_ms: i64,
+    now: i64,
+    limit: usize,
+) -> Result<Vec<Checked>, Error> {
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT id, observation_id, state = 'unknown' AS retry
+         FROM history_delivery WHERE {DUE} ORDER BY sent_at_s, id LIMIT ?5",
+    ))?;
+    let mut rows = statement.query((
+        endpoint,
+        now,
+        SEND_AGAIN,
+        now.saturating_add(LONGEST_RETRY_MS),
+        i64::try_from(limit).unwrap_or(-1),
+    ))?;
+    let mut queue = Vec::new();
+    let mut periods = None;
     while let Some(row) = rows.next()? {
-        let timestamp_s = row.get("sent_at_s")?;
-        let artist: String = row.get("artist")?;
-        let title: String = row.get("title")?;
-        if (timestamp_s, &artist, &title) == (primary.timestamp_s, &primary.artist, &primary.title)
-        {
-            continue;
-        }
-        if already_scrobbled(connection, whole, endpoint, timestamp_s, &artist, &title)? {
-            return Ok(Some(PendingCheck::Scrobbled {
-                timestamp_s,
-                artist,
-                title,
-            }));
-        }
+        let delivery = row.get("id")?;
+        queue.push(Checked {
+            delivery,
+            observation: row.get("observation_id")?,
+            again: row.get("retry")?,
+            check: check_pending(
+                connection,
+                whole,
+                delivery,
+                endpoint,
+                PendingAt::Dispatch {
+                    from_ms,
+                    now_ms: now,
+                },
+                &mut periods,
+            )?,
+        });
     }
-    Ok(None)
+    Ok(queue)
 }
 
-/// Checks a delivery about to be sent, a pending one or an unknown one, against
-/// its play as it is now, its age against what Last.fm takes, and `from_ms`,
-/// the time scrobbling was last turned on.
+enum PendingAt {
+    Dispatch { from_ms: i64, now_ms: i64 },
+    Restore { taken_at_ms: i64 },
+}
+
+/// Checks a pending or unknown delivery against its play as it is now.
+/// Dispatch observes the switch and today's age limit. Restore checks age
+/// at backup and allows clocks that could have drifted since then.
 ///
 /// When metadata changed before any send attempt (`attempts == 0`), the
 /// delivery is refreshed in place instead of withdrawn so edits never drop
@@ -505,11 +821,11 @@ fn queued_scrobble(
 /// the service is never re-sent under different track metadata.
 fn check_pending(
     connection: &Connection,
-    whole: &HistorySnapshotToken,
+    _: &HistorySnapshotToken,
     delivery: i64,
     endpoint: i64,
-    from_ms: i64,
-    now_ms: i64,
+    when: PendingAt,
+    periods: &mut Option<Vec<TimeZonePeriod>>,
 ) -> Result<PendingCheck, Error> {
     struct PlayNow {
         elig: EligiblePlay,
@@ -520,11 +836,12 @@ fn check_pending(
         track_number: Option<i64>,
         duration_ms: Option<i64>,
         account_has_it: bool,
-        play_id: i64,
+        primary_observation: i64,
         primary: bool,
         unknown: bool,
         covered: bool,
-        primary_available: bool,
+        same_listener: bool,
+        primary_withdrawn: bool,
         queued: Option<(i64, Snapshot)>,
     }
     let play: Option<PlayNow> = connection
@@ -532,19 +849,20 @@ fn check_pending(
             "SELECT {ELIGIBLE_COLS}, {NAMES}, pe.track_duration_ms,
                     EXISTS (SELECT 1 FROM play_event_observation x
                             JOIN history_observation xo ON xo.id = x.observation_id
-                            WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2),
-                    pe.id AS play_id, peo.role = 'primary' AS is_primary,
+                            WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2
+                              AND x.joined_by IS NOT 'echo'),
+                    o.id AS primary_observation, peo.role = 'primary' AS is_primary,
                     d.state = 'unknown' AS unanswered,
-                    planned.state IS NOT 'withdrawn' AND pe.listener_id = (
+                    planned.state IS 'withdrawn' AS primary_withdrawn,
+                    pe.listener_id = (
                         SELECT listener_id FROM service_account WHERE endpoint_id = ?2
-                    ) AS primary_available,
+                    ) AS same_listener,
                     EXISTS (
                         SELECT 1 FROM history_delivery other
                         JOIN play_event_observation y ON y.observation_id = other.observation_id
                         WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
                           AND other.id <> d.id
-                          AND (other.state NOT IN ('pending', 'withdrawn')
-                               OR (other.state = 'withdrawn' AND other.detail = ?3))
+                          AND {COVERS_PLAY}
                     ) AS covered,
                     planned.attempts, planned.sent_at_s, planned.artist, planned.title,
                     planned.album, planned.album_artist, planned.track_number, planned.duration_ms
@@ -573,24 +891,14 @@ fn check_pending(
                 track_number: row.get(18)?,
                 duration_ms: row.get(19)?,
                 account_has_it: row.get(20)?,
-                play_id: row.get("play_id")?,
+                primary_observation: row.get("primary_observation")?,
                 primary: row.get("is_primary")?,
                 unknown: row.get("unanswered")?,
                 covered: row.get("covered")?,
-                primary_available: row.get("primary_available")?,
+                same_listener: row.get("same_listener")?,
+                primary_withdrawn: row.get("primary_withdrawn")?,
                 queued: if let Some(attempts) = attempts {
-                    Some((
-                        attempts,
-                        Snapshot {
-                            timestamp_s: row.get("sent_at_s")?,
-                            artist: row.get("artist")?,
-                            title: row.get("title")?,
-                            album: row.get("album")?,
-                            album_artist: row.get("album_artist")?,
-                            track_number: row.get("track_number")?,
-                            duration_ms: row.get("duration_ms")?,
-                        },
-                    ))
+                    Some((attempts, Snapshot::queued(row)?))
                 } else {
                     None
                 },
@@ -613,21 +921,24 @@ fn check_pending(
     if play.account_has_it {
         return Ok(PendingCheck::Withdraw("the account already has this play"));
     }
-    if !play.primary_available {
-        return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
+    if !play.same_listener {
+        return Ok(PendingCheck::Withdraw(
+            "this play belongs to another listener",
+        ));
+    }
+    if play.primary_withdrawn {
+        return Ok(PendingCheck::Withdraw("the primary delivery was withdrawn"));
     }
 
     // The current primary decides whether the play can be sent, even
     // when a queued resumption comes due first. Its own attempt, if
     // any, also pins the names and second for a retry.
-    let mut periods = None;
+    let (scope, now_ms) = match when {
+        PendingAt::Dispatch { now_ms, .. } => (ScrobbleClockScope::Trusted, now_ms),
+        PendingAt::Restore { taken_at_ms } => (ScrobbleClockScope::OrWall, taken_at_ms),
+    };
     let has_names = play.artist.is_some() && play.title.is_some();
-    let at = match play.elig.check(
-        connection,
-        &mut periods,
-        has_names,
-        ScrobbleClockScope::Trusted,
-    )? {
+    let at = match play.elig.check(connection, periods, has_names, scope)? {
         Ok(at) => at,
         Err(reason) => {
             return Ok(PendingCheck::Withdraw(match reason {
@@ -661,22 +972,16 @@ fn check_pending(
         track_number: play.track_number,
         duration_ms: play.duration_ms,
     };
-    let (snapshot, refresh) = match play.queued {
+    let snapshot = match play.queued {
         Some((attempts, queued)) if attempts > 0 => {
-            if queued.artist != current.artist
-                || queued.title != current.title
-                || queued.album != current.album
-                || queued.album_artist != current.album_artist
-                || queued.track_number != current.track_number
-            {
+            if queued.track_changed(&current) {
                 return Ok(PendingCheck::Withdraw(
                     "its play's track changed since it was queued",
                 ));
             }
-            (queued, false)
+            queued
         }
-        Some((_, queued)) if queued != current => (current, true),
-        _ => (current, false),
+        _ => current,
     };
     // A time-zone edit can move the play. A retry must still be in
     // bounds at both its original second and the current start.
@@ -685,106 +990,103 @@ fn check_pending(
     } else {
         at
     };
-    if sent_at < now_ms - SEND_WITHIN_MS {
+    if sent_at < now_ms.saturating_sub(SEND_WITHIN_MS) {
         return Ok(PendingCheck::Withdraw(
             "its play is too old for Last.fm to take",
         ));
     }
-    if sent_at < from_ms {
+    if let PendingAt::Dispatch { from_ms, .. } = when
+        && sent_at < from_ms
+    {
         return Ok(PendingCheck::Withdraw(
             "its play is from before scrobbling was turned on",
         ));
     }
 
-    // Only a sendable play can make a new claim. Give the primary first
-    // choice, then consult the saved starts, including retired rows.
-    if already_scrobbled(
-        connection,
-        whole,
-        endpoint,
-        snapshot.timestamp_s,
-        &snapshot.artist,
-        &snapshot.title,
-    )? {
-        if !play.primary {
-            return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
-        }
-        return Ok(PendingCheck::Scrobbled {
-            timestamp_s: snapshot.timestamp_s,
+    Ok(if play.primary {
+        PendingCheck::Send(snapshot)
+    } else {
+        PendingCheck::Resumption(Start {
+            observation: play.primary_observation,
+            second: snapshot.timestamp_s,
             artist: snapshot.artist,
             title: snapshot.title,
-        });
-    }
-    if let Some(claim) = queued_scrobble(connection, whole, endpoint, play.play_id, &snapshot)? {
-        return Ok(claim);
-    }
-    if !play.primary {
-        return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
-    }
-    if refresh {
-        return Ok(PendingCheck::Refresh(snapshot));
-    }
-    Ok(PendingCheck::Send {
-        timestamp_s: snapshot.timestamp_s,
+        })
     })
 }
 
-/// Why an `unknown` delivery is not sent again, or `None` when it may be: its
-/// play is still one to send, and no scrobble of the account's can be it.
-/// Stricter than what a first send asks, as it may have arrived: an import
-/// in its second that is no play of this library's own, under whatever
-/// names, may be it with the names the service corrected, and one of its
-/// track a second either side may be it too, whichever play was withdrawn
-/// for it.
-fn not_sent_again(
+/// A retry needs stronger evidence than a first send. Even a scrobble
+/// claimed by a withdrawal may be the unanswered send. At the very same
+/// second the service may have changed both names, even on an import later
+/// excluded. An exact match reserved for an accepted or in-flight request
+/// over an unanswered one also leaves the latter in doubt.
+fn may_have_arrived(
     connection: &Connection,
     whole: &HistorySnapshotToken,
-    delivery: i64,
     endpoint: i64,
-    from_ms: i64,
-    now_ms: i64,
-) -> Result<Option<&'static str>, Error> {
-    const AMBIGUOUS: &str = "the account has a scrobble that may be this play";
-    match check_pending(connection, whole, delivery, endpoint, from_ms, now_ms)? {
-        PendingCheck::Withdraw(why) => return Ok(Some(why)),
-        PendingCheck::Scrobbled { .. } => return Ok(Some(AMBIGUOUS)),
-        PendingCheck::Refresh(_) | PendingCheck::Send { .. } => {}
+    observation: i64,
+    sent: &Snapshot,
+    checked_at_ms: i64,
+) -> Result<bool, Error> {
+    let start = Start::saved(observation, sent);
+    if possible_import(connection, endpoint, &start, checked_at_ms)? {
+        return Ok(true);
     }
-    let (seconds, artist, title): (i64, String, String) = connection
-        .prepare_cached("SELECT sent_at_s, artist, title FROM history_delivery WHERE id = ?1")?
-        .query_row([delivery], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-    let unclaimed: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS (
-               SELECT 1 FROM history_observation o
-               WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1
-                 AND o.played_at_ms BETWEEN ?2 AND ?3
-                 AND NOT EXISTS (
-                   SELECT 1 FROM play_event_observation x
-                   JOIN play_event pe ON pe.id = x.play_event_id
-                   WHERE x.observation_id = o.id AND pe.is_ours = 1))",
-        )?
-        .query_row((endpoint, seconds * 1000, seconds * 1000 + 999), |row| {
-            row.get(0)
-        })?;
-    let near = || {
-        foreign_scrobbles(
-            connection,
-            whole,
-            endpoint,
-            seconds - 1,
-            seconds + 1,
-            &artist,
-            &title,
-        )
-    };
-    if unclaimed || !near()?.is_empty() {
-        return Ok(Some(AMBIGUOUS));
+    for other in alternative_starts(connection, whole, endpoint, &start)? {
+        if possible_import(connection, endpoint, &other, checked_at_ms)? {
+            return Ok(true);
+        }
     }
-    Ok(None)
+    Ok(false)
 }
+
+fn possible_import(
+    connection: &Connection,
+    endpoint: i64,
+    sent: &Start,
+    checked_at_ms: i64,
+) -> Result<bool, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT o.played_at_ms, o.record, o.id
+         FROM history_observation o
+         LEFT JOIN history_delivery owner ON owner.scrobble_observation_id = o.id
+         WHERE o.endpoint_id = ?1 AND o.kind = 'scrobble_import'
+           AND o.played_at_ms BETWEEN ?2 AND ?3
+           AND (owner.id IS NULL OR owner.state = 'withdrawn'
+                OR (o.played_at_ms = ?4 AND (owner.state = 'sending'
+                    OR (owner.state IN ('unknown', 'accepted') AND owner.updated_at_ms > ?5)
+                    OR (owner.state = 'accepted' AND owner.detail IS NOT ?6))))",
+    )?;
+    let (from, to) = exact_window_ms(sent.second);
+    let mut rows = statement.query((
+        endpoint,
+        from,
+        to,
+        sent.second.saturating_mul(1000),
+        checked_at_ms.saturating_sub(RECHECK_AFTER_MS),
+        ECHO_IMPORTED,
+    ))?;
+    let mut excluded = None;
+    while let Some(row) = rows.next()? {
+        let same_second = row.get::<_, i64>("played_at_ms")?.div_euclid(1000) == sent.second;
+        if same_second {
+            return Ok(true);
+        }
+        let record: ScrobbleRecord = record_of(row, 1)?;
+        if same_track(&sent.artist, &sent.title, &record.artist, &record.title) {
+            let set = match &excluded {
+                Some(set) => set,
+                None => excluded.insert(excluded_imports(connection)?),
+            };
+            if !set.contains(&ObservationKey::from_raw(row.get("id")?)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+const AMBIGUOUS: &str = "the account has a scrobble that may be this play";
 
 /// What an import comes to for one `unknown` delivery.
 enum Rechecked {
@@ -796,23 +1098,11 @@ enum Rechecked {
     Kept(&'static str),
 }
 
-/// Whether an account's plays are sent now.
-#[derive(Clone, Copy)]
-enum Sends {
-    /// Not until an import has run, after a backup restore.
-    Held,
-    /// No: scrobbling is off, the session was refused, or the account is not
-    /// the one signed in.
-    Off,
-    /// Those played from then on.
-    From(i64),
-}
-
 /// What the import that read `read` whole comes to for the account's
-/// `unknown` deliveries, those it changes alone. One with its echo in its
-/// play has been accepted, one echo standing for one delivery. One with none
-/// is to be sent again when the import shows that the service does not have
-/// it: `read` covers its second and ends, where the import began, at least
+/// `unknown` deliveries, those it changes alone. A delivery with a stored
+/// echo has been accepted. One with none is sent again only when the
+/// import shows that the service does not have it: `read` covers its second
+/// and ends, where the import began, at least
 /// [`RECHECK_AFTER_MS`] after it ended unknown, and after `restored_ms`, when
 /// the library's last restore was reconciled: the server restored from may
 /// have sent it until it went. With no `read` nothing is shown.
@@ -821,57 +1111,65 @@ fn recheck(
     whole: &HistorySnapshotToken,
     endpoint: i64,
     read: Option<Span>,
-    sends: Sends,
+    from_ms: Option<i64>,
     restored_ms: Option<i64>,
     now_ms: i64,
 ) -> Result<Vec<(i64, Rechecked)>, Error> {
     struct Unknown {
         delivery: i64,
+        observation: i64,
         second: i64,
         waiting: bool,
         settled_at_ms: i64,
+        echo: Option<ScrobbleRecord>,
     }
     let unknown: Vec<Unknown> = connection
         .prepare_cached(
-            "SELECT id, sent_at_s, coalesce(detail, '') = ?2, updated_at_ms
-             FROM history_delivery WHERE endpoint_id = ?1 AND state = 'unknown'
-             ORDER BY sent_at_s, id",
+            "SELECT d.id, d.sent_at_s, coalesce(d.detail, '') = ?2,
+                    d.updated_at_ms, o.record, d.observation_id
+             FROM history_delivery d
+             LEFT JOIN history_observation o ON o.id = d.scrobble_observation_id
+             WHERE d.endpoint_id = ?1 AND d.state = 'unknown'
+             ORDER BY d.sent_at_s, d.id",
         )?
         .query_map((endpoint, SEND_AGAIN), |row| {
             Ok(Unknown {
+                observation: row.get("observation_id")?,
                 delivery: row.get(0)?,
                 second: row.get(1)?,
                 waiting: row.get(2)?,
                 settled_at_ms: row.get(3)?,
+                echo: if matches!(row.get_ref("record")?, rusqlite::types::ValueRef::Null) {
+                    None
+                } else {
+                    Some(record_of(row, 4)?)
+                },
             })
         })?
         .collect::<Result<_, _>>()?;
-    let mut claimed = BTreeSet::new();
     let mut found = Vec::new();
+    let mut periods = None;
     for Unknown {
+        observation,
         delivery,
         second,
         waiting,
         settled_at_ms,
+        echo,
     } in unknown
     {
-        if let Some((import, artist, title)) =
-            echo_of(connection, whole, delivery, endpoint, second, &claimed)?
-        {
-            claimed.insert(import);
+        if let Some(ScrobbleRecord { artist, title, .. }) = echo {
             found.push((delivery, Rechecked::Accepted { artist, title }));
             continue;
         }
-        let from_ms = match sends {
-            Sends::From(from_ms) => from_ms,
-            Sends::Off if waiting => {
+        let Some(from_ms) = from_ms else {
+            if waiting {
                 found.push((
                     delivery,
                     Rechecked::Kept("scrobbling was off, or needed a new sign-in"),
                 ));
-                continue;
             }
-            Sends::Off | Sends::Held => continue,
+            continue;
         };
         let since = restored_ms.map_or(settled_at_ms, |at| at.max(settled_at_ms));
         let shown = read.is_some_and(|read| {
@@ -881,52 +1179,33 @@ fn recheck(
         if !waiting && !shown {
             continue;
         }
-        match not_sent_again(connection, whole, delivery, endpoint, from_ms, now_ms)? {
+        let check = check_pending(
+            connection,
+            whole,
+            delivery,
+            endpoint,
+            PendingAt::Dispatch { from_ms, now_ms },
+            &mut periods,
+        )?;
+        let blocked = match check.into_send() {
+            Err(why) => Some(why),
+            Ok(sent) => may_have_arrived(
+                connection,
+                whole,
+                endpoint,
+                observation,
+                &sent,
+                read.map_or(now_ms, |span| span.to_ms),
+            )?
+            .then_some(AMBIGUOUS),
+        };
+        match blocked {
             Some(why) if waiting => found.push((delivery, Rechecked::Kept(why))),
             None if !waiting => found.push((delivery, Rechecked::SendAgain)),
             Some(_) | None => {}
         }
     }
     Ok(found)
-}
-
-/// The import in a delivery's play that is its echo, of its second on its
-/// account and not in `claimed`, and the names it has: none when another
-/// delivery of that play, sent at that second, may have the echo for its
-/// own.
-fn echo_of(
-    connection: &Connection,
-    _: &HistorySnapshotToken,
-    delivery: i64,
-    endpoint: i64,
-    second: i64,
-    claimed: &BTreeSet<i64>,
-) -> Result<Option<(i64, String, String)>, Error> {
-    let found: Vec<(i64, ScrobbleRecord)> = connection
-        .prepare_cached(
-            "SELECT o.id, o.record
-             FROM history_delivery d
-             JOIN play_event_observation mine ON mine.observation_id = d.observation_id
-             JOIN play_event_observation theirs ON theirs.play_event_id = mine.play_event_id
-             JOIN history_observation o
-               ON o.id = theirs.observation_id AND o.kind = 'scrobble_import'
-             WHERE d.id = ?1 AND o.endpoint_id = ?2 AND o.played_at_ms = ?3
-               AND NOT EXISTS (
-                 SELECT 1 FROM history_delivery other
-                 JOIN play_event_observation y ON y.observation_id = other.observation_id
-                 WHERE y.play_event_id = mine.play_event_id AND other.id <> d.id
-                   AND other.endpoint_id = ?2 AND other.sent_at_s = d.sent_at_s
-                   AND other.state IN ('sending', 'accepted'))
-             ORDER BY o.id",
-        )?
-        .query_map((delivery, endpoint, second.saturating_mul(1000)), |row| {
-            Ok((row.get(0)?, record_of(row, 1)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    Ok(found
-        .into_iter()
-        .find(|(import, _)| !claimed.contains(import))
-        .map(|(import, record)| (import, record.artist, record.title)))
 }
 
 /// The names a play is sent under, of a track appearance `ta` and its
@@ -993,7 +1272,6 @@ fn eligible(
         listener,
         from_ms,
         ScrobbleClockScope::Trusted,
-        Some(ALREADY_SCROBBLED),
     )
 }
 
@@ -1052,10 +1330,8 @@ impl UnplannedRow {
     }
 }
 
-/// Shared query for [`eligible`] and
-/// [`History::release_hold_with`](crate::History::release_hold_with), selecting
-/// plays under `scope` that are not yet planned on `endpoint`. Only ordinary
-/// planning carries a withdrawal on another listen over to the new primary.
+/// A withdrawal for a scrobble another player sent covers even a new
+/// primary, including when a legacy import could not be paired.
 fn unplanned_listens(
     connection: &Connection,
     _: &HistorySnapshotToken,
@@ -1063,7 +1339,6 @@ fn unplanned_listens(
     listener: i64,
     from_ms: i64,
     scope: ScrobbleClockScope,
-    covering_withdrawal: Option<&str>,
 ) -> Result<Vec<UnplannedListen>, Error> {
     let mut statement = connection.prepare(&format!(
         "SELECT {ELIGIBLE_COLS}, peo.observation_id, pe.time_precision_ms,
@@ -1075,20 +1350,20 @@ fn unplanned_listens(
          JOIN recording r ON r.id = pe.recording_id
          LEFT JOIN track ta ON ta.id = pe.track_id
          {NAME_JOINS}
-         WHERE pe.listener_id = ?1 AND pe.event_at_ms >= ?3 AND pe.is_ours = 1
+         WHERE pe.listener_id = ?1 AND pe.is_ours = 1
            AND NOT EXISTS (SELECT 1 FROM play_event_observation x
                            JOIN history_observation xo ON xo.id = x.observation_id
-                           WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2)
-           AND NOT EXISTS (SELECT 1 FROM history_delivery d
-                           JOIN play_event_observation y ON y.observation_id = d.observation_id
-                           WHERE y.play_event_id = pe.id AND d.endpoint_id = ?2
-                             AND (d.observation_id = peo.observation_id
-                                  OR d.state NOT IN ('pending', 'withdrawn')
-                                  OR (d.state = 'withdrawn' AND d.detail = ?4)))
+                           WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2
+                             AND x.joined_by IS NOT 'echo')
+           AND NOT EXISTS (SELECT 1 FROM history_delivery other
+                           JOIN play_event_observation y ON y.observation_id = other.observation_id
+                           WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
+                             AND (y.role = 'primary' OR {COVERS_PLAY}))
+           AND pe.event_at_ms >= ?4
          ORDER BY pe.event_at_ms, peo.observation_id"
     ))?;
     let rows = statement.query_map(
-        (listener, endpoint, from_ms, covering_withdrawal),
+        (listener, endpoint, ALREADY_SCROBBLED, from_ms),
         UnplannedRow::read,
     )?;
     let mut found = Vec::new();
@@ -1196,51 +1471,54 @@ impl crate::History<'_> {
                 // Never plan from plays a rebuild has half derived.
                 let whole = HistorySnapshotToken::take(connection)?;
                 let (endpoint, listener) = endpoint_of(connection, account)?;
-                // While a restore hold is active for this account, defer the
-                // `already_scrobbled` withdrawal check until `release_hold`
-                // clears the hold: batches committed mid-sync before
-                // `release_hold` runs may be echoes of plays the pre-restore
-                // server sent after the backup, which `release_hold` reconciles
-                // as `accepted` instead of leaving separate from the listen.
+                // Leave imports during a restore hold for release_hold to reconcile.
                 let is_held = held_of(connection, account)?.is_some();
-                // Read again inside the transaction: what was eligible a
-                // moment ago and is still.
                 let from_ms = from_ms.max(write.now_ms() - SEND_WITHIN_MS);
                 let found = eligible(connection, &whole, endpoint, listener, from_ms)?;
-                let mut pending = 0;
-                for play in &found {
-                    // A play another player already scrobbled to the account
-                    // is recorded as withdrawn, so that it is not looked at
-                    // again, and is never sent.
-                    let seconds = play.at_ms.div_euclid(1000);
-                    let (state, detail) = if !is_held
-                        && already_scrobbled(
+                let mut claims = if is_held {
+                    Withdrawals::default()
+                } else {
+                    // A new play without a match cannot compete with the backlog.
+                    let claims = withdrawals(connection, &whole, endpoint, &found, &[])?;
+                    if claims.new.is_empty() {
+                        claims
+                    } else {
+                        let queue = checked_due(
                             connection,
                             &whole,
                             endpoint,
-                            seconds,
-                            &play.artist,
-                            &play.title,
-                        )? {
-                        ("withdrawn", Some(ALREADY_SCROBBLED))
-                    } else {
-                        pending += 1;
-                        ("pending", None)
-                    };
+                            from_ms,
+                            write.now_ms(),
+                            usize::MAX,
+                        )?;
+                        withdrawals(connection, &whole, endpoint, &found, &queue)?
+                    }
+                };
+                assign_imports(connection, claims.moved)?;
+                let mut pending = 0;
+                for play in &found {
+                    let (state, detail, import, start) =
+                        if let Some((id, start)) = claims.new.remove(&play.observation) {
+                            ("withdrawn", Some(ALREADY_SCROBBLED), Some(id), start)
+                        } else {
+                            pending += 1;
+                            ("pending", None, None, Start::of(play))
+                        };
                     connection
                         .prepare_cached(
                             "INSERT INTO history_delivery
                                (observation_id, endpoint_id, state, sent_at_s, artist, title,
                                 album, album_artist, track_number, duration_ms, created_at_ms,
-                                updated_at_ms, rev, detail)
-                             VALUES (?1, ?2, ?13, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)",
+                                updated_at_ms, rev, detail, scrobble_observation_id)
+                             VALUES (?1, ?2, ?13, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11,
+                                     ?12, ?14)",
                         )?
                         .execute(rusqlite::params![
                             play.observation,
                             endpoint,
-                            seconds,
-                            play.artist,
-                            play.title,
+                            start.second,
+                            start.artist,
+                            start.title,
                             play.album,
                             play.album_artist,
                             play.track_number,
@@ -1249,6 +1527,7 @@ impl crate::History<'_> {
                             write.rev(),
                             detail,
                             state,
+                            import,
                         ])?;
                 }
                 Ok(pending.to_string())
@@ -1275,33 +1554,24 @@ impl crate::History<'_> {
         limit: usize,
     ) -> Result<Vec<Due>, Error> {
         let now = self.clock_now_ms();
-        let latest_due_ms = now.saturating_add(LONGEST_RETRY_MS);
-        let due = move |connection: &Connection,
-                        _: &HistorySnapshotToken|
-              -> Result<Vec<(i64, bool)>, Error> {
-            let (endpoint, _) = endpoint_of(connection, account)?;
-            if held_of(connection, account)?.is_some() {
-                return Ok(Vec::new());
-            }
-            let mut statement = connection.prepare_cached(
-                "SELECT id, state = 'unknown'
-                 FROM history_delivery
-                 WHERE endpoint_id = ?1
-                   AND (state = 'pending' OR (state = 'unknown' AND detail = ?3))
-                   AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?2
-                        OR next_attempt_at_ms > ?4)
-                 ORDER BY sent_at_s, id",
-            )?;
-            let rows = statement.query_map((endpoint, now, SEND_AGAIN, latest_due_ms), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        };
-        if self.read_snapshot(move |connection| {
-            // Never send or withdraw against plays a rebuild has half derived.
-            let whole = HistorySnapshotToken::take(connection)?;
-            Ok(due(connection, &whole)?.is_empty())
-        })? {
+        if limit == 0
+            || self.read_snapshot(move |connection| {
+                // Never send or withdraw against plays a rebuild has half derived.
+                let _whole = HistorySnapshotToken::take(connection)?;
+                let (endpoint, _) = endpoint_of(connection, account)?;
+                Ok(held_of(connection, account)?.is_some()
+                    || !connection.query_row(
+                        &format!("SELECT EXISTS (SELECT 1 FROM history_delivery WHERE {DUE})"),
+                        (
+                            endpoint,
+                            now,
+                            SEND_AGAIN,
+                            now.saturating_add(LONGEST_RETRY_MS),
+                        ),
+                        |row| row.get::<_, bool>(0),
+                    )?)
+            })?
+        {
             return Ok(Vec::new());
         }
         let hub = self.hub();
@@ -1316,104 +1586,128 @@ impl crate::History<'_> {
                 let connection = write.connection();
                 let whole = HistorySnapshotToken::take(connection)?;
                 let (endpoint, _) = endpoint_of(connection, account)?;
+                if held_of(connection, account)?.is_some() {
+                    return Ok("[]".to_owned());
+                }
                 let now = write.now_ms();
-                let mut seconds = std::collections::BTreeSet::new();
+                // The sender drains even a short batch. Look beyond it
+                // only for competing claims or to avoid reporting an
+                // empty queue while later entries could still go out.
+                let batch = |size| {
+                    let queue = checked_due(connection, &whole, endpoint, from_ms, now, size)?;
+                    let claims = withdrawals(connection, &whole, endpoint, &[], &queue)?;
+                    Ok::<_, Error>((queue, claims))
+                };
+                let (mut queue, mut claims) = batch(limit)?;
+                let can_send = queue
+                    .iter()
+                    .any(|row| !row.again && matches!(row.check, PendingCheck::Send(_)));
+                if queue.len() == limit && (!claims.new.is_empty() || !can_send) {
+                    (queue, claims) = batch(usize::MAX)?;
+                }
+                assign_imports(connection, claims.moved)?;
+                let mut seconds = BTreeSet::new();
                 let mut taken = Vec::new();
-                for (delivery, again) in due(connection, &whole)? {
-                    if taken.len() == limit {
-                        break;
-                    }
-                    if again
-                        && let Some(why) =
-                            not_sent_again(connection, &whole, delivery, endpoint, from_ms, now)?
-                    {
-                        keep_unknown(write, delivery, why)?;
-                        continue;
-                    }
-                    let (timestamp_s, refresh) = match check_pending(
-                        connection, &whole, delivery, endpoint, from_ms, now,
-                    )? {
-                        PendingCheck::Withdraw(why) => {
-                            connection
-                                .prepare_cached(
-                                    "UPDATE history_delivery
-                                         SET state = 'withdrawn', detail = ?2, updated_at_ms = ?3,
-                                             rev = ?4
-                                         WHERE id = ?1",
-                                )?
-                                .execute((delivery, why, write.now_ms(), write.rev()))?;
-                            continue;
-                        }
-                        PendingCheck::Scrobbled {
-                            timestamp_s,
-                            artist,
-                            title,
-                        } => {
-                            connection
-                                .prepare_cached(
-                                    "UPDATE history_delivery
-                                         SET state = 'withdrawn', detail = ?2, updated_at_ms = ?3,
-                                             rev = ?4, sent_at_s = ?5, artist = ?6,
-                                             title = ?7
-                                         WHERE id = ?1",
-                                )?
-                                .execute(rusqlite::params![
-                                    delivery,
-                                    ALREADY_SCROBBLED,
-                                    write.now_ms(),
-                                    write.rev(),
-                                    timestamp_s,
-                                    artist,
-                                    title,
-                                ])?;
-                            continue;
-                        }
-                        PendingCheck::Send { timestamp_s } => (timestamp_s, None),
-                        PendingCheck::Refresh(snapshot) => (snapshot.timestamp_s, Some(snapshot)),
+                for Checked {
+                    delivery,
+                    observation,
+                    again,
+                    check,
+                } in queue
+                {
+                    let primary = match &check {
+                        PendingCheck::Resumption(start) => start.observation,
+                        _ => observation,
                     };
-                    // The service ties an answer to a play by its time alone.
-                    if !seconds.insert(timestamp_s) {
-                        continue;
-                    }
-                    // Sent by this server, the hub: the row says so, for the
-                    // day a satellite may send one itself.
-                    if let Some(snapshot) = refresh {
+                    let claim = claims.new.get(&primary);
+                    if let Some((import, start)) = claim
+                        && start.observation == observation
+                    {
                         connection
                             .prepare_cached(
                                 "UPDATE history_delivery
-                                 SET state = 'sending', attempts = attempts + 1,
-                                     sent_at_s = ?2, artist = ?3, title = ?4,
-                                     album = ?5, album_artist = ?6, track_number = ?7,
-                                     duration_ms = ?8, updated_at_ms = ?9, rev = ?10,
-                                     sent_by_server_id = (SELECT id FROM server
-                                                          WHERE public_uuid = ?11)
+                                 SET state = 'withdrawn', detail = ?2, updated_at_ms = ?3,
+                                     rev = ?4, sent_at_s = ?5, artist = ?6, title = ?7,
+                                     scrobble_observation_id = ?8
                                  WHERE id = ?1",
                             )?
                             .execute(rusqlite::params![
                                 delivery,
-                                snapshot.timestamp_s,
-                                snapshot.artist,
-                                snapshot.title,
-                                snapshot.album,
-                                snapshot.album_artist,
-                                snapshot.track_number,
-                                snapshot.duration_ms,
+                                ALREADY_SCROBBLED,
                                 write.now_ms(),
                                 write.rev(),
-                                hub.as_bytes(),
+                                start.second,
+                                start.artist,
+                                start.title,
+                                import,
                             ])?;
-                    } else {
-                        connection
-                            .prepare_cached(
-                                "UPDATE history_delivery
-                                 SET state = 'sending', attempts = attempts + 1, updated_at_ms = ?2,
-                                     rev = ?3,
-                                     sent_by_server_id = (SELECT id FROM server
-                                                          WHERE public_uuid = ?4)
-                                 WHERE id = ?1",
-                            )?
-                            .execute((delivery, write.now_ms(), write.rev(), hub.as_bytes()))?;
+                        continue;
                     }
+                    // Record every selected claim, even when the batch fills
+                    // between a resumption and the primary using its snapshot.
+                    if taken.len() == limit {
+                        continue;
+                    }
+                    let snapshot = match check.into_send() {
+                        Ok(snapshot) => snapshot,
+                        Err(why) => {
+                            if again {
+                                keep_unknown(write, delivery, why)?;
+                            } else {
+                                connection
+                                    .prepare_cached(
+                                        "UPDATE history_delivery
+                                         SET state = 'withdrawn', detail = ?2, updated_at_ms = ?3,
+                                             rev = ?4
+                                         WHERE id = ?1",
+                                    )?
+                                    .execute((delivery, why, write.now_ms(), write.rev()))?;
+                            }
+                            continue;
+                        }
+                    };
+                    if again
+                        && may_have_arrived(
+                            connection,
+                            &whole,
+                            endpoint,
+                            observation,
+                            &snapshot,
+                            now,
+                        )?
+                    {
+                        keep_unknown(write, delivery, AMBIGUOUS)?;
+                        continue;
+                    }
+                    // The service ties an answer to a play by its time alone.
+                    if !seconds.insert(snapshot.timestamp_s) {
+                        continue;
+                    }
+                    connection
+                        .prepare_cached(
+                            "UPDATE history_delivery
+                             SET state = 'sending', attempts = attempts + 1,
+                                 sent_at_s = ?2, artist = ?3, title = ?4,
+                                 album = ?5, album_artist = ?6, track_number = ?7,
+                                 duration_ms = ?8, updated_at_ms = ?9, rev = ?10,
+                                 send_revision = coalesce(send_revision, ?10),
+                                 sent_by_server_id = (SELECT id FROM server
+                                                      WHERE public_uuid = ?11)
+                             WHERE id = ?1",
+                        )?
+                        .execute(rusqlite::params![
+                            delivery,
+                            snapshot.timestamp_s,
+                            snapshot.artist,
+                            snapshot.title,
+                            snapshot.album,
+                            snapshot.album_artist,
+                            snapshot.track_number,
+                            snapshot.duration_ms,
+                            write.now_ms(),
+                            write.rev(),
+                            hub.as_bytes(),
+                        ])?;
                     rederive_delivery(write, delivery)?;
                     taken.push(delivery);
                 }
@@ -1455,12 +1749,39 @@ impl crate::History<'_> {
                         Settled::Refused(detail) => ("refused", None, None, Some(detail), None),
                         Settled::Unknown(detail) => ("unknown", None, None, Some(detail), None),
                     };
-                    let changed = connection
+                    let Some((endpoint, second, claimed, again)) = connection
+                        .prepare_cached(
+                            "SELECT endpoint_id, sent_at_s, scrobble_observation_id,
+                                    detail IS ?2 AS again
+                             FROM history_delivery WHERE id = ?1 AND state = 'sending'",
+                        )?
+                        .query_row((delivery, SEND_AGAIN), |row| {
+                            Ok((
+                                row.get("endpoint_id")?,
+                                row.get("sent_at_s")?,
+                                row.get::<_, Option<i64>>("scrobble_observation_id")?,
+                                row.get::<_, bool>("again")?,
+                            ))
+                        })
+                        .optional()?
+                    else {
+                        // Startup may already have recorded this send as unknown.
+                        continue;
+                    };
+                    // A definitive failure starts the next attempt fresh.
+                    // A retry cannot rule out an earlier unanswered request.
+                    let retry = state == "pending" && again;
+                    connection
                         .prepare_cached(
                             "UPDATE history_delivery
-                             SET state = iif(?2 = 'pending' AND detail = ?10, 'unknown', ?2),
+                             SET state = iif(?10, 'unknown', ?2),
+                                 send_revision = CASE
+                                   WHEN ?2 <> 'pending' OR ?10 THEN send_revision END,
+                                 scrobble_observation_id = CASE
+                                   WHEN ?2 IN ('accepted', 'unknown') OR ?10
+                                   THEN scrobble_observation_id END,
                                  accepted_artist = ?3, accepted_title = ?4, ignored_code = ?5,
-                                 detail = iif(?2 = 'pending' AND detail = ?10, detail, ?6),
+                                 detail = iif(?10, detail, ?6),
                                  next_attempt_at_ms = ?7, updated_at_ms = ?8, rev = ?9
                              WHERE id = ?1 AND state = 'sending'",
                         )?
@@ -1474,12 +1795,16 @@ impl crate::History<'_> {
                             next,
                             write.now_ms(),
                             write.rev(),
-                            SEND_AGAIN,
+                            retry,
                         ])?;
-                    // One no longer sending, as a start marks one an earlier
-                    // run left, keeps what it was found to be.
-                    if changed == 0 {
-                        continue;
+                    let change = match outcome {
+                        Settled::Accepted { .. } => Some(EchoChange::Accepted(*delivery)),
+                        Settled::Unknown(_) => None,
+                        Settled::Later { .. } if retry => None,
+                        _ => claimed.map(EchoChange::Released),
+                    };
+                    if let Some(change) = change {
+                        claim_echoes(write, endpoint, second, change)?;
                     }
                     // What an echo is matched on may have changed.
                     rederive_delivery(write, *delivery)?;
@@ -1545,13 +1870,11 @@ impl crate::History<'_> {
             // Never recheck against plays a rebuild has half derived.
             let whole = HistorySnapshotToken::take(connection)?;
             let (endpoint, _) = endpoint_of(connection, account)?;
-            let sends = match (held_of(connection, account)?, from_ms) {
-                (Some(_), _) => Sends::Held,
-                (None, None) => Sends::Off,
-                (None, Some(from_ms)) => Sends::From(from_ms),
-            };
+            if held_of(connection, account)?.is_some() {
+                return Ok(Vec::new());
+            }
             let restored = restored_at(connection, account)?;
-            recheck(connection, &whole, endpoint, read, sends, restored, now)
+            recheck(connection, &whole, endpoint, read, from_ms, restored, now)
         };
         if self.read_snapshot(move |connection| Ok(found(connection)?.is_empty()))? {
             return Ok(0);
@@ -1570,12 +1893,15 @@ impl crate::History<'_> {
                 for (delivery, rechecked) in found(connection)? {
                     match rechecked {
                         Rechecked::Accepted { artist, title } => {
+                            // Keep the time the request ended. The wait for a
+                            // possible twin must neither restart nor disappear
+                            // when an import confirms this delivery.
                             connection
                                 .prepare_cached(
                                     "UPDATE history_delivery
                                      SET state = 'accepted', accepted_artist = ?2,
                                          accepted_title = ?3, detail = ?4,
-                                         next_attempt_at_ms = NULL, updated_at_ms = ?5, rev = ?6
+                                         next_attempt_at_ms = NULL, rev = ?5
                                      WHERE id = ?1",
                                 )?
                                 .execute(rusqlite::params![
@@ -1583,7 +1909,6 @@ impl crate::History<'_> {
                                     artist,
                                     title,
                                     ECHO_IMPORTED,
-                                    write.now_ms(),
                                     write.rev(),
                                 ])?;
                             rederive_delivery(write, delivery)?;
@@ -1713,26 +2038,40 @@ fn upsert_setting<T: serde::Serialize>(
     Ok(())
 }
 
-fn held_of(connection: &Connection, account: Id) -> Result<Option<Held>, Error> {
+pub(crate) fn held_of(connection: &Connection, account: Id) -> Result<Option<Held>, Error> {
     setting(connection, &held_key(account))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HoldSetting {
+    // A second backup during an incomplete import must keep the first
+    // backup's boundary, even as each restore stamps the setting anew.
+    #[serde(rename = "firstRevision")]
+    first_revision: Option<i64>,
+    #[serde(flatten)]
+    held: Held,
+}
+
+impl HoldSetting {
+    fn revision(&self, connection: &Connection, key: &str) -> Result<i64, Error> {
+        if let Some(rev) = self.first_revision {
+            return Ok(rev);
+        }
+        // Older holds have only the revision of the setting itself.
+        Ok(connection.query_row(
+            "SELECT rev FROM library_setting WHERE key = ?1",
+            [key],
+            |row| row.get("rev"),
+        )?)
+    }
 }
 
 fn any_held(connection: &Connection) -> Result<Option<Held>, Error> {
     let rows = settings_in::<Held>(connection, HELD_PREFIX, HELD_PREFIX_END)?;
-    let Some(taken_at_ms) = rows.iter().map(|(_, h)| h.taken_at_ms).min() else {
-        return Ok(None);
-    };
-    let since_ms = rows
-        .iter()
-        .map(|(_, h)| h.since_ms)
-        .try_fold(None, |acc: Option<i64>, s| {
-            let s = s?;
-            Some(Some(acc.map_or(s, |a| a.min(s))))
-        })
-        .flatten();
-    Ok(Some(Held {
-        taken_at_ms,
-        since_ms,
+    Ok(rows.into_iter().map(|(_, held)| held).reduce(|a, b| Held {
+        taken_at_ms: a.taken_at_ms.min(b.taken_at_ms),
+        // None sorts first while any account still needs a start time.
+        since_ms: a.since_ms.min(b.since_ms),
     }))
 }
 
@@ -1767,20 +2106,23 @@ pub fn hold_sending(connection: &Connection, taken_at_ms: i64) -> Result<bool, E
     )?;
     for account in accounts {
         let key = held_key(account);
-        let existing_taken = setting::<Held>(connection, &key)?.map(|h| h.taken_at_ms);
-        let effective_taken =
-            existing_taken.map_or(taken_at_ms, |existing| existing.min(taken_at_ms));
+        let (first, taken_at_ms) = match setting::<HoldSetting>(connection, &key)? {
+            Some(old) => (
+                old.revision(connection, &key)?,
+                old.held.taken_at_ms.min(taken_at_ms),
+            ),
+            None => (rev, taken_at_ms),
+        };
         // On a fresh backup copy, clear any prior `sinceMs` so the restored
         // server stamps its own start time when opened.
-        upsert_setting(
-            connection,
-            &key,
-            &Held {
-                taken_at_ms: effective_taken,
+        let hold = HoldSetting {
+            first_revision: Some(first),
+            held: Held {
+                taken_at_ms,
                 since_ms: None,
             },
-            rev,
-        )?;
+        };
+        upsert_setting(connection, &key, &hold, rev)?;
     }
     unmark_restored(connection, None, taken_at_ms, rev)?;
     // Clear any post-restore window from an earlier restore so a restore of
@@ -1804,146 +2146,231 @@ pub struct Held {
     pub since_ms: Option<i64>,
 }
 
-/// An active, non-excluded import observation not yet corroborating any listen.
-#[derive(Clone)]
-struct UnmatchedImport {
+/// An active import available for reconciliation.
+struct RestoreImport {
     observation: i64,
     seconds: i64,
     artist: String,
     title: String,
 }
 
-/// Active, non-excluded whole-second imports on `endpoint` within
-/// `[min_s, max_s]` that do not already corroborate any listen play.
-fn unmatched_imports_in(
+/// Include a claimed import only when its owner participates in the
+/// same matching and has a possible replacement.
+fn reconciliation_imports(
     connection: &Connection,
     _: &HistorySnapshotToken,
     endpoint: i64,
     min_s: i64,
     max_s: i64,
-) -> Result<Vec<UnmatchedImport>, Error> {
+    echoes: &[Echo],
+) -> Result<Vec<RestoreImport>, Error> {
     let min_ms = min_s.saturating_mul(1000);
     let max_ms = max_s.saturating_mul(1000);
-    let mut statement = connection.prepare_cached(
-        "SELECT o.id, o.played_at_ms, o.record
-         FROM history_observation o
-         WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1
-           AND o.played_at_ms BETWEEN ?2 AND ?3
-           AND o.played_at_ms % 1000 = 0
-           AND NOT EXISTS (
-             SELECT 1 FROM play_event_observation x
-             JOIN play_event pe ON pe.id = x.play_event_id
-             WHERE x.observation_id = o.id
-               AND (pe.excluded = 1 OR pe.is_ours = 1)
-           )
-         ORDER BY o.id",
-    )?;
-    let rows = statement.query_map((endpoint, min_ms, max_ms), |row| {
-        let at_ms: i64 = row.get(1)?;
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT o.id, o.played_at_ms, o.record, d.id AS owner
+         {IMPORTS} AND o.played_at_ms % 1000 = 0 ORDER BY o.id"
+    ))?;
+    let movable: BTreeSet<_> = echoes
+        .iter()
+        .filter(|echo| echo.choices.len() > 1)
+        .filter_map(|echo| echo.prior)
+        .collect();
+    let mut rows = statement.query((endpoint, min_ms, max_ms))?;
+    let mut imports = Vec::new();
+    while let Some(row) = rows.next()? {
+        let observation = row.get("id")?;
+        if row.get::<_, Option<i64>>("owner")?.is_some() && !movable.contains(&observation) {
+            continue;
+        }
         let record: ScrobbleRecord = record_of(row, 2)?;
-        Ok(UnmatchedImport {
-            observation: row.get(0)?,
-            seconds: at_ms.div_euclid(1000),
+        imports.push(RestoreImport {
+            observation,
+            seconds: row.get::<_, i64>("played_at_ms")?.div_euclid(1000),
             artist: record.artist,
             title: record.title,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+        });
+    }
+    if !imports.is_empty() {
+        let excluded = excluded_imports(connection)?;
+        imports.retain(|import| !excluded.contains(&ObservationKey::from_raw(import.observation)));
+    }
+    Ok(imports)
 }
 
-/// The current track snapshot of a delivery's play, when that delivery's
-/// listen still leads a counted, non-excluded, bound, dated play.
-fn current_play_snapshot(
+impl Snapshot {
+    fn queued(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            timestamp_s: row.get("sent_at_s")?,
+            artist: row.get("artist")?,
+            title: row.get("title")?,
+            album: row.get("album")?,
+            album_artist: row.get("album_artist")?,
+            track_number: row.get("track_number")?,
+            duration_ms: row.get("duration_ms")?,
+        })
+    }
+
+    fn track_changed(&self, current: &Self) -> bool {
+        self.artist != current.artist
+            || self.title != current.title
+            || self.album != current.album
+            || self.album_artist != current.album_artist
+            || self.track_number != current.track_number
+    }
+}
+
+/// One way the old server could have sent a play. Keep the observation
+/// with the snapshot so a match confirms the delivery that carried it.
+struct RestoreSend {
+    observation: i64,
+    snapshot: Snapshot,
+    tolerance: i64,
+}
+
+impl RestoreSend {
+    fn unplanned(listen: UnplannedListen) -> Self {
+        Self {
+            observation: listen.observation,
+            snapshot: Snapshot {
+                timestamp_s: listen.at_ms.div_euclid(1000),
+                artist: listen.artist,
+                title: listen.title,
+                album: listen.album,
+                album_artist: listen.album_artist,
+                track_number: listen.track_number,
+                duration_ms: listen.duration_ms,
+            },
+            tolerance: if listen.clock_basis == "server_wall" {
+                (listen.time_precision_ms / 1000).max(0)
+            } else {
+                0
+            },
+        }
+    }
+
+    fn seconds(&self) -> std::ops::RangeInclusive<i64> {
+        let second = self.snapshot.timestamp_s;
+        second.saturating_sub(self.tolerance)..=second.saturating_add(self.tolerance)
+    }
+}
+
+/// One candidate per eligible primary. The old server may have sent a
+/// queued resumption before its predecessor arrived from the outbox.
+fn restore_candidates(
     connection: &Connection,
-    _: &HistorySnapshotToken,
-    delivery: i64,
-) -> Result<Option<Snapshot>, Error> {
-    let found = connection
-        .prepare_cached(&format!(
-            "SELECT pe.event_at_ms, {NAMES}, pe.track_duration_ms
-             FROM history_delivery d
-             JOIN play_event_observation peo
-               ON peo.observation_id = d.observation_id AND peo.role = 'primary'
-             JOIN play_event pe ON pe.id = peo.play_event_id
-             JOIN recording r ON r.id = pe.recording_id
-             LEFT JOIN track ta ON ta.id = pe.track_id
-             {NAME_JOINS}
-             WHERE d.id = ?1 AND pe.counts = 1 AND pe.excluded = 0
-               AND pe.event_at_ms IS NOT NULL"
-        ))?
-        .query_row([delivery], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-            ))
-        })
-        .optional()?;
-    Ok(found.and_then(
-        |(at, title, artist, album, album_artist, track_number, duration_ms)| {
-            Some(Snapshot {
-                timestamp_s: at.div_euclid(1000),
-                artist: artist?,
-                title: title?,
-                album,
-                album_artist,
-                track_number,
-                duration_ms,
-            })
-        },
-    ))
+    whole: &HistorySnapshotToken,
+    endpoint: i64,
+    listener: i64,
+    taken_at_ms: i64,
+) -> Result<Vec<Vec<RestoreSend>>, Error> {
+    let since = taken_at_ms.saturating_sub(SEND_WITHIN_MS);
+    let first_second = since.div_euclid(1000);
+    let mut pending = connection.prepare(
+        "SELECT d.id, d.observation_id, d.attempts, d.sent_at_s, d.artist, d.title,
+                d.album, d.album_artist, d.track_number, d.duration_ms,
+                lead.observation_id AS primary_observation
+         FROM history_delivery d
+         JOIN play_event_observation x ON x.observation_id = d.observation_id
+         JOIN play_event_observation lead
+           ON lead.play_event_id = x.play_event_id AND lead.role = 'primary'
+         WHERE d.endpoint_id = ?1 AND d.state = 'pending' AND d.scrobble_observation_id IS NULL
+         ORDER BY d.sent_at_s, d.id",
+    )?;
+    let mut rows = pending.query([endpoint])?;
+    let mut candidates = Vec::new();
+    let mut resumes: BTreeMap<i64, Vec<(i64, RestoreSend)>> = BTreeMap::new();
+    let mut periods = None;
+    while let Some(row) = rows.next()? {
+        let primary = row.get("primary_observation")?;
+        let queued = RestoreSend {
+            observation: row.get("observation_id")?,
+            snapshot: Snapshot::queued(row)?,
+            tolerance: 0,
+        };
+        if queued.observation != primary {
+            resumes
+                .entry(primary)
+                .or_default()
+                .push((row.get("attempts")?, queued));
+            continue;
+        }
+        let PendingCheck::Send(snapshot) = check_pending(
+            connection,
+            whole,
+            row.get("id")?,
+            endpoint,
+            PendingAt::Restore { taken_at_ms },
+            &mut periods,
+        )?
+        else {
+            continue;
+        };
+        let mut sends = Vec::new();
+        if snapshot != queued.snapshot {
+            sends.push(RestoreSend {
+                observation: primary,
+                snapshot,
+                tolerance: 0,
+            });
+        }
+        if queued.snapshot.timestamp_s >= first_second {
+            sends.push(queued);
+        }
+        candidates.push(sends);
+    }
+    for listen in unplanned_listens(
+        connection,
+        whole,
+        endpoint,
+        listener,
+        since,
+        ScrobbleClockScope::OrWall,
+    )? {
+        candidates.push(vec![RestoreSend::unplanned(listen)]);
+    }
+    for sends in &mut candidates {
+        if let Some(primary) = sends.first()
+            && let Some(mut others) = resumes.remove(&primary.observation)
+        {
+            others.retain(|(attempts, other)| {
+                other.snapshot.timestamp_s >= first_second
+                    && (*attempts == 0 || !other.snapshot.track_changed(&primary.snapshot))
+            });
+            sends.extend(others.into_iter().map(|(_, send)| send));
+        }
+    }
+    Ok(candidates)
 }
 
-/// One candidate play to reconcile during `release_hold` or late ingest.
-enum ReconcileCandidate {
-    Pending {
-        delivery: i64,
-        queued_s: i64,
-        queued_artist: String,
-        queued_title: String,
-        refresh: Option<Snapshot>,
-    },
-    Unplanned {
-        listen: UnplannedListen,
-    },
-}
+/// Match as many candidates as possible, in priority order. Try free
+/// imports first, in each candidate's preferred order, before moving a
+/// match. An earlier candidate can change partners but never lose its match.
+fn maximum_matching<K: Ord + Copy, T: Clone>(edges: &[Vec<(K, T)>]) -> BTreeMap<usize, (K, T)> {
+    let mut matched_import = BTreeMap::new();
 
-/// Deterministic maximum bipartite matching between restore candidates and
-/// unmatched imports. Maximizes total matched plays first, breaking ties by
-/// each candidate's ordered edge preference (refreshed metadata over queued
-/// metadata; closer timestamp over farther; earlier import observation first).
-fn match_reconcile_candidates(
-    edges: &[Vec<(usize, Option<Snapshot>)>],
-) -> BTreeMap<usize, (usize, Option<Snapshot>)> {
-    let mut matched_import: HashMap<usize, (usize, Option<Snapshot>)> = HashMap::new();
-
-    fn augment(
+    fn augment<K: Ord + Copy, T: Clone>(
         u: usize,
-        edges: &[Vec<(usize, Option<Snapshot>)>],
-        seen: &mut BTreeSet<usize>,
-        matched_import: &mut HashMap<usize, (usize, Option<Snapshot>)>,
+        edges: &[Vec<(K, T)>],
+        seen: &mut BTreeSet<K>,
+        matched_import: &mut BTreeMap<K, (usize, T)>,
     ) -> bool {
         let Some(adj) = edges.get(u) else {
             return false;
         };
-        for (imp, refresh) in adj {
+        for (imp, value) in adj {
             if !matched_import.contains_key(imp) && seen.insert(*imp) {
-                matched_import.insert(*imp, (u, refresh.clone()));
+                matched_import.insert(*imp, (u, value.clone()));
                 return true;
             }
         }
-        for (imp, refresh) in adj {
+        for (imp, value) in adj {
             if !seen.insert(*imp) {
                 continue;
             }
             if let Some((prev, _)) = matched_import.get(imp).cloned()
                 && augment(prev, edges, seen, matched_import)
             {
-                matched_import.insert(*imp, (u, refresh.clone()));
+                matched_import.insert(*imp, (u, value.clone()));
                 return true;
             }
         }
@@ -1959,219 +2386,346 @@ fn match_reconcile_candidates(
 
     matched_import
         .into_iter()
-        .map(|(imp, (u, refresh))| (u, (imp, refresh)))
+        .map(|(imp, (u, value))| (u, (imp, value)))
         .collect()
 }
 
-/// A second a restore candidate may have been sent at, with the names it
-/// would have been sent under.
-struct SentAt<'a> {
-    second: i64,
-    /// How far either side its clock may have put it.
-    tolerance: i64,
-    artist: &'a str,
-    title: &'a str,
-    /// The play's names now, when they are what it would have been sent
-    /// under.
-    refresh: Option<&'a Snapshot>,
+fn restore_plays(
+    candidates: &[Vec<RestoreSend>],
+) -> impl Iterator<Item = (&RestoreSend, &[RestoreSend])> {
+    candidates
+        .iter()
+        .filter_map(|sends| Some((sends.first()?, sends.as_slice())))
 }
 
-/// Where a restore candidate may have been sent: a delivery at its own
-/// second and names, and at its play's as they are now if it was never
-/// tried; an unplanned listen at its second, within its clock's tolerance.
-fn sent_at(candidate: &ReconcileCandidate) -> Vec<SentAt<'_>> {
-    match candidate {
-        ReconcileCandidate::Pending {
-            queued_s,
-            queued_artist,
-            queued_title,
-            refresh,
-            ..
-        } => {
-            let mut found = vec![SentAt {
-                second: *queued_s,
-                tolerance: 0,
-                artist: queued_artist,
-                title: queued_title,
-                refresh: None,
-            }];
-            if let Some(current) = refresh {
-                found.push(SentAt {
-                    second: current.timestamp_s,
-                    tolerance: 0,
-                    artist: &current.artist,
-                    title: &current.title,
-                    refresh: Some(current),
-                });
-            }
-            found
-        }
-        ReconcileCandidate::Unplanned { listen, .. } => vec![SentAt {
-            second: listen.at_ms.div_euclid(1000),
-            tolerance: restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms),
-            artist: &listen.artist,
-            title: &listen.title,
-            refresh: None,
-        }],
+/// An import and the send it confirms, keyed by the primary observation.
+type ReconcileMatches<'a> = BTreeMap<i64, (&'a RestoreImport, &'a RestoreSend)>;
+
+/// Exact matches come before a guess based on just the artist or title.
+/// Keep every existing pair covered. Then give plays the old server may
+/// have sent first choice over requests that have no paired evidence yet.
+fn match_exact<'a>(
+    connection: &Connection,
+    echoes: Vec<Echo>,
+    candidates: &'a [Vec<RestoreSend>],
+    by_second: &mut ImportsBySecond<'a>,
+) -> Result<ReconcileMatches<'a>, Error> {
+    #[derive(Clone, Copy)]
+    enum Claim<'a> {
+        Echo(i64, Option<i64>),
+        Play(i64, &'a RestoreImport, &'a RestoreSend),
     }
+    let mut edges = Vec::new();
+    let mut unpaired = Vec::new();
+    for echo in echoes {
+        let claim = Claim::Echo(echo.delivery, echo.prior);
+        let choices = echo.choices.into_iter().map(|id| (id, claim)).collect();
+        if echo.prior.is_some() {
+            edges.push(choices);
+        } else {
+            unpaired.push(choices);
+        }
+    }
+    for (primary, sends) in restore_plays(candidates) {
+        let play = primary.observation;
+        let mut choices = Vec::new();
+        let mut seen = BTreeSet::new();
+        for send in sends {
+            let snapshot = &send.snapshot;
+            let mut found: Vec<_> = by_second
+                .range(send.seconds())
+                .flat_map(|(_, rows)| rows.iter().copied())
+                .filter(|row| {
+                    same_track(&snapshot.artist, &snapshot.title, &row.artist, &row.title)
+                })
+                .collect();
+            found.sort_unstable_by_key(|row| {
+                (row.seconds.abs_diff(snapshot.timestamp_s), row.observation)
+            });
+            for import in found {
+                if seen.insert(import.observation) {
+                    choices.push((import.observation, Claim::Play(play, import, send)));
+                }
+            }
+        }
+        edges.push(choices);
+    }
+    edges.extend(unpaired);
+    // Only imports with no exact claimant may support a correction.
+    if !by_second.is_empty() {
+        let exact: BTreeSet<_> = edges.iter().flatten().map(|(id, _)| *id).collect();
+        by_second.retain(|_, rows| {
+            rows.retain(|row| !exact.contains(&row.observation));
+            !rows.is_empty()
+        });
+    }
+    let mut matched = BTreeMap::new();
+    let mut changes = Vec::new();
+    for (id, claim) in maximum_matching(&edges).into_values() {
+        match claim {
+            Claim::Echo(delivery, prior) => {
+                if prior != Some(id) {
+                    changes.push((delivery, id, None));
+                }
+            }
+            Claim::Play(play, import, send) => {
+                matched.insert(play, (import, send));
+            }
+        }
+    }
+    assign_imports(connection, changes)?;
+    Ok(matched)
 }
 
-/// The second tier of restore matching, for what the first left: a play
-/// and a scrobble that are alone in one exact second, whose names may be
-/// one track the service corrected ([`corrected_track`]), as when Last.fm
-/// corrected a title after the backup was taken and before its echo was
-/// imported. A second that holds another candidate, by its time or within
-/// its clock's tolerance, or another unmatched scrobble, is passed over, so
-/// that a scrobble another player sent beside ours is never taken for it.
-fn match_corrected(
-    candidates: &[ReconcileCandidate],
-    imports: &[UnmatchedImport],
-    matched: &mut BTreeMap<usize, (usize, Option<Snapshot>)>,
-) {
-    let taken: BTreeSet<usize> = matched.values().map(|(import, _)| *import).collect();
-    let mut claims: BTreeMap<i64, BTreeSet<usize>> = BTreeMap::new();
-    for (index, candidate) in candidates.iter().enumerate() {
-        for at in sent_at(candidate) {
-            for near in
-                at.second.saturating_sub(at.tolerance)..=at.second.saturating_add(at.tolerance)
-            {
-                claims.entry(near).or_default().insert(index);
+type ImportsBySecond<'a> = BTreeMap<i64, Vec<&'a RestoreImport>>;
+
+/// Leave every exact match available to the sender. Even a covered
+/// play can need a resumption's import if its first claim moves.
+fn reserve_exact_names(
+    connection: &Connection,
+    whole: &HistorySnapshotToken,
+    (endpoint, listener): (i64, i64),
+    choices: &mut ImportsBySecond<'_>,
+) -> Result<(), Error> {
+    let (Some(&first), Some(&last)) = (choices.keys().next(), choices.keys().next_back()) else {
+        return Ok(());
+    };
+    let from = exact_window_ms(first).0;
+    let to = exact_window_ms(last).1;
+    let mut reserve = |second: i64, artist: &str, title: &str| {
+        let (lo, hi) = exact_window_ms(second);
+        for (_, rows) in choices.range_mut(lo.div_euclid(1000)..=hi.div_euclid(1000)) {
+            rows.retain(|row| !same_track(artist, title, &row.artist, &row.title));
+        }
+    };
+    // The hub dates a trusted resumption by its age at receipt. Its
+    // device wall clock and the primary's start can both be far away.
+    // Drive the joins from the time and continuation indexes, even on
+    // a restored database without planner statistics.
+    let mut played = connection.prepare_cached(&format!(
+        "WITH starts(play, resumed) AS (
+           SELECT id, NULL FROM play_event WHERE event_at_ms BETWEEN ?2 AND ?3
+           UNION ALL
+           SELECT x.play_event_id, o.id FROM history_observation o
+           CROSS JOIN play_event_observation x ON x.observation_id = o.id
+           WHERE o.continues_observation_uuid IS NOT NULL AND o.received_at_ms >= ?2
+             AND x.joined_by = 'chain')
+         SELECT resumed, pe.event_at_ms, ac.display_text AS artist,
+                coalesce(ta.display_title, r.display_title) AS title
+         FROM starts CROSS JOIN play_event pe ON pe.id = starts.play
+         JOIN recording r ON r.id = pe.recording_id
+         LEFT JOIN track ta ON ta.id = pe.track_id
+         {NAME_JOINS}
+         WHERE (pe.listener_id = ?1 AND pe.is_ours = 1 AND pe.counts = 1 AND pe.excluded = 0)
+            OR EXISTS (SELECT 1 FROM play_event_observation part
+                       CROSS JOIN history_delivery d ON d.observation_id = part.observation_id
+                       WHERE part.play_event_id = pe.id AND d.endpoint_id = ?4
+                         AND d.state = 'withdrawn' AND d.scrobble_observation_id IS NOT NULL)"
+    ))?;
+    let mut rows = played.query((listener, from, to, endpoint))?;
+    while let Some(row) = rows.next()? {
+        let second = match row.get("resumed")? {
+            Some(id) => trusted_start(connection, whole, id)?,
+            None => Some(row.get::<_, i64>("event_at_ms")?.div_euclid(1000)),
+        };
+        if let (Some(at), Some(artist), Some(title)) = (
+            second,
+            row.get::<_, Option<String>>("artist")?,
+            row.get::<_, Option<String>>("title")?,
+        ) {
+            reserve(at, &artist, &title);
+        }
+    }
+    let mut saved = connection.prepare_cached(
+        "SELECT sent_at_s, artist, title FROM history_delivery
+         WHERE endpoint_id = ?1 AND sent_at_s BETWEEN ?2 AND ?3
+         UNION ALL
+         SELECT sent_at_s, accepted_artist, accepted_title FROM history_delivery
+         WHERE endpoint_id = ?1 AND sent_at_s BETWEEN ?2 AND ?3 AND state = 'accepted'",
+    )?;
+    let mut rows = saved.query((endpoint, from.div_euclid(1000), to.div_euclid(1000)))?;
+    while let Some(row) = rows.next()? {
+        reserve(
+            row.get("sent_at_s")?,
+            &row.get::<_, String>("artist")?,
+            &row.get::<_, String>("title")?,
+        );
+    }
+    Ok(())
+}
+
+/// A tentative restore match gets first choice of its import, but it
+/// can yield to another start to keep two plays covered. Only the
+/// current batch can commit a match. Other plays still count for ties.
+fn match_corrected<'a>(
+    connection: &Connection,
+    whole: &HistorySnapshotToken,
+    candidates: &'a [Vec<RestoreSend>],
+    mut by_second: ImportsBySecond<'a>,
+    matched: &mut ReconcileMatches<'a>,
+    account: (i64, i64),
+    affected: Option<&BTreeSet<i64>>,
+) -> Result<(), Error> {
+    matched.retain(|id, _| affected.is_none_or(|batch| batch.contains(id)));
+    let mut claims: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    let mut starts = BTreeMap::new();
+    for (primary, sends) in restore_plays(candidates) {
+        let id = primary.observation;
+        let preferred = matched.get(&id).map(|(row, _)| row.observation);
+        if affected.is_none_or(|batch| batch.contains(&id)) {
+            starts.insert(id, (Start::saved(id, &primary.snapshot), id, preferred));
+        }
+        if preferred.is_none() {
+            for second in sends.iter().flat_map(RestoreSend::seconds) {
+                claims.entry(second).or_default().insert(id);
             }
         }
     }
-    let mut at_second: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-    for (index, import) in imports.iter().enumerate() {
-        at_second.entry(import.seconds).or_default().push(index);
+    by_second.retain(|second, _| claims.get(second).map(BTreeSet::len) == Some(1));
+    if starts.len() == matched.len() || (matched.is_empty() && by_second.is_empty()) {
+        return Ok(());
     }
-    for (index, candidate) in candidates.iter().enumerate() {
-        if matched.contains_key(&index) {
+
+    let mut corrections = BTreeMap::new();
+    reserve_exact_names(connection, whole, account, &mut by_second)?;
+    let mut unanswered = connection.prepare_cached(
+        "SELECT 1 FROM history_delivery WHERE endpoint_id = ?1 AND sent_at_s = ?2
+         AND state IN ('sending', 'unknown') AND scrobble_observation_id IS NULL",
+    )?;
+    for (primary, sends) in restore_plays(candidates) {
+        let id = primary.observation;
+        if matched.contains_key(&id) || !starts.contains_key(&id) {
             continue;
         }
-        for at in sent_at(candidate) {
-            if at.tolerance != 0 || claims.get(&at.second).map(BTreeSet::len) != Some(1) {
-                continue;
-            }
-            let Some(&[import]) = at_second.get(&at.second).map(Vec::as_slice) else {
-                continue;
-            };
-            let Some(found) = imports.get(import) else {
+        for send in sends {
+            let snapshot = &send.snapshot;
+            let second = snapshot.timestamp_s;
+            let Some(&[found]) = by_second.get(&second).map(Vec::as_slice) else {
                 continue;
             };
-            if !taken.contains(&import)
-                && corrected_track(at.artist, at.title, &found.artist, &found.title)
+            if send.tolerance == 0
+                && !unanswered.exists((account.0, second))?
+                && corrected_track(
+                    &snapshot.artist,
+                    &snapshot.title,
+                    &found.artist,
+                    &found.title,
+                )
             {
-                matched.insert(index, (import, at.refresh.cloned()));
+                corrections.insert(id, (found, send));
                 break;
             }
         }
     }
+    // Every provisional exact match keeps coverage. If the sender
+    // finds a different match, leave both halves of the swap to it.
+    // A correction can stand only where no exact match remained.
+    let exact = match_withdrawals(connection, whole, account.0, starts, &corrections)?.new;
+    matched.extend(corrections);
+    matched.retain(|id, (row, _)| {
+        exact
+            .get(id)
+            .is_none_or(|(used, _)| *used == row.observation)
+    });
+    Ok(())
 }
 
-/// Tolerance in whole seconds for matching an unplanned listen during restore
-/// reconciliation: exact second for `hub_age` and `device_wall`, bounded by
-/// `time_precision_ms` (5 seconds) for `server_wall` listens whose dating can
-/// shift after a reboot.
-fn restore_tolerance_s(clock_basis: &str, time_precision_ms: i64) -> i64 {
-    if clock_basis == "server_wall" {
-        (time_precision_ms / 1000).max(0)
-    } else {
-        0
-    }
-}
-
-/// Matched restore candidates keyed by candidate index -> `(import_idx, refresh)`.
-type ReconcileMatches = BTreeMap<usize, (usize, Option<Snapshot>)>;
-
-/// Ordered candidate names/seconds for a restore candidate (refreshed current
-/// metadata first, then queued metadata, or the unplanned listen itself).
-fn preferred_sends(candidate: &ReconcileCandidate) -> Vec<SentAt<'_>> {
-    let mut sends = sent_at(candidate);
-    if matches!(
-        candidate,
-        ReconcileCandidate::Pending {
-            refresh: Some(_),
-            ..
-        }
-    ) {
-        sends.reverse();
-    }
-    sends
-}
-
-/// Tier 0 of restore reconciliation: exact second (and `server_wall`
-/// tolerance) `same_track` matching across all candidates.
-fn match_exact_tier(
-    candidates: &[ReconcileCandidate],
-    imports: &[UnmatchedImport],
-    by_second: &BTreeMap<i64, Vec<usize>>,
-) -> ReconcileMatches {
-    let edges: Vec<Vec<(usize, Option<Snapshot>)>> = candidates
-        .iter()
-        .map(|cand| {
-            let mut adj = Vec::new();
-            let mut seen_imp = BTreeSet::new();
-            for at in preferred_sends(cand) {
-                let lo = at.second.saturating_sub(at.tolerance);
-                let hi = at.second.saturating_add(at.tolerance);
-                let mut found: Vec<(u64, i64, usize)> = Vec::new();
-                for (&sec, indices) in by_second.range(lo..=hi) {
-                    for &imp_idx in indices {
-                        if let Some(imp) = imports.get(imp_idx)
-                            && same_track(at.artist, at.title, &imp.artist, &imp.title)
-                        {
-                            found.push((sec.abs_diff(at.second), imp.observation, imp_idx));
-                        }
-                    }
-                }
-                found.sort_unstable();
-                for (_, _, imp_idx) in found {
-                    if seen_imp.insert(imp_idx) {
-                        adj.push((imp_idx, at.refresh.cloned()));
-                    }
-                }
-            }
-            adj
-        })
-        .collect();
-    match_reconcile_candidates(&edges)
-}
-
-/// Inserts an `accepted` delivery row for an unplanned listen reconciled
-/// against an imported scrobble during or after restore, and returns its row ID.
-fn insert_reconciled_delivery(
+/// Lock in the largest set of exact matches before trying service
+/// corrections. Every possible send of one play shares a single match.
+fn reconcile(
     write: &crate::library_store::Write<'_>,
-    listen: &UnplannedListen,
-    endpoint: i64,
-    import: &UnmatchedImport,
-) -> Result<i64, Error> {
+    whole: &HistorySnapshotToken,
+    account: (i64, i64),
+    candidates: &[Vec<RestoreSend>],
+    echoes: Vec<Echo>,
+    affected: Option<&BTreeSet<i64>>,
+    rule: PlayRule,
+) -> Result<(), Error> {
     let connection = write.connection();
-    connection
+    let (endpoint, _) = account;
+    let bounds = candidates
+        .iter()
+        .flatten()
+        .map(|send| send.seconds().into_inner())
+        .reduce(|(lo, hi), (start, end)| (lo.min(start), hi.max(end)));
+    let imports = match bounds {
+        Some((lo, hi)) => reconciliation_imports(connection, whole, endpoint, lo, hi, &echoes)?,
+        None => Vec::new(),
+    };
+    let mut by_second = ImportsBySecond::new();
+    for import in &imports {
+        by_second.entry(import.seconds).or_default().push(import);
+    }
+    let mut matched = match_exact(connection, echoes, candidates, &mut by_second)?;
+    match_corrected(
+        connection,
+        whole,
+        candidates,
+        by_second,
+        &mut matched,
+        account,
+        affected,
+    )?;
+
+    let mut touched = Vec::new();
+    for (import, send) in matched.into_values() {
+        touched.push(accept_restored(write, endpoint, send, import)?);
+    }
+    for delivery in touched {
+        rederive_delivery_by(write, delivery, rule)?;
+    }
+    Ok(())
+}
+
+/// Record the matching snapshot, retaining a pending delivery's ID and
+/// attempts or creating the delivery if it had never been planned.
+fn accept_restored(
+    write: &crate::library_store::Write<'_>,
+    endpoint: i64,
+    send: &RestoreSend,
+    import: &RestoreImport,
+) -> Result<i64, Error> {
+    let snapshot = &send.snapshot;
+    Ok(write
+        .connection()
         .prepare_cached(
             "INSERT INTO history_delivery
                (observation_id, endpoint_id, state, sent_at_s, artist,
                 title, album, album_artist, track_number, duration_ms,
                 accepted_artist, accepted_title, created_at_ms, updated_at_ms,
-                rev, detail)
+                rev, detail, scrobble_observation_id)
              VALUES (?1, ?2, 'accepted', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                     ?12, ?12, ?13, ?14)",
+                     ?12, ?12, ?13, ?14, ?15)
+             ON CONFLICT(observation_id, endpoint_id) DO UPDATE SET
+               state = 'accepted', sent_at_s = excluded.sent_at_s, artist = excluded.artist,
+               title = excluded.title, album = excluded.album, album_artist = excluded.album_artist,
+               track_number = excluded.track_number, duration_ms = excluded.duration_ms,
+               accepted_artist = excluded.accepted_artist, accepted_title = excluded.accepted_title,
+               updated_at_ms = excluded.updated_at_ms, rev = excluded.rev, detail = excluded.detail,
+               scrobble_observation_id = excluded.scrobble_observation_id, next_attempt_at_ms = NULL
+             WHERE state = 'pending' AND scrobble_observation_id IS NULL
+             RETURNING id",
         )?
-        .execute(rusqlite::params![
-            listen.observation,
-            endpoint,
-            import.seconds,
-            listen.artist,
-            listen.title,
-            listen.album,
-            listen.album_artist,
-            listen.track_number,
-            listen.duration_ms,
-            import.artist,
-            import.title,
-            write.now_ms(),
-            write.rev(),
-            RESTORED_DETAIL,
-        ])?;
-    Ok(connection.last_insert_rowid())
+        .query_row(
+            rusqlite::params![
+                send.observation,
+                endpoint,
+                import.seconds,
+                snapshot.artist,
+                snapshot.title,
+                snapshot.album,
+                snapshot.album_artist,
+                snapshot.track_number,
+                snapshot.duration_ms,
+                import.artist,
+                import.title,
+                write.now_ms(),
+                write.rev(),
+                RESTORED_DETAIL,
+                import.observation,
+            ],
+            |row| row.get(0),
+        )?)
 }
 
 /// Records a bounded post-restore reconciliation window for `account` so late
@@ -2271,6 +2825,30 @@ pub(crate) fn reconcile_late_listens(
     if observations.is_empty() {
         return Ok(());
     }
+    reconcile_windows(write, Late::Read(observations), rule)
+}
+
+/// A restore can roll back the switch that allowed the old server to
+/// scrobble. Check the player's log as a batch when it becomes enabled.
+#[cfg(feature = "portable-sync")]
+pub fn reconcile_enabled_player(
+    write: &crate::library_store::Write<'_>,
+    device: i64,
+) -> Result<(), Error> {
+    reconcile_windows(write, Late::Enabled(device), PlayRule::CURRENT)
+}
+
+enum Late<'a> {
+    Read(&'a [i64]),
+    #[cfg(feature = "portable-sync")]
+    Enabled(i64),
+}
+
+fn reconcile_windows(
+    write: &crate::library_store::Write<'_>,
+    batch: Late<'_>,
+    rule: PlayRule,
+) -> Result<(), Error> {
     let connection = write.connection();
     let windows =
         settings_in::<RestoredWindowSetting>(connection, RESTORED_PREFIX, RESTORED_PREFIX_END)?;
@@ -2303,137 +2881,56 @@ pub(crate) fn reconcile_late_listens(
         // Never reconcile against plays a rebuild has half derived.
         let whole = HistorySnapshotToken::take(connection)?;
         let min_at_ms = taken_at_ms.saturating_sub(SEND_WITHIN_MS);
-        let mut seen_primary = BTreeSet::new();
-        let mut candidates: Vec<ReconcileCandidate> = Vec::new();
-        let mut periods = None;
-        for &observation in observations {
-            let row = connection
-                .prepare_cached(&format!(
-                    "SELECT {ELIGIBLE_COLS}, primary_peo.observation_id, pe.time_precision_ms,
-                            {NAMES}, pe.track_duration_ms
-                     FROM play_event_observation mine
-                     JOIN play_event pe ON pe.id = mine.play_event_id
-                     JOIN play_event_observation primary_peo
-                       ON primary_peo.play_event_id = pe.id AND primary_peo.role = 'primary'
-                     JOIN history_observation o ON o.id = primary_peo.observation_id
-                     {ELIGIBLE_JOINS}
-                     JOIN recording r ON r.id = pe.recording_id
-                     LEFT JOIN track ta ON ta.id = pe.track_id
-                     {NAME_JOINS}
-                     WHERE mine.observation_id = ?1 AND pe.listener_id = ?2 AND pe.is_ours = 1
-                       AND pe.event_at_ms BETWEEN ?4 AND ?5
-                       AND NOT EXISTS (SELECT 1 FROM play_event_observation x
-                                       JOIN history_observation xo ON xo.id = x.observation_id
-                                       WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?3)
-                       AND NOT EXISTS (SELECT 1 FROM history_delivery d
-                                       JOIN play_event_observation y
-                                         ON y.observation_id = d.observation_id
-                                       WHERE y.play_event_id = pe.id AND d.endpoint_id = ?3)"
-                ))?
-                .query_row(
-                    (observation, listener, endpoint, min_at_ms, reconciled_at_ms),
-                    UnplannedRow::read,
-                )
-                .optional()?;
-            let Some(row) = row else {
-                continue;
-            };
-            let Some(listen) =
-                row.into_listen(connection, &mut periods, ScrobbleClockScope::OrWall)?
-            else {
-                continue;
-            };
-            if !seen_primary.insert(listen.observation) {
-                continue;
+        let mut affected = BTreeSet::new();
+        let primaries = "SELECT p.observation_id FROM play_event pe
+                         JOIN play_event_observation p
+                           ON p.play_event_id = pe.id AND p.role = 'primary'
+                         WHERE pe.listener_id = ?1 AND pe.event_at_ms BETWEEN ?2 AND ?3";
+        match batch {
+            Late::Read(observations) => {
+                let mut statement = connection.prepare_cached(&format!(
+                    "{primaries} AND pe.id IN (SELECT play_event_id FROM play_event_observation
+                                               WHERE observation_id = ?4)"
+                ))?;
+                for observation in observations {
+                    if let Some(primary) = statement
+                        .query_row(
+                            (listener, min_at_ms, reconciled_at_ms, observation),
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                    {
+                        affected.insert(primary);
+                    }
+                }
             }
-            candidates.push(ReconcileCandidate::Unplanned { listen });
+            #[cfg(feature = "portable-sync")]
+            Late::Enabled(device) => {
+                let mut statement = connection.prepare_cached(&format!(
+                    "{primaries} AND p.observation_id IN
+                        (SELECT o.id FROM history_observation o
+                         JOIN device t ON t.endpoint_id = o.endpoint_id WHERE t.id = ?4)"
+                ))?;
+                affected = statement
+                    .query_map((listener, min_at_ms, reconciled_at_ms, device), |row| {
+                        row.get(0)
+                    })?
+                    .collect::<Result<_, _>>()?;
+            }
         }
-        if candidates.is_empty() {
+        if affected.is_empty() {
             continue;
         }
-        let mut bounds: Option<(i64, i64)> = None;
-        let mut widen = |lo: i64, hi: i64| {
-            bounds = Some(match bounds {
-                Some((cur_lo, cur_hi)) => (cur_lo.min(lo), cur_hi.max(hi)),
-                None => (lo, hi),
-            });
-        };
-        for candidate in &candidates {
-            if let ReconcileCandidate::Unplanned { listen } = candidate {
-                let play_s = listen.at_ms.div_euclid(1000);
-                let tol = restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms);
-                widen(play_s.saturating_sub(tol), play_s.saturating_add(tol));
-            }
-        }
-        let Some((min_s, max_s)) = bounds else {
-            continue;
-        };
-        let imports = unmatched_imports_in(connection, &whole, endpoint, min_s, max_s)?;
-        if imports.is_empty() {
-            continue;
-        }
-        let mut by_second: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-        for (idx, imp) in imports.iter().enumerate() {
-            by_second.entry(imp.seconds).or_default().push(idx);
-        }
-
-        // Tier 0: exact `same_track` (and `server_wall` tolerance).
-        let mut matched = match_exact_tier(&candidates, &imports, &by_second);
-
-        // Tier 1: exact-second service-corrected names where both the play and
-        // the unmatched import are alone in that second.
-        let mut taken: BTreeSet<usize> = matched.values().map(|(imp, _)| *imp).collect();
-        for (cand_idx, candidate) in candidates.iter().enumerate() {
-            if matched.contains_key(&cand_idx) {
-                continue;
-            }
-            let ReconcileCandidate::Unplanned { listen } = candidate else {
-                continue;
-            };
-            let play_s = listen.at_ms.div_euclid(1000);
-            if restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms) != 0 {
-                continue;
-            }
-            let Some(&[imp_idx]) = by_second.get(&play_s).map(Vec::as_slice) else {
-                continue;
-            };
-            if taken.contains(&imp_idx) {
-                continue;
-            }
-            let Some(only) = imports.get(imp_idx) else {
-                continue;
-            };
-            if !corrected_track(&listen.artist, &listen.title, &only.artist, &only.title) {
-                continue;
-            }
-            let plays: i64 = connection
-                .prepare_cached(
-                    "SELECT count(*) FROM play_event pe
-                     WHERE pe.listener_id = ?1 AND pe.is_ours = 1
-                       AND pe.event_at_ms BETWEEN ?2 AND ?3
-                       AND pe.counts = 1 AND pe.excluded = 0",
-                )?
-                .query_row((listener, play_s * 1000, play_s * 1000 + 999), |row| {
-                    row.get(0)
-                })?;
-            if plays == 1 {
-                taken.insert(imp_idx);
-                matched.insert(cand_idx, (imp_idx, None));
-            }
-        }
-
-        let mut touched = Vec::new();
-        for (cand_idx, (imp_idx, _)) in matched {
-            if let (Some(ReconcileCandidate::Unplanned { listen }), Some(import)) =
-                (candidates.get(cand_idx), imports.get(imp_idx))
-            {
-                let delivery = insert_reconciled_delivery(write, listen, endpoint, import)?;
-                touched.push(delivery);
-            }
-        }
-        for delivery in touched {
-            rederive_delivery_by(write, delivery, rule)?;
-        }
+        let candidates = restore_candidates(connection, &whole, endpoint, listener, taken_at_ms)?;
+        reconcile(
+            write,
+            &whole,
+            (endpoint, listener),
+            &candidates,
+            Vec::new(),
+            Some(&affected),
+            rule,
+        )?;
     }
     if had_expired {
         prune_expired_restored_windows(connection, now)?;
@@ -2462,13 +2959,9 @@ impl crate::History<'_> {
     /// That keeps dormant holds on unused accounts persisted without
     /// reporting a restore on every subsequent start.
     pub fn opened_restored(&self, active_account: Option<Id>) -> Result<Option<Held>, Error> {
-        let needs_write = self.read(|connection| {
-            Ok(
-                settings_in::<Held>(connection, HELD_PREFIX, HELD_PREFIX_END)?
-                    .into_iter()
-                    .any(|(_, held)| held.since_ms.is_none()),
-            )
-        })?;
+        let needs_write = self
+            .any_held_for_import()?
+            .is_some_and(|held| held.since_ms.is_none());
         if needs_write {
             self.write(
                 WriteRequest {
@@ -2479,17 +2972,14 @@ impl crate::History<'_> {
                 .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
                 |write| {
                     let connection = write.connection();
-                    let mut update = connection.prepare_cached(
-                        "UPDATE library_setting SET value_json = ?2, rev = ?3 WHERE key = ?1",
-                    )?;
                     let now = write.now_ms();
-                    let rev = write.rev();
-                    for (key, mut held) in
-                        settings_in::<Held>(connection, HELD_PREFIX, HELD_PREFIX_END)?
+                    for (key, mut hold) in
+                        settings_in::<HoldSetting>(connection, HELD_PREFIX, HELD_PREFIX_END)?
                     {
-                        if held.since_ms.is_none() {
-                            held.since_ms = Some(now);
-                            update.execute((key, serde_json::to_string(&held)?, rev))?;
+                        if hold.held.since_ms.is_none() {
+                            hold.first_revision = Some(hold.revision(connection, &key)?);
+                            hold.held.since_ms = Some(now);
+                            upsert_setting(connection, &key, &hold, write.rev())?;
                         }
                     }
                     Ok(String::new())
@@ -2505,11 +2995,10 @@ impl crate::History<'_> {
 
     /// An import from `account` has run and brought back what the service
     /// has: scrobbling for `account` is held back no longer (other accounts'
-    /// holds stay untouched). First, pending deliveries and unplanned listens
-    /// for `account` within `SEND_WITHIN_MS` of the backup are matched
-    /// 1-to-1 against active, non-excluded returning imports so every matched
-    /// play is recorded as accepted and joins its echo without being sent
-    /// again. A bounded post-restore window is kept so late-arriving satellite
+    /// holds stay untouched). Pending and unplanned plays within `SEND_WITHIN_MS`
+    /// of the backup compete with returning echoes for the same imports.
+    /// Only after all exact matches do we consider a possible name correction.
+    /// A bounded post-restore window is kept so late-arriving satellite
     /// or deferred outbox listens still reconcile on ingest. Returns whether
     /// `account` was held.
     pub fn release_hold(&self, account: Id) -> Result<bool, Error> {
@@ -2550,191 +3039,28 @@ impl crate::History<'_> {
                 // the hold stays until it can.
                 let whole = HistorySnapshotToken::take(write.connection())?;
                 let connection = write.connection();
-                let Some(held) = held_of(connection, account)? else {
+                let key = held_key(account);
+                let Some(hold) = setting::<HoldSetting>(connection, &key)? else {
                     return Ok("0".to_owned());
                 };
+                let since = hold.revision(connection, &key)?;
+                let held = hold.held;
                 let (endpoint, listener) = endpoint_of(connection, account)?;
                 unmark_restored(connection, Some(endpoint), write.now_ms(), write.rev())?;
 
-                // 1. Gather all pending deliveries (on primary listens) and
-                //    unplanned counted listens before mutating any row so
-                //    equal-second and edited-metadata plays match globally.
-                let waiting: Vec<(i64, i64, i64, String, String)> = connection
-                    .prepare(
-                        "SELECT d.id, d.attempts, d.sent_at_s, d.artist, d.title
-                         FROM history_delivery d
-                         JOIN play_event_observation peo
-                           ON peo.observation_id = d.observation_id AND peo.role = 'primary'
-                         WHERE d.endpoint_id = ?1 AND d.state = 'pending'
-                           AND NOT EXISTS (
-                             SELECT 1 FROM play_event_observation x
-                             JOIN history_observation xo ON xo.id = x.observation_id
-                             WHERE x.play_event_id = peo.play_event_id
-                               AND xo.endpoint_id = ?1
-                           )
-                         ORDER BY d.sent_at_s, d.id",
-                    )?
-                    .query_map([endpoint], |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    })?
-                    .collect::<Result<_, _>>()?;
-
-                let mut candidates = Vec::with_capacity(waiting.len());
-                for (delivery, attempts, queued_s, queued_artist, queued_title) in waiting {
-                    let refresh = if attempts == 0 {
-                        current_play_snapshot(connection, &whole, delivery)?.filter(|current| {
-                            current.timestamp_s != queued_s
-                                || !same_track(
-                                    &current.artist,
-                                    &current.title,
-                                    &queued_artist,
-                                    &queued_title,
-                                )
-                        })
-                    } else {
-                        None
-                    };
-                    candidates.push(ReconcileCandidate::Pending {
-                        delivery,
-                        queued_s,
-                        queued_artist,
-                        queued_title,
-                        refresh,
-                    });
-                }
-
-                let unplanned = unplanned_listens(
-                    connection,
+                let candidates =
+                    restore_candidates(connection, &whole, endpoint, listener, held.taken_at_ms)?;
+                reconcile(
+                    write,
                     &whole,
-                    endpoint,
-                    listener,
-                    held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
-                    ScrobbleClockScope::OrWall,
+                    (endpoint, listener),
+                    &candidates,
+                    held_echoes(write, endpoint, since)?,
                     None,
+                    PlayRule::CURRENT,
                 )?;
-                for listen in unplanned {
-                    candidates.push(ReconcileCandidate::Unplanned { listen });
-                }
 
-                // 2. Fetch active, non-excluded unmatched imports covering the
-                //    candidate time range and compute exact + corrected matchings.
-                let mut bounds: Option<(i64, i64)> = None;
-                let mut widen = |lo: i64, hi: i64| {
-                    bounds = Some(match bounds {
-                        Some((cur_lo, cur_hi)) => (cur_lo.min(lo), cur_hi.max(hi)),
-                        None => (lo, hi),
-                    });
-                };
-                for candidate in &candidates {
-                    match candidate {
-                        ReconcileCandidate::Pending {
-                            queued_s, refresh, ..
-                        } => {
-                            widen(*queued_s, *queued_s);
-                            if let Some(snapshot) = refresh {
-                                widen(snapshot.timestamp_s, snapshot.timestamp_s);
-                            }
-                        }
-                        ReconcileCandidate::Unplanned { listen } => {
-                            let play_s = listen.at_ms.div_euclid(1000);
-                            let tol =
-                                restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms);
-                            widen(play_s.saturating_sub(tol), play_s.saturating_add(tol));
-                        }
-                    }
-                }
-
-                let mut touched = Vec::new();
-                if let Some((min_s, max_s)) = bounds {
-                    let imports = unmatched_imports_in(connection, &whole, endpoint, min_s, max_s)?;
-                    let mut by_second: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-                    for (idx, imp) in imports.iter().enumerate() {
-                        by_second.entry(imp.seconds).or_default().push(idx);
-                    }
-
-                    let mut matched = match_exact_tier(&candidates, &imports, &by_second);
-                    match_corrected(&candidates, &imports, &mut matched);
-                    for (cand_idx, (imp_idx, chosen_refresh)) in matched {
-                        let (Some(candidate), Some(import)) =
-                            (candidates.get(cand_idx), imports.get(imp_idx))
-                        else {
-                            continue;
-                        };
-                        match candidate {
-                            ReconcileCandidate::Pending { delivery, .. } => {
-                                if let Some(current) = chosen_refresh {
-                                    connection
-                                        .prepare_cached(
-                                            "UPDATE history_delivery
-                                             SET state = 'accepted', sent_at_s = ?2,
-                                                 artist = ?3, title = ?4, album = ?5,
-                                                 album_artist = ?6, track_number = ?7,
-                                                 duration_ms = ?8, accepted_artist = ?9,
-                                                 accepted_title = ?10, detail = ?11,
-                                                 next_attempt_at_ms = NULL, updated_at_ms = ?12,
-                                                 rev = ?13
-                                             WHERE id = ?1",
-                                        )?
-                                        .execute(rusqlite::params![
-                                            delivery,
-                                            import.seconds,
-                                            current.artist,
-                                            current.title,
-                                            current.album,
-                                            current.album_artist,
-                                            current.track_number,
-                                            current.duration_ms,
-                                            import.artist,
-                                            import.title,
-                                            RESTORED_DETAIL,
-                                            write.now_ms(),
-                                            write.rev(),
-                                        ])?;
-                                } else {
-                                    connection
-                                        .prepare_cached(
-                                            "UPDATE history_delivery
-                                             SET state = 'accepted', sent_at_s = ?2,
-                                                 accepted_artist = ?3, accepted_title = ?4,
-                                                 detail = ?5, next_attempt_at_ms = NULL,
-                                                 updated_at_ms = ?6, rev = ?7
-                                             WHERE id = ?1",
-                                        )?
-                                        .execute(rusqlite::params![
-                                            delivery,
-                                            import.seconds,
-                                            import.artist,
-                                            import.title,
-                                            RESTORED_DETAIL,
-                                            write.now_ms(),
-                                            write.rev(),
-                                        ])?;
-                                }
-                                touched.push(*delivery);
-                            }
-                            ReconcileCandidate::Unplanned { listen, .. } => {
-                                let delivery =
-                                    insert_reconciled_delivery(write, listen, endpoint, import)?;
-                                touched.push(delivery);
-                            }
-                        }
-                    }
-                }
-
-                for delivery in touched {
-                    rederive_delivery(write, delivery)?;
-                }
-
-                write.connection().execute(
-                    "DELETE FROM library_setting WHERE key = ?1",
-                    [held_key(account)],
-                )?;
+                connection.execute("DELETE FROM library_setting WHERE key = ?1", [key])?;
                 record_restored_window(write, account, held.taken_at_ms)?;
                 Ok("1".to_owned())
             },

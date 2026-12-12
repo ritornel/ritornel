@@ -300,6 +300,20 @@ fn listen(row: &Row<'_>) -> rusqlite::Result<Listen> {
     })
 }
 
+/// A continuation without a saved delivery still has its own start.
+/// Only trust it when the hub can date it by age, as derivation does.
+pub(crate) fn trusted_start(
+    connection: &Connection,
+    _: &HistorySnapshotToken,
+    observation: i64,
+) -> Result<Option<i64>, Error> {
+    let capture = connection
+        .prepare_cached(&format!("SELECT {LISTEN_COLUMNS} AND o.id = ?1"))?
+        .query_row([observation], listen)?;
+    let (at, clock, _) = derive::date_listen(&capture);
+    Ok((clock == derive::ClockBasis::HubAge).then(|| at.div_euclid(1000)))
+}
+
 /// The listens with these observation IDs, or every listen.
 fn listens(connection: &Connection, only: Option<&BTreeSet<i64>>) -> Result<Vec<Listen>, Error> {
     let Some(only) = only else {

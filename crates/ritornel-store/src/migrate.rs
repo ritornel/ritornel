@@ -6,9 +6,11 @@
 //! each database creates. A database's schema version is the highest number
 //! in it.
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
+use crate::history_record::ScrobbleRecord;
 use crate::sql_row;
 use crate::sql_row::SelectSpec;
 use crate::{Clock, Error};
@@ -22,6 +24,8 @@ pub struct Migration {
     pub name: &'static str,
     /// The file. It is never edited once it has shipped.
     pub sql: &'static str,
+    /// Runs the SQL inside the migration transaction when it needs a typed function.
+    pub execute: Option<fn(&Connection, &str) -> rusqlite::Result<()>>,
 }
 
 impl Migration {
@@ -32,20 +36,63 @@ impl Migration {
     }
 }
 
+/// Migration 0002 compares only the names in an already unambiguous pair.
+/// Keep this test independent of later changes to playback matching.
+fn pair_scrobbles(connection: &Connection, sql: &str) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_DIRECTONLY;
+    connection.create_scalar_function("scrobble_matches", 3, flags, |args| {
+        let record: ScrobbleRecord = serde_json::from_slice(args.get_raw(0).as_bytes()?)
+            .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+        Ok(record
+            .artist
+            .eq_ignore_ascii_case(args.get_raw(1).as_str()?)
+            && record.title.eq_ignore_ascii_case(args.get_raw(2).as_str()?))
+    })?;
+    let hold = connection.create_scalar_function("first_hold_revision", 1, flags, |args| {
+        #[derive(serde::Deserialize)]
+        struct Hold {
+            #[serde(rename = "firstRevision")]
+            first_revision: Option<i64>,
+        }
+        let hold: Hold = serde_json::from_slice(args.get_raw(0).as_bytes()?)
+            .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+        Ok(hold.first_revision)
+    });
+    // A registration or SQL error still goes through cleanup.
+    let result = hold.and_then(|()| connection.execute_batch(sql));
+    connection.remove_function("scrobble_matches", 3)?;
+    connection.remove_function("first_hold_revision", 1)?;
+    result
+}
+
 /// The migrations of `server.db`.
 pub const SERVER: &[Migration] = &[Migration {
     version: 1,
     name: "0001_initial",
+    execute: None,
     sql: include_str!("../migrations/server/0001_initial.sql"),
 }];
 
+const PAIR_SCROBBLES: Migration = Migration {
+    version: 2,
+    name: "0002_pair_scrobbles",
+    execute: Some(pair_scrobbles),
+    sql: include_str!("../migrations/library/0002_pair_scrobbles.sql"),
+};
+
 /// The migrations of `library.db`. A `v0.1` library is not migrated in
 /// place: its ledger is not this one, and it is refused.
-pub const LIBRARY: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_initial",
-    sql: include_str!("../migrations/library/0001_initial.sql"),
-}];
+pub const LIBRARY: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_initial",
+        execute: None,
+        sql: include_str!("../migrations/library/0001_initial.sql"),
+    },
+    PAIR_SCROBBLES,
+];
 
 /// What a run did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +235,8 @@ fn apply<'a>(
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
-        transaction.execute_batch(migration.sql).map_err(failed)?;
+        let execute = migration.execute.unwrap_or(Connection::execute_batch);
+        execute(&transaction, migration.sql).map_err(failed)?;
         let dangling = transaction
             .query_row(
                 "PRAGMA foreign_key_check",
@@ -253,12 +301,15 @@ pub fn recorded(connection: &Connection) -> Result<Vec<MigrationRecord>, Error> 
 
 #[cfg(test)]
 mod tests {
+    mod pair_scrobbles;
+
     use super::*;
     use crate::testing::FixedClock;
 
     const FIRST: Migration = Migration {
         version: 1,
         name: "0001_first",
+        execute: None,
         sql: "CREATE TABLE schema_migration (
                 version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum BLOB NOT NULL,
                 applied_at_ms INTEGER NOT NULL
@@ -268,11 +319,13 @@ mod tests {
     const SECOND: Migration = Migration {
         version: 2,
         name: "0002_second",
+        execute: None,
         sql: "ALTER TABLE fixture_album ADD COLUMN year INTEGER;",
     };
     const BROKEN_THIRD: Migration = Migration {
         version: 3,
         name: "0003_broken",
+        execute: None,
         sql: "CREATE TABLE fixture_track (id INTEGER PRIMARY KEY) STRICT;
               INSERT INTO no_such_table VALUES (1);",
     };
