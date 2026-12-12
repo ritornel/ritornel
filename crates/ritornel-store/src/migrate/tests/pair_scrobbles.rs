@@ -239,7 +239,7 @@ fn stricter_name_check_cannot_create_a_unique_match() {
 
 #[test]
 fn interrupted_restore_leaves_new_evidence_for_the_held_account() {
-    for endpoint in [2, 3] {
+    for (endpoint, rev, first) in [(2, 7, None), (2, 8, Some(7)), (3, 7, None)] {
         let mut db = library();
         let account = crate::Id::from_bytes([0xab; 16]);
         db.execute(
@@ -253,23 +253,37 @@ fn interrupted_restore_leaves_new_evidence_for_the_held_account() {
             (account.as_bytes(), endpoint),
         )
         .unwrap();
+        let mut hold = serde_json::json!({"takenAtMs": 100, "sinceMs": 200});
+        if let Some(first) = first {
+            hold["firstRevision"] = first.into();
+        }
         db.execute(
-            "INSERT INTO library_setting(key,value_json,rev) VALUES (?1,?2,7)",
+            "INSERT INTO library_setting(key,value_json,rev) VALUES (?1,?2,?3)",
             (
                 format!("scrobbling.held_until_import.{account}"),
-                r#"{"takenAtMs":100,"sinceMs":200}"#,
+                hold.to_string(),
+                rev,
             ),
         )
         .unwrap();
         delivery(&db, 1, "unknown", 10);
         delivery(&db, 2, "pending", 10);
         delivery(&db, 3, "accepted", 20);
-        // Only the first import arrived in the incomplete read. The
-        // second was already present when the backup was made.
+        // The incomplete read brought back a new match at 10 and
+        // another track beside the pre-backup match at 20.
         import(&db, 11, 10_000, 8, "North Window", "Blue Glass");
         import(&db, 12, 20_000, 6, "South Window", "Green Glass");
+        import(&db, 13, 20_000, 8, "South Window", "Red Glass");
         run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
-        assert_eq!(links(&db), [(endpoint != 2).then_some(11), None, Some(12)]);
+        assert_eq!(
+            links(&db),
+            [
+                (endpoint != 2).then_some(11),
+                None,
+                (endpoint == 2).then_some(12)
+            ],
+            "endpoint {endpoint}, revision {rev}"
+        );
     }
 }
 

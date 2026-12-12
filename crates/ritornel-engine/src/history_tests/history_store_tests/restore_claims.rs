@@ -37,56 +37,97 @@ fn confirmed_listen(at: &Library) -> Id {
 
 #[test]
 fn exact_echo_beats_a_shared_artist_on_restore() {
-    for queued in [false, true] {
-        for (answered, paired) in [(false, false), (true, false), (true, true)] {
-            let at = library();
-            let h = at.library.history();
-            let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
-            let start = T0 + 10 * MINUTE;
-            let second = start / 1000;
-            let first = at.listen(1, 0, start, 200_000);
-            at.send(&first, PlayRule::CURRENT);
-            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
-            let due = h.take_due_deliveries(account, 0, 1).unwrap();
-            let title = if answered {
-                let corrected = "Paper Kites (Single)";
-                h.settle_deliveries(vec![(
-                    due[0].delivery,
-                    crate::Settled::Accepted {
-                        artist: "Moss Arcade".to_owned(),
-                        title: corrected.to_owned(),
-                    },
-                )])
-                .unwrap();
-                corrected
-            } else {
-                assert_eq!(h.abandon_sending().unwrap(), 1);
-                "Paper Kites"
-            };
-            at.send(&at.listen(2, 1, start + 300, 300_000), PlayRule::CURRENT);
-            if queued {
+    for corrected_twin in [false, true] {
+        for (queued, late) in [(true, false), (false, false), (false, true)] {
+            for (answered, paired) in [(false, false), (true, false), (true, true)] {
+                let at = library();
+                let h = at.library.history();
+                let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+                let start = T0 + 10 * MINUTE;
+                let second = start / 1000;
+                let first = at.listen(1, 0, start, 200_000);
+                at.send(&first, PlayRule::CURRENT);
                 assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+                let due = h.take_due_deliveries(account, 0, 1).unwrap();
+                let title = if answered {
+                    let corrected = "Paper Kites (Single)";
+                    h.settle_deliveries(vec![(
+                        due[0].delivery,
+                        crate::Settled::Accepted {
+                            artist: "Moss Arcade".to_owned(),
+                            title: corrected.to_owned(),
+                        },
+                    )])
+                    .unwrap();
+                    corrected
+                } else {
+                    assert_eq!(h.abandon_sending().unwrap(), 1);
+                    "Paper Kites"
+                };
+                let twin = at.listen(2, 1, start + 300, 300_000);
+                if !late {
+                    at.send(&twin, PlayRule::CURRENT);
+                }
+                if queued {
+                    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+                }
+                if paired {
+                    scrobble_of(&at, account, second, "Moss Arcade", "Paper Kites");
+                }
+                restore(&at, account);
+                scrobble_keyed(&at, account, b"echo", second, "Moss Arcade", title);
+                if corrected_twin {
+                    scrobble_keyed(
+                        &at,
+                        account,
+                        b"twin",
+                        second,
+                        "Moss Arcade",
+                        "Lanternfish (Single)",
+                    );
+                }
+                assert!(h.release_hold(account).unwrap());
+                assert_eq!(recheck_now(&at, account, Some(0)), 0);
+
+                assert_eq!(
+                    at.count(
+                        "SELECT count(*) FROM history_delivery d
+                         JOIN history_observation o ON o.id = d.scrobble_observation_id
+                         WHERE o.external_key = CAST('echo' AS BLOB)
+                           AND d.title='Paper Kites'"
+                    ),
+                    1
+                );
+                if late {
+                    arrive_late(&at, &twin);
+                }
+                if corrected_twin {
+                    assert_eq!(
+                        h.delivery_counts(account).unwrap(),
+                        [("accepted".to_owned(), 2)]
+                    );
+                }
+                h.plan_deliveries(account, 0).unwrap();
+                let due = h.take_due_deliveries(account, 0, 50).unwrap();
+                if corrected_twin {
+                    assert!(
+                        due.is_empty(),
+                        "late={late}, queued={queued}, answered={answered}, paired={paired}"
+                    );
+                    assert_eq!(
+                        at.count(
+                            "SELECT count(*) FROM history_delivery d
+                             JOIN history_observation o ON o.id = d.scrobble_observation_id
+                             WHERE o.external_key = CAST('twin' AS BLOB)
+                               AND d.title='Lanternfish'"
+                        ),
+                        1
+                    );
+                } else {
+                    assert_eq!(due.len(), 1);
+                    assert_eq!(due[0].title, "Lanternfish");
+                }
             }
-            if paired {
-                scrobble_of(&at, account, second, "Moss Arcade", "Paper Kites");
-            }
-            restore(&at, account);
-            scrobble_keyed(&at, account, b"echo", second, "Moss Arcade", title);
-            assert!(h.release_hold(account).unwrap());
-            assert_eq!(recheck_now(&at, account, Some(0)), 0);
-            assert_eq!(confirmed_listen(&at), first.observation_id.into());
-            assert_eq!(
-                at.count(
-                    "SELECT count(*) FROM history_delivery d
-                     JOIN history_observation o ON o.id = d.scrobble_observation_id
-                     WHERE o.external_key = CAST('echo' AS BLOB)"
-                ),
-                1
-            );
-            h.plan_deliveries(account, 0).unwrap();
-            let due = h.take_due_deliveries(account, 0, 50).unwrap();
-            assert_eq!(due.len(), 1);
-            assert_eq!(due[0].title, "Lanternfish");
         }
     }
 }

@@ -38,16 +38,25 @@ END;
 -- echo received before the last legacy update is indistinguishable from
 -- pre-send evidence. Leave it unclaimed. Withdrawals and inferred acceptances
 -- instead used imports already present at the time of that decision.
-WITH candidates AS (
+-- Keep the pre-backup library separate from an interrupted restore
+-- import, even if another backup has since stamped the hold again.
+WITH holds AS MATERIALIZED (
+  SELECT a.endpoint_id, coalesce(first_hold_revision(h.value_json), h.rev) AS rev
+  FROM library_setting h
+  JOIN service_account a ON a.public_uuid = unhex(substr(h.key, -36), '-')
+  WHERE h.key GLOB 'scrobbling.held_until_import.*'
+), candidates AS (
   SELECT d.id AS delivery, o.id AS scrobble,
          count(*) OVER (PARTITION BY d.id) AS imports,
          count(*) OVER (PARTITION BY o.id) AS deliveries
   FROM history_delivery AS d
+  LEFT JOIN holds ON holds.endpoint_id = d.endpoint_id
   CROSS JOIN history_observation AS o
     ON o.kind = 'scrobble_import' AND o.endpoint_id = d.endpoint_id
    AND o.played_at_ms >= (d.sent_at_s - 1) * 1000
    AND o.played_at_ms < (d.sent_at_s + 2) * 1000
-  WHERE CASE
+  WHERE (holds.rev IS NULL OR o.ingested_at_revision <= holds.rev)
+    AND CASE
     WHEN d.state = 'withdrawn' THEN
       d.detail = 'the account already has this play from another player'
       AND o.ingested_at_revision <= d.rev
@@ -70,15 +79,6 @@ FROM candidates
 JOIN history_observation AS o ON o.id = candidates.scrobble
 WHERE delivery.id = candidates.delivery
   AND candidates.imports = 1 AND candidates.deliveries = 1
-  -- A version 1 library may have stopped halfway through its restore
-  -- import. Leave those rows for the account's joint matching at release.
-  AND NOT EXISTS (
-    SELECT 1 FROM service_account a
-    JOIN library_setting h ON a.public_uuid = unhex(substr(h.key, -36), '-')
-    WHERE a.endpoint_id = delivery.endpoint_id
-      AND h.key GLOB 'scrobbling.held_until_import.*'
-      AND o.ingested_at_revision > h.rev
-  )
   AND NOT EXISTS (
     SELECT 1 FROM history_adjustment_target t
     JOIN history_adjustment a ON a.observation_id = t.adjustment_id
