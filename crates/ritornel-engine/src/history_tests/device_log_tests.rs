@@ -988,17 +988,121 @@ fn the_settings_and_the_window_are_asked_again_when_a_play_is_sent() {
     );
 }
 
+fn restore(at: &Rig) {
+    let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+    at.library
+        .write(scoped, move |write| {
+            hold_sending(write.connection(), T0)?;
+            Ok(String::new())
+        })
+        .unwrap();
+}
+
+fn scrobbling(at: &Rig, enabled: bool) {
+    at.library
+        .change_sync_target(
+            request(),
+            at.target,
+            crate::sync::TargetChanges {
+                scrobble_plays: Some(enabled),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn enabling_a_restored_player_rechecks_plays_sent_after_the_backup() {
+    for late in [false, true] {
+        for title in ["Paper Kites (Single)", "Paper Kites"] {
+            let at = rig();
+            let log = line(T0 - HOUR, 240_000, KITES);
+            scrobbling(&at, false);
+            if !late {
+                at.read(&log);
+            }
+            restore(&at);
+            let h = at.library.history();
+            h.opened_restored(Some(at.account)).unwrap();
+            // The old server enabled this player and sent its play after
+            // the backup. The restored copy still has the switch off.
+            at.scrobbled(T0 - HOUR - 240_000, title);
+            assert!(h.release_hold(at.account).unwrap());
+            if late {
+                at.clock.set(T0 + HOUR);
+                at.read(&log);
+            }
+            assert_eq!(at.plan(), 0);
+            assert!(h.delivery_counts(at.account).unwrap().is_empty());
+            scrobbling(&at, true);
+            assert_eq!(at.plan(), 0, "late={late}, {title}");
+            assert!(at.due().is_empty());
+            assert_eq!(
+                h.delivery_counts(at.account).unwrap(),
+                [("accepted".to_owned(), 1)]
+            );
+            assert_eq!(at.plan(), 0);
+            at.stands();
+        }
+    }
+}
+
+#[test]
+fn disabled_player_does_not_compete_for_an_enabled_players_correction() {
+    for late in [false, true] {
+        let at = rig();
+        let enabled = Id::from_bytes([0xd2; 16]);
+        at.player(2, enabled, "second");
+        at.write_file(2, 2, LANTERN, T0 - DAY);
+        scrobbling(&at, false);
+        let read = || {
+            at.read(&line(T0 - HOUR, 240_000, KITES));
+            at.read_by(enabled, &line(T0 - HOUR, 240_000, LANTERN), None);
+        };
+        if !late {
+            read();
+        }
+        restore(&at);
+        at.scrobbled(T0 - HOUR - 240_000, "Lanternfish (Single)");
+        assert!(at.library.history().release_hold(at.account).unwrap());
+        if late {
+            at.clock.set(T0 + HOUR);
+            read();
+        }
+        assert_eq!(at.plan(), 0, "late={late}");
+        assert!(at.due().is_empty());
+        assert_eq!(
+            at.rows("SELECT title, state FROM history_delivery"),
+            ["Lanternfish accepted"]
+        );
+        scrobbling(&at, true);
+        assert_eq!(at.plan(), 1);
+        let due = at.due();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].title, "Paper Kites");
+    }
+}
+
+#[test]
+fn enabling_a_player_does_not_guess_corrections_outside_the_restore_window() {
+    for restored in [false, true] {
+        let at = rig();
+        scrobbling(&at, false);
+        if restored {
+            restore(&at);
+            assert!(at.library.history().release_hold(at.account).unwrap());
+        }
+        at.clock.set(T0 + 2 * HOUR);
+        at.read(&line(T0 + HOUR, 240_000, KITES));
+        at.scrobbled(T0 + HOUR - 240_000, "Paper Kites (Single)");
+        scrobbling(&at, true);
+        assert_eq!(at.plan(), 1);
+        assert_eq!(at.due().len(), 1);
+    }
+}
+
 #[test]
 fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() {
-    let restore = |at: &Rig| {
-        let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
-        at.library
-            .write(scoped, move |write| {
-                hold_sending(write.connection(), T0)?;
-                Ok(String::new())
-            })
-            .unwrap();
-    };
     let log = format!(
         "{}{}",
         line(T0 - HOUR, 240_000, KITES),

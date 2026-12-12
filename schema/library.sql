@@ -5,7 +5,7 @@
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
 --   0001_initial  fbd75e7965aacd83bbb9224b65644ca24f4d3261ed4307d65e5825e42726ea2d
---   0002_pair_scrobbles  ff46c93b6d643343ee7472ff38a451da76109dad0a5cc1dca0978364dd58b45b
+--   0002_pair_scrobbles  a11f154383ccbd5d8c9333256909b94f06997c1f17ebce12af6f92b4c94e6b48
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,

@@ -1220,6 +1220,7 @@ pub struct Playing {
 }
 
 /// One unplanned listen play, as it would be sent or reconciled.
+#[derive(Clone)]
 struct UnplannedListen {
     observation: i64,
     at_ms: i64,
@@ -1311,20 +1312,10 @@ impl UnplannedRow {
     }
 }
 
-/// Shared query for [`eligible`] and
-/// [`History::release_hold_with`](crate::History::release_hold_with), selecting
-/// plays under `scope` that are not yet planned on `endpoint`. A withdrawal
-/// for a scrobble another player sent still covers a new primary, even
-/// when a legacy delivery could not be paired unambiguously.
-fn unplanned_listens(
-    connection: &Connection,
-    _: &HistorySnapshotToken,
-    endpoint: i64,
-    listener: i64,
-    from_ms: i64,
-    scope: ScrobbleClockScope,
-) -> Result<Vec<UnplannedListen>, Error> {
-    let mut statement = connection.prepare(&format!(
+/// Read the same play, clock, player settings and names when checking
+/// eligibility and when counting competitors for a possible correction.
+fn listener_plays() -> String {
+    format!(
         "SELECT {ELIGIBLE_COLS}, peo.observation_id, pe.time_precision_ms,
                 {NAMES}, pe.track_duration_ms
          FROM play_event pe
@@ -1334,7 +1325,16 @@ fn unplanned_listens(
          JOIN recording r ON r.id = pe.recording_id
          LEFT JOIN track ta ON ta.id = pe.track_id
          {NAME_JOINS}
-         WHERE pe.listener_id = ?1 AND pe.event_at_ms >= ?3 AND pe.is_ours = 1
+         WHERE pe.listener_id = ?1 AND pe.is_ours = 1"
+    )
+}
+
+/// A withdrawal for a scrobble another player sent covers even a new
+/// primary. The third parameter is the legacy withdrawal reason.
+fn unplanned_plays() -> String {
+    let plays = listener_plays();
+    format!(
+        "{plays}
            AND NOT EXISTS (SELECT 1 FROM play_event_observation x
                            JOIN history_observation xo ON xo.id = x.observation_id
                            WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2
@@ -1342,11 +1342,24 @@ fn unplanned_listens(
            AND NOT EXISTS (SELECT 1 FROM history_delivery other
                            JOIN play_event_observation y ON y.observation_id = other.observation_id
                            WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
-                             AND (y.role = 'primary' OR {COVERS_PLAY}))
-         ORDER BY pe.event_at_ms, peo.observation_id"
+                             AND (y.role = 'primary' OR {COVERS_PLAY}))"
+    )
+}
+
+fn unplanned_listens(
+    connection: &Connection,
+    _: &HistorySnapshotToken,
+    endpoint: i64,
+    listener: i64,
+    from_ms: i64,
+    scope: ScrobbleClockScope,
+) -> Result<Vec<UnplannedListen>, Error> {
+    let query = unplanned_plays();
+    let mut statement = connection.prepare(&format!(
+        "{query} AND pe.event_at_ms >= ?4 ORDER BY pe.event_at_ms, peo.observation_id"
     ))?;
     let rows = statement.query_map(
-        (listener, endpoint, from_ms, ALREADY_SCROBBLED),
+        (listener, endpoint, ALREADY_SCROBBLED, from_ms),
         UnplannedRow::read,
     )?;
     let mut found = Vec::new();
@@ -1457,7 +1470,34 @@ impl crate::History<'_> {
                 // Leave imports during a restore hold for release_hold to reconcile.
                 let is_held = held_of(connection, account)?.is_some();
                 let from_ms = from_ms.max(write.now_ms() - SEND_WITHIN_MS);
-                let found = eligible(connection, &whole, endpoint, listener, from_ms)?;
+                let mut found = eligible(connection, &whole, endpoint, listener, from_ms)?;
+                // The backup may predate a change that allowed the old
+                // server to send this play. Give newly eligible plays the
+                // same check as a late log read before queuing them.
+                if !is_held
+                    && let Some(window) =
+                        setting::<RestoredWindowSetting>(connection, &restored_key(account))?
+                    && window.reconciled_at_ms >= write.now_ms().saturating_sub(SEND_WITHIN_MS)
+                {
+                    let candidates: Vec<_> = found
+                        .iter()
+                        .filter(|play| window.contains(play.at_ms))
+                        .cloned()
+                        .map(|play| vec![RestoreSend::unplanned(play)])
+                        .collect();
+                    if !candidates.is_empty() {
+                        reconcile(
+                            write,
+                            &whole,
+                            endpoint,
+                            &candidates,
+                            Vec::new(),
+                            Some(listener),
+                            PlayRule::CURRENT,
+                        )?;
+                        found = eligible(connection, &whole, endpoint, listener, from_ms)?;
+                    }
+                }
                 let mut claims = if is_held {
                     Withdrawals::default()
                 } else {
@@ -1974,6 +2014,12 @@ struct RestoredWindowSetting {
     reconciled_at_ms: i64,
 }
 
+impl RestoredWindowSetting {
+    fn contains(&self, at_ms: i64) -> bool {
+        (self.taken_at_ms.saturating_sub(SEND_WITHIN_MS)..=self.reconciled_at_ms).contains(&at_ms)
+    }
+}
+
 fn settings_in<T: serde::de::DeserializeOwned>(
     connection: &Connection,
     prefix: &str,
@@ -2130,7 +2176,6 @@ pub struct Held {
 }
 
 /// An active import available for reconciliation.
-#[derive(Clone)]
 struct RestoreImport {
     observation: i64,
     seconds: i64,
@@ -2428,8 +2473,8 @@ fn match_exact<'a>(
     Ok(matched)
 }
 
-/// A corrected name can identify an echo only when one play and one
-/// import occupy that exact second. Count the starts of each play once,
+/// A correction requires one remaining play and one remaining import
+/// in that second. Count the starts of each unmatched play once,
 /// including those within a rebooted server's clock tolerance.
 fn match_corrected<'a>(
     connection: &Connection,
@@ -2437,11 +2482,14 @@ fn match_corrected<'a>(
     imports: &[RestoreImport],
     by_second: &BTreeMap<i64, Vec<usize>>,
     matched: &mut ReconcileMatches<'a>,
-    exact_echoes: &BTreeSet<i64>,
-    late_listener: Option<i64>,
+    late_account: Option<(i64, i64)>,
 ) -> Result<(), Error> {
+    let exact: BTreeSet<_> = matched.values().map(|(_, send)| send.observation).collect();
     let mut claims: BTreeMap<i64, BTreeSet<usize>> = BTreeMap::new();
     for (index, sends) in candidates.iter().enumerate() {
+        if matched.contains_key(&index) {
+            continue;
+        }
         for send in sends {
             for near in send.seconds() {
                 claims.entry(near).or_default().insert(index);
@@ -2458,15 +2506,56 @@ fn match_corrected<'a>(
             if send.tolerance != 0 || claims.get(&second).map(BTreeSet::len) != Some(1) {
                 continue;
             }
-            let Some(&[import]) = by_second.get(&second).map(Vec::as_slice) else {
+            let Some(choices) = by_second.get(&second) else {
+                continue;
+            };
+            let mut choices = choices.clone();
+            if let Some((listener, endpoint)) = late_account {
+                // A late batch sees only the plays it brought in. A
+                // covered play no longer competes for a correction, but
+                // its exact spelling still cannot serve as a weak match.
+                let at = second.saturating_mul(1000);
+                let mut check = connection.prepare_cached(&format!(
+                    "{} AND pe.event_at_ms BETWEEN ?2 AND ?3",
+                    listener_plays()
+                ))?;
+                let mut covered = connection.prepare_cached(
+                    "SELECT 1 FROM play_event_observation p
+                     JOIN play_event_observation x ON x.play_event_id = p.play_event_id
+                     JOIN history_delivery d ON d.observation_id = x.observation_id
+                     WHERE p.observation_id = ?1 AND d.endpoint_id = ?2
+                       AND d.scrobble_observation_id IS NOT NULL",
+                )?;
+                let rows =
+                    check.query_map((listener, at, at.saturating_add(999)), UnplannedRow::read)?;
+                for row in rows {
+                    let Some(play) =
+                        row?.into_listen(connection, &mut None, ScrobbleClockScope::OrWall)?
+                    else {
+                        continue;
+                    };
+                    if play.observation == send.observation {
+                        continue;
+                    }
+                    if !exact.contains(&play.observation)
+                        && !covered.exists((play.observation, endpoint))?
+                    {
+                        choices.clear();
+                        break;
+                    }
+                    choices.retain(|&i| {
+                        imports.get(i).is_some_and(|import| {
+                            !same_track(&play.artist, &play.title, &import.artist, &import.title)
+                        })
+                    });
+                }
+            }
+            let &[import] = choices.as_slice() else {
                 continue;
             };
             let Some(found) = imports.get(import) else {
                 continue;
             };
-            if exact_echoes.contains(&found.observation) {
-                continue;
-            }
             if !corrected_track(
                 &snapshot.artist,
                 &snapshot.title,
@@ -2474,22 +2563,6 @@ fn match_corrected<'a>(
                 &found.title,
             ) {
                 continue;
-            }
-            // A late batch only knows the plays it brought in. Another
-            // counted play already in the library can make this ambiguous.
-            if let Some(listener) = late_listener {
-                let at = second.saturating_mul(1000);
-                let plays: i64 = connection
-                    .prepare_cached(
-                        "SELECT count(*) FROM play_event pe
-                         WHERE pe.listener_id = ?1 AND pe.is_ours = 1
-                           AND pe.event_at_ms BETWEEN ?2 AND ?3
-                           AND pe.counts = 1 AND pe.excluded = 0",
-                    )?
-                    .query_row((listener, at, at.saturating_add(999)), |row| row.get(0))?;
-                if plays != 1 {
-                    continue;
-                }
             }
             matched.insert(index, (import, send));
             break;
@@ -2519,10 +2592,6 @@ fn reconcile(
         Some((lo, hi)) => reconciliation_imports(connection, whole, endpoint, lo, hi, &echoes)?,
         None => Vec::new(),
     };
-    if imports.is_empty() {
-        match_exact(connection, echoes, Vec::new())?;
-        return Ok(());
-    }
     let mut by_second: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
     for (idx, import) in imports.iter().enumerate() {
         by_second.entry(import.seconds).or_default().push(idx);
@@ -2561,19 +2630,27 @@ fn reconcile(
         }
         edges.push(choices);
     }
-    let exact_echoes = echoes
+    // Test uniqueness only among imports no exact claimant can use.
+    let exact: BTreeSet<_> = echoes
         .iter()
         .flat_map(|echo| echo.choices.iter().copied())
+        .chain(edges.iter().flatten().map(|(id, ..)| *id))
         .collect();
     let mut matched = match_exact(connection, echoes, edges)?;
+    for indices in by_second.values_mut() {
+        indices.retain(|&i| {
+            imports
+                .get(i)
+                .is_some_and(|row| !exact.contains(&row.observation))
+        });
+    }
     match_corrected(
         connection,
         candidates,
         &imports,
         &by_second,
         &mut matched,
-        &exact_echoes,
-        late_listener,
+        late_listener.map(|listener| (listener, endpoint)),
     )?;
 
     let mut touched = Vec::new();
@@ -2771,40 +2848,22 @@ pub(crate) fn reconcile_late_listens(
         let mut seen_primary = BTreeSet::new();
         let mut candidates = Vec::new();
         let mut periods = None;
+        let mut statement = connection.prepare_cached(&format!(
+            "{} AND pe.id IN (SELECT play_event_id FROM play_event_observation
+                              WHERE observation_id = ?4)
+                AND pe.event_at_ms BETWEEN ?5 AND ?6",
+            unplanned_plays()
+        ))?;
         for &observation in observations {
-            let row = connection
-                .prepare_cached(&format!(
-                    "SELECT {ELIGIBLE_COLS}, primary_peo.observation_id, pe.time_precision_ms,
-                            {NAMES}, pe.track_duration_ms
-                     FROM play_event_observation mine
-                     JOIN play_event pe ON pe.id = mine.play_event_id
-                     JOIN play_event_observation primary_peo
-                       ON primary_peo.play_event_id = pe.id AND primary_peo.role = 'primary'
-                     JOIN history_observation o ON o.id = primary_peo.observation_id
-                     {ELIGIBLE_JOINS}
-                     JOIN recording r ON r.id = pe.recording_id
-                     LEFT JOIN track ta ON ta.id = pe.track_id
-                     {NAME_JOINS}
-                     WHERE mine.observation_id = ?1 AND pe.listener_id = ?2 AND pe.is_ours = 1
-                       AND pe.event_at_ms BETWEEN ?4 AND ?5
-                       AND NOT EXISTS (SELECT 1 FROM play_event_observation x
-                                       JOIN history_observation xo ON xo.id = x.observation_id
-                                       WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?3
-                                         AND x.joined_by IS NOT 'echo')
-                       AND NOT EXISTS (SELECT 1 FROM history_delivery other
-                                       JOIN play_event_observation y
-                                         ON y.observation_id = other.observation_id
-                                       WHERE y.play_event_id = pe.id AND other.endpoint_id = ?3
-                                         AND (y.role = 'primary' OR {COVERS_PLAY}))"
-                ))?
+            let row = statement
                 .query_row(
                     (
-                        observation,
                         listener,
                         endpoint,
+                        ALREADY_SCROBBLED,
+                        observation,
                         min_at_ms,
                         reconciled_at_ms,
-                        ALREADY_SCROBBLED,
                     ),
                     UnplannedRow::read,
                 )
