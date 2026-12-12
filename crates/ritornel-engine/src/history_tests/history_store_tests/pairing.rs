@@ -439,6 +439,46 @@ fn adjacent_import_blocks_retry_even_when_displayed_on_an_excluded_listen() {
 }
 
 #[test]
+fn confirming_a_recent_twin_does_not_shorten_the_retry_wait() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    for key in 1..=2 {
+        at.send(&at.listen(key, 0, start, 200_000), PlayRule::CURRENT);
+    }
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+    let first = h.take_due_deliveries(account, 0, 1).unwrap()[0].delivery;
+    h.settle_deliveries(vec![(
+        first,
+        crate::Settled::Later {
+            detail: "try later".to_owned(),
+            at_ms: start + HOUR,
+        },
+    )])
+    .unwrap();
+    for when in [start + 10 * MINUTE, start + HOUR] {
+        at.clock.set(when);
+        let due = h.take_due_deliveries(account, 0, 1).unwrap();
+        assert_eq!(due[0].delivery == first, when == start + HOUR);
+        assert_eq!(h.abandon_sending().unwrap(), 1);
+    }
+    at.clock.set(start + 71 * MINUTE);
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+    // The first read confirms one delivery. The same evidence must still
+    // block the other until both requests have had time to arrive.
+    for minute in [72, 73, 119] {
+        at.clock.set(start + minute * MINUTE);
+        assert_eq!(recheck_now(&at, account, Some(0)), 0, "minute {minute}");
+        assert_eq!(unknown_lost(&at), 1);
+        assert!(due_seconds(&at, account).is_empty());
+    }
+    at.clock.set(start + 2 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(due_seconds(&at, account), [start / 1000]);
+}
+
+#[test]
 fn restored_twin_cannot_prove_an_unanswered_send_was_missing() {
     let (at, account, start) = unanswered(&[0]);
     let h = at.library.history();
@@ -515,7 +555,7 @@ fn corrected_acceptance_releases_the_original_spelling_in_any_order() {
 
 #[test]
 fn corrected_echo_leaves_the_sent_title_for_a_pending_play() {
-    for restored in [false, true] {
+    for hold_after in [None, Some(0), Some(1)] {
         let at = library();
         let h = at.library.history();
         let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
@@ -535,14 +575,17 @@ fn corrected_echo_leaves_the_sent_title_for_a_pending_play() {
         at.send(&at.listen(2, 0, start, 200_000), PlayRule::CURRENT);
         at.send(&at.listen(3, 1, start, 300_000), PlayRule::CURRENT);
         assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
-        if restored {
+        if hold_after == Some(0) {
             hold(&at, start + HOUR);
         }
         scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
         assert_eq!(
             at.count("SELECT count(scrobble_observation_id) FROM history_delivery"),
-            i64::from(!restored)
+            i64::from(hold_after != Some(0))
         );
+        if hold_after == Some(1) {
+            hold(&at, start + HOUR);
+        }
         scrobble_keyed(
             &at,
             account,
@@ -551,7 +594,7 @@ fn corrected_echo_leaves_the_sent_title_for_a_pending_play() {
             "Moss Arcade",
             corrected,
         );
-        if restored {
+        if hold_after.is_some() {
             assert!(h.release_hold(account).unwrap());
         }
         let remaining = h.take_due_deliveries(account, 0, 50).unwrap();

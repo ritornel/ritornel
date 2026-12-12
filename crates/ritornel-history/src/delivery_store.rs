@@ -212,8 +212,11 @@ fn alternative_starts(
     ))?;
     let mut rows = continuations.query((current.observation, endpoint))?;
     let mut starts = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut add = |second, artist, title| {
-        if (second, &artist, &title) != (current.second, &current.artist, &current.title) {
+        if (second, &artist, &title) != (current.second, &current.artist, &current.title)
+            && seen.insert((second, artist.clone(), title.clone()))
+        {
             starts.push(Start {
                 observation: current.observation,
                 second,
@@ -543,6 +546,7 @@ fn assign_imports(
 
 /// After a restore the old server may have sent a pending play. Give it
 /// first choice of returning imports before confirming an unanswered send.
+/// An accepted send can still trade its earlier match for a corrected echo.
 fn claim_remaining_echoes(
     write: &crate::library_store::Write<'_>,
     endpoint: i64,
@@ -556,7 +560,7 @@ fn claim_remaining_echoes(
              JOIN history_observation o ON o.endpoint_id = d.endpoint_id
               AND o.played_at_ms = d.sent_at_s * 1000 AND o.kind = 'scrobble_import'
              WHERE d.endpoint_id = ?1 AND o.ingested_at_revision > ?2
-               AND d.send_revision IS NOT NULL AND d.scrobble_observation_id IS NULL",
+               AND d.send_revision IS NOT NULL",
         )?
         .query_map((endpoint, since), |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -891,11 +895,6 @@ fn check_pending(
     };
     let has_names = play.artist.is_some() && play.title.is_some();
     let at = match play.elig.check(connection, periods, has_names, scope)? {
-        // OrWall also admits reads from a disabled player. Only relax
-        // the clock check for a delivery still waiting to be sent.
-        Ok(_) if play.elig.clock_basis == "device_wall" && !play.elig.device_scrobbles => {
-            return Ok(PendingCheck::Withdraw("its player's scrobbling is off"));
-        }
         Ok(at) => at,
         Err(reason) => {
             return Ok(PendingCheck::Withdraw(match reason {
@@ -1016,7 +1015,7 @@ fn possible_import(
            AND o.played_at_ms BETWEEN ?2 AND ?3
            AND (owner.id IS NULL OR owner.state = 'withdrawn'
                 OR (o.played_at_ms = ?4 AND (owner.state = 'sending'
-                    OR (owner.state = 'unknown' AND owner.updated_at_ms > ?5)
+                    OR (owner.state IN ('unknown', 'accepted') AND owner.updated_at_ms > ?5)
                     OR (owner.state = 'accepted' AND owner.detail IS NOT ?6))))",
     )?;
     let start = sent.second.saturating_mul(1000);
@@ -1857,12 +1856,15 @@ impl crate::History<'_> {
                 for (delivery, rechecked) in found(connection)? {
                     match rechecked {
                         Rechecked::Accepted { artist, title } => {
+                            // Keep the time the request ended. The wait for a
+                            // possible twin must neither restart nor disappear
+                            // when an import confirms this delivery.
                             connection
                                 .prepare_cached(
                                     "UPDATE history_delivery
                                      SET state = 'accepted', accepted_artist = ?2,
                                          accepted_title = ?3, detail = ?4,
-                                         next_attempt_at_ms = NULL, updated_at_ms = ?5, rev = ?6
+                                         next_attempt_at_ms = NULL, rev = ?5
                                      WHERE id = ?1",
                                 )?
                                 .execute(rusqlite::params![
@@ -1870,7 +1872,6 @@ impl crate::History<'_> {
                                     artist,
                                     title,
                                     ECHO_IMPORTED,
-                                    write.now_ms(),
                                     write.rev(),
                                 ])?;
                             rederive_delivery(write, delivery)?;
