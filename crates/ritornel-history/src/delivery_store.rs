@@ -1315,23 +1315,6 @@ impl UnplannedRow {
     }
 }
 
-/// Read the same play, clock, player settings and names when checking
-/// eligibility and when counting competitors for a possible correction.
-fn listener_plays() -> String {
-    format!(
-        "SELECT {ELIGIBLE_COLS}, peo.observation_id, pe.time_precision_ms,
-                {NAMES}, pe.track_duration_ms
-         FROM play_event pe
-         JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
-         JOIN history_observation o ON o.id = peo.observation_id
-         {ELIGIBLE_JOINS}
-         JOIN recording r ON r.id = pe.recording_id
-         LEFT JOIN track ta ON ta.id = pe.track_id
-         {NAME_JOINS}
-         WHERE pe.listener_id = ?1 AND pe.is_ours = 1"
-    )
-}
-
 /// A withdrawal for a scrobble another player sent covers even a new
 /// primary, including when a legacy import could not be paired.
 fn unplanned_listens(
@@ -1342,9 +1325,17 @@ fn unplanned_listens(
     from_ms: i64,
     scope: ScrobbleClockScope,
 ) -> Result<Vec<UnplannedListen>, Error> {
-    let plays = listener_plays();
     let mut statement = connection.prepare(&format!(
-        "{plays}
+        "SELECT {ELIGIBLE_COLS}, peo.observation_id, pe.time_precision_ms,
+                {NAMES}, pe.track_duration_ms
+         FROM play_event pe
+         JOIN play_event_observation peo ON peo.play_event_id = pe.id AND peo.role = 'primary'
+         JOIN history_observation o ON o.id = peo.observation_id
+         {ELIGIBLE_JOINS}
+         JOIN recording r ON r.id = pe.recording_id
+         LEFT JOIN track ta ON ta.id = pe.track_id
+         {NAME_JOINS}
+         WHERE pe.listener_id = ?1 AND pe.is_ours = 1
            AND NOT EXISTS (SELECT 1 FROM play_event_observation x
                            JOIN history_observation xo ON xo.id = x.observation_id
                            WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2
@@ -2438,53 +2429,81 @@ fn match_exact<'a>(
     Ok(matched)
 }
 
-/// An exact copy of a play cannot prove the service renamed another
-/// track. This includes covered plays and players with scrobbling off.
-fn correction_import<'a>(
+type CorrectionChoices<'a> = BTreeMap<i64, Vec<(usize, &'a RestoreImport)>>;
+
+/// Leave every exact match available to the sender. Even a covered
+/// play can need a resumption's import if its first claim moves.
+fn reserve_exact_names(
     connection: &Connection,
-    endpoint: i64,
-    listener: i64,
-    second: i64,
-    choices: &[(usize, &'a RestoreImport)],
-) -> Result<Option<(usize, &'a RestoreImport)>, Error> {
-    if connection
-        .prepare_cached(
-            "SELECT 1 FROM history_delivery WHERE endpoint_id = ?1 AND sent_at_s = ?2
-             AND state IN ('sending', 'unknown') AND scrobble_observation_id IS NULL",
-        )?
-        .exists((endpoint, second))?
-    {
-        return Ok(None);
-    }
-    let (from, to) = exact_window_ms(second);
+    whole: &HistorySnapshotToken,
+    (endpoint, listener): (i64, i64),
+    choices: &mut CorrectionChoices<'_>,
+) -> Result<(), Error> {
+    let (Some(&first), Some(&last)) = (choices.keys().next(), choices.keys().next_back()) else {
+        return Ok(());
+    };
+    let from = exact_window_ms(first).0;
+    let to = exact_window_ms(last).1;
+    let mut reserve = |second: i64, artist: &str, title: &str| {
+        let (lo, hi) = exact_window_ms(second);
+        for (_, rows) in choices.range_mut(lo.div_euclid(1000)..=hi.div_euclid(1000)) {
+            rows.retain(|(_, row)| !same_track(artist, title, &row.artist, &row.title));
+        }
+    };
+    // The hub dates a trusted resumption by its age at receipt. Its
+    // device wall clock and the primary's start can both be far away.
+    // Drive the joins from the time and continuation indexes, even on
+    // a restored database without planner statistics.
     let mut played = connection.prepare_cached(&format!(
-        "{} AND pe.event_at_ms BETWEEN ?2 AND ?3
-            AND pe.counts = 1 AND pe.excluded = 0",
-        listener_plays()
+        "WITH starts(play, resumed) AS (
+           SELECT id, NULL FROM play_event WHERE event_at_ms BETWEEN ?2 AND ?3
+           UNION ALL
+           SELECT x.play_event_id, o.id FROM history_observation o
+           CROSS JOIN play_event_observation x ON x.observation_id = o.id
+           WHERE o.continues_observation_uuid IS NOT NULL AND o.received_at_ms >= ?2
+             AND x.joined_by = 'chain')
+         SELECT resumed, pe.event_at_ms, ac.display_text AS artist,
+                coalesce(ta.display_title, r.display_title) AS title
+         FROM starts CROSS JOIN play_event pe ON pe.id = starts.play
+         JOIN recording r ON r.id = pe.recording_id
+         LEFT JOIN track ta ON ta.id = pe.track_id
+         {NAME_JOINS}
+         WHERE (pe.listener_id = ?1 AND pe.is_ours = 1 AND pe.counts = 1 AND pe.excluded = 0)
+            OR EXISTS (SELECT 1 FROM play_event_observation part
+                       CROSS JOIN history_delivery d ON d.observation_id = part.observation_id
+                       WHERE part.play_event_id = pe.id AND d.endpoint_id = ?4
+                         AND d.state = 'withdrawn' AND d.scrobble_observation_id IS NOT NULL)"
     ))?;
-    let mut names = played
-        .query_map((listener, from, to), UnplannedRow::read)?
-        .filter_map(|row| row.map(|r| r.artist.zip(r.title)).transpose())
-        .collect::<Result<Vec<_>, _>>()?;
-    // A play can have moved or been renamed since its delivery was queued.
+    let mut rows = played.query((listener, from, to, endpoint))?;
+    while let Some(row) = rows.next()? {
+        let second = match row.get("resumed")? {
+            Some(id) => trusted_start(connection, whole, id)?,
+            None => Some(row.get::<_, i64>("event_at_ms")?.div_euclid(1000)),
+        };
+        if let (Some(at), Some(artist), Some(title)) = (
+            second,
+            row.get::<_, Option<String>>("artist")?,
+            row.get::<_, Option<String>>("title")?,
+        ) {
+            reserve(at, &artist, &title);
+        }
+    }
     let mut saved = connection.prepare_cached(
-        "SELECT artist, title FROM history_delivery
+        "SELECT sent_at_s, artist, title FROM history_delivery
          WHERE endpoint_id = ?1 AND sent_at_s BETWEEN ?2 AND ?3
          UNION ALL
-         SELECT accepted_artist, accepted_title FROM history_delivery
+         SELECT sent_at_s, accepted_artist, accepted_title FROM history_delivery
          WHERE endpoint_id = ?1 AND sent_at_s BETWEEN ?2 AND ?3 AND state = 'accepted'",
     )?;
-    let seconds = (endpoint, from.div_euclid(1000), to.div_euclid(1000));
-    for row in saved.query_map(seconds, |row| Ok((row.get("artist")?, row.get("title")?)))? {
-        names.push(row?);
+    let mut rows = saved.query((endpoint, from.div_euclid(1000), to.div_euclid(1000)))?;
+    while let Some(row) = rows.next()? {
+        reserve(
+            row.get("sent_at_s")?,
+            &row.get::<_, String>("artist")?,
+            &row.get::<_, String>("title")?,
+        );
     }
-    let mut available = choices.iter().copied().filter(|(_, import)| {
-        !names
-            .iter()
-            .any(|(artist, title)| same_track(artist, title, &import.artist, &import.title))
-    });
-    let first = available.next();
-    Ok(first.filter(|_| available.next().is_none()))
+    Ok(())
 }
 
 /// A correction requires one remaining play and one remaining import
@@ -2494,31 +2513,14 @@ fn match_corrected<'a>(
     connection: &Connection,
     whole: &HistorySnapshotToken,
     candidates: &'a [Vec<RestoreSend>],
-    mut by_second: BTreeMap<i64, Vec<(usize, &RestoreImport)>>,
+    mut by_second: CorrectionChoices<'_>,
     matched: &mut ReconcileMatches<'a>,
     account: (i64, i64),
 ) -> Result<(), Error> {
-    let (endpoint, listener) = account;
-    if by_second.is_empty() {
-        return Ok(());
-    }
     let mut claims: BTreeMap<i64, BTreeSet<usize>> = BTreeMap::new();
     for (index, sends) in candidates.iter().enumerate() {
         if matched.contains_key(&index) {
             continue;
-        }
-        // The sender can also withdraw on a trusted resumption that
-        // never had a delivery. Leave its exact matches for that check.
-        if let Some(primary) = sends.first() {
-            let start = Start::saved(primary.observation, &primary.snapshot);
-            for other in alternative_starts(connection, whole, endpoint, &start)? {
-                let (from, to) = exact_window_ms(other.second);
-                for (_, rows) in by_second.range_mut(from.div_euclid(1000)..=to.div_euclid(1000)) {
-                    rows.retain(|(_, row)| {
-                        !same_track(&other.artist, &other.title, &row.artist, &row.title)
-                    });
-                }
-            }
         }
         for send in sends {
             for near in send.seconds() {
@@ -2526,6 +2528,12 @@ fn match_corrected<'a>(
             }
         }
     }
+    by_second.retain(|second, _| claims.get(second).map(BTreeSet::len) == Some(1));
+    reserve_exact_names(connection, whole, account, &mut by_second)?;
+    let mut unanswered = connection.prepare_cached(
+        "SELECT 1 FROM history_delivery WHERE endpoint_id = ?1 AND sent_at_s = ?2
+         AND state IN ('sending', 'unknown') AND scrobble_observation_id IS NULL",
+    )?;
     for (index, sends) in candidates.iter().enumerate() {
         if matched.contains_key(&index) {
             continue;
@@ -2533,20 +2541,15 @@ fn match_corrected<'a>(
         for send in sends {
             let snapshot = &send.snapshot;
             let second = snapshot.timestamp_s;
-            if send.tolerance != 0 || claims.get(&second).map(BTreeSet::len) != Some(1) {
+            if send.tolerance != 0 {
                 continue;
             }
-            let Some(choices) = by_second.get(&second) else {
+            let Some(&[(import, found)]) = by_second.get(&second).map(Vec::as_slice) else {
                 continue;
             };
-            if choices.is_empty() {
+            if unanswered.exists((account.0, second))? {
                 continue;
             }
-            let Some((import, found)) =
-                correction_import(connection, endpoint, listener, second, choices)?
-            else {
-                continue;
-            };
             if !corrected_track(
                 &snapshot.artist,
                 &snapshot.title,
