@@ -71,40 +71,61 @@ fn rebooted_competitor_keeps_a_correction_ambiguous_after_release() {
 
 #[test]
 fn spare_copy_of_a_withdrawn_play_is_not_a_name_correction() {
+    for offset in [-1, 0, 1] {
+        check_exact_import(offset, true);
+    }
+}
+
+#[test]
+fn exact_import_one_second_away_prevents_a_duplicate_send() {
+    for offset in [-1, 1] {
+        check_exact_import(offset, false);
+    }
+}
+
+fn check_exact_import(offset: i64, spare: bool) {
     for (queued, late) in [(true, false), (false, false), (false, true)] {
         let at = library();
         let h = at.library.history();
         let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
         let start = T0 + 10 * MINUTE;
-        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
-        for key in [b"one", b"two"] {
-            scrobble_keyed(
-                &at,
-                account,
-                key,
-                start / 1000,
-                "Moss Arcade",
-                "Paper Kites",
-            );
+        let imported = start / 1000 + offset;
+        // Exercise both outer edges of the three whole seconds.
+        let played = if offset < 0 { start + 999 } else { start };
+        at.send(&at.listen(1, 0, played, 200_000), PlayRule::CURRENT);
+        if spare {
+            for key in [b"one", b"two"] {
+                scrobble_keyed(&at, account, key, imported, "Moss Arcade", "Paper Kites");
+            }
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+            assert_eq!(scrobble_claims(&at), 1);
         }
-        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
-        assert_eq!(scrobble_claims(&at), 1);
-        let second = at.listen(2, 1, start + 300, 300_000);
+        let second = at.listen(2, 1, imported * 1000 + 300, 300_000);
         if !late {
             at.send(&second, PlayRule::CURRENT);
         }
         if queued {
-            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+            assert_eq!(
+                h.plan_deliveries(account, 0).unwrap(),
+                if spare { 1 } else { 2 }
+            );
         }
         restore(&at, account);
+        if !spare {
+            scrobble_of(&at, account, imported, "Moss Arcade", "Paper Kites");
+        }
         assert!(h.release_hold(account).unwrap());
         if late {
             arrive_late(&at, &second);
         }
         h.plan_deliveries(account, 0).unwrap();
         let due = h.take_due_deliveries(account, 0, 50).unwrap();
-        assert_eq!(due.len(), 1, "late={late}, queued={queued}");
-        assert_eq!(due[0].title, "Lanternfish");
+        let titles: Vec<_> = due.iter().map(|send| send.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Lanternfish"],
+            "offset={offset}, late={late}, queued={queued}"
+        );
         assert_eq!(
             at.count("SELECT count(scrobble_observation_id) FROM history_delivery"),
             1
@@ -113,7 +134,33 @@ fn spare_copy_of_a_withdrawn_play_is_not_a_name_correction() {
 }
 
 #[test]
+fn exact_import_at_an_unqueued_resumption_beats_a_shared_artist() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let parts = three_listens(&at, T0 + 10 * MINUTE);
+    for part in &parts {
+        at.send(part, PlayRule::CURRENT);
+    }
+    let second = parts[2].started_at_ms / 1000 + 1;
+    at.send(&at.listen(6, 0, second * 1000, 200_000), PlayRule::CURRENT);
+    restore(&at, account);
+    scrobble_of(&at, account, second, "Moss Arcade", "Lanternfish");
+    assert!(h.release_hold(account).unwrap());
+    h.plan_deliveries(account, 0).unwrap();
+    let due = h.take_due_deliveries(account, 0, 50).unwrap();
+    let titles: Vec<_> = due.iter().map(|send| send.title.as_str()).collect();
+    assert_eq!(titles, ["Paper Kites"]);
+}
+
+#[test]
 fn spare_exact_echo_cannot_confirm_a_different_track_by_the_same_artist() {
+    for offset in [-1, 0, 1] {
+        check_accepted_name(offset);
+    }
+}
+
+fn check_accepted_name(offset: i64) {
     for (queued, late) in [(true, false), (false, false), (false, true)] {
         let at = library();
         let h = at.library.history();
@@ -131,7 +178,8 @@ fn spare_exact_echo_cannot_confirm_a_different_track_by_the_same_artist() {
             },
         )])
         .unwrap();
-        let other = at.listen(2, 1, start + 300, 300_000);
+        let imported = start / 1000 + offset;
+        let other = at.listen(2, 1, imported * 1000 + 300, 300_000);
         if !late {
             at.send(&other, PlayRule::CURRENT);
         }
@@ -139,9 +187,15 @@ fn spare_exact_echo_cannot_confirm_a_different_track_by_the_same_artist() {
             assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
         }
         restore(&at, account);
-        for key in [b"one", b"two"] {
-            scrobble_keyed(&at, account, key, start / 1000, "Moss Arcade", corrected);
-        }
+        scrobble_keyed(
+            &at,
+            account,
+            b"echo",
+            start / 1000,
+            "Moss Arcade",
+            corrected,
+        );
+        scrobble_keyed(&at, account, b"spare", imported, "Moss Arcade", corrected);
         assert!(h.release_hold(account).unwrap());
         if late {
             arrive_late(&at, &other);
