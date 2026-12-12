@@ -99,11 +99,11 @@ members = [".", "crates/ritornel-ui"]
 
 # GPUI's Linux backend, patched so that a touchpad's scroll on Wayland has
 # phases and coasts when the fingers lift: Ritornel's copy of the published
-# crate, at its tag patched/v0.3.13-2 (https://github.com/ritornel/gpui). It
+# crate, at its tag patched/v0.3.13-3 (https://github.com/ritornel/gpui). It
 # moves with the pins above, all to one version, and scripts/desktop.sh
 # check fails without it.
 [patch.crates-io]
-gpui-pre-linux = { git = "https://github.com/ritornel/gpui", rev = "be00463ecc2fa29cee8157d432db3a707add55a1" }
+gpui-pre-linux = { git = "https://github.com/ritornel/gpui", rev = "5281ef0a02ce2d1ebd3f8cad2e396f4da053d8b3" }
 
 [lints.rust]
 # AppKit, Win32 and Linux's process calls are reached through `unsafe` in

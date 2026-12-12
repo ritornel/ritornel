@@ -2177,7 +2177,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-linux"
 version = "0.3.13"
-source = "git+https://github.com/ritornel/gpui?rev=be00463ecc2fa29cee8157d432db3a707add55a1#be00463ecc2fa29cee8157d432db3a707add55a1"
+source = "git+https://github.com/ritornel/gpui?rev=5281ef0a02ce2d1ebd3f8cad2e396f4da053d8b3#5281ef0a02ce2d1ebd3f8cad2e396f4da053d8b3"
 dependencies = [
  "accesskit",
  "accesskit_unix",
