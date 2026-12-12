@@ -2434,9 +2434,8 @@ fn match_exact<'a>(
     Ok(matched)
 }
 
-/// A shared artist or title is weaker than the names already on a send.
-/// A disabled player cannot claim anything, but an exact copy of its track
-/// is not evidence that the service renamed a different one.
+/// An exact copy of a play cannot prove the service renamed another
+/// track. This includes covered plays and players with scrobbling off.
 fn correction_import(
     connection: &Connection,
     endpoint: i64,
@@ -2455,36 +2454,35 @@ fn correction_import(
         return Ok(None);
     }
     let at = second.saturating_mul(1000);
-    let mut disabled = connection.prepare_cached(&format!(
+    let mut played = connection.prepare_cached(&format!(
         "{} AND pe.event_at_ms BETWEEN ?2 AND ?3
-            AND pe.counts = 1 AND pe.excluded = 0 AND pe.clock_basis = 'device_wall'
-            AND coalesce(target.scrobble_plays AND target.read_plays, 0) = 0",
+            AND pe.counts = 1 AND pe.excluded = 0",
         listener_plays()
     ))?;
-    let other = disabled
+    let mut names = played
         .query_map((listener, at, at.saturating_add(999)), UnplannedRow::read)?
+        .filter_map(|row| row.map(|r| r.artist.zip(r.title)).transpose())
         .collect::<Result<Vec<_>, _>>()?;
+    // A play can have moved or been renamed since its delivery was queued.
+    let mut saved = connection.prepare_cached(
+        "SELECT artist, title FROM history_delivery WHERE endpoint_id = ?1 AND sent_at_s = ?2
+         UNION ALL
+         SELECT accepted_artist, accepted_title FROM history_delivery
+         WHERE endpoint_id = ?1 AND sent_at_s = ?2 AND state = 'accepted'",
+    )?;
+    for row in saved.query_map((endpoint, second), |row| {
+        Ok((row.get("artist")?, row.get("title")?))
+    })? {
+        names.push(row?);
+    }
     let mut only = None;
     for &index in choices {
         let Some(import) = imports.get(index) else {
             continue;
         };
-        if !crate::history_store::echo_candidates(
-            connection,
-            endpoint,
-            at,
-            &import.artist,
-            &import.title,
-        )?
-        .is_empty()
-            || other.iter().any(|row| {
-                row.artist
-                    .as_deref()
-                    .zip(row.title.as_deref())
-                    .is_some_and(|(artist, title)| {
-                        same_track(artist, title, &import.artist, &import.title)
-                    })
-            })
+        if names
+            .iter()
+            .any(|(artist, title)| same_track(artist, title, &import.artist, &import.title))
         {
             continue;
         }

@@ -70,6 +70,49 @@ fn rebooted_competitor_keeps_a_correction_ambiguous_after_release() {
 }
 
 #[test]
+fn spare_copy_of_a_withdrawn_play_is_not_a_name_correction() {
+    for (queued, late) in [(true, false), (false, false), (false, true)] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 10 * MINUTE;
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        for key in [b"one", b"two"] {
+            scrobble_keyed(
+                &at,
+                account,
+                key,
+                start / 1000,
+                "Moss Arcade",
+                "Paper Kites",
+            );
+        }
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+        assert_eq!(scrobble_claims(&at), 1);
+        let second = at.listen(2, 1, start + 300, 300_000);
+        if !late {
+            at.send(&second, PlayRule::CURRENT);
+        }
+        if queued {
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        }
+        restore(&at, account);
+        assert!(h.release_hold(account).unwrap());
+        if late {
+            arrive_late(&at, &second);
+        }
+        h.plan_deliveries(account, 0).unwrap();
+        let due = h.take_due_deliveries(account, 0, 50).unwrap();
+        assert_eq!(due.len(), 1, "late={late}, queued={queued}");
+        assert_eq!(due[0].title, "Lanternfish");
+        assert_eq!(
+            at.count("SELECT count(scrobble_observation_id) FROM history_delivery"),
+            1
+        );
+    }
+}
+
+#[test]
 fn spare_exact_echo_cannot_confirm_a_different_track_by_the_same_artist() {
     for (queued, late) in [(true, false), (false, false), (false, true)] {
         let at = library();
