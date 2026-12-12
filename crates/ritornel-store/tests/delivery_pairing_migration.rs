@@ -234,7 +234,7 @@ fn delivery_pairing_migration_backfills_conservatively_and_enforces_constraints(
     )?;
     let expected: [(i64, Option<&str>, Option<i64>); 22] = [
         (1, None, None),
-        (2, Some("retry_later"), None),
+        (2, None, None),
         (3, None, None),
         (4, Some("send_again"), None),
         (5, Some("service_accepted"), None),
@@ -252,8 +252,8 @@ fn delivery_pairing_migration_backfills_conservatively_and_enforces_constraints(
         (17, Some("restored_unmarked"), None),
         (18, Some("resend_blocked"), None),
         (19, Some("unanswered"), None),
-        (20, Some("service_refused"), None),
-        (21, Some("service_ignored"), None),
+        (20, None, None),
+        (21, None, None),
         (22, Some("already_scrobbled"), None), // obs 109 is excluded
     ];
     for (row, (id, code, scrobble)) in migrated_cols.iter().zip(expected) {
@@ -332,12 +332,19 @@ fn delivery_pairing_migration_backfills_conservatively_and_enforces_constraints(
     );
 
     // CHECK constraints reject mismatched (state, reason_code), non-positive
-    // send_revision, and pairing on ineligible/pending states.
+    // send_revision, and pairing on ineligible/pending or NULL-reason withdrawn rows.
     for bad_sql in [
         "UPDATE history_delivery SET reason_code = 'bogus' WHERE id = 1",
         "UPDATE history_delivery SET reason_code = 'already_scrobbled' WHERE id = 1",
         "UPDATE history_delivery SET scrobble_observation_id = 103 WHERE id = 1",
         "UPDATE history_delivery SET scrobble_observation_id = 103 WHERE id = 14",
+        "UPDATE history_delivery SET reason_code = NULL, scrobble_observation_id = 103 \
+         WHERE id = 14",
+        "INSERT INTO history_delivery (
+           observation_id, endpoint_id, state, sent_at_s, artist, title,
+           reason_code, scrobble_observation_id, created_at_ms, updated_at_ms, rev
+         ) VALUES (2, 2, 'withdrawn', 60, 'Moss Arcade', 'Paper Kites',
+                   NULL, 103, 1000, 1000, 2)",
         "UPDATE history_delivery SET send_revision = 0 WHERE id = 3",
     ] {
         let err = conn.execute(bad_sql, []).unwrap_err();

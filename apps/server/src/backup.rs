@@ -1623,7 +1623,7 @@ mod tests {
         library
             .execute_batch(
                 "DROP TRIGGER schema_migration_no_update;
-                 UPDATE schema_migration SET checksum = zeroblob(32)",
+                 UPDATE schema_migration SET checksum = zeroblob(32) WHERE version = 1",
             )
             .unwrap();
         let server = rusqlite::Connection::open(dir.server_db()).unwrap();
@@ -1657,13 +1657,191 @@ mod tests {
         assert!(marker.exists());
 
         library
-            .execute("UPDATE schema_migration SET checksum = ?1", [checksum])
+            .execute(
+                "UPDATE schema_migration SET checksum = ?1 WHERE version = 1",
+                [checksum],
+            )
             .unwrap();
         library.execute_batch(&trigger).unwrap();
         drop(library);
         start().await.unwrap().stop().await.unwrap();
         assert_eq!(receipts(), 0);
         assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn v1_library_with_lastfm_account_backs_up_migrates_and_restores() {
+        let scratch = Scratch::new();
+        let dir = data(&scratch);
+        let server =
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap();
+        let (identity, _) = server.ensure_identity("desk").unwrap();
+
+        // Build a valid schema-v1 `library.db` (0001_initial only) containing
+        // a Last.fm service_account and an `unknown` delivery marked with
+        // legacy SEND_AGAIN detail.
+        let library_id = Id::from_bytes([0x5a; 16]);
+        {
+            let mut conn = rusqlite::Connection::open(dir.library_db()).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
+                .unwrap();
+            ritornel_store::migrate::run(
+                &mut conn,
+                &[ritornel_store::migrate::LIBRARY[0]],
+                &ritornel_store::SystemClock,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO server (id, public_uuid, name, created_at_ms, rev)
+                 VALUES (1, ?1, 'desk', ?2, 1)",
+                (identity.server_id.as_bytes().as_slice(), AT),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO library_meta
+                   (id, library_uuid, hub_server_id, hub_epoch, rev,
+                    derived_schema_version, normalizer_version, created_at_ms)
+                 VALUES (1, ?1, 1, 1, 1, ?2, ?3, ?4)",
+                (
+                    library_id.as_bytes().as_slice(),
+                    ritornel_engine::DERIVED_SCHEMA_VERSION,
+                    ritornel_engine::NORMALIZER_VERSION,
+                    AT,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO library_revision (rev, method, committed_at_ms)
+                 VALUES (1, 'library.create', ?1)",
+                [AT],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO listener (id, public_uuid, name, rev)
+                 VALUES (1, ?1, 'listener', 1)",
+                [&[0x11u8; 16][..]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO source
+                   (id, public_uuid, kind, name, server_id, created_at_ms, rev, role)
+                 VALUES
+                   (1, ?1, 'lastfm', 'someone', NULL, ?3, 1, 'items'),
+                   (2, ?2, 'master', 'root', 1, ?3, 1, 'root')",
+                (&[0x12u8; 16][..], &[0x19u8; 16][..], AT),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO source_item
+                   (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
+                 VALUES (1, ?1, 2, 'file', 'track.flac', ?2, 1)",
+                (&[0x1au8; 16][..], AT),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO history_endpoint
+                   (id, public_uuid, kind, server_id, name, player_uuid, rev)
+                 VALUES
+                   (1, ?1, 'player', 1, 'desk', ?2, 1),
+                   (2, ?3, 'service', NULL, 'someone', NULL, 1)",
+                (&[0x13u8; 16][..], &[0x14u8; 16][..], &[0x15u8; 16][..]),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO service_account
+                   (public_uuid, service, account_name, listener_id, endpoint_id,
+                    source_id, created_at_ms, rev)
+                 VALUES (?1, 'lastfm', 'someone', 1, 2, 1, ?2, 1)",
+                (&[0x16u8; 16][..], AT),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO history_observation
+                   (id, public_uuid, endpoint_id, external_key, kind, source_item_id,
+                    listener_id, captured_at_ms, received_at_ms, zone_basis, played_at_ms,
+                    ingested_at_revision, record_version, record, rev)
+                 VALUES (1, ?1, 1, ?2, 'capture', 1, 1, ?3, ?3, 'none', ?3, 1, 1, '{}', 1)",
+                (&[0x17u8; 16][..], &[0x18u8; 16][..], AT),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO history_delivery
+                   (observation_id, endpoint_id, state, sent_at_s, artist, title,
+                    detail, attempts, next_attempt_at_ms, created_at_ms, updated_at_ms, rev)
+                 VALUES (1, 2, 'unknown', ?1, 'Moss Arcade', 'Paper Kites',
+                         'an import found that the service does not have it',
+                         1, ?2, ?2, ?2, 1)",
+                (AT / 1000, AT),
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        server.claim_library(library_id).unwrap();
+        drop(server);
+
+        let clock = Arc::new(crate::testing::SetClock::at(AT));
+        let start = |root: PathBuf| {
+            let clock = clock.clone();
+            async move {
+                crate::Server::start(
+                    crate::HeldDir::take(root)?,
+                    crate::Listen::on_port(0),
+                    clock,
+                    Arc::new(OsEntropy),
+                )
+                .await
+            }
+        };
+
+        // Starting on the v1 hub must take the pre-migration backup (calling
+        // `hold_sending` -> `unmark_restored` on the still-v1 copy) and then
+        // migrate the live database to v2 cleanly.
+        start(dir.root().to_owned())
+            .await
+            .unwrap()
+            .stop()
+            .await
+            .unwrap();
+
+        let live = rusqlite::Connection::open(dir.library_db()).unwrap();
+        let (schema_v, reason_code): (i64, Option<String>) = live
+            .query_row(
+                "SELECT (SELECT max(version) FROM schema_migration) AS v, \
+                        reason_code FROM history_delivery",
+                [],
+                |row| Ok((row.get("v")?, row.get("reason_code")?)),
+            )
+            .unwrap();
+        assert_eq!(schema_v, ritornel_engine::LIBRARY_SCHEMA_VERSION);
+        assert_eq!(reason_code.as_deref(), Some("send_again"));
+        drop(live);
+
+        // Restoring the pre-migration v1 backup copy (where `hold_sending`
+        // cleared the legacy SEND_AGAIN mark) must also start and migrate to v2
+        // with `reason_code = 'restored_unmarked'`.
+        let snapshots = finished(&dir.backups());
+        assert_eq!(snapshots.len(), 1, "expected one pre-migration backup");
+        let snapshot = &snapshots[0];
+        let restored = scratch.path().join("restored");
+        std::fs::create_dir(&restored).unwrap();
+        std::fs::copy(snapshot.join("server.db"), restored.join("server.db")).unwrap();
+        std::fs::copy(snapshot.join("library.db"), restored.join("library.db")).unwrap();
+
+        start(restored.clone()).await.unwrap().stop().await.unwrap();
+
+        let restored_db = rusqlite::Connection::open(restored.join("library.db")).unwrap();
+        let (restored_v, restored_reason): (i64, Option<String>) = restored_db
+            .query_row(
+                "SELECT (SELECT max(version) FROM schema_migration) AS v, \
+                        reason_code FROM history_delivery",
+                [],
+                |row| Ok((row.get("v")?, row.get("reason_code")?)),
+            )
+            .unwrap();
+        assert_eq!(restored_v, ritornel_engine::LIBRARY_SCHEMA_VERSION);
+        assert_eq!(restored_reason.as_deref(), Some("restored_unmarked"));
     }
 
     #[test]

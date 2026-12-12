@@ -4,8 +4,7 @@
 //! the player could not save at all is known only to the running server.
 //! See "Record health" in docs/internals/server.md.
 
-use ritornel_store::sql_row::SelectSpec;
-use ritornel_store::{ServerStore, sql_row};
+use ritornel_store::ServerStore;
 use rusqlite::OptionalExtension;
 
 use crate::Error;
@@ -229,15 +228,6 @@ pub struct LostScrobbles {
     pub refused: Option<Failing>,
 }
 
-sql_row! {
-    struct LostSummaryRow {
-        count: i64 = "count(*)",
-        since_ms: Option<i64> = "min(updated_at_ms)",
-        detail: Option<String> = "(SELECT detail FROM lost \
-                                   ORDER BY updated_at_ms DESC, id DESC LIMIT 1)",
-    }
-}
-
 impl crate::History<'_> {
     /// The scrobbles that ended unknown, withdrawn or refused after the
     /// library revision `after`, and whose echo has not come back. Those
@@ -298,7 +288,8 @@ impl crate::History<'_> {
                        )
                      )
                      -- Its echo, imported from the account it was sent to,
-                     -- joined its play and is not paired to another play.
+                     -- joined its play and is neither paired to another play
+                     -- nor contested by an unpaired legacy withdrawal.
                      AND NOT EXISTS (
                        SELECT 1 FROM play_event_observation mine
                        JOIN play_event_observation theirs
@@ -315,13 +306,28 @@ impl crate::History<'_> {
                                  AND owner.observation_id = paired.observation_id
                              )
                          )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM history_delivery legacy
+                           WHERE legacy.endpoint_id = d.endpoint_id
+                             AND legacy.state = 'withdrawn'
+                             AND legacy.reason_code = ?3
+                             AND legacy.scrobble_observation_id IS NULL
+                             AND echo.played_at_ms BETWEEN (legacy.sent_at_s - 1) * 1000
+                                                       AND (legacy.sent_at_s + 1) * 1000 + 999
+                             AND NOT EXISTS (
+                               SELECT 1 FROM play_event_observation owner
+                               WHERE owner.play_event_id = mine.play_event_id
+                                 AND owner.observation_id = legacy.observation_id
+                             )
+                         )
                      ))
-                 SELECT count(*), min(updated_at_ms),
-                        (SELECT detail FROM lost ORDER BY updated_at_ms DESC, id DESC LIMIT 1)
+                 SELECT count(*) AS n, min(updated_at_ms) AS since_ms,
+                        (SELECT detail FROM lost
+                         ORDER BY updated_at_ms DESC, id DESC LIMIT 1) AS detail
                  FROM lost",
             )?;
             let mut of = |state: &str| -> Result<Option<Failing>, Error> {
-                let row = statement.query_row(
+                let (n, since, detail): (i64, Option<i64>, Option<String>) = statement.query_row(
                     (
                         state,
                         after,
@@ -332,12 +338,12 @@ impl crate::History<'_> {
                         reason::SERVICE_ACCEPTED,
                         reason::SUPERSEDED,
                     ),
-                    LostSummaryRow::decode,
+                    |row| Ok((row.get("n")?, row.get("since_ms")?, row.get("detail")?)),
                 )?;
-                Ok(row.since_ms.map(|since_ms| Failing {
+                Ok(since.map(|since_ms| Failing {
                     since_ms,
-                    count: count(row.count),
-                    detail: row.detail,
+                    count: count(n),
+                    detail,
                 }))
             };
             Ok(LostScrobbles {

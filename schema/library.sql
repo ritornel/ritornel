@@ -5,7 +5,7 @@
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
 --   0001_initial  fbd75e7965aacd83bbb9224b65644ca24f4d3261ed4307d65e5825e42726ea2d
---   0002_delivery_pairing  33c1b7047f200ae1f3909f917f3830c174d7dbc898a6c1be5923b37f470b5429
+--   0002_delivery_pairing  dd34f14df3ff4be8438278c02494218bc2026cbbda7aae04fa6daf56ffac5d96
 
 CREATE TABLE schema_migration (
   version        INTEGER PRIMARY KEY,
@@ -1718,12 +1718,9 @@ CREATE TABLE "history_delivery" (
   scrobble_observation_id INTEGER REFERENCES history_observation(id),            -- paired scrobble_import on endpoint_id that accounts for this delivery
   send_revision           INTEGER CHECK (send_revision IS NULL OR send_revision > 0),   -- library revision when last dispatched to 'sending'
   reason_code             TEXT CHECK (reason_code IS NULL OR reason_code IN (
-    'retry_later',
     'service_accepted',
     'echo_imported',
     'restored',
-    'service_ignored',
-    'service_refused',
     'unanswered',
     'abandoned',
     'send_again',
@@ -1739,15 +1736,12 @@ CREATE TABLE "history_delivery" (
   CHECK (
     scrobble_observation_id IS NULL
     OR state = 'accepted'
-    OR (state = 'withdrawn' AND reason_code = 'already_scrobbled')
+    OR (state = 'withdrawn' AND reason_code IS 'already_scrobbled')
   ),
   CHECK (
     reason_code IS NULL
-    OR (state = 'pending' AND reason_code = 'retry_later')
     OR (state = 'sending' AND reason_code = 'send_again')
     OR (state = 'accepted' AND reason_code IN ('service_accepted', 'echo_imported', 'restored'))
-    OR (state = 'ignored' AND reason_code = 'service_ignored')
-    OR (state = 'refused' AND reason_code = 'service_refused')
     OR (state = 'unknown' AND reason_code IN ('unanswered', 'abandoned', 'send_again', 'resend_blocked', 'restored_unmarked'))
     OR (state = 'withdrawn' AND reason_code IN ('already_scrobbled', 'superseded', 'ineligible'))
   )

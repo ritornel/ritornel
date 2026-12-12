@@ -121,7 +121,7 @@ pub enum Settled {
 /// the names the service took, its code, its detail and when it is next due.
 type Columns<'a> = (
     &'a str,
-    &'a str,
+    Option<&'a str>,
     Option<(&'a str, &'a str)>,
     Option<i64>,
     Option<&'a str>,
@@ -130,12 +130,9 @@ type Columns<'a> = (
 
 /// Schema-checked `history_delivery.reason_code` values.
 pub(crate) mod reason {
-    pub(crate) const RETRY_LATER: &str = "retry_later";
     pub(crate) const SERVICE_ACCEPTED: &str = "service_accepted";
     pub(crate) const ECHO_IMPORTED: &str = "echo_imported";
     pub(crate) const RESTORED: &str = "restored";
-    pub(crate) const SERVICE_IGNORED: &str = "service_ignored";
-    pub(crate) const SERVICE_REFUSED: &str = "service_refused";
     pub(crate) const UNANSWERED: &str = "unanswered";
     pub(crate) const ABANDONED: &str = "abandoned";
     pub(crate) const SEND_AGAIN: &str = "send_again";
@@ -145,6 +142,12 @@ pub(crate) mod reason {
     pub(crate) const SUPERSEDED: &str = "superseded";
     pub(crate) const INELIGIBLE: &str = "ineligible";
 }
+
+/// SQL predicate matching a sibling `history_delivery` row (`other`) that
+/// already covers the same play on the same endpoint (active/settled send or
+/// external-player withdrawal).
+const SIBLING_COVERS_PLAY: &str =
+    "(other.state NOT IN ('pending', 'withdrawn') OR other.reason_code = 'already_scrobbled')";
 
 sql_row! {
     struct ScrobbleRow {
@@ -314,12 +317,13 @@ enum PendingCheck {
     /// never send.
     Withdraw(&'static str, &'static str),
     /// The account already has its play from another player, paired to
-    /// `scrobble_observation_id`. Never-attempted deliveries also refresh their
-    /// snapshot (`refresh_names`); attempted deliveries keep their audit
-    /// columns untouched.
+    /// `scrobble_observation_id`, under the checked `(timestamp_s, artist, title)`
+    /// (current play metadata when `attempts == 0`, stored snapshot otherwise).
     Scrobbled {
         scrobble_observation_id: i64,
-        refresh_names: Option<(i64, String, String)>,
+        timestamp_s: i64,
+        artist: String,
+        title: String,
     },
     /// Eligible to send at `timestamp_s` with the queued snapshot as stored.
     Send { timestamp_s: i64 },
@@ -468,9 +472,7 @@ fn check_pending(
                             JOIN play_event_observation y ON y.observation_id = other.observation_id
                             WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
                               AND other.id <> d.id
-                              AND (other.state NOT IN ('pending', 'withdrawn')
-                                   OR other.reason_code = 'already_scrobbled'
-                                   OR other.scrobble_observation_id IS NOT NULL))
+                              AND {SIBLING_COVERS_PLAY})
              FROM history_delivery d
              JOIN play_event_observation peo
                ON peo.observation_id = d.observation_id AND peo.role = 'primary'
@@ -650,10 +652,11 @@ fn check_pending(
         &check.artist,
         &check.title,
     )? {
-        let refresh_names = current.map(|c| (c.timestamp_s, c.artist, c.title));
         return Ok(PendingCheck::Scrobbled {
             scrobble_observation_id,
-            refresh_names,
+            timestamp_s: check.timestamp_s,
+            artist: check.artist.clone(),
+            title: check.title.clone(),
         });
     }
     if let Some(current) = current
@@ -905,16 +908,24 @@ fn echo_of(
             continue;
         }
         let record: ScrobbleRecord = serde_json::from_str(&row.record)?;
-        if same_track(&info.artist, &info.title, &record.artist, &record.title) {
+        if same_track(&info.artist, &info.title, &record.artist, &record.title)
+            && !contested_by_legacy_withdrawal(
+                connection,
+                endpoint,
+                second,
+                &record.artist,
+                &record.title,
+            )?
+        {
             matching.push((row.id, record.artist, record.title));
         }
     }
     if matching.is_empty() {
         return Ok(None);
     }
-    // Do not steal an echo that belongs to an already-accepted delivery on
-    // another play at this exact second whose own play still has no echo.
-    let uncorroborated_accepted = AcceptedDeliveryRow::query_all(
+    // Fail safe if any other unpaired accepted delivery of the same track
+    // exists in this exact second without its own echo.
+    let contested_by_accepted = AcceptedDeliveryRow::query_all(
         connection,
         "FROM history_delivery d
          WHERE d.endpoint_id = ?1 AND d.sent_at_s = ?2
@@ -936,7 +947,7 @@ fn echo_of(
         (endpoint, second, delivery, play_event_id, at_ms),
     )?
     .into_iter()
-    .filter(|other| {
+    .any(|other| {
         same_track(&info.artist, &info.title, &other.artist, &other.title)
             || same_track(
                 &info.artist,
@@ -944,12 +955,40 @@ fn echo_of(
                 &other.accepted_artist,
                 &other.accepted_title,
             )
-    })
-    .count();
-    if matching.len() <= uncorroborated_accepted {
+    });
+    if contested_by_accepted {
         return Ok(None);
     }
     Ok(matching.into_iter().next())
+}
+
+/// Whether an unpaired legacy `already_scrobbled` withdrawal (left with
+/// `scrobble_observation_id IS NULL` by migration) for the same track sits
+/// within 1 second of `seconds`. Such an import stays ambiguous rather than
+/// confirming or accepting another delivery.
+fn contested_by_legacy_withdrawal(
+    connection: &Connection,
+    endpoint: i64,
+    seconds: i64,
+    artist: &str,
+    title: &str,
+) -> Result<bool, Error> {
+    let rows = DeliverySnapshotRow::query_all(
+        connection,
+        "FROM history_delivery
+         WHERE endpoint_id = ?1 AND state = 'withdrawn'
+           AND reason_code = ?2 AND scrobble_observation_id IS NULL
+           AND sent_at_s BETWEEN ?3 AND ?4",
+        (
+            endpoint,
+            reason::ALREADY_SCROBBLED,
+            seconds - 1,
+            seconds + 1,
+        ),
+    )?;
+    Ok(rows
+        .iter()
+        .any(|row| same_track(artist, title, &row.artist, &row.title)))
 }
 
 /// The names a play is sent under, of a track appearance `ta` and its
@@ -1101,13 +1140,11 @@ fn unplanned_listens(
            AND NOT EXISTS (SELECT 1 FROM play_event_observation x
                            JOIN history_observation xo ON xo.id = x.observation_id
                            WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2)
-           AND NOT EXISTS (SELECT 1 FROM history_delivery d
-                           JOIN play_event_observation y ON y.observation_id = d.observation_id
-                           WHERE y.play_event_id = pe.id AND d.endpoint_id = ?2
-                             AND (d.observation_id = peo.observation_id
-                                  OR d.state NOT IN ('pending', 'withdrawn')
-                                  OR d.reason_code = 'already_scrobbled'
-                                  OR d.scrobble_observation_id IS NOT NULL))
+           AND NOT EXISTS (SELECT 1 FROM history_delivery other
+                           JOIN play_event_observation y ON y.observation_id = other.observation_id
+                           WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
+                             AND (other.observation_id = peo.observation_id
+                                  OR {SIBLING_COVERS_PLAY}))
          ORDER BY pe.event_at_ms, peo.observation_id"
     ))?;
     let rows = statement.query_map((listener, endpoint, from_ms), UnplannedRow::read)?;
@@ -1394,21 +1431,16 @@ impl crate::History<'_> {
                         }
                         PendingCheck::Scrobbled {
                             scrobble_observation_id,
-                            refresh_names,
+                            timestamp_s,
+                            artist,
+                            title,
                         } => {
-                            let (ts, artist, title) = match refresh_names {
-                                Some((ts, artist, title)) => (Some(ts), Some(artist), Some(title)),
-                                None => (None, None, None),
-                            };
                             connection
                                 .prepare_cached(
                                     "UPDATE history_delivery
                                      SET state = 'withdrawn', reason_code = ?2, detail = ?3,
                                          scrobble_observation_id = ?4, updated_at_ms = ?5,
-                                         rev = ?6,
-                                         sent_at_s = coalesce(?7, sent_at_s),
-                                         artist = coalesce(?8, artist),
-                                         title = coalesce(?9, title)
+                                         rev = ?6, sent_at_s = ?7, artist = ?8, title = ?9
                                      WHERE id = ?1",
                                 )?
                                 .execute(rusqlite::params![
@@ -1418,7 +1450,7 @@ impl crate::History<'_> {
                                     scrobble_observation_id,
                                     write.now_ms(),
                                     write.rev(),
-                                    ts,
+                                    timestamp_s,
                                     artist,
                                     title,
                                 ])?;
@@ -1513,39 +1545,24 @@ impl crate::History<'_> {
                         match outcome {
                             Settled::Accepted { artist, title } => (
                                 "accepted",
-                                reason::SERVICE_ACCEPTED,
+                                Some(reason::SERVICE_ACCEPTED),
                                 Some((artist, title)),
                                 None,
                                 None,
                                 None,
                             ),
-                            Settled::Ignored { code, message } => (
-                                "ignored",
-                                reason::SERVICE_IGNORED,
-                                None,
-                                Some(*code),
-                                Some(message),
-                                None,
-                            ),
-                            Settled::Later { detail, at_ms } => (
-                                "pending",
-                                reason::RETRY_LATER,
-                                None,
-                                None,
-                                Some(detail),
-                                Some(*at_ms),
-                            ),
-                            Settled::Refused(detail) => (
-                                "refused",
-                                reason::SERVICE_REFUSED,
-                                None,
-                                None,
-                                Some(detail),
-                                None,
-                            ),
+                            Settled::Ignored { code, message } => {
+                                ("ignored", None, None, Some(*code), Some(message), None)
+                            }
+                            Settled::Later { detail, at_ms } => {
+                                ("pending", None, None, None, Some(detail), Some(*at_ms))
+                            }
+                            Settled::Refused(detail) => {
+                                ("refused", None, None, None, Some(detail), None)
+                            }
                             Settled::Unknown(detail) => (
                                 "unknown",
-                                reason::UNANSWERED,
+                                Some(reason::UNANSWERED),
                                 None,
                                 None,
                                 Some(detail),
@@ -1958,21 +1975,31 @@ fn unmatched_imports_in(
          ORDER BY o.id",
         (endpoint, min_ms, max_ms),
     )?;
-    rows.into_iter()
-        .map(|row| {
-            let record: ScrobbleRecord = serde_json::from_str(&row.record)?;
-            Ok(UnmatchedImport {
-                observation: row.id,
-                seconds: row.played_at_ms.div_euclid(1000),
-                artist: record.artist,
-                title: record.title,
-            })
-        })
-        .collect()
+    let mut found = Vec::with_capacity(rows.len());
+    for row in rows {
+        let record: ScrobbleRecord = serde_json::from_str(&row.record)?;
+        let seconds = row.played_at_ms.div_euclid(1000);
+        if contested_by_legacy_withdrawal(
+            connection,
+            endpoint,
+            seconds,
+            &record.artist,
+            &record.title,
+        )? {
+            continue;
+        }
+        found.push(UnmatchedImport {
+            observation: row.id,
+            seconds,
+            artist: record.artist,
+            title: record.title,
+        });
+    }
+    Ok(found)
 }
 
 /// The current track snapshot of a delivery's play, when that delivery's
-/// listen still leads a counted, non-excluded, bound, dated play.
+/// listen belongs to a counted, non-excluded, bound, dated play.
 fn current_play_snapshot(
     connection: &Connection,
     _: &HistorySnapshotToken,
@@ -1983,7 +2010,7 @@ fn current_play_snapshot(
             "SELECT pe.event_at_ms, {NAMES}, pe.track_duration_ms
              FROM history_delivery d
              JOIN play_event_observation peo
-               ON peo.observation_id = d.observation_id AND peo.role = 'primary'
+               ON peo.observation_id = d.observation_id
              JOIN play_event pe ON pe.id = peo.play_event_id
              JOIN recording r ON r.id = pe.recording_id
              LEFT JOIN track ta ON ta.id = pe.track_id
@@ -2347,20 +2374,38 @@ fn unmark_restored(
     now_ms: i64,
     rev: i64,
 ) -> Result<(), Error> {
-    connection.execute(
-        "UPDATE history_delivery
-         SET reason_code = ?5,
-             detail = 'the library was restored before it was sent again',
-             next_attempt_at_ms = NULL, updated_at_ms = ?2, rev = ?3
-         WHERE state = 'unknown' AND reason_code = ?4 AND (?1 IS NULL OR endpoint_id = ?1)",
-        (
-            endpoint,
-            now_ms,
-            rev,
-            reason::SEND_AGAIN,
-            reason::RESTORED_UNMARKED,
-        ),
+    // Pre-migration backups copy a v1 `library.db` before `0002` runs, so
+    // `history_delivery.reason_code` may not exist yet on the backup copy.
+    let has_reason_code: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('history_delivery') \
+         WHERE name = 'reason_code') AS has_col",
+        [],
+        |row| row.get("has_col"),
     )?;
+    if has_reason_code {
+        connection.execute(
+            "UPDATE history_delivery
+             SET reason_code = ?5,
+                 detail = 'the library was restored before it was sent again',
+                 next_attempt_at_ms = NULL, updated_at_ms = ?2, rev = ?3
+             WHERE state = 'unknown' AND reason_code = ?4 AND (?1 IS NULL OR endpoint_id = ?1)",
+            (
+                endpoint,
+                now_ms,
+                rev,
+                reason::SEND_AGAIN,
+                reason::RESTORED_UNMARKED,
+            ),
+        )?;
+    } else {
+        connection.execute(
+            "UPDATE history_delivery
+             SET detail = 'the library was restored before it was sent again',
+                 next_attempt_at_ms = NULL, updated_at_ms = ?2, rev = ?3
+             WHERE state = 'unknown' AND detail = ?4 AND (?1 IS NULL OR endpoint_id = ?1)",
+            (endpoint, now_ms, rev, SEND_AGAIN),
+        )?;
+    }
     Ok(())
 }
 
@@ -2685,16 +2730,19 @@ impl crate::History<'_> {
                 let (endpoint, listener) = endpoint_of(connection, account)?;
                 unmark_restored(connection, Some(endpoint), write.now_ms(), write.rev())?;
 
-                // 1. Gather all pending deliveries (on primary listens) and
-                //    unplanned counted listens before mutating any row so
-                //    equal-second and edited-metadata plays match globally.
+                // 1. Gather all pending deliveries (on any observation of a
+                //    counted, non-excluded play, including continuations whose
+                //    primary shifted before hold release) and unplanned counted
+                //    listens before mutating any row.
                 let waiting: Vec<(i64, i64, i64, String, String)> = connection
-                    .prepare(
+                    .prepare(&format!(
                         "SELECT d.id, d.attempts, d.sent_at_s, d.artist, d.title
                          FROM history_delivery d
                          JOIN play_event_observation peo
-                           ON peo.observation_id = d.observation_id AND peo.role = 'primary'
+                           ON peo.observation_id = d.observation_id
+                         JOIN play_event pe ON pe.id = peo.play_event_id
                          WHERE d.endpoint_id = ?1 AND d.state = 'pending'
+                           AND pe.counts = 1 AND pe.excluded = 0
                            AND NOT EXISTS (
                              SELECT 1 FROM play_event_observation x
                              JOIN history_observation xo ON xo.id = x.observation_id
@@ -2707,12 +2755,10 @@ impl crate::History<'_> {
                                ON y.observation_id = other.observation_id
                              WHERE y.play_event_id = peo.play_event_id
                                AND other.endpoint_id = ?1 AND other.id <> d.id
-                               AND (other.state NOT IN ('pending', 'withdrawn')
-                                    OR other.reason_code = 'already_scrobbled'
-                                    OR other.scrobble_observation_id IS NOT NULL)
+                               AND {SIBLING_COVERS_PLAY}
                            )
-                         ORDER BY d.sent_at_s, d.id",
-                    )?
+                         ORDER BY d.sent_at_s, d.id"
+                    ))?
                     .query_map([endpoint], |row| {
                         Ok((
                             row.get(0)?,

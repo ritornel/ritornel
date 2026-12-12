@@ -27,12 +27,9 @@ CREATE TABLE history_delivery_new (
   scrobble_observation_id INTEGER REFERENCES history_observation(id),            -- paired scrobble_import on endpoint_id that accounts for this delivery
   send_revision           INTEGER CHECK (send_revision IS NULL OR send_revision > 0),   -- library revision when last dispatched to 'sending'
   reason_code             TEXT CHECK (reason_code IS NULL OR reason_code IN (
-    'retry_later',
     'service_accepted',
     'echo_imported',
     'restored',
-    'service_ignored',
-    'service_refused',
     'unanswered',
     'abandoned',
     'send_again',
@@ -48,15 +45,12 @@ CREATE TABLE history_delivery_new (
   CHECK (
     scrobble_observation_id IS NULL
     OR state = 'accepted'
-    OR (state = 'withdrawn' AND reason_code = 'already_scrobbled')
+    OR (state = 'withdrawn' AND reason_code IS 'already_scrobbled')
   ),
   CHECK (
     reason_code IS NULL
-    OR (state = 'pending' AND reason_code = 'retry_later')
     OR (state = 'sending' AND reason_code = 'send_again')
     OR (state = 'accepted' AND reason_code IN ('service_accepted', 'echo_imported', 'restored'))
-    OR (state = 'ignored' AND reason_code = 'service_ignored')
-    OR (state = 'refused' AND reason_code = 'service_refused')
     OR (state = 'unknown' AND reason_code IN ('unanswered', 'abandoned', 'send_again', 'resend_blocked', 'restored_unmarked'))
     OR (state = 'withdrawn' AND reason_code IN ('already_scrobbled', 'superseded', 'ineligible'))
   )
@@ -77,9 +71,6 @@ SELECT
   NULL,
   NULL,
   CASE state
-    WHEN 'pending' THEN
-      CASE WHEN detail IS NOT NULL OR next_attempt_at_ms IS NOT NULL
-           THEN 'retry_later' END
     WHEN 'sending' THEN
       CASE WHEN detail = 'an import found that the service does not have it'
            THEN 'send_again' END
@@ -89,8 +80,6 @@ SELECT
         WHEN detail = 'the service had it already when the library was restored' THEN 'restored'
         WHEN detail IS NULL THEN 'service_accepted'
       END
-    WHEN 'ignored' THEN 'service_ignored'
-    WHEN 'refused' THEN 'service_refused'
     WHEN 'unknown' THEN
       CASE
         WHEN detail = 'an import found that the service does not have it' THEN 'send_again'
@@ -151,36 +140,47 @@ BEGIN
   SELECT RAISE(ABORT, 'history_delivery.scrobble_observation_id must reference a scrobble_import of the same endpoint');
 END;
 
--- Conservatively backfill scrobble_observation_id only when the mapping between
--- a legacy paired delivery and a same-endpoint scrobble_import is provably
--- 1-to-1 unambiguous. Any competing import or delivery leaves the link NULL.
+-- Conservatively backfill scrobble_observation_id only when the mapping
+-- between a legacy paired delivery and a same-endpoint scrobble_import is
+-- provably 1-to-1 unambiguous. Because history_observation is append-only
+-- and v1 validated track identity before writing the delivery, the import
+-- that justified the row is always a candidate; any competing track in the
+-- window raises the candidate count above 1 and leaves the link NULL.
+-- Both pe.excluded and unprojected history_adjustment exclusions are checked
+-- because migration runs before derived play projection catches up.
 WITH candidates(delivery_id, obs_id, is_withdrawal) AS (
   SELECT d.id, o.id, 0
   FROM history_delivery d
-  JOIN history_observation o
-    ON o.kind = 'scrobble_import'
-   AND o.endpoint_id = d.endpoint_id
-   AND o.played_at_ms = d.sent_at_s * 1000
+  CROSS JOIN history_observation o
   WHERE d.state = 'accepted'
     AND d.reason_code IN ('echo_imported', 'restored')
+    AND o.kind = 'scrobble_import'
+    AND o.endpoint_id = d.endpoint_id
+    AND o.played_at_ms = d.sent_at_s * 1000
   UNION ALL
   SELECT d.id, o.id, 1
   FROM history_delivery d
-  JOIN history_observation o
-    ON o.kind = 'scrobble_import'
-   AND o.endpoint_id = d.endpoint_id
-   AND o.played_at_ms BETWEEN (d.sent_at_s - 1) * 1000 AND (d.sent_at_s + 1) * 1000 + 999
+  CROSS JOIN history_observation o
   WHERE d.state = 'withdrawn'
     AND d.reason_code = 'already_scrobbled'
+    AND o.kind = 'scrobble_import'
+    AND o.endpoint_id = d.endpoint_id
+    AND o.played_at_ms BETWEEN (d.sent_at_s - 1) * 1000 AND (d.sent_at_s + 1) * 1000 + 999
+),
+delivery_counts(delivery_id, n) AS (
+  SELECT delivery_id, count(*) FROM candidates GROUP BY delivery_id
+),
+obs_counts(obs_id, n) AS (
+  SELECT obs_id, count(*) FROM candidates GROUP BY obs_id
 ),
 unambiguous(delivery_id, obs_id) AS (
   SELECT c.delivery_id, c.obs_id
   FROM candidates c
+  JOIN delivery_counts dc ON dc.delivery_id = c.delivery_id AND dc.n = 1
+  JOIN obs_counts oc ON oc.obs_id = c.obs_id AND oc.n = 1
   JOIN history_delivery d ON d.id = c.delivery_id
   JOIN history_observation o ON o.id = c.obs_id
-  WHERE (SELECT count(*) FROM candidates c1 WHERE c1.delivery_id = c.delivery_id) = 1
-    AND (SELECT count(*) FROM candidates c2 WHERE c2.obs_id = c.obs_id) = 1
-    AND NOT EXISTS (
+  WHERE NOT EXISTS (
       SELECT 1 FROM history_delivery other
       WHERE other.id <> d.id
         AND other.endpoint_id = d.endpoint_id
