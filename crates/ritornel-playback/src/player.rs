@@ -1164,6 +1164,7 @@ impl Player {
                 self.changed();
             }
             Event::RemoteResumed if on_device && matches!(self.phase, Phase::Paused(_)) => {
+                self.failures_in_a_row = 0;
                 let unsaid = self.phase.resume_paused();
                 self.taken_at = None;
                 self.went_on = true;
@@ -1377,9 +1378,9 @@ impl Player {
 
     /// Opens the current entry at the current position and plays it. An
     /// entry none of whose copies opens is marked failed and the next is
-    /// tried, and the player stops after three such entries in a row. An
-    /// output that cannot be opened leaves the entry as it is, and the
-    /// player paused on it where it was.
+    /// tried. Three consecutive entries that fail before their first
+    /// frame stop playback. An output that cannot be opened leaves the
+    /// entry as it is, and the player paused on it where it was.
     fn start(&mut self, server: &ServerStore, library: &dyn Catalog) -> Result<(), Error> {
         self.start_entry(server, library, true)
     }
@@ -1548,7 +1549,7 @@ impl Player {
                     return save_player_place(server, self.setup.player_id, self.waits_at());
                 }
                 Opened::Failed(failure) => {
-                    if self.recorder.held().is_some() {
+                    if held {
                         let now = (self.setup.clock.now_ms(), self.setup.timekeeper.mono_ms());
                         self.recorder.close_held(EndReason::Error, now);
                         self.save(server);
@@ -1557,7 +1558,7 @@ impl Player {
                         entry: entry.entry_id,
                         reason: failure.to_string(),
                     });
-                    self.failed_unheard(server, failure.reason)?;
+                    self.mark_failed(server, failure.reason, held)?;
                     let next = self.current.and_then(|index| self.queue.after(index));
                     // With repeat all the last goes round to the first, as at
                     // the end of a track, but never to itself.
@@ -2347,7 +2348,7 @@ impl Player {
                 let marked = if heard {
                     Ok(())
                 } else {
-                    self.failed_unheard(server, "unreadable")
+                    self.mark_failed(server, "unreadable", heard)
                 };
                 marked.and_then(|()| self.advance(false, server, library))
             }
@@ -2579,23 +2580,23 @@ impl Player {
         Ok(())
     }
 
-    /// An open failure and a decoder that failed before the first frame
-    /// count toward the same stop, even across a repeat-all wrap.
-    fn failed_unheard(&mut self, server: &ServerStore, reason: &str) -> Result<(), Error> {
-        self.mark_failed(server, reason)?;
-        self.failures_in_a_row += 1;
-        Ok(())
-    }
-
-    /// Marks the current entry with why it could not be played, here and
-    /// in the store, and says the queue changed.
-    fn mark_failed(&mut self, server: &ServerStore, reason: &str) -> Result<(), Error> {
+    /// Marks the failure in the queue and the store. Only entries that
+    /// failed before their first frame count towards the stop limit.
+    fn mark_failed(
+        &mut self,
+        server: &ServerStore,
+        reason: &str,
+        heard: bool,
+    ) -> Result<(), Error> {
         let player_id = self.setup.player_id;
         let Some(entry) = self.entry_mut() else {
             return Ok(());
         };
         mark_failed(server, player_id, entry.row, reason.to_owned())?;
         entry.failed_reason = Some(reason.to_owned());
+        if !heard {
+            self.failures_in_a_row += 1;
+        }
         self.queue_changed();
         Ok(())
     }
@@ -2666,17 +2667,19 @@ impl Player {
         if failure.reason == "unreadable" {
             self.blame_copy(library);
         }
-        let heard = self.leave(server, EndReason::Error);
+        // A seek can drain the track's end event before the renderer
+        // refuses the seek. Then the listen is already closed.
+        let ended_after_audio = self
+            .phase
+            .active()
+            .is_some_and(|a| matches!(a.ran_out, Some((_, true))));
+        let closed = self.leave(server, EndReason::Error);
         if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
             self.events.push(PlayerEvent::Failed {
                 entry,
                 reason: failure.to_string(),
             });
-            if heard {
-                self.mark_failed(server, failure.reason)?;
-            } else {
-                self.failed_unheard(server, failure.reason)?;
-            }
+            self.mark_failed(server, failure.reason, closed || ended_after_audio)?;
         }
         self.advance(false, server, library)
     }
