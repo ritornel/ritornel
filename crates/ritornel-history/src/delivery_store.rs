@@ -142,6 +142,10 @@ test_helper! {
     const ALREADY_SCROBBLED: &str = "the account already has this play from another player";
 }
 
+/// This queue entry no longer leads its play, or another listen already
+/// covers the play. It neither claims an import nor counts as a lost send.
+pub(crate) const SUPERSEDED: &str = "another listen of this play handles its scrobble";
+
 test_helper! {
     /// What an `unknown` delivery waiting to be sent again says. It stays
     /// `unknown`, so that its echo still joins its play should one come back
@@ -153,172 +157,110 @@ test_helper! {
 /// echo was the answer.
 const ECHO_IMPORTED: &str = "an import brought it back from the service";
 
-/// An import may join a local play as soon as a send is recorded, even if
-/// it predates that send. Its revision tells us which withdrawals could
-/// already have claimed it.
-struct Scrobble {
-    observation: i64,
-    record: ScrobbleRecord,
-    rev: i64,
-    ours: bool,
-}
-
-impl Scrobble {
-    fn second(&self) -> i64 {
-        self.record.played_at_ms.div_euclid(1000)
-    }
-}
-
-struct Withdrawal {
-    second: i64,
-    rev: i64,
-}
-
-/// A distinct active scrobble for this play, if there is one. Before
-/// sending, look for another player's scrobble within one second. To confirm
-/// an unanswered send, require an exact echo. In both cases each withdrawal
-/// for another player's scrobble makes a claim first.
-fn matching_scrobble(
+/// Whether the account already has an active scrobble of this track within a
+/// second of `seconds` that is not an echo of ours: one another player
+/// sent. Matched by normalised artist and title, as an echo is. An import
+/// that is excluded (such as a `shifted_read` duplicate) or that is already
+/// part of a play some listen here made, as its echo or beside it, says
+/// nothing of another play. This is not cross-source grouping by a window of
+/// time; it only keeps a play from being scrobbled twice.
+///
+/// One such scrobble stands for one play: plays already withdrawn as
+/// [`ALREADY_SCROBBLED`] claim the scrobbles first, one each, and this play
+/// is already scrobbled only if one is left for it. The matching takes in
+/// every scrobble and withdrawn play linked to this one by a chain of
+/// seconds a second apart, so no claim is missed at its edge.
+fn already_scrobbled(
     connection: &Connection,
     whole: &HistorySnapshotToken,
     endpoint: i64,
-    second: i64,
+    seconds: i64,
     artist: &str,
     title: &str,
-    echo: Option<i64>,
-) -> Result<Option<Scrobble>, Error> {
-    // Include the whole chain of seconds a second apart so no claim at
-    // either edge of the window is missed.
-    let (mut lo, mut hi) = (second, second);
-    let (mut imports, withdrawals) = loop {
-        let mut imports = active_scrobbles(
-            connection,
-            whole,
-            endpoint,
-            (lo - 1, hi + 1),
-            artist,
-            title,
-            echo.is_some(),
-        )?;
-        imports.retain(|import| !import.ours || import.second() == second);
-        if imports.is_empty() {
-            return Ok(None);
-        }
+) -> Result<bool, Error> {
+    if foreign_scrobbles(
+        connection,
+        whole,
+        endpoint,
+        seconds - 1,
+        seconds + 1,
+        artist,
+        title,
+    )?
+    .is_empty()
+    {
+        return Ok(false);
+    }
+    // The scrobbles and the plays withdrawn for them that this play's
+    // claim can reach: each within a second of another, as far as they go.
+    let (mut lo, mut hi) = (seconds, seconds);
+    let (scrobbled, mut plays) = loop {
+        let scrobbled =
+            foreign_scrobbles(connection, whole, endpoint, lo - 1, hi + 1, artist, title)?;
         let plays = withdrawn_plays(connection, endpoint, lo - 1, hi + 1, artist, title)?;
-        let bounds = imports
+        let (wide_lo, wide_hi) = scrobbled
             .iter()
-            .map(Scrobble::second)
-            .chain(plays.iter().map(|play| play.second))
-            .fold((lo, hi), |(lo, hi), at| (lo.min(at), hi.max(at)));
-        if bounds == (lo, hi) {
-            break (imports, plays);
+            .chain(&plays)
+            .fold((lo, hi), |(lo, hi), at| (lo.min(*at), hi.max(*at)));
+        if (wide_lo, wide_hi) == (lo, hi) {
+            break (scrobbled, plays);
         }
-        (lo, hi) = bounds;
+        (lo, hi) = (wide_lo, wide_hi);
     };
-    // When checking an echo, a later import a second away cannot free
-    // an earlier withdrawal's evidence. Only imports already present at
-    // withdrawal can explain that claim.
-    let mut edges: Vec<Vec<(usize, ())>> = withdrawals
+    plays.push(seconds);
+    let edges: Vec<Vec<usize>> = plays
         .iter()
         .map(|play| {
-            imports
+            scrobbled
                 .iter()
                 .enumerate()
-                .filter(|(_, import)| {
-                    import.second().abs_diff(play.second) <= 1
-                        && (echo.is_none() || import.rev <= play.rev)
-                })
-                .map(|(index, _)| (index, ()))
+                .filter(|(_, at)| at.abs_diff(*play) <= 1)
+                .map(|(index, _)| index)
                 .collect()
         })
         .collect();
-    let candidate = if let Some(echo) = echo {
-        // Accepted and in-flight sends get their copies first. Among
-        // unanswered sends, prefer those paired with newer imports.
-        let exact: Vec<_> = imports
-            .iter()
-            .enumerate()
-            .filter(|(_, import)| import.record.played_at_ms == second * 1000)
-            .map(|(index, _)| (index, ()))
-            .collect();
-        let mut candidate = None;
-        for (index, import) in imports.iter().enumerate().filter(|(_, import)| import.ours) {
-            if import.observation == echo {
-                candidate = Some(edges.len());
-            }
-            let mut choices = exact.clone();
-            choices.sort_by_key(|&(i, ())| i != index);
-            edges.push(choices);
-        }
-        let Some(candidate) = candidate else {
-            return Ok(None);
-        };
-        candidate
-    } else {
-        let candidate = edges.len();
-        edges.push(
-            imports
-                .iter()
-                .enumerate()
-                .filter(|(_, import)| import.second().abs_diff(second) <= 1)
-                .map(|(index, _)| (index, ()))
-                .collect(),
-        );
-        candidate
-    };
-    Ok(match_imports(&edges)
-        .get(&candidate)
-        .map(|&(index, ())| imports.swap_remove(index)))
+    Ok(last_is_matched(&edges))
 }
 
-/// Active imports of the track, optionally including paired echoes.
-/// A committed send takes priority over an unanswered one at its second.
-fn active_scrobbles(
+/// The seconds, from `lo` to `hi`, of the account's active scrobbles of
+/// this track that no listen here made, as [`already_scrobbled`] counts
+/// them.
+fn foreign_scrobbles(
     connection: &Connection,
     _: &HistorySnapshotToken,
     endpoint: i64,
-    (lo, hi): (i64, i64),
+    lo: i64,
+    hi: i64,
     artist: &str,
     title: &str,
-    include_echoes: bool,
-) -> Result<Vec<Scrobble>, Error> {
+) -> Result<Vec<i64>, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT o.record, o.id, o.ingested_at_revision, pe.is_ours,
-                pe.is_ours AND EXISTS (
-                    SELECT 1 FROM play_event_observation y
-                    JOIN history_delivery d ON d.observation_id = y.observation_id
-                    WHERE y.play_event_id = pe.id AND d.endpoint_id = o.endpoint_id
-                      AND d.sent_at_s * 1000 = o.played_at_ms
-                      AND d.state IN ('accepted', 'sending')
-                ) AS committed
-         FROM history_observation o
-         JOIN play_event_observation x ON x.observation_id = o.id
-         JOIN play_event pe ON pe.id = x.play_event_id
+        "SELECT o.played_at_ms, o.record FROM history_observation o
          WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1
-           AND o.played_at_ms BETWEEN ?2 AND ?3 AND pe.excluded = 0
-           AND (pe.is_ours = 0 OR (?4 AND x.joined_by = 'echo'))
-         ORDER BY committed DESC, o.id DESC",
+           AND o.played_at_ms BETWEEN ?2 AND ?3
+           AND NOT EXISTS (
+             SELECT 1 FROM play_event_observation x
+             JOIN play_event pe ON pe.id = x.play_event_id
+             WHERE x.observation_id = o.id
+               AND (pe.excluded = 1 OR pe.is_ours = 1)
+           )
+         ORDER BY o.played_at_ms, o.id",
     )?;
-    let params = (endpoint, lo * 1000, hi * 1000 + 999, include_echoes);
-    let rows = statement.query_map(params, |row| {
-        Ok(Scrobble {
-            observation: row.get("id")?,
-            record: record_of(row, 0)?,
-            rev: row.get("ingested_at_revision")?,
-            ours: row.get("is_ours")?,
-        })
+    let rows = statement.query_map((endpoint, lo * 1000, hi * 1000 + 999), |row| {
+        Ok((row.get::<_, i64>(0)?, record_of::<ScrobbleRecord>(row, 1)?))
     })?;
     let mut found = Vec::new();
     for row in rows {
-        let import = row?;
-        if same_track(artist, title, &import.record.artist, &import.record.title) {
-            found.push(import);
+        let (at_ms, theirs) = row?;
+        if same_track(artist, title, &theirs.artist, &theirs.title) {
+            found.push(at_ms.div_euclid(1000));
         }
     }
     Ok(found)
 }
 
-/// Plays of this track withdrawn as [`ALREADY_SCROBBLED`] to the account.
+/// The seconds, from `lo` to `hi`, of plays of this track withdrawn as
+/// [`ALREADY_SCROBBLED`] to the account.
 fn withdrawn_plays(
     connection: &Connection,
     endpoint: i64,
@@ -326,31 +268,61 @@ fn withdrawn_plays(
     hi: i64,
     artist: &str,
     title: &str,
-) -> Result<Vec<Withdrawal>, Error> {
+) -> Result<Vec<i64>, Error> {
     let mut statement = connection.prepare_cached(
-        "SELECT sent_at_s, artist, title, rev FROM history_delivery
+        "SELECT sent_at_s, artist, title FROM history_delivery
          WHERE endpoint_id = ?1 AND state = 'withdrawn' AND detail = ?2
            AND sent_at_s BETWEEN ?3 AND ?4
          ORDER BY sent_at_s, id",
     )?;
     let rows = statement.query_map((endpoint, ALREADY_SCROBBLED, lo, hi), |row| {
         Ok((
-            Withdrawal {
-                second: row.get("sent_at_s")?,
-                rev: row.get("rev")?,
-            },
-            row.get::<_, String>("artist")?,
-            row.get::<_, String>("title")?,
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
         ))
     })?;
     let mut found = Vec::new();
     for row in rows {
-        let (play, their_artist, their_title) = row?;
+        let (at, their_artist, their_title) = row?;
         if same_track(artist, title, &their_artist, &their_title) {
-            found.push(play);
+            found.push(at);
         }
     }
     Ok(found)
+}
+
+/// Whether, matching each left vertex in turn to a right one of its own
+/// along `edges`, as many as can be, the last is matched. Those before it
+/// keep theirs: an augmenting path never unmatches a vertex.
+fn last_is_matched(edges: &[Vec<usize>]) -> bool {
+    fn augment(
+        left: usize,
+        edges: &[Vec<usize>],
+        seen: &mut BTreeSet<usize>,
+        owner: &mut HashMap<usize, usize>,
+    ) -> bool {
+        for &right in edges.get(left).into_iter().flatten() {
+            if !seen.insert(right) {
+                continue;
+            }
+            let free = match owner.get(&right).copied() {
+                None => true,
+                Some(other) => augment(other, edges, seen, owner),
+            };
+            if free {
+                owner.insert(right, left);
+                return true;
+            }
+        }
+        false
+    }
+    let mut owner = HashMap::new();
+    let mut matched = false;
+    for left in 0..edges.len() {
+        matched = augment(left, edges, &mut BTreeSet::new(), &mut owner);
+    }
+    matched
 }
 
 /// A play's scrobble metadata snapshot, used when refreshing a never-attempted
@@ -374,7 +346,7 @@ enum PendingCheck {
     /// The account has its play from another player, at this second and
     /// under these names, which a never-tried delivery takes from its play
     /// as it is now: withdraw it under them, so that the scrobble it claims
-    /// is known by them ([`matching_scrobble`]), and never send.
+    /// is known by them ([`already_scrobbled`]), and never send.
     Scrobbled {
         timestamp_s: i64,
         artist: String,
@@ -515,8 +487,7 @@ fn check_pending(
         track_number: Option<i64>,
         duration_ms: Option<i64>,
         account_has_it: bool,
-        covered_elsewhere: bool,
-        primary: bool,
+        superseded: bool,
     }
     let play: Option<PlayNow> = connection
         .prepare_cached(&format!(
@@ -524,13 +495,14 @@ fn check_pending(
                     EXISTS (SELECT 1 FROM play_event_observation x
                             JOIN history_observation xo ON xo.id = x.observation_id
                             WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2),
-                    EXISTS (SELECT 1 FROM history_delivery other
-                            JOIN play_event_observation y ON y.observation_id = other.observation_id
-                            WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
-                              AND other.id <> d.id
-                              AND (other.state NOT IN ('pending', 'withdrawn')
-                                   OR (other.state = 'withdrawn' AND other.detail = ?3))),
-                    peo.role = 'primary' AS is_primary
+                    peo.role <> 'primary' OR EXISTS (
+                        SELECT 1 FROM history_delivery other
+                        JOIN play_event_observation y ON y.observation_id = other.observation_id
+                        WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
+                          AND other.id <> d.id
+                          AND (other.state NOT IN ('pending', 'withdrawn')
+                               OR (other.state = 'withdrawn' AND other.detail = ?3))
+                    ) AS superseded
              FROM history_delivery d
              JOIN play_event_observation peo ON peo.observation_id = d.observation_id
              JOIN play_event pe ON pe.id = peo.play_event_id
@@ -551,11 +523,19 @@ fn check_pending(
                 track_number: row.get(18)?,
                 duration_ms: row.get(19)?,
                 account_has_it: row.get(20)?,
-                covered_elsewhere: row.get(21)?,
-                primary: row.get("is_primary")?,
+                superseded: row.get("superseded")?,
             })
         })
         .optional()?;
+    // Check the current play before the queued snapshot can claim an import.
+    let Some(play) = play else {
+        return Ok(PendingCheck::Withdraw(
+            "its play is no longer derived from this listen",
+        ));
+    };
+    if play.superseded {
+        return Ok(PendingCheck::Withdraw(SUPERSEDED));
+    }
     struct Queued {
         attempts: i64,
         snapshot: Snapshot,
@@ -580,51 +560,33 @@ fn check_pending(
                 },
             })
         })?;
-    // A former primary can still be queued. Once any listen in the
-    // chain covers the play, none of the others can claim another import.
-    if play.as_ref().is_some_and(|play| play.covered_elsewhere) {
-        return Ok(PendingCheck::Withdraw(
-            "another listen of this play already accounts for its scrobble",
-        ));
-    }
-    let play = play.filter(|play| play.primary);
-    let (check_seconds, check_artist, check_title) = play
-        .as_ref()
-        .filter(|_| queued.attempts == 0)
-        .and_then(|play| {
-            Some((
-                play.elig.at?.div_euclid(1000),
-                play.artist.as_deref()?,
-                play.title.as_deref()?,
-            ))
-        })
-        .unwrap_or((
+    let (check_seconds, check_artist, check_title) = match (
+        queued.attempts,
+        play.elig.at,
+        play.artist.as_deref(),
+        play.title.as_deref(),
+    ) {
+        (0, Some(at), Some(artist), Some(title)) => (at.div_euclid(1000), artist, title),
+        _ => (
             queued.snapshot.timestamp_s,
             queued.snapshot.artist.as_str(),
             queued.snapshot.title.as_str(),
-        ));
-    if matching_scrobble(
+        ),
+    };
+    if already_scrobbled(
         connection,
         whole,
         endpoint,
         check_seconds,
         check_artist,
         check_title,
-        None,
-    )?
-    .is_some()
-    {
+    )? {
         return Ok(PendingCheck::Scrobbled {
             timestamp_s: check_seconds,
             artist: check_artist.to_owned(),
             title: check_title.to_owned(),
         });
     }
-    let Some(play) = play else {
-        return Ok(PendingCheck::Withdraw(
-            "its play is no longer derived from this listen",
-        ));
-    };
     let mut periods = None;
     let has_names = play.artist.is_some() && play.title.is_some();
     let at = match play.elig.check(
@@ -751,35 +713,19 @@ fn not_sent_again(
         .query_row((endpoint, seconds * 1000, seconds * 1000 + 999), |row| {
             row.get(0)
         })?;
-    let ambiguous = "the account has a scrobble that may be this play";
-    if unclaimed {
-        return Ok(Some(ambiguous));
-    }
-    // An earlier withdrawal's scrobble can now be paired to another
-    // unanswered send. It still makes a retry ambiguous.
-    for import in active_scrobbles(
-        connection,
-        whole,
-        endpoint,
-        (seconds - 1, seconds + 1),
-        &artist,
-        &title,
-        true,
-    )? {
-        if !import.ours
-            || matching_scrobble(
-                connection,
-                whole,
-                endpoint,
-                import.second(),
-                &artist,
-                &title,
-                Some(import.observation),
-            )?
-            .is_none()
-        {
-            return Ok(Some(ambiguous));
-        }
+    let near = || {
+        foreign_scrobbles(
+            connection,
+            whole,
+            endpoint,
+            seconds - 1,
+            seconds + 1,
+            &artist,
+            &title,
+        )
+    };
+    if unclaimed || !near()?.is_empty() {
+        return Ok(Some("the account has a scrobble that may be this play"));
     }
     Ok(None)
 }
@@ -888,11 +834,13 @@ fn recheck(
     Ok(found)
 }
 
-/// The distinct import that confirms a delivery's paired echo, if any.
-/// The two can differ if the paired import covered an earlier withdrawal.
-pub(crate) fn echo_of(
+/// The import in a delivery's play that is its echo, of its second on its
+/// account and not in `claimed`, and the names it has: none when another
+/// delivery of that play, sent at that second, may have the echo for its
+/// own.
+fn echo_of(
     connection: &Connection,
-    whole: &HistorySnapshotToken,
+    _: &HistorySnapshotToken,
     delivery: i64,
     endpoint: i64,
     second: i64,
@@ -919,25 +867,10 @@ pub(crate) fn echo_of(
             Ok((row.get(0)?, record_of(row, 1)?))
         })?
         .collect::<Result<_, _>>()?;
-    for (import, record) in found {
-        if let Some(evidence) = matching_scrobble(
-            connection,
-            whole,
-            endpoint,
-            second,
-            &record.artist,
-            &record.title,
-            Some(import),
-        )? && !claimed.contains(&evidence.observation)
-        {
-            return Ok(Some((
-                evidence.observation,
-                evidence.record.artist,
-                evidence.record.title,
-            )));
-        }
-    }
-    Ok(None)
+    Ok(found
+        .into_iter()
+        .find(|(import, _)| !claimed.contains(import))
+        .map(|(import, record)| (import, record.artist, record.title)))
 }
 
 /// The names a play is sent under, of a track appearance `ta` and its
@@ -987,9 +920,9 @@ struct UnplannedListen {
 /// The plays eligible to be sent to the account's endpoint that have no
 /// delivery there yet, played from `from_ms` on. A play that comes to be
 /// led by another of its listens, such as a resumed listen's predecessor
-/// arriving late, keeps both sends and claims on another player's scrobble.
-/// A pending delivery or any other withdrawal on the former primary leaves
-/// the new primary free to send.
+/// arriving late, keeps the earlier listen's send or claim on another
+/// player's scrobble. A pending delivery or a withdrawal for another
+/// reason on the former primary leaves the new primary free to send.
 fn eligible(
     connection: &Connection,
     whole: &HistorySnapshotToken,
@@ -1004,6 +937,7 @@ fn eligible(
         listener,
         from_ms,
         ScrobbleClockScope::Trusted,
+        Some(ALREADY_SCROBBLED),
     )
 }
 
@@ -1064,7 +998,8 @@ impl UnplannedRow {
 
 /// Shared query for [`eligible`] and
 /// [`History::release_hold_with`](crate::History::release_hold_with), selecting
-/// plays under `scope` that are not yet planned on `endpoint`.
+/// plays under `scope` that are not yet planned on `endpoint`. Only ordinary
+/// planning carries a withdrawal on another listen over to the new primary.
 fn unplanned_listens(
     connection: &Connection,
     _: &HistorySnapshotToken,
@@ -1072,6 +1007,7 @@ fn unplanned_listens(
     listener: i64,
     from_ms: i64,
     scope: ScrobbleClockScope,
+    covering_withdrawal: Option<&str>,
 ) -> Result<Vec<UnplannedListen>, Error> {
     let mut statement = connection.prepare(&format!(
         "SELECT {ELIGIBLE_COLS}, peo.observation_id, pe.time_precision_ms,
@@ -1096,7 +1032,7 @@ fn unplanned_listens(
          ORDER BY pe.event_at_ms, peo.observation_id"
     ))?;
     let rows = statement.query_map(
-        (listener, endpoint, from_ms, ALREADY_SCROBBLED),
+        (listener, endpoint, from_ms, covering_withdrawal),
         UnplannedRow::read,
     )?;
     let mut found = Vec::new();
@@ -1205,7 +1141,7 @@ impl crate::History<'_> {
                 let whole = HistorySnapshotToken::take(connection)?;
                 let (endpoint, listener) = endpoint_of(connection, account)?;
                 // While a restore hold is active for this account, defer the
-                // `matching_scrobble` withdrawal check until `release_hold`
+                // `already_scrobbled` withdrawal check until `release_hold`
                 // clears the hold: batches committed mid-sync before
                 // `release_hold` runs may be echoes of plays the pre-restore
                 // server sent after the backup, which `release_hold` reconciles
@@ -1221,17 +1157,14 @@ impl crate::History<'_> {
                     // again, and is never sent.
                     let seconds = play.at_ms.div_euclid(1000);
                     let (state, detail) = if !is_held
-                        && matching_scrobble(
+                        && already_scrobbled(
                             connection,
                             &whole,
                             endpoint,
                             seconds,
                             &play.artist,
                             &play.title,
-                            None,
-                        )?
-                        .is_some()
-                    {
+                        )? {
                         ("withdrawn", Some(ALREADY_SCROBBLED))
                     } else {
                         pending += 1;
@@ -1921,36 +1854,38 @@ enum ReconcileCandidate {
     },
 }
 
-/// Match as many plays as possible to distinct imports, visiting plays in
-/// priority order. An augmenting path can move an earlier match but never
-/// takes it away. Each edge carries the snapshot to refresh on restore,
-/// or `()` when all we need is the import.
-fn match_imports<T: Clone>(edges: &[Vec<(usize, T)>]) -> BTreeMap<usize, (usize, T)> {
-    let mut matched_import: HashMap<usize, (usize, T)> = HashMap::new();
+/// Deterministic maximum bipartite matching between restore candidates and
+/// unmatched imports. Maximizes total matched plays first, breaking ties by
+/// each candidate's ordered edge preference (refreshed metadata over queued
+/// metadata; closer timestamp over farther; earlier import observation first).
+fn match_reconcile_candidates(
+    edges: &[Vec<(usize, Option<Snapshot>)>],
+) -> BTreeMap<usize, (usize, Option<Snapshot>)> {
+    let mut matched_import: HashMap<usize, (usize, Option<Snapshot>)> = HashMap::new();
 
-    fn augment<T: Clone>(
+    fn augment(
         u: usize,
-        edges: &[Vec<(usize, T)>],
+        edges: &[Vec<(usize, Option<Snapshot>)>],
         seen: &mut BTreeSet<usize>,
-        matched_import: &mut HashMap<usize, (usize, T)>,
+        matched_import: &mut HashMap<usize, (usize, Option<Snapshot>)>,
     ) -> bool {
         let Some(adj) = edges.get(u) else {
             return false;
         };
-        for (imp, value) in adj {
+        for (imp, refresh) in adj {
             if !matched_import.contains_key(imp) && seen.insert(*imp) {
-                matched_import.insert(*imp, (u, value.clone()));
+                matched_import.insert(*imp, (u, refresh.clone()));
                 return true;
             }
         }
-        for (imp, value) in adj {
+        for (imp, refresh) in adj {
             if !seen.insert(*imp) {
                 continue;
             }
             if let Some((prev, _)) = matched_import.get(imp).cloned()
                 && augment(prev, edges, seen, matched_import)
             {
-                matched_import.insert(*imp, (u, value.clone()));
+                matched_import.insert(*imp, (u, refresh.clone()));
                 return true;
             }
         }
@@ -1966,7 +1901,7 @@ fn match_imports<T: Clone>(edges: &[Vec<(usize, T)>]) -> BTreeMap<usize, (usize,
 
     matched_import
         .into_iter()
-        .map(|(imp, (u, value))| (u, (imp, value)))
+        .map(|(imp, (u, refresh))| (u, (imp, refresh)))
         .collect()
 }
 
@@ -2140,7 +2075,7 @@ fn match_exact_tier(
             adj
         })
         .collect();
-    match_imports(&edges)
+    match_reconcile_candidates(&edges)
 }
 
 /// Inserts an `accepted` delivery row for an unplanned listen reconciled
@@ -2623,6 +2558,7 @@ impl crate::History<'_> {
                     listener,
                     held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
                     ScrobbleClockScope::OrWall,
+                    None,
                 )?;
                 for listen in unplanned {
                     candidates.push(ReconcileCandidate::Unplanned { listen });
