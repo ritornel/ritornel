@@ -372,7 +372,7 @@ fn match_withdrawals(
         if !choices.is_empty() {
             // A shared exact import goes first to a play with no correction.
             let fallback = corrections.contains_key(&current.observation);
-            let priority = (preferred.is_none(), fallback, !direct);
+            let priority = (prior.is_none(), fallback, preferred.is_none(), !direct);
             // Only a persisted withdrawal has an owner to update on a move.
             let owner = prior.zip(preferred);
             candidates.push((priority, (current.observation, owner), choices));
@@ -2572,13 +2572,13 @@ fn match_corrected<'a>(
     for (primary, sends) in restore_plays(candidates) {
         let id = primary.observation;
         let preferred = matched.get(&id).map(|(row, _)| row.observation);
-        if affected.is_none_or(|batch| batch.contains(&id)) {
+        // A known play can still need an import at dispatch even if
+        // only a different play arrived in this batch.
+        if primary.tolerance == 0 || affected.is_none_or(|batch| batch.contains(&id)) {
             starts.insert(id, (Start::saved(id, &primary.snapshot), id, preferred));
         }
-        if preferred.is_none() {
-            for second in sends.iter().flat_map(RestoreSend::seconds) {
-                claims.entry(second).or_default().insert(id);
-            }
+        for second in sends.iter().flat_map(RestoreSend::seconds) {
+            claims.entry(second).or_default().insert(id);
         }
     }
     by_second.retain(|second, _| claims.get(second).map(BTreeSet::len) == Some(1));
@@ -2594,7 +2594,7 @@ fn match_corrected<'a>(
     )?;
     for (primary, sends) in restore_plays(candidates) {
         let id = primary.observation;
-        if matched.contains_key(&id) || !starts.contains_key(&id) {
+        if affected.is_some_and(|batch| !batch.contains(&id)) {
             continue;
         }
         for send in sends {
@@ -2617,10 +2617,10 @@ fn match_corrected<'a>(
             }
         }
     }
-    // Every provisional exact match keeps coverage. If the sender
-    // finds a different match, leave both halves of the swap to it.
-    // A correction can stand only where no exact match remained.
+    // An exact match anywhere on the play takes precedence. A play
+    // yielding its only match can still use its correction.
     let exact = match_withdrawals(connection, whole, account.0, starts, &corrections)?.new;
+    corrections.retain(|id, _| !exact.contains_key(id));
     matched.extend(corrections);
     matched.retain(|id, (row, _)| {
         exact

@@ -229,6 +229,99 @@ fn unaffected_rebooted_play_cannot_reserve_an_import_during_a_late_read() {
 }
 
 #[test]
+fn late_exact_match_can_move_for_a_known_twin() {
+    for offset in [-1, 1] {
+        for queued in [false, true] {
+            let at = library();
+            let h = at.library.history();
+            let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+            let start = T0 + 30 * MINUTE;
+            let twin = at.listen(1, 1, start + offset * 1000, 200_000);
+            at.send(&twin, PlayRule::CURRENT);
+            if queued {
+                assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+            }
+            restore(&at, account);
+            for second in [start / 1000, start / 1000 - offset] {
+                scrobble_of(&at, account, second, "Moss Arcade", "Lanternfish");
+            }
+            assert!(h.release_hold(account).unwrap());
+            arrive_late(&at, &at.listen(2, 1, start, 200_000));
+            h.plan_deliveries(account, 0).unwrap();
+            assert!(due_seconds(&at, account).is_empty(), "{offset} {queued}");
+            assert_eq!(scrobble_claims(&at), 2);
+        }
+    }
+}
+
+#[test]
+fn known_twin_keeps_its_only_import_when_the_corrected_play_arrives_late() {
+    for queued in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 30 * MINUTE;
+        at.send(&at.listen(1, 1, start + 2000, 200_000), PlayRule::CURRENT);
+        if queued {
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        }
+        restore(&at, account);
+        scrobble_of(
+            &at,
+            account,
+            start / 1000,
+            "Moss Arcade",
+            "Lanternfish (Single)",
+        );
+        scrobble_of(&at, account, start / 1000 + 1, "Moss Arcade", "Lanternfish");
+        assert!(h.release_hold(account).unwrap());
+        let late = at.listen(2, 1, start, 200_000);
+        arrive_late(&at, &late);
+        h.plan_deliveries(account, 0).unwrap();
+        assert!(due_seconds(&at, account).is_empty(), "queued={queued}");
+        assert_eq!(confirmed_listen(&at), late.observation_id.into());
+        assert_eq!(scrobble_claims(&at), 1);
+    }
+}
+
+#[test]
+fn queued_resumption_can_yield_when_the_primary_has_a_correction() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 30 * MINUTE;
+    let [first, middle, last] = three_listens(&at, start);
+    at.send(&last, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    at.send(&first, PlayRule::CURRENT);
+    at.send(&middle, PlayRule::CURRENT);
+    at.send(
+        &at.listen(6, 1, last.started_at_ms + 1000, 200_000),
+        PlayRule::CURRENT,
+    );
+    restore(&at, account);
+    scrobble_of(
+        &at,
+        account,
+        start / 1000,
+        "Moss Arcade",
+        "Lanternfish (Single)",
+    );
+    scrobble_of(
+        &at,
+        account,
+        last.started_at_ms / 1000,
+        "Moss Arcade",
+        "Lanternfish",
+    );
+    assert!(h.release_hold(account).unwrap());
+    h.plan_deliveries(account, 0).unwrap();
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(confirmed_listen(&at), first.observation_id.into());
+    assert_eq!(scrobble_claims(&at), 1);
+}
+
+#[test]
 fn known_twins_share_an_exact_import_without_losing_a_correction() {
     for queued in [false, true] {
         for offset in [-1, 1] {
