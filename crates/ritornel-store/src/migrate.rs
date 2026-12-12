@@ -6,9 +6,6 @@
 //! each database creates. A database's schema version is the highest number
 //! in it.
 
-use ritornel_domain::history::{Correction, Verb, excluded};
-use ritornel_domain::key::ObservationKey;
-use ritornel_domain::scrobble::same_track;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -27,6 +24,8 @@ pub struct Migration {
     pub name: &'static str,
     /// The file. It is never edited once it has shipped.
     pub sql: &'static str,
+    /// Runs the SQL inside the migration transaction when it needs a typed function.
+    pub execute: Option<fn(&Connection, &str) -> rusqlite::Result<()>>,
 }
 
 impl Migration {
@@ -35,75 +34,39 @@ impl Migration {
     fn checksum(&self) -> [u8; 32] {
         Sha256::digest(self.sql.as_bytes()).into()
     }
-
-    /// Only the pairing migration needs the domain's track comparison and
-    /// correction rules. A backup may have no derived plays at all.
-    fn execute(&self, connection: &Connection) -> rusqlite::Result<()> {
-        if self.name != PAIR_SCROBBLES.name {
-            return connection.execute_batch(self.sql);
-        }
-        let excluded = excluded(&exclusions(connection)?);
-        let flags = FunctionFlags::SQLITE_UTF8
-            | FunctionFlags::SQLITE_DETERMINISTIC
-            | FunctionFlags::SQLITE_DIRECTONLY;
-        connection.create_scalar_function("scrobble_matches", 4, flags, move |args| {
-            if excluded.contains(&ObservationKey::from_raw(args.get(0)?)) {
-                return Ok(false);
-            }
-            let record: ScrobbleRecord = serde_json::from_slice(args.get_raw(1).as_bytes()?)
-                .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
-            Ok(same_track(
-                &record.artist,
-                &record.title,
-                args.get_raw(2).as_str()?,
-                args.get_raw(3).as_str()?,
-            ))
-        })?;
-        let result = connection.execute_batch(self.sql);
-        connection.remove_function("scrobble_matches", 4)?;
-        result
-    }
 }
 
-/// Both verbs name their targets explicitly. Each target of an adjustment
-/// has the same observation key, so a revocation covers all of them.
-fn exclusions(connection: &Connection) -> rusqlite::Result<Vec<Correction>> {
-    sql_row! {
-        struct Target {
-            adjustment_id: i64,
-            verb: String,
-            target_observation_id: i64,
-        }
-    }
-    let targets = "FROM history_adjustment_target
-                   JOIN history_adjustment ON observation_id = adjustment_id
-                   WHERE verb IN ('exclude', 'revoke')";
-    let mut statement = connection.prepare(&Target::select_sql(targets))?;
-    statement
-        .query_map([], |row| {
-            let target = Target::decode(row)?;
-            Ok(Correction {
-                observation: ObservationKey::from_raw(target.adjustment_id),
-                verb: Verb::parse(&target.verb)
-                    .ok_or_else(|| sql_row::unknown_word(1, "verb", &target.verb))?,
-                targets: vec![ObservationKey::from_raw(target.target_observation_id)],
-                window: None,
-                recording: None,
-            })
-        })?
-        .collect()
+/// Migration 0002 compares only the names in an already unambiguous pair.
+/// Keep this test independent of later changes to playback matching.
+fn pair_scrobbles(connection: &Connection, sql: &str) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_DIRECTONLY;
+    connection.create_scalar_function("scrobble_matches", 3, flags, |args| {
+        let record: ScrobbleRecord = serde_json::from_slice(args.get_raw(0).as_bytes()?)
+            .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+        Ok(record
+            .artist
+            .eq_ignore_ascii_case(args.get_raw(1).as_str()?)
+            && record.title.eq_ignore_ascii_case(args.get_raw(2).as_str()?))
+    })?;
+    let result = connection.execute_batch(sql);
+    connection.remove_function("scrobble_matches", 3)?;
+    result
 }
 
 /// The migrations of `server.db`.
 pub const SERVER: &[Migration] = &[Migration {
     version: 1,
     name: "0001_initial",
+    execute: None,
     sql: include_str!("../migrations/server/0001_initial.sql"),
 }];
 
 const PAIR_SCROBBLES: Migration = Migration {
     version: 2,
     name: "0002_pair_scrobbles",
+    execute: Some(pair_scrobbles),
     sql: include_str!("../migrations/library/0002_pair_scrobbles.sql"),
 };
 
@@ -113,6 +76,7 @@ pub const LIBRARY: &[Migration] = &[
     Migration {
         version: 1,
         name: "0001_initial",
+        execute: None,
         sql: include_str!("../migrations/library/0001_initial.sql"),
     },
     PAIR_SCROBBLES,
@@ -164,13 +128,19 @@ fn pending_slice<'a>(
     }
 
     let mut shipped = migrations.iter();
-    for (entry, migration) in recorded.iter().zip(&mut shipped) {
-        let version = migration.version;
-        if version != entry.version {
-            return Err(Error::MigrationGap { missing: version });
-        }
-        if migration.checksum().as_slice() != entry.checksum {
-            return Err(Error::ChangedMigration { version });
+    for entry in &recorded {
+        match shipped.next() {
+            Some(migration) if migration.version != entry.version => {
+                return Err(Error::MigrationGap {
+                    missing: migration.version,
+                });
+            }
+            Some(migration) if migration.checksum().as_slice() != entry.checksum.as_slice() => {
+                return Err(Error::ChangedMigration {
+                    version: entry.version,
+                });
+            }
+            _ => {}
         }
     }
     Ok((known, recorded.len(), shipped.as_slice()))
@@ -185,7 +155,7 @@ pub fn check_compatible(connection: &Connection, migrations: &[Migration]) -> Re
 /// Checks that an existing database is already at the newest of `migrations`
 /// without applying any migrations or writing to the database.
 pub fn verify(connection: &Connection, migrations: &[Migration]) -> Result<Migrated, Error> {
-    let (version, recorded_count, remaining) = pending_slice(connection, migrations)?;
+    let (known, recorded_count, remaining) = pending_slice(connection, migrations)?;
     if recorded_count == 0 {
         return Err(Error::Invalid("this database has not been initialized yet"));
     }
@@ -197,7 +167,7 @@ pub fn verify(connection: &Connection, migrations: &[Migration]) -> Result<Migra
     }
     Ok(Migrated {
         applied: 0,
-        version,
+        version: known,
     })
 }
 
@@ -213,26 +183,38 @@ pub fn run(
     migrations: &[Migration],
     clock: &dyn Clock,
 ) -> Result<Migrated, Error> {
-    let (version, _, remaining) = pending_slice(connection, migrations)?;
-    let applied = remaining.len();
-    if !remaining.is_empty() {
-        // SQLite table rebuilds disable foreign keys outside the transaction.
-        // Check them before each commit and restore enforcement even on failure.
-        let enforced: bool = connection.query_row("PRAGMA foreign_keys", [], sql_row::scalar)?;
-        connection.pragma_update(None, "foreign_keys", false)?;
-        let result = apply(connection, remaining, clock);
-        connection.pragma_update(None, "foreign_keys", enforced)?;
-        result?;
+    let (known, _, remaining) = pending_slice(connection, migrations)?;
+    if remaining.is_empty() {
+        return Ok(Migrated {
+            applied: 0,
+            version: known,
+        });
     }
-    Ok(Migrated { applied, version })
+    let shipped = remaining.iter();
+
+    // A migration that changes a table rebuilds it: a new table, the rows
+    // copied, the old one dropped. SQLite's procedure for that turns foreign
+    // keys off for the migration, which only works outside a transaction,
+    // and checks them before the commit, so a migration can never leave a
+    // dangling reference behind. They are on again whatever happens.
+    let enforced: bool = connection.query_row("PRAGMA foreign_keys", [], sql_row::scalar)?;
+    connection.pragma_update(None, "foreign_keys", false)?;
+    let applied = apply(connection, shipped, clock);
+    connection.pragma_update(None, "foreign_keys", enforced)?;
+    Ok(Migrated {
+        applied: applied?,
+        version: known,
+    })
 }
 
-/// Applies each migration in a transaction of its own with its ledger row.
-fn apply(
+/// Applies each of `migrations` in a transaction of its own with its ledger
+/// row, and returns how many it applied.
+fn apply<'a>(
     connection: &mut Connection,
-    migrations: &[Migration],
+    migrations: impl Iterator<Item = &'a Migration>,
     clock: &dyn Clock,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
+    let mut applied = 0;
     for migration in migrations {
         let failed = |source| Error::MigrationFailed {
             version: migration.version,
@@ -241,7 +223,8 @@ fn apply(
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
-        migration.execute(&transaction).map_err(failed)?;
+        let execute = migration.execute.unwrap_or(Connection::execute_batch);
+        execute(&transaction, migration.sql).map_err(failed)?;
         let dangling = transaction
             .query_row(
                 "PRAGMA foreign_key_check",
@@ -272,21 +255,30 @@ fn apply(
             )
             .map_err(failed)?;
         transaction.commit().map_err(failed)?;
+        applied += 1;
     }
-    Ok(())
+    Ok(applied)
 }
 
 /// The ledger, oldest first: each applied migration's number and checksum.
 /// An empty database has none. A database with tables and no ledger is not
 /// ours.
 pub fn recorded(connection: &Connection) -> Result<Vec<MigrationRecord>, Error> {
-    let ledger = "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migration'";
-    if !connection.prepare(ledger)?.exists([])? {
-        let mut objects = connection.prepare("SELECT 1 FROM sqlite_schema")?;
-        if objects.exists([])? {
-            return Err(Error::ForeignDatabase);
-        }
-        return Ok(Vec::new());
+    let ledger: Option<String> = connection
+        .query_row(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migration'",
+            [],
+            sql_row::scalar,
+        )
+        .optional()?;
+    if ledger.is_none() {
+        let objects: i64 =
+            connection.query_row("SELECT count(*) FROM sqlite_schema", [], sql_row::scalar)?;
+        return if objects == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(Error::ForeignDatabase)
+        };
     }
     Ok(MigrationRecord::query_all(
         connection,
@@ -305,6 +297,7 @@ mod tests {
     const FIRST: Migration = Migration {
         version: 1,
         name: "0001_first",
+        execute: None,
         sql: "CREATE TABLE schema_migration (
                 version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum BLOB NOT NULL,
                 applied_at_ms INTEGER NOT NULL
@@ -314,11 +307,13 @@ mod tests {
     const SECOND: Migration = Migration {
         version: 2,
         name: "0002_second",
+        execute: None,
         sql: "ALTER TABLE fixture_album ADD COLUMN year INTEGER;",
     };
     const BROKEN_THIRD: Migration = Migration {
         version: 3,
         name: "0003_broken",
+        execute: None,
         sql: "CREATE TABLE fixture_track (id INTEGER PRIMARY KEY) STRICT;
               INSERT INTO no_such_table VALUES (1);",
     };

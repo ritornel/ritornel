@@ -61,12 +61,20 @@ WITH candidates AS (
       o.ingested_at_revision > d.send_revision
     ELSE 0
   END
-    AND (scrobble_matches(o.id, o.record, d.artist, d.title)
-      OR (d.state = 'accepted'
-          AND scrobble_matches(o.id, o.record, d.accepted_artist, d.accepted_title)))
+  -- Count the entire window before applying the stricter legacy name
+  -- and exclusion checks. Neither can turn an ambiguous pair into a claim.
 )
-UPDATE history_delivery
+UPDATE history_delivery AS delivery
 SET scrobble_observation_id = candidates.scrobble
 FROM candidates
-WHERE history_delivery.id = candidates.delivery
-  AND candidates.imports = 1 AND candidates.deliveries = 1;
+JOIN history_observation AS o ON o.id = candidates.scrobble
+WHERE delivery.id = candidates.delivery
+  AND candidates.imports = 1 AND candidates.deliveries = 1
+  AND NOT EXISTS (
+    SELECT 1 FROM history_adjustment_target t
+    JOIN history_adjustment a ON a.observation_id = t.adjustment_id
+    WHERE t.target_observation_id = o.id AND a.verb = 'exclude'
+  )
+  AND (scrobble_matches(o.record, delivery.artist, delivery.title)
+    OR (delivery.state = 'accepted'
+        AND scrobble_matches(o.record, delivery.accepted_artist, delivery.accepted_title)));

@@ -142,7 +142,7 @@ Migrations (`crates/ritornel-store/src/migrate.rs`) are append-only numbered SQL
 
 - A shipped migration is never edited; startup refuses databases with mismatched checksums or newer schema versions.
 - `server.db` starts from `crates/ritornel-store/migrations/server/0001_initial.sql` (14 tables, verified against `schema/tables.toml` by `scripts/check-schema.py`).
-- `library.db` migration `0002_pair_scrobbles` records which imported scrobble accounts for a delivery. The runner registers `scrobble_matches` for this migration to read each typed `ScrobbleRecord` and compare artist and title with the same `same_track` function used for new imports. The pairing and ledger entry commit together. See [the library schema](schema.md).
+- `library.db` migration `0002_pair_scrobbles` records which imported scrobble accounts for a delivery. The migration registers `scrobble_matches` only while it runs. It reads the typed `ScrobbleRecord` and checks the artist and title for equality ignoring ASCII case. This comparison stays fixed even if matching for new imports changes. The pairing and ledger entry commit together. See [the library schema](schema.md).
 - Startup takes a pre-migration snapshot before migrating any non-empty database.
 - Every `library.db` base table carries a non-null integer `rev` column except `schema_migration` and virtual `search_text` (verified in `schema_snapshot.rs`).
 

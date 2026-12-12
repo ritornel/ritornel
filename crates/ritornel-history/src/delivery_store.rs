@@ -1554,27 +1554,23 @@ impl crate::History<'_> {
                     return Ok("[]".to_owned());
                 }
                 let now = write.now_ms();
-                // Usually the first batch can go straight out. Check the
-                // rest only if a match can depend on it or the batch may
-                // come up short. Never cut a group of competing claims.
+                // The sender drains even a short batch. Look beyond it
+                // only for competing claims or to avoid reporting an
+                // empty queue while later entries could still go out.
                 let batch = |size| {
                     let queue = checked_due(connection, &whole, endpoint, from_ms, now, size)?;
                     let claims = withdrawals(connection, &whole, endpoint, &[], &queue)?;
                     Ok::<_, Error>((queue, claims))
                 };
                 let (mut queue, mut claims) = batch(limit)?;
-                let mut seconds = BTreeSet::new();
-                if queue.len() == limit
-                    && (!claims.new.is_empty()
-                        || queue.iter().any(|row| match &row.check {
-                            PendingCheck::Send(s) if !row.again => !seconds.insert(s.timestamp_s),
-                            _ => true,
-                        }))
-                {
+                let can_send = queue
+                    .iter()
+                    .any(|row| !row.again && matches!(row.check, PendingCheck::Send(_)));
+                if queue.len() == limit && (!claims.new.is_empty() || !can_send) {
                     (queue, claims) = batch(usize::MAX)?;
                 }
                 assign_imports(connection, claims.moved)?;
-                seconds.clear();
+                let mut seconds = BTreeSet::new();
                 let mut taken = Vec::new();
                 for Checked {
                     delivery,

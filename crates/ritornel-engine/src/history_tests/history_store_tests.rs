@@ -4928,6 +4928,15 @@ fn earlier_trusted_start_recovers_a_withdrawn_resumption() {
 
 #[test]
 fn one_delivery_per_chain_in_every_arrival_order() {
+    check_chain_orders(50);
+}
+
+#[test]
+fn single_entry_batches_keep_one_delivery_per_chain() {
+    check_chain_orders(1);
+}
+
+fn check_chain_orders(limit: usize) {
     for order in [
         [0, 1, 2],
         [0, 2, 1],
@@ -4967,7 +4976,8 @@ fn one_delivery_per_chain_in_every_arrival_order() {
                 } else {
                     false
                 };
-                let sent = due_seconds(&at, account);
+                let sent = h.take_due_deliveries(account, 0, limit).unwrap();
+                assert!(due_seconds(&at, account).is_empty(), "{case}");
                 let claimed = scrobble_claims(&at);
                 let sendable = trusted & 1 != 0;
                 assert_eq!(claimed, i64::from(sendable && matching_start), "{case}");
@@ -4976,6 +4986,13 @@ fn one_delivery_per_chain_in_every_arrival_order() {
                     usize::from(sendable && !matching_start),
                     "{case}"
                 );
+                if let Some(delivery) = sent.first() {
+                    assert_eq!(
+                        delivery.timestamp_s,
+                        parts[0].started_at_ms / 1000,
+                        "{case}"
+                    );
+                }
                 let lost = h.lost_scrobbles(0, Some("someone"), true).unwrap();
                 let queued = at.count("SELECT count(*) FROM history_delivery") > 0;
                 assert_eq!(
