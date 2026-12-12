@@ -606,13 +606,15 @@ fn device_advance_preserves_the_error_count() {
     device.fake.gapless();
     device.fake.broken(file(0), "missing");
     device.fake.cut(file(2), 0);
-    // Two failed opens, a device advance and a third failure, then a good track.
-    rig.tracks.insert(0, rig.tracks[0]);
+    // One failed open, a device advance and two failures, then a good track.
+    rig.tracks.insert(2, rig.tracks[2]);
     device.play(&mut rig, 0);
     device.pass(&mut rig, 1_000);
     assert_eq!(device.fake.queued(), Some(file(2)));
     device.fake.skip_to_next();
     device.tick(&rig);
+    assert_eq!(device.player.status(), Status::Playing);
+    device.pass(&mut rig, 10);
     assert_eq!(device.player.status(), Status::Playing);
     device.pass(&mut rig, 10);
     let state = device.player.state();
