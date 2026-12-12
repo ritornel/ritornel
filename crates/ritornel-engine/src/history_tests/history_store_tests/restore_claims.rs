@@ -173,6 +173,92 @@ fn exact_import_for_either_start_beats_a_correction_before_a_late_read() {
 }
 
 #[test]
+fn restore_exact_match_can_yield_to_another_start_before_a_late_read() {
+    for resumed in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 10 * MINUTE;
+        let second = start / 1000;
+        let parts = three_listens(&at, start);
+        at.send(&parts[0], PlayRule::CURRENT);
+        if resumed {
+            at.send(&parts[1], PlayRule::CURRENT);
+            at.send(&parts[2], PlayRule::CURRENT);
+        }
+        at.send(&at.listen(6, 1, start + 1000, 200_000), PlayRule::CURRENT);
+        restore(&at, account);
+        let other = if resumed {
+            parts[2].started_at_ms / 1000
+        } else {
+            second - 1
+        };
+        for time in [other, second] {
+            scrobble_of(&at, account, time, "Moss Arcade", "Lanternfish");
+        }
+        scrobble_of(&at, account, second + 1, "Moss Arcade", "Paper Kites");
+        assert!(h.release_hold(account).unwrap());
+        arrive_late(&at, &at.listen(7, 0, start + 1300, 200_000));
+        h.plan_deliveries(account, 0).unwrap();
+        assert!(due_seconds(&at, account).is_empty(), "resumed={resumed}");
+        assert_eq!(
+            at.count("SELECT count(scrobble_observation_id) FROM history_delivery"),
+            3
+        );
+    }
+}
+
+#[test]
+fn unaffected_rebooted_play_cannot_reserve_an_import_during_a_late_read() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    let mut rebooted = at.listen(1, 1, start - 5000, 200_000);
+    rebooted.boot_id = Id::from_bytes([0x92; 16]).into();
+    at.send(&rebooted, PlayRule::CURRENT);
+    restore(&at, account);
+    assert!(h.release_hold(account).unwrap());
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Lanternfish");
+    scrobble_of(&at, account, start / 1000 + 1, "Moss Arcade", "Paper Kites");
+    arrive_late(&at, &at.listen(2, 1, start + 1000, 200_000));
+    arrive_late(&at, &at.listen(3, 0, start + 1300, 200_000));
+    h.plan_deliveries(account, 0).unwrap();
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(scrobble_claims(&at), 1);
+}
+
+#[test]
+fn shared_exact_import_covers_one_play_before_a_title_correction() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    at.send(&at.listen(1, 1, start, 200_000), PlayRule::CURRENT);
+    let second = at.listen(2, 1, start + 2000, 200_000);
+    at.send(&second, PlayRule::CURRENT);
+    restore(&at, account);
+    for (offset, title) in [
+        (0, "Lanternfish (Single)"),
+        (1, "Lanternfish"),
+        (2, "Paper Kites"),
+    ] {
+        scrobble_of(&at, account, start / 1000 + offset, "Moss Arcade", title);
+    }
+    assert!(h.release_hold(account).unwrap());
+    // Both plays can reach the middle import. The earlier observation
+    // gets it. The shared artist then credits the second play with
+    // Paper Kites before that listen arrives (the ambiguity in #822).
+    assert_eq!(confirmed_listen(&at), second.observation_id.into());
+    arrive_late(&at, &at.listen(3, 0, start + 2300, 200_000));
+    h.plan_deliveries(account, 0).unwrap();
+    assert_eq!(scrobble_claims(&at), 1);
+    let due = h.take_due_deliveries(account, 0, 50).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].title, "Paper Kites");
+}
+
+#[test]
 fn correction_yields_to_a_movable_claim_but_not_a_fixed_one() {
     for movable in [false, true] {
         let at = library();
