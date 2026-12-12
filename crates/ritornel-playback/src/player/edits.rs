@@ -550,6 +550,7 @@ impl Player {
             self.position_ms = 0;
             self.resume_listen = None;
             self.start_reason = StartReason::UserPick;
+            self.failures_in_a_row = 0;
             match (self.current, library) {
                 (Some(_), Some(library)) if self.status().wants_sound() => {
                     self.start(server, library)?;

@@ -1341,8 +1341,8 @@ impl Player {
     ///
     /// The track prepared is let go only once that is taken in: should the
     /// output have run on into it meanwhile, it is the entry left, and the
-    /// place saved is in it.
-    fn leave(&mut self, server: &ServerStore, reason: EndReason) {
+    /// place saved is in it. Returns whether leaving closed a listen.
+    fn leave(&mut self, server: &ServerStore, reason: EndReason) -> bool {
         let before = self.recorder.last_closed();
         self.recorder.note(reason);
         if self.phase.loaded().is_some() {
@@ -1362,16 +1362,17 @@ impl Player {
             }
             Phase::Paused(PausedTrack::Idle) | Phase::Stopped => {}
         }
-        match self
+        let closed = self
             .recorder
             .last_closed()
-            .filter(|_| self.recorder.last_closed() != before)
-        {
+            .filter(|&end| Some(end) != before);
+        match closed {
             Some((listen, ended)) => self.resume_listen = resumable(ended).then_some(listen),
             None if !resumable(reason) => self.resume_listen = None,
             None => {}
         }
         self.save(server);
+        closed.is_some()
     }
 
     /// Opens the current entry at the current position and plays it. An
@@ -1927,6 +1928,7 @@ impl Player {
         match &self.phase {
             Phase::Playing(_) | Phase::Buffering { .. } => {}
             Phase::Paused(PausedTrack::Loaded(active)) => {
+                self.failures_in_a_row = 0;
                 let span = active.loaded.span;
                 // A stale output would stall: it is closed, and opened again.
                 if !self.output_closed && self.renderer.stale() {
@@ -2664,13 +2666,17 @@ impl Player {
         if failure.reason == "unreadable" {
             self.blame_copy(library);
         }
-        self.leave(server, EndReason::Error);
+        let heard = self.leave(server, EndReason::Error);
         if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
             self.events.push(PlayerEvent::Failed {
                 entry,
                 reason: failure.to_string(),
             });
-            self.mark_failed(server, failure.reason)?;
+            if heard {
+                self.mark_failed(server, failure.reason)?;
+            } else {
+                self.failed_unheard(server, failure.reason)?;
+            }
         }
         self.advance(false, server, library)
     }

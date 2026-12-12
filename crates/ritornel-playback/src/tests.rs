@@ -1298,6 +1298,10 @@ mod consecutive_failures {
             assert_eq!(entry.failed_reason.as_deref(), Some("unreadable"));
             assert_eq!(live[i].2, entry.failed_reason);
         }
+        assert!(rig.restart(0xb1).is_empty());
+        assert_eq!(rig.player.status(), Status::Paused);
+        assert_eq!(rig.entry(), entries[0].0);
+        assert_eq!(rig.queue(), live);
     }
 
     #[test]
@@ -1309,7 +1313,11 @@ mod consecutive_failures {
             rig.fake.cut(file(1), 0);
             rig.play_tracks(&tracks);
             rig.pass(10);
-            rig.pass(10);
+            if tracks[0] == 1 {
+                assert_eq!(rig.player.status(), Status::Playing);
+                assert_eq!(rig.entry(), rig.queue()[2].0);
+                rig.pass(10);
+            }
             assert_eq!(rig.player.status(), Status::Stopped);
             let entries = rig.queue();
             assert_eq!(rig.entry(), entries[2].0);
@@ -1368,6 +1376,62 @@ mod consecutive_failures {
             rig.pass(10);
         }
         assert_eq!(rig.player.status(), Status::Stopped);
+    }
+
+    #[test]
+    fn resuming_before_the_first_frame_starts_a_new_run() {
+        let mut rig = Rig::new();
+        rig.fake.broken(file(0), "missing");
+        rig.fake.cut(file(1), 0);
+        rig.play_tracks(&[0, 0, 1, 2]);
+        rig.pause();
+        rig.resume();
+        rig.pass(10);
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.appearance(), rig.tracks[2]);
+    }
+
+    #[test]
+    fn removing_the_current_entry_starts_a_new_run() {
+        let mut rig = Rig::new();
+        rig.fake.broken(file(0), "missing");
+        rig.fake.cut(file(2), 0);
+        rig.play_tracks(&[0, 0, 1, 2, 3]);
+        let request = rig.request("queue.remove");
+        let playing = [rig.entry()];
+        rig.player
+            .remove(request, None, &playing, &rig.server, Some(&rig.library))
+            .unwrap();
+        rig.pass(10);
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.appearance(), rig.tracks[3]);
+    }
+
+    #[test]
+    fn stale_output_reopen_counts_an_unheard_failure() {
+        let mut rig = Rig::new();
+        rig.fake.broken(file(0), "missing");
+        rig.play_tracks(&[0, 0, 1, 2]);
+        rig.fake.go_stale();
+        rig.fake.broken(file(1), "unreadable");
+        rig.pass(1_000);
+        assert_eq!(rig.queue()[2].2.as_deref(), Some("unreadable"));
+        assert!(rig.staged().is_empty());
+        assert_eq!(rig.player.status(), Status::Stopped);
+        assert_eq!(rig.entry(), rig.queue()[2].0);
+    }
+
+    #[test]
+    fn failed_seek_after_audio_does_not_count_as_unheard() {
+        let mut rig = Rig::new();
+        rig.fake.broken(file(1), "missing");
+        rig.play_tracks(&[0, 1, 1, 2]);
+        rig.pass(1_000);
+        rig.fake.rewrite_loaded();
+        rig.seek(5_000);
+        assert_eq!(rig.queue()[0].2.as_deref(), Some("file_changed"));
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.appearance(), rig.tracks[2]);
     }
 
     #[test]
