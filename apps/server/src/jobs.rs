@@ -378,13 +378,14 @@ fn scan_with(
             }
         }
         before_commit(&scan);
-        // A backup must see the checkpoint that lets this step prune the
-        // previous result. Take the paired lock only after reading the files.
-        // The library notifies subscribers after each commit (`dispatch::lists::hook`).
+        // Hold the paired lock across the database half of each step so an
+        // online backup never snapshots `server.db` (job creation, walk totals,
+        // failed-file rows, or replaced-file verdicts) behind `library.db`.
+        // File walking and audio reads already ran outside it in `prepare`.
         let step = core.writing_both(|server, library| {
             let finished = scan.commit(library)?;
             server.add_job_items(row, scan.take_items())?;
-            Ok::<_, ritornel_engine::Error>((finished, scan.save_progress(server, library)?))
+            Ok::<_, ritornel_engine::Error>((finished, scan.save_progress(server)?))
         });
         let (finished, job) = match step {
             Some(Ok(step)) => step,
@@ -576,26 +577,23 @@ mod tests {
         assert_eq!(stored.state, JobState::Canceled);
     }
 
-    #[test]
-    fn backup_preserves_an_uncheckpointed_scan_step() {
+    fn scan_backup_harness(
+        scratch: &tempfile::TempDir,
+    ) -> (
+        Arc<Core>,
+        crate::data_dir::DataDir,
+        ritornel_engine::ServerIdentity,
+        std::path::PathBuf,
+    ) {
         use crate::backup::Backups;
         use crate::data_dir::DataDir;
         use crate::dispatch::{CoreServices, Stores};
-        use ritornel_engine::backup::{
-            OnlineLibraryBackup, copy_durable_server, copy_online_library,
-        };
-        use ritornel_engine::{
-            LibraryStore, OsEntropy, ServerStore, SystemClock, run_scan, step_command,
-        };
+        use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
 
-        let scratch = tempfile::tempdir().unwrap();
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
-        let saved_server = scratch.path().join("server.db");
-        let saved_library = scratch.path().join("library.db");
-        let open = |path: &std::path::Path| {
-            ServerStore::open(path, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap()
-        };
-        let server = open(&dir.server_db());
+        let server =
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap();
         let (identity, issued) = server.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), issued).unwrap();
         let core = Core::new(
@@ -613,6 +611,75 @@ mod tests {
         .unwrap();
         let root = scratch.path().join("music");
         std::fs::create_dir(&root).unwrap();
+        (core, dir, identity, root)
+    }
+
+    fn synth_aiff(sectors: u32, seed: u32, tags: &[(&str, &str)]) -> Vec<u8> {
+        let frames = sectors * 588;
+        let mut id3_frames = Vec::new();
+        for (id, text) in tags {
+            id3_frames.extend_from_slice(id.as_bytes());
+            id3_frames.extend_from_slice(&(text.len() as u32 + 1).to_be_bytes());
+            id3_frames.extend_from_slice(&[0, 0, 0]);
+            id3_frames.extend_from_slice(text.as_bytes());
+        }
+        let size = id3_frames.len() as u32;
+        let synchsafe = [
+            (size >> 21) & 0x7f,
+            (size >> 14) & 0x7f,
+            (size >> 7) & 0x7f,
+            size & 0x7f,
+        ]
+        .map(|b| b as u8);
+        let mut id3 = b"ID3\x03\x00\x00".to_vec();
+        id3.extend_from_slice(&synchsafe);
+        id3.extend_from_slice(&id3_frames);
+        if id3.len() % 2 == 1 {
+            id3.push(0);
+        }
+        let mut samples = Vec::with_capacity(frames as usize * 4);
+        for frame in 0..frames {
+            let sample = (frame.wrapping_mul(seed.wrapping_mul(2_654_435_761)) >> 16) as u16;
+            samples.extend_from_slice(&sample.to_be_bytes());
+            samples.extend_from_slice(&sample.to_be_bytes());
+        }
+        let mut chunks = Vec::new();
+        chunks.extend_from_slice(b"COMM");
+        chunks.extend_from_slice(&18u32.to_be_bytes());
+        chunks.extend_from_slice(&2u16.to_be_bytes());
+        chunks.extend_from_slice(&frames.to_be_bytes());
+        chunks.extend_from_slice(&16u16.to_be_bytes());
+        chunks.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+        chunks.extend_from_slice(b"SSND");
+        chunks.extend_from_slice(&(8 + samples.len() as u32).to_be_bytes());
+        chunks.extend_from_slice(&[0; 8]);
+        chunks.extend_from_slice(&samples);
+        chunks.extend_from_slice(b"ID3 ");
+        chunks.extend_from_slice(&(id3.len() as u32).to_be_bytes());
+        chunks.extend_from_slice(&id3);
+        let mut file = b"FORM".to_vec();
+        file.extend_from_slice(&(4 + chunks.len() as u32).to_be_bytes());
+        file.extend_from_slice(b"AIFF");
+        file.extend_from_slice(&chunks);
+        file
+    }
+
+    #[test]
+    fn backup_preserves_an_uncheckpointed_scan_step() {
+        use ritornel_engine::backup::{
+            OnlineLibraryBackup, copy_durable_server, copy_online_library,
+        };
+        use ritornel_engine::{
+            LibraryStore, OsEntropy, ServerStore, SystemClock, run_scan, step_command,
+        };
+
+        let scratch = tempfile::tempdir().unwrap();
+        let (core, dir, identity, root) = scan_backup_harness(&scratch);
+        let saved_server = scratch.path().join("server.db");
+        let saved_library = scratch.path().join("library.db");
+        let open = |path: &std::path::Path| {
+            ServerStore::open(path, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap()
+        };
         let fixtures =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/audio");
         for file in ["a.flac", "b.flac"] {
@@ -644,6 +711,7 @@ mod tests {
         assert_eq!(job.step, 0);
         let job_id = job.public_id;
         let first = step_command(job_id, 1);
+        let second = step_command(job_id, 2);
         // Observe the lock at the actual file commit, even if the worker
         // isn't scheduled again until both copies are already complete.
         let (commit, guarded) = std::sync::mpsc::channel();
@@ -673,8 +741,8 @@ mod tests {
                     }
                 });
             });
-            // The walk can finish during a backup. Its replayed step cannot
-            // be checkpointed and superseded between the two snapshots.
+            // The walk can finish during a backup. Its commits wait for the
+            // backup's paired lock so server.db and library.db stay aligned.
             assert_eq!(
                 prepared
                     .recv_timeout(std::time::Duration::from_secs(60))
@@ -695,7 +763,9 @@ mod tests {
             let live = server.job(job_id).unwrap().unwrap();
             assert_eq!(live.state, JobState::Succeeded, "{live:?}");
             assert_eq!(live.done, 2);
-            assert!(library.command_result(first).unwrap().is_none());
+            // Step receipts are retained rather than pruned mid-scan.
+            assert!(library.command_result(first).unwrap().is_some());
+            assert!(library.command_result(second).unwrap().is_some());
         })
         .unwrap();
 
@@ -714,6 +784,168 @@ mod tests {
         std::fs::copy(fixtures.join("a.retagged.flac"), root.join("a.flac")).unwrap();
         let summary = run_scan(job, &server, &library, settings).unwrap();
         assert_eq!((summary.files, summary.new, summary.changed), (2, 2, 1));
+    }
+
+    #[test]
+    fn backup_preserves_replaced_file_verdicts() {
+        use ritornel_engine::backup::{
+            OnlineLibraryBackup, copy_durable_server, copy_online_library,
+        };
+        use ritornel_engine::{
+            LibraryStore, OsEntropy, ServerStore, SystemClock, run_scan, step_command,
+        };
+
+        let scratch = tempfile::tempdir().unwrap();
+        let (core, dir, identity, root) = scan_backup_harness(&scratch);
+        let saved_server = scratch.path().join("server.db");
+        let saved_library = scratch.path().join("library.db");
+        let put = |name: &str, secs: u32, seed: u32, title: &str, artist: &str| {
+            let bytes = synth_aiff(secs * 75, seed, &[("TIT2", title), ("TPE1", artist)]);
+            std::fs::write(root.join(name), bytes).unwrap();
+        };
+        put("a.aiff", 8, 3, "Lanterns", "Other Band");
+        put("b.aiff", 16, 5, "Tide", "Ash Choir");
+
+        let (session, _) = start_scan(&core, &root);
+        let settings = ScanSettings {
+            batch_files: 1,
+            ..Default::default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let initial = core
+            .with_stores(|stores| stores.server().claim_job(id(5)).unwrap().unwrap())
+            .unwrap();
+        scan_with(&core, initial, settings, &stop, |_| {});
+        core.with_library(|_, library| {
+            library.catch_up_catalog_unbounded().unwrap();
+        })
+        .unwrap();
+
+        // Replace `a.aiff` with a shorter different song of the same title and
+        // `b.aiff` with a fresh rip of its own song. Judging both together
+        // keeps `b.aiff`'s item; judging `b.aiff` after `a.aiff` commits would
+        // retire it.
+        put("a.aiff", 11, 7, "Tide", "Ash Choir");
+        put("b.aiff", 16, 9, "Tide", "Ash Choir");
+        let sources = call(&core, &session, "sources.list", json!({}));
+        let source_id = sources["sources"][0]["sourceId"].as_str().unwrap();
+        call(
+            &core,
+            &session,
+            "library.scan",
+            json!({ "commandId": CommandId::from(id(33)), "sourceId": source_id }),
+        );
+        let job = core
+            .with_stores(|stores| stores.server().claim_job(id(8)).unwrap().unwrap())
+            .unwrap();
+        let job_id = job.public_id;
+
+        let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+        core.with_library(|_, library| {
+            let core = Arc::downgrade(&core);
+            library.on_commit(Arc::new(move |change| {
+                if change.method == "scan.step" {
+                    let core = core.upgrade().unwrap();
+                    commit_tx
+                        .send(core.backups().unwrap().paired_write_in_progress())
+                        .unwrap();
+                }
+            }));
+        })
+        .unwrap();
+
+        std::thread::scope(|scope| {
+            let backup = core.backups().unwrap().alone();
+            copy_durable_server(&dir.server_db(), &saved_server).unwrap();
+            let (walked, prepared) = std::sync::mpsc::channel();
+            let core = &core;
+            let mut signaled = false;
+            scope.spawn(move || {
+                let stop = Arc::new(AtomicBool::new(false));
+                scan_with(core, job, settings, &stop, |_| {
+                    if !signaled {
+                        signaled = true;
+                        walked.send(()).unwrap();
+                    }
+                });
+            });
+            prepared
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("replaced-file walk must reach commit while backup holds lock");
+            assert!(matches!(
+                copy_online_library(&dir.library_db(), &saved_library, core.now_ms()).unwrap(),
+                OnlineLibraryBackup::Copied(..)
+            ));
+            drop(backup);
+        });
+
+        let held: Vec<bool> = commit_rx.try_iter().collect();
+        assert!(
+            held.len() >= 2,
+            "expected at least two replaced-file commits: {held:?}"
+        );
+        assert!(
+            held.iter().all(|&paired| paired),
+            "every scan commit must run under Backups::writing_both: {held:?}"
+        );
+        core.with_library(|server, library| {
+            let live = server.job(job_id).unwrap().unwrap();
+            assert_eq!(live.state, JobState::Succeeded, "{live:?}");
+            assert!(
+                library
+                    .command_result(step_command(job_id, 1))
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                library
+                    .command_result(step_command(job_id, 2))
+                    .unwrap()
+                    .is_some()
+            );
+        })
+        .unwrap();
+
+        let items = |path: &std::path::Path| -> Vec<(i64, String, bool)> {
+            let db = rusqlite::Connection::open(path).unwrap();
+            let mut stmt = db
+                .prepare(
+                    "SELECT id, provider_key, retired_at_ms IS NOT NULL AS retired \
+                     FROM source_item ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get("id")?,
+                    row.get::<_, String>("provider_key")?,
+                    row.get("retired")?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+        let live = items(&dir.library_db());
+        assert!(
+            live.iter()
+                .any(|(_, path, retired)| path == "b.aiff" && !retired),
+            "live scan should keep b.aiff's original item: {live:?}"
+        );
+
+        let server =
+            ServerStore::open(&saved_server, Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+        let library = LibraryStore::open(
+            &saved_library,
+            identity.server_id,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        assert_eq!(server.requeue_jobs_of_other_runs(id(9)).unwrap(), 1);
+        let job = server.claim_job(id(9)).unwrap().unwrap();
+        let summary = run_scan(job, &server, &library, settings).unwrap();
+        assert_eq!((summary.files, summary.changed, summary.retired), (2, 1, 1));
+        assert_eq!(items(&saved_library), live);
     }
 
     #[test]

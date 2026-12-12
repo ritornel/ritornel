@@ -1331,16 +1331,16 @@ impl ScanRun {
         }
     }
 
-    /// Checkpoints the scan before releasing the preceding step's replay payload.
-    /// The newest receipt identifies a resolver step when the worker restarts.
-    /// A caller that allows online backups must exclude them from [`Self::commit`]
-    /// through this call. Otherwise a copy of the old checkpoint can lose the
-    /// result it needs to replay.
-    pub fn save_progress(&mut self, server: &ServerStore, library: &Catalog) -> Result<Job, Error> {
+    /// Saves the scan's current progress and checkpoint to `server.db`.
+    ///
+    /// Committed step receipts remain in `library.db` so a crash between a
+    /// step's commit and its checkpoint can replay the committed counts.
+    /// Callers that allow online backups must hold the paired lock across
+    /// [`Self::commit`], [`Self::take_items`], and this call so a backup
+    /// never sees `server.db` (job creation, walk totals, failed-file rows,
+    /// or replaced-file verdicts) behind `library.db`.
+    pub fn save_progress(&mut self, server: &ServerStore) -> Result<Job, Error> {
         let saved = server.save_progress(self.job.id, self.progress())?;
-        if self.step > self.job.step && self.step > 1 {
-            library.prune_command_result(step_command(self.job.public_id, self.step - 1))?;
-        }
         self.job.step = self.step;
         Ok(saved)
     }
@@ -1411,7 +1411,7 @@ pub fn run_scan(
         run.prepare(&stop, &mut |_| {})?;
         let finished = run.commit(library)?;
         server.add_job_items(run.job.id, run.take_items())?;
-        run.save_progress(server, library)?;
+        run.save_progress(server)?;
         if let Some(summary) = finished {
             return Ok(summary);
         }
