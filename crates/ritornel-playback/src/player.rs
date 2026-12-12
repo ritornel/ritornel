@@ -91,7 +91,7 @@ const RESTART_AFTER_MS: i64 = 3_000;
 /// forgotten first.
 pub(crate) const RESTARTS_REMEMBERED: usize = 64;
 
-/// Entries that fail in a row without playing a frame before the player stops.
+/// Consecutive entries ending in error before automatic playback stops.
 const FAILURES_BEFORE_STOP: u32 = 3;
 
 /// What the player is doing.
@@ -160,6 +160,13 @@ enum Opened {
     Elsewhere { retry: bool },
     /// The catalog could not be reached right now; no track is to blame.
     Unavailable(String),
+}
+
+/// What to do after an entry finishes or fails.
+enum Advance {
+    Play(usize),
+    Wrap,
+    Stop,
 }
 
 /// Which way a skip goes.
@@ -1072,8 +1079,14 @@ impl Player {
             let closed = self.recorder.last_closed();
             let open = self.recorder.open().map(|listen| listen.started.listen_id);
             self.recorder.fold(event, &time);
-            let heard = self.recorder.last_closed() != closed;
-            self.follow(event, heard);
+            let ended = self
+                .recorder
+                .last_closed()
+                .filter(|&end| Some(end) != closed);
+            if matches!(ended, Some((_, EndReason::Finished))) {
+                self.begin_run();
+            }
+            self.follow(event, ended.is_some());
             self.mirror(event);
             // A new listen, not a seek within the one open, or one a resume
             // carried on through an output opened again.
@@ -1115,11 +1128,6 @@ impl Player {
     }
 
     fn follow(&mut self, event: &Event, heard: bool) {
-        // Opening a file or joining a prepared span can still leave the
-        // decoder unable to play even the first frame.
-        if matches!(event, Event::Began { .. }) {
-            self.failures_in_a_row = 0;
-        }
         let Event::Ended {
             span, played, end, ..
         } = event
@@ -1131,7 +1139,11 @@ impl Player {
         };
         active.loaded.ended = Some(*played);
         match end {
-            End::Joined { next } | End::Skipped { next } => self.joined(*next),
+            End::Skipped { next } => {
+                self.begin_run();
+                self.joined(*next);
+            }
+            End::Joined { next } => self.joined(*next),
             End::Drained | End::Failed(_) => active.ran_out = Some((end.clone(), heard)),
             End::Replaced => {}
         }
@@ -1153,6 +1165,7 @@ impl Player {
                 if let Some(loaded) = self.phase.loaded_mut().filter(|l| l.span == span) {
                     loaded.from_ms = i64::try_from(position_ms).unwrap_or(i64::MAX);
                     loaded.from_count = played.count();
+                    self.begin_run();
                     self.seeks += 1;
                     self.taken_at = None;
                     self.changed();
@@ -1164,7 +1177,7 @@ impl Player {
                 self.changed();
             }
             Event::RemoteResumed if on_device && matches!(self.phase, Phase::Paused(_)) => {
-                self.failures_in_a_row = 0;
+                self.begin_run();
                 let unsaid = self.phase.resume_paused();
                 self.taken_at = None;
                 self.went_on = true;
@@ -1342,8 +1355,8 @@ impl Player {
     ///
     /// The track prepared is let go only once that is taken in: should the
     /// output have run on into it meanwhile, it is the entry left, and the
-    /// place saved is in it. Returns whether leaving closed a listen.
-    fn leave(&mut self, server: &ServerStore, reason: EndReason) -> bool {
+    /// place saved is in it.
+    fn leave(&mut self, server: &ServerStore, reason: EndReason) {
         let before = self.recorder.last_closed();
         self.recorder.note(reason);
         if self.phase.loaded().is_some() {
@@ -1373,14 +1386,12 @@ impl Player {
             None => {}
         }
         self.save(server);
-        closed.is_some()
     }
 
     /// Opens the current entry at the current position and plays it. An
     /// entry none of whose copies opens is marked failed and the next is
-    /// tried. Three consecutive entries that fail before their first
-    /// frame stop playback. An output that cannot be opened leaves the
-    /// entry as it is, and the player paused on it where it was.
+    /// tried. An output that cannot be opened leaves the entry as it is,
+    /// and the player paused on it where it was.
     fn start(&mut self, server: &ServerStore, library: &dyn Catalog) -> Result<(), Error> {
         self.start_entry(server, library, true)
     }
@@ -1554,29 +1565,17 @@ impl Player {
                         self.recorder.close_held(EndReason::Error, now);
                         self.save(server);
                     }
-                    self.events.push(PlayerEvent::Failed {
-                        entry: entry.entry_id,
-                        reason: failure.to_string(),
-                    });
-                    self.mark_failed(server, failure.reason, held)?;
-                    let next = self.current.and_then(|index| self.queue.after(index));
-                    // With repeat all the last goes round to the first, as at
-                    // the end of a track, but never to itself.
-                    let round =
-                        next.is_none() && self.repeat == Repeat::All && self.queue.len() > 1;
-                    if self.failures_in_a_row >= FAILURES_BEFORE_STOP || (next.is_none() && !round)
-                    {
-                        return self.stop_here(server);
-                    }
-                    if round {
-                        self.phase = Phase::buffering(None);
-                        self.position_ms = 0;
-                        self.resume_listen = None;
-                        return self.wrap(StartReason::AutoAdvance, server, library);
-                    }
-                    self.current = next;
+                    self.report_failure(server, failure.to_string(), Some(failure.reason))?;
                     self.position_ms = 0;
                     self.resume_listen = None;
+                    match self.automatic_step(false) {
+                        Advance::Stop => return self.stop_here(server),
+                        Advance::Wrap => {
+                            self.phase = Phase::buffering(None);
+                            return self.wrap(StartReason::AutoAdvance, server, library);
+                        }
+                        Advance::Play(next) => self.current = Some(next),
+                    }
                     self.start_reason = StartReason::AutoAdvance;
                 }
             }
@@ -1720,6 +1719,20 @@ impl Player {
         })
     }
 
+    /// A deliberate transport action or a normal finish starts a fresh run.
+    /// This is independent of the start reason saved in history: an automatic
+    /// refetch can reuse a user pick without breaking a run of errors.
+    fn begin_run(&mut self) {
+        self.failures_in_a_row = 0;
+    }
+
+    fn user_pick(&mut self) {
+        self.begin_run();
+        self.position_ms = 0;
+        self.resume_listen = None;
+        self.start_reason = StartReason::UserPick;
+    }
+
     /// Moves to the entry at `index` from its beginning, playing it if the
     /// player was playing.
     fn go_to(
@@ -1856,10 +1869,7 @@ impl Player {
                 });
             }
         };
-        self.position_ms = 0;
-        self.resume_listen = None;
-        self.start_reason = StartReason::UserPick;
-        self.failures_in_a_row = 0;
+        self.user_pick();
         self.fetched.clear();
         self.queue_changed();
         self.start(server, library)?;
@@ -1926,10 +1936,12 @@ impl Player {
         }
         self.sync(server);
         self.taken_at = None;
+        if self.status().wants_sound() || self.current.is_none() {
+            return self.receipt(server, request);
+        }
+        self.begin_run();
         match &self.phase {
-            Phase::Playing(_) | Phase::Buffering { .. } => {}
             Phase::Paused(PausedTrack::Loaded(active)) => {
-                self.failures_in_a_row = 0;
                 let span = active.loaded.span;
                 // A stale output would stall: it is closed, and opened again.
                 if !self.output_closed && self.renderer.stale() {
@@ -1968,7 +1980,7 @@ impl Player {
                 }
                 self.changed();
             }
-            _ if self.current.is_some() => {
+            _ => {
                 let library = library.ok_or(no_library())?;
                 // Paused before it was fetched, it starts for the reason it
                 // was to, or the one a skip or a queue edit gave it since.
@@ -1979,12 +1991,10 @@ impl Player {
                         StartReason::UserPick
                     };
                 }
-                self.failures_in_a_row = 0;
                 self.find_listener(server, library)?;
                 self.start(server, library)?;
                 self.changed();
             }
-            _ => {}
         }
         self.receipt(server, request)
     }
@@ -2054,6 +2064,7 @@ impl Player {
             .entry()
             .is_some_and(|current| current.entry_id == entry)
         {
+            self.begin_run();
             self.seek_to(position_ms, EndReason::Jump, server, library)?;
             self.changed();
         }
@@ -2214,7 +2225,7 @@ impl Player {
         let mut restarting = false;
         if let (true, Some(index)) = (on_it, self.current) {
             let library = library.ok_or(no_library())?;
-            self.failures_in_a_row = 0;
+            self.begin_run();
             let before = match self.repeat {
                 Repeat::All => self.queue.before(index).or_else(|| self.queue.last()),
                 Repeat::Off | Repeat::One => self.queue.before(index),
@@ -2339,18 +2350,8 @@ impl Player {
             Some((End::Failed(failed), heard)) => {
                 self.blame_copy(library);
                 self.leave(server, EndReason::Error);
-                if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
-                    self.events.push(PlayerEvent::Failed {
-                        entry,
-                        reason: failed,
-                    });
-                }
-                let marked = if heard {
-                    Ok(())
-                } else {
-                    self.mark_failed(server, "unreadable", heard)
-                };
-                marked.and_then(|()| self.advance(false, server, library))
+                self.report_failure(server, failed, (!heard).then_some("unreadable"))
+                    .and_then(|()| self.advance(false, server, library))
             }
             Some((End::Joined { .. }, _)) => {
                 // It ran into a track taken out of the queue, which stops.
@@ -2580,24 +2581,26 @@ impl Player {
         Ok(())
     }
 
-    /// Marks the failure in the queue and the store. Only entries that
-    /// failed before their first frame count towards the stop limit.
-    fn mark_failed(
+    /// Every track error is reported. A decode error after audio began
+    /// ends the listen in error without marking the entry unplayable.
+    fn report_failure(
         &mut self,
         server: &ServerStore,
-        reason: &str,
-        heard: bool,
+        reason: String,
+        mark: Option<&str>,
     ) -> Result<(), Error> {
-        let player_id = self.setup.player_id;
-        let Some(entry) = self.entry_mut() else {
+        let Some(entry) = self.entry().map(|entry| entry.entry_id) else {
             return Ok(());
         };
-        mark_failed(server, player_id, entry.row, reason.to_owned())?;
-        entry.failed_reason = Some(reason.to_owned());
-        if !heard {
-            self.failures_in_a_row += 1;
+        self.events.push(PlayerEvent::Failed { entry, reason });
+        let player_id = self.setup.player_id;
+        if let Some(mark) = mark
+            && let Some(entry) = self.entry_mut()
+        {
+            mark_failed(server, player_id, entry.row, mark.to_owned())?;
+            entry.failed_reason = Some(mark.to_owned());
+            self.queue_changed();
         }
-        self.queue_changed();
         Ok(())
     }
 
@@ -2667,20 +2670,8 @@ impl Player {
         if failure.reason == "unreadable" {
             self.blame_copy(library);
         }
-        // A seek can drain the track's end event before the renderer
-        // refuses the seek. Then the listen is already closed.
-        let ended_after_audio = self
-            .phase
-            .active()
-            .is_some_and(|a| matches!(a.ran_out, Some((_, true))));
-        let closed = self.leave(server, EndReason::Error);
-        if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
-            self.events.push(PlayerEvent::Failed {
-                entry,
-                reason: failure.to_string(),
-            });
-            self.mark_failed(server, failure.reason, closed || ended_after_audio)?;
-        }
+        self.leave(server, EndReason::Error);
+        self.report_failure(server, failure.to_string(), Some(failure.reason))?;
         self.advance(false, server, library)
     }
 
@@ -2691,33 +2682,41 @@ impl Player {
         save_player_place(server, self.setup.player_id, (self.entry_row(), 0, None))
     }
 
-    /// Moves on from a track that ended, played to its end (`finished`)
-    /// or not: to the same entry again with repeat one, to the next in play
-    /// order, round to the first with repeat all, or to a stop at the end.
+    /// Both the open loop and the end of a loaded track come here once
+    /// per entry. An error skips repeat-one and never wraps to itself.
+    fn automatic_step(&mut self, finished: bool) -> Advance {
+        let next = if finished {
+            self.following()
+        } else {
+            self.failures_in_a_row += 1;
+            if self.failures_in_a_row >= FAILURES_BEFORE_STOP {
+                return Advance::Stop;
+            }
+            self.current.and_then(|index| self.queue.after(index))
+        };
+        if let Some(next) = next {
+            Advance::Play(next)
+        } else if self.current.is_some()
+            && self.repeat == Repeat::All
+            && (finished || self.queue.len() > 1)
+        {
+            Advance::Wrap
+        } else {
+            Advance::Stop
+        }
+    }
+
     fn advance(
         &mut self,
         finished: bool,
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<(), Error> {
-        // A track that failed is not played again, whatever repeat says.
-        let next = if finished {
-            self.following()
-        } else {
-            self.current.and_then(|index| self.queue.after(index))
-        };
-        match (next, library) {
-            _ if self.failures_in_a_row >= FAILURES_BEFORE_STOP => self.stop_here(server)?,
-            (Some(next), Some(library)) => {
-                let reason = self.follows_by(next);
-                self.go_to(next, reason, server, library)?;
+        match (self.automatic_step(finished), library) {
+            (Advance::Play(next), Some(library)) => {
+                self.go_to(next, self.follows_by(next), server, library)?;
             }
-            // A failed entry goes round only to another, never to itself.
-            (None, Some(library))
-                if self.current.is_some()
-                    && self.repeat == Repeat::All
-                    && (finished || self.queue.len() > 1) =>
-            {
+            (Advance::Wrap, Some(library)) => {
                 self.wrap(StartReason::AutoAdvance, server, library)?;
             }
             _ => self.stop_here(server)?,
