@@ -1091,6 +1091,34 @@ fn disabled_player_does_not_compete_for_an_enabled_players_correction() {
 }
 
 #[test]
+fn making_an_ignored_player_ready_reconciles_its_log_before_sending() {
+    let at = rig();
+    let setup = |setup| {
+        at.library
+            .change_sync_target(
+                request(),
+                at.target,
+                crate::sync::TargetChanges {
+                    setup: Some(setup),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    at.read(&line(T0 - HOUR, 240_000, KITES));
+    setup(ritornel_contract::DeviceSetup::Ignored);
+    restore(&at);
+    at.scrobbled(T0 - HOUR - 240_000, "Paper Kites (Single)");
+    assert!(at.library.history().release_hold(at.account).unwrap());
+    assert_eq!(at.plan(), 0);
+    assert!(at.rows("SELECT state FROM history_delivery").is_empty());
+    setup(ritornel_contract::DeviceSetup::Ready);
+    assert_eq!(at.plan(), 0);
+    assert!(at.due().is_empty());
+    assert_eq!(at.rows("SELECT state FROM history_delivery"), ["accepted"]);
+}
+
+#[test]
 fn opting_back_in_reconciles_an_already_queued_play() {
     let at = rig();
     at.read(&line(T0 - HOUR, 240_000, KITES));
