@@ -1263,6 +1263,437 @@ fn an_entry_none_of_whose_copies_opens_is_marked_failed_and_three_in_a_row_stop_
     assert_eq!(rig.player.state().current.unwrap().index, 1);
 }
 
+mod consecutive_failures {
+    use super::{Direction, EndReason, Rig, Status, file, playback_session, queue};
+    use crate::{PlayerEvent, Repeat};
+
+    #[test]
+    fn repeat_all_stops_on_the_third_unheard_decode_failure() {
+        let mut rig = Rig::new();
+        rig.fake.cut(file(0), 0);
+        rig.fake.cut(file(1), 0);
+        rig.set(None, Some(Repeat::All));
+        rig.play_tracks(&[0, 1]);
+        let entries = rig.queue();
+        for index in [0, 1, 0] {
+            assert_eq!(rig.player.status(), Status::Playing);
+            assert_eq!(rig.entry(), entries[index].0);
+            rig.fake.advance(10);
+            let events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+            assert_eq!(Rig::failed(&events), 1);
+            assert!(events.contains(&PlayerEvent::State));
+        }
+        assert_eq!(rig.player.status(), Status::Stopped);
+        assert_eq!(rig.entry(), entries[0].0);
+        assert_eq!(rig.fake.loads(), [(file(0), 0), (file(1), 0), (file(0), 0)]);
+        assert!(rig.staged().is_empty());
+
+        let stored = queue(&rig.server, rig.identity.server_id).unwrap();
+        let session = playback_session(&rig.server, rig.identity.server_id).unwrap();
+        assert_eq!(session.current, Some(stored[0].row));
+        assert_eq!(session.position_ms, 0);
+        let live = rig.queue();
+        assert_eq!(stored.len(), entries.len());
+        for (i, entry) in stored.iter().enumerate() {
+            assert_eq!(entry.failed_reason.as_deref(), Some("unreadable"));
+            assert_eq!(live[i].2, entry.failed_reason);
+        }
+        assert!(rig.restart(0xb1).is_empty());
+        assert_eq!(rig.player.status(), Status::Paused);
+        assert_eq!(rig.entry(), entries[0].0);
+        assert_eq!(rig.queue(), live);
+    }
+
+    #[test]
+    fn open_and_decode_failures_share_the_limit_in_either_order() {
+        for (tracks, ticks) in [([0, 1, 0, 2], 1), ([1, 0, 1, 2], 2)] {
+            let mut rig = Rig::new();
+            rig.fake.gapless();
+            rig.fake.broken(file(0), "missing");
+            rig.fake.cut(file(1), 0);
+            rig.play_tracks(&tracks);
+            for _ in 0..ticks {
+                assert_eq!(rig.player.status(), Status::Playing);
+                rig.pass(10);
+            }
+            assert_eq!(rig.player.status(), Status::Stopped);
+            let entries = rig.queue();
+            assert_eq!(rig.entry(), entries[2].0);
+            assert!(entries[..3].iter().all(|entry| entry.2.is_some()));
+            assert_eq!(entries[3].2, None);
+            assert!(rig.staged().is_empty());
+        }
+    }
+
+    #[test]
+    fn audible_decode_error_counts_after_open_and_unheard_failures() {
+        let mut rig = Rig::new();
+        rig.fake.broken(file(0), "missing");
+        rig.fake.cut(file(1), 0);
+        rig.fake.cut(file(2), 5);
+        rig.play_tracks(&[0, 1, 2, 1, 0, 3]);
+        rig.pass(10);
+        rig.pass(10);
+        assert_eq!(rig.player.status(), Status::Stopped);
+        assert_eq!(rig.entry(), rig.queue()[2].0);
+        assert_eq!(rig.queue()[2].2, None);
+        let [listen] = rig.staged().try_into().unwrap();
+        assert_eq!(listen.heard.played_ms, 5);
+        assert_eq!(listen.ended.unwrap().end_reason, EndReason::Error);
+        rig.skip(Direction::Next);
+        rig.resume();
+        rig.pass(10);
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.appearance(), rig.tracks[3]);
+    }
+
+    #[test]
+    fn repeat_all_stops_after_three_errors_regardless_of_audio_duration() {
+        for ms in [5, 1_200, 60_000] {
+            let mut rig = Rig::new();
+            rig.fake.cut(file(0), ms);
+            rig.fake.cut(file(1), ms);
+            rig.set(None, Some(Repeat::All));
+            rig.play_tracks(&[0, 1]);
+            let elapsed = i64::try_from(ms).unwrap();
+            for index in [0, 1, 0] {
+                assert_eq!(rig.player.status(), Status::Playing);
+                assert_eq!(rig.appearance(), rig.tracks[index]);
+                rig.fake.advance(ms);
+                rig.between_ticks(elapsed);
+                rig.tick();
+            }
+            assert_eq!(rig.player.status(), Status::Stopped, "failed after {ms} ms");
+            assert_eq!(rig.entry(), rig.queue()[0].0);
+            assert!(rig.queue().iter().all(|entry| entry.2.is_none()));
+            let listens = rig.staged();
+            assert_eq!(listens.len(), 3);
+            for listen in listens {
+                assert_eq!(listen.heard.played_ms, elapsed);
+                assert_eq!(listen.ended.unwrap().end_reason, EndReason::Error);
+            }
+        }
+    }
+
+    #[test]
+    fn short_finish_between_pairs_of_errors_keeps_playing() {
+        let mut rig = Rig::new();
+        rig.fake.cut(file(0), 5);
+        rig.fake.track(file(1), 5);
+        rig.play_tracks(&[0, 0, 1, 0, 0, 2]);
+        for _ in 0..5 {
+            rig.pass(10);
+        }
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.appearance(), rig.tracks[2]);
+        let listens = rig.staged();
+        assert_eq!(listens.len(), 5);
+        assert_eq!(
+            listens[2].ended.as_ref().unwrap().end_reason,
+            EndReason::Finished
+        );
+    }
+
+    #[test]
+    fn gapless_join_alone_does_not_reset_the_count() {
+        for (length, status, current) in [(0, Status::Stopped, 2), (5, Status::Playing, 3)] {
+            let mut rig = Rig::new();
+            rig.fake.gapless();
+            rig.fake.broken(file(0), "missing");
+            rig.fake.track(file(1), length);
+            rig.fake.cut(file(2), 0);
+            rig.play_tracks(&[0, 0, 1, 2, 3]);
+            assert_eq!(rig.fake.queued(), Some(file(2)));
+            rig.pass(10);
+            assert_eq!(rig.player.status(), status);
+            assert_eq!(rig.appearance(), rig.tracks[current]);
+        }
+    }
+
+    #[test]
+    fn resume_after_a_stop_gets_three_fresh_attempts() {
+        let mut rig = Rig::new();
+        rig.fake.cut(file(0), 0);
+        rig.set(None, Some(Repeat::All));
+        rig.play_tracks(&[0, 0]);
+        for _ in 0..3 {
+            rig.pass(10);
+        }
+        assert_eq!(rig.player.status(), Status::Stopped);
+        rig.resume();
+        for _ in 0..3 {
+            assert_eq!(rig.player.status(), Status::Playing);
+            rig.pass(10);
+        }
+        assert_eq!(rig.player.status(), Status::Stopped);
+    }
+
+    #[test]
+    fn resuming_before_the_first_frame_starts_a_new_run() {
+        for remote in [false, true] {
+            let mut rig = Rig::new();
+            rig.fake.broken(file(0), "missing");
+            rig.fake.cut(file(1), 0);
+            rig.play_tracks(&[0, 0, 1, 2]);
+            rig.pause();
+            if remote {
+                rig.fake.remote(crate::Event::RemoteResumed);
+                rig.tick();
+            } else {
+                rig.resume();
+            }
+            rig.pass(10);
+            assert_eq!(rig.player.status(), Status::Playing, "remote: {remote}");
+            assert_eq!(rig.appearance(), rig.tracks[2]);
+        }
+    }
+
+    #[test]
+    fn redundant_resume_does_not_extend_the_run() {
+        let mut rig = Rig::new();
+        rig.fake.broken(file(0), "missing");
+        rig.fake.cut(file(1), 5);
+        rig.play_tracks(&[0, 0, 1, 2]);
+        rig.resume();
+        rig.fake.remote(crate::Event::RemoteResumed);
+        rig.pass(10);
+        assert_eq!(rig.player.status(), Status::Stopped);
+        assert_eq!(rig.entry(), rig.queue()[2].0);
+    }
+
+    #[test]
+    fn seeking_starts_a_fresh_run_without_changing_the_listen() {
+        for remote in [false, true] {
+            let mut rig = Rig::new();
+            rig.fake.broken(file(0), "missing");
+            rig.fake.cut(file(1), 50);
+            rig.play_tracks(&[0, 0, 1, 2]);
+            rig.pass(5);
+            let listen = rig.player.open_listen().unwrap();
+            if remote {
+                let progress = rig.fake.renderer().progress();
+                rig.fake.remote(crate::Event::RemoteSeek {
+                    span: progress.span,
+                    played: progress.played,
+                    position_ms: 20,
+                });
+                rig.tick();
+            } else {
+                rig.seek(20);
+            }
+            rig.pass(50);
+            assert_eq!(rig.player.status(), Status::Playing);
+            assert_eq!(rig.appearance(), rig.tracks[2]);
+            let [staged] = rig.staged().try_into().unwrap();
+            assert_eq!(staged.started.listen_id, listen);
+            assert_eq!(staged.started.start_reason.as_str(), "auto_advance");
+            assert_eq!(staged.ended.unwrap().end_reason, EndReason::Error);
+        }
+    }
+
+    #[test]
+    fn removing_the_current_entry_starts_a_new_run() {
+        let mut rig = Rig::new();
+        rig.fake.broken(file(0), "missing");
+        rig.fake.cut(file(2), 0);
+        rig.play_tracks(&[0, 0, 1, 2, 3]);
+        let request = rig.request("queue.remove");
+        let playing = [rig.entry()];
+        rig.player
+            .remove(request, None, &playing, &rig.server, Some(&rig.library))
+            .unwrap();
+        rig.pass(10);
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.appearance(), rig.tracks[3]);
+    }
+
+    #[test]
+    fn stale_output_reopen_counts_an_unheard_failure() {
+        let mut rig = Rig::new();
+        rig.fake.broken(file(0), "missing");
+        rig.play_tracks(&[0, 0, 1, 2]);
+        rig.fake.go_stale();
+        rig.fake.broken(file(1), "unreadable");
+        rig.pass(1_000);
+        assert_eq!(rig.queue()[2].2.as_deref(), Some("unreadable"));
+        assert!(rig.staged().is_empty());
+        assert_eq!(rig.player.status(), Status::Stopped);
+        assert_eq!(rig.entry(), rig.queue()[2].0);
+    }
+
+    #[test]
+    fn failed_reopen_after_audio_counts_once() {
+        for reason in ["unreadable", "missing"] {
+            let mut rig = Rig::new();
+            rig.fake.broken(file(1), "missing");
+            rig.play_tracks(&[0, 1, 1, 2]);
+            rig.pass(1_000);
+            rig.fake.go_stale();
+            rig.fake.broken(file(0), reason);
+            rig.pass(1_000);
+            let [listen] = rig.staged().try_into().unwrap();
+            assert_eq!(listen.ended.unwrap().end_reason, EndReason::Error);
+            assert_eq!(listen.heard.played_ms, 1_000);
+            assert_eq!(rig.player.status(), Status::Stopped, "{reason}");
+            assert_eq!(rig.entry(), rig.queue()[2].0);
+        }
+    }
+
+    #[test]
+    fn failed_reopen_after_drain_counts_once() {
+        for reason in ["missing", "unreadable"] {
+            let mut rig = Rig::new();
+            rig.fake.broken(file(1), "missing");
+            rig.play_tracks(&[0, 1, 1, 2]);
+            rig.fake.advance(240_000);
+            rig.between_ticks(240_000);
+            rig.pause();
+            rig.fake.go_stale();
+            // A tick here would move on from the drained track before resume.
+            rig.between_ticks(1_000);
+            rig.fake.broken(file(0), reason);
+            rig.resume();
+            assert_eq!(rig.fake.closes(), 1);
+            assert_eq!(rig.queue()[0].2.as_deref(), Some(reason));
+            assert_eq!(rig.player.status(), Status::Stopped);
+            assert_eq!(rig.entry(), rig.queue()[2].0);
+            let [listen] = rig.staged().try_into().unwrap();
+            assert_eq!(listen.heard.played_ms, 240_000);
+            assert_eq!(listen.ended.unwrap().end_reason, EndReason::Finished);
+        }
+    }
+
+    #[test]
+    fn removing_a_track_as_it_joins_keeps_the_previous_finish() {
+        for seek in [false, true] {
+            let mut rig = Rig::new();
+            rig.fake.gapless();
+            rig.fake.broken(file(2), "missing");
+            if seek {
+                rig.play_tracks(&[0, 1, 2, 2, 3]);
+            } else {
+                // An earlier error must not carry across the completed track.
+                rig.play_tracks(&[2, 0, 1, 2, 2, 3]);
+            }
+            let queue = rig.queue();
+            let entries = &queue[queue.len() - 5..];
+            rig.fake.advance(239_995);
+            rig.between_ticks(239_995);
+            // The output crosses the join inside cancel_next, after remove's sync.
+            rig.busy(10);
+            let request = rig.request("queue.remove");
+            rig.player
+                .remove(
+                    request,
+                    None,
+                    &[entries[1].0],
+                    &rig.server,
+                    Some(&rig.library),
+                )
+                .unwrap();
+            rig.busy(0);
+            assert_eq!(rig.fake.in_hand(), Some(file(1)));
+            assert_eq!(rig.entry(), entries[0].0);
+            if seek {
+                rig.fake.rewrite_loaded();
+                rig.seek(5_000);
+                assert_eq!(rig.queue()[0].2.as_deref(), Some("file_changed"));
+                assert_eq!(rig.player.status(), Status::Stopped);
+                assert_eq!(rig.entry(), entries[3].0);
+            } else {
+                rig.tick();
+                assert_eq!(rig.player.status(), Status::Playing);
+                assert_eq!(rig.entry(), entries[4].0);
+            }
+            assert_eq!(rig.player.state().position_ms, 0);
+            let [first, removed] = rig.staged().try_into().unwrap();
+            assert_eq!(first.heard.played_ms, 240_000);
+            assert_eq!(first.ended.unwrap().end_reason, EndReason::Finished);
+            assert_eq!(removed.started.appearance, rig.tracks[1]);
+            assert_eq!(removed.heard.played_ms, 5);
+            let reason = if seek {
+                EndReason::Error
+            } else {
+                EndReason::Removed
+            };
+            assert_eq!(removed.ended.unwrap().end_reason, reason);
+        }
+    }
+
+    #[test]
+    fn failed_seek_counts_even_if_the_previous_listen_already_ended() {
+        for (elapsed, reason) in [(1_000, EndReason::Error), (240_000, EndReason::Finished)] {
+            let mut rig = Rig::new();
+            rig.fake.broken(file(1), "missing");
+            rig.play_tracks(&[0, 1, 1, 2]);
+            // The seek can be the first call to learn the track drained.
+            rig.fake.advance(elapsed);
+            rig.between_ticks(elapsed.try_into().unwrap());
+            rig.fake.rewrite_loaded();
+            rig.seek(5_000);
+            assert_eq!(rig.queue()[0].2.as_deref(), Some("file_changed"));
+            let [listen] = rig.staged().try_into().unwrap();
+            assert_eq!(listen.ended.unwrap().end_reason, reason);
+            assert_eq!(rig.player.status(), Status::Stopped, "elapsed: {elapsed}");
+            assert_eq!(rig.entry(), rig.queue()[2].0);
+        }
+    }
+
+    #[test]
+    fn failed_refetch_after_a_drained_seek_counts_once() {
+        let mut rig = Rig::new();
+        rig.elsewhere(&[0]);
+        rig.fake.track(file(0), 5);
+        rig.fake.broken(file(1), "missing");
+        rig.fake.broken(file(2), "missing");
+        rig.play(0);
+        rig.hand_back_arriving(rig.player.wanted().unwrap(), 10);
+        rig.fake.advance(5);
+        rig.between_ticks(5);
+        rig.seek(5_000);
+        let fetch = rig.player.wanted().unwrap();
+        assert_eq!(fetch.position_ms, 5_000);
+        rig.fetched(fetch, Err("missing".into()));
+        let [listen] = rig.staged().try_into().unwrap();
+        assert_eq!(listen.ended.unwrap().end_reason, EndReason::Finished);
+        assert_eq!(rig.player.status(), Status::Stopped);
+        assert_eq!(rig.entry(), rig.queue()[2].0);
+    }
+
+    #[test]
+    fn automatic_refetch_preserves_the_run_and_listen() {
+        let mut rig = Rig::new();
+        rig.fake.broken(file(0), "missing");
+        rig.fake.broken(file(1), "missing");
+        rig.elsewhere(&[2]);
+        rig.play(0);
+        rig.hand_back_arriving(rig.player.wanted().unwrap(), 5);
+        rig.fake.cut_off("interrupted");
+        rig.pass(10);
+        let fetch = rig.player.wanted().unwrap();
+        assert_eq!(fetch.position_ms, 5);
+        rig.fetched(fetch, Err("missing".into()));
+        let [listen] = rig.staged().try_into().unwrap();
+        assert_eq!(listen.started.start_reason.as_str(), "auto_advance");
+        assert_eq!(listen.heard.played_ms, 5);
+        assert_eq!(listen.ended.unwrap().end_reason, EndReason::Error);
+        assert_eq!(rig.player.status(), Status::Stopped);
+        assert_eq!(rig.entry(), rig.queue()[2].0);
+    }
+
+    #[test]
+    fn manual_skip_starts_a_new_run() {
+        let mut rig = Rig::new();
+        rig.fake.broken(file(0), "missing");
+        rig.fake.cut(file(2), 0);
+        rig.play_tracks(&[0, 0, 1, 2, 3]);
+        rig.skip(Direction::Next);
+        rig.pass(10);
+        assert_eq!(rig.player.status(), Status::Playing);
+        assert_eq!(rig.appearance(), rig.tracks[3]);
+    }
+}
+
 #[test]
 fn a_sender_whose_wall_clock_is_an_hour_fast_still_dates_the_play_by_its_age() {
     let mut rig = Rig::new();

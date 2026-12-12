@@ -1294,6 +1294,21 @@ pub(crate) mod fake {
             self.state().hear(event);
         }
 
+        /// The device advances to its queued track before the current one ends.
+        pub(crate) fn skip_to_next(&self) {
+            let mut state = self.state();
+            let span = state.loaded.take().unwrap();
+            let (next, path) = state.next.take().unwrap();
+            let at = stamp(state.now_ms());
+            state.install(next, &path, 0, true);
+            state.say(Event::Ended {
+                span: span.span,
+                played: Played::frames(span.frames, RATE),
+                at,
+                end: End::Skipped { next },
+            });
+        }
+
         /// The renderer says `event` of its device when it is drained after
         /// `drains` times more.
         pub(crate) fn remote_after(&self, drains: usize, event: Event) {

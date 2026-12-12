@@ -391,10 +391,7 @@ impl Player {
         self.fetched.clear();
         self.leave(server, EndReason::Jump);
         self.current = Some(index);
-        self.position_ms = 0;
-        self.resume_listen = None;
-        self.start_reason = StartReason::UserPick;
-        self.failures_in_a_row = 0;
+        self.user_pick();
         self.start(server, library)?;
         self.changed();
         self.receipt(server, request)
@@ -475,8 +472,7 @@ impl Player {
         }
         self.queue_changed();
         if plays {
-            self.start_reason = StartReason::UserPick;
-            self.failures_in_a_row = 0;
+            self.user_pick();
             self.start(server, library)?;
         }
         self.changed();
@@ -547,9 +543,7 @@ impl Player {
             Err(done) => return Ok(done),
         };
         if on_it {
-            self.position_ms = 0;
-            self.resume_listen = None;
-            self.start_reason = StartReason::UserPick;
+            self.user_pick();
             match (self.current, library) {
                 (Some(_), Some(library)) if self.status().wants_sound() => {
                     self.start(server, library)?;
