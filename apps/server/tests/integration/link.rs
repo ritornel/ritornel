@@ -277,8 +277,16 @@ async fn invite_with_role(hub: &Server, client: &Client, role: Option<TokenRole>
 /// nothing has been asked of it by then, and a slow machine can keep it from
 /// answering for the few seconds a satellite gives it.
 async fn join(client: &Client, link: &str) -> Result<LinkStatus, ritornel_client::Error> {
+    join_as(client, key(), link).await
+}
+
+async fn join_as(
+    client: &Client,
+    command: Id,
+    link: &str,
+) -> Result<LinkStatus, ritornel_client::Error> {
     let params = LinkManageParams::Join {
-        command_id: key().into(),
+        command_id: command.into(),
         link: SecretUrl::new(link.to_owned()),
     };
     loop {
