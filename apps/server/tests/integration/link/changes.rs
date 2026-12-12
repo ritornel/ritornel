@@ -1487,49 +1487,50 @@ async fn delayed_join(
     (relay, joining)
 }
 
+async fn interrupt_creation(scratch: &Scratch, desk_client: &Client) -> LibraryCreateParams {
+    let create = LibraryCreateParams {
+        command_id: key().into(),
+    };
+    let db = server_db(scratch, "desk");
+    db.execute_batch(
+        "CREATE TRIGGER abort_claim BEFORE UPDATE OF role ON server_identity
+             WHEN NEW.role = 'hub' BEGIN SELECT RAISE(ABORT, 'claim interrupted'); END",
+    )
+    .unwrap();
+    let failed = desk_client
+        .call::<LibraryCreate>(&create)
+        .await
+        .unwrap_err();
+    db.execute_batch("DROP TRIGGER abort_claim").unwrap();
+    assert_eq!(code(&failed), Some(ErrorCode::Internal), "{failed}");
+    create
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupted_creation_blocks_join() {
     bounded(async {
         let scratch = Scratch::new();
         let (hub, hub_client, desk, desk_client) = two(&scratch).await;
-        let create = LibraryCreateParams {
-            command_id: key().into(),
-        };
-        let db = server_db(&scratch, "desk");
-        db.execute_batch(
-            "CREATE TRIGGER abort_claim BEFORE UPDATE OF role ON server_identity
-             WHEN NEW.role = 'hub' BEGIN SELECT RAISE(ABORT, 'claim interrupted'); END",
-        )
-        .unwrap();
-        let failed = desk_client
-            .call::<LibraryCreate>(&create)
-            .await
-            .unwrap_err();
-        db.execute_batch("DROP TRIGGER abort_claim").unwrap();
-        assert_eq!(code(&failed), Some(ErrorCode::Internal), "{failed}");
+        let create = interrupt_creation(&scratch, &desk_client).await;
         let path = scratch.data_dir("desk").join("library.db");
         let local = ritornel_engine::LibraryStore::check(&path, desk.server_id()).unwrap();
         let before = std::fs::read(&path).unwrap();
         assert_eq!(status(&desk_client).await.role, ServerRole::Unassigned);
 
-        // A refused join records no receipt. A fresh invite under the same
-        // command ID still meets the same local library.
+        // A local refusal must leave both the invite and the hub untouched.
         let command = key();
+        let link = invite(&hub, &hub_client).await;
         for _ in 0..2 {
-            let refused = join_as(&desk_client, command, &invite(&hub, &hub_client).await)
-                .await
-                .unwrap_err();
+            let refused = join_as(&desk_client, command, &link).await.unwrap_err();
             assert_eq!(code(&refused), Some(ErrorCode::Conflict), "{refused}");
-            assert_eq!(
-                reason(&refused).as_deref(),
-                Some("link_changed"),
-                "{refused}"
-            );
+            assert_eq!(reason(&refused), None);
+            assert!(status(&hub_client).await.satellites.is_empty());
+            assert_eq!(active(&scratch), 0);
         }
         let held = status(&desk_client).await;
         assert_eq!((held.role, held.hub), (ServerRole::Unassigned, None));
         assert!(std::fs::read(&path).unwrap() == before);
-        drop((db, desk_client));
+        drop(desk_client);
         desk.stop().await.unwrap();
 
         // Startup claims that same library, including the original receipt.
@@ -1543,27 +1544,76 @@ async fn interrupted_creation_blocks_join() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn local_creation_wins_while_join_waits_for_the_hub() {
+async fn existing_satellite_can_repair_its_link_with_a_local_library_present() {
     bounded(async {
         let scratch = Scratch::new();
-        let (hub, hub_client, desk, desk_client) = two(&scratch).await;
-        let (relay, joining) = delayed_join(&scratch, &hub, &hub_client, &desk).await;
-        desk_client
-            .call::<LibraryCreate>(&LibraryCreateParams {
-                command_id: key().into(),
-            })
+        let (hub, hub_client, desk, desk_client) = linked(&scratch).await;
+        // A satellite affected by an earlier interrupted creation already
+        // has a local library naming it as hub. Repair must leave it alone.
+        let path = scratch.data_dir("desk").join("library.db");
+        rusqlite::Connection::open(scratch.data_dir("hub").join("library.db"))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE library_meta SET hub_server_id =
+                 (SELECT id FROM server WHERE public_uuid = ?1)",
+                [desk.server_id().as_bytes()],
+            )
+            .unwrap();
+        ritornel_engine::LibraryStore::check(&path, desk.server_id()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        drop(desk_client);
+        desk.stop().await.unwrap();
+        let desk = start(&scratch, "desk").await;
+        let desk_client = client(&scratch, "desk", &desk).await;
+        assert_eq!(status(&desk_client).await.role, ServerRole::Satellite);
+        let repaired = join(&desk_client, &invite(&hub, &hub_client).await)
             .await
             .unwrap();
-        relay.hold(false);
-        let refused = joining.await.unwrap().unwrap_err();
-        assert_eq!(code(&refused), Some(ErrorCode::Conflict), "{refused}");
-        assert_eq!(
-            reason(&refused).as_deref(),
-            Some("link_changed"),
-            "{refused}"
-        );
-        let held = status(&desk_client).await;
-        assert_eq!((held.role, held.hub), (ServerRole::Hub, None));
+        assert_eq!(repaired.role, ServerRole::Satellite);
+        assert!(std::fs::read(&path).unwrap() == before);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_creation_wins_while_join_waits_for_the_hub() {
+    bounded(async {
+        for interrupted in [false, true] {
+            let scratch = Scratch::new();
+            let (hub, hub_client, desk, desk_client) = two(&scratch).await;
+            let (relay, joining) = delayed_join(&scratch, &hub, &hub_client, &desk).await;
+            let role = if interrupted {
+                interrupt_creation(&scratch, &desk_client).await;
+                ServerRole::Unassigned
+            } else {
+                desk_client
+                    .call::<LibraryCreate>(&LibraryCreateParams {
+                        command_id: key().into(),
+                    })
+                    .await
+                    .unwrap();
+                ServerRole::Hub
+            };
+            relay.hold(false);
+            let refused = joining.await.unwrap().unwrap_err();
+            assert_eq!(code(&refused), Some(ErrorCode::Conflict), "{refused}");
+            assert_eq!(
+                reason(&refused).as_deref(),
+                Some("link_changed"),
+                "{refused}"
+            );
+            let held = status(&desk_client).await;
+            assert_eq!((held.role, held.hub), (role, None));
+            ritornel_engine::LibraryStore::check(
+                &scratch.data_dir("desk").join("library.db"),
+                desk.server_id(),
+            )
+            .unwrap();
+        }
     })
     .await;
 }
@@ -1577,16 +1627,15 @@ async fn join_can_retry_after_a_library_read_error() {
         // A directory in the way makes the ownership check fail on every OS.
         std::fs::create_dir(&path).unwrap();
         let command = key();
-        let refused = join_as(&desk_client, command, &invite(&hub, &hub_client).await)
-            .await
-            .unwrap_err();
+        let link = invite(&hub, &hub_client).await;
+        let refused = join_as(&desk_client, command, &link).await.unwrap_err();
         assert_eq!(code(&refused), Some(ErrorCode::Internal), "{refused}");
         assert_eq!(status(&desk_client).await.role, ServerRole::Unassigned);
+        assert!(status(&hub_client).await.satellites.is_empty());
+        assert_eq!(active(&scratch), 0);
 
         std::fs::remove_dir(&path).unwrap();
-        let joined = join_as(&desk_client, command, &invite(&hub, &hub_client).await)
-            .await
-            .unwrap();
+        let joined = join_as(&desk_client, command, &link).await.unwrap();
         assert_eq!(joined.role, ServerRole::Satellite);
         assert!(!path.try_exists().unwrap());
     })

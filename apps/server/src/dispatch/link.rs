@@ -617,10 +617,20 @@ impl Core {
         })?;
         let (changes, before) = {
             let changing = self.lock_own_link();
-            (*changing, stores.server.hub_link().map_err(internal)?)
+            let before = stores.server.hub_link().map_err(internal)?;
+            // Refuse locally before the other hub spends the invite. Repairing
+            // an existing link doesn't make this server a satellite again.
+            if before.is_none() && self.holds_local_library()? {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "this server owns library.db. Restart to finish any interrupted creation, \
+                     or use a separate data directory to join another hub",
+                ));
+            }
+            (*changing, before)
         };
         match &before {
-            None if lock(&self.this).role == ServerRole::Unassigned => {}
+            None => {}
             Some(held) if held.hub == invite.hub.into() && held.hub_public_key == invite.key => {}
             Some(held) if held.hub == invite.hub.into() => {
                 return Err(RpcError::new(
@@ -637,12 +647,6 @@ impl Core {
                      link unlink`",
                 )
                 .with_reason(ErrorReason::AnotherHub));
-            }
-            None => {
-                return Err(RpcError::new(
-                    ErrorCode::Conflict,
-                    "this server already holds a library, and a satellite holds none",
-                ));
             }
         }
         link::check_routes(&invite.routes).map_err(|why| RpcError::new(ErrorCode::Invalid, why))?;
@@ -709,14 +713,15 @@ impl Core {
                 )
                 .with_reason(ErrorReason::LinkChanged));
             }
-            if self.holds_local_library()? {
+            let again = before.is_some();
+            if !again && self.holds_local_library()? {
                 return Err(RpcError::new(
                     ErrorCode::Conflict,
-                    "this server holds a library of its own and cannot join another hub",
+                    "this server acquired a library while joining. Use a separate data \
+                     directory to join another hub",
                 )
                 .with_reason(ErrorReason::LinkChanged));
             }
-            let again = before.is_some();
             // Checked again as it is written: the library the hub holds is
             // known only now, and this server may have been unlinked, or
             // linked elsewhere, meanwhile.
@@ -779,9 +784,10 @@ impl Core {
         self.link_status(stores)
     }
 
-    /// Called with `own_link` held through the join. Creation takes `stores.library`
-    /// before `own_link`, so never take it here. If the claim in `server.db`
-    /// failed, only the hub pointer in `library.db` records the creation.
+    /// Called under `own_link` before contacting the hub and again at commit.
+    /// Creation takes `stores.library` before `own_link`, so never take it
+    /// here. If the claim in `server.db` failed, only the hub pointer in
+    /// `library.db` records the creation.
     fn holds_local_library(&self) -> Result<bool, RpcError> {
         use ritornel_engine::Error as Engine;
         if lock(&self.this).role == ServerRole::Hub {
