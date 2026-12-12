@@ -131,8 +131,14 @@ impl Location {
 /// A `file:` URI that opens the database at `path` read-only, every byte
 /// but the unreserved ones percent-encoded.
 pub fn read_only_uri(path: &str) -> String {
-    let mut uri = String::with_capacity(path.len() + 16);
-    uri.push_str("file:");
+    let mut uri = String::with_capacity(path.len() + 18);
+    // Leading `/` (including Unix `//...`) needs an empty authority so
+    // SQLite never parses the first path segment as a URI host.
+    uri.push_str(if path.starts_with('/') {
+        "file://"
+    } else {
+        "file:"
+    });
     for byte in path.bytes() {
         if matches!(
             byte,
@@ -160,7 +166,10 @@ pub fn read_only_uri(path: &str) -> String {
 pub fn open_read_only_in_place(path: &Path) -> Result<Connection, Error> {
     let file = path.canonicalize().map_err(Error::Io)?;
     let mut logged = false;
-    for db in [path, file.as_path()] {
+    for db in [Some(path), (file != path).then_some(file.as_path())]
+        .into_iter()
+        .flatten()
+    {
         let mut wal = db.as_os_str().to_owned();
         wal.push("-wal");
         match std::fs::metadata(&wal) {

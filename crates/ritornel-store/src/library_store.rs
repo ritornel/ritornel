@@ -853,9 +853,25 @@ impl LibraryStore {
     /// in place ([`sqlite::open_read_only_in_place`]), so nothing in it
     /// changes, its journal mode included.
     pub fn check(path: &Path, server_id: Id) -> Result<LibraryMeta, Error> {
+        Self::check_in_place(path, server_id).map(|(_, meta)| meta)
+    }
+
+    /// Checks `library_meta` as [`check`](Self::check) does and looks up
+    /// `command`'s stored receipt on the same read-only in-place connection,
+    /// without opening a writer or modifying the database or its sidecars.
+    pub fn check_receipt(
+        path: &Path,
+        server_id: Id,
+        command: &Command,
+    ) -> Result<(LibraryMeta, Option<Written>), Error> {
+        let (connection, meta) = Self::check_in_place(path, server_id)?;
+        let written = stored_receipt(&connection, command)?;
+        Ok((meta, written))
+    }
+
+    fn check_in_place(path: &Path, server_id: Id) -> Result<(Connection, LibraryMeta), Error> {
         sqlite::assert_version()?;
-        // SQLite would make the file, and a library is never made by
-        // looking for one.
+        // Return `NoLibrary` for a missing file rather than `Io(NotFound)` from `canonicalize`.
         if !path.try_exists().unwrap_or(true) {
             return Err(Error::NoLibrary);
         }
@@ -865,7 +881,7 @@ impl LibraryStore {
             return Err(not_the_hub(&meta, server_id));
         }
         check_runtime_versions(&meta)?;
-        Ok(meta)
+        Ok((connection, meta))
     }
 
     /// The library's ID.
@@ -2915,6 +2931,78 @@ mod tests {
 
         let meta = LibraryStore::check(&link, id(0x11)).unwrap();
         assert_eq!(meta.hub, Some(id(0x11)));
+    }
+
+    #[test]
+    fn check_receipt_reads_without_modifying_database_or_sidecars() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
+        let creation_cmd = creation().command.unwrap();
+        let (store, created) = create_on_disk(&path).unwrap();
+        let library_id = store.library_id();
+        store.close().unwrap();
+
+        // Test both cleanly closed WAL and rollback-journal (`DELETE`) modes.
+        for rollback in [false, true] {
+            if rollback {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+            }
+            let before_bytes = std::fs::read(&path).unwrap();
+            let before_entries = || {
+                let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                names.sort();
+                names
+            };
+            let entries = before_entries();
+            assert_eq!(entries, vec!["library.db"]);
+
+            let (meta, found) =
+                LibraryStore::check_receipt(&path, id(0x11), &creation_cmd).unwrap();
+            assert_eq!(meta.library_id, library_id);
+            assert_eq!(found.unwrap().result_json, created.result_json);
+
+            let other = Command {
+                id: id(0xc1),
+                fingerprint: Fingerprint::of("library.create", b"{}"),
+            };
+            let (meta, none) = LibraryStore::check_receipt(&path, id(0x11), &other).unwrap();
+            assert_eq!(meta.library_id, library_id);
+            assert!(none.is_none());
+
+            let mismatched = Command {
+                id: id(0xc0),
+                fingerprint: Fingerprint::of("library.create", b"different"),
+            };
+            let err = LibraryStore::check_receipt(&path, id(0x11), &mismatched);
+            assert!(
+                matches!(err, Err(Error::CommandMismatch { command }) if command == id(0xc0)),
+                "{err:?}"
+            );
+
+            assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+            assert_eq!(before_entries(), entries);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_handles_double_slash_unix_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = library_db(&dir);
+        let (store, _) = create_on_disk(&path).unwrap();
+        let library_id = store.library_id();
+        store.close().unwrap();
+
+        let doubled = PathBuf::from(format!("/{}", path.display()));
+        assert!(doubled.to_str().unwrap().starts_with("//"));
+        let meta = LibraryStore::check(&doubled, id(0x11)).unwrap();
+        assert_eq!(meta.library_id, library_id);
+        assert!(!dir.path().join("library.db-wal").exists());
+        assert!(!dir.path().join("library.db-shm").exists());
     }
 
     #[test]

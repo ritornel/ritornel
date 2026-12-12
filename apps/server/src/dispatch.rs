@@ -2614,12 +2614,15 @@ impl Core {
             .library
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let written = match library.as_ref() {
+        let created = match library.as_ref() {
             // The command that made this library, sent again, is answered
             // as it was the first time. Any other is refused.
-            Some(existing) => existing
-                .created_by(request)
-                .map_err(|error| creation_refused(error, existing.library_id()))?,
+            Some(existing) => {
+                let written = existing
+                    .created_by(request)
+                    .map_err(|error| creation_refused(error, existing.library_id()))?;
+                decode_library_created(&written.result_json)?
+            }
             None => {
                 // A join can commit after routing. Check again under the
                 // lock shared with join and unlink, before leaving a file
@@ -2632,11 +2635,11 @@ impl Core {
                     )
                     .with_reason(ErrorReason::LinkChanged));
                 }
-                let (created, written) =
+                let (created_store, created) =
                     self.new_library(stores, request, params.command_id.into())?;
-                info!(library_id = %created.library_id(), "created a library: this server is its hub");
-                lists::hook(&created, &self.fanout);
-                *library = Some(Arc::new(created));
+                info!(library_id = %created_store.library_id(), "created a library: this server is its hub");
+                lists::hook(&created_store, &self.fanout);
+                *library = Some(Arc::new(created_store));
                 *changing += 1;
                 let mut this = lock(&self.this);
                 this.role = ServerRole::Hub;
@@ -2644,18 +2647,10 @@ impl Core {
                 drop(this);
                 drop(changing);
                 self.start_discovery();
-                written
+                created
             }
         };
-        serde_json::from_str(&written.result_json).map_err(|error| {
-            RpcError::new(
-                ErrorCode::Internal,
-                format!(
-                    "the stored result of {} could not be read: {error}",
-                    LibraryCreate::NAME
-                ),
-            )
-        })
+        Ok(created)
     }
 
     /// Creates the library in `library.db`, or takes up the one an earlier
@@ -2666,29 +2661,46 @@ impl Core {
         stores: &Stores,
         request: WriteRequest,
         command_id: Id,
-    ) -> Result<(LibraryStore, Written), RpcError> {
+    ) -> Result<(LibraryStore, LibraryCreated), RpcError> {
         use ritornel_engine::Error as Engine;
-        let path = self.dir.private_library_db().map_err(failed)?;
-        let (library, written) = match LibraryStore::check(&path, self.server_id) {
-            // `server.db` does not claim it, so its creation was cut short.
-            // Only its own command finishes it here. Any other is refused,
-            // and leaves it for that command or the next start.
-            Ok(found) => {
-                let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
-                LibraryStore::open(&path, self.server_id, clock, entropy)
-                    .and_then(|left| left.created_by(request).map(|written| (left, written)))
-                    .map_err(|error| creation_refused(error, found.library_id))?
-            }
-            Err(Engine::NoLibrary | Engine::NotTheHub { .. }) => self
-                .write_library(stores, &path, request, command_id)
-                .map_err(failed)?,
-            Err(error) => return Err(failed(Error::Library(error))),
-        };
+        let check_path = self.dir.library_db();
+        let command = request.command.as_ref().ok_or_else(|| {
+            RpcError::new(ErrorCode::Invalid, "library.create requires a commandId")
+        })?;
+        let (library, created) =
+            match LibraryStore::check_receipt(&check_path, self.server_id, command) {
+                // `server.db` does not claim it, so its creation was cut short.
+                // Verify the receipt and its JSON read-only before touching the
+                // file, opening a writer, or claiming it in `server.db`.
+                Ok((found, Some(written))) => {
+                    let created = decode_library_created(&written.result_json)?;
+                    let path = self.dir.private_library_db().map_err(failed)?;
+                    let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
+                    let left = LibraryStore::open(&path, self.server_id, clock, entropy)
+                        .map_err(|error| creation_refused(error, found.library_id))?;
+                    (left, created)
+                }
+                Ok((found, None)) => {
+                    return Err(creation_refused(Engine::LibraryExists, found.library_id));
+                }
+                Err(Engine::NotTheHub { .. }) => {
+                    return Err(failed(Error::Library(Engine::LibraryExists)));
+                }
+                Err(Engine::NoLibrary) => {
+                    let path = self.dir.private_library_db().map_err(failed)?;
+                    let (created_store, written) = self
+                        .write_library(stores, &path, request, command_id)
+                        .map_err(failed)?;
+                    let created = decode_library_created(&written.result_json)?;
+                    (created_store, created)
+                }
+                Err(error) => return Err(failed(Error::Library(error))),
+            };
         stores
             .server
             .claim_library(library.library_id())
             .map_err(|error| failed(Error::Store(error)))?;
-        Ok((library, written))
+        Ok((library, created))
     }
 
     /// Creates the library at `path`, with the command's receipt in it.
@@ -2721,6 +2733,18 @@ impl Core {
         )
         .map_err(Error::Library)
     }
+}
+
+fn decode_library_created(result_json: &str) -> Result<LibraryCreated, RpcError> {
+    serde_json::from_str(result_json).map_err(|error| {
+        RpcError::new(
+            ErrorCode::Internal,
+            format!(
+                "the stored result of {} could not be read: {error}",
+                LibraryCreate::NAME
+            ),
+        )
+    })
 }
 
 /// What `library.create` is told when `error` refused it where the library
@@ -4184,13 +4208,31 @@ mod tests {
         assert_eq!(*core.lock_own_link(), before + 1);
     }
 
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn interrupted_creation_refuses_another_command() {
         let (core, _scratch) = core();
         let session = greeted(&core, SessionGrant::OWNER);
         let left = interrupt_creation(&core, &session, 0xc0);
         let library_db = core.dir.library_db();
-        let before = (std::fs::read(&library_db).unwrap(), *core.lock_own_link());
+        let wal_path = core.dir.root().join("library.db-wal");
+        let snapshot = || {
+            (
+                std::fs::read(&library_db).unwrap(),
+                std::fs::read(&wal_path).ok(),
+                dir_entries(core.dir.root()),
+                *core.lock_own_link(),
+            )
+        };
+        let before = snapshot();
 
         let library_id = ritornel_contract::LibraryId::from(left).to_string();
         assert_eq!(
@@ -4199,10 +4241,64 @@ mod tests {
         );
         assert_eq!(stored_library(&core), (Role::Unassigned, None));
         assert_eq!(core.public_descriptor(None).role, ServerRole::Unassigned);
-        assert!((std::fs::read(&library_db).unwrap(), *core.lock_own_link()) == before);
+        assert_eq!(snapshot(), before);
+
+        // Even when the unclaimed file is cleanly closed in rollback-journal
+        // (`DELETE`) mode, a refused command leaves bytes and directory entries
+        // untouched without switching to WAL or creating sidecars.
+        {
+            let conn = rusqlite::Connection::open(&library_db).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+        }
+        assert_eq!(&std::fs::read(&library_db).unwrap()[18..20], &[1, 1]);
+        let before_delete = snapshot();
+        assert!(!wal_path.exists());
+        assert!(!core.dir.root().join("library.db-shm").exists());
+        assert_eq!(
+            call(&core, &session, "library.create", Some(key(0xc2))),
+            Err((ErrorCode::Conflict, json!({ "libraryId": library_id })))
+        );
+        assert_eq!(snapshot(), before_delete);
+
         // Its own command still finishes it.
         call(&core, &session, "library.create", Some(key(0xc0))).unwrap();
         assert_eq!(stored_library(&core), (Role::Hub, Some(left)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_create_handles_double_slash_unix_data_dir() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("data");
+        let doubled = std::path::PathBuf::from(format!("/{}", base.display()));
+        assert!(doubled.to_str().unwrap().starts_with("//"));
+        let dir = crate::data_dir::DataDir::prepare(doubled).unwrap();
+        let server =
+            ServerStore::open(&dir.server_db(), Arc::new(SystemClock), Arc::new(OsEntropy))
+                .unwrap();
+        let (identity, issued) = server.ensure_identity("desk").unwrap();
+        let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), issued).unwrap();
+        let core = Core::new(
+            Stores::new(server, None),
+            &identity,
+            &dir,
+            verifier,
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+            CoreServices::default(),
+        )
+        .unwrap();
+        let session = greeted(&core, SessionGrant::OWNER);
+        let created = call(&core, &session, "library.create", Some(key(0xc0))).unwrap();
+        assert_eq!(
+            call(&core, &session, "library.create", Some(key(0xc0))).unwrap(),
+            created
+        );
+        let meta = LibraryStore::check(&dir.library_db(), core.server_id()).unwrap();
+        assert_eq!(
+            ritornel_contract::LibraryId::from(meta.library_id).to_string(),
+            created["libraryId"].as_str().unwrap()
+        );
     }
 
     #[test]
@@ -4397,13 +4493,21 @@ mod tests {
         )
         .unwrap();
         theirs.close().unwrap();
+        // Match a `VACUUM INTO` backup snapshot (rollback journal mode `[1, 1]`).
+        {
+            let conn = rusqlite::Connection::open(&library_db).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+        }
         let before = std::fs::read(&library_db).unwrap();
+        assert_eq!(&before[18..20], &[1, 1]);
+        let before_entries = dir_entries(core.dir.root());
 
         assert_eq!(
             call(&core, &session, "library.create", Some(key(0xc0))),
             Err((ErrorCode::Conflict, json!({})))
         );
         assert_eq!(std::fs::read(&library_db).unwrap(), before);
+        assert_eq!(dir_entries(core.dir.root()), before_entries);
         let status = call(&core, &session, "server.status", None).unwrap();
         assert_eq!(status["role"], "unassigned");
         assert_eq!(status.get("library"), None);
