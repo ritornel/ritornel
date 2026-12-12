@@ -637,7 +637,7 @@ const MAY_HAVE_ARRIVED: &str = "('sending', 'accepted', 'unknown')";
 
 /// Whether an import naming `(artist, title)` matches a delivery's track,
 /// either as sent or as the service took it.
-pub(crate) fn matches_delivery(
+fn matches_delivery(
     artist: &str,
     title: &str,
     sent_artist: &str,

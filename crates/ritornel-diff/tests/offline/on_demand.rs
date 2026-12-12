@@ -104,6 +104,23 @@ fn first_backup_reports_allowed_rows_without_changing_inputs() {
 }
 
 #[test]
+fn first_start_must_keep_the_legacy_holds_revision() {
+    let r = fixture();
+    Connection::open(r.restored.join("library.db"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE library_setting SET value_json=json_set(value_json,'$.firstRevision',7)
+             WHERE key GLOB 'scrobbling.held_until_import.*'",
+        )
+        .unwrap();
+    let json: Value = serde_json::from_str(&run(&r, "json", false)).unwrap();
+    assert_eq!(
+        comparison(&json, "library.library_setting")["mismatched_keys"],
+        serde_json::json!([[5]])
+    );
+}
+
+#[test]
 fn no_accounts_requires_an_unchanged_library() {
     let r = fixture();
     Connection::open(r.source.join("library.db"))

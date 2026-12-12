@@ -162,6 +162,22 @@ fn restore_accepts_durable_only_backup() {
 }
 
 #[test]
+fn restore_rejects_a_hold_reset_to_the_last_startup_revision() {
+    let r = Restore::new();
+    // The source first held at 5 and opened at 6. Both copies instead
+    // use 6, which would be correct only for a legacy source hold.
+    Connection::open(r.source.join("library.db"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE library_setting SET value_json=json_set(value_json,'$.firstRevision',5)
+             WHERE key GLOB 'scrobbling.held_until_import.*'",
+        )
+        .unwrap();
+    let out = output(r.check(None), false);
+    assert!(out.contains("source/backup library.library_setting:"));
+}
+
+#[test]
 fn restore_requires_per_account_hold() {
     let r = Restore::new();
     Connection::open(r.backup.join("library.db"))

@@ -4,12 +4,10 @@ ALTER TABLE history_delivery
 ALTER TABLE history_delivery ADD COLUMN send_revision INTEGER;
 
 -- A later answer or retry decision may have advanced rev past the send.
--- Use it as a conservative bound for assigning new echoes. A restore can
--- also have recorded an acceptance without ever dispatching a request.
+-- Only requests that may have arrived can claim new echoes. An acceptance
+-- inferred from an import already used its evidence, even after a retry.
 UPDATE history_delivery SET send_revision = rev
-WHERE attempts > 0 OR state IN ('sending', 'unknown')
-   OR (state = 'accepted' AND detail IS NOT
-       'the service had it already when the library was restored');
+WHERE state IN ('sending', 'unknown') OR (state = 'accepted' AND detail IS NULL);
 
 CREATE UNIQUE INDEX history_delivery_scrobble ON history_delivery (scrobble_observation_id)
   WHERE scrobble_observation_id IS NOT NULL;
@@ -38,7 +36,7 @@ END;
 
 -- Count eligible pairs in both directions before choosing any. A genuine
 -- echo received before the last legacy update is indistinguishable from
--- pre-send evidence. Leave it unclaimed. Withdrawals and restore decisions
+-- pre-send evidence. Leave it unclaimed. Withdrawals and inferred acceptances
 -- instead used imports already present at the time of that decision.
 WITH candidates AS (
   SELECT d.id AS delivery, o.id AS scrobble,
@@ -54,8 +52,10 @@ WITH candidates AS (
       d.detail = 'the account already has this play from another player'
       AND o.ingested_at_revision <= d.rev
     WHEN o.played_at_ms <> d.sent_at_s * 1000 THEN 0
-    WHEN d.state = 'accepted'
-         AND d.detail = 'the service had it already when the library was restored'
+    WHEN d.state = 'accepted' AND d.detail IN (
+      'the service had it already when the library was restored',
+      'an import brought it back from the service'
+    )
       THEN o.ingested_at_revision <= d.rev
     WHEN d.state IN ('sending', 'accepted', 'unknown') THEN
       o.ingested_at_revision > d.send_revision

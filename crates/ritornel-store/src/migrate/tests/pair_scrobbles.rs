@@ -226,7 +226,41 @@ fn legacy_sends_require_evidence_newer_than_the_dispatch_bound() {
 }
 
 #[test]
-fn dispatch_bound_survives_changes_of_state() {
+fn import_confirmed_acceptances_use_only_evidence_present_at_confirmation() {
+    let mut db = library();
+    for id in 1..=4 {
+        delivery(&db, id, "accepted", id * 10);
+        let detail = if id <= 2 {
+            "an import brought it back from the service"
+        } else {
+            "the service had it already when the library was restored"
+        };
+        db.execute(
+            "UPDATE history_delivery SET detail = ?1 WHERE id = ?2",
+            (detail, id),
+        )
+        .unwrap();
+        let at = id * 10_000;
+        import(&db, 10 + id, at, 4, "South Window", "Green Glass");
+        if id % 2 == 0 {
+            import(&db, 20 + id, at, 3, "South Window", "Green Glass");
+        }
+        import(&db, 30 + id, at, 6, "South Window", "Green Glass");
+    }
+    run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
+    assert_eq!(links(&db), [Some(11), None, Some(13), None]);
+    let bounds: i64 = db
+        .query_row(
+            "SELECT count(send_revision) FROM history_delivery",
+            [],
+            scalar,
+        )
+        .unwrap();
+    assert_eq!(bounds, 0);
+}
+
+#[test]
+fn only_sends_that_can_still_claim_echoes_need_a_legacy_bound() {
     let mut db = library();
     for (id, state) in [
         (1, "pending"),
@@ -258,16 +292,7 @@ fn dispatch_bound_survives_changes_of_state() {
         .unwrap();
     assert_eq!(
         revisions,
-        [
-            None,
-            Some(12),
-            Some(13),
-            Some(14),
-            Some(15),
-            Some(16),
-            Some(17),
-            None
-        ]
+        [None, None, None, None, Some(15), Some(16), Some(17), None]
     );
     assert_eq!(old_rows(&db, "history_delivery"), before);
 }

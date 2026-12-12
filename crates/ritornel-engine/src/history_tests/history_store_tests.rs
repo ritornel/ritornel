@@ -8,6 +8,8 @@
 
 use ritornel_store::{InvalidationSet, WriteScope};
 mod external;
+mod moved_claims;
+mod nested_hold;
 mod pairing;
 mod restore_claims;
 
