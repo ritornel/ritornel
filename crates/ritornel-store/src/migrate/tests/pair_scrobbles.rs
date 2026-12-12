@@ -22,7 +22,8 @@ fn library() -> Connection {
            VALUES (1, randomblob(16), 'player', 'Desk', 1, 1, randomblob(16));
          INSERT INTO history_endpoint (id, public_uuid, kind, name, rev) VALUES
            (2, randomblob(16), 'service', 'First account', 1),
-           (3, randomblob(16), 'service', 'Second account', 1);
+           (3, randomblob(16), 'service', 'Second account', 1),
+           (4, randomblob(16), 'manual', 'Corrections', 1);
          INSERT INTO library_revision (rev, committed_at_ms, method) VALUES (5, 100, 'test');",
     )
     .unwrap();
@@ -64,9 +65,39 @@ fn import(db: &Connection, id: i64, at_ms: i64, revision: i64, artist: &str, tit
            (id, public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
             received_at_ms, zone_basis, played_at_ms, ingested_at_revision, record_version,
             record, rev)
-         VALUES (?1, randomblob(16), 2, randomblob(16), 'scrobble_import', 1, 20, 21, 'none',
+         VALUES (?1, randomblob(16), 2, randomblob(16), 'scrobble_import', 1,
+                 100 + ?3, 100 + ?3, 'none',
                  ?2, ?3, 1, ?4, ?3)",
         (id, at_ms, revision, record.to_string()),
+    )
+    .unwrap();
+}
+
+fn correction(db: &Connection, id: i64, verb: &str, target: i64) {
+    let record = match verb {
+        "exclude" => serde_json::json!({"type": verb, "reason": "shifted_read"}),
+        "revoke" => serde_json::json!({
+            "type": verb, "targetObservationId": format!("observation_{target:032x}")
+        }),
+        _ => panic!("unexpected verb"),
+    };
+    db.execute(
+        "INSERT INTO history_observation
+           (id, public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
+            received_at_ms, zone_basis, ingested_at_revision, record_version, record, rev)
+         VALUES (?1, ?2, 4, ?2, 'adjustment', 1, 110, 110, 'none', 10, 1, ?3, 10)",
+        (id, i128::from(id).to_be_bytes(), record.to_string()),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO history_adjustment (observation_id, verb, rev) VALUES (?1, ?2, 10)",
+        (id, verb),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO history_adjustment_target (adjustment_id, target_observation_id, rev)
+         VALUES (?1, ?2, 10)",
+        (id, target),
     )
     .unwrap();
 }
@@ -85,7 +116,9 @@ fn old_rows(db: &Connection, table: &str) -> Vec<Vec<Value>> {
         .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
         .unwrap();
     let columns = stmt.column_count();
-    let old = columns - usize::from(stmt.column_names().last() == Some("scrobble_observation_id"));
+    let old = stmt
+        .column_index("scrobble_observation_id")
+        .unwrap_or(columns);
     stmt.query_map([], |row| {
         let mut cursor = RowCursor::new(row, columns)?;
         (0..old).map(|_| cursor.next_col()).collect()
@@ -114,7 +147,7 @@ fn only_links_change_once() {
     import(&db, 12, 21_999, 4, "North Window", "Blue Glass");
     import(&db, 13, 30_000, 6, "NORTH WINDOW", "Blue Glass +");
     import(&db, 14, 40_000, 6, "South Window", "Green Glass");
-    import(&db, 15, 50_000, 4, "North Window", "Blue Glass");
+    import(&db, 15, 50_000, 6, "North Window", "Blue Glass");
     import(&db, 16, 40_000, 6, "North Window", "Sea Fire");
     // Later evidence cannot have caused the withdrawal, even at its exact second.
     import(&db, 17, 10_000, 6, "North Window", "Blue Glass");
@@ -135,10 +168,108 @@ fn only_links_change_once() {
             }
         );
         assert_eq!(links(&db), expected);
+        assert_eq!(
+            recorded(&db).unwrap()[1].checksum,
+            PAIR_SCROBBLES.checksum()
+        );
         for (table, rows) in &before {
             assert_eq!(&old_rows(&db, table), rows, "{table}");
         }
     }
+}
+
+#[test]
+fn active_corrections_remove_candidates_even_without_plays() {
+    let mut db = library();
+    delivery(&db, 1, "unknown", 10);
+    delivery(&db, 2, "withdrawn", 20);
+    delivery(&db, 3, "accepted", 30);
+    delivery(&db, 4, "sending", 40);
+    for (id, ms, rev) in [
+        (11, 10_000, 6),
+        (12, 20_000, 4),
+        (13, 30_000, 6),
+        (14, 40_000, 6),
+    ] {
+        import(&db, id, ms, rev, "North Window", "Blue Glass");
+        correction(&db, id + 10, "exclude", id);
+    }
+    // The phantom must neither claim the delivery nor hide its genuine twin.
+    import(&db, 15, 10_000, 6, "North Window", "Blue Glass");
+    correction(&db, 31, "revoke", 23);
+    correction(&db, 32, "revoke", 24);
+    correction(&db, 33, "revoke", 32);
+    run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
+    assert_eq!(links(&db), [Some(15), None, Some(13), None]);
+}
+
+#[test]
+fn legacy_sends_require_evidence_newer_than_the_dispatch_bound() {
+    let mut db = library();
+    for (id, state) in [(1, "unknown"), (2, "accepted"), (3, "sending")] {
+        delivery(&db, id, state, id * 10);
+        import(&db, id + 10, id * 10_000, 4, "North Window", "Blue Glass");
+        import(&db, id + 20, id * 10_000, 5, "North Window", "Blue Glass");
+    }
+    // A restore decision used an existing import. A later twin cannot have caused it.
+    delivery(&db, 4, "accepted", 40);
+    db.execute(
+        "UPDATE history_delivery SET attempts = 0,
+           detail = 'the service had it already when the library was restored' WHERE id = 4",
+        [],
+    )
+    .unwrap();
+    import(&db, 14, 40_000, 2, "South Window", "Green Glass");
+    import(&db, 15, 40_000, 6, "South Window", "Green Glass");
+    run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
+    assert_eq!(links(&db), [None, None, None, Some(14)]);
+}
+
+#[test]
+fn dispatch_bound_survives_changes_of_state() {
+    let mut db = library();
+    for (id, state) in [
+        (1, "pending"),
+        (2, "pending"),
+        (3, "withdrawn"),
+        (4, "refused"),
+        (5, "sending"),
+        (6, "unknown"),
+        (7, "accepted"),
+        (8, "accepted"),
+    ] {
+        delivery(&db, id, state, 10);
+    }
+    db.execute_batch(
+        "UPDATE history_delivery SET rev = id + 10;
+         UPDATE history_delivery SET attempts = 0 WHERE id IN (1, 5, 6, 7, 8);
+         UPDATE history_delivery SET
+           detail = 'the service had it already when the library was restored' WHERE id = 8;",
+    )
+    .unwrap();
+    let before = old_rows(&db, "history_delivery");
+    run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
+    let revisions = db
+        .prepare("SELECT send_revision FROM history_delivery ORDER BY id")
+        .unwrap()
+        .query_map([], scalar::<Option<i64>>)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        revisions,
+        [
+            None,
+            Some(12),
+            Some(13),
+            Some(14),
+            Some(15),
+            Some(16),
+            Some(17),
+            None
+        ]
+    );
+    assert_eq!(old_rows(&db, "history_delivery"), before);
 }
 
 #[test]
@@ -148,29 +279,39 @@ fn ambiguous_pairs_stay_unclaimed_in_both_directions() {
     delivery(&db, 1, "withdrawn", 10);
     delivery(&db, 2, "sending", 11);
     import(&db, 11, 9_000, 4, "North Window", "Blue Glass");
+    db.execute("UPDATE history_delivery SET rev = 3 WHERE id = 2", [])
+        .unwrap();
     import(&db, 12, 11_000, 4, "North Window", "Blue Glass");
     // Each spelling of the accepted delivery has a distinct possible echo.
     delivery(&db, 3, "accepted", 30);
-    import(&db, 13, 30_000, 4, "North Window", "Blue Glass");
-    import(&db, 14, 30_000, 4, "South Window", "Green Glass");
+    import(&db, 13, 30_000, 6, "North Window", "Blue Glass");
+    import(&db, 14, 30_000, 6, "South Window", "Green Glass");
     // One import could answer either delivery, even if derivation joined it to one.
     delivery(&db, 4, "unknown", 40);
     delivery(&db, 5, "accepted", 40);
-    import(&db, 15, 40_000, 4, "North Window", "Blue Glass");
+    import(&db, 15, 40_000, 6, "North Window", "Blue Glass");
+    // Excluding a listen does not exclude its import.
+    delivery(&db, 6, "unknown", 50);
+    import(&db, 16, 50_000, 6, "North Window", "Blue Glass");
+    correction(&db, 21, "exclude", 6);
     db.execute_batch(
         "INSERT INTO play_event
            (id, public_uuid, listener_id, event_at_ms, time_anchor, clock_basis, zone_basis,
             calendar_basis, evidence_class, outcome, counts, count_basis, play_rule_version,
             grouper_version, is_ours, rev)
          VALUES (1, randomblob(16), 1, 40000, 'start', 'source_utc', 'none', 'none',
-                 'observed', 'listened', 1, 'source_verdict', 1, 1, 1, 5);
+                 'observed', 'listened', 1, 'source_verdict', 1, 1, 1, 5),
+                (2, randomblob(16), 1, 50000, 'start', 'source_utc', 'none', 'none',
+                 'observed', 'listened', 1, 'source_verdict', 1, 1, 1, 10);
+         UPDATE play_event SET excluded = 1 WHERE id = 2;
          INSERT INTO play_event_observation (play_event_id, observation_id, role, joined_by, rev)
-         VALUES (1, 4, 'primary', NULL, 5), (1, 15, 'corroborating', 'echo', 5);",
+         VALUES (1, 4, 'primary', NULL, 5), (1, 15, 'corroborating', 'echo', 5),
+                (2, 6, 'primary', NULL, 10), (2, 16, 'corroborating', 'echo', 10);",
     )
     .unwrap();
     let before = old_rows(&db, "play_event_observation");
     run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
-    assert_eq!(links(&db), [None; 5]);
+    assert_eq!(links(&db), [None, None, None, None, None, Some(16)]);
     assert_eq!(old_rows(&db, "play_event_observation"), before);
 }
 
@@ -258,7 +399,7 @@ fn link_requires_a_unique_scrobble_of_the_destination() {
 fn failed_ledger_write_rolls_back_schema_and_links() {
     let mut db = library();
     delivery(&db, 1, "unknown", 10);
-    import(&db, 11, 10_000, 5, "North Window", "Blue Glass");
+    import(&db, 11, 10_000, 6, "North Window", "Blue Glass");
     let before = old_rows(&db, "history_delivery");
     db.execute_batch(
         "CREATE TRIGGER stop_after_pairing BEFORE INSERT ON schema_migration

@@ -9,6 +9,7 @@
 use ritornel_store::{InvalidationSet, WriteScope};
 mod external;
 mod pairing;
+mod restore_claims;
 
 use std::sync::Arc;
 

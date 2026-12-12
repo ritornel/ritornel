@@ -786,7 +786,9 @@ fn recheck(
                               ON p.id = primary_of.observation_id AND p.kind = 'stream_import'
                             WHERE primary_of.play_event_id = pe.id
                               AND primary_of.role = 'primary')),
-                NOT EXISTS (SELECT 1 FROM history_adjustment_target t
+                NOT EXISTS (SELECT 1 FROM history_delivery d
+                            WHERE d.scrobble_observation_id = o.id)
+                AND NOT EXISTS (SELECT 1 FROM history_adjustment_target t
                             JOIN history_adjustment c ON c.observation_id = t.adjustment_id
                             WHERE t.target_observation_id = o.id AND c.verb = 'exclude')
                 AND NOT EXISTS (SELECT 1 FROM play_event_observation mine
@@ -964,8 +966,9 @@ pub(crate) fn ingest_imports(
     if !new_items.is_empty() {
         match_items(write, &catalog(connection)?, &new_items)?;
     }
+    let held = crate::delivery_store::held_of(connection, account)?.is_some();
     for second in seconds {
-        claim_echoes(write, rows.endpoint, second, EchoChange::Imported)?;
+        claim_echoes(write, rows.endpoint, second, EchoChange::Imported { held })?;
     }
     rederive_new(write, &observations, rule)?;
     connection
