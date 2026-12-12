@@ -9,7 +9,9 @@ use std::sync::Arc;
 #[cfg(feature = "portable-sync")]
 use std::sync::Mutex;
 
-use crate::{Clock, Entropy, Error, Id, LibraryMeta, ServerIdentity, WriteRequest, Written};
+use crate::{
+    Clock, Command, Entropy, Error, Id, LibraryMeta, ServerIdentity, WriteRequest, Written,
+};
 
 /// An open `server.db`, backed by [`ritornel_store::ServerStore`].
 #[derive(Debug)]
@@ -188,6 +190,16 @@ impl LibraryStore {
     /// `server_id` may write it.
     pub fn check(path: &Path, server_id: Id) -> Result<LibraryMeta, Error> {
         ritornel_store::LibraryStore::check(path, server_id)
+    }
+
+    /// Reads the library at `path` without modifying it, checks that
+    /// `server_id` may write it, and looks up `command`'s stored receipt.
+    pub fn check_receipt(
+        path: &Path,
+        server_id: Id,
+        command: &Command,
+    ) -> Result<(LibraryMeta, Option<Written>), Error> {
+        ritornel_store::LibraryStore::check_receipt(path, server_id, command)
     }
 
     /// Closes the database cleanly: stops the resolver worker, drains the
