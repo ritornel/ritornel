@@ -1332,9 +1332,13 @@ impl ScanRun {
     }
 
     /// Saves the scan's current progress and checkpoint to `server.db`.
-    /// Step receipts remain in `library.db` so an online backup whose
-    /// `server.db` snapshot lags behind `library.db` can replay every
-    /// committed step without holding a cross-database lock during scan work.
+    ///
+    /// Committed step receipts remain in `library.db` so a crash between a
+    /// step's commit and its checkpoint can replay the committed counts.
+    /// Callers that allow online backups must hold the paired lock across
+    /// [`Self::commit`], [`Self::take_items`], and this call so a backup
+    /// never sees `server.db` (job creation, walk totals, failed-file rows,
+    /// or replaced-file verdicts) behind `library.db`.
     pub fn save_progress(&mut self, server: &ServerStore) -> Result<Job, Error> {
         let saved = server.save_progress(self.job.id, self.progress())?;
         self.job.step = self.step;

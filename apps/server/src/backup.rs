@@ -1319,11 +1319,9 @@ fn validate_backup_dir(
     let mut required = set;
     required.insert("backup.json");
     required.insert("README.txt");
-    let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
-    let complete = required.is_subset(&actual_set)
-        && actual_set
-            .iter()
-            .all(|a| required.contains(a) || is_os_metadata_file(a));
+    let complete = (actual.iter().map(String::as_str))
+        .filter(|name| !is_os_metadata_file(name))
+        .eq(required);
     Ok(complete.then_some((m, actual)))
 }
 
@@ -1339,7 +1337,8 @@ fn prune(
     exclude: Option<&Path>,
 ) -> Result<usize, BackupError> {
     // Non-hostile local threat model: owner(place) is path-based with O(1) subdir handle closing,
-    // and prune validates manifest + 64-hex digests + exact file inventory (re-hashing at restore).
+    // and prune validates manifest + 64-hex digests + validated regular-file inventory
+    // (allowing benign OS metadata files; re-hashing happens at restore).
     let (ours, excluded) = (resolved(data_dir), exclude.map(resolved));
     match owner(place)? {
         Owner::Named(owner) if same_dir(&owner, &ours) => {}
