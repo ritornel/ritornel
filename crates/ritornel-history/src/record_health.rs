@@ -240,10 +240,17 @@ impl crate::History<'_> {
         scrobbling: bool,
     ) -> Result<LostScrobbles, Error> {
         let signed_in = signed_in.map(str::to_owned);
-        self.read(move |connection| {
+        self.read_snapshot(move |connection| {
+            // While a rebuild is in progress report the durable outcomes.
+            // A partial set of plays cannot establish an echo.
+            let whole = match ritornel_store::HistorySnapshotToken::take(connection) {
+                Ok(whole) => Some(whole),
+                Err(Error::HistoryRebuilding) => None,
+                Err(error) => return Err(error),
+            };
             let mut statement = connection.prepare(
-                "WITH lost AS (
-                   SELECT d.id, d.updated_at_ms, d.detail FROM history_delivery d
+                "SELECT d.id, d.updated_at_ms, d.detail, d.endpoint_id, d.sent_at_s
+                   FROM history_delivery d
                    LEFT JOIN (
                      -- The last each account took, found once and not for each row. One
                      -- an import found there says why it is accepted, and is no answer
@@ -265,34 +272,54 @@ impl crate::History<'_> {
                                         WHERE service = 'lastfm'
                                           AND account_name = ?4 COLLATE NOCASE)
                        AND d.rev > coalesce(taken.rev, 0)))
-                     -- Its echo, imported from the account it was sent to, joined its play.
-                     AND NOT EXISTS (
+                     -- For unknowns, check the echo against withdrawals below.
+                     AND (d.state = 'unknown' OR NOT EXISTS (
                        SELECT 1 FROM play_event_observation mine
                        JOIN play_event_observation theirs ON theirs.play_event_id = mine.play_event_id
                        JOIN history_observation echo ON echo.id = theirs.observation_id
                        WHERE mine.observation_id = d.observation_id
                          AND echo.endpoint_id = d.endpoint_id AND echo.kind = 'scrobble_import'))
-                 SELECT count(*), min(updated_at_ms),
-                        (SELECT detail FROM lost ORDER BY updated_at_ms DESC, id DESC LIMIT 1)
-                 FROM lost",
+                   ORDER BY d.updated_at_ms DESC, d.id DESC",
             )?;
             let mut of = |state: &str| -> Result<Option<Failing>, Error> {
-                let (n, since, detail): (i64, Option<i64>, Option<String>) = statement.query_row(
-                    (
-                        state,
-                        after,
-                        crate::delivery_store::ALREADY_SCROBBLED,
-                        signed_in.as_deref(),
-                        crate::delivery_store::SEND_AGAIN,
-                        scrobbling,
-                    ),
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?;
-                Ok(since.map(|since_ms| Failing {
-                    since_ms,
-                    count: count(n),
-                    detail,
-                }))
+                let mut rows = statement.query((
+                    state,
+                    after,
+                    crate::delivery_store::ALREADY_SCROBBLED,
+                    signed_in.as_deref(),
+                    crate::delivery_store::SEND_AGAIN,
+                    scrobbling,
+                ))?;
+                let mut claimed = std::collections::BTreeSet::new();
+                let mut lost: Option<Failing> = None;
+                while let Some(row) = rows.next()? {
+                    if state == "unknown"
+                        && let Some(whole) = &whole
+                        && let Some((import, _, _)) = crate::delivery_store::echo_of(
+                            connection,
+                            whole,
+                            row.get("id")?,
+                            row.get("endpoint_id")?,
+                            row.get("sent_at_s")?,
+                            &claimed,
+                        )?
+                    {
+                        claimed.insert(import);
+                        continue;
+                    }
+                    let since_ms = row.get("updated_at_ms")?;
+                    if let Some(failing) = &mut lost {
+                        failing.count += 1;
+                        failing.since_ms = since_ms;
+                    } else {
+                        lost = Some(Failing {
+                            since_ms,
+                            count: 1,
+                            detail: row.get("detail")?,
+                        });
+                    }
+                }
+                Ok(lost)
             };
             Ok(LostScrobbles {
                 unknown: of("unknown")?,
