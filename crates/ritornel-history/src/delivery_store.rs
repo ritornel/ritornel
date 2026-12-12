@@ -142,6 +142,8 @@ test_helper! {
     const ALREADY_SCROBBLED: &str = "the account already has this play from another player";
 }
 
+const NOT_PRIMARY: &str = "this listen is no longer the start of the play";
+
 test_helper! {
     /// What an `unknown` delivery waiting to be sent again says. It stays
     /// `unknown`, so that its echo still joins its play should one come back
@@ -339,10 +341,9 @@ enum PendingCheck {
     /// Its play is no longer eligible (or its track names changed after an
     /// earlier send attempt): withdraw it and never send.
     Withdraw(&'static str),
-    /// The account has its play from another player, at this second and
-    /// under these names, which a never-tried delivery takes from its play
-    /// as it is now: withdraw it under them, so that the scrobble it claims
-    /// is known by them ([`already_scrobbled`]), and never send.
+    /// The account has this play from another player. Withdraw it under the
+    /// second and names that matched, which may come from a resumption's
+    /// saved snapshot, so [`already_scrobbled`] can honor the claim.
     Scrobbled {
         timestamp_s: i64,
         artist: String,
@@ -456,6 +457,42 @@ impl EligiblePlay {
     }
 }
 
+/// Every delivery snapshot can identify a sendable play, even after a
+/// withdrawal. Skip the names and second already checked for the primary.
+fn queued_scrobble(
+    connection: &Connection,
+    whole: &HistorySnapshotToken,
+    endpoint: i64,
+    play: i64,
+    primary: &Snapshot,
+) -> Result<Option<PendingCheck>, Error> {
+    let mut statement = connection.prepare_cached(
+        "SELECT d.sent_at_s, d.artist, d.title
+         FROM play_event_observation x
+         JOIN history_delivery d ON d.observation_id = x.observation_id
+         WHERE x.play_event_id = ?1 AND d.endpoint_id = ?2
+         ORDER BY d.id",
+    )?;
+    let mut rows = statement.query((play, endpoint))?;
+    while let Some(row) = rows.next()? {
+        let timestamp_s = row.get("sent_at_s")?;
+        let artist: String = row.get("artist")?;
+        let title: String = row.get("title")?;
+        if (timestamp_s, &artist, &title) == (primary.timestamp_s, &primary.artist, &primary.title)
+        {
+            continue;
+        }
+        if already_scrobbled(connection, whole, endpoint, timestamp_s, &artist, &title)? {
+            return Ok(Some(PendingCheck::Scrobbled {
+                timestamp_s,
+                artist,
+                title,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Checks a delivery about to be sent, a pending one or an unknown one, against
 /// its play as it is now, its age against what Last.fm takes, and `from_ms`,
 /// the time scrobbling was last turned on.
@@ -483,7 +520,12 @@ fn check_pending(
         track_number: Option<i64>,
         duration_ms: Option<i64>,
         account_has_it: bool,
-        sent_from_another: bool,
+        play_id: i64,
+        primary: bool,
+        unknown: bool,
+        covered: bool,
+        primary_available: bool,
+        queued: Option<(i64, Snapshot)>,
     }
     let play: Option<PlayNow> = connection
         .prepare_cached(&format!(
@@ -491,22 +533,37 @@ fn check_pending(
                     EXISTS (SELECT 1 FROM play_event_observation x
                             JOIN history_observation xo ON xo.id = x.observation_id
                             WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?2),
-                    EXISTS (SELECT 1 FROM history_delivery other
-                            JOIN play_event_observation y ON y.observation_id = other.observation_id
-                            WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
-                              AND other.id <> d.id AND other.state NOT IN ('pending', 'withdrawn'))
+                    pe.id AS play_id, peo.role = 'primary' AS is_primary,
+                    d.state = 'unknown' AS unanswered,
+                    planned.state IS NOT 'withdrawn' AND pe.listener_id = (
+                        SELECT listener_id FROM service_account WHERE endpoint_id = ?2
+                    ) AS primary_available,
+                    EXISTS (
+                        SELECT 1 FROM history_delivery other
+                        JOIN play_event_observation y ON y.observation_id = other.observation_id
+                        WHERE y.play_event_id = pe.id AND other.endpoint_id = ?2
+                          AND other.id <> d.id
+                          AND (other.state NOT IN ('pending', 'withdrawn')
+                               OR (other.state = 'withdrawn' AND other.detail = ?3))
+                    ) AS covered,
+                    planned.attempts, planned.sent_at_s, planned.artist, planned.title,
+                    planned.album, planned.album_artist, planned.track_number, planned.duration_ms
              FROM history_delivery d
-             JOIN play_event_observation peo
-               ON peo.observation_id = d.observation_id AND peo.role = 'primary'
+             JOIN play_event_observation peo ON peo.observation_id = d.observation_id
              JOIN play_event pe ON pe.id = peo.play_event_id
-             JOIN history_observation o ON o.id = d.observation_id
+             JOIN play_event_observation lead
+               ON lead.play_event_id = pe.id AND lead.role = 'primary'
+             JOIN history_observation o ON o.id = lead.observation_id
+             LEFT JOIN history_delivery planned
+               ON planned.observation_id = o.id AND planned.endpoint_id = ?2
              {ELIGIBLE_JOINS}
              LEFT JOIN recording r ON r.id = pe.recording_id
              LEFT JOIN track ta ON ta.id = pe.track_id
              {NAME_JOINS}
              WHERE d.id = ?1",
         ))?
-        .query_row((delivery, endpoint), |row| {
+        .query_row((delivery, endpoint, ALREADY_SCROBBLED), |row| {
+            let attempts: Option<i64> = row.get("attempts")?;
             Ok(PlayNow {
                 elig: EligiblePlay::read(row, 0)?,
                 title: row.get(14)?,
@@ -516,68 +573,53 @@ fn check_pending(
                 track_number: row.get(18)?,
                 duration_ms: row.get(19)?,
                 account_has_it: row.get(20)?,
-                sent_from_another: row.get(21)?,
+                play_id: row.get("play_id")?,
+                primary: row.get("is_primary")?,
+                unknown: row.get("unanswered")?,
+                covered: row.get("covered")?,
+                primary_available: row.get("primary_available")?,
+                queued: if let Some(attempts) = attempts {
+                    Some((
+                        attempts,
+                        Snapshot {
+                            timestamp_s: row.get("sent_at_s")?,
+                            artist: row.get("artist")?,
+                            title: row.get("title")?,
+                            album: row.get("album")?,
+                            album_artist: row.get("album_artist")?,
+                            track_number: row.get("track_number")?,
+                            duration_ms: row.get("duration_ms")?,
+                        },
+                    ))
+                } else {
+                    None
+                },
             })
         })
         .optional()?;
-    struct Queued {
-        attempts: i64,
-        snapshot: Snapshot,
-    }
-    let queued = connection
-        .prepare_cached(
-            "SELECT attempts, sent_at_s, artist, title, album, album_artist,
-                    track_number, duration_ms
-             FROM history_delivery WHERE id = ?1",
-        )?
-        .query_row([delivery], |row| {
-            Ok(Queued {
-                attempts: row.get(0)?,
-                snapshot: Snapshot {
-                    timestamp_s: row.get(1)?,
-                    artist: row.get(2)?,
-                    title: row.get(3)?,
-                    album: row.get(4)?,
-                    album_artist: row.get(5)?,
-                    track_number: row.get(6)?,
-                    duration_ms: row.get(7)?,
-                },
-            })
-        })?;
-    let (check_seconds, check_artist, check_title) = play
-        .as_ref()
-        .filter(|_| queued.attempts == 0)
-        .and_then(|play| {
-            Some((
-                play.elig.at?.div_euclid(1000),
-                play.artist.as_deref()?,
-                play.title.as_deref()?,
-            ))
-        })
-        .unwrap_or((
-            queued.snapshot.timestamp_s,
-            queued.snapshot.artist.as_str(),
-            queued.snapshot.title.as_str(),
-        ));
-    if already_scrobbled(
-        connection,
-        whole,
-        endpoint,
-        check_seconds,
-        check_artist,
-        check_title,
-    )? {
-        return Ok(PendingCheck::Scrobbled {
-            timestamp_s: check_seconds,
-            artist: check_artist.to_owned(),
-            title: check_title.to_owned(),
-        });
-    }
+    // Check the current play before the queued snapshot can claim an import.
     let Some(play) = play else {
         return Ok(PendingCheck::Withdraw(
             "its play is no longer derived from this listen",
         ));
     };
+    if !play.primary && play.unknown {
+        // This unanswered send itself prevents planning a replacement.
+        return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
+    }
+    if play.covered {
+        return Ok(PendingCheck::Withdraw("another delivery covers this play"));
+    }
+    if play.account_has_it {
+        return Ok(PendingCheck::Withdraw("the account already has this play"));
+    }
+    if !play.primary_available {
+        return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
+    }
+
+    // The current primary decides whether the play can be sent, even
+    // when a queued resumption comes due first. Its own attempt, if
+    // any, also pins the names and second for a retry.
     let mut periods = None;
     let has_names = play.artist.is_some() && play.title.is_some();
     let at = match play.elig.check(
@@ -607,30 +649,39 @@ fn check_pending(
             }));
         }
     };
-    if play.account_has_it {
-        return Ok(PendingCheck::Withdraw("the account already has this play"));
-    }
-    if play.sent_from_another {
-        return Ok(PendingCheck::Withdraw(
-            "its play was sent from another of its listens",
-        ));
-    }
-    let play_seconds = at.div_euclid(1000);
-    let names_changed = play.artist.as_deref() != Some(queued.snapshot.artist.as_str())
-        || play.title.as_deref() != Some(queued.snapshot.title.as_str())
-        || play.album != queued.snapshot.album
-        || play.album_artist != queued.snapshot.album_artist
-        || play.track_number != queued.snapshot.track_number;
-    if queued.attempts > 0 && names_changed {
-        return Ok(PendingCheck::Withdraw(
-            "its play's track changed since it was queued",
-        ));
-    }
-    // What is sent again keeps the second it was first sent at, which a zone
-    // set since may have moved its play from: that second is then held to the
-    // same bounds as its play is. A play still in that second says when in it.
-    let sent_at = if queued.attempts > 0 && queued.snapshot.timestamp_s != play_seconds {
-        at.min(queued.snapshot.timestamp_s.saturating_mul(1000))
+    let (Some(artist), Some(title)) = (play.artist, play.title) else {
+        return Ok(PendingCheck::Withdraw("its play lacks artist or title"));
+    };
+    let current = Snapshot {
+        timestamp_s: at.div_euclid(1000),
+        artist,
+        title,
+        album: play.album,
+        album_artist: play.album_artist,
+        track_number: play.track_number,
+        duration_ms: play.duration_ms,
+    };
+    let (snapshot, refresh) = match play.queued {
+        Some((attempts, queued)) if attempts > 0 => {
+            if queued.artist != current.artist
+                || queued.title != current.title
+                || queued.album != current.album
+                || queued.album_artist != current.album_artist
+                || queued.track_number != current.track_number
+            {
+                return Ok(PendingCheck::Withdraw(
+                    "its play's track changed since it was queued",
+                ));
+            }
+            (queued, false)
+        }
+        Some((_, queued)) if queued != current => (current, true),
+        _ => (current, false),
+    };
+    // A time-zone edit can move the play. A retry must still be in
+    // bounds at both its original second and the current start.
+    let sent_at = if snapshot.timestamp_s != at.div_euclid(1000) {
+        at.min(snapshot.timestamp_s.saturating_mul(1000))
     } else {
         at
     };
@@ -644,29 +695,37 @@ fn check_pending(
             "its play is from before scrobbling was turned on",
         ));
     }
-    if queued.attempts == 0 {
-        let Some(current) = (match (play.artist, play.title) {
-            (Some(artist), Some(title)) => Some(Snapshot {
-                timestamp_s: play_seconds,
-                artist,
-                title,
-                album: play.album,
-                album_artist: play.album_artist,
-                track_number: play.track_number,
-                duration_ms: play.duration_ms,
-            }),
-            _ => None,
-        }) else {
-            return Ok(PendingCheck::Withdraw(
-                "its play's track changed since it was queued",
-            ));
-        };
-        if current != queued.snapshot {
-            return Ok(PendingCheck::Refresh(current));
+
+    // Only a sendable play can make a new claim. Give the primary first
+    // choice, then consult the saved starts, including retired rows.
+    if already_scrobbled(
+        connection,
+        whole,
+        endpoint,
+        snapshot.timestamp_s,
+        &snapshot.artist,
+        &snapshot.title,
+    )? {
+        if !play.primary {
+            return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
         }
+        return Ok(PendingCheck::Scrobbled {
+            timestamp_s: snapshot.timestamp_s,
+            artist: snapshot.artist,
+            title: snapshot.title,
+        });
+    }
+    if let Some(claim) = queued_scrobble(connection, whole, endpoint, play.play_id, &snapshot)? {
+        return Ok(claim);
+    }
+    if !play.primary {
+        return Ok(PendingCheck::Withdraw(NOT_PRIMARY));
+    }
+    if refresh {
+        return Ok(PendingCheck::Refresh(snapshot));
     }
     Ok(PendingCheck::Send {
-        timestamp_s: queued.snapshot.timestamp_s,
+        timestamp_s: snapshot.timestamp_s,
     })
 }
 
@@ -685,10 +744,11 @@ fn not_sent_again(
     from_ms: i64,
     now_ms: i64,
 ) -> Result<Option<&'static str>, Error> {
-    if let PendingCheck::Withdraw(why) =
-        check_pending(connection, whole, delivery, endpoint, from_ms, now_ms)?
-    {
-        return Ok(Some(why));
+    const AMBIGUOUS: &str = "the account has a scrobble that may be this play";
+    match check_pending(connection, whole, delivery, endpoint, from_ms, now_ms)? {
+        PendingCheck::Withdraw(why) => return Ok(Some(why)),
+        PendingCheck::Scrobbled { .. } => return Ok(Some(AMBIGUOUS)),
+        PendingCheck::Refresh(_) | PendingCheck::Send { .. } => {}
     }
     let (seconds, artist, title): (i64, String, String) = connection
         .prepare_cached("SELECT sent_at_s, artist, title FROM history_delivery WHERE id = ?1")?
@@ -721,7 +781,7 @@ fn not_sent_again(
         )
     };
     if unclaimed || !near()?.is_empty() {
-        return Ok(Some("the account has a scrobble that may be this play"));
+        return Ok(Some(AMBIGUOUS));
     }
     Ok(None)
 }
@@ -916,10 +976,9 @@ struct UnplannedListen {
 /// The plays eligible to be sent to the account's endpoint that have no
 /// delivery there yet, played from `from_ms` on. A play that comes to be
 /// led by another of its listens, such as a resumed listen's predecessor
-/// arriving late, has a delivery already if any of its listens was sent,
-/// or answered, or refused. One only waiting or withdrawn does not count:
-/// it is withdrawn when its turn comes, as its listen no longer leads the
-/// play, and the play is sent once, from the listen that does.
+/// arriving late, keeps the earlier listen's send or claim on another
+/// player's scrobble. A pending delivery or a withdrawal for another
+/// reason on the former primary leaves the new primary free to send.
 fn eligible(
     connection: &Connection,
     whole: &HistorySnapshotToken,
@@ -934,6 +993,7 @@ fn eligible(
         listener,
         from_ms,
         ScrobbleClockScope::Trusted,
+        Some(ALREADY_SCROBBLED),
     )
 }
 
@@ -994,7 +1054,8 @@ impl UnplannedRow {
 
 /// Shared query for [`eligible`] and
 /// [`History::release_hold_with`](crate::History::release_hold_with), selecting
-/// plays under `scope` that are not yet planned on `endpoint`.
+/// plays under `scope` that are not yet planned on `endpoint`. Only ordinary
+/// planning carries a withdrawal on another listen over to the new primary.
 fn unplanned_listens(
     connection: &Connection,
     _: &HistorySnapshotToken,
@@ -1002,6 +1063,7 @@ fn unplanned_listens(
     listener: i64,
     from_ms: i64,
     scope: ScrobbleClockScope,
+    covering_withdrawal: Option<&str>,
 ) -> Result<Vec<UnplannedListen>, Error> {
     let mut statement = connection.prepare(&format!(
         "SELECT {ELIGIBLE_COLS}, peo.observation_id, pe.time_precision_ms,
@@ -1021,10 +1083,14 @@ fn unplanned_listens(
                            JOIN play_event_observation y ON y.observation_id = d.observation_id
                            WHERE y.play_event_id = pe.id AND d.endpoint_id = ?2
                              AND (d.observation_id = peo.observation_id
-                                  OR d.state NOT IN ('pending', 'withdrawn')))
+                                  OR d.state NOT IN ('pending', 'withdrawn')
+                                  OR (d.state = 'withdrawn' AND d.detail = ?4)))
          ORDER BY pe.event_at_ms, peo.observation_id"
     ))?;
-    let rows = statement.query_map((listener, endpoint, from_ms), UnplannedRow::read)?;
+    let rows = statement.query_map(
+        (listener, endpoint, from_ms, covering_withdrawal),
+        UnplannedRow::read,
+    )?;
     let mut found = Vec::new();
     let mut periods = None;
     for row in rows {
@@ -1139,6 +1205,7 @@ impl crate::History<'_> {
                 let is_held = held_of(connection, account)?.is_some();
                 // Read again inside the transaction: what was eligible a
                 // moment ago and is still.
+                let from_ms = from_ms.max(write.now_ms() - SEND_WITHIN_MS);
                 let found = eligible(connection, &whole, endpoint, listener, from_ms)?;
                 let mut pending = 0;
                 for play in &found {
@@ -1249,6 +1316,7 @@ impl crate::History<'_> {
                 let connection = write.connection();
                 let whole = HistorySnapshotToken::take(connection)?;
                 let (endpoint, _) = endpoint_of(connection, account)?;
+                let now = write.now_ms();
                 let mut seconds = std::collections::BTreeSet::new();
                 let mut taken = Vec::new();
                 for (delivery, again) in due(connection, &whole)? {
@@ -2548,6 +2616,7 @@ impl crate::History<'_> {
                     listener,
                     held.taken_at_ms.saturating_sub(SEND_WITHIN_MS),
                     ScrobbleClockScope::OrWall,
+                    None,
                 )?;
                 for listen in unplanned {
                     candidates.push(ReconcileCandidate::Unplanned { listen });

@@ -217,8 +217,8 @@ fn held_dismissal(connection: &rusqlite::Connection) -> Result<Option<Held>, Err
 pub struct LostScrobbles {
     /// Sent, and never answered: the service may or may not have them.
     pub unknown: Option<Failing>,
-    /// Never sent, because their play stopped being one to send. Those the
-    /// account already had from another player are not among them.
+    /// Uncovered plays with a withdrawn delivery, once per play and account.
+    /// A new primary can cover an older withdrawal once it has a delivery.
     pub withdrawn: Option<Failing>,
     /// Refused with the request that carried them, which is never sent
     /// again: a key the service no longer takes, or a request it cannot
@@ -252,7 +252,23 @@ impl crate::History<'_> {
                      WHERE ?1 = 'refused' AND state = 'accepted' AND detail IS NULL
                      GROUP BY endpoint_id) taken
                      ON taken.endpoint_id = d.endpoint_id
-                   WHERE d.state = ?1 AND d.rev > ?2 AND coalesce(d.detail, '') <> ?3
+                   WHERE d.state = ?1 AND d.rev > ?2
+                     AND NOT (d.state = 'withdrawn' AND d.detail IS ?3)
+                     -- Prefer the primary's withdrawal, or the first loss
+                     -- if it has no delivery. A deferred resumption cannot
+                     -- replace the reason or revive a dismissed loss.
+                     AND (d.state <> 'withdrawn' OR NOT EXISTS (
+                       SELECT 1 FROM play_event_observation mine
+                       JOIN play_event_observation part ON part.play_event_id = mine.play_event_id
+                       JOIN history_delivery other ON other.observation_id = part.observation_id
+                       WHERE mine.observation_id = d.observation_id
+                         AND other.endpoint_id = d.endpoint_id AND other.id <> d.id
+                         AND (other.state NOT IN ('pending', 'withdrawn')
+                              OR (other.state = 'pending' AND part.role = 'primary')
+                              OR (other.state = 'withdrawn' AND
+                                  (other.detail IS ?3
+                                   OR (part.role <> 'primary', other.rev, other.id)
+                                    < (mine.role <> 'primary', d.rev, d.id))))))
                      -- One an import found missing waits to be sent again.
                      AND NOT (?6 AND d.state = 'unknown' AND coalesce(d.detail, '') = ?5
                               AND d.endpoint_id IS (SELECT endpoint_id FROM service_account
