@@ -172,7 +172,7 @@ pub(crate) fn is_slow_call(method: &str) -> bool {
     )
 }
 
-/// Cloned database handles released from `Core.stores` and `Stores.library`
+/// Cloned database handles released from `Core.stores` and `Core.topology`
 /// locks so per-player actors and audio opens never hold shared store locks.
 #[derive(Clone)]
 pub(super) struct StoreHandles {
@@ -180,7 +180,25 @@ pub(super) struct StoreHandles {
     pub(super) library: Option<Arc<LibraryStore>>,
 }
 
-/// The databases a running server has open.
+/// Databases opened at startup, split inside [`Core::new`] into [`Stores`]
+/// (`server.db`) and [`Topology::Hub`] (`library.db`).
+pub(crate) struct OpenedStores {
+    server: Arc<ServerStore>,
+    library: Option<LibraryStore>,
+}
+
+impl OpenedStores {
+    pub(crate) fn new(server: impl Into<Arc<ServerStore>>, library: Option<LibraryStore>) -> Self {
+        Self {
+            server: server.into(),
+            library,
+        }
+    }
+}
+
+/// The server-local database and folder-registration lock kept open until
+/// [`Core::close_store`]. Holding `&Stores` proves `Core.stores` is read-locked
+/// so cloned [`LibraryStore`] handles cannot outlive shutdown checkpointing.
 #[derive(Debug)]
 pub(crate) struct Stores {
     /// `server.db`.
@@ -188,39 +206,14 @@ pub(crate) struct Stores {
     /// Held while a folder is registered, as a source or for a device: each
     /// is checked against every other.
     registering: Mutex<()>,
-    /// `library.db`, on a server that is a hub. Creating a library puts it
-    /// here, and holds this for writing while it does, so that of two calls
-    /// to create one the second finds the first's.
-    library: RwLock<Option<Arc<LibraryStore>>>,
 }
 
 impl Stores {
-    pub(crate) fn new(server: impl Into<Arc<ServerStore>>, library: Option<LibraryStore>) -> Self {
+    fn new(server: Arc<ServerStore>) -> Self {
         Self {
-            server: server.into(),
+            server,
             registering: Mutex::default(),
-            library: RwLock::new(library.map(Arc::new)),
         }
-    }
-
-    /// Reads the hub's library store guard, recovering from rwlock poison.
-    pub(super) fn library_read(&self) -> std::sync::RwLockReadGuard<'_, Option<Arc<LibraryStore>>> {
-        self.library.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Clones store handles so callers can drop shared store locks immediately.
-    pub(super) fn handles(&self) -> StoreHandles {
-        StoreHandles {
-            server: Arc::clone(&self.server),
-            library: self.library_read().clone(),
-        }
-    }
-
-    /// Runs `work` with the library, where there is one.
-    fn with_library<T>(&self, work: impl FnOnce(&ServerStore, &LibraryStore) -> T) -> Option<T> {
-        self.library_read()
-            .as_deref()
-            .map(|library| work(&self.server, library))
     }
 }
 
@@ -280,12 +273,95 @@ pub(crate) async fn wait_or_stop(
     }
 }
 
-/// Satellite uplink handle together with any active shutdown deadline so
-/// [`Core::stop_hub_within`] and [`Core::follow_hub`] serialize under one lock.
-#[derive(Debug, Default)]
-struct HubLinkState {
-    link: Option<Arc<crate::uplink::Uplink>>,
+/// Runtime hub/satellite topology of a running server.
+///
+/// Illegal combinations (a hub without an open [`LibraryStore`], a satellite
+/// without an [`Uplink`](crate::uplink::Uplink), or both at once) are
+/// unrepresentable.
+#[derive(Debug, Clone)]
+pub(super) enum Topology {
+    Unassigned,
+    Hub(Arc<LibraryStore>),
+    Satellite(Arc<crate::uplink::Uplink>),
+}
+
+impl Topology {
+    pub(super) fn role(&self) -> ServerRole {
+        match self {
+            Self::Unassigned => ServerRole::Unassigned,
+            Self::Hub(_) => ServerRole::Hub,
+            Self::Satellite(_) => ServerRole::Satellite,
+        }
+    }
+
+    pub(super) fn library(&self) -> Option<&Arc<LibraryStore>> {
+        match self {
+            Self::Hub(library) => Some(library),
+            Self::Unassigned | Self::Satellite(_) => None,
+        }
+    }
+
+    pub(super) fn uplink(&self) -> Option<&Arc<crate::uplink::Uplink>> {
+        match self {
+            Self::Satellite(uplink) => Some(uplink),
+            Self::Unassigned | Self::Hub(_) => None,
+        }
+    }
+}
+
+/// Cohesive runtime server identity, topology handles, and status revision
+/// guarded by one lock. Never held across disk, SQLite, or network I/O; role
+/// and link transitions serialize under [`Core::role_transition`] first.
+#[derive(Debug)]
+struct TopologyState {
+    name: String,
+    topology: Topology,
+    /// Monotonic counter bumped on every committed `library.create`,
+    /// `link.manage` join/unlink, or token rotation so an in-flight join
+    /// detects concurrent changes before committing.
+    generation: u64,
+    /// Active shutdown deadline applied to the current uplink and any uplink
+    /// installed by a join that completes during shutdown.
     stop_by: Option<tokio::time::Instant>,
+    /// Counts the changes to this server's status since it started.
+    revision: u64,
+    /// Last hub device-sync support reflected in `revision`.
+    hub_syncs_devices: Option<bool>,
+    /// Last hub metadata snapshot reflected in `revision`.
+    hub_info: Option<crate::uplink::HubInfo>,
+}
+
+impl TopologyState {
+    fn role(&self) -> ServerRole {
+        self.topology.role()
+    }
+
+    /// Synchronizes cached hub metadata with the active uplink snapshot,
+    /// advancing `revision` if anything changed.
+    fn sync_hub(&mut self) -> bool {
+        let (syncs, info) = match &self.topology {
+            Topology::Satellite(uplink) => uplink.snapshot(),
+            Topology::Unassigned | Topology::Hub(_) => (None, None),
+        };
+        if self.hub_syncs_devices != syncs || self.hub_info != info {
+            self.hub_syncs_devices = syncs;
+            self.hub_info = info;
+            self.revision += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_library(&mut self) -> Option<Arc<LibraryStore>> {
+        if let Topology::Hub(_) = self.topology
+            && let Topology::Hub(library) =
+                std::mem::replace(&mut self.topology, Topology::Unassigned)
+        {
+            return Some(library);
+        }
+        None
+    }
 }
 
 /// What every session of a running server shares.
@@ -311,10 +387,11 @@ pub(crate) struct Core {
     moves: handoff::Moves,
     schema_version: i64,
     dir: DataDir,
-    /// What can change about this server while it runs.
-    this: Mutex<This>,
-    /// The databases, until the server stops. A call that comes after that
-    /// finds nothing here and is told the server is unavailable.
+    /// Runtime server name, hub/satellite topology, shutdown deadline, and
+    /// status revision. Never held across disk, SQLite, or network I/O.
+    topology: Mutex<TopologyState>,
+    /// The server-local store, until the server stops. A call that comes after
+    /// that finds nothing here and is told the server is unavailable.
     stores: RwLock<Option<Stores>>,
     /// What a presented credential is checked against.
     local_credential: Verifier,
@@ -330,8 +407,6 @@ pub(crate) struct Core {
     /// The runtime the server runs on, for the calls that go out to
     /// another server. `None` in the dispatcher's own tests.
     runtime: Option<tokio::runtime::Handle>,
-    /// On a satellite, its link to its hub and any shutdown deadline.
-    uplink: RwLock<HubLinkState>,
     /// On a satellite, the local cache of hub copy metadata and track
     /// summaries, shared with every [`crate::hub_catalog::HubCatalog`] so the player lock never
     /// waits on hub RPCs and cached masters remain playable while offline.
@@ -381,14 +456,13 @@ pub(crate) struct Core {
     /// publication, a renewal, and a revocation. It holds the sessions ended
     /// here whose revocation `server.db` has not taken yet.
     linking: Mutex<Vec<crate::link::Peer>>,
-    /// Held while this server's own link to a hub changes, so that
-    /// `server.db` and `uplink` agree. Never held while waiting on the hub:
-    /// a satellite is unlinked whether or not its hub answers. It counts the
-    /// changes made, so that a join, which does wait on the hub, finds out
-    /// whether one was made meanwhile.
-    own_link: Mutex<u64>,
+    /// Serializes role and link transitions (`library.create`, `link.manage`
+    /// join/unlink, and link-token rotation commit) so `server.db`,
+    /// `library.db`, and [`Self::topology`] stay in agreement. Never held
+    /// across network waits on a hub.
+    role_transition: Mutex<()>,
     #[cfg(test)]
-    own_link_waiters: std::sync::atomic::AtomicUsize,
+    role_transition_waiters: std::sync::atomic::AtomicUsize,
     /// Held by a rotation of this server's link token from its first call to
     /// the hub to its last, so that there is one at a time.
     rotating: Mutex<()>,
@@ -418,18 +492,6 @@ pub(crate) struct Core {
 /// few enough to leave the machine to the page that is drawing them.
 const COVER_THREADS: usize = 4;
 
-#[derive(Debug)]
-struct This {
-    name: String,
-    role: ServerRole,
-    /// Counts the changes to this server's status since it started.
-    revision: u64,
-    /// Last hub device-sync support reflected in `revision`.
-    hub_syncs_devices: Option<bool>,
-    /// Last hub metadata snapshot reflected in `revision`.
-    hub_info: Option<crate::uplink::HubInfo>,
-}
-
 #[derive(Debug, Default)]
 struct Sessions {
     next_id: u64,
@@ -441,14 +503,6 @@ struct Sessions {
     closed: bool,
 }
 
-pub(super) fn role(role: Role) -> ServerRole {
-    match role {
-        Role::Unassigned => ServerRole::Unassigned,
-        Role::Hub => ServerRole::Hub,
-        Role::Satellite => ServerRole::Satellite,
-    }
-}
-
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing done under these locks can leave what they guard half
     // changed.
@@ -457,7 +511,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Core {
     pub(crate) fn new(
-        stores: Stores,
+        opened: OpenedStores,
         identity: &ServerIdentity,
         dir: &DataDir,
         local_credential: Verifier,
@@ -465,6 +519,8 @@ impl Core {
         entropy: Arc<dyn Entropy>,
         services: CoreServices,
     ) -> Result<Arc<Self>, Error> {
+        let OpenedStores { server, library } = opened;
+        let stores = Stores::new(server);
         let started_at_ms = clock.now_ms();
         #[cfg(feature = "portable-sync")]
         let mut services = services;
@@ -478,9 +534,6 @@ impl Core {
         let fanout = Arc::new(Fanout::telling(synced.lines()));
         #[cfg(not(feature = "portable-sync"))]
         let fanout = Arc::new(Fanout::default());
-        if let Some(library) = stores.library_read().as_ref() {
-            lists::hook(library, &fanout);
-        }
         let signer = stores
             .server
             .signer()
@@ -492,15 +545,35 @@ impl Core {
         let players = players::Players::new(started_at_ms, &peers);
         let link_sessions = crate::link::LinkSessions::new(peers);
         let runtime = tokio::runtime::Handle::try_current().ok();
-        let uplink = match (stores.server.hub_link().map_err(Error::Store)?, &runtime) {
-            (Some(link), Some(runtime)) => Some(Arc::new(crate::uplink::Uplink::new(
-                link,
-                identity.name.clone(),
-                runtime.clone(),
-                Arc::clone(&clock),
-                services.bounds.hub_call_wait,
-            ))),
-            _ => None,
+        let topology = match (
+            identity.role,
+            library,
+            stores.server.hub_link().map_err(Error::Store)?,
+        ) {
+            (Role::Unassigned, None, None) => Topology::Unassigned,
+            (Role::Hub, Some(library), None) => {
+                lists::hook(&library, &fanout);
+                Topology::Hub(Arc::new(library))
+            }
+            (Role::Satellite, None, Some(link)) => {
+                let runtime = runtime.as_ref().ok_or_else(|| {
+                    Error::Runtime(std::io::Error::other(
+                        "a satellite requires a Tokio runtime",
+                    ))
+                })?;
+                Topology::Satellite(Arc::new(crate::uplink::Uplink::new(
+                    link,
+                    identity.name.clone(),
+                    runtime.clone(),
+                    Arc::clone(&clock),
+                    services.bounds.hub_call_wait,
+                )))
+            }
+            _ => {
+                return Err(Error::Store(ritornel_engine::Error::Corrupt(
+                    "server role, library, and hub link disagree at startup",
+                )));
+            }
         };
         let staging = crate::imports::Staging::start(dir.imports())?;
         let cache = dir.cache()?;
@@ -538,18 +611,14 @@ impl Core {
             moves: Default::default(),
             link_sessions,
             runtime,
-            uplink: RwLock::new(HubLinkState {
-                link: uplink,
-                stop_by: None,
-            }),
             hub_cache,
             awake: Mutex::default(),
             services,
             naming: Mutex::default(),
             linking: Mutex::default(),
-            own_link: Mutex::default(),
+            role_transition: Mutex::default(),
             #[cfg(test)]
-            own_link_waiters: std::sync::atomic::AtomicUsize::new(0),
+            role_transition_waiters: std::sync::atomic::AtomicUsize::new(0),
             rotating: Mutex::default(),
             clock,
             entropy,
@@ -561,9 +630,11 @@ impl Core {
             started_at: std::time::Instant::now(),
             schema_version: stores.server.schema_version(),
             dir: dir.clone(),
-            this: Mutex::new(This {
+            topology: Mutex::new(TopologyState {
                 name: identity.name.clone(),
-                role: role(identity.role),
+                topology,
+                generation: 0,
+                stop_by: None,
                 revision: 1,
                 hub_syncs_devices: None,
                 hub_info: None,
@@ -692,7 +763,11 @@ impl Core {
     }
 
     pub(crate) fn name(&self) -> String {
-        lock(&self.this).name.clone()
+        lock(&self.topology).name.clone()
+    }
+
+    pub(crate) fn role(&self) -> ServerRole {
+        lock(&self.topology).role()
     }
 
     #[cfg(feature = "upnp")]
@@ -761,9 +836,8 @@ impl Core {
 
     /// Whether this server is its library's hub, the one server that
     /// writes it and runs Last.fm.
-    #[cfg_attr(not(feature = "lastfm"), allow(dead_code))]
     pub(crate) fn is_hub(&self) -> bool {
-        lock(&self.this).role == ServerRole::Hub
+        self.role() == ServerRole::Hub
     }
 
     /// Whose `token` is and what it grants, if this server issued it, and
@@ -813,23 +887,37 @@ impl Core {
 
     /// On a satellite, its link to its hub.
     pub(crate) fn uplink(&self) -> Option<Arc<crate::uplink::Uplink>> {
-        self.uplink
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .link
-            .clone()
+        lock(&self.topology).topology.uplink().cloned()
+    }
+
+    /// Clones the hub's open library handle while `Core.stores` is read-locked
+    /// (proven by `_stores`) so shutdown waits for the cloned handle to drop.
+    pub(super) fn library_in(&self, _stores: &Stores) -> Option<Arc<LibraryStore>> {
+        lock(&self.topology).topology.library().cloned()
+    }
+
+    /// Snapshots the runtime topology while `Core.stores` is read-locked.
+    pub(super) fn topology_in(&self, _stores: &Stores) -> Topology {
+        lock(&self.topology).topology.clone()
+    }
+
+    /// Monotonic generation counter advanced on every committed role or link
+    /// transition (`library.create`, `link.manage` join/unlink/rotate).
+    pub(super) fn topology_generation(&self) -> u64 {
+        lock(&self.topology).generation
     }
 
     /// The server is stopping: every wait on its hub ends within `within`
     /// from now, on the link it has and on one a join still under way
     /// makes ([`Uplink::stop_by`](crate::uplink::Uplink::stop_by)).
     pub(crate) fn stop_hub_within(&self, within: std::time::Duration) {
-        let mut state = self.uplink.write().unwrap_or_else(PoisonError::into_inner);
-        let by = *state
-            .stop_by
-            .get_or_insert(tokio::time::Instant::now() + within);
-        let uplink = state.link.clone();
-        drop(state);
+        let (by, uplink) = {
+            let mut state = lock(&self.topology);
+            let by = *state
+                .stop_by
+                .get_or_insert(tokio::time::Instant::now() + within);
+            (by, state.topology.uplink().cloned())
+        };
         if let Some(uplink) = uplink {
             uplink.stop_by(by);
         }
@@ -841,14 +929,14 @@ impl Core {
         lock(&self.sessions).open.get(&session.id()).cloned()
     }
 
-    /// Acquires `self.own_link` to serialize server role and hub-link changes.
-    fn lock_own_link(&self) -> MutexGuard<'_, u64> {
+    /// Acquires `self.role_transition` to serialize role and hub-link changes.
+    pub(super) fn lock_role_transition(&self) -> MutexGuard<'_, ()> {
         #[cfg(test)]
-        self.own_link_waiters
+        self.role_transition_waiters
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let guard = lock(&self.own_link);
+        let guard = lock(&self.role_transition);
         #[cfg(test)]
-        self.own_link_waiters
+        self.role_transition_waiters
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         guard
     }
@@ -857,9 +945,9 @@ impl Core {
     /// began or stopped answering: their status, which carries the hub's,
     /// has changed.
     pub(crate) fn hub_changed(&self) {
-        let mut this = lock(&self.this);
-        self.changed(&mut this);
-        drop(this);
+        let mut state = lock(&self.topology);
+        self.changed(&mut state);
+        drop(state);
         self.publish(&Event::Players);
     }
 
@@ -975,42 +1063,21 @@ impl Core {
             .unwrap_or_default()
     }
 
-    /// Synchronizes `this` with the current uplink snapshot when this server is
-    /// a satellite, advancing `this.revision` if the hub's device-sync flag or
-    /// advertised metadata changed since the last observation. Returns whether
-    /// anything changed.
-    fn sync_hub(&self, this: &mut This) -> bool {
-        let (syncs, info) = if this.role == ServerRole::Satellite {
-            self.uplink()
-                .as_deref()
-                .map_or((None, None), crate::uplink::Uplink::snapshot)
-        } else {
-            (None, None)
-        };
-        if this.hub_syncs_devices != syncs || this.hub_info != info {
-            this.hub_syncs_devices = syncs;
-            this.hub_info = info;
-            this.revision += 1;
-            true
-        } else {
-            false
-        }
-    }
-
     /// The capability flags this server currently advertises for a consistent
-    /// `this` topology snapshot.
-    fn capabilities_for(&self, this: &This) -> Vec<String> {
+    /// `TopologyState` snapshot.
+    fn capabilities_for(&self, state: &TopologyState) -> Vec<String> {
+        let role = state.role();
         let mut capabilities = vec![capability::LINK.to_owned()];
         // Every hub speaks players.list. A satellite also serves its local
         // fallback, including before the first connection after startup.
-        if matches!(this.role, ServerRole::Hub | ServerRole::Satellite) {
+        if matches!(role, ServerRole::Hub | ServerRole::Satellite) {
             capabilities.push(capability::PLAYERS.to_owned());
         }
-        let syncs_devices = match this.role {
+        let syncs_devices = match role {
             ServerRole::Hub => cfg!(feature = "portable-sync"),
             // Clients read this descriptor at hello and keep it while the hub
             // reconnects. Only a hub that has answered can rule devices out.
-            ServerRole::Satellite => this.hub_syncs_devices != Some(false),
+            ServerRole::Satellite => state.hub_syncs_devices != Some(false),
             ServerRole::Unassigned => false,
         };
         if syncs_devices {
@@ -1022,19 +1089,23 @@ impl Core {
         if self.services.catalogue.is_some() {
             capabilities.push(capability::CURATION_LOOKUP.to_owned());
         }
-        if cfg!(feature = "lastfm") && matches!(this.role, ServerRole::Hub) {
+        if cfg!(feature = "lastfm") && matches!(role, ServerRole::Hub) {
             capabilities.push(capability::LASTFM.to_owned());
         }
         capabilities
     }
 
-    fn public_descriptor_for(&self, this: &This, nonce: Option<&[u8]>) -> PublicDescriptor {
-        let capabilities = self.capabilities_for(this);
+    fn public_descriptor_for(
+        &self,
+        state: &TopologyState,
+        nonce: Option<&[u8]>,
+    ) -> PublicDescriptor {
+        let capabilities = self.capabilities_for(state);
         PublicDescriptor {
             server_id: self.server_id.into(),
-            name: this.name.clone(),
-            role: this.role,
-            revision: this.revision,
+            name: state.name.clone(),
+            role: state.role(),
+            revision: state.revision,
             contract_version: CONTRACT_VERSION,
             min_contract_version: MIN_CONTRACT_VERSION,
             capabilities,
@@ -1056,11 +1127,11 @@ impl Core {
         }
     }
 
-    fn servers_event_for(&self, this: &This) -> ServersEvent {
-        let hub = this.hub_info.as_ref();
+    fn servers_event_for(&self, state: &TopologyState) -> ServersEvent {
+        let hub = state.hub_info.as_ref();
         ServersEvent {
-            server: self.info(this),
-            capabilities: self.capabilities_for(this),
+            server: self.info(state),
+            capabilities: self.capabilities_for(state),
             hub_permissions: hub.map(|info| info.permissions.clone()),
             hub_contract_version: hub.map(|info| info.contract_version),
             hub_min_contract_version: hub.map(|info| info.min_contract_version),
@@ -1071,9 +1142,9 @@ impl Core {
     /// What the server says about itself to anyone who asks. With a
     /// nonce, it proves it holds its key by signing it.
     pub(crate) fn public_descriptor(&self, nonce: Option<&[u8]>) -> PublicDescriptor {
-        let mut this = lock(&self.this);
-        self.sync_hub(&mut this);
-        self.public_descriptor_for(&this, nonce)
+        let mut state = lock(&self.topology);
+        state.sync_hub();
+        self.public_descriptor_for(&state, nonce)
     }
 
     /// Coarse audio problem note for `server.status` and satellite presence
@@ -1086,15 +1157,15 @@ impl Core {
         })
     }
 
-    fn info(&self, this: &This) -> ServerInfo {
+    fn info(&self, state: &TopologyState) -> ServerInfo {
         ServerInfo {
             server_id: self.server_id.into(),
-            name: this.name.clone(),
-            role: this.role,
+            name: state.name.clone(),
+            role: state.role(),
             is_this_server: true,
             // A client that reads this has just reached it.
             reachable: true,
-            revision: this.revision,
+            revision: state.revision,
         }
     }
 
@@ -1282,19 +1353,16 @@ impl Core {
         let Some(stores) = stores else {
             return Ok(());
         };
+        let library = lock(&self.topology).take_library();
         // Both are closed, whatever closing the first one says.
-        let library = stores
-            .library
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .map_or(Ok(()), |library| {
-                Arc::into_inner(library)
-                    .ok_or_else(|| {
-                        Error::Runtime(std::io::Error::other("library store is still in use"))
-                    })?
-                    .close()
-                    .map_err(Error::Library)
-            });
+        let library = library.map_or(Ok(()), |library| {
+            Arc::into_inner(library)
+                .ok_or_else(|| {
+                    Error::Runtime(std::io::Error::other("library store is still in use"))
+                })?
+                .close()
+                .map_err(Error::Library)
+        });
         Arc::into_inner(stores.server)
             .ok_or_else(|| Error::Runtime(std::io::Error::other("server store is still in use")))?
             .close()?;
@@ -1310,14 +1378,12 @@ impl Core {
     /// change a server's status and exercise the `servers` topic.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn rename(&self, name: &str) -> Result<(), Error> {
-        // The databases before the name, as a call takes them: the other
-        // order could wait on a call while that call waits on this.
+        // Serialize renames from the store write through event publication so
+        // two renames reach the registry and sessions in stored order without
+        // holding `self.topology` across SQLite writes.
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores.as_ref().ok_or(Error::Stopped)?;
-        let library = stores.library_read();
-        // Held from the write to the last publish, so two renames reach
-        // every session, and the registry, in the order they were stored.
-        let mut this = lock(&self.this);
+        let _renaming = lock(&self.naming);
         let Some(identity) = stores.server.rename(name)? else {
             // A core is made from an identity, so there is always one.
             return Ok(());
@@ -1325,30 +1391,36 @@ impl Core {
         // The name stored is the name, so it is sent whether or not the
         // registry took it; a registry left behind is said, and caught up
         // by the next start or rename.
-        let registry = library.as_ref().map_or(Ok(()), |library| {
-            crate::library::keep_registry_name(library, &identity)
+        let registry = self.library_in(stores).map_or(Ok(()), |library| {
+            crate::library::keep_registry_name(&library, &identity)
         });
-        if this.name != identity.name {
-            if let Some(uplink) = self.uplink() {
+        let (changed_name, uplink) = {
+            let mut state = lock(&self.topology);
+            let changed = state.name != identity.name;
+            let uplink = changed.then(|| state.topology.uplink().cloned()).flatten();
+            state.name = identity.name.clone();
+            self.changed(&mut state);
+            (changed, uplink)
+        };
+        if changed_name {
+            if let Some(uplink) = uplink {
                 uplink.renamed(&identity.name);
             }
             if self.has_player() {
                 self.publish(&Event::Players);
             }
         }
-        this.name = identity.name;
-        self.changed(&mut this);
         registry.map_err(Error::Library)
     }
 
     /// Counts a change to this server's status and sends the new status to
     /// every session that subscribed to the `servers` topic. The event is a
     /// hint sent after the commit.
-    fn changed(&self, this: &mut This) {
-        if !self.sync_hub(this) {
-            this.revision += 1;
+    fn changed(&self, state: &mut TopologyState) {
+        if !state.sync_hub() {
+            state.revision += 1;
         }
-        let event = Event::Servers(self.servers_event_for(this));
+        let event = Event::Servers(self.servers_event_for(state));
         for session in lock(&self.sessions).open.values() {
             session.publish(event.clone());
         }
@@ -1402,60 +1474,46 @@ impl Core {
 
     /// Answers one decoded request on a blocking thread and returns its
     /// response frame.
+    #[cfg(test)]
     pub(crate) fn dispatch_request(&self, session: &Session, request: Request) -> Frame {
         let outcome = self.call(session, &request.method, request.params);
         Self::finish_request(session, request.id, outcome)
     }
 
-    /// Maps a [`MethodId`] to the subset of RPC methods dispatched natively
-    /// async in [`Core::dispatch_request_async`].
-    fn async_method(method: MethodId) -> Option<AsyncMethod> {
-        match method {
-            MethodId::CurationLookup => Some(AsyncMethod::CurationLookup),
-            MethodId::LastfmSignInStart => Some(AsyncMethod::LastfmSignInStart),
-            MethodId::LastfmSignInFinish => Some(AsyncMethod::LastfmSignInFinish),
-            MethodId::LastfmSignOut => Some(AsyncMethod::LastfmSignOut),
-            MethodId::LastfmSetScrobbling => Some(AsyncMethod::LastfmSetScrobbling),
-            _ => None,
-        }
+    fn is_async_local(method: MethodId) -> bool {
+        matches!(
+            method,
+            MethodId::CurationLookup
+                | MethodId::LastfmSignInStart
+                | MethodId::LastfmSignInFinish
+                | MethodId::LastfmSignOut
+                | MethodId::LastfmSetScrobbling
+                | MethodId::EventsSubscribe
+                | MethodId::EventsUnsubscribe
+                | MethodId::PlayersListCall
+        )
     }
 
     /// Answers one decoded request asynchronously.
     ///
-    /// Local hub execution of outbound HTTP and session-turn methods
-    /// (`curation.lookup` and the session-mutating Last.fm calls) runs
-    /// natively async so network I/O, DNS resolution, and the scrobbler's turn
-    /// lock do not occupy a blocking pool thread; satellite `Forward` routes
-    /// and every other method run on Tokio's blocking pool.
+    /// Satellite uplink forwarding, hub-to-satellite player and diagnostic
+    /// calls, and local async methods (`curation.lookup`, session-mutating
+    /// Last.fm calls, `events.subscribe`/`unsubscribe`, and `players.list`)
+    /// run natively async on the Tokio runtime; SQLite, disk, device, and
+    /// local player handlers run on Tokio's blocking pool.
     pub(crate) async fn dispatch_request_async(
         core: Arc<Core>,
         session: Arc<Session>,
         request: Request,
     ) -> Frame {
-        if let Some(async_method) =
-            MethodId::from_name(&request.method).and_then(Self::async_method)
-        {
-            let outcome = core
-                .dispatch_async_method(&session, &request.method, async_method, request.params)
-                .await;
-            return Self::finish_request(&session, request.id, outcome);
-        }
-        let id = request.id.clone();
-        match tokio::task::spawn_blocking(move || core.dispatch_request(&session, request)).await {
-            Ok(frame) => frame,
-            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-            Err(_) => Frame::Response(Response {
-                id: Some(id),
-                outcome: Err(RpcError::new(
-                    ErrorCode::Unavailable,
-                    "the server is stopping",
-                )),
-            }),
-        }
+        let outcome = core
+            .call_async(&session, &request.method, request.params)
+            .await;
+        Self::finish_request(&session, request.id, outcome)
     }
 
-    /// Runs a blocking store, parsing, or satellite-forwarding closure off
-    /// async workers, propagating any panic so the transport ends the caller's
+    /// Runs a blocking store, parsing, or peer-activity closure off async
+    /// workers, propagating any panic so the transport ends the caller's
     /// session as required.
     pub(super) async fn blocking_rpc<T: Send + 'static>(
         work: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
@@ -1486,39 +1544,202 @@ impl Core {
         })
     }
 
-    async fn dispatch_async_method(
+    async fn call_async(
         self: &Arc<Core>,
         session: &Arc<Session>,
         method: &str,
-        async_method: AsyncMethod,
         params: Option<Value>,
     ) -> Result<Value, RpcError> {
-        // For linked callers, authorize and record activity in the same
-        // blocking closure so a link revoked while queued cannot record
-        // activity or proceed to outbound work.
-        let (method_id, params) = if let Some(peer) = session.peer() {
+        #[cfg(feature = "media-session")]
+        let plays = media_target::plays_on(method, params.as_ref());
+        let answer = self.dispatch_call_async(session, method, params).await?;
+        #[cfg(feature = "media-session")]
+        if let Some(player) = plays {
+            self.media_follows_play(session, player);
+        }
+        Ok(answer)
+    }
+
+    async fn dispatch_call_async(
+        self: &Arc<Core>,
+        session: &Arc<Session>,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
+        // For linked callers, authorize, record activity, and run blocking
+        // local handlers in the same blocking closure so a link revoked while
+        // queued cannot record activity or proceed, and ordinary hub calls
+        // take a single blocking-pool hop.
+        let routed = if session.peer().is_some() {
+            enum Peer {
+                Done(Result<Value, RpcError>),
+                Async(Routed),
+            }
             let (core, session, method) =
                 (Arc::clone(self), Arc::clone(session), method.to_owned());
-            Self::blocking_rpc(move || {
-                let method_id = core.check_call(&session, &method, params.as_ref())?;
-                core.note_peer_call(peer, method_id.info().name);
-                Ok((method_id, params))
+            match Self::blocking_rpc(move || match core.admit_call(&session, &method, params)? {
+                Routed::Local(id, external, params) if !Self::is_async_local(id) => Ok(Peer::Done(
+                    core.dispatch_local(&session, id, external, params),
+                )),
+                other => Ok(Peer::Async(other)),
             })
             .await?
+            {
+                Peer::Done(outcome) => return outcome,
+                Peer::Async(routed) => routed,
+            }
         } else {
-            (self.check_call(session, method, params.as_ref())?, params)
+            self.admit_call(session, method, params)?
         };
-        if let Some(uplink) = self.uplink() {
-            match method_id.info().on_satellite {
-                OnSatellite::Local => {}
-                OnSatellite::Forward => {
-                    let (core, session, method) =
-                        (Arc::clone(self), Arc::clone(session), method.to_owned());
-                    return Self::blocking_rpc(move || {
-                        core.forward_session(&uplink, &session, &method, params)
-                    })
-                    .await;
+        match routed {
+            Routed::Forward(uplink, method_id, params) => {
+                let shared = self.open_session_arc(session)?;
+                let out = uplink
+                    .forward_async(&shared, method_id.info().name, params)
+                    .await?;
+                self.after_forward(method_id);
+                Ok(out)
+            }
+            Routed::Satellite(target, method, params) => {
+                self.call_satellite(target, method, params).await
+            }
+            Routed::Player(target, method, params) => {
+                let (routed_method, routed_params, fallback_err) =
+                    if routed_source::needs_prepare(method) {
+                        let core = Arc::clone(self);
+                        Self::blocking_rpc(move || core.prepare_player_call(target, method, params))
+                            .await?
+                    } else {
+                        (method, params, None)
+                    };
+                let answer = self.call_player(target, routed_method, routed_params).await;
+                Self::finish_player_call(answer, fallback_err)
+            }
+            Routed::Local(MethodId::CurationLookup, _, params) => {
+                run_async::<methods::CurationLookup, _>(params, |p| {
+                    self.corrections_lookup_async(session, p)
+                })
+                .await
+            }
+            Routed::Local(MethodId::LastfmSignInStart, _, params) => {
+                run_async::<methods::LastfmSignInStart, _>(params, |_| {
+                    self.lastfm_sign_in_start_async()
+                })
+                .await
+            }
+            Routed::Local(MethodId::LastfmSignInFinish, _, params) => {
+                run_async::<methods::LastfmSignInFinish, _>(params, |p| {
+                    self.lastfm_sign_in_finish_async(session, p)
+                })
+                .await
+            }
+            Routed::Local(MethodId::LastfmSignOut, _, params) => {
+                run_async::<methods::LastfmSignOut, _>(params, |p| self.lastfm_sign_out_async(p))
+                    .await
+            }
+            Routed::Local(MethodId::LastfmSetScrobbling, _, params) => {
+                run_async::<methods::LastfmSetScrobbling, _>(params, |p| {
+                    self.lastfm_set_scrobbling_async(p)
+                })
+                .await
+            }
+            Routed::Local(MethodId::EventsSubscribe, _, params) => {
+                run_async::<methods::EventsSubscribe, _>(params, |p| {
+                    self.change_subscription_async(session, p, true)
+                })
+                .await
+            }
+            Routed::Local(MethodId::EventsUnsubscribe, _, params) => {
+                run_async::<methods::EventsUnsubscribe, _>(params, |p| {
+                    self.change_subscription_async(session, p, false)
+                })
+                .await
+            }
+            Routed::Local(MethodId::PlayersListCall, _, params) => {
+                run_async::<methods::PlayersListCall, _>(params, |_| self.players_list_async())
+                    .await
+            }
+            Routed::Local(method_id, external, params) => {
+                let (core, session) = (Arc::clone(self), Arc::clone(session));
+                Self::blocking_rpc(move || {
+                    core.dispatch_local(&session, method_id, external, params)
+                })
+                .await
+            }
+        }
+    }
+
+    fn admit_call(
+        &self,
+        session: &Session,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Routed, RpcError> {
+        let method_id = self.check_call(session, method, params.as_ref())?;
+        if let Some(peer) = session.peer() {
+            self.note_peer_call(peer, method_id.info().name);
+        }
+        self.route_call(method_id, params)
+    }
+
+    fn route_call(
+        &self,
+        method_id: MethodId,
+        mut params: Option<Value>,
+    ) -> Result<Routed, RpcError> {
+        let row = method_id.info();
+        // Route diagnostic calls targeting a linked satellite before taking the stores.
+        if matches!(method_id, MethodId::OpsRuntime | MethodId::OpsLogsCall)
+            && let Some(target) = params.as_ref().and_then(|p| p.get("serverId"))
+            && !target.is_null()
+        {
+            let target: Id = serde_json::from_value::<ritornel_contract::ServerId>(target.clone())
+                .map_err(|_| RpcError::new(ErrorCode::Invalid, "serverId must be a server ID"))?
+                .into();
+            if let Some(Value::Object(fields)) = &mut params {
+                fields.remove("serverId");
+            }
+            if target != self.server_id {
+                if self.uplink().is_some() {
+                    return Err(RpcError::new(
+                        ErrorCode::Unsupported,
+                        "inspecting another server is available on the library hub",
+                    )
+                    .with_reason(ErrorReason::HubOnly));
                 }
+                return Ok(Routed::Satellite(target, row.name, params));
+            }
+        }
+        // Route before taking the stores: a player may need this hub to answer
+        // a library call before it can answer the controller.
+        let mut external = None;
+        if row.player_routed
+            && let Some(target) = params.as_ref().and_then(|p| p.get("playerId"))
+            && !target.is_null()
+        {
+            let target: Id = serde_json::from_value::<ritornel_contract::PlayerId>(target.clone())
+                .map_err(|_| RpcError::new(ErrorCode::Invalid, "playerId must be a player ID"))?
+                .into();
+            if target != self.server_id
+                && let Some(uplink) = self.uplink()
+            {
+                return Ok(Routed::Forward(uplink, method_id, params));
+            }
+            // The player named stays in the params of a call carried out
+            // here, so the same key sent for another player is refused.
+            if target != self.server_id && self.is_external(target) {
+                external = Some(target);
+            } else if let Some(Value::Object(fields)) = &mut params {
+                fields.remove("playerId");
+            }
+            if target != self.server_id && external.is_none() {
+                return Ok(Routed::Player(target, row.name, params));
+            }
+        }
+        if let Some(uplink) = self.uplink() {
+            match row.on_satellite {
+                OnSatellite::Local => {}
+                OnSatellite::Forward => return Ok(Routed::Forward(uplink, method_id, params)),
                 OnSatellite::Refused(what) => {
                     return Err(
                         RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
@@ -1527,38 +1748,20 @@ impl Core {
                 }
             }
         }
-        match async_method {
-            AsyncMethod::CurationLookup => {
-                run_async::<methods::CurationLookup, _>(params, |params| {
-                    self.corrections_lookup_async(session, params)
-                })
-                .await
-            }
-            AsyncMethod::LastfmSignInStart => {
-                run_async::<methods::LastfmSignInStart, _>(params, |_| {
-                    self.lastfm_sign_in_start_async()
-                })
-                .await
-            }
-            AsyncMethod::LastfmSignInFinish => {
-                run_async::<methods::LastfmSignInFinish, _>(params, |params| {
-                    self.lastfm_sign_in_finish_async(session, params)
-                })
-                .await
-            }
-            AsyncMethod::LastfmSignOut => {
-                run_async::<methods::LastfmSignOut, _>(params, |params| {
-                    self.lastfm_sign_out_async(params)
-                })
-                .await
-            }
-            AsyncMethod::LastfmSetScrobbling => {
-                run_async::<methods::LastfmSetScrobbling, _>(params, |params| {
-                    self.lastfm_set_scrobbling_async(params)
-                })
-                .await
-            }
+        Ok(Routed::Local(method_id, external, params))
+    }
+
+    fn finish_player_call(
+        answer: Result<Value, RpcError>,
+        fallback_err: Option<RpcError>,
+    ) -> Result<Value, RpcError> {
+        if let Err(ref err) = answer
+            && routed_source::is_query_session_closed_fallback(err)
+            && let Some(hub_err) = fallback_err
+        {
+            return Err(hub_err);
         }
+        answer
     }
 
     fn check_call(
@@ -1663,97 +1866,43 @@ impl Core {
         &self,
         session: &Session,
         method: &str,
-        mut params: Option<Value>,
+        params: Option<Value>,
     ) -> Result<Value, RpcError> {
-        let method_id = self.check_call(session, method, params.as_ref())?;
-        let row = method_id.info();
-        if let Some(peer) = session.peer() {
-            self.note_peer_call(peer, row.name);
-        }
-        // Route diagnostic calls targeting a linked satellite before taking the stores.
-        if matches!(method_id, MethodId::OpsRuntime | MethodId::OpsLogsCall)
-            && let Some(target) = params.as_ref().and_then(|p| p.get("serverId"))
-            && !target.is_null()
-        {
-            let target: Id = serde_json::from_value::<ritornel_contract::ServerId>(target.clone())
-                .map_err(|_| RpcError::new(ErrorCode::Invalid, "serverId must be a server ID"))?
-                .into();
-            if let Some(Value::Object(fields)) = &mut params {
-                fields.remove("serverId");
+        let rt = || {
+            self.runtime
+                .as_ref()
+                .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))
+        };
+        match self.admit_call(session, method, params)? {
+            Routed::Forward(uplink, method_id, params) => {
+                let shared = self.open_session_arc(session)?;
+                let out = uplink.forward(&shared, method_id.info().name, params)?;
+                self.after_forward(method_id);
+                Ok(out)
             }
-            if target != self.server_id {
-                if self.uplink().is_some() {
-                    return Err(RpcError::new(
-                        ErrorCode::Unsupported,
-                        "inspecting another server is available on the library hub",
-                    )
-                    .with_reason(ErrorReason::HubOnly));
-                }
-                let rt = self.runtime.as_ref().ok_or_else(|| {
-                    RpcError::new(ErrorCode::Unavailable, "the server is stopping")
-                })?;
-                return rt.block_on(self.call_satellite(target, method, params));
+            Routed::Satellite(target, method, params) => {
+                rt()?.block_on(self.call_satellite(target, method, params))
             }
-        }
-        // Route before taking the stores: a player may need this hub to answer
-        // a library call before it can answer the controller.
-        let mut external = None;
-        if row.player_routed
-            && let Some(target) = params.as_ref().and_then(|p| p.get("playerId"))
-            && !target.is_null()
-        {
-            let target: Id = serde_json::from_value::<ritornel_contract::PlayerId>(target.clone())
-                .map_err(|_| RpcError::new(ErrorCode::Invalid, "playerId must be a player ID"))?
-                .into();
-            if target != self.server_id
-                && let Some(uplink) = self.uplink()
-            {
-                return self.forward_session(&uplink, session, method, params);
-            }
-            // The player named stays in the params of a call carried out
-            // here, so the same key sent for another player is refused.
-            if target != self.server_id && self.is_external(target) {
-                external = Some(target);
-            } else if let Some(Value::Object(fields)) = &mut params {
-                fields.remove("playerId");
-            }
-            if target != self.server_id && external.is_none() {
-                let rt = self.runtime.as_ref().ok_or_else(|| {
-                    RpcError::new(ErrorCode::Unavailable, "the server is stopping")
-                })?;
+            Routed::Player(target, method, params) => {
+                let rt = rt()?;
                 let (routed_method, routed_params, fallback_err) =
-                    self.prepare_player_call(target, row.name, params)?;
+                    self.prepare_player_call(target, method, params)?;
                 let answer = rt.block_on(self.call_player(target, routed_method, routed_params));
-                if let Err(ref err) = answer
-                    && routed_source::is_query_session_closed_fallback(err)
-                    && let Some(hub_err) = fallback_err
-                {
-                    return Err(hub_err);
-                }
-                return answer;
+                Self::finish_player_call(answer, fallback_err)
+            }
+            Routed::Local(method_id, external, params) => {
+                self.dispatch_local(session, method_id, external, params)
             }
         }
-        if let Some(uplink) = self.uplink() {
-            match row.on_satellite {
-                OnSatellite::Local => {}
-                OnSatellite::Forward => {
-                    let out = self.forward_session(&uplink, session, method, params)?;
-                    if method_id == MethodId::LibrarySetRating {
-                        self.own
-                            .rating_dirty
-                            .store(true, std::sync::atomic::Ordering::Release);
-                        self.own.wake.notify_one();
-                    }
-                    return Ok(out);
-                }
-                OnSatellite::Refused(what) => {
-                    return Err(
-                        RpcError::new(ErrorCode::Unsupported, link::on_the_hub(what))
-                            .with_reason(ErrorReason::HubOnly),
-                    );
-                }
-            }
-        }
+    }
+
+    fn dispatch_local(
+        &self,
+        session: &Session,
+        method_id: MethodId,
+        external: Option<Id>,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
         let show_paths = session.has(&Permission::FoldersManage);
         match method_id {
             // Calls handled natively async in `dispatch_request_async`.
@@ -1782,10 +1931,10 @@ impl Core {
                 })
             }
             MethodId::EventsSubscribe => run::<methods::EventsSubscribe>(params, |p| {
-                self.change_subscription(session, p, true)
+                self.change_subscription_local(session, p, true)
             }),
             MethodId::EventsUnsubscribe => run::<methods::EventsUnsubscribe>(params, |p| {
-                self.change_subscription(session, p, false)
+                self.change_subscription_local(session, p, false)
             }),
             MethodId::OpsRuntime => run::<methods::OpsRuntime>(params, |_| self.inspect_runtime()),
             MethodId::OpsLogsCall => {
@@ -1802,10 +1951,10 @@ impl Core {
             }
             MethodId::ServersList => {
                 self.run_stored::<methods::ServersList>(external, params, |_, _| {
-                    let mut this = lock(&self.this);
-                    self.sync_hub(&mut this);
+                    let mut state = lock(&self.topology);
+                    state.sync_hub();
                     Ok(ritornel_contract::ServersList {
-                        servers: vec![self.info(&this)],
+                        servers: vec![self.info(&state)],
                     })
                 })
             }
@@ -1952,37 +2101,37 @@ impl Core {
             }
             MethodId::ArtistsList => {
                 self.run_stored::<methods::ArtistsList>(external, params, |stores, p| {
-                    Self::read_list(stores, |l| l.list_artists(&p))
+                    self.read_list(stores, |l| l.list_artists(&p))
                 })
             }
             MethodId::AlbumsList => {
                 self.run_stored::<methods::AlbumsList>(external, params, |stores, p| {
-                    Self::read_list(stores, |l| l.list_albums(&p))
+                    self.read_list(stores, |l| l.list_albums(&p))
                 })
             }
             MethodId::TracksList => {
                 self.run_stored::<methods::TracksList>(external, params, |stores, p| {
-                    Self::read_list(stores, |l| l.list_tracks(&p))
+                    self.read_list(stores, |l| l.list_tracks(&p))
                 })
             }
             MethodId::ArtistsLocate => {
                 self.run_stored::<methods::ArtistsLocate>(external, params, |stores, p| {
-                    Self::read_list(stores, |l| l.locate_artist(&p))
+                    self.read_list(stores, |l| l.locate_artist(&p))
                 })
             }
             MethodId::AlbumsLocate => {
                 self.run_stored::<methods::AlbumsLocate>(external, params, |stores, p| {
-                    Self::read_list(stores, |l| l.locate_album(&p))
+                    self.read_list(stores, |l| l.locate_album(&p))
                 })
             }
             MethodId::TracksLocate => {
                 self.run_stored::<methods::TracksLocate>(external, params, |stores, p| {
-                    Self::read_list(stores, |l| l.locate_track(&p))
+                    self.read_list(stores, |l| l.locate_track(&p))
                 })
             }
             MethodId::LibrarySearch => {
                 self.run_stored::<methods::LibrarySearch>(external, params, |stores, params| {
-                    Self::library_search(stores, &params)
+                    self.library_search(stores, &params)
                 })
             }
             MethodId::AlbumsGet => {
@@ -2264,13 +2413,23 @@ impl Core {
         }
     }
 
-    /// Clones active store handles without keeping `Core.stores` locked.
+    /// Clones active store handles inside an existing `Core.stores` read lock
+    /// without keeping `Core.topology` locked.
+    pub(super) fn store_handles_in(&self, stores: &Stores) -> StoreHandles {
+        StoreHandles {
+            server: Arc::clone(&stores.server),
+            library: self.library_in(stores),
+        }
+    }
+
+    /// Clones active store handles without keeping `Core.stores` or
+    /// `Core.topology` locked.
     pub(super) fn store_handles(&self) -> Option<StoreHandles> {
-        self.with_stores(Stores::handles)
+        self.with_stores(|stores| self.store_handles_in(stores))
     }
 
     /// Resolves store handles and target player slot under a brief read lock,
-    /// releasing `Core.stores` and `Stores.library` before any player action.
+    /// releasing `Core.stores` and `Core.topology` before any player action.
     pub(super) fn player_target(
         &self,
         external: Option<Id>,
@@ -2280,7 +2439,7 @@ impl Core {
                 Some(id) => self.external_player(stores, id)?,
                 None => Arc::clone(&self.own),
             };
-            Ok((stores.handles(), slot))
+            Ok((self.store_handles_in(stores), slot))
         })
         .ok_or_else(external::stopping)?
     }
@@ -2360,12 +2519,12 @@ impl Core {
         run::<methods::ServerHello>(params, |hello| self.hello(stores, session, &hello))
     }
 
-    fn change_subscription(
+    fn prepare_subscription(
         &self,
         session: &Session,
-        params: ritornel_contract::TopicsParams,
+        params: &ritornel_contract::TopicsParams,
         add: bool,
-    ) -> Result<ritornel_contract::Subscriptions, RpcError> {
+    ) -> Result<(Option<ritornel_contract::PlayerId>, Vec<Topic>), RpcError> {
         if params.player_id.is_some() && params.topics.iter().any(|t| !t.is_per_player()) {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
@@ -2387,6 +2546,51 @@ impl Core {
         }
         let player = params.player_id.filter(|p| *p != self.server_id.into());
         let topics = session.change_topics(player.map(Into::into), &params.topics, add)?;
+        Ok((player, topics))
+    }
+
+    fn finish_subscription(
+        &self,
+        params: &ritornel_contract::TopicsParams,
+        player: Option<ritornel_contract::PlayerId>,
+        topics: Vec<Topic>,
+        add: bool,
+    ) -> ritornel_contract::Subscriptions {
+        let server = (add && player.is_none() && topics.contains(&Topic::Servers)).then(|| {
+            let mut state = lock(&self.topology);
+            state.sync_hub();
+            self.servers_event_for(&state)
+        });
+        ritornel_contract::Subscriptions {
+            player_id: params.player_id,
+            topics,
+            server,
+        }
+    }
+
+    fn change_subscription_local(
+        &self,
+        session: &Session,
+        params: ritornel_contract::TopicsParams,
+        add: bool,
+    ) -> Result<ritornel_contract::Subscriptions, RpcError> {
+        if self.uplink().is_some() {
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                "async RPC method requires dispatch_request_async",
+            ));
+        }
+        let (player, topics) = self.prepare_subscription(session, &params, add)?;
+        Ok(self.finish_subscription(&params, player, topics, add))
+    }
+
+    async fn change_subscription_async(
+        &self,
+        session: &Session,
+        params: ritornel_contract::TopicsParams,
+        add: bool,
+    ) -> Result<ritornel_contract::Subscriptions, RpcError> {
+        let (player, topics) = self.prepare_subscription(session, &params, add)?;
         if let Some(uplink) = self.uplink()
             && let Some(shared) = self.shared(session)
         {
@@ -2397,35 +2601,31 @@ impl Core {
                         .iter()
                         .any(|t| crate::uplink::HUB_TOPICS.contains(t))
                 {
-                    uplink.subscribe(&shared, player.map(Into::into));
+                    uplink
+                        .subscribe_async(&shared, player.map(Into::into))
+                        .await;
                 }
             } else {
-                uplink.unsubscribe(&shared, player.map(Into::into), &params.topics);
+                uplink
+                    .unsubscribe_async(&shared, player.map(Into::into), &params.topics)
+                    .await;
             }
         }
-        let server = (add && player.is_none() && topics.contains(&Topic::Servers)).then(|| {
-            let mut this = lock(&self.this);
-            self.sync_hub(&mut this);
-            self.servers_event_for(&this)
-        });
-        Ok(ritornel_contract::Subscriptions {
-            player_id: params.player_id,
-            topics,
-            server,
-        })
+        Ok(self.finish_subscription(&params, player, topics, add))
     }
 
-    fn forward_session(
-        &self,
-        uplink: &crate::uplink::Uplink,
-        session: &Session,
-        method: &str,
-        params: Option<Value>,
-    ) -> Result<Value, RpcError> {
-        let shared = self
-            .shared(session)
-            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the session has closed"))?;
-        uplink.forward(&shared, method, params)
+    fn open_session_arc(&self, session: &Session) -> Result<Arc<Session>, RpcError> {
+        self.shared(session)
+            .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the session has closed"))
+    }
+
+    fn after_forward(&self, method_id: MethodId) {
+        if method_id == MethodId::LibrarySetRating {
+            self.own
+                .rating_dirty
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.own.wake.notify_one();
+        }
     }
 
     fn hello(
@@ -2496,11 +2696,11 @@ impl Core {
         {
             lastfm.client_opened();
         }
-        let mut this = lock(&self.this);
-        self.sync_hub(&mut this);
-        let server = self.public_descriptor_for(&this, None);
-        let hub = this.hub_info.clone();
-        drop(this);
+        let mut state = lock(&self.topology);
+        state.sync_hub();
+        let server = self.public_descriptor_for(&state, None);
+        let hub = state.hub_info.clone();
+        drop(state);
         Ok(Descriptor {
             server,
             permissions: session.permissions().to_vec(),
@@ -2512,43 +2712,42 @@ impl Core {
         })
     }
 
-    /// `server.status`. The library's metadata and the server's name and
-    /// role are copied under one read of the library, taking the two in the
-    /// order `library.create` does, so they agree. That read is let go
-    /// before the record's health reads the library again: a read kept
-    /// while another is taken would wait behind a writer queued between
-    /// them, which waits on the first.
+    /// `server.status`. Snapshots the server name and runtime topology under
+    /// one brief lock so role, library metadata, and hub status always agree,
+    /// then releases the lock before any SQLite or disk reads.
     fn status(
         &self,
         stores: &Stores,
         show_paths: bool,
     ) -> Result<ritornel_contract::ServerStatus, RpcError> {
-        let read = stores.library_read();
-        let (library_schema, library) = match read.as_ref() {
-            Some(library) => {
+        let (name, topology) = {
+            let state = lock(&self.topology);
+            (state.name.clone(), state.topology.clone())
+        };
+        let role = topology.role();
+        let (library_schema, library, hub) = match &topology {
+            Topology::Hub(library) => {
                 let meta = library.meta().map_err(Error::Library).map_err(failed)?;
                 let status = LibraryStatus {
                     library_id: meta.library_id.into(),
                     revision: revision(meta.revision),
                 };
-                (Some(library.schema_version()), Some(status))
+                (Some(library.schema_version()), Some(status), None)
             }
             // A satellite reads the hub's library. Its revision is the
             // hub's to say, and is not asked for here: a status must
             // answer at once, whether the hub does or not.
-            None => (
+            Topology::Satellite(uplink) => (
                 None,
-                self.uplink().map(|uplink| LibraryStatus {
+                Some(LibraryStatus {
                     library_id: uplink.library_id().into(),
                     revision: 0,
                 }),
+                Some(uplink.status()),
             ),
+            Topology::Unassigned => (None, None, None),
         };
-        let (name, role) = {
-            let this = lock(&self.this);
-            (this.name.clone(), this.role)
-        };
-        drop(read);
+        drop(topology);
         let watch = self.watch_status(stores);
         let backup = self.backup_status(stores, show_paths);
         let record = self.record_status(stores);
@@ -2579,7 +2778,7 @@ impl Core {
             watch: Some(watch),
             backup: Some(backup),
             record: Some(record),
-            hub: self.uplink().map(|uplink| uplink.status()),
+            hub,
             advertised_routes,
             audio_problem: self.audio_problem(),
         })
@@ -2601,56 +2800,55 @@ impl Core {
         params: &LibraryCreateParams,
     ) -> Result<LibraryCreated, RpcError> {
         let request = command_write::<LibraryCreate>(params.command_id, params, session)?;
+        // Once made, a library stays for the lifetime of this run, so a replay
+        // or conflict check needs neither the backup lock nor `role_transition`.
+        if let Some(existing) = self.library_in(stores) {
+            let written = existing
+                .created_by(request)
+                .map_err(|error| creation_refused(error, existing.library_id()))?;
+            return decode_library_created(&written.result_json);
+        }
         // A new library is written to `library.db` and then claimed in
-        // `server.db`: a backup waits for both. That is taken before the
-        // library, as every call that writes both takes the two, and only
-        // while there is none: once made, a library is there until the
-        // server stops, and a call sent again is not held up by a backup.
-        let creating = stores.library_read().is_none();
-        let _both = creating
-            .then(|| self.backups().map(crate::backup::Backups::writing_both))
-            .flatten();
-        let mut library = stores
-            .library
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        let created = match library.as_ref() {
-            // The command that made this library, sent again, is answered
-            // as it was the first time. Any other is refused.
-            Some(existing) => {
+        // `server.db`: a backup waits for both. Acquire `writing_both` before
+        // `role_transition` so every paired writer keeps one lock order.
+        let _both = self.backups().map(crate::backup::Backups::writing_both);
+        let _transition = self.lock_role_transition();
+        match self.topology_in(stores) {
+            // Another concurrent `library.create` won while waiting on locks.
+            Topology::Hub(existing) => {
+                drop(_transition);
+                drop(_both);
                 let written = existing
                     .created_by(request)
                     .map_err(|error| creation_refused(error, existing.library_id()))?;
-                decode_library_created(&written.result_json)?
+                decode_library_created(&written.result_json)
             }
-            None => {
-                // A join can commit after routing. Check again under the
-                // lock shared with join and unlink, before leaving a file
-                // that startup would claim as an interrupted creation.
-                let mut changing = self.lock_own_link();
-                if lock(&self.this).role != ServerRole::Unassigned {
-                    return Err(RpcError::new(
-                        ErrorCode::Conflict,
-                        "this server joined a hub before it could create a library",
-                    )
-                    .with_reason(ErrorReason::LinkChanged));
-                }
+            // A join committed after routing: refuse before touching `library.db`.
+            Topology::Satellite(_) => Err(RpcError::new(
+                ErrorCode::Conflict,
+                "this server joined a hub before it could create a library",
+            )
+            .with_reason(ErrorReason::LinkChanged)),
+            Topology::Unassigned => {
                 let (created_store, created) =
                     self.new_library(stores, request, params.command_id.into())?;
-                info!(library_id = %created_store.library_id(), "created a library: this server is its hub");
+                info!(
+                    library_id = %created_store.library_id(),
+                    "created a library: this server is its hub"
+                );
                 lists::hook(&created_store, &self.fanout);
-                *library = Some(Arc::new(created_store));
-                *changing += 1;
-                let mut this = lock(&self.this);
-                this.role = ServerRole::Hub;
-                self.changed(&mut this);
-                drop(this);
-                drop(changing);
+                {
+                    let mut state = lock(&self.topology);
+                    state.topology = Topology::Hub(Arc::new(created_store));
+                    state.generation += 1;
+                    self.changed(&mut state);
+                }
+                drop(_transition);
+                drop(_both);
                 self.start_discovery();
-                created
+                Ok(created)
             }
-        };
-        Ok(created)
+        }
     }
 
     /// Creates the library in `library.db`, or takes up the one an earlier
@@ -2845,13 +3043,11 @@ fn run<M: Method>(
     })
 }
 
-#[derive(Clone, Copy)]
-enum AsyncMethod {
-    CurationLookup,
-    LastfmSignInStart,
-    LastfmSignInFinish,
-    LastfmSignOut,
-    LastfmSetScrobbling,
+enum Routed {
+    Forward(Arc<crate::uplink::Uplink>, MethodId, Option<Value>),
+    Satellite(Id, &'static str, Option<Value>),
+    Player(Id, &'static str, Option<Value>),
+    Local(MethodId, Option<Id>, Option<Value>),
 }
 
 async fn run_async<M: Method, Fut>(
@@ -3277,7 +3473,7 @@ mod tests {
             encoders: vec![],
         });
         let core = Core::new(
-            Stores::new(store, None),
+            OpenedStores::new(store, None),
             &identity,
             &dir,
             verifier,
@@ -3900,7 +4096,7 @@ mod tests {
         let db = rusqlite::Connection::open(dir.server_db()).unwrap();
         assert_eq!(db.execute(spoil, [[1_u8; 16]]).unwrap(), 1);
         let core = Core::new(
-            Stores::new(store, None),
+            OpenedStores::new(store, None),
             &identity,
             &dir,
             verifier,
@@ -3930,7 +4126,7 @@ mod tests {
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
         let core = Core::new(
-            Stores::new(store, None),
+            OpenedStores::new(store, None),
             &identity,
             &dir,
             verifier,
@@ -4181,7 +4377,7 @@ mod tests {
         let (core, _scratch) = core();
         let session = greeted(&core, SessionGrant::OWNER);
         let left = interrupt_creation(&core, &session, 0xc0);
-        let before = *core.lock_own_link();
+        let before = core.topology_generation();
 
         let created = call(&core, &session, "library.create", Some(key(0xc0))).unwrap();
         let library_id = ritornel_contract::LibraryId::from(left).to_string();
@@ -4196,7 +4392,7 @@ mod tests {
         );
         assert_eq!(stored_library(&core), (Role::Hub, Some(left)));
         assert_eq!(core.public_descriptor(None).role, ServerRole::Hub);
-        assert_eq!(*core.lock_own_link(), before + 1);
+        assert_eq!(core.topology_generation(), before + 1);
         let status = call(&core, &session, "server.status", None).unwrap();
         assert_eq!(status["library"]["libraryId"], library_id);
         assert_eq!(status["library"]["revision"], 1);
@@ -4205,7 +4401,7 @@ mod tests {
             call(&core, &session, "library.create", Some(key(0xc0))).unwrap(),
             created
         );
-        assert_eq!(*core.lock_own_link(), before + 1);
+        assert_eq!(core.topology_generation(), before + 1);
     }
 
     fn dir_entries(dir: &Path) -> Vec<String> {
@@ -4229,7 +4425,7 @@ mod tests {
                 std::fs::read(&library_db).unwrap(),
                 std::fs::read(&wal_path).ok(),
                 dir_entries(core.dir.root()),
-                *core.lock_own_link(),
+                core.topology_generation(),
             )
         };
         let before = snapshot();
@@ -4279,7 +4475,7 @@ mod tests {
         let (identity, issued) = server.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), issued).unwrap();
         let core = Core::new(
-            Stores::new(server, None),
+            OpenedStores::new(server, None),
             &identity,
             &dir,
             verifier,
@@ -4305,9 +4501,9 @@ mod tests {
     fn library_create_moves_the_link_generation_on() {
         let (core, _scratch) = core();
         let session = greeted(&core, SessionGrant::OWNER);
-        let before = *core.lock_own_link();
+        let before = core.topology_generation();
         call(&core, &session, "library.create", Some(key(0xc0))).unwrap();
-        assert_eq!(*core.lock_own_link(), before + 1);
+        assert_eq!(core.topology_generation(), before + 1);
     }
 
     #[test]
@@ -5275,10 +5471,7 @@ mod tests {
     }
 
     /// A status asked for while a library is being made: neither waits on
-    /// the other. The status holds its read of the library while it waits
-    /// for the name, and a writer queues behind that read. A status that
-    /// then read the library again, before letting go of the first read,
-    /// would wait behind the writer while the writer waited on it.
+    /// the other, and the status sees a consistent role/library pair.
     #[test]
     fn a_status_and_a_library_made_meanwhile_both_answer() {
         use std::sync::mpsc;
@@ -5291,48 +5484,48 @@ mod tests {
             greeted(core, SessionGrant::OWNER),
             greeted(core, SessionGrant::OWNER),
         );
-        // Waits until `seen` says the library's lock is as wanted.
-        let until = |seen: fn(&RwLock<Option<Arc<LibraryStore>>>) -> bool, what: &str| {
-            let started = std::time::Instant::now();
-            loop {
-                let stores = core.stores.read().unwrap();
-                if seen(&stores.as_ref().unwrap().library) {
-                    return;
-                }
-                drop(stores);
-                assert!(started.elapsed() < Duration::from_secs(60), "{what}");
-                // sleep: between looks; the deadline bounds them.
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
         let (answered, answers) = mpsc::channel();
-        // The name is held, as a rename holds it, so the status waits on
-        // it with its read of the library.
-        let held = lock(&core.this);
-        let send = answered.clone();
-        std::thread::spawn(move || {
-            send.send(("status", call(core, &status, "server.status", None).is_ok()))
-                .unwrap();
-        });
-        until(
-            |library| library.try_write().is_err(),
-            "the status never read",
-        );
-        // The library is made meanwhile: its write queues behind the read.
+        // Hold `role_transition` so `library.create` queues on it while
+        // `server.status` reads topology freely without blocking.
+        let held = core.lock_role_transition();
+        let create_tx = answered.clone();
         std::thread::spawn(move || {
             let created = call(core, &create, "library.create", Some(key(0xc0)));
-            answered.send(("create", created.is_ok())).unwrap();
+            create_tx.send(("create", created.is_ok())).unwrap();
         });
-        until(
-            |library| library.try_read().is_err(),
-            "the write never queued",
+        let started = std::time::Instant::now();
+        while core
+            .role_transition_waiters
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "library.create never queued on role_transition"
+            );
+            // sleep: between looks; the deadline bounds them.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let status_tx = answered;
+        std::thread::spawn(move || {
+            let answer = call(core, &status, "server.status", None).unwrap();
+            let consistent = match answer["role"].as_str() {
+                Some("unassigned") => answer.get("library").is_none(),
+                Some("hub") => answer.get("library").is_some(),
+                _ => false,
+            };
+            status_tx.send(("status", consistent)).unwrap();
+        });
+        // Status answers even while `role_transition` is held.
+        assert_eq!(
+            answers.recv_timeout(Duration::from_secs(60)),
+            Ok(("status", true))
         );
         drop(held);
-        let mut got: Vec<_> = (0..2)
-            .map_while(|_| answers.recv_timeout(Duration::from_secs(60)).ok())
-            .collect();
-        got.sort_unstable();
-        assert_eq!(got, [("create", true), ("status", true)]);
+        assert_eq!(
+            answers.recv_timeout(Duration::from_secs(60)),
+            Ok(("create", true))
+        );
     }
 
     #[test]
@@ -5371,8 +5564,7 @@ mod tests {
     async fn satellite_descriptor_snapshots_uplink_and_advances_revision() {
         let (core, _scratch) = core();
         let uplink = Arc::new(crate::uplink::wait_tests::uplink());
-        core.uplink.write().unwrap().link = Some(Arc::clone(&uplink));
-        lock(&core.this).role = ServerRole::Satellite;
+        lock(&core.topology).topology = Topology::Satellite(Arc::clone(&uplink));
 
         let greet = || {
             let session = core.open_session(SessionGrant::OWNER).unwrap();
@@ -5448,13 +5640,12 @@ mod tests {
             id: Id::from_bytes([0xaa; 16]),
             fingerprint: Fingerprint::of("link.manage", b"join"),
         };
-        let joined = core
+        let _joined = core
             .with_stores(|s| s.server.link_to_hub(&link, cmd).unwrap())
             .unwrap()
             .unwrap();
         let uplink = Arc::new(crate::uplink::wait_tests::uplink());
-        core.uplink.write().unwrap().link = Some(Arc::clone(&uplink));
-        lock(&core.this).role = role(joined.role);
+        lock(&core.topology).topology = Topology::Satellite(Arc::clone(&uplink));
         uplink
     }
 
@@ -5482,15 +5673,15 @@ mod tests {
             std::thread::spawn(move || call(&worker, &session, "library.create", Some(key(0xcc))));
         let deadline = Instant::now() + Duration::from_secs(60);
         while core
-            .own_link_waiters
+            .role_transition_waiters
             .load(std::sync::atomic::Ordering::Acquire)
             == 0
         {
             assert!(
                 !create.is_finished() && Instant::now() < deadline,
-                "library.create never waited on own_link"
+                "library.create never waited on role_transition"
             );
-            // sleep: wait for create to reach own_link after routing.
+            // sleep: wait for create to reach role_transition after routing.
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
@@ -5519,7 +5710,7 @@ mod tests {
 
         // Create has already routed locally when the join commits.
         let create = {
-            let _changing = core.lock_own_link();
+            let _changing = core.lock_role_transition();
             let create = create_waiting_on_link(core);
             commit_join(core);
             create
@@ -5546,7 +5737,7 @@ mod tests {
         let uplink = commit_join(&core);
 
         // Hold `while_linked` so `leave_hub` pauses inside `uplink.end()` after
-        // committing `unlink_from_hub` and detaching `self.uplink`.
+        // committing `unlink_from_hub` and transitioning `Core.topology`.
         let (in_link_tx, in_link_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let held_uplink = Arc::clone(&uplink);
@@ -5562,9 +5753,9 @@ mod tests {
         let unlink_session = greeted(&core, SessionGrant::OWNER);
         let unlink = std::thread::spawn(move || unlink(&unlink_core, &unlink_session));
 
-        // Wait until `leave_hub` has detached `self.uplink` and published
+        // Wait until `leave_hub` has transitioned `Core.topology` to
         // `Unassigned`, so it is now paused in `uplink.end()` while still
-        // holding `own_link`.
+        // holding `role_transition`.
         let started = std::time::Instant::now();
         while core.uplink().is_some() || core.public_descriptor(None).role != ServerRole::Unassigned
         {
@@ -5621,5 +5812,133 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn core_new_rejects_mismatched_topology_states() {
+        let scratch = crate::testing::Scratch::new();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let store =
+            ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+        let (identity, issued) = store.ensure_identity("desk").unwrap();
+        let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
+        let make = |role: Role, library: Option<LibraryStore>| {
+            let mut bad_identity = identity.clone();
+            bad_identity.role = role;
+            let store =
+                ServerStore::open_in_memory(Arc::new(SystemClock), Arc::new(OsEntropy)).unwrap();
+            let (_, _) = store.ensure_identity("desk").unwrap();
+            Core::new(
+                OpenedStores::new(store, library),
+                &bad_identity,
+                &dir,
+                verifier.clone(),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+                CoreServices::default(),
+            )
+        };
+
+        // Hub without an open library is unrepresentable.
+        assert!(matches!(
+            make(Role::Hub, None),
+            Err(Error::Store(ritornel_engine::Error::Corrupt(_)))
+        ));
+        // Unassigned with an open library is unrepresentable.
+        let (lib, _) = LibraryStore::create(
+            &scratch.path().join("extra-library.db"),
+            &identity,
+            WriteRequest {
+                method: "library.create",
+                command: None,
+                client: None,
+            },
+            |_| String::new(),
+            Arc::new(SystemClock),
+            Arc::new(OsEntropy),
+        )
+        .unwrap();
+        assert!(matches!(
+            make(Role::Unassigned, Some(lib)),
+            Err(Error::Store(ritornel_engine::Error::Corrupt(_)))
+        ));
+        // Satellite without a hub_link row is unrepresentable.
+        assert!(matches!(
+            make(Role::Satellite, None),
+            Err(Error::Store(ritornel_engine::Error::Corrupt(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn dispatch_request_async_enforces_unified_admission_and_routing() {
+        let (core, _scratch) = core();
+        let _uplink = commit_join(&core);
+        let session = greeted(&core, SessionGrant::OWNER);
+        let ask = |session: &Arc<Session>, method: &str, params: Option<Value>| {
+            let core = Arc::clone(&core);
+            let session = Arc::clone(session);
+            let request = Request {
+                id: ritornel_contract::RequestId::Number(1),
+                method: method.to_owned(),
+                params,
+            };
+            async move {
+                let Frame::Response(response) =
+                    Core::dispatch_request_async(core, session, request).await
+                else {
+                    panic!("expected response frame");
+                };
+                response.outcome
+            }
+        };
+
+        // OnSatellite::Refused returns HubOnly without blocking.
+        let refused = ask(&session, "library.create", Some(key(0xe1)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorCode::Unsupported);
+        assert_eq!(refused.data.details["reason"], "hub_only");
+
+        // Targeting another server on ops.runtime from a satellite returns HubOnly.
+        let other = Id::from_bytes([0xee; 16]);
+        let ops = ask(
+            &session,
+            "ops.runtime",
+            Some(json!({ "serverId": ritornel_contract::ServerId::from(other) })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ops.kind(), ErrorCode::Unsupported);
+        assert_eq!(ops.data.details["reason"], "hub_only");
+
+        // OnSatellite::Forward runs natively async on this current-thread runtime
+        // (calling runtime.block_on here would panic).
+        let forwarded = ask(&session, "library.stats", Some(json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(forwarded.kind(), ErrorCode::Unavailable);
+
+        // Foreign playerId on a satellite also routes through native async forward.
+        let player_fwd = ask(
+            &session,
+            "playback.pause",
+            Some(json!({
+                "commandId": ritornel_contract::CommandId::from(Id::from_bytes([0xe2; 16])),
+                "playerId": ritornel_contract::PlayerId::from(other),
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(player_fwd.kind(), ErrorCode::Unavailable);
+
+        // Linked peer sessions are still filtered by `from_a_link`.
+        let peer = core
+            .open_link(Id::from_bytes([0xef; 16]), SessionGrant::OWNER)
+            .unwrap();
+        let _ = ask(&peer, "server.hello", Some(hello())).await.unwrap();
+        let blocked = ask(&peer, "server.status", Some(json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(blocked.kind(), ErrorCode::Forbidden);
     }
 }

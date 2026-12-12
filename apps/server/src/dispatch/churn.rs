@@ -22,22 +22,18 @@ impl Core {
         };
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores.as_ref().ok_or(Error::Stopped)?;
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let library = library
-            .as_ref()
+        let library = self
+            .library_in(stores)
             .ok_or_else(|| failed("no library".to_owned()))?;
         let mut churn = Churn::start(
-            library,
+            &library,
             &stores.server,
             self.clock.now_ms() as u64,
             self.clock.now_ms(),
         )
         .map_err(|error| failed(error.to_string()))?;
         churn
-            .take(library, kind)
+            .take(&library, kind)
             .map_err(|error| failed(error.to_string()))
     }
 
@@ -54,15 +50,11 @@ impl Core {
         let Some(stores) = stores.as_ref() else {
             return false;
         };
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(library) = library.as_ref() else {
+        let Some(library) = self.library_in(stores) else {
             return false;
         };
         if churn.is_none() {
-            match Churn::start(library, &stores.server, 0x00c4_u64, now_ms) {
+            match Churn::start(&library, &stores.server, 0x00c4_u64, now_ms) {
                 Ok(ready) => {
                     info!("writing to the invented library while serving");
                     *churn = Some(ready);
@@ -74,7 +66,7 @@ impl Core {
             }
         }
         if let Some(churn) = churn.as_mut() {
-            match churn.step(library) {
+            match churn.step(&library) {
                 Ok(step) => {
                     *steps += 1;
                     debug!(

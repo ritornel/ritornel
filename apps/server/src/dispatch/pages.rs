@@ -63,7 +63,7 @@ impl Core {
         stores: &Stores,
         params: &ArtistGetParams,
     ) -> Result<ArtistPage, RpcError> {
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             let (artist, library_revision, catalog_revision) = library
                 .artist_row(params.artist_id.into())
                 .map_err(failed)?
@@ -80,6 +80,7 @@ impl Core {
     }
 
     pub(super) fn library_search(
+        &self,
         stores: &Stores,
         params: &SearchParams,
     ) -> Result<SearchResults, RpcError> {
@@ -90,7 +91,7 @@ impl Core {
                 format!("a search answers with at most {MAX_SEARCH_RESULTS} of each kind"),
             ));
         }
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             let started = std::time::Instant::now();
             let found = library
                 .search(&params.text, limit as usize)
@@ -108,7 +109,7 @@ impl Core {
         stores: &Stores,
         params: &AlbumGetParams,
     ) -> Result<AlbumPage, RpcError> {
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             let mut page = library
                 .album_page(params.album)
                 .map_err(failed)?

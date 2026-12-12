@@ -1935,7 +1935,7 @@ impl Core {
     /// hub rating write, and tells the clients if it changed. Never blocks on a
     /// stalled audio open.
     pub(super) fn said_again(&self, stores: &Stores) {
-        let Some(library) = stores.library_read().clone() else {
+        let Some(library) = self.library_in(stores) else {
             return;
         };
         for on in self.players_here() {
@@ -1979,7 +1979,7 @@ impl Core {
             .collect::<Vec<_>>()
             .join("/");
         let server_id = self.server_id;
-        let tracks = Self::library(stores, |library| {
+        let tracks = self.library(stores, |library| {
             folder_tracks(library, root, &rel, server_id).map_err(refused)
         })?;
         Ok(SourceItems {
@@ -2301,7 +2301,7 @@ mod tests {
     }
 
     #[test]
-    fn dispose_poisoned_slot_succeeds_while_library_write_lock_held() {
+    fn dispose_poisoned_slot_succeeds_while_topology_locks_held() {
         use ritornel_playback::{
             CHECKPOINT_EVERY_MS, CLOSE_OUTPUT_AFTER_MS, LocalAudioBackend, Output, PlayerSetup,
             SystemTimekeeper,
@@ -2335,8 +2335,9 @@ mod tests {
             core.poison_open_for_test();
         }));
 
-        let stores_guard = core.stores.read().unwrap();
-        let _lib_write = stores_guard.as_ref().unwrap().library.write().unwrap();
+        let _stores_guard = core.stores.read().unwrap();
+        let _transition = core.lock_role_transition();
+        let _topology = super::super::lock(&core.topology);
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let core_dispose = Arc::clone(&core);
@@ -2346,7 +2347,7 @@ mod tests {
         });
         done_rx
             .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("dispose_poisoned_slot must not acquire Stores.library read lock");
+            .expect("dispose_poisoned_slot must not acquire topology locks");
         worker.join().unwrap();
         assert!(!core.has_player());
     }

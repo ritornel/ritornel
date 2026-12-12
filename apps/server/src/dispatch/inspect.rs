@@ -15,7 +15,7 @@ use ritornel_contract::{
 use ritornel_engine::{InspectTableError, LibraryQueueDepths};
 use ritornel_playback::outbox_depths;
 
-use super::{Core, Stores, lock};
+use super::{Core, Stores, Topology, lock};
 
 /// Maximum recursion depth and directory entries when summing data-dir
 /// subdirectories (`cache/`, `backups/`, `logs/`) for `ops.runtime`.
@@ -129,8 +129,7 @@ impl Core {
             .queue_depths()
             .map_err(|error| RpcError::new(ErrorCode::Internal, error.to_string()))?;
 
-        let library_guard = stores.library_read();
-        let (library, library_revision, lib_queues) = match library_guard.as_ref() {
+        let (library, library_revision, lib_queues) = match self.library_in(stores) {
             Some(lib) => {
                 let lib_sizes = db_file_sizes(&self.dir.library_db());
                 let summary = lib
@@ -176,20 +175,15 @@ impl Core {
                 .server
                 .ops_table(params, show_paths)
                 .map_err(map_inspect_error),
-            OpsDb::Library => {
-                let library = stores.library_read();
-                let Some(lib) = library.as_ref() else {
-                    if self.uplink().is_some() {
-                        return Err(RpcError::new(
-                            ErrorCode::Unsupported,
-                            "the library database lives on the hub",
-                        )
-                        .with_reason(ErrorReason::HubOnly));
-                    }
-                    return Err(no_library());
-                };
-                lib.ops_table(params, show_paths).map_err(map_inspect_error)
-            }
+            OpsDb::Library => match self.topology_in(stores) {
+                Topology::Hub(lib) => lib.ops_table(params, show_paths).map_err(map_inspect_error),
+                Topology::Satellite(_) => Err(RpcError::new(
+                    ErrorCode::Unsupported,
+                    "the library database lives on the hub",
+                )
+                .with_reason(ErrorReason::HubOnly)),
+                Topology::Unassigned => Err(no_library()),
+            },
         }
     }
 
@@ -209,8 +203,7 @@ impl Core {
         } else {
             None
         };
-        let library = stores.library_read();
-        let Some(lib) = library.as_ref() else {
+        let Some(lib) = self.library_in(stores) else {
             return Err(no_library());
         };
         lib.inspect_entity(params.kind(), params.id(), self.server_id, local_roots)
@@ -224,8 +217,7 @@ impl Core {
         stores: &Stores,
         params: &OpsPlayParams,
     ) -> Result<PlayProvenance, RpcError> {
-        let library = stores.library_read();
-        let Some(lib) = library.as_ref() else {
+        let Some(lib) = self.library_in(stores) else {
             return Err(no_library());
         };
         lib.inspect_play(params.play_id.into())
@@ -244,9 +236,8 @@ impl Core {
             .server
             .inspect_outbox(params.offset, params.limit, show_paths)
             .map_err(map_inspect_error)?;
-        let library = stores.library_read();
         let (ingest_conflicts_total, ingest_conflicts, stuck_deliveries_total, stuck_deliveries) =
-            match library.as_ref() {
+            match self.library_in(stores) {
                 Some(lib) => {
                     let lib_conflicts = lib
                         .inspect_conflicts(params.offset, params.limit)
@@ -276,8 +267,7 @@ impl Core {
         stores: &Stores,
         params: &OpsRevisionsParams,
     ) -> Result<LibraryRevisionsPage, RpcError> {
-        let library = stores.library_read();
-        let Some(lib) = library.as_ref() else {
+        let Some(lib) = self.library_in(stores) else {
             return Err(no_library());
         };
         lib.library_revisions(params.offset, params.limit)
@@ -346,7 +336,15 @@ impl Core {
 
         let storage = self.storage_status();
 
-        let link = self.uplink().map(|uplink| {
+        let (name, role, uplink) = {
+            let state = lock(&self.topology);
+            (
+                state.name.clone(),
+                state.role(),
+                state.topology.uplink().cloned(),
+            )
+        };
+        let link = uplink.map(|uplink| {
             let metrics = self.hub_cache.pull_metrics();
             let (reconnects, last_rtt_ms) = uplink.metrics();
             let (cached_entries, cached_bytes) =
@@ -362,11 +360,6 @@ impl Core {
                 last_rtt_ms,
             }
         });
-
-        let (name, role) = {
-            let this = lock(&self.this);
-            (this.name.clone(), this.role)
-        };
         Ok(RuntimeSnapshot {
             server_id: self.server_id.into(),
             name,

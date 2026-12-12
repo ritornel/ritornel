@@ -79,7 +79,7 @@ pub(crate) struct Session {
     /// Last input on a presence connection, or None on any other session.
     last_heard: watch::Sender<Option<tokio::time::Instant>>,
     /// Only the uplink takes this lock, to order connection and subscription changes for this session.
-    pub(crate) upstream: Mutex<()>,
+    pub(crate) upstream: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Default)]
@@ -220,7 +220,7 @@ impl Session {
             state: Mutex::default(),
             wake: Notify::new(),
             shut: watch::Sender::new(false),
-            upstream: Mutex::default(),
+            upstream: tokio::sync::Mutex::new(()),
         }
     }
 

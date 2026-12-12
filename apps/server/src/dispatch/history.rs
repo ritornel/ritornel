@@ -134,7 +134,7 @@ impl Core {
         // library before it leaves the outbox, so a closed listen not counted
         // here is in the plays. Counted after, one could be in neither.
         let undelivered = unsigned(undelivered_listens(stores.server()).map_err(refused)?);
-        let plays = Self::library(stores, |library| {
+        let plays = self.library(stores, |library| {
             library
                 .history()
                 .recent_plays(Self::listener(library)?, limit, after)
@@ -175,7 +175,7 @@ impl Core {
                     .map_or(101, |local| local.month_day)
             }
         };
-        let plays = Self::library(stores, |library| {
+        let plays = self.library(stores, |library| {
             library
                 .history()
                 .plays_on_this_day(Self::listener(library)?, wanted)
@@ -206,7 +206,7 @@ impl Core {
     pub(super) fn history_stream(&self, stores: &Stores) -> Result<HistoryStream, RpcError> {
         let today = self.today();
         let started = std::time::Instant::now();
-        let stream = Self::library(stores, |library| {
+        let stream = self.library(stores, |library| {
             library
                 .history()
                 .history_stream(Self::listener(library)?, today)
@@ -226,7 +226,7 @@ impl Core {
         params: &HistoryArtistParams,
     ) -> Result<HistoryOf, RpcError> {
         let today = self.today();
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             let listener = Self::listener(library)?;
             let found = match (params.artist_id, &params.key) {
                 (Some(artist), None) => library.artist_history(listener, artist.into(), today),
@@ -250,7 +250,7 @@ impl Core {
         params: &HistoryAlbumParams,
     ) -> Result<HistoryOf, RpcError> {
         let today = self.today();
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             let listener = Self::listener(library)?;
             let found = match (params.album, &params.artist_key, &params.key) {
                 (Some(album), None, None) => {
@@ -281,7 +281,7 @@ impl Core {
         params: &HeardListParams,
     ) -> Result<HeardArtists, RpcError> {
         let today = self.today();
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             library
                 .history()
                 .heard_artists(Self::listener(library)?, *params, today)
@@ -295,7 +295,7 @@ impl Core {
         params: &HeardListParams,
     ) -> Result<HeardAlbums, RpcError> {
         let today = self.today();
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             library
                 .history()
                 .heard_albums(Self::listener(library)?, *params, today)
@@ -309,7 +309,7 @@ impl Core {
         params: &RecordingHistoryParams,
     ) -> Result<RecordingHistory, RpcError> {
         let today = self.today();
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             library
                 .history()
                 .track_history(Self::listener(library)?, params.track_id.into(), today)
@@ -319,7 +319,7 @@ impl Core {
     }
 
     pub(super) fn history_zones(&self, stores: &Stores) -> Result<TimeZonePeriods, RpcError> {
-        let zones = Self::library(stores, |library| {
+        let zones = self.library(stores, |library| {
             library
                 .history()
                 .zone_periods_of(Self::listener(library)?)
@@ -375,7 +375,7 @@ impl Core {
         let key = params.command_id;
         let request = command_write::<HistorySetTimeZones>(key, params, session)?;
         let expected = params.expected_revision.map(signed);
-        let answer = Self::library(stores, |library| {
+        let answer = self.library(stores, |library| {
             let listener = Self::listener(library)?;
             library
                 .history()
@@ -395,13 +395,14 @@ impl Core {
         stores: &Stores,
         params: &TrackGetParams,
     ) -> Result<TrackDetail, RpcError> {
-        let found = Self::library(stores, |library| {
-            library
-                .history()
-                .track_detail(params.track_id.into())
-                .map_err(refused)
-        })?
-        .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the library has no such track"))?;
+        let found = self
+            .library(stores, |library| {
+                library
+                    .history()
+                    .track_detail(params.track_id.into())
+                    .map_err(refused)
+            })?
+            .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the library has no such track"))?;
         Ok(TrackDetail {
             track_id: found.appearance.into(),
             recording_id: found.recording.into(),
@@ -430,7 +431,7 @@ impl Core {
         let key = params.command_id;
         let dry_run = params.dry_run;
         let request = command_write::<HistoryRebuild>(key, params, session)?;
-        let answer = Self::library(stores, |library| {
+        let answer = self.library(stores, |library| {
             library
                 .history()
                 .rebuild_history(request, dry_run, move |rebuilt| {

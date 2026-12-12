@@ -18,7 +18,7 @@ impl Core {
         let key = params.command_id;
         let request = command_write::<LibrarySetRating>(key, params, session)?;
         let rating = params.rating;
-        let written = Self::library(stores, |library| {
+        let written = self.library(stores, |library| {
             library
                 .history()
                 .set_rating(

@@ -10,8 +10,8 @@ use std::sync::{Arc, PoisonError};
 
 use ritornel_contract::methods::{LinkManage, LinkObservation, LinkRenew, Method};
 use ritornel_contract::{
-    ErrorCode, ErrorReason, HubCopy, HubOnly, HubStatus, Id, InviteLink, LinkCopies,
-    LinkCopiesParams, LinkGranted, LinkInvite, LinkInviteParams, LinkManageParams, LinkManaged,
+    ErrorCode, ErrorReason, HubCopy, HubOnly, Id, InviteLink, LinkCopies, LinkCopiesParams,
+    LinkGranted, LinkInvite, LinkInviteParams, LinkManageParams, LinkManaged,
     LinkObservationParams, LinkObserved, LinkPingParams, LinkPinged, LinkRenewParams, LinkRenewed,
     LinkRequest, LinkStatus, LinkTracks, LinkTracksParams, MAX_CLIENT_TEXT, MethodInfo,
     ObservationTaken, Receipt, ReceiptStatus, RpcError, SatelliteStatus, SecretString, SecretUrl,
@@ -27,7 +27,7 @@ use ritornel_playback::{
 };
 use tracing::{error, info, warn};
 
-use super::{Core, Stores, failed, fingerprint, lock};
+use super::{Core, Stores, Topology, failed, fingerprint, lock};
 use crate::Error;
 use crate::backup::Backups;
 use crate::link::{self, INVITE_LIFE, Peer};
@@ -326,14 +326,9 @@ impl Core {
                 .iter()
                 .any(|session| session.peer == peer && session.label == name)
         });
-        let registered = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_none_or(
-                |library| matches!(library.server_name(peer), Ok(Some(known)) if known == name),
-            );
+        let registered = self.library_in(stores).is_none_or(
+            |library| matches!(library.server_name(peer), Ok(Some(known)) if known == name),
+        );
         if labelled && registered {
             return;
         }
@@ -348,11 +343,7 @@ impl Core {
                 warn!(%error, satellite = %peer, "a satellite's new name could not be kept");
                 false
             });
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let registered = library.as_ref().is_some_and(|library| {
+        let registered = self.library_in(stores).is_some_and(|library| {
             let known = library.server_name(peer);
             if matches!(&known, Ok(Some(known)) if *known == name) {
                 return false;
@@ -374,21 +365,12 @@ impl Core {
     /// `link.invite`: a one-time link for a satellite to join with.
     pub(super) fn link_invite(
         &self,
-        stores: &Stores,
+        _stores: &Stores,
         session: &Session,
         params: &LinkInviteParams,
     ) -> Result<LinkInvite, RpcError> {
         not_through_a_link(session, "link.invite")?;
-        // The role is let go before the library is read: `library.create`
-        // takes them the other way round.
-        let role = lock(&self.this).role;
-        let is_hub = role == ServerRole::Hub
-            && stores
-                .library
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some();
-        if !is_hub {
+        if !self.is_hub() {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
                 "only a library's hub invites satellites: create a library here first",
@@ -528,11 +510,7 @@ impl Core {
         // The satellite is registered in `library.db` and its session kept
         // in `server.db`: a backup waits for both.
         let _both = self.backups().map(Backups::writing_both);
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(library) = library.as_ref() else {
+        let Some(library) = self.library_in(stores) else {
             return Err(refused(409, "this server is not a library's hub"));
         };
         let failed = |error: ritornel_engine::Error| {
@@ -644,14 +622,14 @@ impl Core {
             )
         })?;
         let (changes, before) = {
-            let changing = self.lock_own_link();
+            let _transition = self.lock_role_transition();
             let before = stores.server.hub_link().map_err(internal)?;
             // Refuse locally before the other hub spends the invite. Repairing
             // an existing link doesn't make this server a satellite again.
             if before.is_none() {
                 self.local_library()?.refuse_join()?;
             }
-            (*changing, before)
+            (self.topology_generation(), before)
         };
         match &before {
             None => {}
@@ -722,7 +700,7 @@ impl Core {
             linked_at_ms: self.clock.now_ms(),
         };
         {
-            let mut changing = self.lock_own_link();
+            let _transition = self.lock_role_transition();
             // Carried out by another call meanwhile.
             if carried_out(stores, command)? {
                 return self.link_status(stores);
@@ -737,7 +715,7 @@ impl Core {
             }
             // A link made, replaced or ended while the hub answered is newer
             // than what it granted, though there be none again.
-            if *changing != changes {
+            if self.topology_generation() != changes {
                 return Err(RpcError::new(
                     ErrorCode::Conflict,
                     "this server's link changed while it was joining: join again if it is still \
@@ -748,9 +726,8 @@ impl Core {
             // Checked again as it is written: the library the hub holds is
             // known only now, and this server may have been unlinked, or
             // linked elsewhere, meanwhile.
-            let mut linked_role = None;
-            let mut link_up = || -> Result<bool, RpcError> {
-                let Some(identity) =
+            let link_up = || -> Result<bool, RpcError> {
+                let Some(_) =
                     stores
                         .server
                         .link_to_hub(&link, command)
@@ -758,7 +735,7 @@ impl Core {
                             ritornel_engine::Error::Invalid(_) => RpcError::new(
                                 ErrorCode::Conflict,
                                 "this server is linked to another hub, or that hub now holds \
-                                 another library: unlink it first, with `ritornelctl link unlink`",
+                             another library: unlink it first, with `ritornelctl link unlink`",
                             )
                             .with_reason(ErrorReason::AnotherLibrary),
                             error => failed(Error::Store(error)),
@@ -768,7 +745,6 @@ impl Core {
                     return Ok(false);
                 };
                 info!(hub = %link.hub, library_id = %link.library_id, %address, again, "linked to a hub");
-                linked_role = Some(super::role(identity.role));
                 Ok(true)
             };
             let linked = if again {
@@ -785,12 +761,6 @@ impl Core {
             if !linked {
                 return self.link_status(stores);
             }
-            *changing += 1;
-            let mut this = lock(&self.this);
-            if let Some(new_role) = linked_role {
-                this.role = new_role;
-            }
-            self.changed(&mut this);
         }
         // The hub ends what it issued before, if anything, once the new token
         // is used: this server's presence there does so too, should this fail.
@@ -807,12 +777,11 @@ impl Core {
         self.link_status(stores)
     }
 
-    /// Called under `own_link` before contacting the hub and again at commit.
-    /// Creation takes `stores.library` before `own_link`, so never take it
-    /// here.
+    /// Called under `role_transition` before contacting the hub and again at
+    /// commit.
     fn local_library(&self) -> Result<LocalLibrary, RpcError> {
         use ritornel_engine::Error as Engine;
-        if lock(&self.this).role == ServerRole::Hub {
+        if self.is_hub() {
             return Ok(LocalLibrary::Hub);
         }
         match LibraryStore::check(&self.dir.library_db(), self.server_id) {
@@ -823,8 +792,9 @@ impl Core {
     }
 
     /// Begins to follow the hub `link` names, in place of the link there was,
-    /// if any: each session that follows the hub's events is subscribed on
-    /// the new one once the hub answers.
+    /// if any: atomically installs `Topology::Satellite`, advances `generation`
+    /// and status `revision`, ends any replaced uplink, and schedules open
+    /// sessions to subscribe once the hub answers.
     fn follow_hub(&self, link: HubLink, name: String, runtime: &tokio::runtime::Handle) {
         let uplink = Arc::new(Uplink::new(
             link,
@@ -834,13 +804,23 @@ impl Core {
             self.services.bounds.hub_call_wait,
         ));
         let before = {
-            let mut held = self.uplink.write().unwrap_or_else(PoisonError::into_inner);
+            let mut state = lock(&self.topology);
             // A stop that began meanwhile holds this link to its deadline.
-            // Both live under `self.uplink`, so stop and join serialize cleanly.
-            if let Some(by) = held.stop_by {
+            // Both live under `self.topology`, so stop and join serialize cleanly.
+            if let Some(by) = state.stop_by {
                 uplink.stop_by(by);
             }
-            held.link.replace(Arc::clone(&uplink))
+            let previous = std::mem::replace(
+                &mut state.topology,
+                Topology::Satellite(Arc::clone(&uplink)),
+            );
+            state.generation += 1;
+            self.changed(&mut state);
+            match previous {
+                Topology::Satellite(old) => Some(old),
+                Topology::Unassigned => None,
+                Topology::Hub(_) => unreachable!("link_join refused hub before follow_hub"),
+            }
         };
         if let Some(before) = before {
             before.end();
@@ -860,12 +840,11 @@ impl Core {
         // The receipt and the role are read with the link held still, so that
         // the command sent twice at once is carried out once and answered
         // twice.
-        let mut changing = self.lock_own_link();
+        let _transition = self.lock_role_transition();
         if !carried_out(stores, command)? {
-            let role = lock(&self.this).role;
+            let role = self.role();
             if role == ServerRole::Satellite {
                 self.leave_hub(stores, server_id, command)?;
-                *changing += 1;
             } else if let Some(satellite) = server_id {
                 self.unlink_satellite(stores, satellite, command)?;
             } else if role == ServerRole::Hub {
@@ -877,12 +856,12 @@ impl Core {
                 return Err(not_linked());
             }
         }
-        drop(changing);
+        drop(_transition);
         self.link_status(stores)
     }
 
     /// On a satellite, ends its link to its hub, which is `named` if one is,
-    /// with `own_link` held.
+    /// with `role_transition` held.
     fn leave_hub(
         &self,
         stores: &Stores,
@@ -902,7 +881,7 @@ impl Core {
         // so that each listen it was recording is marked as that library's
         // with the rest.
         let left = self.leave_library(stores, held.library_id, || {
-            let Some(identity) = stores
+            let Some(_) = stores
                 .server
                 .unlink_from_hub(command)
                 .map_err(|error| failed(Error::Store(error)))?
@@ -910,24 +889,22 @@ impl Core {
                 // Carried out by another call meanwhile.
                 return Ok(None);
             };
-            let uplink = self
-                .uplink
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .link
-                .take();
-            Ok(Some((uplink, super::role(identity.role))))
+            // Detach the uplink and publish `Unassigned` atomically before
+            // `uplink.end()` waits on active holders; `role_transition`
+            // remains held across teardown so `library.create` cannot overtake.
+            let mut state = lock(&self.topology);
+            let previous = std::mem::replace(&mut state.topology, Topology::Unassigned);
+            state.generation += 1;
+            self.changed(&mut state);
+            let uplink = match previous {
+                Topology::Satellite(uplink) => Some(uplink),
+                Topology::Unassigned | Topology::Hub(_) => None,
+            };
+            Ok(Some(uplink))
         })?;
-        let Some((uplink, new_role)) = left else {
+        let Some(uplink) = left else {
             return Ok(());
         };
-        // Publish the unlinked role before `uplink.end()` waits on active
-        // holders; `own_link` remains held across teardown so `library.create`
-        // cannot overtake this transition.
-        let mut this = lock(&self.this);
-        this.role = new_role;
-        self.changed(&mut this);
-        drop(this);
         self.publish(&ritornel_contract::Event::Players);
         if let Some(uplink) = uplink {
             info!(hub = %uplink.hub(), "this server is no longer linked to its hub");
@@ -1118,7 +1095,7 @@ impl Core {
             asked => asked?,
         };
         let new = SessionToken::new(renewed.token.into_inner());
-        let mut changing = self.lock_own_link();
+        let _transition = self.lock_role_transition();
         if !self.follows(uplink) {
             return Err(link_changed());
         }
@@ -1128,7 +1105,7 @@ impl Core {
             .map_err(|error| failed(Error::Store(error)))?
         {
             Some(true) => {
-                *changing += 1;
+                lock(&self.topology).generation += 1;
                 uplink.set_token(new);
             }
             Some(false) => return Err(link_changed()),
@@ -1255,11 +1232,7 @@ impl Core {
         stores: &Stores,
         params: &LinkTracksParams,
     ) -> Result<LinkTracks, RpcError> {
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let library = library.as_ref().ok_or_else(not_a_hub)?;
+        let library = self.library_in(stores).ok_or_else(not_a_hub)?;
         if params.track_ids.len() > MAX_TRACKS_ASKED {
             return Err(RpcError::new(
                 ErrorCode::Invalid,
@@ -1299,11 +1272,7 @@ impl Core {
         stores: &Stores,
         params: &LinkCopiesParams,
     ) -> Result<LinkCopies, RpcError> {
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let library = library.as_ref().ok_or_else(not_a_hub)?;
+        let library = self.library_in(stores).ok_or_else(not_a_hub)?;
         let roots = roots(stores)?;
         let copies = Catalog::copies(library.store(), params.track_id.into(), self.server_id)
             .map_err(internal)?
@@ -1338,11 +1307,7 @@ impl Core {
     ) -> Option<(Copy, HashMap<String, PathBuf>)> {
         let stores = self.stores.read().unwrap_or_else(PoisonError::into_inner);
         let stores = stores.as_ref()?;
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let library = library.as_ref()?;
+        let library = self.library_in(stores)?;
         let roots = roots(stores).ok()?;
         let copy = Catalog::copies(library.store(), appearance, self.server_id)
             .ok()?
@@ -1435,11 +1400,7 @@ impl Core {
                 "a satellite reports the listens of its own player, each under its own ID",
             ));
         }
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let library = library.as_ref().ok_or_else(not_a_hub)?;
+        let library = self.library_in(stores).ok_or_else(not_a_hub)?;
         let ingested = library
             .history()
             .ingest_listen(
@@ -1530,25 +1491,11 @@ impl Core {
 
     /// `link.status`.
     pub(super) fn link_status(&self, stores: &Stores) -> Result<LinkStatus, RpcError> {
-        let hub = match self.uplink() {
-            Some(uplink) => Some(uplink.status()),
-            None => stores
-                .server
-                .hub_link()
-                .map_err(internal)?
-                .map(|link| HubStatus {
-                    server_id: link.hub.into(),
-                    name: link.hub_name,
-                    library_id: link.library_id.into(),
-                    epoch: link.hub_epoch,
-                    routes: link.routes,
-                    linked_at_ms: link.linked_at_ms,
-                    answers: None,
-                    since_at_ms: None,
-                    route: None,
-                    problem: None,
-                }),
+        let (role, uplink) = {
+            let state = lock(&self.topology);
+            (state.role(), state.topology.uplink().cloned())
         };
+        let hub = uplink.map(|uplink| uplink.status());
         let mut listed = std::collections::HashSet::new();
         let satellites = stores
             .server
@@ -1577,7 +1524,7 @@ impl Core {
             .collect();
         let (awake, kept_awake) = self.awake();
         Ok(LinkStatus {
-            role: lock(&self.this).role,
+            role,
             hub,
             satellites,
             awake,

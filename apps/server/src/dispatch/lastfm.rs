@@ -212,36 +212,37 @@ mod enabled {
         ) -> Result<LastfmStatus, RpcError> {
             let lastfm = self.lastfm_or_refuse()?;
             let session = stores.server().service_session(SERVICE).map_err(refused)?;
-            let (deliveries, imported, zones_set, held) = Self::library(stores, |library| {
-                let zones_set = zones_set(library)?;
-                let Some(session) = &session else {
-                    return Ok((Vec::new(), 0, zones_set, None));
-                };
-                Ok((
-                    library
-                        .history()
-                        .delivery_counts(session.account)
-                        .map_err(refused)?
-                        .into_iter()
-                        .map(|(state, count)| DeliveryCount {
-                            state,
-                            count: unsigned(count),
-                        })
-                        .collect(),
-                    unsigned(
+            let (deliveries, imported, zones_set, held) = self
+                .library(stores, |library| {
+                    let zones_set = zones_set(library)?;
+                    let Some(session) = &session else {
+                        return Ok((Vec::new(), 0, zones_set, None));
+                    };
+                    Ok((
                         library
                             .history()
-                            .imported_count(session.account)
+                            .delivery_counts(session.account)
+                            .map_err(refused)?
+                            .into_iter()
+                            .map(|(state, count)| DeliveryCount {
+                                state,
+                                count: unsigned(count),
+                            })
+                            .collect(),
+                        unsigned(
+                            library
+                                .history()
+                                .imported_count(session.account)
+                                .map_err(refused)?,
+                        ),
+                        zones_set,
+                        library
+                            .history()
+                            .held_for_import(session.account)
                             .map_err(refused)?,
-                    ),
-                    zones_set,
-                    library
-                        .history()
-                        .held_for_import(session.account)
-                        .map_err(refused)?,
-                ))
-            })
-            .unwrap_or_default();
+                    ))
+                })
+                .unwrap_or_default();
             let scrobbling_since = session.as_ref().and_then(|s| s.scrobble_from_ms);
             Ok(LastfmStatus {
                 available: true,
@@ -281,7 +282,7 @@ mod enabled {
             if session.sign_in_again {
                 return Err("Last.fm refused the session: sign in again".to_owned());
             }
-            match Self::library(stores, |library| zones_set(library)) {
+            match self.library(stores, |library| zones_set(library)) {
                 Ok(true) => Ok(session),
                 Ok(false) => {
                     Err("no zones: add one with `ritornelctl history time-zones add`".to_owned())
@@ -293,11 +294,12 @@ mod enabled {
         /// Whether `account` is still held after a backup restore and has not
         /// yet tried an import since the restored library was opened.
         fn awaiting_restore_import(
+            &self,
             stores: &Stores,
             account: ritornel_contract::Id,
             last_ended_ms: Option<i64>,
         ) -> bool {
-            let Ok(Some(held)) = Self::library(stores, |library| {
+            let Ok(Some(held)) = self.library(stores, |library| {
                 library.history().held_for_import(account).map_err(refused)
             }) else {
                 return false;
@@ -324,7 +326,7 @@ mod enabled {
                     Ok(last) => last.and_then(|job| job.finished_at_ms),
                     Err(failed) => return Auto::Failed(failed.to_string()),
                 };
-                let waiting_restore = Self::awaiting_restore_import(stores, session.account, last);
+                let waiting_restore = self.awaiting_restore_import(stores, session.account, last);
                 if !waiting_restore && !due(trigger, last, self.clock.now_ms()) {
                     return Auto::NotDue;
                 }
@@ -366,7 +368,7 @@ mod enabled {
                 self.clock.now_ms(),
             );
             let waiting_restore = session.is_some_and(|session| {
-                Self::awaiting_restore_import(stores, session.account, ended)
+                self.awaiting_restore_import(stores, session.account, ended)
             });
             // Never imported, waiting on a post-restore import, or overdue:
             // the thread starts one within a minute.
@@ -529,7 +531,7 @@ mod enabled {
                         // The account in `library.db` and the session in
                         // `server.db`: a backup waits for both.
                         let _both = core.backups().map(Backups::writing_both);
-                        Self::library(stores, |library| {
+                        core.library(stores, |library| {
                             keep_session(stores.server(), library, &account, client, command)
                                 .map_err(refused)
                         })
@@ -640,7 +642,7 @@ mod enabled {
             // An imported play is dated in the zone the listener was in
             // that day, so the zones come first ("Last.fm" in
             // docs/internals/history.md).
-            if !Self::library(stores, |library| zones_set(library))? {
+            if !self.library(stores, |library| zones_set(library))? {
                 return Err(RpcError::new(
                     ErrorCode::Invalid,
                     "say where you were first, so that each imported play falls on the right \
@@ -728,7 +730,7 @@ mod enabled {
         ) -> Result<LastfmReport, RpcError> {
             let session = Self::session(stores)?;
             let limit = params.limit.unwrap_or(50).min(MAX_DOUBTFUL);
-            let report = Self::library(stores, |library| {
+            let report = self.library(stores, |library| {
                 library
                     .history()
                     .import_report(session.account, usize::try_from(limit).unwrap_or(50))
@@ -789,9 +791,9 @@ mod tests {
     use ritornel_lastfm::fake::{API_KEY, API_SECRET};
     use serde_json::{Value, json};
 
-    use super::{Core, Stores};
+    use super::Core;
     use crate::data_dir::DataDir;
-    use crate::dispatch::CoreServices;
+    use crate::dispatch::{CoreServices, OpenedStores};
     use crate::lastfm::{Auto, Lastfm, LastfmRun, SERVICE, SYNC_JOB, import_tick, keep_session};
     use crate::session::{Caller, Session, SessionGrant};
     use crate::testing::{Scratch, SetClock};
@@ -824,7 +826,7 @@ mod tests {
     }
 
     /// A server on `store`, as it starts: with Last.fm set up, nothing in
-    /// memory, and no library open.
+    /// memory, and its library opened when `store` already claims the hub role.
     fn core_on(
         clock: &Arc<SetClock>,
         dir: &DataDir,
@@ -833,8 +835,17 @@ mod tests {
     ) -> Arc<Core> {
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
+        let library = (identity.role == ritornel_engine::Role::Hub).then(|| {
+            LibraryStore::open(
+                &dir.library_db(),
+                identity.server_id,
+                clock.clone(),
+                Arc::new(OsEntropy),
+            )
+            .unwrap()
+        });
         Core::new(
-            Stores::new(store, None),
+            OpenedStores::new(store, library),
             &identity,
             dir,
             verifier,
@@ -2045,6 +2056,8 @@ mod tests {
         assert_eq!(other, Err(ErrorCode::IdempotencyMismatch));
         assert_eq!(exchanged(), 1);
         // Sent again to the server started again, it is answered as it was.
+        drop(cli);
+        drop(core);
         let restarted = core_on(&clock, &dir, store, fake.base_url());
         let cli = hello(&restarted, "cli");
         let again = call_async(&restarted, &cli, "lastfm.signInFinish", finished).await;
@@ -2088,6 +2101,8 @@ mod tests {
         assert_eq!(again["account"], "someone");
         // Started again, the server answers the second as it did, and
         // refuses its key for another sign-in.
+        drop(cli);
+        drop(core);
         let restarted = core_on(&clock, &dir, store, fake.base_url());
         let cli = hello(&restarted, "cli");
         let replayed = call_async(
@@ -2169,7 +2184,7 @@ mod tests {
     }
 
     fn library_of(core: &Core) -> Arc<LibraryStore> {
-        core.with_stores(|stores| stores.library_read().clone())
+        core.with_stores(|stores| core.library_in(stores))
             .unwrap()
             .unwrap()
     }

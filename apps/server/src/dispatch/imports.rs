@@ -25,8 +25,8 @@ fn no_run() -> RpcError {
 
 /// Refuses a call on a server that holds no library. A satellite sends
 /// these calls on to its hub, so this is a server with neither.
-fn no_library(stores: &Stores) -> Result<(), RpcError> {
-    Core::library(stores, |_| Ok(())).map_err(|_| {
+fn no_library(core: &Core, stores: &Stores) -> Result<(), RpcError> {
+    core.library(stores, |_| Ok(())).map_err(|_| {
         RpcError::new(
             ErrorCode::Invalid,
             "this server holds no library: import on the library's hub",
@@ -70,7 +70,7 @@ impl Core {
         stores: &Stores,
         params: &ImportsStageParams,
     ) -> Result<ImportsStaged, RpcError> {
-        no_library(stores)?;
+        no_library(self, stores)?;
         let now = self.clock.now_ms();
         let run = self
             .staging
@@ -181,12 +181,12 @@ impl Core {
         params: &ImportsRunParams,
         show_paths: bool,
     ) -> Result<ImportsJobStarted, RpcError> {
-        no_library(stores)?;
+        no_library(self, stores)?;
         if let Some(replayed) = self.replayed(stores, params, show_paths)? {
             return Ok(replayed);
         }
         // An applied run keeps the report it was applied with.
-        let applied = Self::library(stores, |library| {
+        let applied = self.library(stores, |library| {
             library
                 .history()
                 .stored_run(params.import_run_id.into())
@@ -210,13 +210,13 @@ impl Core {
         params: &ImportsRunParams,
         show_paths: bool,
     ) -> Result<ImportsJobStarted, RpcError> {
-        no_library(stores)?;
+        no_library(self, stores)?;
         if let Some(replayed) = self.replayed(stores, params, show_paths)? {
             return Ok(replayed);
         }
         self.whole_run(params)?;
         // An applied run needs no dry run: its job ends as done.
-        let applied = Self::library(stores, |library| {
+        let applied = self.library(stores, |library| {
             library
                 .history()
                 .stored_run(params.import_run_id.into())
@@ -238,11 +238,11 @@ impl Core {
         params: &ImportsRunParams,
         show_paths: bool,
     ) -> Result<ImportsJobStarted, RpcError> {
-        no_library(stores)?;
+        no_library(self, stores)?;
         if let Some(replayed) = self.replayed(stores, params, show_paths)? {
             return Ok(replayed);
         }
-        let stored = Self::library(stores, |library| {
+        let stored = self.library(stores, |library| {
             library
                 .history()
                 .stored_run(params.import_run_id.into())
@@ -277,19 +277,20 @@ impl Core {
         stores: &Stores,
         params: &ImportsGetParams,
     ) -> Result<ImportRun, RpcError> {
-        no_library(stores)?;
+        no_library(self, stores)?;
         let mut run = self
             .staging
             .run(params.import_run_id.into(), self.clock.now_ms())
             .map_err(unreadable)?
             .ok_or_else(no_run)?;
-        run.applied = Self::library(stores, |library| {
-            library
-                .history()
-                .stored_run(params.import_run_id.into())
-                .map_err(internal)
-        })?
-        .map(applied);
+        run.applied = self
+            .library(stores, |library| {
+                library
+                    .history()
+                    .stored_run(params.import_run_id.into())
+                    .map_err(internal)
+            })?
+            .map(applied);
         // An applied run shows what its apply did, or nothing: never its
         // dry run.
         let id = params.import_run_id.into();
@@ -303,8 +304,8 @@ impl Core {
     }
 
     pub(super) fn imports_list(&self, stores: &Stores) -> Result<ImportRuns, RpcError> {
-        no_library(stores)?;
-        let runs = Self::library(stores, |library| {
+        no_library(self, stores)?;
+        let runs = self.library(stores, |library| {
             library.history().stored_runs().map_err(internal)
         })?;
         Ok(ImportRuns {
@@ -324,9 +325,9 @@ mod tests {
     use ritornel_engine::{OsEntropy, ServerStore};
     use serde_json::{Value, json};
 
-    use super::{Core, Stores};
+    use super::Core;
     use crate::data_dir::DataDir;
-    use crate::dispatch::CoreServices;
+    use crate::dispatch::{CoreServices, OpenedStores};
     use crate::imports::KEEP_MS;
     use crate::session::{Session, SessionGrant};
     use crate::testing::{Scratch, SetClock};
@@ -341,7 +342,7 @@ mod tests {
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
         let core = Core::new(
-            Stores::new(store, None),
+            OpenedStores::new(store, None),
             &identity,
             &dir,
             verifier,

@@ -587,7 +587,7 @@ mod tests {
     ) {
         use crate::backup::Backups;
         use crate::data_dir::DataDir;
-        use crate::dispatch::{CoreServices, Stores};
+        use crate::dispatch::{CoreServices, OpenedStores};
         use ritornel_engine::{OsEntropy, ServerStore, SystemClock};
 
         let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
@@ -597,7 +597,7 @@ mod tests {
         let (identity, issued) = server.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&server, &dir.credential(), issued).unwrap();
         let core = Core::new(
-            Stores::new(server, None),
+            OpenedStores::new(server, None),
             &identity,
             &dir,
             verifier,

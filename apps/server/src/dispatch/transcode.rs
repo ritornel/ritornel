@@ -158,7 +158,7 @@ impl Core {
         if let Some(started) = replayed {
             return Ok(started);
         }
-        Self::library(stores, |_| Ok(()))?;
+        self.library(stores, |_| Ok(()))?;
         let json = request()?;
         let (saved, created) = stores
             .server()

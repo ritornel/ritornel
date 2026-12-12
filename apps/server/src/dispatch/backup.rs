@@ -94,11 +94,8 @@ impl Core {
         let backups = self
             .backups()
             .ok_or_else(|| refused(&BackupError::NoPlace))?;
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
+        let library = self
+            .library_in(stores)
             .map(|library| (library.library_id(), library.schema_version()));
         let about = About {
             server_id: Some(self.server_id),

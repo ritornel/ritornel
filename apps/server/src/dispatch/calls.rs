@@ -243,8 +243,11 @@ impl Core {
         &self,
         work: impl FnOnce(&ServerStore, &LibraryStore) -> T,
     ) -> Option<T> {
-        self.with_stores(|stores| stores.with_library(work))
-            .flatten()
+        self.with_stores(|stores| {
+            let library = self.library_in(stores)?;
+            Some(work(stores.server(), &library))
+        })
+        .flatten()
     }
 
     /// As [`Self::with_library`], for work that writes both files: a backup
@@ -256,7 +259,8 @@ impl Core {
     ) -> Option<T> {
         self.with_stores(|stores| {
             let _both = self.backups().map(Backups::writing_both);
-            stores.with_library(work)
+            let library = self.library_in(stores)?;
+            Some(work(stores.server(), &library))
         })
         .flatten()
     }
@@ -303,14 +307,12 @@ impl Core {
 
     /// Runs `work` on the library, or says this server holds none.
     pub(super) fn library<T>(
+        &self,
         stores: &Stores,
         work: impl FnOnce(&Arc<LibraryStore>) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        work(library.as_ref().ok_or_else(no_library)?)
+        let library = self.library_in(stores).ok_or_else(no_library)?;
+        work(&library)
     }
 
     pub(super) fn sources_list(
@@ -323,7 +325,7 @@ impl Core {
         } else {
             Vec::new()
         };
-        let sources = Self::library(stores, |library| library.sources().map_err(in_library))?;
+        let sources = self.library(stores, |library| library.sources().map_err(in_library))?;
         Ok(SourcesList {
             // A folder is the one kind the contract has. The account a
             // history is imported from is a source too, and is no folder.
@@ -372,7 +374,7 @@ impl Core {
         // the folder may have gone since, and a key sent with another root
         // must not leave that root behind. The write checks again, for one
         // sent twice at once.
-        let replayed = Self::library(stores, |library| {
+        let replayed = self.library(stores, |library| {
             library.replay(&command).map_err(in_library)
         })?;
         if let Some(written) = replayed {
@@ -427,7 +429,7 @@ impl Core {
             )
             .with_detail("field", "path"));
         }
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             self.check_source_folder(stores.server(), library, &resolved)
         })?;
         let request = WriteRequest {
@@ -437,7 +439,7 @@ impl Core {
         };
         let (command_id, name, path) = (params.command_id, name, params.path.clone());
         let _both = self.backups().map(Backups::writing_both);
-        let written = Self::library(stores, |library| {
+        let written = self.library(stores, |library| {
             stores.server.add_root(&name, &path).map_err(stored)?;
             let receipt = move |source: &ritornel_engine::Source, rev: i64| {
                 let added = SourceAdded {
@@ -469,7 +471,7 @@ impl Core {
         stores: &Stores,
     ) -> Result<ImageFolders, RpcError> {
         let roots = stores.server.roots().map_err(stored)?;
-        let (folders, last) = Self::library(stores, |library| {
+        let (folders, last) = self.library(stores, |library| {
             library
                 .picture_folders_and_last_import()
                 .map_err(in_library)
@@ -510,7 +512,7 @@ impl Core {
         // An import sent again answers from its receipt before the folder
         // is looked at, as it may have changed since. The write checks
         // again, for one sent twice at once.
-        let replayed = Self::library(stores, |library| {
+        let replayed = self.library(stores, |library| {
             library.replay(&command).map_err(in_library)
         })?;
         if let Some(written) = replayed {
@@ -531,7 +533,7 @@ impl Core {
         let command_id = params.command_id;
         // As `sources.add` does, so that no backup holds one half of it.
         let _both = self.backups().map(Backups::writing_both);
-        let written = Self::library(stores, |library| {
+        let written = self.library(stores, |library| {
             stores
                 .server
                 .add_root(&name, &params.path)
@@ -566,10 +568,11 @@ impl Core {
         params: &ScanStartParams,
         show_paths: bool,
     ) -> Result<ScanStarted, RpcError> {
-        let source = Self::library(stores, |library| {
-            library.source(params.source_id.into()).map_err(in_library)
-        })?
-        .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the library has no such source"))?;
+        let source = self
+            .library(stores, |library| {
+                library.source(params.source_id.into()).map_err(in_library)
+            })?
+            .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the library has no such source"))?;
         let roots = stores.server.roots().map_err(stored)?;
         if !source.on_this_server || !roots.iter().any(|(name, _)| *name == source.name) {
             return Err(RpcError::new(
@@ -703,12 +706,12 @@ impl Core {
     }
 
     pub(super) fn library_stats(&self, stores: &Stores) -> Result<LibraryStats, RpcError> {
-        Self::library(stores, |library| library.stats().map_err(in_library))
+        self.library(stores, |library| library.stats().map_err(in_library))
     }
 
     /// `ops.identityReview`: the bindings marked for review.
     pub(super) fn identity_review(&self, stores: &Stores) -> Result<ReviewList, RpcError> {
-        Self::library(stores, |library| library.review().map_err(in_library))
+        self.library(stores, |library| library.review().map_err(in_library))
     }
 }
 

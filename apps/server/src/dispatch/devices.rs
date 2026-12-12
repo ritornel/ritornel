@@ -1141,7 +1141,7 @@ impl Core {
     ) -> Result<Value, RpcError> {
         run::<M>(params, |params| {
             self.ensure_hub()?;
-            Self::library(stores, |library| {
+            self.library(stores, |library| {
                 let at = Shown {
                     core: self,
                     server: stores.server(),
@@ -2198,10 +2198,10 @@ impl Core {
             Eject::Refused => Some(Err(attached_again())),
             Eject::Begun { .. } => None,
         };
-        // Hold `Backups::writing_both` (and `stores.library`) only around the
-        // paired `Done` + `ejected_at_ms` write, never across the slow OS
-        // eject call (`eject_claimed`), preserving `writing_both` -> library
-        // lock ordering.
+        // Hold `Backups::writing_both` (and the cloned library handle) only
+        // around the paired `Done` + `ejected_at_ms` write, never across the
+        // slow OS eject call (`eject_claimed`), preserving
+        // `writing_both` -> topology lock ordering.
         let end_eject_guarded =
             |came_to: Option<Eject>, stamp_at: Option<i64>| -> Result<Option<Eject>, RpcError> {
                 let _both = if matches!(came_to, Some(Eject::Done)) && stamp_at.is_some() {
@@ -2209,7 +2209,7 @@ impl Core {
                 } else {
                     None
                 };
-                Self::library(stores, |library| {
+                self.library(stores, |library| {
                     server
                         .end_eject(library, command, came_to, stamp_at)
                         .map_err(stored)
@@ -2229,7 +2229,7 @@ impl Core {
         {
             return over;
         }
-        let target = Self::library(stores, |library| {
+        let target = self.library(stores, |library| {
             library
                 .sync_target(params.device_id.into())
                 .map_err(in_library)?
