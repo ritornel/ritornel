@@ -2629,11 +2629,17 @@ impl Core {
                 }
             })?,
             None => {
-                // Serialize server role transitions with `link_join` and
-                // `leave_hub` so a concurrent unlink cannot overwrite
-                // `this.role` back to `Unassigned` after `library.create`
-                // records `Hub`.
+                // A join can commit after routing. Check again under the
+                // lock shared with join and unlink, before leaving a file
+                // that startup would claim as an interrupted creation.
                 let changing = self.lock_own_link();
+                if lock(&self.this).role != ServerRole::Unassigned {
+                    return Err(RpcError::new(
+                        ErrorCode::Conflict,
+                        "this server joined a hub before it could create a library",
+                    )
+                    .with_reason(ErrorReason::LinkChanged));
+                }
                 let (created, written) = self
                     .new_library(stores, request, params.command_id.into())
                     .map_err(failed)?;
@@ -5199,9 +5205,7 @@ mod tests {
         assert!(lost.hub_capabilities.is_none());
     }
 
-    #[tokio::test]
-    async fn concurrent_unlink_cannot_overwrite_library_create_role() {
-        let (core, _scratch) = core();
+    fn commit_join(core: &Core) -> Arc<crate::uplink::Uplink> {
         let link = ritornel_engine::HubLink {
             hub: Id::from_bytes([1; 16]),
             hub_public_key: [2; 32],
@@ -5216,11 +5220,102 @@ mod tests {
             id: Id::from_bytes([0xaa; 16]),
             fingerprint: Fingerprint::of("link.manage", b"join"),
         };
-        core.with_stores(|s| s.server.link_to_hub(&link, cmd).unwrap())
+        let joined = core
+            .with_stores(|s| s.server.link_to_hub(&link, cmd).unwrap())
+            .unwrap()
             .unwrap();
         let uplink = Arc::new(crate::uplink::wait_tests::uplink());
         core.uplink.write().unwrap().link = Some(Arc::clone(&uplink));
-        lock(&core.this).role = ServerRole::Satellite;
+        lock(&core.this).role = role(joined.role);
+        uplink
+    }
+
+    fn unlink(core: &Core, session: &Session) {
+        let params = ritornel_contract::LinkManageParams::Unlink {
+            command_id: Id::from_bytes([0xbb; 16]).into(),
+            server_id: None,
+        };
+        call(
+            core,
+            session,
+            "link.manage",
+            Some(serde_json::to_value(params).unwrap()),
+        )
+        .unwrap();
+    }
+
+    /// Start a local create while the caller keeps a join or unlink in progress.
+    fn create_waiting_on_link(
+        core: &Arc<Core>,
+    ) -> std::thread::JoinHandle<Result<Value, (ErrorCode, Value)>> {
+        let session = greeted(core, SessionGrant::OWNER);
+        let worker = Arc::clone(core);
+        let create =
+            std::thread::spawn(move || call(&worker, &session, "library.create", Some(key(0xcc))));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while core
+            .own_link_waiters
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            assert!(
+                !create.is_finished() && Instant::now() < deadline,
+                "library.create never waited on own_link"
+            );
+            // sleep: wait for create to reach own_link after routing.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !create.is_finished(),
+            "library.create finished during a link change"
+        );
+        create
+    }
+
+    #[tokio::test]
+    async fn join_prevents_local_creation() {
+        let scratch = crate::testing::Scratch::new();
+        let data = scratch.path().join("data");
+        let start = || {
+            crate::Server::start(
+                crate::HeldDir::take(data.clone()).unwrap(),
+                crate::Listen::on_port(0),
+                Arc::new(SystemClock),
+                Arc::new(OsEntropy),
+            )
+        };
+        let server = start().await.unwrap();
+        let id = server.server_id();
+        let core = server.core();
+        let session = greeted(core, SessionGrant::OWNER);
+
+        // Create has already routed locally when the join commits.
+        let create = {
+            let _changing = core.lock_own_link();
+            let create = create_waiting_on_link(core);
+            commit_join(core);
+            create
+        };
+        let refused = create.join().unwrap().unwrap_err();
+        let created = core.dir.library_db().try_exists().unwrap();
+        assert_eq!(core.public_descriptor(None).role, ServerRole::Satellite);
+        unlink(core, &session);
+        assert_eq!(core.public_descriptor(None).role, ServerRole::Unassigned);
+        server.stop().await.unwrap();
+
+        let restarted = start().await.unwrap();
+        assert_eq!(restarted.server_id(), id);
+        let role = restarted.core().public_descriptor(None).role;
+        restarted.stop().await.unwrap();
+        assert_eq!((created, role), (false, ServerRole::Unassigned));
+        assert_eq!(refused.0, ErrorCode::Conflict);
+        assert_eq!(refused.1["reason"], "link_changed");
+    }
+
+    #[tokio::test]
+    async fn concurrent_unlink_cannot_overwrite_library_create_role() {
+        let (core, _scratch) = core();
+        let uplink = commit_join(&core);
 
         // Hold `while_linked` so `leave_hub` pauses inside `uplink.end()` after
         // committing `unlink_from_hub` and detaching `self.uplink`.
@@ -5237,21 +5332,7 @@ mod tests {
 
         let unlink_core = Arc::clone(&core);
         let unlink_session = greeted(&core, SessionGrant::OWNER);
-        let unlink = std::thread::spawn(move || {
-            call(
-                &unlink_core,
-                &unlink_session,
-                "link.manage",
-                Some(
-                    serde_json::to_value(ritornel_contract::LinkManageParams::Unlink {
-                        command_id: (Id::from_bytes([0xbb; 16])).into(),
-                        server_id: None,
-                    })
-                    .unwrap(),
-                ),
-            )
-            .unwrap()
-        });
+        let unlink = std::thread::spawn(move || unlink(&unlink_core, &unlink_session));
 
         // Wait until `leave_hub` has detached `self.uplink` and published
         // `Unassigned`, so it is now paused in `uplink.end()` while still
@@ -5268,58 +5349,11 @@ mod tests {
         }
 
         // Start `library.create` while unlink teardown is paused in `uplink.end()`.
-        let (create_done_tx, create_done_rx) = std::sync::mpsc::channel();
-        let create_core = Arc::clone(&core);
-        let create_session = greeted(&core, SessionGrant::OWNER);
-        let create = std::thread::spawn(move || {
-            let result = call(
-                &create_core,
-                &create_session,
-                "library.create",
-                Some(json!({ "commandId": CommandId::from(Id::from_bytes([0xcc; 16])) })),
-            )
-            .unwrap();
-            let _ = create_done_tx.send(());
-            result
-        });
-
-        // Wait until `create_library` contends on `own_link` (or finishes
-        // prematurely without synchronizing with unlink teardown).
-        let started = std::time::Instant::now();
-        let mut finished_early = false;
-        loop {
-            if create_done_rx.try_recv().is_ok() {
-                finished_early = true;
-                break;
-            }
-            if core
-                .own_link_waiters
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0
-            {
-                break;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "library.create never contended on own_link"
-            );
-            // sleep: waiting on library.create to block on own_link.
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            !finished_early
-                && core
-                    .own_link_waiters
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    > 0
-                && create_done_rx.try_recv().is_err(),
-            "library.create completed while unlink teardown still held own_link"
-        );
-
+        let create = create_waiting_on_link(&core);
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         unlink.join().unwrap();
-        create.join().unwrap();
+        create.join().unwrap().unwrap();
 
         let stored_role = core
             .with_stores(|s| s.server.identity().unwrap().unwrap().role)
