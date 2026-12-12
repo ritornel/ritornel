@@ -135,22 +135,84 @@ fn check_exact_import(offset: i64, spare: bool) {
 
 #[test]
 fn exact_import_at_an_unqueued_resumption_beats_a_shared_artist() {
-    let at = library();
-    let h = at.library.history();
-    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
-    let parts = three_listens(&at, T0 + 10 * MINUTE);
-    for part in &parts {
-        at.send(part, PlayRule::CURRENT);
+    use Chain::*;
+    #[derive(Debug, Clone, Copy)]
+    enum Chain {
+        Unplanned,
+        Withdrawn,
+        ExcludedAfterWithdrawal,
+        Unanswered,
+        MatchedOnRelease,
+        Accepted,
     }
-    let second = parts[2].started_at_ms / 1000 + 1;
-    at.send(&at.listen(6, 0, second * 1000, 200_000), PlayRule::CURRENT);
-    restore(&at, account);
-    scrobble_of(&at, account, second, "Moss Arcade", "Lanternfish");
-    assert!(h.release_hold(account).unwrap());
-    h.plan_deliveries(account, 0).unwrap();
-    let due = h.take_due_deliveries(account, 0, 50).unwrap();
-    let titles: Vec<_> = due.iter().map(|send| send.title.as_str()).collect();
-    assert_eq!(titles, ["Paper Kites"]);
+    for chain in [
+        Unplanned,
+        Withdrawn,
+        ExcludedAfterWithdrawal,
+        Unanswered,
+        MatchedOnRelease,
+        Accepted,
+    ] {
+        for offset in [-1, 0, 1] {
+            let at = library();
+            let h = at.library.history();
+            let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+            let start = T0 + 10 * MINUTE;
+            let parts = three_listens(&at, start);
+            for part in &parts {
+                at.send(part, PlayRule::CURRENT);
+            }
+            let original = || scrobble_of(&at, account, start / 1000, "Moss Arcade", "Lanternfish");
+            match chain {
+                Withdrawn | ExcludedAfterWithdrawal => {
+                    original();
+                    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+                    assert_eq!(scrobble_claims(&at), 1);
+                    if matches!(chain, ExcludedAfterWithdrawal) {
+                        exclude_listen(&at, parts[0].observation_id.into());
+                    }
+                    // This twin needs the chain to move its claim to the resumption.
+                    at.send(&at.listen(6, 1, start + 300, 200_000), PlayRule::CURRENT);
+                }
+                Unanswered | Accepted => {
+                    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+                    let due = h.take_due_deliveries(account, 0, 1).unwrap();
+                    if matches!(chain, Unanswered) {
+                        assert_eq!(h.abandon_sending().unwrap(), 1);
+                    } else {
+                        h.settle_deliveries(vec![(
+                            due[0].delivery,
+                            crate::Settled::Accepted {
+                                artist: due[0].artist.clone(),
+                                title: due[0].title.clone(),
+                            },
+                        )])
+                        .unwrap();
+                    }
+                }
+                Unplanned | MatchedOnRelease => {}
+            }
+            let second = parts[2].started_at_ms / 1000 + offset;
+            at.send(&at.listen(7, 0, second * 1000, 200_000), PlayRule::CURRENT);
+            restore(&at, account);
+            if matches!(chain, MatchedOnRelease | Accepted) {
+                original();
+            }
+            scrobble_of(&at, account, second, "Moss Arcade", "Lanternfish");
+            assert!(h.release_hold(account).unwrap());
+            if matches!(chain, Unanswered) {
+                at.clock.set(at.clock.now_ms() + 2 * HOUR);
+                assert_eq!(recheck_now(&at, account, Some(0)), 0, "{chain:?} {offset}");
+            }
+            h.plan_deliveries(account, 0).unwrap();
+            let due = h.take_due_deliveries(account, 0, 50).unwrap();
+            let titles: Vec<_> = due.iter().map(|send| send.title.as_str()).collect();
+            assert_eq!(titles, ["Paper Kites"], "{chain:?} {offset}");
+            if matches!(chain, Withdrawn | ExcludedAfterWithdrawal) {
+                assert_eq!(scrobble_claims(&at), 2);
+            }
+        }
+    }
 }
 
 #[test]
