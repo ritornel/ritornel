@@ -616,6 +616,145 @@ fn import_before_a_late_predecessor_still_covers_the_resume() {
 }
 
 #[test]
+fn later_echo_does_not_clear_a_newer_refusal() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    for key in 1..=2 {
+        at.send(
+            &at.listen(key, 0, start + i64::from(key) * MINUTE, 200_000),
+            PlayRule::CURRENT,
+        );
+    }
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+    let due = h.take_due_deliveries(account, 0, 2).unwrap();
+    h.settle_deliveries(vec![(
+        due[0].delivery,
+        crate::Settled::Accepted {
+            artist: due[0].artist.clone(),
+            title: due[0].title.clone(),
+        },
+    )])
+    .unwrap();
+    h.settle_deliveries(vec![(
+        due[1].delivery,
+        crate::Settled::Refused("refused".to_owned()),
+    )])
+    .unwrap();
+    let refused = || h.lost_scrobbles(0, Some("someone"), true).unwrap().refused;
+    assert_eq!(refused().unwrap().count, 1);
+    scrobble_of(
+        &at,
+        account,
+        due[0].timestamp_s,
+        &due[0].artist,
+        &due[0].title,
+    );
+    assert_eq!(refused().unwrap().count, 1);
+}
+
+#[test]
+fn earlier_withdrawals_can_move_without_losing_coverage() {
+    for direction in [-1_i64, 1] {
+        for length in [1_u8, 2] {
+            for extra in [false, true] {
+                let at = library();
+                let h = at.library.history();
+                let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+                let second = (T0 + 10 * MINUTE) / 1000;
+                let import = |n| {
+                    scrobble_of(
+                        &at,
+                        account,
+                        second + n * direction,
+                        "Moss Arcade",
+                        "Paper Kites",
+                    )
+                };
+                let play = |key, n| {
+                    at.send(
+                        &at.listen(key, 0, (second + n * direction) * 1000, 200_000),
+                        PlayRule::CURRENT,
+                    );
+                    h.plan_deliveries(account, 0).unwrap()
+                };
+                // Each play initially has just one possible match. A new
+                // import can free the first one only through the whole chain.
+                for n in 0..length {
+                    import(i64::from(n) * 2);
+                    assert_eq!(play(n + 1, i64::from(n) * 2 + 1), 0);
+                }
+                if extra {
+                    import(i64::from(length) * 2);
+                }
+                assert_eq!(play(4, -1), usize::from(!extra));
+                assert_eq!(due_seconds(&at, account).len(), usize::from(!extra));
+                assert_eq!(
+                    at.count(
+                        "SELECT count(DISTINCT scrobble_observation_id) FROM history_delivery"
+                    ),
+                    i64::from(length) + i64::from(extra)
+                );
+                assert_eq!(
+                    at.count(
+                        "SELECT count(*) FROM history_delivery d JOIN history_observation o
+                     ON o.id = d.scrobble_observation_id
+                     WHERE abs(o.played_at_ms / 1000 - d.sent_at_s) > 1"
+                    ),
+                    0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn foreign_claim_cannot_move_onto_an_echo() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    let capture = |key, offset| {
+        at.send(
+            &at.listen(key, 0, start + offset, 200_000),
+            PlayRule::CURRENT,
+        );
+        h.plan_deliveries(account, 0).unwrap()
+    };
+    assert_eq!(capture(1, 2000), 1);
+    let due = h.take_due_deliveries(account, 0, 1).unwrap();
+    h.settle_deliveries(vec![(
+        due[0].delivery,
+        crate::Settled::Accepted {
+            artist: due[0].artist.clone(),
+            title: due[0].title.clone(),
+        },
+    )])
+    .unwrap();
+    for offset in [0, 2] {
+        scrobble_of(
+            &at,
+            account,
+            start / 1000 + offset,
+            "Moss Arcade",
+            "Paper Kites",
+        );
+    }
+    assert_eq!(capture(2, 1000), 0);
+    assert_eq!(capture(3, -1000), 1);
+    assert_eq!(due_seconds(&at, account), [start / 1000 - 1]);
+    assert_eq!(
+        at.count(
+            "SELECT count(*) FROM history_delivery d
+             JOIN history_observation o ON o.id = d.scrobble_observation_id
+             WHERE d.state = 'accepted' AND o.played_at_ms = d.sent_at_s * 1000"
+        ),
+        1
+    );
+}
+
+#[test]
 fn small_send_batch_does_not_split_competing_claims() {
     let at = library();
     let h = at.library.history();

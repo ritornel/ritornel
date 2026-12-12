@@ -23,7 +23,7 @@
 //! The rule is its own, pinned to the service's, and equals play rule 1 today
 //! because a play counts by that rule.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
@@ -193,7 +193,7 @@ fn alternative_starts(
          LEFT JOIN history_delivery d
            ON d.observation_id = x.observation_id AND d.endpoint_id = ?2
          WHERE head.observation_id = ?1
-           AND (x.joined_by = 'chain' OR (x.observation_id = ?1 AND d.id IS NOT NULL
+           AND ((x.joined_by = 'chain' AND d.id IS NULL) OR (d.id IS NOT NULL
                 AND (d.sent_at_s <> ?3 OR d.artist <> ?4 OR d.title <> ?5)))
          ORDER BY x.observation_id <> ?1, d.id IS NULL, d.id, x.observation_id",
     )?;
@@ -224,6 +224,12 @@ fn alternative_starts(
     Ok(starts)
 }
 
+#[derive(Default)]
+struct Withdrawals {
+    new: BTreeMap<i64, (i64, Start)>,
+    moved: Vec<(i64, i64)>,
+}
+
 /// One candidate per play, even if several of its listens were queued.
 /// The current primary has first choice of its own import. It can also
 /// claim a saved resumption's import or one at a trusted continuation
@@ -235,7 +241,7 @@ fn withdrawals(
     endpoint: i64,
     new: &[UnplannedListen],
     queue: &[Checked],
-) -> Result<BTreeMap<i64, (i64, Start)>, Error> {
+) -> Result<Withdrawals, Error> {
     // A play represented only by resumptions may claim through one of
     // those due rows. A primary being planned or checked takes their place.
     let mut plays = BTreeMap::new();
@@ -262,12 +268,24 @@ fn withdrawals(
         plays.insert(primary, (start, primary));
     }
 
-    let mut imports =
-        connection.prepare_cached(&format!("{FREE_IMPORTS} ORDER BY o.played_at_ms, o.id"))?;
+    // Start from this batch and follow only claims it can reach. A prior
+    // withdrawal has first choice of its own import. It can move to a
+    // different one only if that lets another play match as well.
+    let mut pending: VecDeque<_> = plays
+        .into_values()
+        .map(|(start, claimant)| (start, claimant, None::<(i64, i64)>))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut imports = connection.prepare_cached(&format!(
+        "{IMPORTS} AND (d.id IS NULL OR d.state = 'withdrawn') ORDER BY o.played_at_ms, o.id"
+    ))?;
     let mut excluded = None;
     let mut candidates = Vec::new();
-    for (primary, (current, claimant)) in plays {
+    while let Some((current, claimant, prior)) = pending.pop_front() {
         let mut choices = Vec::new();
+        if let Some((_, id)) = prior {
+            choices.push((id, current.clone()));
+        }
         let mut offer = |start: &Start| -> Result<bool, Error> {
             let at = start.second.saturating_mul(1000);
             let mut rows =
@@ -275,6 +293,9 @@ fn withdrawals(
             let before = choices.len();
             while let Some(row) = rows.next()? {
                 let id = row.get("id")?;
+                if prior.is_some_and(|(_, own)| own == id) {
+                    continue;
+                }
                 let exclusions = match &excluded {
                     Some(set) => set,
                     None => excluded.insert(excluded_imports(connection)?),
@@ -284,6 +305,18 @@ fn withdrawals(
                 }
                 let theirs: ScrobbleRecord = record_of(row, 2)?;
                 if same_track(&start.artist, &start.title, &theirs.artist, &theirs.title) {
+                    if let Some(owner) = row.get::<_, Option<i64>>("owner")?
+                        && seen.insert(owner)
+                    {
+                        let observation = row.get("observation_id")?;
+                        let previous = Start {
+                            observation,
+                            second: row.get("sent_at_s")?,
+                            artist: row.get("artist")?,
+                            title: row.get("title")?,
+                        };
+                        pending.push_back((previous, observation, Some((owner, id))));
+                    }
                     choices.push((id, start.clone()));
                 }
             }
@@ -295,18 +328,27 @@ fn withdrawals(
             offer(&other)?;
         }
         if !choices.is_empty() {
-            candidates.push((!direct, primary, choices));
+            candidates.push((!direct, (current.observation, prior), choices));
         }
     }
-    candidates.sort_by_key(|(fallback, ..)| *fallback);
+    candidates.sort_by_key(|(fallback, (_, prior), _)| (prior.is_none(), *fallback));
     let (plays, edges): (Vec<_>, Vec<_>) = candidates
         .into_iter()
         .map(|(_, primary, choices)| (primary, choices))
         .unzip();
-    Ok(maximum_matching(&edges)
-        .into_iter()
-        .filter_map(|(index, claim)| Some((*plays.get(index)?, claim)))
-        .collect())
+    let mut claims = Withdrawals::default();
+    for (index, (import, start)) in maximum_matching(&edges) {
+        match plays.get(index) {
+            Some((_, Some((delivery, old)))) if *old != import => {
+                claims.moved.push((*delivery, import));
+            }
+            Some((primary, None)) => {
+                claims.new.insert(*primary, (import, start));
+            }
+            _ => {}
+        }
+    }
+    Ok(claims)
 }
 
 /// An import can be displayed on an excluded listen without itself being
@@ -317,11 +359,12 @@ fn excluded_imports(connection: &Connection) -> Result<BTreeSet<ObservationKey>,
     ))
 }
 
-const FREE_IMPORTS: &str = "SELECT o.id, o.played_at_ms, o.record
+const IMPORTS: &str = "SELECT o.id, o.played_at_ms, o.record, d.id AS owner,
+           d.observation_id, d.sent_at_s, d.artist, d.title
     FROM history_observation o
+    LEFT JOIN history_delivery d ON d.scrobble_observation_id = o.id
     WHERE o.kind = 'scrobble_import' AND o.endpoint_id = ?1
       AND o.played_at_ms BETWEEN ?2 AND ?3
-      AND NOT EXISTS (SELECT 1 FROM history_delivery d WHERE d.scrobble_observation_id = o.id)
       AND NOT EXISTS (
         SELECT 1 FROM play_event_observation x
         JOIN play_event pe ON pe.id = x.play_event_id
@@ -413,7 +456,7 @@ pub(crate) fn claim_echoes(
                 choices.insert(0, (id, ()));
                 continue;
             }
-            // Answers, retries and earlier matches update rev. None of
+            // Answers and retry decisions update rev. None of
             // them changes when this delivery first left the server.
             let eligible = claimed
                 || match change {
@@ -443,24 +486,30 @@ pub(crate) fn claim_echoes(
         if let Some(send) = sends.get(candidate)
             && send.claim != Some(id)
         {
-            // Free moved claims before assigning any of them. The whole
-            // exchange rolls back together if any pair is refused.
-            if send.claim.is_some() {
-                connection
-                    .prepare_cached(
-                        "UPDATE history_delivery SET scrobble_observation_id = NULL WHERE id = ?1",
-                    )?
-                    .execute([send.id])?;
-            }
             changes.push((send.id, id));
         }
+    }
+    assign_imports(connection, changes)
+}
+
+/// Free moved claims before assigning their replacements in the same
+/// transaction. Matching evidence is not a new delivery decision. In
+/// particular, the revision of an acceptance still predates later refusals.
+fn assign_imports(connection: &Connection, changes: Vec<(i64, i64)>) -> Result<(), Error> {
+    for (delivery, _) in &changes {
+        connection
+            .prepare_cached(
+                "UPDATE history_delivery SET scrobble_observation_id = NULL
+                 WHERE id = ?1 AND scrobble_observation_id IS NOT NULL",
+            )?
+            .execute([delivery])?;
     }
     for (delivery, id) in changes {
         connection
             .prepare_cached(
-                "UPDATE history_delivery SET scrobble_observation_id = ?2, rev = ?3 WHERE id = ?1",
+                "UPDATE history_delivery SET scrobble_observation_id = ?2 WHERE id = ?1",
             )?
-            .execute((delivery, id, write.rev()))?;
+            .execute((delivery, id))?;
     }
     Ok(())
 }
@@ -1364,11 +1413,11 @@ impl crate::History<'_> {
                 let from_ms = from_ms.max(write.now_ms() - SEND_WITHIN_MS);
                 let found = eligible(connection, &whole, endpoint, listener, from_ms)?;
                 let mut claims = if is_held {
-                    BTreeMap::new()
+                    Withdrawals::default()
                 } else {
                     // A new play without a match cannot compete with the backlog.
                     let claims = withdrawals(connection, &whole, endpoint, &found, &[])?;
-                    if claims.is_empty() {
+                    if claims.new.is_empty() {
                         claims
                     } else {
                         let queue = checked_due(
@@ -1382,10 +1431,11 @@ impl crate::History<'_> {
                         withdrawals(connection, &whole, endpoint, &found, &queue)?
                     }
                 };
+                assign_imports(connection, claims.moved)?;
                 let mut pending = 0;
                 for play in &found {
                     let (state, detail, import, start) =
-                        if let Some((id, start)) = claims.remove(&play.observation) {
+                        if let Some((id, start)) = claims.new.remove(&play.observation) {
                             ("withdrawn", Some(ALREADY_SCROBBLED), Some(id), start)
                         } else {
                             pending += 1;
@@ -1488,7 +1538,7 @@ impl crate::History<'_> {
                 let (mut queue, mut claims) = batch(limit)?;
                 let mut seconds = BTreeSet::new();
                 if queue.len() == limit
-                    && (!claims.is_empty()
+                    && (!claims.new.is_empty()
                         || queue.iter().any(|row| match &row.check {
                             PendingCheck::Send(s) if !row.again => !seconds.insert(s.timestamp_s),
                             _ => true,
@@ -1496,6 +1546,7 @@ impl crate::History<'_> {
                 {
                     (queue, claims) = batch(usize::MAX)?;
                 }
+                assign_imports(connection, claims.moved)?;
                 seconds.clear();
                 let mut taken = Vec::new();
                 for Checked {
@@ -1509,7 +1560,7 @@ impl crate::History<'_> {
                         PendingCheck::Resumption(start) => start.observation,
                         _ => observation,
                     };
-                    let claim = claims.get(&primary);
+                    let claim = claims.new.get(&primary);
                     if let Some((import, start)) = claim
                         && start.observation == observation
                     {
@@ -2032,7 +2083,7 @@ fn unmatched_imports_in(
     let min_ms = min_s.saturating_mul(1000);
     let max_ms = max_s.saturating_mul(1000);
     let mut statement = connection.prepare_cached(&format!(
-        "{FREE_IMPORTS} AND o.played_at_ms % 1000 = 0 ORDER BY o.id"
+        "{IMPORTS} AND d.id IS NULL AND o.played_at_ms % 1000 = 0 ORDER BY o.id"
     ))?;
     let rows = statement.query_map((endpoint, min_ms, max_ms), |row| {
         let at_ms: i64 = row.get(1)?;
