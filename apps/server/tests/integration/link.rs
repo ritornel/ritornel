@@ -4467,7 +4467,9 @@ async fn recover_lost_load(destination_kept_queue: bool) {
             let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
             while db
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM server_setting WHERE key GLOB 'move.*')",
+                    "SELECT EXISTS(
+                        SELECT 1 FROM command_receipt WHERE pending_move_json IS NOT NULL
+                    )",
                     [],
                     |r| r.get::<_, bool>(0),
                 )
@@ -5694,7 +5696,7 @@ async fn a_timed_out_handoff_load_settles_via_immediate_probe_without_false_fail
         let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
         let leaked: i64 = db
             .query_row(
-                "SELECT count(*) FROM server_setting WHERE key GLOB 'move.*'",
+                "SELECT count(*) FROM command_receipt WHERE pending_move_json IS NOT NULL",
                 [],
                 |r| r.get(0),
             )
@@ -5807,8 +5809,9 @@ async fn a_stale_handoff_journal_is_cleared_instead_of_wedging_future_moves() {
         let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
         let remaining: i64 = db
             .query_row(
-                "SELECT count(*) FROM server_setting WHERE key = ?1",
-                [format!("move.{stale_key}")],
+                "SELECT count(*) FROM command_receipt
+                 WHERE command_uuid = ?1 AND pending_move_json IS NOT NULL",
+                [stale_key.as_bytes()],
                 |r| r.get(0),
             )
             .unwrap();
@@ -5907,19 +5910,17 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
             let db = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db")).unwrap();
             let raw: String = db
                 .query_row(
-                    "SELECT value_json FROM server_setting WHERE key = ?1",
-                    [format!("move.{move_key}")],
+                    "SELECT pending_move_json FROM command_receipt
+                     WHERE command_uuid = ?1 AND pending_move_json IS NOT NULL",
+                    [move_key.as_bytes()],
                     |r| r.get(0),
                 )
                 .unwrap();
             let mut parsed: ritornel_playback::PendingMove = serde_json::from_str(&raw).unwrap();
             parsed.created_at_ms = 1_000;
             db.execute(
-                "UPDATE server_setting SET value_json = ?2 WHERE key = ?1",
-                (
-                    format!("move.{move_key}"),
-                    serde_json::to_string(&parsed).unwrap(),
-                ),
+                "UPDATE command_receipt SET pending_move_json = ?2 WHERE command_uuid = ?1",
+                (move_key.as_bytes(), serde_json::to_string(&parsed).unwrap()),
             )
             .unwrap();
         }
@@ -5947,8 +5948,9 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
             rusqlite::Connection::open(scratch.data_dir("hub").join("server.db"))
                 .unwrap()
                 .query_row(
-                    "SELECT count(*) FROM server_setting WHERE key = ?1",
-                    [format!("move.{move_key}")],
+                    "SELECT count(*) FROM command_receipt
+                     WHERE command_uuid = ?1 AND pending_move_json IS NOT NULL",
+                    [move_key.as_bytes()],
                     |r| r.get(0),
                 )
                 .unwrap();
@@ -5976,8 +5978,9 @@ async fn a_confirmed_done_handoff_journal_never_ages_out_and_releases_source_on_
             let left: i64 = rusqlite::Connection::open(scratch.data_dir("hub").join("server.db"))
                 .unwrap()
                 .query_row(
-                    "SELECT count(*) FROM server_setting WHERE key = ?1",
-                    [format!("move.{move_key}")],
+                    "SELECT count(*) FROM command_receipt
+                     WHERE command_uuid = ?1 AND pending_move_json IS NOT NULL",
+                    [move_key.as_bytes()],
                     |r| r.get(0),
                 )
                 .unwrap();

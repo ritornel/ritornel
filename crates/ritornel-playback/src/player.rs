@@ -48,7 +48,7 @@ use ritornel_domain::history::{ContextKind, CopyKind, EndReason, StartReason};
 use crate::arriving::Arriving;
 use crate::catalog::{Catalog, Copy, TrackDisplay};
 use crate::listen::{Recorder, Span};
-use crate::move_store::{forget_player_takes, save_handoff_pause};
+use crate::move_store::forget_player_takes;
 use crate::queue::{Queue, Random, Repeat};
 use crate::renderer::{
     End, Event, FileFacts, Format, OpenCancel, OutputRuntime, Played, Progress, RenderError,
@@ -3356,12 +3356,10 @@ impl Player {
     pub fn shutdown(&mut self, server: &ServerStore) -> Result<Vec<PlayerEvent>, Error> {
         self.sync(server);
         self.renderer.pause();
-        if let Some((id, (_, mono))) = self
+        self.recorder.handoff_pause = self
             .taken_at
             .filter(|(id, _)| Some(*id) == self.open_listen())
-        {
-            save_handoff_pause(server, id, mono)?;
-        }
+            .map(|(id, (_, mono))| (id, mono));
         self.leave(server, EndReason::Shutdown);
         if self.current.is_some() {
             let pos = self.position();

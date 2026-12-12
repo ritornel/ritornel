@@ -29,26 +29,14 @@ impl Protection {
         source.attach(&db, "source")?;
         let has_holds = match kind {
             Database::Library => holds(&db, backup)?,
-            Database::Server => {
-                db.execute_batch(
-                    "CREATE TEMP TABLE protected_server_setting (
-                    id INTEGER PRIMARY KEY, key TEXT UNIQUE, value_json TEXT);
-                    INSERT INTO protected_server_setting
-                    SELECT id,key,value_json FROM server_setting;
-                    INSERT INTO protected_server_setting(key,value_json)
-                    SELECT service || '.scrobbling_place','null' FROM service_session
-                    WHERE scrobble_from_ms IS NOT NULL
-                    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json;",
-                )?;
-                false
-            }
+            Database::Server => false,
         };
         db.execute_batch("PRAGMA query_only=ON")?;
         Ok(Self { db, has_holds })
     }
 
     pub(super) fn select(&self, table: &str, layout: &Layout) -> String {
-        if table == "server_setting" || (table == "library_setting" && self.has_holds) {
+        if table == "library_setting" && self.has_holds {
             return layout.select(&format!("protected_{table}"));
         }
         let columns = layout
@@ -60,8 +48,15 @@ impl Protection {
     }
 
     fn column(&self, table: &str, column: &str) -> String {
-        if table == "service_session" && column == "scrobble_from_ms" {
-            return "NULL".into();
+        if table == "service_session" {
+            match column {
+                "scrobble_from_ms" => return "NULL".into(),
+                "scrobbling_place_json" => {
+                    return "iif(scrobble_from_ms IS NOT NULL, 'null', scrobbling_place_json)"
+                        .into();
+                }
+                _ => {}
+            }
         }
         column.into()
     }

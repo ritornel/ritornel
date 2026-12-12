@@ -70,7 +70,7 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     DeviceLogging => "`device.probe_json` and `sync_run.probe_json` in library.db",
     DeviceLossyTarget => "`device.format_json` in library.db",
     Format => "`sync_action.detail_json` in library.db, as a row's formats",
-    HandoffResult => "`server_setting` `handoff.take.*` in server.db, and a move's receipt",
+    HandoffResult => "`command_receipt.result_json` in server.db, for handoff steps",
     HistoryRebuilt => "`library_revision.result_json` in library.db",
     ImagesImported => "a stored command result",
     ImportReport => "`report.json` and `applied.json` of an import run in the data directory",
@@ -83,7 +83,7 @@ const STORED_AT_REST: &[(&str, &str, Define)] = kept![
     Permission => "`session.permissions_json` in server.db",
     PlaybackChanged => "`command_receipt.result_json` in server.db",
     PlaybackMoveParams =>
-        "`server_setting` `move.<command>` in server.db, as a pending move's movement",
+        "`command_receipt.pending_move_json` in server.db, as a pending move's movement",
     Predicate => "`sync_rule.query_json` in library.db, as a saved query's filter",
     PreparingJson => "`preparing.json` in the data directory",
     Query => "`sync_rule.query_json` in library.db, as a saved query's query",

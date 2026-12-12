@@ -293,11 +293,25 @@ fn server_digest(db: &rusqlite::Connection, history: HistoryStart) -> Result<Str
         let sql = match table.as_str() {
             // Open listens update on checkpoints; retries update attempts/last_error;
             // include the newest row too because SQLite can reuse a deleted rowid.
-            "observation_outbox" => "SELECT * FROM observation_outbox
-                WHERE ended_at_ms IS NULL OR attempts != 0
-                   OR id = (SELECT max(id) FROM observation_outbox)
-                ORDER BY id"
-                .to_owned(),
+            // Unlinking can also tag closed rows with target_library_uuid without
+            // changing attempts.
+            "observation_outbox" => {
+                if has_column(db, "observation_outbox", "target_library_uuid")? {
+                    hash_rows(
+                        db,
+                        "SELECT id, next_attempt_at_ms, target_library_uuid, quarantined_at_ms
+                         FROM observation_outbox
+                         WHERE target_library_uuid IS NOT NULL OR quarantined_at_ms IS NOT NULL
+                         ORDER BY id",
+                        &mut digest,
+                    )?;
+                }
+                "SELECT * FROM observation_outbox
+                 WHERE ended_at_ms IS NULL OR attempts != 0
+                    OR id = (SELECT max(id) FROM observation_outbox)
+                 ORDER BY id"
+                    .to_owned()
+            }
             // Queue edits advance their player's playback_session.queue_revision;
             // marking an unplayable entry can also change its reason independently.
             "queue_entry" => {
@@ -327,6 +341,16 @@ fn server_digest(db: &rusqlite::Connection, history: HistoryStart) -> Result<Str
                      WHERE method = 'devices.eject' ORDER BY id",
                     &mut digest,
                 )?;
+                if has_column(db, "command_receipt", "retained")? {
+                    hash_rows(
+                        db,
+                        "SELECT id, retained, result_json, pending_move_json
+                         FROM command_receipt
+                         WHERE retained = 1 OR pending_move_json IS NOT NULL
+                         ORDER BY id",
+                        &mut digest,
+                    )?;
+                }
                 format!(
                     "SELECT id FROM command_receipt WHERE id >= {} AND {OPEN_MOVE} ORDER BY id",
                     history.receipt
@@ -863,6 +887,58 @@ mod tests {
         assert_eq!(check(&restored), PlaceCheck::Same);
         restored.set_scrobbling("lastfm", Some(&place)).unwrap();
         assert_eq!(check(&restored), PlaceCheck::Same);
+    }
+
+    #[test]
+    fn unbind_scrobbling_handles_pre_v2_server_db_before_migration() {
+        use crate::{PlaceCheck, ScrobblingPlace};
+        let scratch = Scratch::new("unbound_v1");
+        let place = ScrobblingPlace::new("this machine", "/invented/data".to_owned());
+        let path = scratch.0.join("server.db");
+        {
+            let mut db = rusqlite::Connection::open(&path).unwrap();
+            ritornel_store::migrate::run(
+                &mut db,
+                &ritornel_store::migrate::SERVER[..1],
+                &FixedClock::at(1_763_000_000_000),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO service_session
+                   (service, service_account_uuid, account_name, secret_session_key,
+                    subscriber, signed_in_at_ms, scrobble_from_ms, sign_in_again)
+                 VALUES ('lastfm', ?1, 'someone', 'KEY', 0, 1000, 5000, 0)",
+                [[7_u8; 16]],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO server_setting (key, value_json)
+                 VALUES ('lastfm.scrobbling_place', ?1)",
+                [serde_json::to_string(&place).unwrap()],
+            )
+            .unwrap();
+        }
+        let copy = scratch.0.join("copy.db");
+        copy_database(&path, &copy).unwrap();
+        assert!(unbind_scrobbling(&copy).unwrap());
+
+        // Opening the unbound pre-v2 copy migrates it to v2 and preserves
+        // the backup-restored marker so check_scrobbling_place reports Restored.
+        let restored = open(&copy);
+        let session = restored.service_session("lastfm").unwrap().unwrap();
+        assert_eq!(session.scrobble_from_ms, None);
+        assert_eq!(
+            restored
+                .check_scrobbling_place("lastfm", Some(&place))
+                .unwrap(),
+            PlaceCheck::Restored
+        );
+        assert_eq!(
+            restored
+                .check_scrobbling_place("lastfm", Some(&place))
+                .unwrap(),
+            PlaceCheck::Same
+        );
     }
 
     #[test]

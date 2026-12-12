@@ -2,14 +2,15 @@
 
 use ritornel_contract::{HandoffId, HandoffResult, Id, PlaybackMoveParams, Receipt};
 use ritornel_store::Command;
-use ritornel_store::jobs::{receipt, record_receipt};
+use ritornel_store::jobs::{ReceiptScope, receipt, record_receipt, record_receipt_scoped};
+use ritornel_store::sql_row;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, ServerStore};
 
 /// A load that may have reached the destination and whose source still
-/// needs release, as its journal row in `server_setting` keeps it.
+/// needs release, as its journal on `command_receipt.pending_move_json` keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingMove {
@@ -43,13 +44,19 @@ pub fn begin_move(server: &ServerStore, command: Command) -> Result<Receipt, Err
 /// by asking for its receipt, without replaying audio on either player.
 pub fn expect_load(server: &ServerStore, pending: PendingMove) -> Result<(), Error> {
     server.transact(move |tx, _, _| {
-        tx.execute(
-            "INSERT INTO server_setting(key,value_json) VALUES (?1,?2)",
+        let updated = tx.execute(
+            "UPDATE command_receipt SET pending_move_json = ?2, retained = 1
+             WHERE command_uuid = ?1 AND method = 'playback.move' AND pending_move_json IS NULL",
             (
-                format!("move.{}", Id::from(pending.movement.command_id)),
+                pending.movement.command_id.as_bytes(),
                 serde_json::to_string(&pending)?,
             ),
         )?;
+        if updated == 0 {
+            return Err(Error::Invalid(
+                "move receipt missing or load journal already recorded",
+            ));
+        }
         Ok(())
     })
 }
@@ -80,26 +87,38 @@ pub fn move_receipt(
                 "SELECT result_json FROM command_receipt
                  WHERE command_uuid = ?1 AND method = 'playback.move'",
                 [movement.command_id.as_bytes()],
-                |r| r.get(0),
+                sql_row::scalar,
             )
             .optional()?)
     })?;
     Ok(saved.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
-pub fn pending_moves(server: &ServerStore) -> Result<Vec<PendingMove>, Error> {
+pub fn pending_moves(server: &ServerStore) -> Result<Vec<(PendingMove, Receipt)>, Error> {
     server.read(|db| {
         let mut q = db.prepare(
-            "SELECT key, value_json FROM server_setting WHERE key GLOB 'move.*' ORDER BY key",
+            "SELECT command_uuid, pending_move_json, result_json FROM command_receipt
+             WHERE pending_move_json IS NOT NULL
+             ORDER BY command_uuid",
         )?;
         let mut moves = Vec::new();
-        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (key, value) = row?;
+        for row in q.query_map([], |r| {
+            Ok((
+                r.get::<_, [u8; 16]>("command_uuid")?,
+                r.get::<_, String>("pending_move_json")?,
+                r.get::<_, String>("result_json")?,
+            ))
+        })? {
+            let (command_uuid, value, result_json) = row?;
+            let command = Id::from_bytes(command_uuid);
             // One row that does not read never holds up the moves that do.
-            match serde_json::from_str(&value) {
-                Ok(pending) => moves.push(pending),
-                Err(error) => {
-                    tracing::warn!(%key, %error, "skipping a move journal that does not read");
+            match (
+                serde_json::from_str::<PendingMove>(&value),
+                serde_json::from_str::<Receipt>(&result_json),
+            ) {
+                (Ok(pending), Ok(receipt)) => moves.push((pending, receipt)),
+                (Err(error), _) | (_, Err(error)) => {
+                    tracing::warn!(%command, %error, "skipping a move journal that does not read");
                 }
             }
         }
@@ -108,13 +127,14 @@ pub fn pending_moves(server: &ServerStore) -> Result<Vec<PendingMove>, Error> {
 }
 
 pub fn forget_move(server: &ServerStore, pending: PendingMove) -> Result<(), Error> {
-    let key = format!("move.{}", Id::from(pending.movement.command_id));
     server.transact(move |tx, _, _| {
         let Some(raw) = tx
             .query_row(
-                "SELECT value_json FROM server_setting WHERE key = ?1",
-                [&key],
-                |row| row.get::<_, String>(0),
+                "SELECT pending_move_json FROM command_receipt
+                 WHERE command_uuid = ?1 AND method = 'playback.move'
+                   AND pending_move_json IS NOT NULL",
+                [pending.movement.command_id.as_bytes()],
+                sql_row::scalar::<String>,
             )
             .optional()?
         else {
@@ -122,20 +142,12 @@ pub fn forget_move(server: &ServerStore, pending: PendingMove) -> Result<(), Err
         };
         let stored: PendingMove = serde_json::from_str(&raw)?;
         if stored.handoff_id == pending.handoff_id {
-            tx.execute("DELETE FROM server_setting WHERE key = ?1", [&key])?;
+            tx.execute(
+                "UPDATE command_receipt SET pending_move_json = NULL, retained = 0
+                 WHERE command_uuid = ?1 AND method = 'playback.move'",
+                [pending.movement.command_id.as_bytes()],
+            )?;
         }
-        Ok(())
-    })
-}
-
-// A delayed release and a shutdown can race. Keep both instants so the
-// local restart and the moved listen can each use the relevant one.
-pub(crate) fn save_handoff_pause(server: &ServerStore, id: Id, mono: i64) -> Result<(), Error> {
-    server.transact(move |tx, _, _| {
-        tx.execute(
-            "INSERT OR REPLACE INTO server_setting(key,value_json) VALUES(?1,?2)",
-            (format!("handoff.shutdown.{id}"), mono.to_string()),
-        )?;
         Ok(())
     })
 }
@@ -145,19 +157,22 @@ pub(crate) fn handoff_pause(server: &ServerStore, id: Id) -> Result<Option<i64>,
     server.read(|db| {
         Ok(db
             .query_row(
-                "SELECT CAST(value_json AS INTEGER) FROM server_setting WHERE key=?1",
-                [format!("handoff.shutdown.{id}")],
-                |row| row.get(0),
+                "SELECT handoff_mono_ms FROM observation_outbox WHERE observation_uuid = ?1",
+                [id.as_bytes()],
+                sql_row::scalar::<Option<i64>>,
             )
-            .optional()?)
+            .optional()?
+            .flatten())
     })
 }
 
 pub(crate) fn forget_take(server: &ServerStore, player: Id, take: Command) -> Result<(), Error> {
     server.transact(move |tx, _, _| {
         tx.execute(
-            "DELETE FROM server_setting WHERE key=?1",
-            [take_key(player, take.id)],
+            "UPDATE command_receipt SET retained = 0, result_json = 'null'
+             WHERE command_uuid = ?1 AND method = 'link.handoff.take'
+               AND player_uuid = ?2 AND retained = 1",
+            (take.id.as_bytes(), player.as_bytes()),
         )?;
         Ok(())
     })
@@ -176,13 +191,14 @@ pub(crate) fn taken(
     player: Id,
     command: Command,
 ) -> Result<Option<HandoffResult>, Error> {
-    let key = take_key(player, command.id);
     let saved: Option<String> = server.read(|db| {
         Ok(db
             .query_row(
-                "SELECT value_json FROM server_setting WHERE key=?1",
-                [&key],
-                |row| row.get(0),
+                "SELECT result_json FROM command_receipt
+                 WHERE command_uuid = ?1 AND method = 'link.handoff.take'
+                   AND player_uuid = ?2 AND retained = 1",
+                (command.id.as_bytes(), player.as_bytes()),
+                sql_row::scalar,
             )
             .optional()?)
     })?;
@@ -191,27 +207,21 @@ pub(crate) fn taken(
     Ok(saved.and_then(|json| match serde_json::from_str(&json) {
         Ok(result) => Some(result),
         Err(error) => {
-            tracing::warn!(%key, %error, "ignoring a take receipt that does not read");
+            tracing::warn!(
+                command = %command.id,
+                %error,
+                "ignoring a take receipt that does not read"
+            );
             None
         }
     }))
 }
 
-/// Where the snapshot of the queue `take` took from `player` is kept.
-fn take_key(player: Id, take: Id) -> String {
-    format!("handoff.take.{player}.{take}")
-}
-
-/// Where the last move loaded into `player` is named, which keeps its
-/// receipt from expiring.
-fn load_key(player: Id) -> String {
-    format!("handoff.load.{player}")
-}
-
 fn forget_takes(tx: &rusqlite::Transaction<'_>, player: Id) -> Result<(), Error> {
     tx.execute(
-        "DELETE FROM server_setting WHERE key GLOB 'handoff.take.' || ?1 || '.*'",
-        [player.to_string()],
+        "UPDATE command_receipt SET retained = 0, result_json = 'null'
+         WHERE method = 'link.handoff.take' AND player_uuid = ?1 AND retained = 1",
+        [player.as_bytes()],
     )?;
     Ok(())
 }
@@ -227,32 +237,27 @@ pub(super) fn record_player_receipt(
     // Resuming and pausing again can leave the same queue and position.
     // A deferred release must still leave that playback alone.
     let takes = method == "link.handoff.take";
+    let loads = method == "link.handoff.load";
     if takes
+        || loads
         || (method.starts_with("playback.") && !matches!(method, "playback.pause" | "playback.set"))
         || method.starts_with("queue.")
-        || method == "link.handoff.load"
     {
         forget_takes(tx, player)?;
     }
-    if method == "link.handoff.load" {
+    if loads {
         tx.execute(
-            "INSERT OR REPLACE INTO server_setting(key,value_json) VALUES(?1,?2)",
-            (load_key(player), serde_json::to_string(&command.id)?),
+            "UPDATE command_receipt SET retained = 0
+             WHERE method = 'link.handoff.load' AND player_uuid = ?1 AND retained = 1",
+            [player.as_bytes()],
         )?;
     }
-    if takes {
-        tx.execute(
-            "INSERT INTO server_setting(key,value_json) VALUES(?1,?2)",
-            (take_key(player, command.id), result),
-        )?;
-    }
-    record_receipt(
-        tx,
-        command,
-        method,
-        if takes { "null" } else { result },
-        now,
-    )
+    let scope = if takes || loads {
+        ReceiptScope::Retained(player)
+    } else {
+        ReceiptScope::Standard
+    };
+    record_receipt_scoped(tx, command, method, result, now, scope)
 }
 
 #[cfg(test)]
@@ -369,33 +374,31 @@ mod tests {
             handoff_id: id(10).into(),
             created_at_ms: T0,
         };
-        let key = format!("move.{}", id(1));
+        begin_move(&store, command(1, "move")).unwrap();
         store
-            .transact({
-                let key = key.clone();
-                move |tx, _, _| {
-                    tx.execute(
-                        "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
-                        (&key, "{not-valid-json"),
-                    )?;
-                    Ok(())
-                }
+            .transact(|tx, _, _| {
+                tx.execute(
+                    "UPDATE command_receipt SET pending_move_json = ?2, retained = 1
+                     WHERE command_uuid = ?1",
+                    (id(1).as_bytes(), r#"{"movement":7}"#),
+                )?;
+                Ok(())
             })
             .unwrap();
         assert!(forget_move(&store, pending).is_err());
         let kept: Option<String> = store
             .read(|db| {
-                use rusqlite::OptionalExtension;
                 Ok(db
                     .query_row(
-                        "SELECT value_json FROM server_setting WHERE key = ?1",
-                        [&key],
-                        |row| row.get(0),
+                        "SELECT pending_move_json FROM command_receipt WHERE command_uuid = ?1",
+                        [id(1).as_bytes()],
+                        sql_row::scalar,
                     )
-                    .optional()?)
+                    .optional()?
+                    .flatten())
             })
             .unwrap();
-        assert_eq!(kept.as_deref(), Some("{not-valid-json"));
+        assert_eq!(kept.as_deref(), Some(r#"{"movement":7}"#));
     }
 
     #[test]
@@ -412,13 +415,14 @@ mod tests {
         });
         let store = store(&Arc::new(FixedClock::at(T0)));
         let pending: PendingMove = serde_json::from_value(fixture.clone()).unwrap();
+        begin_move(&store, command(1, "move")).unwrap();
         expect_load(&store, pending).unwrap();
         let raw: String = store
             .read(|db| {
                 Ok(db.query_row(
-                    "SELECT value_json FROM server_setting WHERE key = ?1",
-                    [format!("move.{}", id(1))],
-                    |row| row.get(0),
+                    "SELECT pending_move_json FROM command_receipt WHERE command_uuid = ?1",
+                    [id(1).as_bytes()],
+                    sql_row::scalar,
                 )?)
             })
             .unwrap();
@@ -426,7 +430,11 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
             fixture
         );
-        let saved = pending_moves(&store).unwrap();
+        let saved: Vec<PendingMove> = pending_moves(&store)
+            .unwrap()
+            .into_iter()
+            .map(|(pending, _)| pending)
+            .collect();
         assert_eq!(
             serde_json::to_value(saved).unwrap(),
             serde_json::json!([fixture])
@@ -447,20 +455,23 @@ mod tests {
             handoff_id: id(10).into(),
             created_at_ms: T0,
         };
+        begin_move(&store, command(1, "move")).unwrap();
         expect_load(&store, pending).unwrap();
+        begin_move(&store, command(2, "move-bad")).unwrap();
         store
             .transact(|tx, _, _| {
                 tx.execute(
-                    "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
-                    (format!("move.{}", id(2)), r#"{"movement":7}"#),
+                    "UPDATE command_receipt SET pending_move_json = ?2, retained = 1
+                     WHERE command_uuid = ?1",
+                    (id(2).as_bytes(), r#"{"movement":7}"#),
                 )?;
                 Ok(())
             })
             .unwrap();
         let moves = pending_moves(&store).unwrap();
         assert_eq!(moves.len(), 1, "the row that does not read is skipped");
-        assert_eq!(Id::from(moves[0].movement.command_id), id(1));
-        assert_eq!(moves[0], pending);
+        assert_eq!(Id::from(moves[0].0.movement.command_id), id(1));
+        assert_eq!(moves[0].0, pending);
     }
 
     #[test]
@@ -468,14 +479,16 @@ mod tests {
         let clock = Arc::new(FixedClock::at(T0));
         let store = store(&clock);
         let take = command(4, "link.handoff.take");
-        let key = take_key(id(20), take.id);
         store
-            .transact(move |tx, _, _| {
-                tx.execute(
-                    "INSERT INTO server_setting(key, value_json) VALUES (?1, ?2)",
-                    (key, "{not-valid-json"),
-                )?;
-                Ok(())
+            .transact(move |tx, now, _| {
+                record_receipt_scoped(
+                    tx,
+                    &take,
+                    "link.handoff.take",
+                    "{not-valid-json",
+                    now,
+                    ReceiptScope::Retained(id(20)),
+                )
             })
             .unwrap();
         assert!(taken(&store, id(20), take).unwrap().is_none());

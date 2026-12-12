@@ -947,7 +947,7 @@ fn a_listen_not_saved_as_the_player_left_its_library_goes_to_no_other() {
         rig.pass(20_000);
         if saved_once {
             // Saved as it began, and not as it closes.
-            rig.break_writes("BEFORE UPDATE ON observation_outbox");
+            rig.break_writes("BEFORE UPDATE OF ended_at_ms ON observation_outbox");
         }
         rig.player.leave_library(&rig.server, Some(theirs)).unwrap();
         assert!(rig.player.save_failing().is_some());
@@ -2198,6 +2198,7 @@ fn whether_the_heard_ranges_are_approximate_is_a_fact_kept_through_staging_and_d
             end_reason: ritornel_domain::history::EndReason::Stopped,
             ended_at_ms: rig.clock.now_ms(),
             ended_mono_ms: Some(2_000_000),
+            handoff_mono_ms: None,
         };
         let saved = Saved {
             started,
@@ -5539,7 +5540,7 @@ fn listen_whose_id_another_player_holds_is_quarantined() {
     let [staged] = rig.staged().try_into().unwrap();
     let listen_id = staged.started.listen_id;
     // Another server's player reported a listen under the same ID first.
-    let mut elsewhere = crate::outbox::record(&staged, None, None).unwrap();
+    let mut elsewhere = crate::outbox::record(&staged, None).unwrap();
     elsewhere.played_on_server_id = id(0xab).into();
     rig.library
         .register_server(elsewhere.played_on_server_id.into(), "Room", None)

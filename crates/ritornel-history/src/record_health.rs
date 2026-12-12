@@ -128,25 +128,28 @@ pub fn failing_jobs(store: &ServerStore, kind: &str, key: &str) -> Result<Option
 pub fn session_refused(store: &ServerStore, service: &str) -> Result<Option<i64>, Error> {
     let service = service.to_owned();
     store.read(move |connection| {
-        let refused: Option<(bool, Option<String>, i64)> = connection
+        let refused: Option<(bool, Option<i64>, i64)> = connection
             .query_row(
-                "SELECT s.sign_in_again, t.value_json, s.signed_in_at_ms
-                 FROM service_session s
-                 LEFT JOIN server_setting t ON t.key = s.service || '.refused_at_ms'
-                 WHERE s.service = ?1",
+                "SELECT sign_in_again, refused_at_ms, signed_in_at_ms
+                 FROM service_session
+                 WHERE service = ?1",
                 [&service],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    Ok((
+                        row.get("sign_in_again")?,
+                        row.get("refused_at_ms")?,
+                        row.get("signed_in_at_ms")?,
+                    ))
+                },
             )
             .optional()?;
         // A refusal recorded before its time was kept, or one older than
         // the session (a time kept for an earlier one), is said from the
         // sign-in: the earliest it can have been.
         Ok(match refused {
-            Some((true, at, signed_in)) => Some(
-                at.and_then(|at| at.parse::<i64>().ok())
-                    .filter(|at| *at >= signed_in)
-                    .unwrap_or(signed_in),
-            ),
+            Some((true, at, signed_in)) => {
+                Some(at.filter(|at| *at >= signed_in).unwrap_or(signed_in))
+            }
             _ => None,
         })
     })

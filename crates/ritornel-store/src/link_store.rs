@@ -92,7 +92,7 @@ sql_row! {
         peer_public_key: [u8; 32],
         role: Option<String>,
         permissions_json: String,
-        has_player: bool = "EXISTS (SELECT 1 FROM server_setting WHERE key = 'player.' || hex(session.peer_server_uuid))",
+        peer_has_player: bool,
     }
 }
 
@@ -298,8 +298,15 @@ impl ServerStore {
             transaction.execute(
                 "INSERT INTO session
                    (public_uuid, actor_kind, label, role, permissions_json, secret_token_hash,
-                    created_at_ms, peer_server_uuid, peer_public_key)
-                 VALUES (?1, 'server', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    created_at_ms, peer_server_uuid, peer_public_key, peer_has_player)
+                 VALUES (
+                   ?1, 'server', ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                   EXISTS (
+                     SELECT 1 FROM session
+                     WHERE peer_server_uuid = ?7 AND revoked_at_ms IS NULL
+                       AND peer_has_player = 1
+                   )
+                 )",
                 (
                     session.as_bytes(),
                     &label,
@@ -349,9 +356,9 @@ impl ServerStore {
             transaction.execute(
                 "INSERT INTO session
                    (public_uuid, actor_kind, label, role, permissions_json, secret_token_hash,
-                    created_at_ms, peer_server_uuid, peer_public_key)
+                    created_at_ms, peer_server_uuid, peer_public_key, peer_has_player)
                  SELECT ?1, actor_kind, label, role, permissions_json, ?2, ?3,
-                        peer_server_uuid, peer_public_key
+                        peer_server_uuid, peer_public_key, peer_has_player
                  FROM session WHERE id = ?4",
                 (session.as_bytes(), token.hash(), now_ms, row),
             )?;
@@ -413,10 +420,6 @@ impl ServerStore {
             if revoked.is_empty() {
                 return Err(Error::NotFound("a link session of that server"));
             }
-            transaction.execute(
-                "DELETE FROM server_setting WHERE key = 'player.' || hex(?1)",
-                [peer.as_bytes()],
-            )?;
             record_receipt(transaction, &command, UNLINK_METHOD, CARRIED_OUT, now_ms)?;
             Ok(Some(revoked))
         })
@@ -447,18 +450,11 @@ impl ServerStore {
     /// belong to this run alone.
     pub fn set_peer_player(&self, peer: Id, present: bool) -> Result<(), Error> {
         self.transact(move |tx, _, _| {
-            if present {
-                tx.execute(
-                    "INSERT OR IGNORE INTO server_setting(key, value_json)
-                            VALUES ('player.' || hex(?1), 'true')",
-                    [peer.as_bytes()],
-                )?;
-            } else {
-                tx.execute(
-                    "DELETE FROM server_setting WHERE key = 'player.' || hex(?1)",
-                    [peer.as_bytes()],
-                )?;
-            }
+            tx.execute(
+                "UPDATE session SET peer_has_player = ?1
+                 WHERE peer_server_uuid = ?2 AND revoked_at_ms IS NULL",
+                (present, peer.as_bytes()),
+            )?;
             Ok(())
         })
     }
@@ -486,7 +482,7 @@ impl ServerStore {
                     public_key: row.peer_public_key,
                     role: row.role.as_deref().map(TokenRole::parse),
                     permissions: permissions_from_json(&row.permissions_json)?,
-                    has_player: row.has_player,
+                    has_player: row.peer_has_player,
                 });
             }
             Ok(sessions)
@@ -560,28 +556,12 @@ impl LibraryStore {
     }
 }
 
-/// What marks a listen staged here as one for the library it was heard from,
-/// by the listen's ID in hex: while this server is not linked to that
-/// library, it waits. One with no mark is for the library there is.
-pub const LISTEN_LIBRARY: &str = "outbox.library.";
-
 /// Marks each listen staged and not marked yet as one for `library`.
 fn mark_listens_of(transaction: &Transaction<'_>, library: Id) -> Result<(), Error> {
     transaction.execute(
-        "INSERT INTO server_setting (key, value_json)
-         SELECT ?1 || hex(observation_uuid), json_quote(?2) FROM observation_outbox WHERE true
-         ON CONFLICT (key) DO NOTHING",
-        (LISTEN_LIBRARY, library.to_string()),
-    )?;
-    Ok(())
-}
-
-/// Marks the listen `listen`, if it is not marked yet, as one for `library`.
-pub fn mark_listen(transaction: &Transaction<'_>, listen: Id, library: Id) -> Result<(), Error> {
-    transaction.execute(
-        "INSERT INTO server_setting (key, value_json) VALUES (?1 || hex(?2), json_quote(?3))
-         ON CONFLICT (key) DO NOTHING",
-        (LISTEN_LIBRARY, listen.as_bytes(), library.to_string()),
+        "UPDATE observation_outbox SET target_library_uuid = ?1
+         WHERE target_library_uuid IS NULL",
+        [library.as_bytes()],
     )?;
     Ok(())
 }
@@ -1098,5 +1078,42 @@ mod tests {
                 .iter()
                 .all(|session| Some(session.session) != store.local_session().unwrap())
         );
+    }
+
+    #[test]
+    fn peer_player_membership_survives_rotation_and_rejoin_while_linked() {
+        let store = store();
+        let peer = Id::from_bytes([0x59; 16]);
+        let first = joined(&store, peer);
+        assert!(!store.link_sessions().unwrap()[0].has_player);
+
+        store.set_peer_player(peer, true).unwrap();
+        assert!(store.link_sessions().unwrap()[0].has_player);
+
+        // Token rotation preserves peer_has_player across confirmation.
+        let (rotated, _) = renewed(&store, first, 1);
+        assert!(store.link_sessions().unwrap().iter().all(|s| s.has_player));
+        assert_eq!(store.confirm_link_session(rotated).unwrap(), [first]);
+        let active_after_rotate = store.link_sessions().unwrap();
+        assert_eq!(active_after_rotate.len(), 1);
+        assert!(active_after_rotate[0].has_player);
+
+        // Re-joining while still linked preserves peer_has_player across confirmation.
+        let rejoined = joined(&store, peer);
+        assert!(store.link_sessions().unwrap().iter().all(|s| s.has_player));
+        assert_eq!(store.confirm_link_session(rejoined).unwrap(), [rotated]);
+        let active_after_rejoin = store.link_sessions().unwrap();
+        assert_eq!(active_after_rejoin.len(), 1);
+        assert!(active_after_rejoin[0].has_player);
+
+        // Clearing player membership updates all active sessions for the peer.
+        let (second_rotated, _) = renewed(&store, rejoined, 2);
+        store.set_peer_player(peer, false).unwrap();
+        assert!(store.link_sessions().unwrap().iter().all(|s| !s.has_player));
+        assert_eq!(
+            store.confirm_link_session(second_rotated).unwrap(),
+            [rejoined]
+        );
+        assert!(!store.link_sessions().unwrap()[0].has_player);
     }
 }

@@ -233,6 +233,8 @@ pub(crate) struct Recorder {
     held: Option<Id>,
     /// A delayed release closes the listen at the pause that handed it off.
     pub(super) handoff_end: Option<(Id, (i64, i64))>,
+    /// A shutdown before release keeps the handoff pause monotonic instant alongside the close.
+    pub(super) handoff_pause: Option<(Id, i64)>,
 }
 
 impl Recorder {
@@ -474,11 +476,17 @@ impl Recorder {
                 .take()
                 .filter(|(id, _)| *id == listen.started.listen_id)
                 .map_or((wall, mono), |(_, time)| time);
+            let handoff_mono_ms = self
+                .handoff_pause
+                .take()
+                .filter(|(id, _)| *id == listen.started.listen_id)
+                .map(|(_, mono)| mono);
             listen.ended = Some(Ended {
                 end_position_ms: listen.position_ms,
                 end_reason: reason,
                 ended_at_ms: wall,
                 ended_mono_ms: Some(mono),
+                handoff_mono_ms,
             });
             self.last = Some((listen.started.listen_id, reason));
             self.closed.push(listen);

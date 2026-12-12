@@ -33,11 +33,18 @@ impl Migration {
 }
 
 /// The migrations of `server.db`.
-pub const SERVER: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_initial",
-    sql: include_str!("../migrations/server/0001_initial.sql"),
-}];
+pub const SERVER: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_initial",
+        sql: include_str!("../migrations/server/0001_initial.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "0002_server_typed_columns",
+        sql: include_str!("../migrations/server/0002_server_typed_columns.sql"),
+    },
+];
 
 /// The migrations of `library.db`. A `v0.1` library is not migrated in
 /// place: its ledger is not this one, and it is refused.
@@ -493,5 +500,520 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn server_v1_to_v2_migrates_entity_owned_keys_and_preserves_scalar_settings() {
+        use crate::Id;
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        let clock = FixedClock::at(1_760_000_000_000);
+        assert_eq!(
+            run(&mut conn, &SERVER[..1], &clock).unwrap(),
+            Migrated {
+                applied: 1,
+                version: 1,
+            }
+        );
+
+        let peer_with_player = Id::from_bytes([0x11; 16]);
+        let peer_without_player = Id::from_bytes([0x12; 16]);
+        let target_lib = Id::from_bytes([0x21; 16]);
+        let due_obs = Id::from_bytes([0x31; 16]);
+        let quarantined_obs = Id::from_bytes([0x32; 16]);
+        let lib_tagged_obs = Id::from_bytes([0x33; 16]);
+        let shutdown_obs = Id::from_bytes([0x34; 16]);
+        let open_cleared_obs = Id::from_bytes([0x35; 16]);
+        let player_a = Id::from_bytes([0x41; 16]);
+        let job_uuid = Id::from_bytes([0x51; 16]);
+        let job_cmd = Id::from_bytes([0x61; 16]);
+        let renew_cmd = Id::from_bytes([0x62; 16]);
+        let move_cmd = Id::from_bytes([0x63; 16]);
+        let take_cmd = Id::from_bytes([0x64; 16]);
+        let old_load_cmd = Id::from_bytes([0x65; 16]);
+        let latest_load_cmd = Id::from_bytes([0x66; 16]);
+        let plain_cmd = Id::from_bytes([0x67; 16]);
+
+        // Seed sessions (local owner, active peer with player, revoked session of same peer,
+        // active peer without player).
+        conn.execute(
+            "INSERT INTO session
+               (public_uuid, actor_kind, label, is_local_owner, role, permissions_json,
+                secret_token_hash, created_at_ms)
+             VALUES (?1, 'person', 'local owner', 1, 'owner', '[]', ?2, 100)",
+            ([0x01u8; 16], [0xa1u8; 32]),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session
+               (public_uuid, actor_kind, label, role, permissions_json, secret_token_hash,
+                peer_server_uuid, peer_public_key, created_at_ms, revoked_at_ms)
+             VALUES (?1, 'server', 'desk', 'satellite', '[]', ?2, ?3, ?4, 100, 150)",
+            (
+                [0x02u8; 16],
+                [0xa2u8; 32],
+                peer_with_player.as_bytes(),
+                [0xb1u8; 32],
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session
+               (public_uuid, actor_kind, label, role, permissions_json, secret_token_hash,
+                peer_server_uuid, peer_public_key, created_at_ms)
+             VALUES (?1, 'server', 'desk', 'satellite', '[]', ?2, ?3, ?4, 200)",
+            (
+                [0x03u8; 16],
+                [0xa3u8; 32],
+                peer_with_player.as_bytes(),
+                [0xb1u8; 32],
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session
+               (public_uuid, actor_kind, label, role, permissions_json, secret_token_hash,
+                peer_server_uuid, peer_public_key, created_at_ms)
+             VALUES (?1, 'server', 'studio', 'satellite', '[]', ?2, ?3, ?4, 200)",
+            (
+                [0x04u8; 16],
+                [0xa4u8; 32],
+                peer_without_player.as_bytes(),
+                [0xb2u8; 32],
+            ),
+        )
+        .unwrap();
+
+        // Seed Last.fm service session (scrobbling on, refused).
+        conn.execute(
+            "INSERT INTO service_session
+               (service, service_account_uuid, account_name, secret_session_key, subscriber,
+                signed_in_at_ms, scrobble_from_ms, sign_in_again)
+             VALUES ('lastfm', ?1, 'someone', 'KEY', 0, 1000, 2000, 1)",
+            [[0x77u8; 16]],
+        )
+        .unwrap();
+
+        // Seed observation_outbox rows.
+        let insert_closed = |conn: &Connection, obs: Id, next_at: i64, queued_at: i64| {
+            conn.execute(
+                "INSERT INTO observation_outbox
+                   (observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                    track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                    source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+                    start_reason, start_position_ms, track_duration_ms, context_kind,
+                    shuffle, checkpoint_position_ms, checkpoint_at_ms,
+                    end_position_ms, end_reason, ended_at_ms, next_attempt_at_ms, queued_at_ms)
+                 VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
+                    zeroblob(16), 'master', zeroblob(16), 1, 1000, 0, zeroblob(16),
+                    'user_pick', 0, 1000, 'manual', 0, 500, 1500,
+                    500, 'finished', 1500, ?2, ?3)",
+                (obs.as_bytes(), next_at, queued_at),
+            )
+            .unwrap();
+        };
+        insert_closed(&conn, due_obs, 3000, 1500);
+        insert_closed(&conn, quarantined_obs, i64::MAX, 2500);
+        insert_closed(&conn, lib_tagged_obs, 4000, 2600);
+        insert_closed(&conn, shutdown_obs, 5000, 2700);
+        conn.execute(
+            "INSERT INTO observation_outbox
+               (observation_uuid, listener_uuid, played_on_server_uuid, player_uuid,
+                track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+                start_reason, start_position_ms, track_duration_ms, context_kind,
+                shuffle, checkpoint_position_ms, checkpoint_at_ms)
+             VALUES (?1, zeroblob(16), zeroblob(16), ?2, zeroblob(16),
+                zeroblob(16), 'master', zeroblob(16), 1, 1000, 0, zeroblob(16),
+                'user_pick', 0, 1000, 'manual', 0, 500, 1500)",
+            (open_cleared_obs.as_bytes(), player_a.as_bytes()),
+        )
+        .unwrap();
+
+        // Seed active job and command receipts.
+        conn.execute(
+            "INSERT INTO job (id, public_uuid, kind, params_json, state, created_at_ms)
+             VALUES (42, ?1, 'scan', '{}', 'running', 1000)",
+            [job_uuid.as_bytes()],
+        )
+        .unwrap();
+        for (cmd, method, result) in [
+            (job_cmd, "scan.start", job_uuid.to_string()),
+            (renew_cmd, "link.renew", "true".to_owned()),
+            (
+                move_cmd,
+                "playback.move",
+                r#"{"status":"accepted"}"#.to_owned(),
+            ),
+            (take_cmd, "link.handoff.take", "null".to_owned()),
+            (old_load_cmd, "link.handoff.load", "null".to_owned()),
+            (latest_load_cmd, "link.handoff.load", "null".to_owned()),
+            (plain_cmd, "queue.clear", "null".to_owned()),
+        ] {
+            conn.execute(
+                "INSERT INTO command_receipt
+                   (command_uuid, request_fingerprint, method, result_json, created_at_ms)
+                 VALUES (?1, zeroblob(32), ?2, ?3, 1000)",
+                (cmd.as_bytes(), method, result),
+            )
+            .unwrap();
+        }
+
+        // Seed legacy entity-owned KV rows AND untouched scalar settings.
+        let place_json = r#"{"machine":"deadbeef","data_dir":"/invented/data"}"#;
+        let move_json = r#"{"handoffId":"handoff_01","createdAtMs":1000}"#;
+        let take_json = r#"{"type":"taken","snapshot":{"entries":[]}}"#;
+        let scalar_settings = [
+            ("library.watch", "true"),
+            ("link.awake", r#"{"mode":"active","minutes":30}"#),
+            (
+                "backup.last",
+                r#"{"path":"/srv/backups/b1","at_ms":100,"reason":"on_demand"}"#,
+            ),
+            ("backup.failed", r#"{"at_ms":90,"message":"disk full"}"#),
+            (
+                "health.dismissed",
+                concat!(
+                    r#"{"through_revision":5,"#,
+                    r#""command":"01010101-0101-0101-0101-010101010101","commands":[]}"#
+                ),
+            ),
+            ("sync.plan_revision_floor", "512"),
+            ("sync.moving.device_a", r#"{"phase":"copying"}"#),
+        ];
+        for (k, v) in scalar_settings {
+            conn.execute(
+                "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
+                (k, v),
+            )
+            .unwrap();
+        }
+        let legacy_kv = [
+            (
+                format!(
+                    "outbox.library.{}",
+                    ritornel_contract::hex::encode(lib_tagged_obs.as_bytes()).to_ascii_uppercase()
+                ),
+                format!("\"{target_lib}\""),
+            ),
+            (
+                format!("playback.cleared.{open_cleared_obs}"),
+                "true".to_owned(),
+            ),
+            (
+                format!("handoff.shutdown.{shutdown_obs}"),
+                "98765".to_owned(),
+            ),
+            ("lastfm.scrobbling_place".to_owned(), place_json.to_owned()),
+            ("lastfm.refused_at_ms".to_owned(), "4321".to_owned()),
+            (
+                format!(
+                    "player.{}",
+                    ritornel_contract::hex::encode(peer_with_player.as_bytes())
+                        .to_ascii_uppercase()
+                ),
+                "true".to_owned(),
+            ),
+            (format!("move.{move_cmd}"), move_json.to_owned()),
+            (
+                format!("handoff.take.{player_a}.{take_cmd}"),
+                take_json.to_owned(),
+            ),
+            (
+                format!("handoff.load.{player_a}"),
+                format!("\"{latest_load_cmd}\""),
+            ),
+        ];
+        for (k, v) in &legacy_kv {
+            conn.execute(
+                "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
+                (k, v),
+            )
+            .unwrap();
+        }
+
+        // Run v1 -> v2 migration.
+        clock.set(1_760_000_001_000);
+        assert_eq!(
+            run(&mut conn, SERVER, &clock).unwrap(),
+            Migrated {
+                applied: 1,
+                version: 2,
+            }
+        );
+
+        // Verify PRAGMA foreign_key_check and PRAGMA integrity_check.
+        assert!(
+            conn.query_row(
+                "PRAGMA foreign_key_check",
+                [],
+                ForeignKeyViolationRow::decode
+            )
+            .optional()
+            .unwrap()
+            .is_none()
+        );
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], sql_row::scalar)
+            .unwrap();
+        assert_eq!(integrity, "ok");
+
+        // Verify observation_outbox backfills.
+        sql_row! {
+            struct ObsMigrated {
+                next_attempt_at_ms: Option<i64>,
+                target_library_uuid: Option<[u8; 16]>,
+                quarantined_at_ms: Option<i64>,
+                handoff_mono_ms: Option<i64>,
+                resume_cleared: bool,
+            }
+        }
+        let obs = |id: Id| {
+            ObsMigrated::query_one(
+                &conn,
+                "FROM observation_outbox WHERE observation_uuid = ?1",
+                [id.as_bytes()],
+            )
+            .unwrap()
+        };
+        let r_due = obs(due_obs);
+        assert_eq!(
+            (
+                r_due.next_attempt_at_ms,
+                r_due.target_library_uuid,
+                r_due.quarantined_at_ms,
+                r_due.handoff_mono_ms,
+                r_due.resume_cleared
+            ),
+            (Some(3000), None, None, None, false)
+        );
+        let r_quar = obs(quarantined_obs);
+        assert_eq!(
+            (r_quar.next_attempt_at_ms, r_quar.quarantined_at_ms),
+            (Some(2500), Some(2500))
+        );
+        assert_eq!(
+            obs(lib_tagged_obs).target_library_uuid,
+            Some(*target_lib.as_bytes())
+        );
+        assert_eq!(obs(shutdown_obs).handoff_mono_ms, Some(98765));
+        assert!(obs(open_cleared_obs).resume_cleared);
+
+        // Verify service_session backfills.
+        sql_row! {
+            struct ServiceMigrated {
+                scrobbling_place_json: Option<String>,
+                refused_at_ms: Option<i64>,
+            }
+        }
+        let svc =
+            ServiceMigrated::query_one(&conn, "FROM service_session WHERE service = 'lastfm'", [])
+                .unwrap();
+        assert_eq!(svc.scrobbling_place_json.as_deref(), Some(place_json));
+        assert_eq!(svc.refused_at_ms, Some(4321));
+
+        // Verify session peer_has_player backfills (active with player = 1, revoked/others = 0).
+        let peer_flag = |pub_byte: u8| -> bool {
+            conn.query_row(
+                "SELECT peer_has_player FROM session WHERE public_uuid = ?1",
+                [[pub_byte; 16]],
+                sql_row::scalar,
+            )
+            .unwrap()
+        };
+        assert!(!peer_flag(0x01));
+        assert!(!peer_flag(0x02));
+        assert!(peer_flag(0x03));
+        assert!(!peer_flag(0x04));
+
+        // Verify command_receipt backfills.
+        sql_row! {
+            struct ReceiptMigrated {
+                retained: bool,
+                job_id: Option<i64>,
+                player_uuid: Option<[u8; 16]>,
+                result_json: String,
+                pending_move_json: Option<String>,
+            }
+        }
+        let rcpt = |id: Id| {
+            ReceiptMigrated::query_one(
+                &conn,
+                "FROM command_receipt WHERE command_uuid = ?1",
+                [id.as_bytes()],
+            )
+            .unwrap()
+        };
+        assert_eq!(rcpt(job_cmd).job_id, Some(42));
+        assert!(!rcpt(job_cmd).retained);
+        assert!(rcpt(renew_cmd).retained);
+        let r_move = rcpt(move_cmd);
+        assert!(r_move.retained);
+        assert_eq!(r_move.pending_move_json.as_deref(), Some(move_json));
+        let r_take = rcpt(take_cmd);
+        assert!(r_take.retained);
+        assert_eq!(r_take.player_uuid, Some(*player_a.as_bytes()));
+        assert_eq!(r_take.result_json, take_json);
+        assert!(!rcpt(old_load_cmd).retained);
+        let r_load = rcpt(latest_load_cmd);
+        assert!(r_load.retained);
+        assert_eq!(r_load.player_uuid, Some(*player_a.as_bytes()));
+        assert!(!rcpt(plain_cmd).retained);
+        assert_eq!(rcpt(plain_cmd).job_id, None);
+
+        // Verify server_setting keeps ONLY the preserved settings untouched.
+        sql_row! {
+            struct SettingRow {
+                key: String,
+                value_json: String,
+            }
+        }
+        let remaining: Vec<(String, String)> =
+            SettingRow::query_all(&conn, "FROM server_setting ORDER BY key", [])
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.key, r.value_json))
+                .collect();
+        let mut expected: Vec<(String, String)> = scalar_settings
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        expected.sort();
+        assert_eq!(remaining, expected);
+    }
+
+    #[test]
+    fn server_v1_to_v2_quarantines_bad_library_tag_rejects_noncanonical_load_and_keeps_unbind() {
+        use crate::Id;
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        let clock = FixedClock::at(1_760_000_000_000);
+        run(&mut conn, &SERVER[..1], &clock).unwrap();
+
+        // Simulate a v1 backup copy where unbind_copy ran before v2 migration.
+        conn.execute(
+            "INSERT INTO service_session
+               (service, service_account_uuid, account_name, secret_session_key, subscriber,
+                signed_in_at_ms, scrobble_from_ms, sign_in_again)
+             VALUES ('lastfm', ?1, 'someone', 'KEY', 0, 1000, 2000, 0)",
+            [[0x88u8; 16]],
+        )
+        .unwrap();
+        assert!(crate::service_session::unbind_copy(&conn).unwrap());
+
+        // Seed closed listens with unreadable outbox.library.<HEX> markers (null,
+        // garbage text, and quoted unhyphenated UUID): all must be quarantined rather
+        // than leaving target_library_uuid NULL and unquarantined.
+        for (byte, bad_val) in [
+            (0x71u8, "null"),
+            (0x72u8, r#""oops""#),
+            (0x73u8, r#""01010101010101010101010101010101""#),
+        ] {
+            let obs = Id::from_bytes([byte; 16]);
+            conn.execute(
+                "INSERT INTO observation_outbox (
+                   observation_uuid, player_uuid, listener_uuid, played_on_server_uuid,
+                   track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+                   start_reason, start_position_ms, track_duration_ms, played_ms,
+                   heard_ranges_json, heard_ranges_approximate, max_position_ms, seek_count,
+                   pause_count, checkpoint_position_ms, checkpoint_at_ms, ended_at_ms,
+                   ended_mono_ms, end_position_ms, end_reason, context_kind, shuffle,
+                   queued_at_ms, attempts, next_attempt_at_ms
+                 ) VALUES (
+                   ?1, ?2, ?2, ?2, ?2, ?2, 'master', ?2, 1, 100, 10, ?2, 'user_pick', 0,
+                   1000, 1000, '[]', 0, 1000, 0, 0, 1000, 500, 500, 50, 1000, 'finished',
+                   'album', 0, 500, 0, 500
+                 )",
+                (obs.as_bytes(), [0x01u8; 16]),
+            )
+            .unwrap();
+            let hex_uuid: String = obs.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
+            conn.execute(
+                "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
+                (format!("outbox.library.{hex_uuid}"), bad_val),
+            )
+            .unwrap();
+        }
+
+        // Seed link.handoff.load receipts with non-canonical (misplaced hyphens / uppercase)
+        // and corrupt markers: none may be accepted or leak retained rows with NULL player_uuid.
+        let hyphen_cmd = Id::from_bytes([0xad; 16]);
+        let upper_cmd = Id::from_bytes([0xab; 16]);
+        let other_cmd = Id::from_bytes([0x99; 16]);
+        for cmd in [hyphen_cmd, upper_cmd, other_cmd] {
+            conn.execute(
+                "INSERT INTO command_receipt
+                   (command_uuid, request_fingerprint, method, result_json, created_at_ms)
+                 VALUES (?1, zeroblob(32), 'link.handoff.load', 'null', 1000)",
+                [cmd.as_bytes()],
+            )
+            .unwrap();
+        }
+        for (key, val) in [
+            (
+                "handoff.load.11111111-1111-1111-1111-111111111111",
+                r#""----adadadadadadadadadadadadadadadad""#,
+            ),
+            (
+                "handoff.load.22222222-2222-2222-2222-222222222222",
+                r#""ABABABAB-ABAB-ABAB-ABAB-ABABABABABAB""#,
+            ),
+            (
+                "handoff.load.33333333-3333-3333-3333-333333333333",
+                r#""zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz""#,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
+                (key, val),
+            )
+            .unwrap();
+        }
+
+        run(&mut conn, SERVER, &clock).unwrap();
+
+        let place: Option<String> = conn
+            .query_row(
+                "SELECT scrobbling_place_json FROM service_session WHERE service = 'lastfm'",
+                [],
+                sql_row::scalar,
+            )
+            .unwrap();
+        assert_eq!(place.as_deref(), Some("null"));
+        sql_row! {
+            struct BadAffinityRow {
+                target_library_uuid: Option<Vec<u8>>,
+                quarantined_at_ms: Option<i64>,
+            }
+        }
+        for byte in [0x71u8, 0x72, 0x73] {
+            let obs = Id::from_bytes([byte; 16]);
+            let row = BadAffinityRow::query_one(
+                &conn,
+                "FROM observation_outbox WHERE observation_uuid = ?1",
+                [obs.as_bytes()],
+            )
+            .unwrap();
+            assert_eq!(row.target_library_uuid, None);
+            assert!(
+                row.quarantined_at_ms.is_some(),
+                "unreadable outbox.library marker must quarantine listen {byte:#x}"
+            );
+        }
+        for cmd in [hyphen_cmd, upper_cmd, other_cmd] {
+            let retained: bool = conn
+                .query_row(
+                    "SELECT retained FROM command_receipt WHERE command_uuid = ?1",
+                    [cmd.as_bytes()],
+                    sql_row::scalar,
+                )
+                .unwrap();
+            assert!(!retained);
+        }
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM server_setting", [], sql_row::scalar)
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

@@ -24,16 +24,12 @@ fn fixture() -> Restore {
         if dir == &r.source {
             db.execute_batch(
                 r#"INSERT INTO server_setting(key,value_json) VALUES
-                ('lastfm.scrobbling_place','{}'),
                 ('backup.last','{"path":"backup-1","at_ms":100,"reason":"on_demand"}')"#,
             )
             .unwrap();
         } else {
-            db.execute(
-                "DELETE FROM server_setting WHERE key='lastfm.scrobbling_place'",
-                [],
-            )
-            .unwrap();
+            db.execute("UPDATE service_session SET scrobbling_place_json=NULL", [])
+                .unwrap();
             db.execute("UPDATE session SET revoked_at_ms=?1", [ISSUED])
                 .unwrap();
             db.execute(
@@ -99,7 +95,7 @@ fn first_backup_reports_allowed_rows_without_changing_inputs() {
     assert_eq!(
         json["allowed"],
         serde_json::json!({
-            "server.service_session": 1, "server.server_setting": 2, "server.session": 2,
+            "server.service_session": 1, "server.server_setting": 1, "server.session": 2,
             "library.library_setting": 2,
             "library.library_meta": 1, "library.library_revision": 1
         })
@@ -163,29 +159,21 @@ fn protected_receipts_cannot_expire() {
     let restored = Connection::open(r.restored.join("server.db")).unwrap();
     let expired = ISSUED - RECEIPT_LIFE_MS - 1;
     receipt(&source, 1, "link.renew", "null", expired);
-    let uuid = |id| Id::from_bytes([id; 16]).to_string();
-    for (id, key, value) in [
-        (
-            2,
-            "handoff.load.player".to_owned(),
-            serde_json::to_string(&uuid(2)).unwrap(),
-        ),
-        (3, format!("move.{}", uuid(3)), "null".to_owned()),
-        (
-            4,
-            format!("handoff.take.player.{}", uuid(4)),
-            "null".to_owned(),
-        ),
+    for (id, method) in [
+        (2, "link.handoff.load"),
+        (3, "playback.move"),
+        (4, "link.handoff.take"),
     ] {
-        receipt(&source, id, "link.handoff.load", "null", expired);
-        for db in [&source, &restored] {
-            db.execute(
-                "INSERT INTO server_setting(id,key,value_json) VALUES(?1,?2,?3)",
-                (10 + id, &key, &value),
+        source
+            .execute(
+                "INSERT INTO command_receipt
+                 (id,command_uuid,request_fingerprint,method,result_json,created_at_ms,retained)
+                 VALUES(?1,?2,zeroblob(32),?3,'null',?4,1)",
+                (id, [id; 16], method, expired),
             )
             .unwrap();
-        }
     }
+    let uuid = |id| Id::from_bytes([id; 16]).to_string();
     for (id, state) in [
         (5, "queued"),
         (6, "running"),
@@ -193,15 +181,22 @@ fn protected_receipts_cannot_expire() {
         (8, "succeeded"),
     ] {
         let job = id + 10;
-        receipt(&source, id, "scan.start", &uuid(job), expired);
         for db in [&source, &restored] {
             db.execute(
-                "INSERT INTO job(public_uuid,kind,params_json,state,created_at_ms)
-                 VALUES(?1,'scan','{}',?2,?3)",
-                ([job; 16], state, expired),
+                "INSERT INTO job(id,public_uuid,kind,params_json,state,created_at_ms)
+                 VALUES(?1,?2,'scan','{}',?3,?4)",
+                (job, [job; 16], state, expired),
             )
             .unwrap();
         }
+        source
+            .execute(
+                "INSERT INTO command_receipt
+                 (id,command_uuid,request_fingerprint,method,result_json,created_at_ms,job_id)
+                 VALUES(?1,?2,zeroblob(32),'scan.start',?3,?4,?5)",
+                (id, [id; 16], &uuid(job), expired, job),
+            )
+            .unwrap();
     }
     let json: Value = serde_json::from_str(&run(&r, "json", false)).unwrap();
     let diff = comparison(&json, "server.command_receipt");
@@ -379,7 +374,7 @@ fn earlier_backup_and_failure_survive_a_repeated_backup() {
     .unwrap();
     drop(db);
     let json: Value = serde_json::from_str(&run(&r, "json", true)).unwrap();
-    assert_eq!(json["allowed"]["server.server_setting"], 3);
+    assert_eq!(json["allowed"]["server.server_setting"], 2);
 }
 
 #[test]

@@ -104,8 +104,8 @@ The report counts the rows that differ for each allowance observed. All other co
 
 | Table | What may differ in the restored copy |
 |---|---|
-| `server.service_session` | `scrobble_from_ms` is `NULL`. No other column changes (`service_session::unbind_copy`). |
-| `server.server_setting` | `<service>.scrobbling_place` is absent where scrobbling was on. On a hub's first backup, `backup.last` is present only in the source; on a repeated backup, the restored copy holds the earlier backup's `backup.last` and the source the new one. A `backup.failed` row that the backup cleared is present only in the restored copy. |
+| `server.service_session` | `scrobble_from_ms` and `scrobbling_place_json` are `NULL`. No other column changes (`service_session::unbind_copy` marks `scrobbling_place_json = 'null'` in the backup copy, which startup clears). |
+| `server.server_setting` | On a hub's first backup, `backup.last` is present only in the source; on a repeated backup, the restored copy holds the earlier backup's `backup.last` and the source the new one. A `backup.failed` row that the backup cleared is present only in the restored copy. |
 | `server.session` | The copied local-owner row gains `revoked_at_ms`, and exactly one new local-owner row is added (`apps/server/src/credential.rs`). |
 | `server.command_receipt` | A receipt may be missing if `ritornel_store::jobs::prune_receipts` could have deleted it at startup. Every retained receipt must match in full. |
 | `library.library_setting` | Each service account has one `scrobbling.held_until_import.<account>` row: created, or with its `sinceMs` and `rev` stamped again when the source already held one (its `takenAtMs` stays the earlier time). Any `scrobbling.restored.<account>` row is absent. |

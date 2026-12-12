@@ -308,21 +308,13 @@ impl Core {
             .ok_or_else(busy)?;
         // A pending source may still be released. Nor may a late load
         // overwrite another move on a destination whose answer was lost.
-        for pending in self.move_store(|s| pending_moves(s))? {
+        for (pending, status) in self.move_store(|s| pending_moves(s))? {
             let prior = pending.movement;
             if prior.from_player_id == m.from_player_id
                 || prior.from_player_id == m.to_player_id
                 || prior.to_player_id == m.from_player_id
                 || prior.to_player_id == m.to_player_id
             {
-                let Some(status) = self.move_receipt(prior)? else {
-                    tracing::warn!(
-                        movement = %prior.command_id,
-                        "clearing orphaned handoff journal with missing receipt"
-                    );
-                    self.forget_pending(pending)?;
-                    continue;
-                };
                 if prior == m {
                     if status.status == ReceiptStatus::Done {
                         return Ok(status);
@@ -558,20 +550,12 @@ impl Core {
             return true;
         };
         let mut pending = false;
-        for journal in moves {
+        for (journal, receipt) in moves {
             if self.is_stopping() {
                 break;
             }
             let m = journal.movement;
             let result = (|| {
-                let Some(receipt) = self.move_receipt(m)? else {
-                    tracing::warn!(
-                        movement = %m.command_id,
-                        "clearing orphaned handoff journal with missing receipt"
-                    );
-                    self.forget_pending(journal)?;
-                    return Ok(());
-                };
                 if receipt.status != ReceiptStatus::Done {
                     let _claim = self
                         .moves
@@ -581,11 +565,9 @@ impl Core {
                             Duration::ZERO,
                         )
                         .ok_or_else(busy)?;
-                    let Some(receipt) = self.move_receipt(m)? else {
-                        self.forget_pending(journal)?;
-                        return Ok(());
-                    };
-                    if receipt.status != ReceiptStatus::Done
+                    if self
+                        .move_receipt(m)?
+                        .is_none_or(|r| r.status != ReceiptStatus::Done)
                         && self.probe_load(journal, STEP_WAIT)?.is_none()
                     {
                         return Ok(());

@@ -650,13 +650,14 @@ mod tests {
                 copy_kind, source_item_uuid, source_revision_number, started_at_ms,
                 started_mono_ms, boot_uuid, start_reason, start_position_ms, track_duration_ms,
                 context_kind, shuffle, checkpoint_at_ms, checkpoint_position_ms,
-                end_position_ms, end_reason, ended_at_ms, next_attempt_at_ms, queued_at_ms
+                end_position_ms, end_reason, ended_at_ms, next_attempt_at_ms, queued_at_ms,
+                quarantined_at_ms
              ) VALUES (
                 ?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
                 'master', zeroblob(16), 1, ?2, 0, zeroblob(16), 'user_pick', 0, 1000,
-                'manual', 0, ?2, 0, 0, 'finished', ?2, ?3, ?2
+                'manual', 0, ?2, 0, 0, 'finished', ?2, ?2, ?2, ?2
              )",
-            rusqlite::params![&[0x11_u8; 15][..], t0, ritornel_playback::QUARANTINED_AT_MS],
+            rusqlite::params![&[0x11_u8; 15][..], t0],
         )
         .unwrap();
         drop(conn);
