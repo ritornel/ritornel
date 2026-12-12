@@ -286,7 +286,7 @@ fn withdrawals(
         if let PendingCheck::Resumption(replacement) = &row.check {
             plays
                 .entry(replacement.observation)
-                .or_insert_with(|| (replacement.clone(), row.observation));
+                .or_insert_with(|| (replacement.clone(), row.observation, None));
         }
     }
     let pending = queue.iter().filter_map(|row| {
@@ -297,25 +297,24 @@ fn withdrawals(
     });
     for start in new.iter().map(Start::of).chain(pending) {
         let primary = start.observation;
-        plays.insert(primary, (start, primary));
+        plays.insert(primary, (start, primary, None));
     }
 
-    match_withdrawals(connection, whole, endpoint, plays, &BTreeSet::new())
+    match_withdrawals(connection, whole, endpoint, plays)
 }
 
 fn match_withdrawals(
     connection: &Connection,
     whole: &HistorySnapshotToken,
     endpoint: i64,
-    plays: BTreeMap<i64, (Start, i64)>,
-    reserved: &BTreeSet<i64>,
+    plays: BTreeMap<i64, (Start, i64, Option<i64>)>,
 ) -> Result<Withdrawals, Error> {
     // Start from this batch and follow only claims it can reach. A prior
     // withdrawal has first choice of its own import. It can move to a
     // different one only if that lets another play match as well.
     let mut pending: VecDeque<_> = plays
         .into_values()
-        .map(|(start, claimant)| (start, claimant, None::<(i64, i64)>))
+        .map(|(start, claimant, preferred)| (start, claimant, preferred, None))
         .collect();
     let mut seen = BTreeSet::new();
     let mut imports = connection.prepare_cached(&format!(
@@ -324,9 +323,9 @@ fn match_withdrawals(
     ))?;
     let mut excluded = None;
     let mut candidates = Vec::new();
-    while let Some((current, claimant, prior)) = pending.pop_front() {
+    while let Some((current, claimant, preferred, prior)) = pending.pop_front() {
         let mut choices = Vec::new();
-        if let Some((_, id)) = prior {
+        if let Some(id) = preferred {
             choices.push((id, current.clone()));
         }
         let mut offer = |start: &Start| -> Result<bool, Error> {
@@ -335,7 +334,7 @@ fn match_withdrawals(
             let before = choices.len();
             while let Some(row) = rows.next()? {
                 let id = row.get("id")?;
-                if reserved.contains(&id) || prior.is_some_and(|(_, own)| own == id) {
+                if preferred == Some(id) {
                     continue;
                 }
                 let exclusions = match &excluded {
@@ -357,7 +356,7 @@ fn match_withdrawals(
                             artist: row.get("artist")?,
                             title: row.get("title")?,
                         };
-                        pending.push_back((previous, observation, Some((owner, id))));
+                        pending.push_back((previous, observation, Some(id), Some(owner)));
                     }
                     choices.push((id, start.clone()));
                 }
@@ -370,10 +369,13 @@ fn match_withdrawals(
             offer(&other)?;
         }
         if !choices.is_empty() {
-            candidates.push((!direct, (current.observation, prior), choices));
+            let priority = (preferred.is_none(), !direct);
+            // Only a persisted withdrawal has an owner to update on a move.
+            let owner = prior.zip(preferred);
+            candidates.push((priority, (current.observation, owner), choices));
         }
     }
-    candidates.sort_by_key(|(fallback, (_, prior), _)| (prior.is_none(), *fallback));
+    candidates.sort_by_key(|(priority, ..)| *priority);
     let (plays, edges): (Vec<_>, Vec<_>) = candidates
         .into_iter()
         .map(|(_, primary, choices)| (primary, choices))
@@ -2385,8 +2387,16 @@ fn maximum_matching<K: Ord + Copy, T: Clone>(edges: &[Vec<(K, T)>]) -> BTreeMap<
         .collect()
 }
 
-/// An import and the send it confirms, keyed by candidate play.
-type ReconcileMatches<'a> = BTreeMap<usize, (&'a RestoreImport, &'a RestoreSend)>;
+fn restore_plays(
+    candidates: &[Vec<RestoreSend>],
+) -> impl Iterator<Item = (&RestoreSend, &[RestoreSend])> {
+    candidates
+        .iter()
+        .filter_map(|sends| Some((sends.first()?, sends.as_slice())))
+}
+
+/// An import and the send it confirms, keyed by the primary observation.
+type ReconcileMatches<'a> = BTreeMap<i64, (&'a RestoreImport, &'a RestoreSend)>;
 
 /// Exact matches come before a guess based on just the artist or title.
 /// Keep every existing pair covered. Then give plays the old server may
@@ -2400,7 +2410,7 @@ fn match_exact<'a>(
     #[derive(Clone, Copy)]
     enum Claim<'a> {
         Echo(i64, Option<i64>),
-        Play(usize, &'a RestoreImport, &'a RestoreSend),
+        Play(i64, &'a RestoreImport, &'a RestoreSend),
     }
     let mut edges = Vec::new();
     let mut unpaired = Vec::new();
@@ -2413,7 +2423,8 @@ fn match_exact<'a>(
             unpaired.push(choices);
         }
     }
-    for (play, sends) in candidates.iter().enumerate() {
+    for (primary, sends) in restore_plays(candidates) {
+        let play = primary.observation;
         let mut choices = Vec::new();
         let mut seen = BTreeSet::new();
         for send in sends {
@@ -2540,9 +2551,9 @@ fn reserve_exact_names(
     Ok(())
 }
 
-/// A correction requires one remaining play and one remaining import
-/// in that second. Count the starts of each unmatched play once,
-/// including those within a rebooted server's clock tolerance.
+/// A tentative restore match gets first choice of its import, but it
+/// can yield to another start to keep two plays covered. Only the
+/// current batch can commit a match. Other plays still count for ties.
 fn match_corrected<'a>(
     connection: &Connection,
     whole: &HistorySnapshotToken,
@@ -2550,69 +2561,67 @@ fn match_corrected<'a>(
     mut by_second: ImportsBySecond<'a>,
     matched: &mut ReconcileMatches<'a>,
     account: (i64, i64),
+    affected: Option<&BTreeSet<i64>>,
 ) -> Result<(), Error> {
-    let unmatched: Vec<_> = candidates
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !matched.contains_key(index))
-        .collect();
-    let mut claims: BTreeMap<i64, BTreeSet<usize>> = BTreeMap::new();
-    for &(index, sends) in &unmatched {
-        for send in sends {
-            for near in send.seconds() {
-                claims.entry(near).or_default().insert(index);
+    let mut claims: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    let mut starts = BTreeMap::new();
+    for (primary, sends) in restore_plays(candidates) {
+        let id = primary.observation;
+        let preferred = matched.get(&id).map(|(row, _)| row.observation);
+        if affected.is_none_or(|batch| batch.contains(&id)) {
+            starts.insert(id, (Start::saved(id, &primary.snapshot), id, preferred));
+        }
+        if preferred.is_none() {
+            for second in sends.iter().flat_map(RestoreSend::seconds) {
+                claims.entry(second).or_default().insert(id);
             }
         }
     }
+    matched.retain(|id, _| starts.contains_key(id));
+    if starts.len() == matched.len() || (matched.is_empty() && by_second.is_empty()) {
+        return Ok(());
+    }
+
+    // A different exact assignment belongs to the ordinary sender.
+    // Never freeze one half of a swap as a restore confirmation.
+    let exact = match_withdrawals(connection, whole, account.0, starts)?.new;
+    matched.retain(|id, (row, _)| {
+        exact
+            .get(id)
+            .is_some_and(|(used, _)| *used == row.observation)
+    });
     by_second.retain(|second, _| claims.get(second).map(BTreeSet::len) == Some(1));
+    if by_second.is_empty() {
+        return Ok(());
+    }
     reserve_exact_names(connection, whole, account, &mut by_second)?;
     let mut unanswered = connection.prepare_cached(
         "SELECT 1 FROM history_delivery WHERE endpoint_id = ?1 AND sent_at_s = ?2
          AND state IN ('sending', 'unknown') AND scrobble_observation_id IS NULL",
     )?;
-    let mut corrections = Vec::new();
-    let mut starts = BTreeMap::new();
-    for (index, sends) in unmatched {
-        let Some(primary) = sends.first() else {
+    for (primary, sends) in restore_plays(candidates) {
+        let id = primary.observation;
+        if exact.contains_key(&id) || affected.is_some_and(|batch| !batch.contains(&id)) {
             continue;
-        };
+        }
         for send in sends {
             let snapshot = &send.snapshot;
             let second = snapshot.timestamp_s;
-            if send.tolerance != 0 {
-                continue;
-            }
             let Some(&[found]) = by_second.get(&second).map(Vec::as_slice) else {
                 continue;
             };
-            if unanswered.exists((account.0, second))? {
-                continue;
+            if send.tolerance == 0
+                && !unanswered.exists((account.0, second))?
+                && corrected_track(
+                    &snapshot.artist,
+                    &snapshot.title,
+                    &found.artist,
+                    &found.title,
+                )
+            {
+                matched.insert(id, (found, send));
+                break;
             }
-            if !corrected_track(
-                &snapshot.artist,
-                &snapshot.title,
-                &found.artist,
-                &found.title,
-            ) {
-                continue;
-            }
-            let id = primary.observation;
-            starts.insert(id, (Start::saved(id, &primary.snapshot), id));
-            corrections.push((index, id, found, send));
-            break;
-        }
-    }
-    // Neither side of a correction can have an exact match. Ask the
-    // sender about the play, including starts outside the restore window
-    // and claims that can move. Only the sender commits a withdrawal.
-    let reserved = matched
-        .values()
-        .map(|(import, _)| import.observation)
-        .collect();
-    let exact = match_withdrawals(connection, whole, account.0, starts, &reserved)?;
-    for (index, primary, import, send) in corrections {
-        if !exact.new.contains_key(&primary) {
-            matched.insert(index, (import, send));
         }
     }
     Ok(())
@@ -2652,20 +2661,11 @@ fn reconcile(
         by_second,
         &mut matched,
         account,
+        affected,
     )?;
 
     let mut touched = Vec::new();
-    for (play, (import, send)) in matched {
-        // Other plays constrain the matching, but only this batch may
-        // gain a delivery. The first start belongs to the primary.
-        if let Some(affected) = affected
-            && !candidates
-                .get(play)
-                .and_then(|sends| sends.first())
-                .is_some_and(|primary| affected.contains(&primary.observation))
-        {
-            continue;
-        }
+    for (import, send) in matched.into_values() {
         touched.push(accept_restored(write, endpoint, send, import)?);
     }
     for delivery in touched {
