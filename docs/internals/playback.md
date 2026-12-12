@@ -223,3 +223,7 @@ The session shows and controls one player: the server's own, or another one the 
 ## Later
 
 - `observation_outbox.copy_kind` and a listen record's `copyKind` also take `derived` and `stream_transcode`, which no player writes yet.
+
+## Known limits
+
+- If a local `server.db` write fails immediately after leaving a playing track (during failure marking or a shuffled repeat-all wrap), the player pauses stranded and the subsequent resume records `user_pick` rather than the previous track's start reason.

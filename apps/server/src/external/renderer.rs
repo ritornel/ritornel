@@ -26,7 +26,7 @@ use tokio::{
 
 mod actor;
 mod state;
-use state::{State, Track};
+use state::{LoadedSession, LoadedStage, PlaybackClock, QueuedNext, State, Track, TrackPhase};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
@@ -131,7 +131,7 @@ impl UpnpBackend {
             return Err(unreachable("the renderer poll interval must be positive"));
         }
         let wake = Arc::new(Notify::new());
-        let mut state = State::new(listener, timing, Arc::clone(&wake));
+        let mut state = State::new(timing, Arc::clone(&wake));
         // The player shows the device's own volume from its first command on.
         if let Some(device) = devices.borrow().get(&id)
             && let Some(volume) = device.volume
@@ -273,9 +273,8 @@ impl UpnpBackend {
             start,
             position: start,
             meta: meta.clone(),
-            began: false,
-            priming: !next,
             heard_ms: 0,
+            began: false,
             sampled: None,
         };
         let action = track.set_uri(next);
@@ -367,8 +366,7 @@ impl Renderer for UpnpBackend {
         let taken = std::mem::take(&mut s.was_taken_over);
         let stop_first = external_active || taken;
         s.reset();
-        s.endpoint = track.endpoint;
-        s.current = Some(track);
+        s.phase = TrackPhase::Loaded(Box::new(LoadedSession::new(track)));
         if stop_first {
             self.send(&mut s, Action::Stop);
         }
@@ -382,39 +380,43 @@ impl Renderer for UpnpBackend {
         meta: &TrackMeta,
         span: u64,
     ) -> Result<Option<Format>, RenderError> {
-        let can_queue = |s: &State| s.current.is_some() && s.next.is_none() && s.lost.is_none();
+        let can_queue = |s: &State| s.loaded().is_some_and(|session| session.next.is_none());
         if !can_queue(&lock(&self.shared)) {
             return Ok(None);
         }
         let (track, format, action) = self.prepare(path, facts, meta, span, 0, true)?;
         let mut s = lock(&self.shared);
-        if !can_queue(&s) {
+        let Some(session) = s.loaded_mut().filter(|session| session.next.is_none()) else {
             return Ok(None);
-        }
-        s.next = Some(track);
-        if s.playing {
+        };
+        let advertised = session.stage.is_playing();
+        session.next = Some(QueuedNext {
+            track: Box::new(track),
+            advertised,
+        });
+        if advertised {
             self.send(&mut s, action);
-        } else {
-            s.deferred_next = Some(action);
         }
         Ok(Some(format))
     }
     fn play(&mut self) {
         let mut s = lock(&self.shared);
-        if s.current.is_some() {
-            let until = Instant::now() + s.timing.control_settle;
-            s.transport.command(true, until);
+        let settle = s.timing.control_settle;
+        if let Some(session) = s.loaded_mut() {
+            session.transport.command(true, Instant::now() + settle);
             self.send(&mut s, Action::Play);
         }
     }
     fn pause(&mut self) {
         let mut s = lock(&self.shared);
-        if s.current.is_some() {
-            let until = Instant::now() + s.timing.control_settle;
-            s.transport.command(false, until);
+        let settle = s.timing.control_settle;
+        if let Some(session) = s.loaded_mut() {
+            session.transport.command(false, Instant::now() + settle);
             // An intentional pause can leave a buffering device at STOPPED.
             // Keep observing its URI while the startup deadline is suspended.
-            s.loading = None;
+            if let LoadedStage::Starting { deadline, .. } = &mut session.stage {
+                *deadline = None;
+            }
             self.send(&mut s, Action::Pause);
         }
     }
@@ -423,9 +425,12 @@ impl Renderer for UpnpBackend {
         // again under the lock before committing the verified seek.
         let (file, meta) = {
             let s = lock(&self.shared);
-            if let Some(t) = s.current.as_ref().filter(|t| t.span == of) {
-                (t.file.clone(), t.meta.clone())
-            } else if let Some((_, f, m)) = s.previous.as_ref().filter(|(n, _, _)| *n == of) {
+            let Some(session) = s.loaded() else {
+                return Err(unreachable("the requested span is no longer loaded"));
+            };
+            if session.current.span == of {
+                (session.current.file.clone(), session.current.meta.clone())
+            } else if let Some((_, f, m)) = session.previous.as_ref().filter(|(n, _, _)| *n == of) {
                 (f.clone(), m.clone())
             } else {
                 return Err(unreachable("the requested span is no longer loaded"));
@@ -433,54 +438,73 @@ impl Renderer for UpnpBackend {
         };
         self.verify_file(&file.path, file.facts)?;
         let mut s = lock(&self.shared);
-        if s.previous.as_ref().is_some_and(|(old, _, _)| *old == of) {
+        let is_previous = |s: &State| {
+            s.loaded()
+                .and_then(|session| session.previous.as_ref())
+                .is_some_and(|(old, _, _)| *old == of)
+        };
+        if is_previous(&s) {
             drop(s);
             let (track, _, load) = self.prepare(&file.path, file.facts, &meta, span, ms, false)?;
             s = lock(&self.shared);
-            if !s.previous.as_ref().is_some_and(|(old, _, _)| *old == of) {
+            let Some(session) = s.loaded().filter(|_| is_previous(&s)) else {
                 return Err(unreachable("the requested span is no longer loaded"));
-            }
-            let play = s.transport.value.unwrap_or(s.playing);
+            };
+            let play = session
+                .transport
+                .value
+                .unwrap_or_else(|| session.stage.is_playing());
             s.reset();
-            s.endpoint = track.endpoint;
-            s.current = Some(track);
+            let mut session = LoadedSession::new(track);
+            if play {
+                session
+                    .transport
+                    .command(true, Instant::now() + s.timing.control_settle);
+            }
+            s.phase = TrackPhase::Loaded(Box::new(session));
             self.send(&mut s, load);
             if play {
-                let until = Instant::now() + s.timing.control_settle;
-                s.transport.command(true, until);
                 self.send(&mut s, Action::Play);
             }
             return Ok(());
         }
-        let restarting = s.restart_at.is_some();
-        let seek_in_flight = s.seek_sent;
         let at = s.now();
-        let track = s.current.as_mut().filter(|t| t.span == of).ok_or_else(|| {
-            RenderError::output(
-                OutputProblemReason::Lost,
-                None,
-                "the renderer has already left this span",
-            )
-        })?;
-
-        let ended = track.end(at, End::Replaced);
-        track.span = span;
-        track.start = ms;
-        track.position = ms;
-        track.heard_ms = 0;
-        track.sampled = None;
-        let seek_now = !restarting && (track.began || seek_in_flight);
-        track.began = false;
-        track.priming = true;
-        if restarting {
-            s.restart_at = Some(ms);
-        }
+        let next_serial = s.serial.wrapping_add(1);
+        let (ended, seek_now) = {
+            let Some(session) = s.loaded_mut().filter(|session| session.current.span == of) else {
+                return Err(RenderError::output(
+                    OutputProblemReason::Lost,
+                    None,
+                    "the renderer has already left this span",
+                ));
+            };
+            let ended = session.current.end(at, End::Replaced);
+            session.current.span = span;
+            session.current.start = ms;
+            session.current.position = ms;
+            session.current.heard_ms = 0;
+            session.current.began = false;
+            session.current.sampled = None;
+            let seek_now = match &mut session.stage {
+                LoadedStage::Starting { restart_at, .. } => {
+                    if let Some(restart) = restart_at {
+                        *restart = ms;
+                    }
+                    false
+                }
+                LoadedStage::Active { clock, .. } => {
+                    *clock = PlaybackClock::SeekPending {
+                        serial: next_serial,
+                        from_rel: session.last_rel,
+                    };
+                    true
+                }
+            };
+            (ended, seek_now)
+        };
         s.events.push(ended);
         let clear_next = s.discard_next();
-        s.carry = None;
         if seek_now {
-            s.seek_sent = true;
-            s.seek_from_rel = s.last_rel;
             self.send(&mut s, Action::Seek { ms, clear_next });
         } else if clear_next {
             self.send(&mut s, clear_uri());
@@ -489,7 +513,7 @@ impl Renderer for UpnpBackend {
     }
     fn cancel_next(&mut self) -> bool {
         let mut s = lock(&self.shared);
-        if s.next.is_some() {
+        if s.loaded().is_some_and(|session| session.next.is_some()) {
             if s.discard_next() {
                 self.send(&mut s, clear_uri());
             }
@@ -508,7 +532,7 @@ impl Renderer for UpnpBackend {
     }
     fn unload(&mut self) {
         let mut s = lock(&self.shared);
-        let stop = s.current.is_some();
+        let stop = s.loaded().is_some();
         s.reset();
         if stop {
             self.send(&mut s, Action::Stop);
@@ -525,7 +549,7 @@ impl Renderer for UpnpBackend {
         lock(&self.shared).progress()
     }
     fn lost(&self) -> Option<RenderError> {
-        lock(&self.shared).lost.clone()
+        lock(&self.shared).lost()
     }
     fn now(&self) -> u64 {
         lock(&self.shared).now()
@@ -582,10 +606,10 @@ impl Renderer for UpnpBackend {
     }
     fn check_unchanged(&self, of: u64) -> Result<(), RenderError> {
         let s = lock(&self.shared);
-        let Some(t) = s.current.as_ref().filter(|t| t.span == of) else {
+        let Some(session) = s.loaded().filter(|session| session.current.span == of) else {
             return Err(unreachable("the track is no longer loaded"));
         };
-        let file = t.file.clone();
+        let file = session.current.file.clone();
         drop(s);
         self.verify_file(&file.path, file.facts)
     }

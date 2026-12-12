@@ -370,13 +370,10 @@ pub struct Done {
     pub events: Vec<PlayerEvent>,
 }
 
-/// A track that is loaded in the renderer.
+/// File and listen identity of a loaded track, kept while loaded in the
+/// renderer or held across a closed output.
 #[derive(Debug, Clone)]
-struct Loaded {
-    /// The span playing it.
-    span: u64,
-    /// The file opened, and what the library read of it, to load it again
-    /// where it was once a closed output is opened again.
+struct TrackCopy {
     path: PathBuf,
     facts: FileFacts,
     /// The master the file is read from as it arrives, where it did when it
@@ -385,33 +382,50 @@ struct Loaded {
     meta: TrackMeta,
     format: Format,
     duration_ms: i64,
+    /// What a listen of it records, decided as it was loaded or prepared.
+    listen: Started,
+}
+
+/// A track that is loaded in the renderer.
+#[derive(Debug, Clone)]
+struct Loaded {
+    /// The span playing it.
+    span: u64,
+    copy: TrackCopy,
     /// Playhead and raw count at the start of this span or its last remote seek.
     from_ms: i64,
     from_count: u64,
-    /// What a listen of it records, decided as it was loaded or prepared.
-    listen: Started,
     /// The span's rendered audio, once it has ended.
     ended: Option<Played>,
 }
 
-/// The entry that follows the current one, opened to be joined to it:
-/// `None` where it could not be, and it is then loaded when its turn comes.
+/// State of the entry following an active track for gapless transition.
 #[derive(Debug, Clone)]
-struct Prepared {
-    entry_id: Id,
-    loaded: Option<Loaded>,
-    display: Option<TrackDisplay>,
+enum NextTrack {
+    None,
+    Fetching(Fetch),
+    Loaded(Id, Box<Loaded>, Option<TrackDisplay>),
+    Declined(Id),
 }
 
-/// Active track state held only while `Playing` or `Paused(Loaded)`.
+impl NextTrack {
+    fn fetching(&self) -> Option<Fetch> {
+        match self {
+            Self::Fetching(fetch) => Some(*fetch),
+            _ => None,
+        }
+    }
+
+    fn is_prepared(&self) -> bool {
+        matches!(self, Self::Loaded(..) | Self::Declined(_))
+    }
+}
+
+/// Active track state held only while loaded in an open, healthy renderer.
 #[derive(Debug, Clone)]
 struct ActiveTrack {
     loaded: Loaded,
-    /// The entry after it, opened to follow it with no gap.
-    prepared: Option<Prepared>,
-    /// The master the entry after it waits for, fetched once the current
-    /// one is heard.
-    fetching_next: Option<Fetch>,
+    next: NextTrack,
     /// Whether the output has been opened afresh since the last play, in
     /// place of one gone stale: it is done once a play.
     reopened_stale: bool,
@@ -423,71 +437,126 @@ struct ActiveTrack {
     ran_out: Option<(End, bool)>,
 }
 
-/// Track state held while paused.
+impl ActiveTrack {
+    fn new(loaded: Loaded, next: NextTrack, reopened_stale: bool, began_unsaid: bool) -> Box<Self> {
+        Box::new(Self {
+            loaded,
+            next,
+            reopened_stale,
+            began_unsaid,
+            ran_out: None,
+        })
+    }
+}
+
+/// Output stream openness when no track is loaded or held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputStream {
+    /// Never opened, idle-closed, or lost.
+    Closed,
+    /// Still open from a prior track; `Some(mono)` tracks monotonic idle time
+    /// while stopped or paused and is `None` while buffering.
+    Open(Option<i64>),
+}
+
+/// What a buffering or paused-waiting entry is waiting on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Starting,
+    Fetching(Fetch),
+    Handoff,
+}
+
+/// Sub-state of an unloaded player (no track loaded in renderer or held).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleMode {
+    Stopped,
+    /// Paused idle (`None`), or paused while waiting on a master or handoff load (`Some`).
+    Paused(Option<(StartReason, Wait)>),
+    Buffering(StartReason, Wait),
+}
+
+/// Why a held paused track is being reopened.
+#[derive(Debug, Clone, Copy)]
+enum Reopen {
+    Resume,
+    Stale { began_unsaid: bool },
+}
+
+/// State held when no track is loaded in the renderer or held across a closed output.
 #[derive(Debug)]
-enum PausedTrack {
-    /// A track is loaded in the renderer (or held across a closed output).
-    Loaded(Box<ActiveTrack>),
-    /// No track is loaded; paused idle (after restore, output failure, or shutdown).
-    Idle,
-    /// Paused while waiting for a master fetch or handoff load: play starts
-    /// for the reason it was to start, not as a resume.
-    Buffering {
-        fetching: Option<Fetch>,
-        start_handoff: bool,
-    },
+struct Unloaded {
+    position_ms: i64,
+    output: OutputStream,
+    /// Active output problem until a track opens on the output again.
+    failing: Option<OutputFailing>,
+    mode: IdleMode,
 }
 
 /// Explicit playback lifecycle state machine.
+///
+/// Consolidates playback status, active/held tracks, gapless lookahead,
+/// buffering/handoff waits, unloaded position, pending start reason, output
+/// openness/idle-close timer, and output-problem state so illegal combinations
+/// cannot be constructed.
 #[derive(Debug)]
 enum Phase {
-    Stopped,
+    /// Playing a track in an open, healthy renderer.
     Playing(Box<ActiveTrack>),
-    Buffering {
-        /// The master the current entry waits for, while buffering.
-        fetching: Option<Fetch>,
-        /// Why the current entry's fetch failed, while the player moves on from it.
-        unfetched: Option<(Id, String)>,
-        start_handoff: bool,
-    },
-    Paused(PausedTrack),
+    /// Paused with a track loaded in the open, healthy renderer (`quiet_since` mono ms).
+    PausedLoaded(Box<ActiveTrack>, i64),
+    /// Paused with the output closed under a track whose listen stays held open
+    /// (`position_ms`, and any in-flight lookahead fetch kept alive across the pause).
+    PausedHeld(Box<TrackCopy>, i64, Option<Fetch>),
+    /// No track loaded or held (stopped, paused idle/waiting, or buffering).
+    Unloaded(Unloaded),
 }
 
 impl Phase {
-    fn buffering(fetching: Option<Fetch>) -> Self {
-        Self::Buffering {
-            fetching,
-            unfetched: None,
-            start_handoff: false,
-        }
+    fn closed(position_ms: i64, mode: IdleMode) -> Self {
+        Self::Unloaded(Unloaded {
+            position_ms,
+            output: OutputStream::Closed,
+            failing: None,
+            mode,
+        })
     }
 
-    fn paused_buffering(fetching: Option<Fetch>, start_handoff: bool) -> Self {
-        Self::Paused(PausedTrack::Buffering {
-            fetching,
-            start_handoff,
-        })
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::closed(0, IdleMode::Stopped))
+    }
+
+    fn into_output(self) -> (OutputStream, Option<OutputFailing>) {
+        match self {
+            Self::Playing(_) => (OutputStream::Open(None), None),
+            Self::PausedLoaded(_, quiet_since) => (OutputStream::Open(Some(quiet_since)), None),
+            Self::PausedHeld(..) => (OutputStream::Closed, None),
+            Self::Unloaded(u) => (u.output, u.failing),
+        }
     }
 
     fn status(&self) -> Status {
         match self {
-            Self::Stopped => Status::Stopped,
-            Self::Buffering { .. } => Status::Buffering,
             Self::Playing(_) => Status::Playing,
-            Self::Paused(_) => Status::Paused,
+            Self::PausedLoaded(..) | Self::PausedHeld(..) => Status::Paused,
+            Self::Unloaded(u) => match u.mode {
+                IdleMode::Stopped => Status::Stopped,
+                IdleMode::Paused(_) => Status::Paused,
+                IdleMode::Buffering(..) => Status::Buffering,
+            },
         }
     }
 
     fn active(&self) -> Option<&ActiveTrack> {
         match self {
-            Self::Playing(a) | Self::Paused(PausedTrack::Loaded(a)) => Some(a),
+            Self::Playing(a) | Self::PausedLoaded(a, _) => Some(a),
             _ => None,
         }
     }
 
     fn active_mut(&mut self) -> Option<&mut ActiveTrack> {
         match self {
-            Self::Playing(a) | Self::Paused(PausedTrack::Loaded(a)) => Some(a),
+            Self::Playing(a) | Self::PausedLoaded(a, _) => Some(a),
             _ => None,
         }
     }
@@ -496,36 +565,98 @@ impl Phase {
         self.active().map(|a| &a.loaded)
     }
 
-    fn loaded_mut(&mut self) -> Option<&mut Loaded> {
-        self.active_mut().map(|a| &mut a.loaded)
+    fn track_copy(&self) -> Option<&TrackCopy> {
+        match self {
+            Self::Playing(a) | Self::PausedLoaded(a, _) => Some(&a.loaded.copy),
+            Self::PausedHeld(copy, ..) => Some(copy),
+            Self::Unloaded(_) => None,
+        }
     }
 
     fn fetching(&self) -> Option<Fetch> {
-        match self {
-            Self::Buffering { fetching, .. }
-            | Self::Paused(PausedTrack::Buffering { fetching, .. }) => *fetching,
+        let Self::Unloaded(u) = self else { return None };
+        match u.mode {
+            IdleMode::Buffering(_, Wait::Fetching(f))
+            | IdleMode::Paused(Some((_, Wait::Fetching(f)))) => Some(f),
             _ => None,
         }
     }
 
-    fn pause_playing(&mut self) {
-        *self = match std::mem::replace(self, Self::Stopped) {
-            Self::Playing(a) => Self::Paused(PausedTrack::Loaded(a)),
-            Self::Buffering {
-                fetching,
-                start_handoff,
-                ..
-            } => Self::paused_buffering(fetching, start_handoff),
+    fn next_fetching(&self) -> Option<Fetch> {
+        match self {
+            Self::Playing(a) | Self::PausedLoaded(a, _) => a.next.fetching(),
+            Self::PausedHeld(_, _, fetch) => *fetch,
+            Self::Unloaded(_) => None,
+        }
+    }
+
+    fn clear_next_fetching(&mut self) {
+        match self {
+            Self::Playing(a) | Self::PausedLoaded(a, _) => a.next = NextTrack::None,
+            Self::PausedHeld(_, _, fetch) => *fetch = None,
+            Self::Unloaded(_) => {}
+        }
+    }
+
+    fn output_failing(&self) -> Option<&OutputFailing> {
+        match self {
+            Self::Unloaded(u) => u.failing.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn set_unloaded_position(&mut self, pos: i64) {
+        match self {
+            Self::Unloaded(u) => u.position_ms = pos,
+            Self::PausedHeld(_, held_pos, _) => *held_pos = pos,
+            Self::Playing(_) | Self::PausedLoaded(..) => {}
+        }
+    }
+
+    fn unload(&mut self, position_ms: i64, mode: IdleMode, mono: i64) {
+        let (mut output, failing) = self.take().into_output();
+        if let OutputStream::Open(quiet) = &mut output {
+            *quiet = (!matches!(mode, IdleMode::Buffering(..))).then(|| quiet.unwrap_or(mono));
+        }
+        *self = Self::Unloaded(Unloaded {
+            position_ms,
+            output,
+            failing,
+            mode,
+        });
+    }
+
+    fn mark_output_opened(&mut self, mono: i64) {
+        if let Self::Unloaded(u) = self
+            && u.output == OutputStream::Closed
+        {
+            u.output =
+                OutputStream::Open((!matches!(u.mode, IdleMode::Buffering(..))).then_some(mono));
+        }
+    }
+
+    fn pause_playing(&mut self, mono: i64) {
+        *self = match self.take() {
+            Self::Playing(track) => Self::PausedLoaded(track, mono),
+            Self::Unloaded(mut u) => {
+                if let IdleMode::Buffering(reason, wait) = u.mode {
+                    u.mode = IdleMode::Paused(Some((reason, wait)));
+                    if let OutputStream::Open(quiet) = &mut u.output {
+                        quiet.get_or_insert(mono);
+                    }
+                }
+                Self::Unloaded(u)
+            }
             other => other,
         };
     }
 
-    fn resume_paused(&mut self) -> bool {
-        match std::mem::replace(self, Self::Stopped) {
-            Self::Paused(PausedTrack::Loaded(mut a)) => {
-                a.reopened_stale = false;
-                let unsaid = a.began_unsaid;
-                *self = Self::Playing(a);
+    fn resume_loaded(&mut self) -> bool {
+        match self.take() {
+            Self::PausedLoaded(mut track, _) => {
+                track.reopened_stale = false;
+                let unsaid = track.began_unsaid;
+                *self = Self::Playing(track);
                 unsaid
             }
             other => {
@@ -533,6 +664,38 @@ impl Phase {
                 false
             }
         }
+    }
+
+    fn leave_track(&mut self, position_ms: i64) {
+        let mode = match self {
+            Self::Playing(_) => IdleMode::Buffering(StartReason::UserPick, Wait::Starting),
+            Self::Unloaded(u) => match u.mode {
+                IdleMode::Buffering(r, _) => IdleMode::Buffering(r, Wait::Starting),
+                IdleMode::Stopped => IdleMode::Stopped,
+                IdleMode::Paused(_) => IdleMode::Paused(None),
+            },
+            Self::PausedLoaded(..) | Self::PausedHeld(..) => IdleMode::Paused(None),
+        };
+        let (output, failing) = self.take().into_output();
+        *self = Self::Unloaded(Unloaded {
+            position_ms,
+            output,
+            failing,
+            mode,
+        });
+    }
+
+    fn mark_output_closed(&mut self, pos: i64) {
+        *self = match self.take() {
+            Self::Playing(a) | Self::PausedLoaded(a, _) => {
+                Self::PausedHeld(Box::new(a.loaded.copy), pos, a.next.fetching())
+            }
+            Self::PausedHeld(copy, pos, next) => Self::PausedHeld(copy, pos, next),
+            Self::Unloaded(mut u) => {
+                u.output = OutputStream::Closed;
+                Self::Unloaded(u)
+            }
+        };
     }
 }
 
@@ -545,8 +708,6 @@ pub struct Player {
     queue: Queue,
     repeat: Repeat,
     current: Option<usize>,
-    /// Where the current entry is while nothing is loaded.
-    position_ms: i64,
     /// The last few copies fetched, by appearance, newest last, whichever
     /// attempt asked for them: one is opened as it is when the hub offers
     /// none that is here, so a track fetched plays whether or not the hub
@@ -559,12 +720,6 @@ pub struct Player {
     recorder: Recorder,
     /// How far the span in hand had played when the output was last asked.
     progress: Progress,
-    /// Since when the player has wanted no sound, on the monotonic clock.
-    quiet_since: Option<i64>,
-    /// Whether the player closed the output and has loaded nothing since.
-    /// With a track loaded, paused, play opens it again and loads that
-    /// track where it was, carrying its listen on.
-    output_closed: bool,
     /// The last span handed down, by its number.
     span: u64,
     /// Why saving fails, from the first save that failed until one works:
@@ -574,17 +729,12 @@ pub struct Player {
     fail_at_position_ms: Option<i64>,
     #[cfg(any(test, feature = "test-support"))]
     fail_saves_after_ms: Option<i64>,
-    /// What is wrong with the output, from when it first went or could
-    /// not be opened until a track is opened on it.
-    output_failing: Option<OutputFailing>,
     /// The listen a resume of the current entry continues.
     resume_listen: Option<Id>,
     taken_at: Option<(Id, (i64, i64))>,
     /// Whether the device was played on at the device, and what was taken
     /// from the player for a move has not been forgotten since.
     went_on: bool,
-    /// Why the next track loaded starts.
-    start_reason: StartReason,
     listener: Option<Id>,
     queue_revision: i64,
     revision: u64,
@@ -706,33 +856,31 @@ impl Player {
         let mut player = Self {
             setup,
             renderer,
-            phase: if current.is_some() {
-                Phase::Paused(PausedTrack::Idle)
-            } else {
-                Phase::Stopped
-            },
+            phase: Phase::closed(
+                session.position_ms,
+                if current.is_some() {
+                    IdleMode::Paused(None)
+                } else {
+                    IdleMode::Stopped
+                },
+            ),
             queue,
             repeat: session.repeat,
             current,
-            position_ms: session.position_ms,
             fetched: Vec::new(),
             attempts: 0,
             display: None,
             recorder: Recorder::default(),
             progress: Progress::default(),
-            quiet_since: None,
-            output_closed: false,
             span: 0,
             save_failing: None,
             #[cfg(any(test, feature = "test-support"))]
             fail_at_position_ms: None,
             #[cfg(any(test, feature = "test-support"))]
             fail_saves_after_ms: None,
-            output_failing: None,
             resume_listen: session.resume_listen,
             taken_at: None,
             went_on: false,
-            start_reason: StartReason::UserPick,
             listener,
             queue_revision: session.queue_revision,
             revision: u64::try_from(session.state_revision).unwrap_or(0),
@@ -760,17 +908,35 @@ impl Player {
     /// players with a saved held listen after idle-close — sleep on their
     /// actor notifier with zero polling.
     pub fn needs_tick(&self) -> bool {
-        self.status().wants_sound()
-            || (!self.output_closed && self.span > 0)
-            || self.recorder.has_pending_save()
-            || self.save_failing.is_some()
-            || matches!(
-                self.phase,
-                Phase::Paused(PausedTrack::Buffering {
-                    start_handoff: true,
-                    ..
-                })
-            )
+        let active = match &self.phase {
+            Phase::Playing(_) | Phase::PausedLoaded(..) => true,
+            Phase::PausedHeld(..) => false,
+            Phase::Unloaded(u) => {
+                matches!(u.output, OutputStream::Open(_))
+                    || matches!(
+                        u.mode,
+                        IdleMode::Buffering(..) | IdleMode::Paused(Some((_, Wait::Handoff)))
+                    )
+            }
+        };
+        active || self.recorder.has_pending_save() || self.save_failing.is_some()
+    }
+
+    fn mono(&self) -> i64 {
+        self.setup.timekeeper.mono_ms()
+    }
+
+    fn output_info(&self) -> (String, u32, u32) {
+        (
+            self.renderer.name(),
+            self.renderer.rate(),
+            self.renderer.channels(),
+        )
+    }
+
+    fn unload_phase(&mut self, position_ms: i64, mode: IdleMode) {
+        let mono = self.mono();
+        self.phase.unload(position_ms, mode, mono);
     }
 
     fn read_display(&self, library: Option<&dyn Catalog>) -> Option<TrackDisplay> {
@@ -790,16 +956,18 @@ impl Player {
         self.entry().map(|entry| entry.row)
     }
 
-    /// Where the player waits with nothing loaded, as it is saved.
-    fn waits_at(&self) -> (Option<i64>, i64, Option<Id>) {
-        (self.entry_row(), self.position_ms, self.resume_listen)
+    /// Where the player stands, as it is saved.
+    fn place(&self) -> (Option<i64>, i64, Option<Id>) {
+        (self.entry_row(), self.position(), self.resume_listen)
     }
 
     /// Where the current entry is, as far as the output had played when
     /// last asked.
     fn position(&self) -> i64 {
-        let Some(loaded) = self.phase.loaded() else {
-            return self.position_ms;
+        let loaded = match &self.phase {
+            Phase::Playing(a) | Phase::PausedLoaded(a, _) => &a.loaded,
+            Phase::PausedHeld(_, pos, _) => return *pos,
+            Phase::Unloaded(u) => return u.position_ms,
         };
         let played = match loaded.ended {
             Some(played) => played,
@@ -810,7 +978,7 @@ impl Player {
         loaded
             .from_ms
             .saturating_add(heard)
-            .min(loaded.duration_ms.max(loaded.from_ms))
+            .min(loaded.copy.duration_ms.max(loaded.from_ms))
     }
 
     /// The player this is: its queue, its session and its listens are kept
@@ -856,11 +1024,10 @@ impl Player {
     /// track loaded, of the one prepared to follow it, and the masters
     /// fetched for the current or following entry that it has yet to open.
     pub fn files(&self) -> Vec<PathBuf> {
-        let prepared = self
-            .phase
-            .active()
-            .and_then(|a| a.prepared.as_ref())
-            .and_then(|prepared| prepared.loaded.as_ref());
+        let prepared = self.phase.active().and_then(|a| match &a.next {
+            NextTrack::Loaded(_, loaded, _) => Some(&loaded.copy),
+            _ => None,
+        });
         let next = self.following().and_then(|index| self.queue.get(index));
         let upcoming = [
             self.current_appearance(),
@@ -871,10 +1038,10 @@ impl Player {
             .iter()
             .filter(|(fetch, _)| upcoming.contains(&Some(fetch.appearance)))
             .filter_map(|(_, copy)| copy.own_file());
-        [self.phase.loaded(), prepared]
+        [self.phase.track_copy(), prepared]
             .into_iter()
             .flatten()
-            .map(|loaded| loaded.path.as_path())
+            .map(|copy| copy.path.as_path())
             .chain(fetched)
             .map(Path::to_path_buf)
             .collect()
@@ -908,14 +1075,14 @@ impl Player {
 
     /// The state, whole.
     pub fn state(&self) -> PlayerState {
-        let loaded = self.phase.loaded();
+        let copy = self.phase.track_copy();
         let current = self.current.and_then(|index| {
             let entry = self.queue.get(index)?;
             Some(NowPlaying {
                 entry_id: entry.entry_id,
                 index,
                 track: self.display.clone(),
-                format: loaded.map(|loaded| loaded.format.clone()),
+                format: copy.map(|copy| copy.format.clone()),
             })
         });
         PlayerState {
@@ -927,21 +1094,17 @@ impl Player {
             },
             current,
             position_ms: self.position(),
-            duration_ms: match loaded {
-                Some(loaded) => Some(loaded.duration_ms),
+            duration_ms: match copy {
+                Some(copy) => Some(copy.duration_ms),
                 None => self.display.as_ref().and_then(|track| track.duration_ms),
             },
             queue_revision: self.queue_revision,
             queue_length: self.queue.len(),
             shuffle: self.queue.shuffled(),
             repeat: self.repeat,
-            output: (
-                self.renderer.name(),
-                self.renderer.rate(),
-                self.renderer.channels(),
-            ),
+            output: self.output_info(),
             output_mode: self.renderer.mode(),
-            output_failing: self.output_failing.clone(),
+            output_failing: self.phase.output_failing().cloned(),
             volume: self.volume,
             muted: self.muted,
             seeks: self.seeks,
@@ -965,7 +1128,7 @@ impl Player {
     ) {
         (
             self.renderer.output_runtime(),
-            self.output_failing.clone(),
+            self.phase.output_failing().cloned(),
             self.renderer.pending_glitches(),
         )
     }
@@ -1026,7 +1189,6 @@ impl Player {
     }
 
     fn changed(&mut self) {
-        self.note_quiet();
         self.revision += 1;
         // Said last, after any track it began, for the state to be the one
         // that was come to.
@@ -1153,30 +1315,30 @@ impl Player {
     /// already. The volume is the device's, so it is shown and not saved:
     /// the device says it again after a restart.
     fn mirror(&mut self, event: &Event) {
-        let on_device = self.phase.loaded().is_some() && !self.output_closed;
         match *event {
             Event::RemoteSeek {
                 span,
                 played,
                 position_ms,
             } => {
-                if let Some(loaded) = self.phase.loaded_mut().filter(|l| l.span == span) {
-                    loaded.from_ms = i64::try_from(position_ms).unwrap_or(i64::MAX);
-                    loaded.from_count = played.count();
+                if let Some(a) = self.phase.active_mut().filter(|a| a.loaded.span == span) {
+                    a.loaded.from_ms = i64::try_from(position_ms).unwrap_or(i64::MAX);
+                    a.loaded.from_count = played.count();
                     self.begin_run();
                     self.seeks += 1;
                     self.taken_at = None;
                     self.changed();
                 }
             }
-            Event::RemotePaused if on_device && matches!(self.phase, Phase::Playing(_)) => {
+            Event::RemotePaused if matches!(self.phase, Phase::Playing(_)) => {
                 self.recorder.paused();
-                self.phase.pause_playing();
+                let mono = self.setup.timekeeper.mono_ms();
+                self.phase.pause_playing(mono);
                 self.changed();
             }
-            Event::RemoteResumed if on_device && matches!(self.phase, Phase::Paused(_)) => {
+            Event::RemoteResumed if matches!(self.phase, Phase::PausedLoaded(..)) => {
                 self.begin_run();
-                let unsaid = self.phase.resume_paused();
+                let unsaid = self.phase.resume_loaded();
                 self.taken_at = None;
                 self.went_on = true;
                 if !unsaid {
@@ -1199,25 +1361,20 @@ impl Player {
     /// now. The entry is found by its ID wherever an edit has put it since;
     /// one taken out of the queue meanwhile is let go by the next tick.
     fn joined(&mut self, next: u64) {
-        let prepared = self.phase.active_mut().and_then(|a| a.prepared.take());
-        let index = prepared
-            .as_ref()
-            .and_then(|prepared| self.queue.index_of(prepared.entry_id));
-        match (prepared, index) {
-            (
-                Some(Prepared {
-                    loaded: Some(loaded),
-                    display,
-                    ..
-                }),
-                Some(index),
-            ) if loaded.span == next => {
-                if let Some(cur) = self.phase.loaded_mut() {
-                    *cur = loaded;
+        let prepared = self
+            .phase
+            .active_mut()
+            .map(|a| std::mem::replace(&mut a.next, NextTrack::None));
+        match prepared {
+            Some(NextTrack::Loaded(entry_id, loaded, display))
+                if loaded.span == next
+                    && let Some(index) = self.queue.index_of(entry_id) =>
+            {
+                if let Some(a) = self.phase.active_mut() {
+                    a.loaded = *loaded;
                 }
                 self.display = display;
                 self.current = Some(index);
-                self.position_ms = 0;
                 self.resume_listen = None;
                 self.changed();
             }
@@ -1262,8 +1419,8 @@ impl Player {
             server,
             self.setup.player_id,
             self.recorder.unsaved(live),
-            (self.entry_row(), self.position(), self.resume_listen),
-            self.setup.timekeeper.mono_ms(),
+            self.place(),
+            self.mono(),
         )
     }
 
@@ -1360,20 +1517,12 @@ impl Player {
         if self.phase.loaded().is_some() {
             self.renderer.unload();
             self.take_in();
-            self.position_ms = self.position();
         }
+        let pos = self.position();
         // A listen held open across a closed output ends now.
         let now = (self.setup.clock.now_ms(), self.setup.timekeeper.mono_ms());
         self.recorder.close_held(reason, now);
-        match &mut self.phase {
-            Phase::Playing(_) => self.phase = Phase::buffering(None),
-            Phase::Paused(PausedTrack::Loaded(_)) => self.phase = Phase::Paused(PausedTrack::Idle),
-            Phase::Buffering { start_handoff, .. }
-            | Phase::Paused(PausedTrack::Buffering { start_handoff, .. }) => {
-                *start_handoff = false;
-            }
-            Phase::Paused(PausedTrack::Idle) | Phase::Stopped => {}
-        }
+        self.phase.leave_track(pos);
         let closed = self
             .recorder
             .last_closed()
@@ -1390,8 +1539,13 @@ impl Player {
     /// entry none of whose copies opens is marked failed and the next is
     /// tried. An output that cannot be opened leaves the entry as it is,
     /// and the player paused on it where it was.
-    fn start(&mut self, server: &ServerStore, library: &dyn Catalog) -> Result<(), Error> {
-        self.start_entry(server, library, true)
+    fn start(
+        &mut self,
+        reason: StartReason,
+        server: &ServerStore,
+        library: &dyn Catalog,
+    ) -> Result<(), Error> {
+        self.start_entry(reason, None, server, library, true)
     }
 
     /// After a call that failed: says what it had said before it failed,
@@ -1444,25 +1598,40 @@ impl Player {
     /// it so, and no tick would move it on. A handoff still to start is left
     /// to the next tick. Whether it paused.
     fn pause_if_stranded(&mut self) -> bool {
-        let stranded = matches!(self.phase, Phase::Buffering { fetching, start_handoff: false, .. }
-            if fetching.is_none_or(|fetch| !self.awaits(fetch)));
-        if stranded {
-            self.phase = Phase::paused_buffering(None, false);
+        let Phase::Unloaded(u) = &self.phase else {
+            return false;
+        };
+        let IdleMode::Buffering(reason, wait) = u.mode else {
+            return false;
+        };
+        if matches!(wait, Wait::Handoff) || matches!(wait, Wait::Fetching(f) if self.awaits(f)) {
+            return false;
         }
-        stranded
+        self.unload_phase(
+            u.position_ms,
+            IdleMode::Paused(Some((reason, Wait::Starting))),
+        );
+        true
+    }
+
+    /// Transitions to `Stopped` at `position_ms`, preserving output state.
+    pub(super) fn stop_phase(&mut self, position_ms: i64) {
+        self.unload_phase(position_ms, IdleMode::Stopped);
     }
 
     /// As [`start`](Self::start), preparing what follows before the track
     /// plays only if `prepare_first`: otherwise the next tick does.
     fn start_entry(
         &mut self,
+        mut reason: StartReason,
+        mut failed_fetch: Option<(Id, String)>,
         server: &ServerStore,
         library: &dyn Catalog,
         prepare_first: bool,
     ) -> Result<(), Error> {
         loop {
             let Some(entry) = self.entry().cloned() else {
-                self.phase = Phase::Stopped;
+                self.stop_phase(0);
                 return Ok(());
             };
             // Another entry's track is not shown, should a read below fail.
@@ -1477,18 +1646,19 @@ impl Player {
                 self.display = Some(track);
             }
             let held = self.recorder.held().is_some();
-            let opened = self.open(&entry, library, &roots(server)?)?;
+            let opened = self.open(&entry, reason, &mut failed_fetch, library, &roots(server)?)?;
             // A held listen that another copy ended is saved at once.
             if held && self.recorder.held().is_none() {
                 self.save(server);
             }
+            let pos = self.position();
             match opened {
                 Opened::Elsewhere { retry } => {
                     // It plays once its master is here: the fetch is done
                     // off the player, which answers meanwhile.
-                    let fetch = self.ask(&entry, retry, Some(self.position_ms));
-                    self.phase = Phase::buffering(Some(fetch));
-                    return save_player_place(server, self.setup.player_id, self.waits_at());
+                    let fetch = self.ask(&entry, retry, Some(pos));
+                    self.unload_phase(pos, IdleMode::Buffering(reason, Wait::Fetching(fetch)));
+                    return save_player_place(server, self.setup.player_id, self.place());
                 }
                 Opened::Unavailable(why) => {
                     // The hub did not answer and no cached copy is here: do
@@ -1497,22 +1667,18 @@ impl Player {
                         entry: entry.entry_id,
                         reason: why,
                     });
-                    self.phase = Phase::paused_buffering(None, false);
-                    return save_player_place(server, self.setup.player_id, self.waits_at());
+                    self.unload_phase(pos, IdleMode::Paused(Some((reason, Wait::Starting))));
+                    return save_player_place(server, self.setup.player_id, self.place());
                 }
                 Opened::Loaded {
                     loaded,
                     began_unsaid,
                 } => {
-                    self.phase = Phase::Paused(PausedTrack::Loaded(Box::new(ActiveTrack {
-                        loaded: *loaded,
-                        prepared: None,
-                        fetching_next: None,
-                        reopened_stale: false,
-                        began_unsaid,
-                        ran_out: None,
-                    })));
-                    self.output_failing = None;
+                    let mono = self.mono();
+                    self.phase = Phase::PausedLoaded(
+                        ActiveTrack::new(*loaded, NextTrack::None, false, began_unsaid),
+                        mono,
+                    );
                     self.clear_failed(server)?;
                     // Consume the one-shot fetched copy so subsequent opens
                     // (jumps, skips, repeats, resumes after output close)
@@ -1536,14 +1702,14 @@ impl Player {
                     }
                     self.forget_fetched_appearance(entry.appearance);
                     self.renderer.play();
-                    self.phase.resume_paused();
+                    self.phase.resume_loaded();
                     self.progress = self.renderer.progress();
-                    self.last_progress_mono = self.setup.timekeeper.mono_ms();
+                    self.last_progress_mono = self.mono();
                     return Ok(());
                 }
                 Opened::Failed(failure) if failure.is_cancelled() => {
-                    self.phase = Phase::paused_buffering(None, false);
-                    return save_player_place(server, self.setup.player_id, self.waits_at());
+                    self.unload_phase(pos, IdleMode::Paused(Some((reason, Wait::Starting))));
+                    return save_player_place(server, self.setup.player_id, self.place());
                 }
                 // A listen held across a closed output ends as one the
                 // output lost, and play continues it.
@@ -1555,26 +1721,29 @@ impl Player {
                 Opened::Failed(failure) if failure.is_output() => {
                     self.output_failed(&failure);
                     // Where it waits, should it go down before it plays.
-                    return save_player_place(server, self.setup.player_id, self.waits_at());
+                    return save_player_place(server, self.setup.player_id, self.place());
                 }
                 Opened::Failed(failure) => {
                     if held {
-                        let now = (self.setup.clock.now_ms(), self.setup.timekeeper.mono_ms());
+                        let now = (self.setup.clock.now_ms(), self.mono());
                         self.recorder.close_held(EndReason::Error, now);
                         self.save(server);
                     }
                     self.report_failure(server, failure.to_string(), Some(failure.reason))?;
-                    self.position_ms = 0;
                     self.resume_listen = None;
+                    let next_mode = IdleMode::Buffering(StartReason::AutoAdvance, Wait::Starting);
                     match self.automatic_step(false) {
                         Advance::Stop => return self.stop_here(server),
                         Advance::Wrap => {
-                            self.phase = Phase::buffering(None);
+                            self.unload_phase(0, next_mode);
                             return self.wrap(StartReason::AutoAdvance, server, library);
                         }
-                        Advance::Play(next) => self.current = Some(next),
+                        Advance::Play(next) => {
+                            self.current = Some(next);
+                            self.unload_phase(0, next_mode);
+                        }
                     }
-                    self.start_reason = StartReason::AutoAdvance;
+                    reason = StartReason::AutoAdvance;
                 }
             }
         }
@@ -1585,6 +1754,8 @@ impl Player {
     fn open(
         &mut self,
         entry: &Entry,
+        reason: StartReason,
+        failed_fetch: &mut Option<(Id, String)>,
         library: &dyn Catalog,
         roots: &HashMap<String, PathBuf>,
     ) -> Result<Opened, Error> {
@@ -1602,12 +1773,7 @@ impl Player {
         // answers.
         if !copies.iter().any(|copy| copy.path(roots).is_some()) {
             let kept = self.fetched_copy(entry.appearance);
-            let failed = match &mut self.phase {
-                Phase::Buffering { unfetched, .. } => {
-                    unfetched.take_if(|(id, _)| *id == entry.entry_id)
-                }
-                _ => None,
-            };
+            let failed = failed_fetch.take_if(|(id, _)| *id == entry.entry_id);
             match (kept.is_empty(), failed, unreadable) {
                 (true, Some((_, why)), _) => {
                     return Ok(Opened::Failed(RenderError::new("no_copy_reachable", why)));
@@ -1626,7 +1792,7 @@ impl Player {
         }
         self.renderer.set_replay_gain(gain_for(entry));
         let mut failure = RenderError::new("no_copy_reachable", "no file of this track is here");
-        let from_ms = self.position_ms.max(0);
+        let from_ms = self.position().max(0);
         let mut elsewhere = false;
         let mut retry = false;
         for copy in copies {
@@ -1634,12 +1800,10 @@ impl Player {
                 elsewhere |= copy.is_elsewhere();
                 continue;
             };
-            let listen = self.facts(entry, &copy, self.start_reason)?;
+            let listen = self.facts(entry, &copy, reason)?;
             let span = self.next_span();
             let start = u64::try_from(from_ms).unwrap_or(0);
             let meta = meta(self.display.as_ref(), &copy, &path);
-            // A load opens the output, should the player have closed it.
-            self.output_closed = false;
             let arriving = copy.arriving().cloned();
             let loaded = match &arriving {
                 Some(arriving) => self
@@ -1671,17 +1835,19 @@ impl Player {
                     self.register(span, &mut listen, from_ms, continues);
                     return Ok(Opened::Loaded {
                         loaded: Box::new(Loaded {
-                            from_count: 0,
                             span,
-                            format,
-                            duration_ms,
                             from_ms,
-                            listen,
+                            from_count: 0,
                             ended: None,
-                            path,
-                            facts: copy.facts,
-                            arriving,
-                            meta,
+                            copy: TrackCopy {
+                                path,
+                                facts: copy.facts,
+                                arriving,
+                                meta,
+                                format,
+                                duration_ms,
+                                listen,
+                            },
                         }),
                         began_unsaid: continues.is_some(),
                     });
@@ -1690,21 +1856,23 @@ impl Player {
                 Err(error) if error.is_output() || error.is_cancelled() => {
                     return Ok(Opened::Failed(error));
                 }
-                // Fetched for another place in it: what this takes is not here
-                // yet, and is fetched first.
-                Err(error) if error.is_not_arrived() => {
-                    elsewhere = true;
-                    retry |= self.take_fetched(&copy).is_some_and(|fetch| fetch.retry);
-                }
                 Err(error) => {
-                    if let Some(fetch) = self.take_fetched(&copy) {
-                        library.discard_fetched(&copy);
-                        if fetch.retry {
-                            return Ok(Opened::Failed(error));
+                    self.phase.mark_output_opened(self.mono());
+                    if error.is_not_arrived() {
+                        // Fetched for another place in it: what this takes is not here
+                        // yet, and is fetched first.
+                        elsewhere = true;
+                        retry |= self.take_fetched(&copy).is_some_and(|fetch| fetch.retry);
+                    } else {
+                        if let Some(fetch) = self.take_fetched(&copy) {
+                            library.discard_fetched(&copy);
+                            if fetch.retry {
+                                return Ok(Opened::Failed(error));
+                            }
+                            retry = true;
                         }
-                        retry = true;
+                        failure = error;
                     }
-                    failure = error;
                 }
             }
         }
@@ -1726,9 +1894,13 @@ impl Player {
 
     fn user_pick(&mut self) {
         self.begin_run();
-        self.position_ms = 0;
+        self.phase.set_unloaded_position(0);
+        if let Phase::Unloaded(u) = &mut self.phase
+            && let IdleMode::Buffering(reason, _) = &mut u.mode
+        {
+            *reason = StartReason::UserPick;
+        }
         self.resume_listen = None;
-        self.start_reason = StartReason::UserPick;
     }
 
     /// Moves to the entry at `index` from its beginning, playing it if the
@@ -1742,11 +1914,15 @@ impl Player {
     ) -> Result<(), Error> {
         let playing = self.status().wants_sound();
         self.current = Some(index);
-        self.position_ms = 0;
+        self.phase.set_unloaded_position(0);
         self.resume_listen = None;
-        self.start_reason = reason;
         if playing {
-            self.start(server, library)?;
+            if let Phase::Unloaded(u) = &mut self.phase
+                && let IdleMode::Buffering(r, _) = &mut u.mode
+            {
+                *r = reason;
+            }
+            self.start(reason, server, library)?;
         } else {
             self.display = self.read_display(Some(library));
         }
@@ -1778,14 +1954,13 @@ impl Player {
     /// gives its answer.
     fn record_receipt(&self, server: &ServerStore, request: Request) -> Result<String, Error> {
         let answer = (request.answer)(self.summary());
-        let place = (self.entry_row(), self.position(), self.resume_listen);
         record_command(
             server,
             self.setup.player_id,
             request.command,
             request.method,
             answer.clone(),
-            Some(place),
+            Some(self.place()),
         )?;
         Ok(answer)
     }
@@ -1870,7 +2045,7 @@ impl Player {
         self.user_pick();
         self.fetched.clear();
         self.queue_changed();
-        self.start(server, library)?;
+        self.start(StartReason::UserPick, server, library)?;
         self.changed();
         Ok(Done {
             answer,
@@ -1904,18 +2079,18 @@ impl Player {
                 // Not if it was paused at the device first.
                 if matches!(self.phase, Phase::Playing(_)) {
                     self.recorder.paused();
-                    self.phase.pause_playing();
+                    self.phase.pause_playing(self.mono());
                 }
                 self.sync(server);
                 self.changed();
             }
             // Nothing plays yet. A fetch under way goes on, and play opens
             // the entry from where it waits.
-            Phase::Buffering { .. } => {
-                self.phase.pause_playing();
+            Phase::Unloaded(u) if matches!(u.mode, IdleMode::Buffering(..)) => {
+                self.phase.pause_playing(self.mono());
                 self.changed();
             }
-            Phase::Paused(_) | Phase::Stopped => {}
+            _ => {}
         }
         Ok(())
     }
@@ -1938,37 +2113,22 @@ impl Player {
             return self.receipt(server, request);
         }
         self.begin_run();
+        // A stale paused output would stall: close it so it reopens below.
+        if matches!(self.phase, Phase::PausedLoaded(..)) && self.renderer.stale() {
+            self.close_output();
+        }
         match &self.phase {
-            Phase::Paused(PausedTrack::Loaded(active)) => {
-                let span = active.loaded.span;
-                // A stale output would stall: it is closed, and opened again.
-                if !self.output_closed && self.renderer.stale() {
-                    self.close_output();
-                }
-                // Playing from here, a track that cannot be loaded again is
-                // opened afresh as play opens any.
-                let mut began_unsaid = self.phase.resume_paused();
-                let reopening = self.output_closed;
-                if reopening {
-                    let reopened = self.reopen(server, library);
-                    if !reopened.inspect_err(|_| self.phase.pause_playing())? {
-                        self.changed();
-                        return self.receipt(server, request);
-                    }
-                    if let Some(a) = self.phase.active_mut() {
-                        a.began_unsaid = true;
-                    }
-                    began_unsaid = true;
-                } else if let Err(failure) = self.renderer.check_unchanged(span) {
-                    self.fail_track(server, library, &failure)
-                        .inspect_err(|_| self.phase.pause_playing())?;
-                    if failure.is_cancelled() {
-                        self.phase.pause_playing();
+            Phase::PausedLoaded(track, _) => {
+                let span = track.loaded.span;
+                if let Err(failure) = self.renderer.check_unchanged(span) {
+                    if !failure.is_cancelled() {
+                        self.fail_track(server, library, &failure, true)?;
                     }
                     self.changed();
                     return self.receipt(server, request);
                 }
                 self.renderer.play();
+                let began_unsaid = self.phase.resume_loaded();
                 self.progress = self.renderer.progress();
                 // Through an output opened again, it is said to begin once
                 // it is heard, should that output never play: so too where
@@ -1978,21 +2138,22 @@ impl Player {
                 }
                 self.changed();
             }
-            _ => {
-                let library = library.ok_or(no_library())?;
-                // Paused before it was fetched, it starts for the reason it
-                // was to, or the one a skip or a queue edit gave it since.
-                if !matches!(self.phase, Phase::Paused(PausedTrack::Buffering { .. })) {
-                    self.start_reason = if self.resume_listen.is_some() {
-                        StartReason::Resume
-                    } else {
-                        StartReason::UserPick
-                    };
-                }
-                self.find_listener(server, library)?;
-                self.start(server, library)?;
+            Phase::PausedHeld(..) => {
+                self.reopen_held(Reopen::Resume, server, library)?;
                 self.changed();
             }
+            Phase::Unloaded(u) => {
+                let reason = match u.mode {
+                    IdleMode::Paused(Some((reason, _))) => reason,
+                    _ if self.resume_listen.is_some() => StartReason::Resume,
+                    _ => StartReason::UserPick,
+                };
+                let library = library.ok_or(no_library())?;
+                self.find_listener(server, library)?;
+                self.start(reason, server, library)?;
+                self.changed();
+            }
+            Phase::Playing(_) => {}
         }
         self.receipt(server, request)
     }
@@ -2004,10 +2165,9 @@ impl Player {
             return Ok(done);
         }
         self.sync(server);
-        if !matches!(self.phase, Phase::Stopped) {
+        if self.status() != Status::Stopped {
             self.leave(server, EndReason::Stopped);
-            self.phase = Phase::Stopped;
-            self.position_ms = 0;
+            self.stop_phase(0);
             self.resume_listen = None;
             self.fetched.clear();
             self.changed();
@@ -2030,8 +2190,7 @@ impl Player {
             self.recorder.leaves(library);
         }
         self.leave(server, EndReason::Stopped);
-        self.phase = Phase::Stopped;
-        self.position_ms = 0;
+        self.stop_phase(0);
         self.resume_listen = None;
         self.fetched.clear();
         self.display = None;
@@ -2081,43 +2240,33 @@ impl Player {
     ) -> Result<(), Error> {
         self.taken_at = None;
         self.seeks += 1;
+        // A stale output, paused, would never take the seek: close it so the
+        // held arm below moves its place.
+        if matches!(self.phase, Phase::PausedLoaded(..)) && self.renderer.stale() {
+            self.close_output();
+        }
         let Some(loaded) = self.phase.loaded().cloned() else {
-            // Nothing is open to say how long it is, but the library may
-            // know.
+            // Nothing is open to say how long it is, but the held copy or library may know.
             let end = self
-                .display
-                .as_ref()
-                .and_then(|track| track.duration_ms)
+                .phase
+                .track_copy()
+                .map(|copy| copy.duration_ms)
+                .or_else(|| self.display.as_ref().and_then(|track| track.duration_ms))
                 .unwrap_or(i64::MAX);
-            self.position_ms = position_ms.clamp(0, end.max(0));
-            self.fetch_from_here();
+            let target = position_ms.clamp(0, end.max(0));
+            self.phase.set_unloaded_position(target);
+            self.fetch_from_here(target);
             // A listen held while its track is opened afresh moves too.
-            self.recorder.seek_held(self.position_ms);
+            self.recorder.seek_held(target);
             self.sync(server);
             return Ok(());
         };
-        let target = position_ms.clamp(0, loaded.duration_ms);
-        // A stale output, paused, would never take the seek: it is closed.
-        if !self.output_closed && !self.status().wants_sound() && self.renderer.stale() {
-            self.close_output();
-        }
-        // With its output closed, the track is loaded again there on play.
-        if self.output_closed {
-            self.recorder.seek_held(target);
-            if let Some(a) = self.phase.active_mut() {
-                a.loaded.from_count = 0;
-                a.loaded.from_ms = target;
-                a.loaded.ended = Some(Played::default());
-                a.ran_out = None;
-            }
-            self.sync(server);
-            return Ok(());
-        }
+        let target = position_ms.clamp(0, loaded.copy.duration_ms);
         // Should the listen have ended by the time it begins, it opens
         // one of its own.
         let mut listen = Started {
             listen_id: new_id(self.setup.clock.now_ms(), &*self.setup.entropy)?,
-            ..loaded.listen.clone()
+            ..loaded.copy.listen.clone()
         };
         let span = self.next_span();
         self.recorder.note(cut);
@@ -2126,7 +2275,8 @@ impl Player {
             if failure.is_not_arrived() {
                 return self.wait_for_more(&loaded, Some(target), server, library);
             }
-            return self.fail_track(server, library, &failure);
+            let wants = self.status().wants_sound();
+            return self.fail_track(server, library, &failure, wants);
         }
         // The output may have begun the span replaced since the player last
         // took in what it said: this carries on whichever listen that is.
@@ -2136,11 +2286,13 @@ impl Player {
             a.loaded.from_count = 0;
             a.loaded.span = span;
             a.loaded.from_ms = target;
-            a.loaded.listen = listen;
+            a.loaded.copy.listen = listen;
             a.loaded.ended = None;
             // The renderer let a track queued after this one go: it is
             // prepared again at once.
-            a.prepared = None;
+            if a.next.is_prepared() {
+                a.next = NextTrack::None;
+            }
             a.ran_out = None;
         }
         self.sync(server);
@@ -2150,20 +2302,21 @@ impl Player {
 
     /// The current entry, waiting for its master, is to play from another place
     /// in it: that is fetched, and no longer the place it was to.
-    fn fetch_from_here(&mut self) {
+    fn fetch_from_here(&mut self, position_ms: i64) {
         let Some(fetch) = self
             .phase
             .fetching()
-            .filter(|fetch| self.awaits(*fetch) && fetch.position_ms != self.position_ms)
+            .filter(|fetch| self.awaits(*fetch) && fetch.position_ms != position_ms)
         else {
             return;
         };
         if let Some(entry) = self.entry().cloned() {
-            let next = self.ask(&entry, fetch.retry, Some(self.position_ms));
-            match &mut self.phase {
-                Phase::Buffering { fetching, .. }
-                | Phase::Paused(PausedTrack::Buffering { fetching, .. }) => *fetching = Some(next),
-                _ => {}
+            let next = self.ask(&entry, fetch.retry, Some(position_ms));
+            if let Phase::Unloaded(u) = &mut self.phase
+                && let IdleMode::Buffering(_, Wait::Fetching(current))
+                | IdleMode::Paused(Some((_, Wait::Fetching(current)))) = &mut u.mode
+            {
+                *current = next;
             }
         }
     }
@@ -2184,21 +2337,24 @@ impl Player {
         self.recorder.hold(loaded.span);
         self.renderer.unload();
         self.take_in();
-        self.position_ms = sought.unwrap_or_else(|| self.position());
+        let position_ms = sought.unwrap_or_else(|| self.position());
         if let Some(sought) = sought {
             self.recorder.seek_held(sought);
         }
-        self.phase = Phase::paused_buffering(None, false);
+        let reason = loaded.copy.listen.start_reason;
+        self.unload_phase(
+            position_ms,
+            IdleMode::Paused(Some((reason, Wait::Starting))),
+        );
         self.save(server);
-        self.start_reason = loaded.listen.start_reason;
         // What it continues is the listen held, if any.
         if self.open_listen().is_some() {
             self.resume_listen = None;
         }
         if wants {
-            self.start_entry(server, library, false)
+            self.start_entry(reason, None, server, library, false)
         } else {
-            save_player_place(server, self.setup.player_id, self.waits_at())
+            save_player_place(server, self.setup.player_id, self.place())
         }
     }
 
@@ -2240,8 +2396,7 @@ impl Player {
                             self.wrap(StartReason::UserPick, server, library)?;
                         }
                         None => {
-                            self.phase = Phase::Stopped;
-                            self.position_ms = 0;
+                            self.stop_phase(0);
                         }
                     }
                 }
@@ -2302,22 +2457,25 @@ impl Player {
         {
             self.clear_failed(server)?;
         }
-        if let Phase::Buffering { start_handoff, .. } = &mut self.phase
-            && *start_handoff
-        {
-            // Once: a start that fails leaves the player buffering on
-            // nothing, and settling pauses it there for play to try again.
-            *start_handoff = false;
-            let library = library.ok_or(no_library())?;
-            self.find_listener(server, library)?;
-            self.start(server, library)?;
-            self.changed();
-        } else if let Phase::Paused(PausedTrack::Buffering { start_handoff, .. }) = &mut self.phase
-            && *start_handoff
-        {
-            *start_handoff = false;
-            self.display = self.read_display(library);
-            self.changed();
+        if let Phase::Unloaded(u) = &mut self.phase {
+            match &mut u.mode {
+                IdleMode::Buffering(reason, w @ Wait::Handoff) => {
+                    // Once: a start that fails leaves the player buffering on
+                    // nothing, and settling pauses it there for play to try again.
+                    let reason = *reason;
+                    *w = Wait::Starting;
+                    let library = library.ok_or(no_library())?;
+                    self.find_listener(server, library)?;
+                    self.start(reason, server, library)?;
+                    self.changed();
+                }
+                IdleMode::Paused(Some((_, w @ Wait::Handoff))) => {
+                    *w = Wait::Starting;
+                    self.display = self.read_display(library);
+                    self.changed();
+                }
+                _ => {}
+            }
         }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(limit) = self.fail_at_position_ms
@@ -2397,42 +2555,35 @@ impl Player {
     /// `close_output_after_ms`, or at once if the output has gone stale.
     /// See "Audio pipeline" in docs/internals/playback.md.
     fn close_if_idle(&mut self) {
-        self.note_quiet();
-        let Some(since) = self.quiet_since else {
-            return;
+        let since = match &self.phase {
+            Phase::PausedLoaded(_, since) => *since,
+            Phase::Unloaded(u) => match u.output {
+                OutputStream::Open(Some(since)) => since,
+                _ => return,
+            },
+            _ => return,
         };
-        let quiet_for = self.setup.timekeeper.mono_ms() - since;
-        if !self.output_closed
-            && (quiet_for >= self.setup.close_output_after_ms || self.renderer.stale())
-        {
+        if self.mono() - since >= self.setup.close_output_after_ms || self.renderer.stale() {
             self.close_output();
-        }
-    }
-
-    /// Notes from when the player has wanted no sound, as its status says.
-    fn note_quiet(&mut self) {
-        if self.status().wants_sound() {
-            self.quiet_since = None;
-        } else if self.quiet_since.is_none() {
-            self.quiet_since = Some(self.setup.timekeeper.mono_ms());
         }
     }
 
     /// Lets the output go while nothing plays. A track loaded, paused, is
     /// let go with it, but its listen stays open, and play loads it again
     /// where it was: nothing the state says changes.
-    fn close_output(&mut self) {
-        if self.renderer.close() {
-            self.output_closed = true;
-            if let Some(a) = self.phase.active_mut() {
-                // Before its span's end is taken in.
-                self.recorder.hold(a.loaded.span);
-                // The renderer let it go with the track; it is prepared
-                // again once the output is open.
-                a.prepared = None;
-            }
+    fn close_output(&mut self) -> bool {
+        if !self.renderer.close() {
+            self.take_in();
+            return false;
+        }
+        if let Some(loaded) = self.phase.loaded() {
+            // Before its span's end is taken in.
+            self.recorder.hold(loaded.span);
         }
         self.take_in();
+        let pos = self.position();
+        self.phase.mark_output_closed(pos);
+        true
     }
 
     /// An output told to play that has not asked for a frame since, its
@@ -2451,115 +2602,110 @@ impl Player {
         if a.reopened_stale || !self.renderer.stale() {
             return Ok(());
         }
-        let output = (
-            self.renderer.name(),
-            self.renderer.rate(),
-            self.renderer.channels(),
-        );
         // Before it opens again: should it move on, the next track resets it.
+        let began_unsaid = a.began_unsaid;
         a.reopened_stale = true;
-        self.close_output();
-        let reopened = self.output_closed
-            && self
-                .reopen(server, library)
-                .inspect_err(|_| self.phase.pause_playing())?;
-        if reopened {
-            self.renderer.play();
+        let output = self.output_info();
+        if !self.close_output() {
+            return Ok(());
         }
-        let now = (
-            self.renderer.name(),
-            self.renderer.rate(),
-            self.renderer.channels(),
-        );
-        if !reopened || now != output {
+        let reopened = self.reopen_held(Reopen::Stale { began_unsaid }, server, library)?;
+        if !reopened || self.output_info() != output {
             self.changed();
         }
         Ok(())
     }
 
-    /// Opens the output again under the loaded track, closed under it, and
-    /// loads the track where it was, as a span that carries its listen on.
-    /// Whether it loaded. An output that cannot be opened leaves the player
-    /// waiting on it. A file that cannot be read again, as a master a
-    /// satellite kept and has since let go, is not blamed: the entry is
-    /// opened afresh from its copies, as play opens any, and its listen
-    /// carries on in the same audio. The next track is prepared at the next
-    /// tick, so that nothing but the output is opened before it plays.
-    fn reopen(
+    /// Opens the output again under a paused track whose output was closed,
+    /// loading it where it was as a span that carries its listen on, and plays
+    /// it. Returns whether it reopened and began playing. An output that cannot
+    /// be opened leaves the player waiting on it. A missing or unarrived file
+    /// is not blamed: the entry is opened afresh from its copies, and its
+    /// listen carries on in the same audio. The next track is prepared at the
+    /// next tick, so nothing but the output is opened before it plays.
+    fn reopen_held(
         &mut self,
+        how: Reopen,
         server: &ServerStore,
         library: Option<&dyn Catalog>,
     ) -> Result<bool, Error> {
-        let Some(loaded) = self.phase.loaded().cloned() else {
+        let (reopened_stale, began_unsaid) = match how {
+            Reopen::Resume => (false, true),
+            Reopen::Stale { began_unsaid } => (true, began_unsaid),
+        };
+        let listen_id = new_id(self.setup.clock.now_ms(), &*self.setup.entropy)?;
+        let Phase::PausedHeld(mut copy, from_ms, next_fetch) = self.phase.take() else {
             return Ok(false);
         };
-        let from_ms = self.position();
         if let Some(entry) = self.entry() {
             self.renderer.set_replay_gain(gain_for(entry));
         }
         // Should no listen have begun yet, it opens one of its own.
         let mut listen = Started {
-            listen_id: new_id(self.setup.clock.now_ms(), &*self.setup.entropy)?,
-            ..loaded.listen.clone()
+            listen_id,
+            ..copy.listen.clone()
         };
         let span = self.next_span();
         let start = u64::try_from(from_ms).unwrap_or(0);
-        self.output_closed = false;
-        let opened = match &loaded.arriving {
-            Some(arriving) => {
-                self.renderer
-                    .load_arriving(&loaded.path, arriving, &loaded.meta, start, span)
-            }
+        let opened = match &copy.arriving {
+            Some(arriving) => self
+                .renderer
+                .load_arriving(&copy.path, arriving, &copy.meta, start, span),
             None => self
                 .renderer
-                .load(&loaded.path, loaded.facts, &loaded.meta, start, span),
+                .load(&copy.path, copy.facts, &copy.meta, start, span),
         };
         match opened {
             Ok(_) => {}
-            Err(failure) if failure.is_cancelled() => {
-                self.output_closed = true;
-                self.phase.pause_playing();
-                return Ok(false);
-            }
-            Err(failure) if failure.is_output() => {
-                self.lose_output(server, &failure)?;
-                return Ok(false);
-            }
             // Gone, as a master a satellite kept and has let go is, or still
             // arriving where it is to play from: the entry is opened afresh. A
             // file changed is never played under the listen of the one it
             // replaced.
             Err(failure) if failure.reason == "missing" || failure.is_not_arrived() => {
-                self.position_ms = from_ms;
-                self.phase = Phase::buffering(None);
-                let library = library.ok_or(no_library())?;
-                self.start_reason = loaded.listen.start_reason;
+                let reason = copy.listen.start_reason;
                 // What it continues is the listen held, if any.
                 if self.open_listen().is_some() {
                     self.resume_listen = None;
                 }
-                self.start_entry(server, library, false)?;
+                self.phase.mark_output_opened(self.mono());
+                self.unload_phase(from_ms, IdleMode::Buffering(reason, Wait::Starting));
+                let Some(library) = library else {
+                    self.phase.pause_playing(self.mono());
+                    return Err(no_library());
+                };
+                self.start_entry(reason, None, server, library, false)
+                    .inspect_err(|_| self.phase.pause_playing(self.mono()))?;
                 return Ok(false);
             }
             Err(failure) => {
-                self.fail_track(server, library, &failure)?;
+                self.phase = Phase::PausedHeld(copy, from_ms, next_fetch);
+                self.fail_track(server, library, &failure, true)
+                    .inspect_err(|_| self.phase.pause_playing(self.mono()))?;
                 return Ok(false);
             }
         }
         let continues = self.open_listen();
         self.register(span, &mut listen, from_ms, continues);
-        if let Some(cur) = self.phase.loaded_mut() {
-            *cur = Loaded {
-                from_count: 0,
-                span,
-                from_ms,
-                listen,
-                ended: None,
-                ..loaded
-            };
-        }
-        self.output_failing = None;
+        copy.listen = listen;
+        let loaded = Loaded {
+            span,
+            from_ms,
+            from_count: 0,
+            ended: None,
+            copy: *copy,
+        };
+        let next = next_fetch.map_or(NextTrack::None, NextTrack::Fetching);
+        let mono = self.mono();
+        self.phase = Phase::PausedLoaded(
+            ActiveTrack::new(loaded, next, reopened_stale, began_unsaid),
+            mono,
+        );
         self.clear_failed(server)?;
+        self.renderer.play();
+        if let Phase::PausedLoaded(track, _) = self.phase.take() {
+            self.phase = Phase::Playing(track);
+        }
+        self.progress = self.renderer.progress();
         Ok(true)
     }
 
@@ -2606,12 +2752,12 @@ impl Player {
     /// so none is marked and the player does not move on. It waits, paused where it
     /// is, and says why until a track opens on the output again.
     fn output_failed(&mut self, failure: &RenderError) {
-        self.phase = Phase::Paused(PausedTrack::Idle);
+        let pos = self.position();
         let since_ms = self
-            .output_failing
-            .as_ref()
+            .phase
+            .output_failing()
             .map_or_else(|| self.setup.clock.now_ms(), |failing| failing.since_ms);
-        self.output_failing = Some(OutputFailing {
+        let failing = OutputFailing {
             since_ms,
             detail: failure.message.clone(),
             reason: failure.fault.as_ref().map(|fault| fault.reason),
@@ -2619,6 +2765,12 @@ impl Player {
                 .fault
                 .as_ref()
                 .and_then(|fault| fault.source.clone()),
+        };
+        self.phase = Phase::Unloaded(Unloaded {
+            position_ms: pos,
+            output: OutputStream::Closed,
+            failing: Some(failing),
+            mode: IdleMode::Paused(None),
         });
         if let Some(entry) = self.entry().map(|entry| entry.entry_id) {
             self.events.push(PlayerEvent::Failed {
@@ -2635,14 +2787,14 @@ impl Player {
     fn lose_output(&mut self, server: &ServerStore, failure: &RenderError) -> Result<(), Error> {
         self.leave(server, EndReason::OutputLost);
         self.output_failed(failure);
-        save_player_place(server, self.setup.player_id, self.waits_at())
+        save_player_place(server, self.setup.player_id, self.place())
     }
 
     /// Says which copy the track in hand was played from, as it is found that
     /// it cannot be played on.
     fn blame_copy(&self, library: Option<&dyn Catalog>) {
-        if let (Some(loaded), Some(library)) = (self.phase.loaded(), library) {
-            library.could_not_play(loaded.listen.source_item, loaded.listen.source_revision);
+        if let (Some(copy), Some(library)) = (self.phase.track_copy(), library) {
+            library.could_not_play(copy.listen.source_item, copy.listen.source_revision);
         }
     }
 
@@ -2655,6 +2807,7 @@ impl Player {
         server: &ServerStore,
         library: Option<&dyn Catalog>,
         failure: &RenderError,
+        wants_sound: bool,
     ) -> Result<(), Error> {
         if failure.is_cancelled() {
             // Cancelled before changing transport (e.g. UPnP file check on
@@ -2669,13 +2822,20 @@ impl Player {
             self.blame_copy(library);
         }
         self.leave(server, EndReason::Error);
+        if wants_sound && !self.status().wants_sound() {
+            let pos = self.position();
+            self.phase.mark_output_opened(self.mono());
+            self.unload_phase(
+                pos,
+                IdleMode::Buffering(StartReason::AutoAdvance, Wait::Starting),
+            );
+        }
         self.report_failure(server, failure.to_string(), Some(failure.reason))?;
         self.advance(false, server, library)
     }
 
     fn stop_here(&mut self, server: &ServerStore) -> Result<(), Error> {
-        self.phase = Phase::Stopped;
-        self.position_ms = 0;
+        self.stop_phase(0);
         self.resume_listen = None;
         save_player_place(server, self.setup.player_id, (self.entry_row(), 0, None))
     }
@@ -2757,26 +2917,28 @@ impl Player {
     /// a lookahead that failed tried again, and where the output has run into
     /// it already, when the join takes it wherever it is.
     fn forget_prepared(&mut self) {
-        let Some(prepared) = self.phase.active().and_then(|a| a.prepared.as_ref()) else {
+        let Some((entry_id, decided)) = self.phase.active().and_then(|a| match &a.next {
+            NextTrack::Loaded(entry_id, loaded, _) => {
+                Some((*entry_id, Some(loaded.copy.listen.start_reason)))
+            }
+            NextTrack::Declined(entry_id) => Some((*entry_id, None)),
+            NextTrack::None | NextTrack::Fetching(_) => None,
+        }) else {
             return;
         };
-        let decided = prepared
-            .loaded
-            .as_ref()
-            .map(|loaded| loaded.listen.start_reason);
         let follows = self.following().and_then(|index| {
             let entry = self.queue.get(index)?.entry_id;
             Some((entry, self.follows_by(index)))
         });
         if follows.is_some_and(|(entry, reason)| {
-            entry == prepared.entry_id && decided.is_none_or(|decided| decided == reason)
+            entry == entry_id && decided.is_none_or(|decided| decided == reason)
         }) {
             return;
         }
         if self.renderer.cancel_next()
             && let Some(a) = self.phase.active_mut()
         {
-            a.prepared = None;
+            a.next = NextTrack::None;
         }
     }
 
@@ -2789,11 +2951,7 @@ impl Player {
             tracing::warn!(%error, "could not prepare next track for gapless transition");
             let next = self.following().and_then(|index| self.queue.get(index));
             if let (Some(entry_id), Some(a)) = (next.map(|e| e.entry_id), self.phase.active_mut()) {
-                a.prepared = Some(Prepared {
-                    entry_id,
-                    loaded: None,
-                    display: None,
-                });
+                a.next = NextTrack::Declined(entry_id);
             }
         }
     }
@@ -2810,12 +2968,10 @@ impl Player {
         let Some(library) = library else {
             return Ok(());
         };
-        // A track whose output was closed is joined to once it is open.
-        if self.output_closed
-            || !self
-                .phase
-                .active()
-                .is_some_and(|a| a.prepared.is_none() && a.ran_out.is_none())
+        if !self
+            .phase
+            .active()
+            .is_some_and(|a| !a.next.is_prepared() && a.ran_out.is_none())
         {
             return Ok(());
         }
@@ -2825,17 +2981,17 @@ impl Player {
         }) else {
             // Nothing follows: a fetch for what did is let go.
             if let Some(a) = self.phase.active_mut() {
-                a.fetching_next = None;
+                a.next = NextTrack::None;
             }
             return Ok(());
         };
         // Its master is being fetched: it is asked for once. One fetched
         // for an entry that no longer follows is let go.
-        match self.phase.active().and_then(|a| a.fetching_next) {
+        match self.phase.active().and_then(|a| a.next.fetching()) {
             Some(fetch) if fetch.entry == entry.entry_id => return Ok(()),
             Some(_) => {
                 if let Some(a) = self.phase.active_mut() {
-                    a.fetching_next = None;
+                    a.next = NextTrack::None;
                 }
             }
             None => {}
@@ -2855,7 +3011,7 @@ impl Player {
             // Fetched once the current track is heard, and joined then.
             let fetch = self.ask(&entry, false, None);
             if let Some(a) = self.phase.active_mut() {
-                a.fetching_next = Some(fetch);
+                a.next = NextTrack::Fetching(fetch);
             }
             return Ok(());
         }
@@ -2887,17 +3043,19 @@ impl Player {
                     };
                     self.register(span, &mut listen, 0, None);
                     opened = Some(Loaded {
-                        from_count: 0,
                         span,
-                        format,
-                        duration_ms,
                         from_ms: 0,
-                        listen,
+                        from_count: 0,
                         ended: None,
-                        path,
-                        facts: copy.facts,
-                        arriving,
-                        meta,
+                        copy: TrackCopy {
+                            path,
+                            facts: copy.facts,
+                            arriving,
+                            meta,
+                            format,
+                            duration_ms,
+                            listen,
+                        },
                     });
                     break;
                 }
@@ -2936,16 +3094,15 @@ impl Player {
         if opened.is_none() && !declined && copies.iter().any(Copy::is_elsewhere) {
             let fetch = self.ask(&entry, retry, None);
             if let Some(a) = self.phase.active_mut() {
-                a.fetching_next = Some(fetch);
+                a.next = NextTrack::Fetching(fetch);
             }
             return Ok(());
         }
         if let Some(a) = self.phase.active_mut() {
-            a.prepared = Some(Prepared {
-                entry_id: entry.entry_id,
-                loaded: opened,
-                display,
-            });
+            a.next = match opened {
+                Some(loaded) => NextTrack::Loaded(entry.entry_id, Box::new(loaded), display),
+                None => NextTrack::Declined(entry.entry_id),
+            };
         }
         Ok(())
     }
@@ -2975,8 +3132,11 @@ impl Player {
     /// the second's.
     pub fn wanted(&self) -> Option<Fetch> {
         match &self.phase {
-            Phase::Buffering { fetching, .. } => fetching.filter(|fetch| self.awaits(*fetch)),
-            Phase::Playing(a) if self.heard() => a.fetching_next,
+            Phase::Unloaded(u) => match u.mode {
+                IdleMode::Buffering(_, Wait::Fetching(f)) if self.awaits(f) => Some(f),
+                _ => None,
+            },
+            Phase::Playing(a) if self.heard() => a.next.fetching(),
             _ => None,
         }
     }
@@ -2984,10 +3144,10 @@ impl Player {
     /// Whether the current entry waits for its master, to play or paused
     /// before it could.
     fn waits_for_master(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Buffering { .. } | Phase::Paused(PausedTrack::Buffering { .. })
-        )
+        let Phase::Unloaded(u) = &self.phase else {
+            return false;
+        };
+        matches!(u.mode, IdleMode::Buffering(..) | IdleMode::Paused(Some(_)))
     }
 
     /// Whether the player still waits for `fetch`, playing or paused.
@@ -2995,10 +3155,8 @@ impl Player {
         let current = self
             .phase
             .fetching()
-            .filter(|_| self.waits_for_master())
             .filter(|fetching| self.entry().is_some_and(|on| on.entry_id == fetching.entry));
-        let next = self.phase.active().and_then(|a| a.fetching_next);
-        current == Some(fetch) || next == Some(fetch)
+        current == Some(fetch) || self.phase.next_fetching() == Some(fetch)
     }
 
     /// The tracks whose masters the player waits for, and reads nothing of yet.
@@ -3006,11 +3164,7 @@ impl Player {
         let current = self
             .current_appearance()
             .filter(|_| self.waits_for_master());
-        let next = self
-            .phase
-            .active()
-            .and_then(|a| a.fetching_next)
-            .map(|fetch| fetch.appearance);
+        let next = self.phase.next_fetching().map(|fetch| fetch.appearance);
         current.into_iter().chain(next).collect()
     }
 
@@ -3037,19 +3191,19 @@ impl Player {
     ) -> Result<Vec<PlayerEvent>, Error> {
         self.sync(server);
         let current = self.entry().map(|entry| entry.appearance);
-        let waiting = matches!(self.phase, Phase::Buffering { .. })
+        let waiting = self.status() == Status::Buffering
             && match &outcome {
                 Ok(_) => current == Some(fetch.appearance),
                 Err(_) => self.phase.fetching() == Some(fetch),
             };
         let next = self.following().and_then(|index| self.queue.get(index));
-        let joins = self.phase.active().is_some_and(|a| a.prepared.is_none())
+        let joins = self.phase.active().is_some_and(|a| !a.next.is_prepared())
             && next.is_some_and(|next| next.appearance == fetch.appearance);
         // A failure is for the entry that asked, not another of its track.
         let next_asked = joins && next.is_some_and(|next| next.entry_id == fetch.entry);
         // A copy fetched answers whatever asked for its track; a failure only
         // the attempt that asked.
-        let asked_next = self.phase.active().and_then(|a| a.fetching_next) == Some(fetch);
+        let asked_next = self.phase.next_fetching() == Some(fetch);
         // Still arriving, for a track left since it was fetched: kept, it would
         // go on arriving for nothing.
         let left = !(waiting || joins || self.awaits(fetch));
@@ -3059,56 +3213,49 @@ impl Player {
         {
             return Ok(self.take_events());
         }
-        if let Some(a) = self.phase.active_mut()
-            && (asked_next
-                || (outcome.is_ok()
-                    && a.fetching_next
-                        .is_some_and(|asked| asked.appearance == fetch.appearance)))
-        {
-            a.fetching_next = None;
+        if self.phase.next_fetching().is_some_and(|asked| {
+            asked == fetch || (outcome.is_ok() && asked.appearance == fetch.appearance)
+        }) {
+            self.phase.clear_next_fetching();
         }
         if waiting && library.is_none() {
             return Err(no_library());
         }
-        match outcome {
-            Ok(copy) => self.keep_fetched(fetch, copy),
-            Err(why) if waiting => {
-                if let Phase::Buffering { unfetched, .. } = &mut self.phase {
-                    *unfetched = Some((fetch.entry, why));
-                }
+        let failed_fetch = match outcome {
+            Ok(copy) => {
+                self.keep_fetched(fetch, copy);
+                None
             }
+            Err(why) if waiting => Some((fetch.entry, why)),
             // Fetched again when its turn comes.
             Err(_) if next_asked && asked_next => {
                 if let Some(a) = self.phase.active_mut() {
-                    a.prepared = Some(Prepared {
-                        entry_id: fetch.entry,
-                        loaded: None,
-                        display: None,
-                    });
+                    a.next = NextTrack::Declined(fetch.entry);
                 }
                 return Ok(self.take_events());
             }
             Err(_) => return Ok(self.take_events()),
-        }
+        };
         if waiting {
             let library = library.ok_or(no_library())?;
-            if let Phase::Buffering { fetching, .. } = &mut self.phase {
-                *fetching = None;
-            }
-            let started = self.start(server, library);
-            if let Phase::Buffering { unfetched, .. } = &mut self.phase {
-                *unfetched = None;
-            }
-            if let Err(error) = started {
+            let Phase::Unloaded(u) = &mut self.phase else {
+                return Ok(self.take_events());
+            };
+            let IdleMode::Buffering(reason, wait) = &mut u.mode else {
+                return Ok(self.take_events());
+            };
+            let reason = *reason;
+            *wait = Wait::Starting;
+            if let Err(error) = self.start_entry(reason, failed_fetch, server, library, true) {
                 // Paused where it waits, not buffering for nothing — preserving
                 // any track already loaded into the renderer, which settling
                 // says.
-                self.phase.pause_playing();
+                self.phase.pause_playing(self.mono());
                 return Err(error);
             }
             // Where it is now, should it go down before a frame is heard:
             // another entry, if this one could not be fetched.
-            save_player_place(server, self.setup.player_id, self.waits_at())?;
+            save_player_place(server, self.setup.player_id, self.place())?;
             self.changed();
         } else if joins {
             self.try_prepare_next(server, library);
@@ -3128,32 +3275,30 @@ impl Player {
         server: &ServerStore,
     ) -> Result<Vec<PlayerEvent>, Error> {
         self.sync(server);
-        let waiting =
-            matches!(self.phase, Phase::Buffering { .. }) && self.phase.fetching() == Some(fetch);
-        let next = self.following().and_then(|index| self.queue.get(index));
-        let next_asked = self.phase.active().is_some_and(|a| a.prepared.is_none())
-            && next.is_some_and(|next| next.entry_id == fetch.entry);
-        let asked_next = self.phase.active().and_then(|a| a.fetching_next) == Some(fetch);
-        if asked_next && let Some(a) = self.phase.active_mut() {
-            a.fetching_next = None;
-        }
-        if waiting {
+        if self.status() == Status::Buffering && self.phase.fetching() == Some(fetch) {
             self.events.push(PlayerEvent::Failed {
                 entry: fetch.entry,
                 reason: why,
             });
-            self.phase = Phase::paused_buffering(None, false);
-            save_player_place(server, self.setup.player_id, self.waits_at())?;
+            if let Phase::Unloaded(u) = &self.phase
+                && let IdleMode::Buffering(reason, _) = u.mode
+            {
+                self.unload_phase(
+                    u.position_ms,
+                    IdleMode::Paused(Some((reason, Wait::Starting))),
+                );
+            }
+            save_player_place(server, self.setup.player_id, self.place())?;
             self.changed();
-        } else if next_asked
-            && asked_next
-            && let Some(a) = self.phase.active_mut()
-        {
-            a.prepared = Some(Prepared {
-                entry_id: fetch.entry,
-                loaded: None,
-                display: None,
-            });
+        } else if self.phase.next_fetching() == Some(fetch) {
+            self.phase.clear_next_fetching();
+            let next_asked = self
+                .following()
+                .and_then(|index| self.queue.get(index))
+                .is_some_and(|next| next.entry_id == fetch.entry);
+            if next_asked && let Some(a) = self.phase.active_mut() {
+                a.next = NextTrack::Declined(fetch.entry);
+            }
         }
         Ok(self.take_events())
     }
@@ -3219,8 +3364,9 @@ impl Player {
         }
         self.leave(server, EndReason::Shutdown);
         if self.current.is_some() {
-            self.phase = Phase::Paused(PausedTrack::Idle);
-            save_player_place(server, self.setup.player_id, self.waits_at())?;
+            let pos = self.position();
+            self.unload_phase(pos, IdleMode::Paused(None));
+            save_player_place(server, self.setup.player_id, self.place())?;
         }
         Ok(self.take_events())
     }

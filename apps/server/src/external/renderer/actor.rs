@@ -81,8 +81,14 @@ impl Actor {
             if let Action::Uri { next, uri, .. } = &command.action
                 && !uri.is_empty()
             {
-                let track = if *next { &s.next } else { &s.current };
-                let Some(track) = track.as_ref().filter(|t| &t.uri == uri) else {
+                let track = s.loaded().and_then(|s| {
+                    if *next {
+                        s.next.as_ref().map(|n| n.track.as_ref())
+                    } else {
+                        Some(&s.current)
+                    }
+                });
+                let Some(track) = track.filter(|t| &t.uri == uri) else {
                     return;
                 };
                 if device.is_some()
@@ -102,34 +108,37 @@ impl Actor {
             return;
         }
         match &command.action {
-            Action::Play => {
-                s.activated = true;
-                if result.is_ok() && s.transport.value == Some(true) {
-                    let until = Instant::now() + s.timing.control_settle;
-                    s.transport.command(true, until);
-                }
-                if s.transport.value != Some(false)
-                    && (s.restart_at.is_some() || s.current.as_ref().is_some_and(|t| !t.began))
-                {
-                    s.loading.get_or_insert_with(Instant::now);
-                }
-            }
-            Action::Pause => {
-                if result.is_ok() && s.transport.value == Some(false) {
-                    let until = Instant::now() + s.timing.control_settle;
-                    s.transport.command(false, until);
+            Action::Play | Action::Pause => {
+                let settle = s.timing.control_settle;
+                let want = matches!(command.action, Action::Play);
+                if let Some(session) = s.loaded_mut() {
+                    if result.is_ok() && session.transport.value == Some(want) {
+                        session.transport.command(want, Instant::now() + settle);
+                    }
+                    if want
+                        && let LoadedStage::Starting {
+                            activated,
+                            deadline,
+                            ..
+                        } = &mut session.stage
+                    {
+                        *activated = true;
+                        if session.transport.value != Some(false) {
+                            deadline.get_or_insert_with(Instant::now);
+                        }
+                    }
                 }
             }
             Action::Seek { .. } => {
-                let now = Instant::now();
-                s.settling = result.is_ok().then_some(now + s.timing.seek_settle);
-                if let Some(track) = &mut s.current {
-                    track.sampled = Some(now);
-                }
+                s.finish_seek(Some(command.serial), result.is_ok(), Instant::now());
             }
             Action::Uri {
                 next: true, uri, ..
-            } if result.is_err() && s.next.as_ref().is_some_and(|t| &t.uri == uri) => {
+            } if result.is_err()
+                && s.loaded()
+                    .and_then(|session| session.next.as_ref())
+                    .is_some_and(|n| &n.track.uri == uri) =>
+            {
                 s.discard_next();
             }
             Action::Uri { next: false, .. } => {
@@ -160,10 +169,9 @@ impl Actor {
                 if s.serial != self.serial {
                     return;
                 }
-                if s.current
-                    .as_ref()
-                    .is_some_and(|t| t.file.allowed_audio_ip != ip && t.uri == info.uri)
-                    && info.external_source().is_none()
+                if s.loaded().is_some_and(|session| {
+                    session.current.file.allowed_audio_ip != ip && session.current.uri == info.uri
+                }) && info.external_source().is_none()
                 {
                     match stream_endpoint(self.listener, ip)
                         .and_then(|endpoint| s.relocate(&self.tokens, endpoint, ip))
@@ -198,49 +206,43 @@ impl Actor {
             let instant = now();
             let info = match observed {
                 Ok(info) => {
-                    s.poll_failed = None;
+                    if let Some(session) = s.loaded_mut() {
+                        session.poll_failed = None;
+                    }
                     info
                 }
                 Err(error) => {
-                    if s.current.is_some() && !s.startup_failed(instant) && s.loading.is_none() {
-                        let since = *s.poll_failed.get_or_insert(instant);
-                        if instant.saturating_duration_since(since) >= s.timing.poll_grace {
-                            s.fail(control_error(error));
-                        }
+                    if s.startup_failed(instant) {
+                        return;
+                    }
+                    let grace = s.timing.poll_grace;
+                    if let Some(session) = s.loaded_mut()
+                        && session.stage.startup_deadline().is_none()
+                        && instant
+                            .saturating_duration_since(*session.poll_failed.get_or_insert(instant))
+                            >= grace
+                    {
+                        s.fail(control_error(error));
                     }
                     return;
                 }
             };
-            if s.current.is_none() {
+            if s.loaded().is_none() {
                 s.observe_volume(&info, instant);
                 return;
             }
             let seek = s.observe(&info, instant);
-            let next = if s.playing {
-                s.deferred_next.take()
-            } else {
-                None
-            };
+            let next = s.take_deferred_next();
             (seek, next, s.epoch)
         };
         if let (Some(ms), Some(device)) = (seek, device) {
             let result = device.seek(ms).await;
             let mut s = lock(&self.shared);
             if s.serial == self.serial {
-                match result {
-                    Ok(()) => {
-                        let at = now();
-                        s.settling = Some(at + s.timing.seek_settle);
-                        if let Some(track) = &mut s.current {
-                            track.sampled = Some(at);
-                        }
-                    }
-                    Err(error) => {
-                        s.settling = None;
-                        s.seek_from_rel = None;
-                        tracing::debug!(%error, "renderer declined the initial seek");
-                    }
-                }
+                s.finish_seek(None, result.is_ok(), now());
+            }
+            if let Err(error) = result {
+                tracing::debug!(%error, "renderer declined the initial seek");
             }
         }
         if let Some(action) = next {

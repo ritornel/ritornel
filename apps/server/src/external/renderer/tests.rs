@@ -485,7 +485,15 @@ async fn prepared_track_is_advertised_after_playing_and_a_missed_join_drains() {
             .unwrap()
             .is_some()
     );
-    let next = lock(&r.output.shared).next.as_ref().unwrap().uri.clone();
+    let next = lock(&r.output.shared)
+        .loaded()
+        .unwrap()
+        .next
+        .as_ref()
+        .unwrap()
+        .track
+        .uri
+        .clone();
     r.output.play();
     r.flush().await;
     assert!(r.calls("SetNextAVTransportURI", "NextURI").is_empty());
@@ -556,9 +564,9 @@ async fn successful_poll_resets_the_failure_window_and_buffering_has_its_own_dea
     r.mock.set("CurrentTransportState", "STOPPED");
     r.load(0).await;
     lock(&r.output.shared)
-        .current
-        .as_ref()
+        .loaded()
         .unwrap()
+        .current
         .file
         .audio_hits
         .store(1, std::sync::atomic::Ordering::Relaxed);
@@ -1338,4 +1346,140 @@ async fn verify_in_flight_waits_for_slot_and_honors_cancel() {
         .expect_err("waiting on wedged verify slot must abort promptly on cancel");
     stopper.join().unwrap();
     assert_eq!(err.reason, "cancelled");
+}
+
+#[tokio::test]
+async fn drain_resets_phase_to_idle_and_revokes_grants() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    let first = r.uri();
+    r.playing().await;
+    assert!(
+        r.output
+            .queue_next(&r.audio, r.facts, &r.meta, 2)
+            .unwrap()
+            .is_some()
+    );
+    r.flush().await;
+    let second = lock(&r.output.shared)
+        .loaded()
+        .unwrap()
+        .next
+        .as_ref()
+        .unwrap()
+        .track
+        .uri
+        .clone();
+    assert!(r.live(&first) && r.live(&second));
+
+    r.mock.set("RelTime", "00:00:59");
+    r.mock.set("CurrentTransportState", "STOPPED");
+    r.poll(1000).await;
+
+    assert!(!r.live(&first) && !r.live(&second));
+    let events = r.output.drain();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Ended {
+            span: 1,
+            end: End::Drained,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Ended {
+            span: 2,
+            end: End::Replaced,
+            ..
+        }
+    )));
+    let state = lock(&r.output.shared);
+    assert!(matches!(state.phase, TrackPhase::Idle));
+    assert!(state.lost().is_none());
+    assert_eq!(state.poll_interval(), state.timing.poll * 5);
+}
+
+#[tokio::test]
+async fn fault_revokes_grants_and_keeps_progress_until_unload() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    let first = r.uri();
+    r.playing().await;
+    r.mock.set("RelTime", "00:00:02");
+    r.poll(2000).await;
+    assert!(
+        r.output
+            .queue_next(&r.audio, r.facts, &r.meta, 2)
+            .unwrap()
+            .is_some()
+    );
+    r.flush().await;
+    let second = lock(&r.output.shared)
+        .loaded()
+        .unwrap()
+        .next
+        .as_ref()
+        .unwrap()
+        .track
+        .uri
+        .clone();
+    r.output.drain();
+
+    r.mock.set("PlayMedium", "SPOTIFY");
+    r.poll(1000).await;
+    assert!(!r.live(&first) && !r.live(&second));
+    assert!(matches!(
+        lock(&r.output.shared).phase,
+        TrackPhase::Faulted { .. }
+    ));
+    let progress = r.output.progress();
+    assert_eq!(progress.span, 1);
+    assert_eq!(progress.played, Played::Millis(2000));
+    assert!(progress.lost.is_some());
+
+    r.output.unload();
+    r.flush().await;
+    assert!(matches!(lock(&r.output.shared).phase, TrackPhase::Idle));
+    assert!(r.output.drain().iter().any(|e| matches!(
+        e,
+        Event::Ended {
+            span: 1,
+            end: End::Replaced,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn earlier_rejected_seek_does_not_defeat_settling_for_newer_seek() {
+    let mut r = Rig::new(false).await;
+    r.load(0).await;
+    r.playing().await;
+    r.output.drain();
+
+    // Queue two seeks before the actor executes the first SOAP request.
+    r.output.seek(1, 10_000, 2).unwrap();
+    r.output.seek(2, 30_000, 3).unwrap();
+
+    // Reject only the first seek, then accept the second.
+    let first = r.actor.commands.try_recv().unwrap();
+    let second = r.actor.commands.try_recv().unwrap();
+    r.mock.firmware.lock().unwrap().faults.insert("Seek".into());
+    r.actor.control(first).await;
+    r.mock.firmware.lock().unwrap().faults.remove("Seek");
+    r.actor.control(second).await;
+    r.output.drain();
+
+    // A stale 0s sample followed by arrival at 31s must stay inside settling
+    // and produce no spurious RemoteSeek events.
+    r.mock.set("RelTime", "00:00:00");
+    r.poll(500).await;
+    r.mock.set("RelTime", "00:00:31");
+    r.poll(1000).await;
+    let events = r.output.drain();
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::RemoteSeek { .. })),
+        "unexpected RemoteSeek after superseded seek failure: {events:?}"
+    );
 }

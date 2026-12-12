@@ -295,23 +295,15 @@ impl Player {
             .map(Into::into);
         self.repeat = repeat;
         self.resume_listen = s.observation_id.map(Into::into);
-        self.position_ms = position;
         self.display = None;
         self.fetched.clear();
-        self.start_reason = StartReason::Resume;
         self.begin_run();
-        self.phase = if s.playing {
-            Phase::Buffering {
-                fetching: None,
-                unfetched: None,
-                start_handoff: true,
-            }
+        let mode = if s.playing {
+            IdleMode::Buffering(StartReason::Resume, Wait::Handoff)
         } else {
-            Phase::Paused(PausedTrack::Buffering {
-                fetching: None,
-                start_handoff: true,
-            })
+            IdleMode::Paused(Some((StartReason::Resume, Wait::Handoff)))
         };
+        self.unload_phase(position, mode);
         self.queue_changed();
         self.changed();
         Ok(())
