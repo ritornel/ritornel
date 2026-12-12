@@ -300,6 +300,16 @@ fn withdrawals(
         plays.insert(primary, (start, primary));
     }
 
+    match_withdrawals(connection, whole, endpoint, plays, &BTreeSet::new())
+}
+
+fn match_withdrawals(
+    connection: &Connection,
+    whole: &HistorySnapshotToken,
+    endpoint: i64,
+    plays: BTreeMap<i64, (Start, i64)>,
+    reserved: &BTreeSet<i64>,
+) -> Result<Withdrawals, Error> {
     // Start from this batch and follow only claims it can reach. A prior
     // withdrawal has first choice of its own import. It can move to a
     // different one only if that lets another play match as well.
@@ -325,7 +335,7 @@ fn withdrawals(
             let before = choices.len();
             while let Some(row) = rows.next()? {
                 let id = row.get("id")?;
-                if prior.is_some_and(|(_, own)| own == id) {
+                if reserved.contains(&id) || prior.is_some_and(|(_, own)| own == id) {
                     continue;
                 }
                 let exclusions = match &excluded {
@@ -422,7 +432,7 @@ pub(crate) fn claim_echoes(
     change: EchoChange,
 ) -> Result<(), Error> {
     let echoes = echo_choices(write, endpoint, second, change)?;
-    match_exact(write.connection(), echoes, Vec::new())?;
+    match_exact(write.connection(), echoes, &[], &mut ImportsBySecond::new())?;
     Ok(())
 }
 
@@ -2376,7 +2386,7 @@ fn maximum_matching<K: Ord + Copy, T: Clone>(edges: &[Vec<(K, T)>]) -> BTreeMap<
 }
 
 /// An import and the send it confirms, keyed by candidate play.
-type ReconcileMatches<'a> = BTreeMap<usize, (usize, &'a RestoreSend)>;
+type ReconcileMatches<'a> = BTreeMap<usize, (&'a RestoreImport, &'a RestoreSend)>;
 
 /// Exact matches come before a guess based on just the artist or title.
 /// Keep every existing pair covered. Then give plays the old server may
@@ -2384,12 +2394,13 @@ type ReconcileMatches<'a> = BTreeMap<usize, (usize, &'a RestoreSend)>;
 fn match_exact<'a>(
     connection: &Connection,
     echoes: Vec<Echo>,
-    plays: Vec<Vec<(i64, usize, &'a RestoreSend)>>,
+    candidates: &'a [Vec<RestoreSend>],
+    by_second: &mut ImportsBySecond<'a>,
 ) -> Result<ReconcileMatches<'a>, Error> {
     #[derive(Clone, Copy)]
     enum Claim<'a> {
         Echo(i64, Option<i64>),
-        Play(usize, usize, &'a RestoreSend),
+        Play(usize, &'a RestoreImport, &'a RestoreSend),
     }
     let mut edges = Vec::new();
     let mut unpaired = Vec::new();
@@ -2402,15 +2413,38 @@ fn match_exact<'a>(
             unpaired.push(choices);
         }
     }
-    for (play, choices) in plays.into_iter().enumerate() {
-        edges.push(
-            choices
-                .into_iter()
-                .map(|(id, index, send)| (id, Claim::Play(play, index, send)))
-                .collect(),
-        );
+    for (play, sends) in candidates.iter().enumerate() {
+        let mut choices = Vec::new();
+        let mut seen = BTreeSet::new();
+        for send in sends {
+            let snapshot = &send.snapshot;
+            let mut found: Vec<_> = by_second
+                .range(send.seconds())
+                .flat_map(|(_, rows)| rows.iter().copied())
+                .filter(|row| {
+                    same_track(&snapshot.artist, &snapshot.title, &row.artist, &row.title)
+                })
+                .collect();
+            found.sort_unstable_by_key(|row| {
+                (row.seconds.abs_diff(snapshot.timestamp_s), row.observation)
+            });
+            for import in found {
+                if seen.insert(import.observation) {
+                    choices.push((import.observation, Claim::Play(play, import, send)));
+                }
+            }
+        }
+        edges.push(choices);
     }
     edges.extend(unpaired);
+    // Only imports with no exact claimant may support a correction.
+    if !by_second.is_empty() {
+        let exact: BTreeSet<_> = edges.iter().flatten().map(|(id, _)| *id).collect();
+        by_second.retain(|_, rows| {
+            rows.retain(|row| !exact.contains(&row.observation));
+            !rows.is_empty()
+        });
+    }
     let mut matched = BTreeMap::new();
     let mut changes = Vec::new();
     for (id, claim) in maximum_matching(&edges).into_values() {
@@ -2420,8 +2454,8 @@ fn match_exact<'a>(
                     changes.push((delivery, id, None));
                 }
             }
-            Claim::Play(play, index, send) => {
-                matched.insert(play, (index, send));
+            Claim::Play(play, import, send) => {
+                matched.insert(play, (import, send));
             }
         }
     }
@@ -2429,7 +2463,7 @@ fn match_exact<'a>(
     Ok(matched)
 }
 
-type CorrectionChoices<'a> = BTreeMap<i64, Vec<(usize, &'a RestoreImport)>>;
+type ImportsBySecond<'a> = BTreeMap<i64, Vec<&'a RestoreImport>>;
 
 /// Leave every exact match available to the sender. Even a covered
 /// play can need a resumption's import if its first claim moves.
@@ -2437,7 +2471,7 @@ fn reserve_exact_names(
     connection: &Connection,
     whole: &HistorySnapshotToken,
     (endpoint, listener): (i64, i64),
-    choices: &mut CorrectionChoices<'_>,
+    choices: &mut ImportsBySecond<'_>,
 ) -> Result<(), Error> {
     let (Some(&first), Some(&last)) = (choices.keys().next(), choices.keys().next_back()) else {
         return Ok(());
@@ -2447,7 +2481,7 @@ fn reserve_exact_names(
     let mut reserve = |second: i64, artist: &str, title: &str| {
         let (lo, hi) = exact_window_ms(second);
         for (_, rows) in choices.range_mut(lo.div_euclid(1000)..=hi.div_euclid(1000)) {
-            rows.retain(|(_, row)| !same_track(artist, title, &row.artist, &row.title));
+            rows.retain(|row| !same_track(artist, title, &row.artist, &row.title));
         }
     };
     // The hub dates a trusted resumption by its age at receipt. Its
@@ -2513,15 +2547,17 @@ fn match_corrected<'a>(
     connection: &Connection,
     whole: &HistorySnapshotToken,
     candidates: &'a [Vec<RestoreSend>],
-    mut by_second: CorrectionChoices<'_>,
+    mut by_second: ImportsBySecond<'a>,
     matched: &mut ReconcileMatches<'a>,
     account: (i64, i64),
 ) -> Result<(), Error> {
+    let unmatched: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !matched.contains_key(index))
+        .collect();
     let mut claims: BTreeMap<i64, BTreeSet<usize>> = BTreeMap::new();
-    for (index, sends) in candidates.iter().enumerate() {
-        if matched.contains_key(&index) {
-            continue;
-        }
+    for &(index, sends) in &unmatched {
         for send in sends {
             for near in send.seconds() {
                 claims.entry(near).or_default().insert(index);
@@ -2534,17 +2570,19 @@ fn match_corrected<'a>(
         "SELECT 1 FROM history_delivery WHERE endpoint_id = ?1 AND sent_at_s = ?2
          AND state IN ('sending', 'unknown') AND scrobble_observation_id IS NULL",
     )?;
-    for (index, sends) in candidates.iter().enumerate() {
-        if matched.contains_key(&index) {
+    let mut corrections = Vec::new();
+    let mut starts = BTreeMap::new();
+    for (index, sends) in unmatched {
+        let Some(primary) = sends.first() else {
             continue;
-        }
+        };
         for send in sends {
             let snapshot = &send.snapshot;
             let second = snapshot.timestamp_s;
             if send.tolerance != 0 {
                 continue;
             }
-            let Some(&[(import, found)]) = by_second.get(&second).map(Vec::as_slice) else {
+            let Some(&[found]) = by_second.get(&second).map(Vec::as_slice) else {
                 continue;
             };
             if unanswered.exists((account.0, second))? {
@@ -2558,8 +2596,23 @@ fn match_corrected<'a>(
             ) {
                 continue;
             }
-            matched.insert(index, (import, send));
+            let id = primary.observation;
+            starts.insert(id, (Start::saved(id, &primary.snapshot), id));
+            corrections.push((index, id, found, send));
             break;
+        }
+    }
+    // Neither side of a correction can have an exact match. Ask the
+    // sender about the play, including starts outside the restore window
+    // and claims that can move. Only the sender commits a withdrawal.
+    let reserved = matched
+        .values()
+        .map(|(import, _)| import.observation)
+        .collect();
+    let exact = match_withdrawals(connection, whole, account.0, starts, &reserved)?;
+    for (index, primary, import, send) in corrections {
+        if !exact.new.contains_key(&primary) {
+            matched.insert(index, (import, send));
         }
     }
     Ok(())
@@ -2587,56 +2640,11 @@ fn reconcile(
         Some((lo, hi)) => reconciliation_imports(connection, whole, endpoint, lo, hi, &echoes)?,
         None => Vec::new(),
     };
-    let mut by_second = BTreeMap::<_, Vec<_>>::new();
-    for (idx, import) in imports.iter().enumerate() {
-        by_second
-            .entry(import.seconds)
-            .or_default()
-            .push((idx, import));
+    let mut by_second = ImportsBySecond::new();
+    for import in &imports {
+        by_second.entry(import.seconds).or_default().push(import);
     }
-    let mut edges = Vec::with_capacity(candidates.len());
-    for sends in candidates {
-        let mut choices = Vec::new();
-        let mut seen = BTreeSet::new();
-        for send in sends {
-            let snapshot = &send.snapshot;
-            let mut found = Vec::new();
-            for (&sec, indices) in by_second.range(send.seconds()) {
-                for &(index, import) in indices {
-                    if same_track(
-                        &snapshot.artist,
-                        &snapshot.title,
-                        &import.artist,
-                        &import.title,
-                    ) {
-                        found.push((
-                            sec.abs_diff(snapshot.timestamp_s),
-                            import.observation,
-                            index,
-                        ));
-                    }
-                }
-            }
-            found.sort_unstable();
-            for (_, id, index) in found {
-                if seen.insert(index) {
-                    choices.push((id, index, send));
-                }
-            }
-        }
-        edges.push(choices);
-    }
-    // Test uniqueness only among imports no exact claimant can use.
-    let exact: BTreeSet<_> = echoes
-        .iter()
-        .flat_map(|echo| echo.choices.iter().copied())
-        .chain(edges.iter().flatten().map(|(id, ..)| *id))
-        .collect();
-    let mut matched = match_exact(connection, echoes, edges)?;
-    by_second.retain(|_, rows| {
-        rows.retain(|(_, row)| !exact.contains(&row.observation));
-        !rows.is_empty()
-    });
+    let mut matched = match_exact(connection, echoes, candidates, &mut by_second)?;
     match_corrected(
         connection,
         whole,
@@ -2647,7 +2655,7 @@ fn reconcile(
     )?;
 
     let mut touched = Vec::new();
-    for (play, (index, send)) in matched {
+    for (play, (import, send)) in matched {
         // Other plays constrain the matching, but only this batch may
         // gain a delivery. The first start belongs to the primary.
         if let Some(affected) = affected
@@ -2658,9 +2666,7 @@ fn reconcile(
         {
             continue;
         }
-        if let Some(import) = imports.get(index) {
-            touched.push(accept_restored(write, endpoint, send, import)?);
-        }
+        touched.push(accept_restored(write, endpoint, send, import)?);
     }
     for delivery in touched {
         rederive_delivery_by(write, delivery, rule)?;
