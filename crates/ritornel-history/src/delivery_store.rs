@@ -400,15 +400,31 @@ pub(crate) enum EchoChange {
     Released(i64),
 }
 
-/// Prefer the spelling the service accepted. A later correction can free
-/// the original import for another play. Never move a withdrawal or an
-/// import that was itself the only evidence of acceptance.
+struct Echo {
+    delivery: i64,
+    prior: Option<i64>,
+    choices: Vec<i64>,
+}
+
 pub(crate) fn claim_echoes(
     write: &crate::library_store::Write<'_>,
     endpoint: i64,
     second: i64,
     change: EchoChange,
 ) -> Result<(), Error> {
+    let echoes = echo_choices(write, endpoint, second, change)?;
+    match_exact(write.connection(), echoes, Vec::new())?;
+    Ok(())
+}
+
+/// Prefer the spelling the service accepted. Only an unclaimed echo
+/// under that spelling can replace a direct acceptance's current match.
+fn echo_choices(
+    write: &crate::library_store::Write<'_>,
+    endpoint: i64,
+    second: i64,
+    change: EchoChange,
+) -> Result<Vec<Echo>, Error> {
     struct Send {
         id: i64,
         sent: i64,
@@ -443,7 +459,7 @@ pub(crate) fn claim_echoes(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     if sends.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let mut imports = connection.prepare_cached(
@@ -488,26 +504,26 @@ pub(crate) fn claim_echoes(
                 .as_deref()
                 .zip(send.accepted_title.as_deref())
                 .is_some_and(|(artist, title)| matches(artist, title));
+            if send.claim.is_some() && !own && (claimed || !accepted) {
+                continue;
+            }
             if own || accepted || matches(&send.artist, &send.title) {
-                // Never prefer another delivery's claim over our own.
-                // The matcher may exchange them only if both stay covered.
-                let preferred = accepted && (own || !claimed);
-                choices.push((id, (!preferred, !own)));
+                choices.push((id, (!accepted, !own)));
             }
         }
     }
-    for choices in &mut edges {
-        choices.sort_by_key(|(_, priority)| *priority);
-    }
-    let mut changes = Vec::new();
-    for (candidate, (id, _)) in maximum_matching(&edges) {
-        if let Some(send) = sends.get(candidate)
-            && send.claim != Some(id)
-        {
-            changes.push((send.id, id, None));
-        }
-    }
-    assign_imports(connection, changes)
+    Ok(sends
+        .into_iter()
+        .zip(edges)
+        .map(|(send, mut choices)| {
+            choices.sort_by_key(|(_, priority)| *priority);
+            Echo {
+                delivery: send.id,
+                prior: send.claim,
+                choices: choices.into_iter().map(|(id, _)| id).collect(),
+            }
+        })
+        .collect())
 }
 
 /// Free moved claims before assigning their replacements in the same
@@ -544,16 +560,14 @@ fn assign_imports(
     Ok(())
 }
 
-/// After a restore the old server may have sent a pending play. Give it
-/// first choice of returning imports before confirming an unanswered send.
-/// An accepted send can still trade its earlier match for a corrected echo.
-fn claim_remaining_echoes(
+/// During a hold the service can return an echo of an earlier send
+/// alongside imports of plays sent by the server after the backup.
+fn held_echoes(
     write: &crate::library_store::Write<'_>,
     endpoint: i64,
-    account: Id,
-) -> Result<(), Error> {
+    since: i64,
+) -> Result<Vec<Echo>, Error> {
     let connection = write.connection();
-    let since = held_revision(connection, account)?;
     let seconds = connection
         .prepare(
             "SELECT DISTINCT d.sent_at_s FROM history_delivery d
@@ -564,10 +578,16 @@ fn claim_remaining_echoes(
         )?
         .query_map((endpoint, since), |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut echoes = Vec::new();
     for second in seconds {
-        claim_echoes(write, endpoint, second, EchoChange::Restored { since })?;
+        echoes.extend(echo_choices(
+            write,
+            endpoint,
+            second,
+            EchoChange::Restored { since },
+        )?);
     }
-    Ok(())
+    Ok(echoes)
 }
 
 /// A play's scrobble metadata snapshot, used when refreshing a never-attempted
@@ -2029,13 +2049,6 @@ impl HoldSetting {
     }
 }
 
-fn held_revision(connection: &Connection, account: Id) -> Result<i64, Error> {
-    let key = held_key(account);
-    setting::<HoldSetting>(connection, &key)?
-        .ok_or(rusqlite::Error::QueryReturnedNoRows)?
-        .revision(connection, &key)
-}
-
 fn any_held(connection: &Connection) -> Result<Option<Held>, Error> {
     let rows = settings_in::<Held>(connection, HELD_PREFIX, HELD_PREFIX_END)?;
     Ok(rows.into_iter().map(|(_, held)| held).reduce(|a, b| Held {
@@ -2116,42 +2129,51 @@ pub struct Held {
     pub since_ms: Option<i64>,
 }
 
-/// An active import no delivery has claimed.
+/// An active import available for reconciliation.
 #[derive(Clone)]
-struct UnmatchedImport {
+struct RestoreImport {
     observation: i64,
     seconds: i64,
     artist: String,
     title: String,
 }
 
-/// Unclaimed whole-second imports on `endpoint` within `[min_s, max_s]`.
-/// A displayed echo may belong to an excluded listen. Only an exclusion
-/// of the import itself takes it out of the matching.
-fn unmatched_imports_in(
+/// Include a claimed import only when its owner participates in the
+/// same matching and has a possible replacement.
+fn reconciliation_imports(
     connection: &Connection,
     _: &HistorySnapshotToken,
     endpoint: i64,
     min_s: i64,
     max_s: i64,
-) -> Result<Vec<UnmatchedImport>, Error> {
+    echoes: &[Echo],
+) -> Result<Vec<RestoreImport>, Error> {
     let min_ms = min_s.saturating_mul(1000);
     let max_ms = max_s.saturating_mul(1000);
     let mut statement = connection.prepare_cached(&format!(
-        "SELECT o.id, o.played_at_ms, o.record
-         {IMPORTS} AND d.id IS NULL AND o.played_at_ms % 1000 = 0 ORDER BY o.id"
+        "SELECT o.id, o.played_at_ms, o.record, d.id AS owner
+         {IMPORTS} AND o.played_at_ms % 1000 = 0 ORDER BY o.id"
     ))?;
-    let rows = statement.query_map((endpoint, min_ms, max_ms), |row| {
-        let at_ms: i64 = row.get(1)?;
+    let movable: BTreeSet<_> = echoes
+        .iter()
+        .filter(|echo| echo.choices.len() > 1)
+        .filter_map(|echo| echo.prior)
+        .collect();
+    let mut rows = statement.query((endpoint, min_ms, max_ms))?;
+    let mut imports = Vec::new();
+    while let Some(row) = rows.next()? {
+        let observation = row.get("id")?;
+        if row.get::<_, Option<i64>>("owner")?.is_some() && !movable.contains(&observation) {
+            continue;
+        }
         let record: ScrobbleRecord = record_of(row, 2)?;
-        Ok(UnmatchedImport {
-            observation: row.get(0)?,
-            seconds: at_ms.div_euclid(1000),
+        imports.push(RestoreImport {
+            observation,
+            seconds: row.get::<_, i64>("played_at_ms")?.div_euclid(1000),
             artist: record.artist,
             title: record.title,
-        })
-    })?;
-    let mut imports = rows.collect::<Result<Vec<_>, _>>()?;
+        });
+    }
     if !imports.is_empty() {
         let excluded = excluded_imports(connection)?;
         imports.retain(|import| !excluded.contains(&ObservationKey::from_raw(import.observation)));
@@ -2355,15 +2377,67 @@ fn maximum_matching<K: Ord + Copy, T: Clone>(edges: &[Vec<(K, T)>]) -> BTreeMap<
 /// An import and the send it confirms, keyed by candidate play.
 type ReconcileMatches<'a> = BTreeMap<usize, (usize, &'a RestoreSend)>;
 
+/// Exact matches come before a guess based on just the artist or title.
+/// Keep every existing pair covered. Then give plays the old server may
+/// have sent first choice over requests that have no paired evidence yet.
+fn match_exact<'a>(
+    connection: &Connection,
+    echoes: Vec<Echo>,
+    plays: Vec<Vec<(i64, usize, &'a RestoreSend)>>,
+) -> Result<ReconcileMatches<'a>, Error> {
+    #[derive(Clone, Copy)]
+    enum Claim<'a> {
+        Echo(i64, Option<i64>),
+        Play(usize, usize, &'a RestoreSend),
+    }
+    let mut edges = Vec::new();
+    let mut unpaired = Vec::new();
+    for echo in echoes {
+        let claim = Claim::Echo(echo.delivery, echo.prior);
+        let choices = echo.choices.into_iter().map(|id| (id, claim)).collect();
+        if echo.prior.is_some() {
+            edges.push(choices);
+        } else {
+            unpaired.push(choices);
+        }
+    }
+    for (play, choices) in plays.into_iter().enumerate() {
+        edges.push(
+            choices
+                .into_iter()
+                .map(|(id, index, send)| (id, Claim::Play(play, index, send)))
+                .collect(),
+        );
+    }
+    edges.extend(unpaired);
+    let mut matched = BTreeMap::new();
+    let mut changes = Vec::new();
+    for (id, claim) in maximum_matching(&edges).into_values() {
+        match claim {
+            Claim::Echo(delivery, prior) => {
+                if prior != Some(id) {
+                    changes.push((delivery, id, None));
+                }
+            }
+            Claim::Play(play, index, send) => {
+                matched.insert(play, (index, send));
+            }
+        }
+    }
+    assign_imports(connection, changes)?;
+    Ok(matched)
+}
+
 /// A corrected name can identify an echo only when one play and one
 /// import occupy that exact second. Count the starts of each play once,
 /// including those within a rebooted server's clock tolerance.
 fn match_corrected<'a>(
     connection: &Connection,
     candidates: &'a [Vec<RestoreSend>],
-    imports: &[UnmatchedImport],
+    imports: &[RestoreImport],
     by_second: &BTreeMap<i64, Vec<usize>>,
     matched: &mut ReconcileMatches<'a>,
+    exact_echoes: &BTreeSet<i64>,
     late_listener: Option<i64>,
 ) -> Result<(), Error> {
     let mut claims: BTreeMap<i64, BTreeSet<usize>> = BTreeMap::new();
@@ -2390,6 +2464,9 @@ fn match_corrected<'a>(
             let Some(found) = imports.get(import) else {
                 continue;
             };
+            if exact_echoes.contains(&found.observation) {
+                continue;
+            }
             if !corrected_track(
                 &snapshot.artist,
                 &snapshot.title,
@@ -2428,20 +2505,22 @@ fn reconcile(
     whole: &HistorySnapshotToken,
     endpoint: i64,
     candidates: &[Vec<RestoreSend>],
+    echoes: Vec<Echo>,
     late_listener: Option<i64>,
     rule: PlayRule,
 ) -> Result<(), Error> {
     let connection = write.connection();
-    let Some((min_s, max_s)) = candidates
+    let bounds = candidates
         .iter()
         .flatten()
         .map(|send| send.seconds().into_inner())
-        .reduce(|(lo, hi), (start, end)| (lo.min(start), hi.max(end)))
-    else {
-        return Ok(());
+        .reduce(|(lo, hi), (start, end)| (lo.min(start), hi.max(end)));
+    let imports = match bounds {
+        Some((lo, hi)) => reconciliation_imports(connection, whole, endpoint, lo, hi, &echoes)?,
+        None => Vec::new(),
     };
-    let imports = unmatched_imports_in(connection, whole, endpoint, min_s, max_s)?;
     if imports.is_empty() {
+        match_exact(connection, echoes, Vec::new())?;
         return Ok(());
     }
     let mut by_second: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
@@ -2474,21 +2553,26 @@ fn reconcile(
                 }
             }
             found.sort_unstable();
-            for (_, _, index) in found {
+            for (_, id, index) in found {
                 if seen.insert(index) {
-                    choices.push((index, send));
+                    choices.push((id, index, send));
                 }
             }
         }
         edges.push(choices);
     }
-    let mut matched = maximum_matching(&edges);
+    let exact_echoes = echoes
+        .iter()
+        .flat_map(|echo| echo.choices.iter().copied())
+        .collect();
+    let mut matched = match_exact(connection, echoes, edges)?;
     match_corrected(
         connection,
         candidates,
         &imports,
         &by_second,
         &mut matched,
+        &exact_echoes,
         late_listener,
     )?;
 
@@ -2510,7 +2594,7 @@ fn accept_restored(
     write: &crate::library_store::Write<'_>,
     endpoint: i64,
     send: &RestoreSend,
-    import: &UnmatchedImport,
+    import: &RestoreImport,
 ) -> Result<i64, Error> {
     let snapshot = &send.snapshot;
     Ok(write
@@ -2738,7 +2822,15 @@ pub(crate) fn reconcile_late_listens(
             }
             candidates.push(vec![RestoreSend::unplanned(listen)]);
         }
-        reconcile(write, &whole, endpoint, &candidates, Some(listener), rule)?;
+        reconcile(
+            write,
+            &whole,
+            endpoint,
+            &candidates,
+            Vec::new(),
+            Some(listener),
+            rule,
+        )?;
     }
     if had_expired {
         prune_expired_restored_windows(connection, now)?;
@@ -2803,11 +2895,10 @@ impl crate::History<'_> {
 
     /// An import from `account` has run and brought back what the service
     /// has: scrobbling for `account` is held back no longer (other accounts'
-    /// holds stay untouched). First, pending deliveries and unplanned listens
-    /// for `account` within `SEND_WITHIN_MS` of the backup are matched
-    /// 1-to-1 against active, non-excluded returning imports so every matched
-    /// play is recorded as accepted and joins its echo without being sent
-    /// again. A bounded post-restore window is kept so late-arriving satellite
+    /// holds stay untouched). Pending and unplanned plays within `SEND_WITHIN_MS`
+    /// of the backup compete with returning echoes for the same imports.
+    /// Only after all exact matches do we consider a possible name correction.
+    /// A bounded post-restore window is kept so late-arriving satellite
     /// or deferred outbox listens still reconcile on ingest. Returns whether
     /// `account` was held.
     pub fn release_hold(&self, account: Id) -> Result<bool, Error> {
@@ -2848,9 +2939,12 @@ impl crate::History<'_> {
                 // the hold stays until it can.
                 let whole = HistorySnapshotToken::take(write.connection())?;
                 let connection = write.connection();
-                let Some(held) = held_of(connection, account)? else {
+                let key = held_key(account);
+                let Some(hold) = setting::<HoldSetting>(connection, &key)? else {
                     return Ok("0".to_owned());
                 };
+                let since = hold.revision(connection, &key)?;
+                let held = hold.held;
                 let (endpoint, listener) = endpoint_of(connection, account)?;
                 unmark_restored(connection, Some(endpoint), write.now_ms(), write.rev())?;
 
@@ -2860,15 +2954,12 @@ impl crate::History<'_> {
                     &whole,
                     endpoint,
                     &candidates,
+                    held_echoes(write, endpoint, since)?,
                     None,
                     PlayRule::CURRENT,
                 )?;
 
-                claim_remaining_echoes(write, endpoint, account)?;
-                write.connection().execute(
-                    "DELETE FROM library_setting WHERE key = ?1",
-                    [held_key(account)],
-                )?;
+                connection.execute("DELETE FROM library_setting WHERE key = ?1", [key])?;
                 record_restored_window(write, account, held.taken_at_ms)?;
                 Ok("1".to_owned())
             },
