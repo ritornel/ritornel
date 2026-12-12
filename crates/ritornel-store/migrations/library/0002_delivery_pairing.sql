@@ -185,7 +185,10 @@ unambiguous(delivery_id, obs_id) AS (
       WHERE other.id <> d.id
         AND other.endpoint_id = d.endpoint_id
         AND other.state IN ('sending', 'accepted', 'unknown')
-        AND o.played_at_ms BETWEEN other.sent_at_s * 1000 AND other.sent_at_s * 1000 + 999
+        AND other.sent_at_s = CASE
+          WHEN o.played_at_ms >= 0 OR o.played_at_ms % 1000 = 0 THEN o.played_at_ms / 1000
+          ELSE o.played_at_ms / 1000 - 1
+        END
     )
     AND (
       c.is_withdrawal = 0

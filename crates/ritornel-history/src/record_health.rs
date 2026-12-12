@@ -306,6 +306,10 @@ impl crate::History<'_> {
                                  AND owner.observation_id = paired.observation_id
                              )
                          )
+                         -- Deliberately broader than `contested_by_legacy_withdrawal`:
+                         -- SQL lacks Unicode track normalization, so any nearby unpaired
+                         -- legacy `already_scrobbled` withdrawal on another play keeps
+                         -- this echo contested until the next recheck resolves it.
                          AND NOT EXISTS (
                            SELECT 1 FROM history_delivery legacy
                            WHERE legacy.endpoint_id = d.endpoint_id

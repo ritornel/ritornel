@@ -7812,3 +7812,61 @@ fn pre_release_continuation_restore_reconciles_without_requeueing() {
     );
     assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 0);
 }
+
+#[test]
+fn pre_release_continuation_restore_reconciles_service_corrected_title_at_predecessor() {
+    // Regression: when a resumed listen has a pending delivery and its earlier
+    // predecessor arrives before `release_hold`, a service-corrected echo at
+    // the predecessor's second must still match (whether or not `plan_deliveries`
+    // ran during the hold) instead of colliding in `match_corrected` and
+    // resending a duplicate.
+    for plan_during_hold in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start_s = (T0 + 10 * MINUTE) / 1000;
+        let start = start_s * 1000;
+        let (previous, resumed) = continued_listens(&at, start, false);
+
+        at.send(&resumed, PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+        hold(&at, start + MINUTE);
+
+        at.send(&previous, PlayRule::CURRENT);
+        if plan_during_hold {
+            assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+        }
+        scrobble_keyed(
+            &at,
+            account,
+            b"pre-restore-corrected",
+            previous.started_at_ms / 1000,
+            "Moss Arcade",
+            "Paper Kites (Remastered)",
+        );
+
+        at.clock.set(start + 2 * MINUTE);
+        assert!(h.release_hold(account).unwrap());
+        assert_eq!(
+            h.plan_deliveries(account, start - MINUTE).unwrap(),
+            0,
+            "plan_during_hold={plan_during_hold}: predecessor must not be queued"
+        );
+        assert!(
+            h.take_due_deliveries(account, start - MINUTE, 50)
+                .unwrap()
+                .is_empty(),
+            "plan_during_hold={plan_during_hold}: must not resend corrected echo"
+        );
+        assert_eq!(
+            h.delivery_counts(account).unwrap(),
+            [("accepted".to_owned(), 1), ("withdrawn".to_owned(), 1)],
+            "plan_during_hold={plan_during_hold}"
+        );
+        assert_eq!(
+            h.lost_scrobbles(0, Some("someone"), true).unwrap(),
+            crate::LostScrobbles::default(),
+            "plan_during_hold={plan_during_hold}: superseded withdrawal stays quiet"
+        );
+    }
+}
