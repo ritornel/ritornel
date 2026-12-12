@@ -180,6 +180,52 @@ fn unanswered_send_also_contests_a_possible_name_correction() {
 }
 
 #[test]
+fn ambiguous_title_correction_is_withheld_even_when_the_second_play_arrives_late() {
+    // Both titles share an artist. The weak rule cannot tell which
+    // song was renamed. This can miss a play for the first title, but
+    // sending unconditionally could duplicate the second.
+    for title in ["Paper Kites (Single)", "Lanternfish (Single)"] {
+        for (queued, late) in [(true, false), (false, false), (false, true)] {
+            let at = library();
+            let h = at.library.history();
+            let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+            let start = T0 + 10 * MINUTE;
+            at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+            let due = h.take_due_deliveries(account, 0, 1).unwrap();
+            h.settle_deliveries(vec![(
+                due[0].delivery,
+                crate::Settled::Accepted {
+                    artist: due[0].artist.clone(),
+                    title: due[0].title.clone(),
+                },
+            )])
+            .unwrap();
+            let other = at.listen(2, 1, start + 300, 300_000);
+            if !late {
+                at.send(&other, PlayRule::CURRENT);
+            }
+            if queued {
+                assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+            }
+            restore(&at, account);
+            scrobble_of(&at, account, start / 1000, "Moss Arcade", title);
+            assert!(h.release_hold(account).unwrap());
+            if late {
+                arrive_late(&at, &other);
+            }
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+            assert!(due_seconds(&at, account).is_empty());
+            assert_eq!(
+                h.delivery_counts(account).unwrap(),
+                [("accepted".to_owned(), 2)]
+            );
+            assert_eq!(confirmed_listen(&at), other.observation_id.into());
+        }
+    }
+}
+
+#[test]
 fn exact_echo_beats_a_shared_artist_on_restore() {
     for corrected_twin in [false, true] {
         for (queued, late) in [(true, false), (false, false), (false, true)] {
