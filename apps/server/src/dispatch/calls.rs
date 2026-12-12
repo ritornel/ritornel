@@ -250,7 +250,6 @@ impl Core {
     /// As [`Self::with_library`], for work that writes both files: a backup
     /// waits for it. That is taken before the library, as every call that
     /// does so takes the two.
-    #[cfg(feature = "portable-sync")]
     pub(crate) fn writing_both<T>(
         &self,
         work: impl FnOnce(&ServerStore, &LibraryStore) -> T,

@@ -312,6 +312,13 @@ impl Backups {
         self.both.write().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A paired writer holds the shared lock, so only a backup would block.
+    #[cfg(test)]
+    pub(crate) fn paired_write_in_progress(&self) -> bool {
+        let shared = self.both.try_read().is_ok();
+        shared && self.both.try_write().is_err()
+    }
+
     /// The folder backups go to, if one is named.
     pub(crate) fn place(&self) -> Option<&Path> {
         self.place.as_deref()

@@ -1333,6 +1333,9 @@ impl ScanRun {
 
     /// Checkpoints the scan before releasing the preceding step's replay payload.
     /// The newest receipt identifies a resolver step when the worker restarts.
+    /// A caller that allows online backups must exclude them from [`Self::commit`]
+    /// through this call. Otherwise a copy of the old checkpoint can lose the
+    /// result it needs to replay.
     pub fn save_progress(&mut self, server: &ServerStore, library: &Catalog) -> Result<Job, Error> {
         let saved = server.save_progress(self.job.id, self.progress())?;
         if self.step > self.job.step && self.step > 1 {
