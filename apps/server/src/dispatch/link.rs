@@ -18,8 +18,8 @@ use ritornel_contract::{
     ServerRole, hex, link_renew_proof, link_request_proof,
 };
 use ritornel_engine::{
-    Clock, Command, Fingerprint, HubLink, Ingested, LISTEN_RECORD_VERSION, ListenRecord,
-    SendStamps, SessionToken,
+    Clock, Command, Fingerprint, HubLink, Ingested, LISTEN_RECORD_VERSION, LibraryStore,
+    ListenRecord, SendStamps, SessionToken,
 };
 use ritornel_playback::{
     Catalog, Copy, Delivered, DeliveryOutcome, Destination, deliver_listens_to,
@@ -709,6 +709,13 @@ impl Core {
                 )
                 .with_reason(ErrorReason::LinkChanged));
             }
+            if self.holds_local_library()? {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "this server holds a library of its own and cannot join another hub",
+                )
+                .with_reason(ErrorReason::LinkChanged));
+            }
             let again = before.is_some();
             // Checked again as it is written: the library the hub holds is
             // known only now, and this server may have been unlinked, or
@@ -770,6 +777,21 @@ impl Core {
         }
         self.deliveries.wake();
         self.link_status(stores)
+    }
+
+    /// Called with `own_link` held through the join. Creation takes `stores.library`
+    /// before `own_link`, so never take it here. If the claim in `server.db`
+    /// failed, only the hub pointer in `library.db` records the creation.
+    fn holds_local_library(&self) -> Result<bool, RpcError> {
+        use ritornel_engine::Error as Engine;
+        if lock(&self.this).role == ServerRole::Hub {
+            return Ok(true);
+        }
+        match LibraryStore::check(&self.dir.library_db(), self.server_id) {
+            Ok(_) => Ok(true),
+            Err(Engine::NoLibrary | Engine::NotTheHub { .. }) => Ok(false),
+            Err(error) => Err(failed(Error::Library(error))),
+        }
     }
 
     /// Begins to follow the hub `link` names, in place of the link there was,
