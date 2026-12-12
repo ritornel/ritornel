@@ -22,6 +22,7 @@ use ritornel_source::{Batch, Love, LovesStored, Stored};
 use ritornel_store::{InvalidationSet, WriteScope};
 use rusqlite::{Connection, OptionalExtension};
 
+use crate::delivery_store::{EchoChange, claim_echoes};
 use crate::history_store::{INGEST_METHOD, SHIFTED_READ, record_of, rederive_new};
 use crate::history_streams::IN_FORCE;
 use crate::library_store::Write;
@@ -886,6 +887,7 @@ pub(crate) fn ingest_imports(
     let relisted = relisted(connection, rows.endpoint, batch, &held, set_aside)?;
     held.extend(relisted.keys);
     let mut observations = BTreeSet::new();
+    let mut seconds = BTreeSet::new();
     let mut new_items = Vec::new();
     for record in &batch.records {
         if held.contains(&record.source_key) {
@@ -952,12 +954,18 @@ pub(crate) fn ingest_imports(
                 write.rev(),
             ))?;
         observations.insert(observation);
+        if record.played_at_ms % 1000 == 0 {
+            seconds.insert(record.played_at_ms / 1000);
+        }
     }
     if observations.is_empty() {
         return Ok(0);
     }
     if !new_items.is_empty() {
         match_items(write, &catalog(connection)?, &new_items)?;
+    }
+    for second in seconds {
+        claim_echoes(write, rows.endpoint, second, EchoChange::Imported)?;
     }
     rederive_new(write, &observations, rule)?;
     connection

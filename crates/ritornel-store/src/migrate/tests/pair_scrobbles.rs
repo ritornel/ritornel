@@ -1,0 +1,285 @@
+use rusqlite::{ffi, types::Value};
+
+use super::*;
+use crate::sql_row::{RowCursor, scalar};
+
+const ALREADY: &str = "the account already has this play from another player";
+
+fn library() -> Connection {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    run(&mut db, &LIBRARY[..1], &FixedClock::at(10)).unwrap();
+    db.execute_batch(
+        "INSERT INTO server (id, public_uuid, name, created_at_ms, rev)
+           VALUES (1, randomblob(16), 'Hub', 10, 1);
+         INSERT INTO source (id, public_uuid, kind, name, server_id, created_at_ms, rev, role)
+           VALUES (1, randomblob(16), 'master', 'Music', 1, 10, 1, 'root');
+         INSERT INTO source_item
+           (id, public_uuid, source_id, item_kind, provider_key, first_seen_at_ms, rev)
+           VALUES (1, randomblob(16), 1, 'file', 'blue.flac', 10, 1);
+         INSERT INTO listener (id, public_uuid, name, rev) VALUES (1, randomblob(16), 'Me', 1);
+         INSERT INTO history_endpoint (id, public_uuid, kind, name, rev, server_id, player_uuid)
+           VALUES (1, randomblob(16), 'player', 'Desk', 1, 1, randomblob(16));
+         INSERT INTO history_endpoint (id, public_uuid, kind, name, rev) VALUES
+           (2, randomblob(16), 'service', 'First account', 1),
+           (3, randomblob(16), 'service', 'Second account', 1);
+         INSERT INTO library_revision (rev, committed_at_ms, method) VALUES (5, 100, 'test');",
+    )
+    .unwrap();
+    db
+}
+
+fn capture(db: &Connection, id: i64, second: i64) {
+    db.execute(
+        "INSERT INTO history_observation
+           (id, public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
+            received_at_ms, zone_basis, played_at_ms, ingested_at_revision, record_version,
+            record, rev, source_item_id)
+         VALUES (?1, randomblob(16), 1, randomblob(16), 'capture', 1, 10, 11, 'none',
+                 ?2 * 1000, 1, 1, '{}', 1, 1)",
+        (id, second),
+    )
+    .unwrap();
+}
+
+fn delivery(db: &Connection, id: i64, state: &str, second: i64) {
+    capture(db, id, second);
+    db.execute(
+        "INSERT INTO history_delivery
+           (id, observation_id, endpoint_id, state, sent_at_s, artist, title, detail,
+            accepted_artist, accepted_title, attempts, created_at_ms, updated_at_ms, rev)
+         VALUES (?1, ?1, 2, ?2, ?3, 'North Window', 'Blue Glass',
+                 CASE WHEN ?2 = 'withdrawn' THEN ?4 END,
+                 CASE WHEN ?2 = 'accepted' THEN 'South Window' END,
+                 CASE WHEN ?2 = 'accepted' THEN 'Green Glass' END, 2, 101, 102, 5)",
+        (id, state, second, ALREADY),
+    )
+    .unwrap();
+}
+
+fn import(db: &Connection, id: i64, at_ms: i64, revision: i64, artist: &str, title: &str) {
+    let record = serde_json::json!({"playedAtMs": at_ms, "artist": artist, "title": title});
+    db.execute(
+        "INSERT INTO history_observation
+           (id, public_uuid, endpoint_id, external_key, kind, listener_id, captured_at_ms,
+            received_at_ms, zone_basis, played_at_ms, ingested_at_revision, record_version,
+            record, rev)
+         VALUES (?1, randomblob(16), 2, randomblob(16), 'scrobble_import', 1, 20, 21, 'none',
+                 ?2, ?3, 1, ?4, ?3)",
+        (id, at_ms, revision, record.to_string()),
+    )
+    .unwrap();
+}
+
+fn links(db: &Connection) -> Vec<Option<i64>> {
+    db.prepare("SELECT scrobble_observation_id FROM history_delivery ORDER BY id")
+        .unwrap()
+        .query_map([], scalar)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn old_rows(db: &Connection, table: &str) -> Vec<Vec<Value>> {
+    let mut stmt = db
+        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+        .unwrap();
+    let columns = stmt.column_count();
+    let old = columns - usize::from(stmt.column_names().last() == Some("scrobble_observation_id"));
+    stmt.query_map([], |row| {
+        let mut cursor = RowCursor::new(row, columns)?;
+        (0..old).map(|_| cursor.next_col()).collect()
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+#[test]
+fn only_links_change_once() {
+    let mut db = library();
+    delivery(&db, 1, "withdrawn", 10);
+    delivery(&db, 2, "withdrawn", 20);
+    delivery(&db, 3, "sending", 30);
+    delivery(&db, 4, "accepted", 40);
+    delivery(&db, 5, "accepted", 50);
+    // Two separate tracks can still be distinguished at the same second.
+    delivery(&db, 6, "unknown", 40);
+    db.execute(
+        "UPDATE history_delivery SET title = 'Sea Fire' WHERE id = 6",
+        [],
+    )
+    .unwrap();
+    import(&db, 11, 9_000, 5, "North Window", "Blue Glass");
+    import(&db, 12, 21_999, 4, "North Window", "Blue Glass");
+    import(&db, 13, 30_000, 6, "NORTH WINDOW", "Blue Glass +");
+    import(&db, 14, 40_000, 6, "South Window", "Green Glass");
+    import(&db, 15, 50_000, 4, "North Window", "Blue Glass");
+    import(&db, 16, 40_000, 6, "North Window", "Sea Fire");
+    // Later evidence cannot have caused the withdrawal, even at its exact second.
+    import(&db, 17, 10_000, 6, "North Window", "Blue Glass");
+    let before = [
+        "history_delivery",
+        "history_observation",
+        "library_revision",
+    ]
+    .map(|table| (table, old_rows(&db, table)));
+    let expected = [11, 12, 13, 14, 15, 16].map(Some);
+    for applied in [1, 0] {
+        let result = run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
+        assert_eq!(
+            result,
+            Migrated {
+                applied,
+                version: 2
+            }
+        );
+        assert_eq!(links(&db), expected);
+        for (table, rows) in &before {
+            assert_eq!(&old_rows(&db, table), rows, "{table}");
+        }
+    }
+}
+
+#[test]
+fn ambiguous_pairs_stay_unclaimed_in_both_directions() {
+    let mut db = library();
+    // A withdrawal could claim either import, one of which could also be an echo.
+    delivery(&db, 1, "withdrawn", 10);
+    delivery(&db, 2, "sending", 11);
+    import(&db, 11, 9_000, 4, "North Window", "Blue Glass");
+    import(&db, 12, 11_000, 4, "North Window", "Blue Glass");
+    // Each spelling of the accepted delivery has a distinct possible echo.
+    delivery(&db, 3, "accepted", 30);
+    import(&db, 13, 30_000, 4, "North Window", "Blue Glass");
+    import(&db, 14, 30_000, 4, "South Window", "Green Glass");
+    // One import could answer either delivery, even if derivation joined it to one.
+    delivery(&db, 4, "unknown", 40);
+    delivery(&db, 5, "accepted", 40);
+    import(&db, 15, 40_000, 4, "North Window", "Blue Glass");
+    db.execute_batch(
+        "INSERT INTO play_event
+           (id, public_uuid, listener_id, event_at_ms, time_anchor, clock_basis, zone_basis,
+            calendar_basis, evidence_class, outcome, counts, count_basis, play_rule_version,
+            grouper_version, is_ours, rev)
+         VALUES (1, randomblob(16), 1, 40000, 'start', 'source_utc', 'none', 'none',
+                 'observed', 'listened', 1, 'source_verdict', 1, 1, 1, 5);
+         INSERT INTO play_event_observation (play_event_id, observation_id, role, joined_by, rev)
+         VALUES (1, 4, 'primary', NULL, 5), (1, 15, 'corroborating', 'echo', 5);",
+    )
+    .unwrap();
+    let before = old_rows(&db, "play_event_observation");
+    run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
+    assert_eq!(links(&db), [None; 5]);
+    assert_eq!(old_rows(&db, "play_event_observation"), before);
+}
+
+#[test]
+fn unrelated_evidence_stays_unclaimed() {
+    let mut db = library();
+    delivery(&db, 1, "withdrawn", 10);
+    delivery(&db, 2, "withdrawn", 20);
+    delivery(&db, 3, "sending", 30);
+    delivery(&db, 4, "pending", 40);
+    delivery(&db, 5, "accepted", 50);
+    delivery(&db, 6, "unknown", 60);
+    db.execute_batch(
+        "UPDATE history_delivery SET detail = 'superseded' WHERE id = 1;
+         UPDATE history_delivery SET endpoint_id = 3 WHERE id = 6;",
+    )
+    .unwrap();
+    for (id, ms) in [
+        (11, 10_000),
+        (12, 22_000),
+        (13, 30_001),
+        (14, 40_000),
+        (16, 60_000),
+    ] {
+        import(&db, id, ms, 3, "North Window", "Blue Glass");
+    }
+    import(&db, 15, 50_000, 3, "North Window", "Green Glass");
+    run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
+    assert_eq!(links(&db), [None; 6]);
+}
+
+#[test]
+fn link_requires_a_unique_scrobble_of_the_destination() {
+    let mut db = library();
+    capture(&db, 1, 10);
+    delivery(&db, 2, "pending", 20);
+    import(&db, 11, 10_000, 5, "North Window", "Blue Glass");
+    run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap();
+    let fk = "SELECT count(*) FROM pragma_foreign_key_list('history_delivery')
+              WHERE [from] = 'scrobble_observation_id'
+              AND [table] = 'history_observation' AND [to] = 'id'";
+    assert_eq!(db.query_row(fk, [], scalar::<i64>).unwrap(), 1);
+    let insert = "INSERT INTO history_delivery
+                    (observation_id, endpoint_id, state, sent_at_s, artist, title, created_at_ms,
+                     updated_at_ms, rev, scrobble_observation_id)
+                  VALUES (1, ?1, 'withdrawn', 10, 'North Window', 'Blue Glass', 1, 2, 5, ?2)";
+    for args in [(1, 1), (3, 11), (3, 99)] {
+        let err = db.execute(insert, args).unwrap_err();
+        assert_eq!(
+            err.sqlite_extended_error_code(),
+            Some(ffi::SQLITE_CONSTRAINT_TRIGGER)
+        );
+    }
+    db.execute(insert, (2, 11)).unwrap();
+    for change in [
+        "endpoint_id = 3",
+        "scrobble_observation_id = 1",
+        "endpoint_id = 1, scrobble_observation_id = 1",
+    ] {
+        let err = db
+            .execute(
+                &format!("UPDATE history_delivery SET {change} WHERE observation_id = 1"),
+                [],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_extended_error_code(),
+            Some(ffi::SQLITE_CONSTRAINT_TRIGGER)
+        );
+    }
+    let err = db
+        .execute(
+            "UPDATE history_delivery SET scrobble_observation_id = 11 WHERE id = 2",
+            [],
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.sqlite_extended_error_code(),
+        Some(ffi::SQLITE_CONSTRAINT_UNIQUE)
+    );
+    assert_eq!(links(&db), [None, Some(11)]);
+}
+
+#[test]
+fn failed_ledger_write_rolls_back_schema_and_links() {
+    let mut db = library();
+    delivery(&db, 1, "unknown", 10);
+    import(&db, 11, 10_000, 5, "North Window", "Blue Glass");
+    let before = old_rows(&db, "history_delivery");
+    db.execute_batch(
+        "CREATE TRIGGER stop_after_pairing BEFORE INSERT ON schema_migration
+         WHEN EXISTS (SELECT 1 FROM history_delivery WHERE scrobble_observation_id = 11)
+         BEGIN SELECT RAISE(ABORT, 'paired before ledger'); END;",
+    )
+    .unwrap();
+    let err = run(&mut db, &LIBRARY[..2], &FixedClock::at(20)).unwrap_err();
+    assert!(matches!(err, Error::MigrationFailed { version: 2, .. }));
+    assert!(err.to_string().contains("paired before ledger"), "{err}");
+    assert!(
+        db.query_row("PRAGMA foreign_keys", [], scalar::<bool>)
+            .unwrap()
+    );
+    assert_eq!(verify(&db, &LIBRARY[..1]).unwrap().version, 1);
+    assert!(
+        db.prepare("SELECT scrobble_observation_id FROM history_delivery")
+            .is_err()
+    );
+    assert_eq!(old_rows(&db, "history_delivery"), before);
+    db.execute_batch("DROP TRIGGER stop_after_pairing").unwrap();
+    run(&mut db, &LIBRARY[..2], &FixedClock::at(30)).unwrap();
+    assert_eq!(links(&db), [Some(11)]);
+}
