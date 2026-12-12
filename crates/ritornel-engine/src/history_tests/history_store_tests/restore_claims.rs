@@ -61,6 +61,193 @@ fn excluded_pending_play_leaves_the_import_for_its_twin() {
 }
 
 #[test]
+fn unbound_play_or_reassigned_retry_leaves_the_import_for_its_twin() {
+    for attempted in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 10 * MINUTE;
+        let first = at.listen(1, 0, start, 200_000);
+        let second = at.listen(2, 0, start + 300, 200_000);
+        at.send(&first, PlayRule::CURRENT);
+        at.send(&second, PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+        if attempted {
+            let due = h.take_due_deliveries(account, 0, 1).unwrap();
+            assert_eq!(due.len(), 1);
+            h.settle_deliveries(vec![(
+                due[0].delivery,
+                crate::Settled::Later {
+                    detail: "service busy".to_owned(),
+                    at_ms: at.clock.now_ms(),
+                },
+            )])
+            .unwrap();
+        }
+        let target = at
+            .library
+            .read(|connection| {
+                Ok(connection.query_row(
+                    "SELECT e.public_uuid, o.external_key FROM history_observation o
+                     JOIN history_endpoint e ON e.id = o.endpoint_id
+                     WHERE o.kind = 'capture' ORDER BY o.id LIMIT 1",
+                    [],
+                    |row| Ok((Id::from_bytes(row.get(0)?), row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        h.set_observation_recording(
+            WriteRequest {
+                method: "history.setRecording",
+                command: None,
+                client: None,
+            },
+            CorrectionTargets::Observations(vec![target]),
+            attempted.then(|| recording_of_track(&at, 1)),
+            None,
+            None,
+        )
+        .unwrap();
+        restore(&at, account);
+        scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kites");
+        assert!(h.release_hold(account).unwrap());
+        assert_eq!(confirmed_listen(&at), second.observation_id.into());
+        assert!(due_seconds(&at, account).is_empty());
+    }
+}
+
+#[test]
+fn only_the_still_eligible_play_can_confirm_a_corrected_echo() {
+    for change in [
+        "counts = 0",
+        "listener_id = (SELECT id FROM listener WHERE name = 'Another listener')",
+        "clock_basis = 'device_wall'",
+    ] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 10 * MINUTE;
+        let second = at.listen(2, 0, start + 300, 200_000);
+        at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+        at.send(&second, PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+        restore(&at, account);
+        scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kite");
+        // Vary just the first play's projection at release. A device clock
+        // without a ready scrobbling target represents a disabled player.
+        at.library
+            .write(
+                WriteRequest {
+                    method: "test.changePlay",
+                    command: None,
+                    client: None,
+                }
+                .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
+                move |write| {
+                    write.connection().execute(
+                        "INSERT INTO listener (public_uuid, name, rev)
+                         VALUES (randomblob(16), 'Another listener', ?1)",
+                        [write.rev()],
+                    )?;
+                    let sql = format!(
+                        "UPDATE play_event SET {change} WHERE is_ours AND event_at_ms = ?1"
+                    );
+                    assert_eq!(write.connection().execute(&sql, [start])?, 1);
+                    Ok(String::new())
+                },
+            )
+            .unwrap();
+        assert!(h.release_hold(account).unwrap());
+        assert_eq!(
+            confirmed_listen(&at),
+            second.observation_id.into(),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn expiry_is_checked_at_backup_even_when_both_twins_have_since_expired() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = T0 + 10 * MINUTE;
+    let second = at.listen(2, 0, start + 300, 200_000);
+    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
+    at.send(&second, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
+    at.clock.set(start + crate::SEND_WITHIN_MS + 300 - HOUR);
+    restore(&at, account);
+    scrobble_of(&at, account, start / 1000, "Moss Arcade", "Paper Kite");
+    assert!(h.release_hold(account).unwrap());
+    assert_eq!(confirmed_listen(&at), second.observation_id.into());
+    assert!(due_seconds(&at, account).is_empty());
+}
+
+#[test]
+fn outbox_predecessor_keeps_the_queued_resumptions_corrected_echo() {
+    for plan_primary in [false, true] {
+        let at = library();
+        seed_metadata_claims(&at);
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let (first, resumed) = continued_listens(&at, T0 + 10 * MINUTE, false);
+        at.send(&resumed, PlayRule::CURRENT);
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        restore(&at, account);
+        arrive_late(&at, &first);
+        edit_lanternfish_title(&at);
+        if plan_primary {
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+        }
+        scrobble_of(
+            &at,
+            account,
+            resumed.started_at_ms / 1000,
+            "Moss Arcades",
+            "Lanternfish",
+        );
+        assert!(h.release_hold(account).unwrap());
+        assert_eq!(confirmed_listen(&at), resumed.observation_id.into());
+        assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+        assert!(due_seconds(&at, account).is_empty());
+        assert_eq!(at.count("SELECT count(*) FROM play_event"), 1);
+        assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 0);
+    }
+}
+
+#[test]
+fn queued_starts_of_one_play_share_one_claim() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let (first, resumed) = continued_listens(&at, T0 + 10 * MINUTE, false);
+    at.send(&resumed, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    restore(&at, account);
+    arrive_late(&at, &first);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    for listen in [&first, &resumed] {
+        scrobble_of(
+            &at,
+            account,
+            listen.started_at_ms / 1000,
+            "Moss Arcade",
+            "Lanternfish",
+        );
+    }
+    assert!(h.release_hold(account).unwrap());
+    assert_eq!(confirmed_listen(&at), first.observation_id.into());
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(
+        h.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("withdrawn".to_owned(), 1)]
+    );
+    assert_eq!(at.count("SELECT count(*) FROM play_event"), 2);
+    assert_eq!(at.rebuild(PlayRule::CURRENT, false).changed, 0);
+}
+
+#[test]
 fn excluded_unknown_does_not_take_the_post_backup_send() {
     let (at, account, start) = unanswered(&[0]);
     let h = at.library.history();

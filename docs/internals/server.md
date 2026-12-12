@@ -162,7 +162,7 @@ Ritornel uses ordinary SQLite tables with idempotent command receipts and per-tr
 
 ## Record health
 
-`crates/ritornel-history/src/record_health.rs` surfaces ingestion and scrobbling problems in `ritornelctl status` and Settings: failing outbox deliveries (`failing_deliveries`), failed `lastfm.sync` jobs since the last success (`failing_jobs`), refused Last.fm sessions (`session_refused`), and `unknown`, `withdrawn` and `refused` deliveries without a paired import (`lost_scrobbles`, excluding superseded entries, plays already scrobbled elsewhere and active retries). `health.dismiss` (`ritornelctl status --dismiss`) stores a monotonic dismissed library revision and the last 64 command IDs in `server_setting` (`health.dismissed`).
+`crates/ritornel-history/src/record_health.rs` surfaces ingestion and scrobbling problems in `ritornelctl status` and Settings: failing outbox deliveries (`failing_deliveries`), failed `lastfm.sync` jobs since the last success (`failing_jobs`), refused Last.fm sessions (`session_refused`), and `unknown`, `withdrawn` and `refused` deliveries without a paired import (`lost_scrobbles`, counting withdrawn plays once per account and excluding covered plays and active retries). `health.dismiss` (`ritornelctl status --dismiss`) stores a monotonic dismissed library revision and the last 64 command IDs in `server_setting` (`health.dismissed`).
 
 ## Configuration and logging
 

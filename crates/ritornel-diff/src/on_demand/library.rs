@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use rusqlite::Connection;
 
 use crate::Result;
-use crate::protection::{hold_keys, hold_time};
+use crate::protection::{hold_boundary, hold_keys};
 
 pub(super) fn expect_restore(
     db: &Connection,
@@ -44,12 +44,12 @@ pub(super) fn expect_restore(
 
     let mut settings = keys.len();
     for key in keys {
-        let earlier = hold_time(db, &key, taken)?;
+        let (first, earlier) = hold_boundary(db, &key, taken, backup_rev)?;
         db.execute(
             "INSERT INTO library_setting(key,value_json,rev)
-             VALUES(?1,json_object('takenAtMs',?2,'sinceMs',?3),?4)
+             VALUES(?1,json_object('firstRevision',?2,'takenAtMs',?3,'sinceMs',?4),?5)
              ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,rev=excluded.rev",
-            (key, earlier, stamp, rev),
+            (key, first, earlier, stamp, rev),
         )?;
     }
     settings += db.execute(

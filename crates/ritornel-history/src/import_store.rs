@@ -966,9 +966,10 @@ pub(crate) fn ingest_imports(
     if !new_items.is_empty() {
         match_items(write, &catalog(connection)?, &new_items)?;
     }
-    let held = crate::delivery_store::held_of(connection, account)?.is_some();
-    for second in seconds {
-        claim_echoes(write, rows.endpoint, second, EchoChange::Imported { held })?;
+    if crate::delivery_store::held_of(connection, account)?.is_none() {
+        for second in seconds {
+            claim_echoes(write, rows.endpoint, second, EchoChange::Imported)?;
+        }
     }
     rederive_new(write, &observations, rule)?;
     connection

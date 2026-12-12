@@ -934,6 +934,19 @@ mod tests {
         assert_eq!(library.history().any_held_for_import().unwrap(), None);
         drop(library);
 
+        // One account has the original backup format, with only the row's
+        // revision to say which imports came after the backup.
+        let key = format!("scrobbling.held_until_import.{second}");
+        let original: i64 = Connection::open(&copy)
+            .unwrap()
+            .query_row(
+                r#"UPDATE library_setting SET value_json='{"takenAtMs":1762000000000}'
+                   WHERE key=?1 RETURNING rev"#,
+                [&key],
+                |row| row.get(0),
+            )
+            .unwrap();
+
         // Put back and opened, each account is held from then on, and opened
         // again it keeps that time.
         let restored = LibraryStore::open(
@@ -958,6 +971,16 @@ mod tests {
         );
         assert_eq!(restored.history().held_for_import(first).unwrap(), held);
         assert_eq!(restored.history().held_for_import(second).unwrap(), held);
+        let stamped: String = Connection::open(&copy)
+            .unwrap()
+            .query_row(
+                "SELECT value_json FROM library_setting WHERE key=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let setting: serde_json::Value = serde_json::from_str(&stamped).unwrap();
+        assert_eq!(setting["firstRevision"], original);
         // An import for the first account lifts only its hold, leaving the
         // second account held until it syncs too. Once the active account is
         // released (or when signed out after first open), a dormant orphan
