@@ -134,6 +134,92 @@ fn check_exact_import(offset: i64, spare: bool) {
 }
 
 #[test]
+fn exact_import_for_either_start_beats_a_correction_before_a_late_read() {
+    for resumed in [false, true] {
+        for offset in [-1, 1] {
+            for plan_first in [false, true] {
+                let at = library();
+                let h = at.library.history();
+                let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+                let start = T0 + 10 * MINUTE;
+                let parts = three_listens(&at, start);
+                at.send(&parts[0], PlayRule::CURRENT);
+                if resumed {
+                    at.send(&parts[1], PlayRule::CURRENT);
+                    at.send(&parts[2], PlayRule::CURRENT);
+                }
+                let second = start / 1000;
+                let exact = if resumed {
+                    parts[2].started_at_ms / 1000
+                } else {
+                    second
+                };
+                let late = at.listen(6, 0, (second + offset) * 1000 + 999, 200_000);
+                restore(&at, account);
+                scrobble_of(&at, account, exact + offset, "Moss Arcade", "Lanternfish");
+                scrobble_of(&at, account, second, "Moss Arcade", "Paper Kites");
+                assert!(h.release_hold(account).unwrap());
+                if plan_first {
+                    h.plan_deliveries(account, 0).unwrap();
+                }
+                arrive_late(&at, &late);
+                h.plan_deliveries(account, 0).unwrap();
+                let case = format!("resumed={resumed} offset={offset} plan_first={plan_first}");
+                assert!(due_seconds(&at, account).is_empty(), "{case}");
+                assert_eq!(scrobble_claims(&at), 2, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn correction_yields_to_a_movable_claim_but_not_a_fixed_one() {
+    for movable in [false, true] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = T0 + 10 * MINUTE;
+        let parts = three_listens(&at, start);
+        for part in &parts {
+            at.send(part, PlayRule::CURRENT);
+        }
+        let second = start / 1000;
+        if movable {
+            scrobble_of(&at, account, second, "Moss Arcade", "Lanternfish");
+            assert_eq!(h.plan_deliveries(account, 0).unwrap(), 0);
+            assert_eq!(scrobble_claims(&at), 1);
+        }
+        at.send(&at.listen(6, 1, start + 1000, 200_000), PlayRule::CURRENT);
+        restore(&at, account);
+        if movable {
+            let resumed = parts[2].started_at_ms / 1000;
+            scrobble_of(&at, account, resumed, "Moss Arcade", "Lanternfish");
+        } else {
+            // The original play takes this exact echo during release.
+            scrobble_of(&at, account, second, "Moss Arcade", "Lanternfish");
+        }
+        scrobble_of(
+            &at,
+            account,
+            second + 1,
+            "Moss Arcade",
+            "Lanternfish (Single)",
+        );
+        assert!(h.release_hold(account).unwrap());
+        h.plan_deliveries(account, 0).unwrap();
+        assert!(due_seconds(&at, account).is_empty());
+        if movable {
+            assert_eq!(scrobble_claims(&at), 2);
+        } else {
+            assert_eq!(
+                h.delivery_counts(account).unwrap(),
+                [("accepted".to_owned(), 2)]
+            );
+        }
+    }
+}
+
+#[test]
 fn exact_import_at_an_unqueued_resumption_beats_a_shared_artist() {
     use Chain::*;
     #[derive(Debug, Clone, Copy)]
