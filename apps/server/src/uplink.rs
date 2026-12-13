@@ -1051,9 +1051,9 @@ impl Uplink {
     pub(crate) async fn restore_async(&self) {
         // Draining before awaiting is safe while this future is only dropped
         // when the server is stopping or this uplink has ended: after a
-        // re-join, `follow_hub` marks every open session again through
-        // `uplink.reconnect`. Any new `select!` arm that can drop this future
-        // must preserve that invariant.
+        // re-join, `follow_hub` marks every open session that follows the hub's
+        // events again through `uplink.reconnect`. Any new `select!` arm that
+        // can drop this future must preserve that invariant.
         let cut: Vec<Weak<Session>> = lock(&self.cut.sessions)
             .drain()
             .map(|(_, held)| held)

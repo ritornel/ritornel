@@ -108,7 +108,3 @@ A `v0.1` satellite cannot join a `v0.2` hub ("Compatible contract range" above),
 ## Later
 
 - `library_meta.hub_epoch` and the `server` registry prepare for moving the hub role to another server.
-
-## Known limits
-
-- If a join to a hub commits while this server is part-way through an internal `players.list` for the media keys, that one read fails with an `internal` error and the next one succeeds.

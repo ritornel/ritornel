@@ -5925,22 +5925,32 @@ mod tests {
             });
             occupied_rx.await.unwrap();
 
-            let forwarded = ask(&session, "library.stats", Some(json!({})))
-                .await
-                .unwrap_err();
+            let forwarded = tokio::time::timeout(
+                Duration::from_secs(60),
+                ask(&session, "library.stats", Some(json!({}))),
+            )
+            .await
+            .expect("a forwarded call waited for the blocking pool")
+            .unwrap_err();
             assert_eq!(forwarded.kind(), ErrorCode::Unavailable);
             assert_eq!(forwarded.data.details["reason"], "hub_unreachable");
 
             // Foreign playerId on a satellite also routes through native async forward.
-            let player_fwd = ask(
-                &session,
-                "playback.pause",
-                Some(json!({
-                    "commandId": ritornel_contract::CommandId::from(Id::from_bytes([0xe2; 16])),
-                    "playerId": ritornel_contract::PlayerId::from(other),
-                })),
+            let player_fwd = tokio::time::timeout(
+                Duration::from_secs(60),
+                ask(
+                    &session,
+                    "playback.pause",
+                    Some(json!({
+                        "commandId": ritornel_contract::CommandId::from(
+                            Id::from_bytes([0xe2; 16]),
+                        ),
+                        "playerId": ritornel_contract::PlayerId::from(other),
+                    })),
+                ),
             )
             .await
+            .expect("a forwarded call waited for the blocking pool")
             .unwrap_err();
             assert_eq!(player_fwd.kind(), ErrorCode::Unavailable);
             assert_eq!(player_fwd.data.details["reason"], "hub_unreachable");
