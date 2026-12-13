@@ -53,7 +53,7 @@ Keep issues durable and low-noise:
 
 Link concrete feature slices to their parent epic using GitHub's native sub-issue relationship. Standalone bugs and independent work sit directly on the project board without a forced parent epic.
 
-**Agent rule:** Never auto-file batches of micro-issues during an audit or active sprint—triage audit findings with the maintainer first, then file only what survives grouped by theme (still one issue per shippable outcome), folding into an existing issue where one already fits. Only open a public issue when explicitly asked, when a pull request deliberately defers a concrete, user-visible bug or platform gap so it is not forgotten, or when a serious finding (data-safety, security, or crash) raised in chat goes unanswered in that turn and is safe to be public (recorded as `Status: Needs Call`).
+**Agent rule:** Never auto-file batches of micro-issues during an audit or active sprint—triage audit findings with the maintainer first, then file only what survives grouped by theme (still one issue per shippable outcome), folding into an existing issue where one already fits. Only open a public issue when explicitly asked, when a pull request defers a finding that would block under `ritornel-review` but lies outside the PR's scope, or when a serious finding (data-safety, security, or crash) raised in chat goes unanswered in that turn and is safe to be public (recorded as `Status: Needs Call`).
 
 ## Project board tracking
 

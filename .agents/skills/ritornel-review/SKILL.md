@@ -53,13 +53,29 @@ The caps in [`budgets.toml`](../../../budgets.toml) (shipped lines, wire types, 
 3. **Near any cap, ask "would this be written this way with no cap?"** Code shaped to fit a budget is a blocking finding.
 4. **A PR at or near a cap reports it.** Give the before and after figures, and name anything shaped to fit, or confirm that nothing was.
 
+## Guarantees
+
+Ritornel holds five guarantees:
+
+- Never modify, rename, or delete music files.
+- Never lose or corrupt recorded history, ratings, or library edits.
+- Never send a scrobble twice.
+- A backup always restores.
+- An upgrade never leaves a server unable to start on its own data.
+
+A finding blocks when, in ordinary use, it breaks a guarantee, the change does not do what it says, or something that worked stops working. A finding that crosses a boundary in the threat model blocks, as does anything this skill names as blocking. Every blocking finding names which of these it is and gives the sequence. Any other valid finding does not block.
+
+A review with no blocking finding approves, and lists its other findings separately as non-blocking.
+
 ## Usage model
 
 Ritornel serves one listener on personal hardware.
 
+- **Ordinary use:** One listener, one hub and its satellites, the shipped clients and CLI, and supported players; a crash, power loss, dropped network, or unplugged device at any point; restoring the server's own backup; and upgrading from the previous release.
+- **Not ordinary use:** Hand-written requests, two hubs live on one library, a clock set backwards, a hand-edited database, and two actions that must coincide within milliseconds.
 - **Single-listener scrobble policy:** One Last.fm account represents one listener. Do not add machinery to split same-track plays recorded 0–1 seconds apart into separate sends. Recorded times can still collide through clock error or coarse device dates, so never lose or merge the local plays.
 - **External scrobble ambiguity fails safe:** Last.fm returns no scrobble ID, accepts no idempotency key, and may rewrite metadata, so Last.fm delivery and restore reconciliation err on the side of **never duplicating an irreversible external scrobble**—preserving uncertainty rather than resending on ambiguous matches.
-- **Reachable sequences govern complexity:** A blocking *correctness* finding—and algorithmic complexity such as bipartite matchers or multi-pass heuristics—must defend a reachable user, device, or crash sequence under this usage model and the threat model below. When a synthetic coincidence conflicts with simple, deterministic behavior, challenge the premise rather than layering heuristics to satisfy it.
+- **Reachable sequences govern complexity:** Algorithmic complexity such as bipartite matchers or multi-pass heuristics must defend a sequence this usage model counts as ordinary use (or a boundary in the threat model below). When a synthetic coincidence conflicts with simple, deterministic behavior, challenge the premise rather than layering heuristics to satisfy it.
 
 ## Threat model
 
