@@ -32,10 +32,11 @@ Required shape:
 2. **How it works** — Present tense, describing actual flows, data structures, and boundaries. Use small tables or ASCII diagrams where they clarify structure.
 3. **Decisions** — Named headings or bold lead-in bullets stating each rule and why it exists in one to three sentences. Never use numbered decision lists (numbered lists rot when choices change).
 4. **Later** *(optional, brief)* — Only deliberate architectural hooks already present in the code or schema for future work. Keep to a few concise bullets; never write speculative table schemas or multi-step future walkthroughs.
+5. **Known limits** *(optional)* — One line per limit accepted in review: the behaviour and the sequence that reaches it. Nothing here is planned work.
 
 Never put any of these in `docs/internals/`:
 
-- `## To do` sections, bug trackers, or flaky-test lists (file durable items as GitHub Issues per `ritornel-issues`).
+- `## To do` sections, bug trackers, or flaky-test lists (file durable items as GitHub Issues per `ritornel-issues`; accepted limits belong in **Known limits** above).
 - Milestone tables, delivery schedules, or date-stamped status diaries.
 - Review tags (`[plan]`, `[new]`, `[review §…]`) or "Flags for review" sections.
 - Real personal library statistics, real collection examples, or local machine paths (`/Users/...`).
