@@ -100,18 +100,21 @@ ritornel-diff on-demand --source ./stopped-source --restored ./stopped-restore
 
 Add `--format json` for a machine-readable report. The command refuses directories with SQLite `-wal`, `-shm` or `-journal` sidecars and checks both schemas against the shipped migrations and `schema/tables.toml`. It compares every `backup = true` table in both databases, every derived library table, and `SELECT rowid, * FROM search_text`. It checks SQLite integrity and foreign keys on both sides, then copies the source server database and both libraries into a temporary directory. The scratch `server.db` contains the server signing key and any Last.fm session key. On Unix the temporary directory under `$TMPDIR` (or the system default) has mode `0700`. The verifier removes it on exit, but `kill -9` can leave it on disk. On each library copy it runs `INSERT INTO search_text(search_text) VALUES('integrity-check')` to check the full-text index against its stored text.
 
-The report counts the rows that differ for each allowance observed. All other compared rows, including generated columns, must match exactly. A failed check gives a nonzero exit status. The table lists the six allowances.
+The report counts the rows that differ for each allowance observed. All other compared rows, including generated columns, must match exactly. A failed check gives a nonzero exit status.
 
 | Table | What may differ in the restored copy |
 |---|---|
 | `server.service_session` | `scrobble_from_ms` is `NULL`. No other column changes (`service_session::unbind_copy`). |
 | `server.server_setting` | `<service>.scrobbling_place` is absent where scrobbling was on. On a hub's first backup, `backup.last` is present only in the source; on a repeated backup, the restored copy holds the earlier backup's `backup.last` and the source the new one. A `backup.failed` row that the backup cleared is present only in the restored copy. |
 | `server.session` | The copied local-owner row gains `revoked_at_ms`, and exactly one new local-owner row is added (`apps/server/src/credential.rs`). |
+| `server.command_receipt` | A receipt may be missing if `ritornel_store::jobs::prune_receipts` could have deleted it at startup. Every retained receipt must match in full. |
 | `library.library_setting` | Each service account has one `scrobbling.held_until_import.<account>` row: created, or with its `sinceMs` and `rev` stamped again when the source already held one (its `takenAtMs` stays the earlier time). Any `scrobbling.restored.<account>` row is absent. |
 | `library.library_meta` | `rev` is higher by exactly 1 when the library has at least one service account. No other column changes. |
 | `library.library_revision` | Exactly one `history.deliver` row is added, at that revision, when the library has at least one service account. |
 
-`hold_sending` writes the holds and removes the post-restore windows in the backup's copy without touching `history_delivery` or adding a revision of its own; marks to send again are cleared per account (`unmark_restored`) when `release_hold` lifts that account's hold. The restored server's first start stamps the holds in one write (`opened_restored`), which is the added revision. `restore_diff` in `apps/server/tests/integration/restore_diff.rs` builds a hub with two Last.fm accounts, scrobbling on, accepted and re-marked deliveries, a dormant hold, a post-restore window, an earlier backup and a failed one after it, and checks this list exactly.
+The restored server issues the owner credential, opens the library, then prunes receipts older than 30 days. It keeps link renewals, receipts referenced by handoff or move markers, and receipts for queued, running or canceling jobs. The server records no prune time. The verifier allows up to five minutes after the new owner session's `created_at_ms` for the library to open. A receipt that expires later still has to be present, however long after the restore the comparison runs.
+
+`hold_sending` writes the holds and removes the post-restore windows in the backup's copy without touching `history_delivery` or adding a revision of its own; marks to send again are cleared per account (`unmark_restored`) when `release_hold` lifts that account's hold. The restored server's first start stamps the holds in one write (`opened_restored`), which is the added revision. `restore_diff` in `apps/server/tests/integration/restore_diff.rs` builds a hub with two Last.fm accounts, scrobbling on, accepted and re-marked deliveries, a dormant hold, a post-restore window, a receipt that expires before the restore, an earlier backup and a failed one after it, and checks this list exactly.
 
 ## Decisions
 

@@ -1,14 +1,22 @@
 use std::collections::BTreeMap;
 
 use ritornel_contract::{BackupReason, PermissionSet};
-use ritornel_store::{BackupFailed, BackupTaken};
-use rusqlite::{Connection, OptionalExtension};
+use ritornel_store::{BackupFailed, BackupTaken, jobs};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use crate::Result;
 
-/// Model the backup's unbind and the restored server's credential rotation.
+// The server rotates the owner credential, opens the library, then prunes receipts.
+// It records no sweep time. Allow five minutes for a slow open, even without any
+// holds to timestamp, so a later verification cannot extend the expiry window.
+const STARTUP_SLACK_MS: i64 = 5 * 60_000;
+
+/// Model the backup's unbind and the restored server's first start.
 /// The stopped source also recorded the successful backup after copying server.db.
-pub(super) fn expect_restore(db: &Connection, counts: &mut BTreeMap<&str, usize>) -> Result<i64> {
+pub(super) fn expect_restore(
+    db: &Transaction<'_>,
+    counts: &mut BTreeMap<&str, usize>,
+) -> Result<i64> {
     let current = |key| -> rusqlite::Result<String> {
         db.query_row(
             "SELECT value_json FROM server_setting WHERE key=?1",
@@ -82,11 +90,6 @@ pub(super) fn expect_restore(db: &Connection, counts: &mut BTreeMap<&str, usize>
     }
     counts.insert("server_setting", settings);
 
-    counts.insert("session", rotate_owner(db)?);
-    Ok(last.at_ms)
-}
-
-fn rotate_owner(db: &Connection) -> Result<usize> {
     let issued: i64 = db
         .query_row(
             "SELECT created_at_ms FROM restored.session
@@ -95,6 +98,21 @@ fn rotate_owner(db: &Connection) -> Result<usize> {
             |r| r.get(0),
         )
         .map_err(|e| format!("server.session: missing active restored local owner: {e}"))?;
+    counts.insert("session", rotate_owner(db, issued)?);
+
+    // On the scratch copy only, skip deletions for rows still in the restore.
+    // Even an expired receipt must match in full if the server kept it.
+    db.execute_batch(
+        "CREATE TEMP TRIGGER keep_restored_receipt BEFORE DELETE ON main.command_receipt
+         WHEN EXISTS (SELECT 1 FROM restored.command_receipt WHERE id=OLD.id)
+         BEGIN SELECT RAISE(IGNORE); END",
+    )?;
+    let pruned = jobs::prune_receipts(db, issued.saturating_add(STARTUP_SLACK_MS))?;
+    counts.insert("command_receipt", pruned);
+    Ok(last.at_ms)
+}
+
+fn rotate_owner(db: &Connection, issued: i64) -> Result<usize> {
     let revoked = db.execute(
         "UPDATE session SET revoked_at_ms=?1 WHERE is_local_owner=1 AND revoked_at_ms IS NULL",
         [issued],
