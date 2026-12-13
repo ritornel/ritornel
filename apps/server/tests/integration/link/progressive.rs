@@ -371,6 +371,121 @@ async fn a_hub_that_takes_no_ranges_sends_a_master_whole_and_it_plays() {
     .await;
 }
 
+/// The test relay must flush TLS writes so the tail of a keep-alive HTTP
+/// response is never left buffered in `tokio-rustls` under backpressure.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_flushes_keep_alive_response_tail_under_backpressure() {
+    bounded(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let scratch = Scratch::new();
+        let (hub, hub_client, _desk, desk_client) = hub_of_one_track(&scratch, 240, None, 1).await;
+        let relay = Relay::to(&scratch, "hub", &hub).await;
+        join(&desk_client, &invite(&hub, &hub_client).await)
+            .await
+            .unwrap();
+        let id = track(&desk_client).await;
+        play(&desk_client, &[id.into()]).await;
+        heard(&desk_client, id.into()).await;
+        whole(&scratch).await;
+        let name = kept(&scratch)[0]
+            .0
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let (item, revision) = name.rsplit_once('-').unwrap();
+        let item = ritornel_client::contract::SourceItemId::from(item.parse::<Id>().unwrap());
+        let path = format!("{}/{}/{item}/{revision}", route::AUDIO, TrackId::from(id));
+        let sent = std::fs::read(scratch.data_dir("music").join("a.wav")).unwrap();
+        let token: String = rusqlite::Connection::open(scratch.data_dir("desk").join("server.db"))
+            .unwrap()
+            .query_row("SELECT secret_token FROM hub_link", [], |row| row.get(0))
+            .unwrap();
+        let key = hex::decode_array::<32>(&hub.public_key()).unwrap();
+
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let tcp = socket.connect(relay.address).await.unwrap();
+        let mut stream = ritornel_server::test_support::handshake_with_hub(tcp, key)
+            .await
+            .unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             Authorization: Bearer {token}\r\n\
+             Connection: keep-alive\r\n\r\n",
+            relay.address
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        // Wait until the relay has filled the TCP buffers and stalled in write_all.
+        let mut last = 0usize;
+        let mut stable = 0u32;
+        loop {
+            // sleep: probing for TCP backpressure saturation in the relay.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let cur: usize = relay.heard.lock().unwrap().iter().map(Vec::len).sum();
+            if cur > 0 && cur == last {
+                stable += 1;
+                if stable >= 5 {
+                    break;
+                }
+            } else {
+                stable = 0;
+                last = cur;
+            }
+        }
+
+        let mut received = Vec::with_capacity(sent.len() + 512);
+        let mut buf = [0u8; 4096];
+        let body = tokio::time::timeout(Duration::from_secs(15), async {
+            let body_start = loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF before headers");
+                received.extend_from_slice(&buf[..n]);
+                if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            while received.len() - body_start < sent.len() {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(
+                    n > 0,
+                    "unexpected EOF at {} of {}",
+                    received.len() - body_start,
+                    sent.len()
+                );
+                received.extend_from_slice(&buf[..n]);
+                if (received.len() - body_start) % (32 * 1024) < buf.len() {
+                    // sleep: slow reader keeps the relay backpressured through the final TLS write.
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            received[body_start..body_start + sent.len()].to_vec()
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "relay stalled: received {} of {} bytes (relay heard {})",
+                received.len(),
+                sent.len(),
+                relay
+                    .heard
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(Vec::len)
+                    .sum::<usize>()
+            )
+        });
+        assert!(body == sent);
+    })
+    .await;
+}
+
 /// What the hub answers for a range of a master, and for a whole one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_master_is_sent_whole_or_in_ranges_to_a_link_session() {
