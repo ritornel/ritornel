@@ -5137,8 +5137,22 @@ fn restore_reconciliation_matches_never_attempted_pending_when_both_artist_and_t
         1
     );
 
-    // Change BOTH artist credit and track title before backup so neither
-    // matches the queued snapshot (`d.artist`, `d.title`).
+    // Change BOTH title and artist credit before backup so neither matches
+    // the queued snapshot (`d.artist`, `d.title`). Update `artist_credit`
+    // after `set_metadata_edit` so catalog reprojection does not reset it.
+    at.library
+        .set_metadata_edit(
+            WriteRequest {
+                method: "catalog.edit",
+                command: None,
+                client: None,
+            },
+            Kind::TrackAppearance,
+            at.tracks[0].0,
+            "title",
+            "Frost Line",
+        )
+        .unwrap();
     at.library
         .write(
             WriteRequest {
@@ -5156,19 +5170,35 @@ fn restore_reconciliation_matches_never_attempted_pending_when_both_artist_and_t
             },
         )
         .unwrap();
-    at.library
-        .set_metadata_edit(
-            WriteRequest {
-                method: "catalog.edit",
-                command: None,
-                client: None,
-            },
-            Kind::TrackAppearance,
-            at.tracks[0].0,
-            "title",
-            "Frost Line",
-        )
+
+    // Confirm queued delivery names are still old while current catalog names
+    // have BOTH artist and title changed.
+    let (queued_artist, queued_title, cur_artist, cur_title): (String, String, String, String) = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT d.artist, d.title, ac.display_text,
+                        coalesce(ta.display_title, r.display_title)
+                 FROM history_delivery d
+                 JOIN play_event_observation peo ON peo.observation_id = d.observation_id
+                 JOIN play_event pe ON pe.id = peo.play_event_id
+                 JOIN recording r ON r.id = pe.recording_id
+                 LEFT JOIN track ta ON ta.id = pe.track_id
+                 JOIN artist_credit ac
+                   ON ac.id = coalesce(ta.display_artist_credit_id, r.display_artist_credit_id)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        })
         .unwrap();
+    assert_eq!(
+        (queued_artist.as_str(), queued_title.as_str()),
+        ("Moss Arcade", "Paper Kites")
+    );
+    assert_eq!(
+        (cur_artist.as_str(), cur_title.as_str()),
+        ("Night Orchard", "Frost Line")
+    );
 
     let backup_at = at.clock.now_ms();
     at.library
@@ -5187,7 +5217,9 @@ fn restore_reconciliation_matches_never_attempted_pending_when_both_artist_and_t
         .unwrap();
 
     // The pre-restore server refreshed the never-attempted delivery in place
-    // and sent "Night Orchard" — "Frost Line" at `start / 1000`.
+    // and sent "Night Orchard" — "Frost Line" at `start / 1000`. A second
+    // unrelated import in the same second blocks `corrected_track` fallback,
+    // forcing an exact `same_track` match on BOTH refreshed artist and title.
     scrobble_keyed(
         &at,
         account,
@@ -5196,11 +5228,20 @@ fn restore_reconciliation_matches_never_attempted_pending_when_both_artist_and_t
         "Night Orchard",
         "Frost Line",
     );
+    scrobble_keyed(
+        &at,
+        account,
+        b"imp-unrelated-same-sec",
+        start / 1000,
+        "Other Artist",
+        "Other Song",
+    );
 
     assert!(at.library.history().release_hold(account).unwrap());
+    // Our joined play plus the unrelated import = 2 counted plays.
     assert_eq!(
         at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
-        1
+        2
     );
     assert_eq!(
         at.library.history().delivery_counts(account).unwrap(),
@@ -7941,4 +7982,130 @@ fn restored_wall_clock_listen_takes_closest_import_of_its_track() {
         at.count("SELECT sent_at_s FROM history_delivery WHERE state = 'accepted'"),
         start / 1000 - 2
     );
+}
+
+#[test]
+fn restored_same_second_same_artist_plays_do_not_let_first_steal_seconds_scrobble() {
+    for planned in [true, false] {
+        let at = library();
+        let h = at.library.history();
+        let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+        let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+
+        // Two counted, non-excluded plays of the same artist in one exact second:
+        // play 1 is "Paper Kites" (track 0) and play 2 is "Lanternfish" (track 1).
+        let first = at.listen(0xa1, 0, start, 200_000);
+        let second = at.listen(0xa2, 1, start + 250, 200_000);
+        at.send(&first, PlayRule::CURRENT);
+        at.send(&second, PlayRule::CURRENT);
+        if planned {
+            assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 2);
+        }
+        hold(&at, start + MINUTE);
+
+        // Only the second play was scrobbled before the restore.
+        scrobble_keyed(
+            &at,
+            account,
+            b"second-play-echo",
+            start / 1000,
+            "Moss Arcade",
+            "Lanternfish",
+        );
+
+        assert!(h.release_hold(account).unwrap());
+        // The second play takes its exact-track echo; the first stays unmatched
+        // instead of stealing it via `corrected_track` on the shared artist.
+        assert_eq!(
+            at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+            2,
+            "planned={planned}"
+        );
+        let rows: Vec<(String, String, Option<String>, Option<i64>)> = at
+            .library
+            .read(|connection| {
+                let mut stmt = connection.prepare(
+                    "SELECT title, state, reason_code, scrobble_observation_id
+                     FROM history_delivery ORDER BY id",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        if planned {
+            assert_eq!(rows.len(), 2, "planned={planned}: {rows:?}");
+            assert_eq!(rows[0].0, "Paper Kites");
+            assert_eq!(rows[0].1, "pending");
+            assert!(rows[0].3.is_none());
+            assert_eq!(rows[1].0, "Lanternfish");
+            assert_eq!(rows[1].1, "accepted");
+            assert_eq!(rows[1].2.as_deref(), Some("restored"));
+            assert!(rows[1].3.is_some());
+        } else {
+            assert_eq!(rows.len(), 1, "planned={planned}: {rows:?}");
+            assert_eq!(rows[0].0, "Lanternfish");
+            assert_eq!(rows[0].1, "accepted");
+            assert_eq!(rows[0].2.as_deref(), Some("restored"));
+            assert!(rows[0].3.is_some());
+        }
+        let incremental = derived_history(&h).unwrap();
+        assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+        assert_eq!(derived_history(&h).unwrap(), incremental);
+    }
+}
+
+#[test]
+fn post_release_continuation_restore_reconciles_service_corrected_title_at_predecessor() {
+    // When a resumed listen has a `pending` delivery, `release_hold` runs
+    // first, and the earlier predecessor arrives late inside the post-restore
+    // window, `reconcile_late_listens` must reconcile the predecessor against a
+    // service-corrected echo rather than letting the pending sibling block it.
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start_s = (T0 + 10 * MINUTE) / 1000;
+    let start = start_s * 1000;
+    let (previous, resumed) = continued_listens(&at, start, false);
+
+    at.send(&resumed, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 1);
+    hold(&at, start + MINUTE);
+
+    scrobble_keyed(
+        &at,
+        account,
+        b"post-release-corrected",
+        previous.started_at_ms / 1000,
+        "Moss Arcade",
+        "Paper Kites (Remastered)",
+    );
+
+    at.clock.set(start + 2 * MINUTE);
+    assert!(h.release_hold(account).unwrap());
+    assert_eq!(
+        h.delivery_counts(account).unwrap(),
+        [("pending".to_owned(), 1)]
+    );
+
+    // Predecessor arrives after `release_hold` inside the post-restore window.
+    at.send(&previous, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, start - MINUTE).unwrap(), 0);
+    assert!(
+        h.take_due_deliveries(account, start - MINUTE, 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        h.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("withdrawn".to_owned(), 1)]
+    );
+    assert_eq!(
+        h.lost_scrobbles(0, Some("someone"), true).unwrap(),
+        crate::LostScrobbles::default()
+    );
+    let incremental = derived_history(&h).unwrap();
+    assert_eq!(at.rebuild(PlayRule::CURRENT, true).changed, 0);
+    assert_eq!(derived_history(&h).unwrap(), incremental);
 }

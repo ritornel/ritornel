@@ -1923,12 +1923,23 @@ struct RestoredEcho {
     title: String,
 }
 
+/// One play looked up among returning imports after a restore.
+struct RestoreLookup<'a> {
+    play_event_id: i64,
+    second: i64,
+    tolerance_s: i64,
+    artist: &'a str,
+    title: &'a str,
+}
+
 /// The import that shows the server a library was restored from sent a play
-/// of `second`: the one of the same track within `tolerance` seconds, the
-/// closest and then the earliest stored, or else the only one at `second`
-/// itself, when its names may be the play's corrected by the service or
-/// edited since ([`corrected_track`]). A second that holds several unmatched
-/// imports, none of the play's track, says nothing.
+/// of `lookup.second`: the one of the same track within `lookup.tolerance_s`
+/// seconds, the closest and then the earliest stored, or else the only one at
+/// `lookup.second` itself, when no other counted, non-excluded play of this
+/// listener sits in that exact second and its names may be the play's
+/// corrected by the service or edited since ([`corrected_track`]). A second
+/// that holds several unmatched imports, none of the play's track, or another
+/// counted, non-excluded play of this listener says nothing.
 ///
 /// It only joins history after a restore. What is sent is decided by
 /// [`check_pending`], which never takes a corrected name for the play's.
@@ -1940,9 +1951,8 @@ fn restored_echo(
     connection: &Connection,
     _: &HistorySnapshotToken,
     endpoint: i64,
-    (second, tolerance): (i64, i64),
-    artist: &str,
-    title: &str,
+    listener: i64,
+    lookup: RestoreLookup<'_>,
 ) -> Result<Option<RestoredEcho>, Error> {
     let rows = ScrobbleRow::query_all(
         connection,
@@ -1963,15 +1973,21 @@ fn restored_echo(
          ORDER BY abs(o.played_at_ms - ?4), o.id",
         (
             endpoint,
-            second.saturating_sub(tolerance).saturating_mul(1000),
-            second.saturating_add(tolerance).saturating_mul(1000),
-            second.saturating_mul(1000),
+            lookup
+                .second
+                .saturating_sub(lookup.tolerance_s)
+                .saturating_mul(1000),
+            lookup
+                .second
+                .saturating_add(lookup.tolerance_s)
+                .saturating_mul(1000),
+            lookup.second.saturating_mul(1000),
         ),
     )?;
     let mut at_second = Vec::new();
     for row in rows {
         let record: ScrobbleRecord = serde_json::from_str(&row.record)?;
-        let same = same_track(artist, title, &record.artist, &record.title);
+        let same = same_track(lookup.artist, lookup.title, &record.artist, &record.title);
         let echo = RestoredEcho {
             observation: row.id,
             seconds: row.played_at_ms.div_euclid(1000),
@@ -1981,12 +1997,38 @@ fn restored_echo(
         if same {
             return Ok(Some(echo));
         }
-        if echo.seconds == second {
+        if echo.seconds == lookup.second {
             at_second.push(echo);
         }
     }
-    let only = at_second.pop().filter(|_| at_second.is_empty());
-    Ok(only.filter(|echo| corrected_track(artist, title, &echo.artist, &echo.title)))
+    let Some(echo) = at_second
+        .pop()
+        .filter(|_| at_second.is_empty())
+        .filter(|echo| corrected_track(lookup.artist, lookup.title, &echo.artist, &echo.title))
+    else {
+        return Ok(None);
+    };
+    let start_ms = lookup.second.saturating_mul(1000);
+    let alone: bool = connection
+        .prepare_cached(
+            "SELECT NOT EXISTS (
+               SELECT 1 FROM play_event pe
+               WHERE pe.listener_id = ?1 AND pe.is_ours = 1
+                 AND pe.counts = 1 AND pe.excluded = 0
+                 AND pe.id <> ?2
+                 AND pe.event_at_ms BETWEEN ?3 AND ?4
+             )",
+        )?
+        .query_row(
+            (
+                listener,
+                lookup.play_event_id,
+                start_ms,
+                start_ms.saturating_add(999),
+            ),
+            scalar,
+        )?;
+    Ok(alone.then_some(echo))
 }
 
 /// As [`restored_echo`], for a listen that has no delivery yet.
@@ -1994,16 +2036,21 @@ fn unplanned_echo(
     connection: &Connection,
     whole: &HistorySnapshotToken,
     endpoint: i64,
+    listener: i64,
     listen: &UnplannedListen,
 ) -> Result<Option<RestoredEcho>, Error> {
-    let tolerance = restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms);
     restored_echo(
         connection,
         whole,
         endpoint,
-        (listen.at_ms.div_euclid(1000), tolerance),
-        &listen.artist,
-        &listen.title,
+        listener,
+        RestoreLookup {
+            play_event_id: listen.play_event_id,
+            second: listen.at_ms.div_euclid(1000),
+            tolerance_s: restore_tolerance_s(&listen.clock_basis, listen.time_precision_ms),
+            artist: &listen.artist,
+            title: &listen.title,
+        },
     )
 }
 
@@ -2234,7 +2281,7 @@ pub(crate) fn reconcile_late_listens(
             else {
                 continue;
             };
-            if let Some(import) = unplanned_echo(connection, &whole, endpoint, &listen)? {
+            if let Some(import) = unplanned_echo(connection, &whole, endpoint, listener, &listen)? {
                 let delivery = insert_reconciled_delivery(write, &listen, endpoint, &import)?;
                 rederive_delivery_by(write, delivery, rule)?;
             }
@@ -2413,36 +2460,37 @@ impl crate::History<'_> {
                     if matched.contains_key(&row.play_event_id) {
                         continue;
                     }
-                    let refreshed = row
-                        .can_refresh
-                        .then(|| {
-                            Some((
-                                row.event_at_ms?.div_euclid(1000),
-                                row.current_artist.as_deref()?,
-                                row.current_title.as_deref()?,
-                            ))
-                        })
-                        .flatten();
                     let mut import = restored_echo(
                         connection,
                         &whole,
                         endpoint,
-                        (row.sent_at_s, 0),
-                        &row.artist,
-                        &row.title,
+                        listener,
+                        RestoreLookup {
+                            play_event_id: row.play_event_id,
+                            second: row.sent_at_s,
+                            tolerance_s: 0,
+                            artist: &row.artist,
+                            title: &row.title,
+                        },
                     )?;
                     if import.is_none()
-                        && let Some((cur_s, cur_artist, cur_title)) = refreshed
-                        && (cur_s != row.sent_at_s
-                            || !same_track(&row.artist, &row.title, cur_artist, cur_title))
+                        && row.can_refresh
+                        && let Some(event_at_ms) = row.event_at_ms
+                        && let Some(cur_artist) = row.current_artist.as_deref()
+                        && let Some(cur_title) = row.current_title.as_deref()
                     {
                         import = restored_echo(
                             connection,
                             &whole,
                             endpoint,
-                            (cur_s, 0),
-                            cur_artist,
-                            cur_title,
+                            listener,
+                            RestoreLookup {
+                                play_event_id: row.play_event_id,
+                                second: event_at_ms.div_euclid(1000),
+                                tolerance_s: 0,
+                                artist: cur_artist,
+                                title: cur_title,
+                            },
                         )?;
                     }
                     let Some(import) = import else {
@@ -2483,7 +2531,9 @@ impl crate::History<'_> {
                     ScrobbleClockScope::OrWall,
                 )?;
                 for listen in unplanned {
-                    if let Some(import) = unplanned_echo(connection, &whole, endpoint, &listen)? {
+                    if let Some(import) =
+                        unplanned_echo(connection, &whole, endpoint, listener, &listen)?
+                    {
                         let delivery =
                             insert_reconciled_delivery(write, &listen, endpoint, &import)?;
                         matched.insert(listen.play_event_id, delivery);
