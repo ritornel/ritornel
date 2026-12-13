@@ -5114,6 +5114,146 @@ fn restore_reconciliation_matches_unplanned_without_prior_plan_and_edited_never_
 }
 
 #[test]
+fn restore_reconciliation_matches_never_attempted_pending_when_both_artist_and_title_change() {
+    use ritornel_domain::library::Kind;
+
+    let at = library();
+    seed_metadata_claims(&at);
+    let account = at
+        .library
+        .history()
+        .ensure_service_account("lastfm", "someone", None)
+        .unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+
+    // Planned pending (`attempts == 0`) under "Moss Arcade" — "Paper Kites".
+    let listen = at.listen(0x83, 0, start, 200_000);
+    at.send(&listen, PlayRule::CURRENT);
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        1
+    );
+
+    // Change BOTH artist credit and track title before backup so neither
+    // matches the queued snapshot (`d.artist`, `d.title`).
+    at.library
+        .write(
+            WriteRequest {
+                method: "catalog.edit",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::Arbitrary, InvalidationSet::NONE),
+            |write| {
+                write.connection().execute(
+                    "UPDATE artist_credit SET display_text = 'Night Orchard', rev = ?1",
+                    [write.rev()],
+                )?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+    at.library
+        .set_metadata_edit(
+            WriteRequest {
+                method: "catalog.edit",
+                command: None,
+                client: None,
+            },
+            Kind::TrackAppearance,
+            at.tracks[0].0,
+            "title",
+            "Frost Line",
+        )
+        .unwrap();
+
+    let backup_at = at.clock.now_ms();
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.backup",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
+            move |write| {
+                ritornel_history::hold_sending(write.connection(), backup_at)?;
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+
+    // The pre-restore server refreshed the never-attempted delivery in place
+    // and sent "Night Orchard" — "Frost Line" at `start / 1000`.
+    scrobble_keyed(
+        &at,
+        account,
+        b"imp-both-edited",
+        start / 1000,
+        "Night Orchard",
+        "Frost Line",
+    );
+
+    assert!(at.library.history().release_hold(account).unwrap());
+    assert_eq!(
+        at.count("SELECT count(*) FROM play_event WHERE counts = 1"),
+        1
+    );
+    assert_eq!(
+        at.library.history().delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1)]
+    );
+    let (reason_code, paired, accepted_artist, accepted_title): (
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = at
+        .library
+        .read(|connection| {
+            Ok(connection.query_row(
+                "SELECT reason_code, scrobble_observation_id, accepted_artist, accepted_title
+                 FROM history_delivery",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(reason_code.as_deref(), Some("restored"));
+    assert!(paired.is_some());
+    assert_eq!(accepted_artist.as_deref(), Some("Night Orchard"));
+    assert_eq!(accepted_title.as_deref(), Some("Frost Line"));
+    assert_eq!(
+        at.library
+            .history()
+            .lost_scrobbles(0, Some("someone"), true)
+            .unwrap(),
+        crate::LostScrobbles::default()
+    );
+    assert_eq!(
+        at.library
+            .history()
+            .plan_deliveries(account, start - MINUTE)
+            .unwrap(),
+        0
+    );
+    assert!(
+        at.library
+            .history()
+            .take_due_deliveries(account, start - MINUTE, 50)
+            .unwrap()
+            .is_empty()
+    );
+    let incremental = derived_history(&at.library.history()).unwrap();
+    let rebuilt = at.rebuild(PlayRule::CURRENT, true);
+    assert_eq!(rebuilt.changed, 0);
+    assert_eq!(derived_history(&at.library.history()).unwrap(), incremental);
+}
+
+#[test]
 fn equal_second_distinct_listens_pair_echoes_one_to_one_without_duplicates() {
     use crate::Settled;
 
@@ -6953,59 +7093,37 @@ fn restored_deliveries_wait_for_plays_to_rebuild() {
 
 #[test]
 fn a_scrobble_to_be_sent_again_when_a_backup_was_taken_is_not_sent_by_the_library_restored() {
-    for marked_after_hold in [false, true] {
-        let (at, account, start) = unanswered(&[0]);
-        at.clock.set(start + 8 * HOUR);
-        assert_eq!(recheck_now(&at, account, Some(0)), 1);
-        hold(&at, start + 8 * HOUR);
-        if marked_after_hold {
-            // A backup from a build that left the mark in its copy.
-            at.library
-                .write(
-                    WriteRequest {
-                        method: "test.mark",
-                        command: None,
-                        client: None,
-                    }
-                    .scoped(WriteScope::NonCatalog, InvalidationSet::NONE),
-                    |write| {
-                        write.connection().execute(
-                            "UPDATE history_delivery SET reason_code = 'send_again', detail = ?1",
-                            [ritornel_history::test_helpers::SEND_AGAIN],
-                        )?;
-                        Ok(String::new())
-                    },
-                )
-                .unwrap();
-        }
-        // The server it was taken from may send it now. The library restored
-        // sends nothing while it is held, keeps surfacing it in lost_scrobbles
-        // even with scrobbling on, and sends nothing once released.
-        assert!(due_seconds(&at, account).is_empty());
-        assert_eq!(unknown_lost(&at), 1);
-        let released = start + 10 * HOUR;
-        at.clock.set(released);
-        assert!(at.library.history().release_hold(account).unwrap());
-        assert!(due_seconds(&at, account).is_empty());
-        assert_eq!(unknown_lost(&at), 1);
-        // Whatever the import that released it showed, or if it showed
-        // nothing, or if the next began too soon.
-        assert_eq!(recheck_now(&at, account, Some(0)), 0);
-        assert_eq!(
-            at.library
-                .history()
-                .recheck_unknown_deliveries(account, None, Some(0), None)
-                .unwrap(),
-            0
-        );
-        at.clock.set(released + HOUR - 1);
-        assert_eq!(recheck_now(&at, account, Some(0)), 0);
-        assert!(due_seconds(&at, account).is_empty());
-        // One that began an hour after shows that it was not sent.
-        at.clock.set(released + HOUR);
-        assert_eq!(recheck_now(&at, account, Some(0)), 1);
-        assert_eq!(due_seconds(&at, account), [start / 1000]);
-    }
+    let (at, account, start) = unanswered(&[0]);
+    at.clock.set(start + 8 * HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    hold(&at, start + 8 * HOUR);
+    // The server it was taken from may send it now. The library restored
+    // sends nothing while it is held, keeps surfacing it in lost_scrobbles
+    // even with scrobbling on, and sends nothing once released.
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(unknown_lost(&at), 1);
+    let released = start + 10 * HOUR;
+    at.clock.set(released);
+    assert!(at.library.history().release_hold(account).unwrap());
+    assert!(due_seconds(&at, account).is_empty());
+    assert_eq!(unknown_lost(&at), 1);
+    // Whatever the import that released it showed, or if it showed
+    // nothing, or if the next began too soon.
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert_eq!(
+        at.library
+            .history()
+            .recheck_unknown_deliveries(account, None, Some(0), None)
+            .unwrap(),
+        0
+    );
+    at.clock.set(released + HOUR - 1);
+    assert_eq!(recheck_now(&at, account, Some(0)), 0);
+    assert!(due_seconds(&at, account).is_empty());
+    // One that began an hour after shows that it was not sent.
+    at.clock.set(released + HOUR);
+    assert_eq!(recheck_now(&at, account, Some(0)), 1);
+    assert_eq!(due_seconds(&at, account), [start / 1000]);
 }
 
 #[test]

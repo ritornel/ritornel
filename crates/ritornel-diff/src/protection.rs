@@ -28,7 +28,7 @@ impl Protection {
         let db = crate::database::scratch()?;
         source.attach(&db, "source")?;
         let has_holds = match kind {
-            Database::Library => holds(&db, backup)?.is_some(),
+            Database::Library => holds(&db, backup)?,
             Database::Server => {
                 db.execute_batch(
                     "CREATE TEMP TABLE protected_server_setting (
@@ -91,10 +91,10 @@ pub(super) fn hold_time(db: &Connection, key: &str, taken: i64) -> Result<i64> {
     Ok(prior.map_or(taken, |hold| taken.min(hold.taken_at_ms)))
 }
 
-fn holds(db: &Connection, backup: &Path) -> Result<Option<i64>> {
+fn holds(db: &Connection, backup: &Path) -> Result<bool> {
     let keys = hold_keys(db)?;
     if keys.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
     let manifest = std::fs::File::open(backup.join("backup.json"))
         .map_err(|e| format!("reading backup.json for the hold timestamp: {e}"))?;
@@ -117,5 +117,5 @@ fn holds(db: &Connection, backup: &Path) -> Result<Option<i64>> {
         AND key<'scrobbling.restored/'",
         [],
     )?;
-    Ok(Some(taken))
+    Ok(true)
 }

@@ -219,6 +219,20 @@ sql_row! {
     }
 }
 
+sql_row! {
+    struct PendingRestoreRow {
+        play_event_id: i64 = "peo.play_event_id",
+        delivery: i64 = "d.id",
+        sent_at_s: i64 = "d.sent_at_s",
+        can_refresh: bool = "peo.role = 'primary' AND d.attempts = 0",
+        event_at_ms: Option<i64> = "pe.event_at_ms",
+        artist: String = "d.artist",
+        title: String = "d.title",
+        current_artist: Option<String> = "ac.display_text",
+        current_title: Option<String> = "coalesce(ta.display_title, r.display_title)",
+    }
+}
+
 fn endpoint_of(connection: &Connection, account: Id) -> Result<(i64, i64), Error> {
     connection
         .query_row(
@@ -2200,10 +2214,12 @@ pub(crate) fn reconcile_late_listens(
                        AND NOT EXISTS (SELECT 1 FROM play_event_observation x
                                        JOIN history_observation xo ON xo.id = x.observation_id
                                        WHERE x.play_event_id = pe.id AND xo.endpoint_id = ?3)
-                       AND NOT EXISTS (SELECT 1 FROM history_delivery d
+                       AND NOT EXISTS (SELECT 1 FROM history_delivery other
                                        JOIN play_event_observation y
-                                         ON y.observation_id = d.observation_id
-                                       WHERE y.play_event_id = pe.id AND d.endpoint_id = ?3)"
+                                         ON y.observation_id = other.observation_id
+                                       WHERE y.play_event_id = pe.id AND other.endpoint_id = ?3
+                                         AND (other.observation_id = primary_peo.observation_id
+                                              OR {SIBLING_COVERS_PLAY}))"
                 ))?
                 .query_row(
                     (observation, listener, endpoint, min_at_ms, reconciled_at_ms),
@@ -2354,19 +2370,20 @@ impl crate::History<'_> {
                 // Every pending delivery of a counted, non-excluded play, those
                 // on its primary observation first: a predecessor that arrived
                 // since may have made another a continuation. One never tried
-                // may have been sent at its play's second as it is now.
-                let waiting: Vec<(i64, i64, i64, i64, String, String)> = connection
-                    .prepare(&format!(
-                        "SELECT peo.play_event_id AS play_event_id, d.id AS id,
-                                d.sent_at_s AS sent_at_s,
-                                CASE WHEN peo.role = 'primary' AND d.attempts = 0
-                                     THEN coalesce(pe.event_at_ms / 1000, d.sent_at_s)
-                                     ELSE d.sent_at_s END AS play_s,
-                                d.artist AS artist, d.title AS title
-                         FROM history_delivery d
+                // may have been sent at its play's current second and names.
+                let waiting = PendingRestoreRow::query_all(
+                    connection,
+                    &format!(
+                        "FROM history_delivery d
                          JOIN play_event_observation peo
                            ON peo.observation_id = d.observation_id
                          JOIN play_event pe ON pe.id = peo.play_event_id
+                         LEFT JOIN recording r ON r.id = pe.recording_id
+                         LEFT JOIN track ta ON ta.id = pe.track_id
+                         LEFT JOIN artist_credit ac
+                           ON ac.id = coalesce(
+                             ta.display_artist_credit_id, r.display_artist_credit_id
+                           )
                          WHERE d.endpoint_id = ?1 AND d.state = 'pending'
                            AND pe.counts = 1 AND pe.excluded = 0
                            AND NOT EXISTS (
@@ -2384,34 +2401,50 @@ impl crate::History<'_> {
                                AND {SIBLING_COVERS_PLAY}
                            )
                          ORDER BY peo.role = 'primary' DESC, d.sent_at_s, d.id"
-                    ))?
-                    .query_map([endpoint], |row| {
-                        Ok((
-                            row.get("play_event_id")?,
-                            row.get("id")?,
-                            row.get("sent_at_s")?,
-                            row.get("play_s")?,
-                            row.get("artist")?,
-                            row.get("title")?,
-                        ))
-                    })?
-                    .collect::<Result<_, _>>()?;
+                    ),
+                    [endpoint],
+                )?;
 
                 // The delivery each play was matched by: one play takes one
                 // import. Plays are derived again only once all are matched,
                 // as what was read here names them by their current rows.
                 let mut matched: BTreeMap<i64, i64> = BTreeMap::new();
-                for (play, delivery, sent_at_s, play_s, artist, title) in waiting {
-                    if matched.contains_key(&play) {
+                for row in waiting {
+                    if matched.contains_key(&row.play_event_id) {
                         continue;
                     }
-                    let echo_at = |second| {
-                        restored_echo(connection, &whole, endpoint, (second, 0), &artist, &title)
-                    };
-                    let import = match echo_at(sent_at_s)? {
-                        None if play_s != sent_at_s => echo_at(play_s)?,
-                        found => found,
-                    };
+                    let refreshed = row
+                        .can_refresh
+                        .then(|| {
+                            Some((
+                                row.event_at_ms?.div_euclid(1000),
+                                row.current_artist.as_deref()?,
+                                row.current_title.as_deref()?,
+                            ))
+                        })
+                        .flatten();
+                    let mut import = restored_echo(
+                        connection,
+                        &whole,
+                        endpoint,
+                        (row.sent_at_s, 0),
+                        &row.artist,
+                        &row.title,
+                    )?;
+                    if import.is_none()
+                        && let Some((cur_s, cur_artist, cur_title)) = refreshed
+                        && (cur_s != row.sent_at_s
+                            || !same_track(&row.artist, &row.title, cur_artist, cur_title))
+                    {
+                        import = restored_echo(
+                            connection,
+                            &whole,
+                            endpoint,
+                            (cur_s, 0),
+                            cur_artist,
+                            cur_title,
+                        )?;
+                    }
                     let Some(import) = import else {
                         continue;
                     };
@@ -2426,7 +2459,7 @@ impl crate::History<'_> {
                              WHERE id = ?1",
                         )?
                         .execute(rusqlite::params![
-                            delivery,
+                            row.delivery,
                             import.seconds,
                             import.artist,
                             import.title,
@@ -2436,7 +2469,7 @@ impl crate::History<'_> {
                             reason::RESTORED,
                             import.observation,
                         ])?;
-                    matched.insert(play, delivery);
+                    matched.insert(row.play_event_id, row.delivery);
                 }
 
                 // Then the listens with no delivery, which leaves out every
