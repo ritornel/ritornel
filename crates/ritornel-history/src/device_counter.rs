@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 
 use ritornel_domain::history::PlayRule;
-use ritornel_store::{InvalidationSet, WriteScope};
+use ritornel_store::{InvalidationSet, SelectSpec, WriteScope};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::library_store::Write;
@@ -146,8 +146,12 @@ pub(crate) fn ensure_counter_endpoint(
 /// neither adds nor replaces create an endpoint or seed snapshots, so untouched
 /// and replaced tracks behave identically if play import is enabled later. Once
 /// `read_plays` is on or an endpoint already exists, every `Add` and `Replace`
-/// seeds its `'written'` baseline (carrying `(play_count, rating)` on replace
-/// so already-recorded plays are never double-counted).
+/// seeds its `'written'` baseline. That is `carry`, the live counters the new
+/// object was written with, so already-recorded plays are never double-counted.
+/// A replace completed while `read_plays` is off takes the replaced object's last
+/// recorded counters and observation time instead, because `carry` then includes
+/// plays and hearts no read has recorded yet. It keeps `carry` if that already
+/// shows a counter reset or an implausible jump since the last recorded count.
 pub fn seed_written_snapshot(
     write: &Write<'_>,
     target_row: i64,
@@ -166,7 +170,24 @@ pub fn seed_written_snapshot(
         return Ok(());
     }
     let endpoint = ensure_counter_endpoint(write, target_row, &name)?;
-    let (play_count, rating) = carry.unwrap_or((0, 0));
+    let recorded = if read_plays {
+        None
+    } else {
+        recorded_baseline(connection, endpoint, sync_object_id)?.filter(|base| {
+            carry.is_none_or(|(plays, _)| {
+                plays >= base.play_count
+                    && plays.saturating_sub(base.play_count) <= MAX_PLAUSIBLE_DELTA
+            })
+        })
+    };
+    let baseline = recorded.unwrap_or_else(|| {
+        let (play_count, rating) = carry.unwrap_or((0, 0));
+        PreviousSnapshot {
+            play_count,
+            rating,
+            at_ms,
+        }
+    });
     connection.execute(
         "INSERT INTO device_counter_snapshot
            (endpoint_id, read_id, device_object_id, object_key, kind, taken_at_ms, play_count,
@@ -176,13 +197,65 @@ pub fn seed_written_snapshot(
             endpoint,
             sync_object_id,
             object_key,
-            at_ms,
-            i64::from(play_count),
-            i64::from(rating),
+            baseline.at_ms,
+            i64::from(baseline.play_count),
+            i64::from(baseline.rating),
             write.rev(),
         ],
     )?;
     Ok(())
+}
+
+ritornel_store::sql_row! {
+    /// The object a replace took over from.
+    struct ReplacedObject {
+        id: i64 = "prev.id",
+        epoch_id: i64 = "prev.epoch_id",
+        object_key: String = "prev.object_key",
+        written_at_ms: i64 = "prev.written_at_ms",
+        last_observed_at_ms: Option<i64> = "prev.last_observed_at_ms",
+    }
+}
+
+/// What the next read would have compared the object `object_id` replaces
+/// with: its last recorded counters, or zero since it was first written, as of
+/// when it was last observed. `None` when `object_id` replaces no object that
+/// ended as `'replaced'`: a cut-off replace leaves the old copy live, and that
+/// copy still records its own plays.
+fn recorded_baseline(
+    connection: &Connection,
+    endpoint: i64,
+    object_id: i64,
+) -> Result<Option<PreviousSnapshot>, Error> {
+    let Some(prev) = ReplacedObject::query_optional(
+        connection,
+        "FROM device_object cur
+         JOIN device_object prev ON prev.id = cur.replaces_object_id
+         WHERE cur.id = ?1 AND prev.end_reason = 'replaced'",
+        [object_id],
+    )?
+    else {
+        return Ok(None);
+    };
+    let key = &prev.object_key;
+    let mut baseline = match previous_snapshot(connection, endpoint, prev.epoch_id, key, prev.id)? {
+        Some(snapshot) => snapshot,
+        None => PreviousSnapshot {
+            play_count: 0,
+            rating: 0,
+            at_ms: earliest_written_at_ms(
+                connection,
+                prev.epoch_id,
+                key,
+                prev.id,
+                prev.written_at_ms,
+            )?,
+        },
+    };
+    baseline.at_ms = baseline
+        .at_ms
+        .max(prev.last_observed_at_ms.unwrap_or(i64::MIN));
+    Ok(Some(baseline))
 }
 
 /// Unique key for one counter-derived play observation.

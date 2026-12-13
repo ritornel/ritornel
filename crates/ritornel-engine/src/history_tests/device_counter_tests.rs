@@ -442,6 +442,24 @@ impl Rig {
         carry: Option<(u32, u16)>,
     ) -> i64 {
         let (item, revision) = source;
+        let track = TrackRef {
+            item,
+            revision,
+            ..self.first()
+        };
+        self.sync_replace_settled(run_n, old_obj, track, (new_puoid, proj), carry, false)
+    }
+
+    /// `sync_replace`, cut off before the old copy was deleted if `old_remains`.
+    fn sync_replace_settled(
+        &self,
+        run_n: u8,
+        old_obj: i64,
+        track: TrackRef,
+        (new_puoid, proj): (u128, [u8; 32]),
+        carry: Option<(u32, u16)>,
+        old_remains: bool,
+    ) -> i64 {
         let run = id(run_n);
         let action_id = id(run_n + 50);
         self.library
@@ -472,7 +490,7 @@ impl Rig {
                             kind: Kind::Replace,
                             reason: Reason::Audio,
                             rule: None,
-                            appearance: Some(self.appearance_pid),
+                            appearance: Some(track.appearance_pid),
                             album: Some(Id::from_bytes([0x04; 16])),
                             path: None,
                             bytes: expected(run_n).signature.bytes,
@@ -483,8 +501,8 @@ impl Rig {
                             ordinal: 0,
                             detail: RowDetail::default(),
                         },
-                        appearance: Some(self.appearance),
-                        source: Some((item, revision)),
+                        appearance: Some(track.appearance),
+                        source: Some((track.item, track.revision)),
                         object: Some(old_obj),
                         key: Some(ProjectionKey::from_bytes(proj)),
                         expect_old: Some(expected(1).signature),
@@ -514,7 +532,7 @@ impl Rig {
                 TEST_COUNTERS,
                 vec![WindowResult {
                     ordinal: 0,
-                    settled: Some(Settled::Done { old_remains: false }),
+                    settled: Some(Settled::Done { old_remains }),
                     written_key: Some(ObjectKey::Persistent(new_puoid)),
                     failed: None,
                 }],
@@ -2303,6 +2321,248 @@ fn retag_preserves_counter_and_rating_baseline() {
         at.count("SELECT count(*) FROM listener_rating WHERE kind = 'love' AND cleared = 1"),
         1
     );
+}
+
+fn counters(puoid: u128, play_count: u32, rating: u16) -> CounterEntry {
+    CounterEntry {
+        object_key: ObjectKey::Persistent(puoid).to_storage(),
+        play_count,
+        rating,
+    }
+}
+
+/// The distinct `(title, not_before, not_after, plays)` of every device play.
+fn play_windows(at: &Rig) -> Vec<(String, i64, i64, usize)> {
+    let (_, plays) = at
+        .library
+        .history()
+        .device_plays(at.target, None, 0, 100)
+        .unwrap();
+    let mut windows = std::collections::BTreeMap::new();
+    for play in plays {
+        let window = (
+            play.title.unwrap(),
+            play.not_before_at_ms.unwrap(),
+            play.not_after_at_ms.unwrap(),
+        );
+        *windows.entry(window).or_insert(0) += 1;
+    }
+    windows
+        .into_iter()
+        .map(|((title, from, to), plays)| (title, from, to, plays))
+        .collect()
+}
+
+#[test]
+fn plays_while_reads_are_off_survive_retag_and_replace_alike() {
+    const UNTOUCHED: u128 = 0x1111_0003;
+    const RETAGGED: u128 = 0x1111_0001;
+    const REPLACED: u128 = 0x1111_0002;
+    const REPLACEMENT: u128 = 0x2222_0002;
+    let at = rig();
+    let third = at
+        .library
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT p.track_id, t.public_uuid, p.source_item_id, si.current_revision_id
+                 FROM placement p
+                 JOIN track t ON t.id = p.track_id
+                 JOIN source_item si ON si.id = p.source_item_id
+                 ORDER BY p.source_item_id LIMIT 1 OFFSET 2",
+                [],
+                |row| {
+                    Ok(TrackRef {
+                        appearance: row.get("track_id")?,
+                        appearance_pid: Id::from_bytes(row.get("public_uuid")?),
+                        item: row.get("source_item_id")?,
+                        revision: row.get("current_revision_id")?,
+                    })
+                },
+            )?)
+        })
+        .unwrap();
+    let retagged = at.sync_add(1, true, RETAGGED, [0xa1; 32]);
+    let replaced = at.sync_add_item(2, false, at.second(), REPLACED, [0xa2; 32], None);
+    at.sync_add_item(3, false, third, UNTOUCHED, [0xa3; 32], None);
+
+    // Two plays each are recorded, and an idle read an hour later moves each
+    // track's lower bound without a new snapshot.
+    let before = [UNTOUCHED, RETAGGED, REPLACED].map(|key| counters(key, 2, 0));
+    at.clock.set(T0 + HOUR);
+    assert_eq!(at.ingest(&before).plays, 6);
+    at.clock.set(T0 + 2 * HOUR);
+    assert_eq!(at.ingest(&before), DeviceCounterIngested::default());
+
+    // With reads off, each track gets three more plays and a heart.
+    at.set_read_plays(false);
+    at.clock.set(T0 + 3 * HOUR);
+    at.sync_retag(4, retagged, RETAGGED, [0xb1; 32]);
+    let carry = Some((5, TEST_HEART_RATING));
+    let written = (REPLACEMENT, [0xb2; 32]);
+    at.sync_replace_settled(5, replaced, at.second(), written, carry, false);
+    // The live counters are still what the device is given to write.
+    assert_eq!(
+        at.count(&format!(
+            "SELECT count(*) FROM sync_action
+             WHERE kind = 'replace' AND carry_play_count = 5
+               AND carry_raw_device_rating = {TEST_HEART_RATING}"
+        )),
+        1
+    );
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 4 * HOUR);
+    let after = [UNTOUCHED, RETAGGED, REPLACEMENT].map(|key| counters(key, 5, TEST_HEART_RATING));
+    let done = at.ingest(&after);
+    assert_eq!((done.plays, done.loves), (9, 3));
+    let mut expected: Vec<_> = ritornel_playback::test_helpers::ALBUM[..3]
+        .iter()
+        .flat_map(|track| {
+            [
+                (track.title.to_owned(), T0, T0 + HOUR, 2),
+                (track.title.to_owned(), T0 + 2 * HOUR, T0 + 4 * HOUR, 3),
+            ]
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(play_windows(&at), expected);
+    assert_eq!(
+        at.count("SELECT count(DISTINCT source_item_id) FROM listener_rating WHERE cleared = 0"),
+        3
+    );
+
+    at.clock.set(T0 + 5 * HOUR);
+    assert_eq!(at.ingest(&after), DeviceCounterIngested::default());
+}
+
+#[test]
+fn chained_replaces_while_reads_are_off_keep_recorded_baseline() {
+    let at = rig();
+    let source = (at.item, at.revision);
+    let first = at.sync_add(1, true, 0x1111_0001, [0xa1; 32]);
+    at.clock.set(T0 + HOUR);
+    assert_eq!(at.ingest(&[counters(0x1111_0001, 2, 0)]).plays, 2);
+
+    at.set_read_plays(false);
+    at.clock.set(T0 + 2 * HOUR);
+    let carry = Some((4, 0));
+    let second = at.sync_replace(2, first, source, 0x2222_0001, [0xa2; 32], carry);
+    at.clock.set(T0 + 3 * HOUR);
+    let carry = Some((5, TEST_HEART_RATING));
+    at.sync_replace(3, second, source, 0x3333_0001, [0xa3; 32], carry);
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 4 * HOUR);
+    let done = at.ingest(&[counters(0x3333_0001, 5, TEST_HEART_RATING)]);
+    assert_eq!((done.plays, done.loves), (3, 1));
+    let title = ritornel_playback::test_helpers::ALBUM[0].title.to_owned();
+    assert_eq!(
+        play_windows(&at),
+        [
+            (title.clone(), T0, T0 + HOUR, 2),
+            (title, T0 + HOUR, T0 + 4 * HOUR, 3),
+        ]
+    );
+}
+
+#[test]
+fn replace_while_reads_are_off_keeps_first_write_time_without_snapshot() {
+    let at = rig();
+    at.set_read_plays(false);
+    let first = at.sync_add(1, true, 0x1111_0001, [0xa1; 32]);
+    at.sync_add_item(2, false, at.second(), 0x1111_0002, [0xa2; 32], None);
+
+    // A read of only the other track creates the endpoint.
+    at.set_read_plays(true);
+    at.clock.set(T0 + HOUR);
+    at.ingest(&[counters(0x1111_0002, 0, 0)]);
+    assert_eq!(at.count("SELECT count(*) FROM device_counter_snapshot"), 1);
+
+    at.set_read_plays(false);
+    at.clock.set(T0 + 2 * HOUR);
+    let retagged = at.sync_retag(3, first, 0x1111_0001, [0xb1; 32]);
+    at.clock.set(T0 + 3 * HOUR);
+    let source = (at.item, at.revision);
+    let carry = Some((3, TEST_HEART_RATING));
+    at.sync_replace(4, retagged, source, 0x2222_0001, [0xc1; 32], carry);
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 4 * HOUR);
+    let done = at.ingest(&[counters(0x2222_0001, 3, TEST_HEART_RATING)]);
+    assert_eq!((done.plays, done.loves), (3, 1));
+    let title = ritornel_playback::test_helpers::ALBUM[0].title.to_owned();
+    assert_eq!(play_windows(&at), [(title, T0, T0 + 4 * HOUR, 3)]);
+}
+
+#[test]
+fn cut_off_replace_while_reads_are_off_records_plays_once() {
+    const OLD: u128 = 0x1111_0001;
+    const NEW: u128 = 0x2222_0001;
+    let at = rig();
+    let old = at.sync_add(1, true, OLD, [0xa1; 32]);
+
+    at.set_read_plays(false);
+    at.clock.set(T0 + HOUR);
+    let carry = Some((3, TEST_HEART_RATING));
+    at.sync_replace_settled(2, old, at.first(), (NEW, [0xa2; 32]), carry, true);
+
+    at.set_read_plays(true);
+    at.clock.set(T0 + 2 * HOUR);
+    let both = [OLD, NEW].map(|key| counters(key, 3, TEST_HEART_RATING));
+    let done = at.ingest(&both);
+    assert_eq!((done.plays, done.loves), (3, 1));
+}
+
+const REPLACEMENT: u128 = 0x2222_0001;
+
+/// A track last read at `recorded`, then replaced by `REPLACEMENT` carrying
+/// `carry` while reads were off. Reads are on again, an hour later.
+fn replaced_while_reads_are_off(recorded: (u32, u16), carry: (u32, u16)) -> Rig {
+    const ORIGINAL: u128 = 0x1111_0001;
+    let at = rig();
+    let old = at.sync_add(1, true, ORIGINAL, [0xa1; 32]);
+    at.clock.set(T0 + HOUR);
+    let (plays, rating) = recorded;
+    let done = at.ingest(&[counters(ORIGINAL, plays, rating)]);
+    assert_eq!(done.plays, u64::from(plays));
+    assert_eq!(at.is_loved(), rating == TEST_HEART_RATING);
+
+    at.set_read_plays(false);
+    at.clock.set(T0 + 2 * HOUR);
+    let source = (at.item, at.revision);
+    at.sync_replace(2, old, source, REPLACEMENT, [0xa2; 32], Some(carry));
+    at.set_read_plays(true);
+    at.clock.set(T0 + 3 * HOUR);
+    at
+}
+
+#[test]
+fn reset_before_replace_while_reads_are_off_keeps_later_plays_and_love() {
+    // Below, at and past the seven plays recorded before the reset.
+    for plays in [2, 7, 9] {
+        let at = replaced_while_reads_are_off((7, TEST_HEART_RATING), (0, 0));
+        let done = at.ingest(&[counters(REPLACEMENT, plays, 0)]);
+        assert_eq!((done.plays, done.loves), (u64::from(plays), 0));
+        assert!(at.is_loved(), "{plays} plays after the reset");
+    }
+}
+
+#[test]
+fn implausible_jump_before_replace_while_reads_are_off_keeps_later_plays() {
+    let at = replaced_while_reads_are_off((2, 0), (2_003, 0));
+    let done = at.ingest(&[counters(REPLACEMENT, 2_004, 0)]);
+    assert_eq!((done.plays, done.implausible_deltas), (1, 0));
+}
+
+#[test]
+fn unheart_before_replace_while_reads_are_off_clears_love_once() {
+    let at = replaced_while_reads_are_off((2, TEST_HEART_RATING), (2, 0));
+    let after = [counters(REPLACEMENT, 2, 0)];
+    let done = at.ingest(&after);
+    assert_eq!((done.plays, done.loves), (0, 1));
+    assert!(!at.is_loved());
+    at.clock.set(T0 + 4 * HOUR);
+    assert_eq!(at.ingest(&after), DeviceCounterIngested::default());
 }
 
 #[test]
