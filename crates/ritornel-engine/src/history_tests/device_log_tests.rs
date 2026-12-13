@@ -1056,6 +1056,43 @@ fn after_a_restore_a_players_plays_wait_for_the_import_and_none_is_sent_twice() 
     at.stands();
 }
 
+/// A delivery waiting in a restored library may have been sent at its own
+/// second, or, after a zone set since moved its play, at the play's.
+#[test]
+fn restored_delivery_matches_at_its_own_second_or_its_moved_plays() {
+    for moved_by in [0, 5 * HOUR] {
+        let at = rig();
+        let ended = T0 - 6 * HOUR;
+        at.read_by(at.target, &line(ended, 240_000, KITES), None);
+        assert_eq!(at.plan(), 1);
+        let scoped = request().scoped(WriteScope::NonCatalog, InvalidationSet::NONE);
+        at.library
+            .write(scoped, move |write| {
+                hold_sending(write.connection(), T0)?;
+                Ok(String::new())
+            })
+            .unwrap();
+        let listener = at.library.history().default_listener().unwrap().unwrap();
+        let zone = crate::ZonePeriodRow {
+            zone_name: "America/New_York".to_owned(),
+            from_ms: None,
+            to_ms: None,
+        };
+        at.library
+            .history()
+            .set_zone_periods(request(), listener, None, vec![zone], |_| String::new())
+            .unwrap();
+        // Corrected, so only the second can say it is the play's.
+        at.scrobbled(ended - 240_000 + moved_by, "Paper Kites (Live)");
+        assert!(at.library.history().release_hold(at.account).unwrap());
+        assert_eq!(
+            at.library.history().delivery_counts(at.account).unwrap(),
+            [("accepted".to_owned(), 1)],
+            "{moved_by}"
+        );
+    }
+}
+
 #[test]
 fn a_play_sent_once_is_not_sent_again_at_a_second_that_has_gone_out_of_bounds() {
     const TOO_OLD: &str = "its play is too old for Last.fm to take";

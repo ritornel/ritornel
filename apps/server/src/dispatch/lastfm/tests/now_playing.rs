@@ -7,11 +7,13 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use ritornel_contract::{CONTRACT_VERSION, Id, RecordingId, TokenRole, TrackId};
-use ritornel_engine::{JobState, ScanSettings, run_scan};
+use ritornel_engine::{JobState, OsEntropy, ScanSettings, ServerStore, run_scan};
 use ritornel_lastfm::fake::FakeLastfm;
 use serde_json::{Value, json};
 
-use super::{Core, Scratch, Session, SetClock, T0, call, call_async, hello, key, server_at};
+use super::{
+    Core, DataDir, Scratch, Session, SetClock, T0, call, call_async, core_on, hello, key, server_at,
+};
 use crate::lastfm::{CoreScrobbleStore, show_settled};
 use crate::session::SessionGrant;
 
@@ -31,6 +33,22 @@ impl Hub {
         let fake = FakeLastfm::start("someone", vec![]);
         let clock = Arc::new(SetClock::at(T0));
         let (core, dir) = server_at(&clock, fake.base_url());
+        Self::on(core, dir, clock, fake)
+    }
+
+    /// As [`Hub::new`], with its `server.db` in the data directory, for a
+    /// test that starts a server there after it.
+    pub(super) fn on_disk() -> Self {
+        let fake = FakeLastfm::start("someone", vec![]);
+        let clock = Arc::new(SetClock::at(T0));
+        let scratch = Scratch::new();
+        let dir = DataDir::prepare(scratch.path().join("data")).unwrap();
+        let store = ServerStore::open(&dir.server_db(), clock.clone(), Arc::new(OsEntropy));
+        let core = core_on(&clock, &dir, Arc::new(store.unwrap()), fake.base_url());
+        Self::on(core, scratch, clock, fake)
+    }
+
+    fn on(core: Arc<Core>, dir: Scratch, clock: Arc<SetClock>, fake: FakeLastfm) -> Self {
         let cli = hello(&core, "cli");
         call(&core, &cli, "library.create", key(1)).unwrap();
         let folder = dir.path().join("music");

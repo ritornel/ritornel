@@ -5753,8 +5753,8 @@ fn restore_matching_maximizes_equal_second_pairs_when_one_pending_delivery_was_e
         .unwrap();
 
     // Last.fm returns both "Paper Kites" (D1 sent before edit) and
-    // "Lanternfish" (D2). Unified matching must pair D1 -> "Paper Kites" and
-    // D2 -> "Lanternfish" so neither is resent or duplicated.
+    // "Lanternfish" (D2). Each is looked up under the names it was queued
+    // with, so D1 takes "Paper Kites" and D2 "Lanternfish".
     scrobble_keyed(
         &at,
         account,
@@ -7676,108 +7676,6 @@ fn send_revision_tracks_dispatch_and_resend_and_leaves_unsent_null() {
 }
 
 #[test]
-fn legacy_unpaired_already_scrobbled_withdrawal_contests_import_across_recheck_health_and_restore()
-{
-    use crate::Settled;
-
-    // 1. Legacy migrated `withdrawn` / `already_scrobbled` with NULL
-    //    `scrobble_observation_id` must contest a nearby import in `echo_of`
-    //    and `lost_scrobbles` so a competing `unknown` delivery is neither
-    //    silently confirmed nor hidden.
-    let at = library();
-    let h = at.library.history();
-    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
-    let start_s = (T0 + 10 * MINUTE) / 1000;
-    let start = start_s * 1000;
-
-    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
-    at.send(&at.listen(2, 0, start + 300, 200_000), PlayRule::CURRENT);
-    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 2);
-
-    scrobble_keyed(
-        &at,
-        account,
-        b"legacy-imp",
-        start_s,
-        "Moss Arcade",
-        "Paper Kites",
-    );
-    let due = h.take_due_deliveries(account, 0, 50).unwrap();
-    assert_eq!(due.len(), 1);
-    h.settle_deliveries(vec![(
-        due[0].delivery,
-        Settled::Unknown("timed out".to_owned()),
-    )])
-    .unwrap();
-
-    let clear_legacy_pairing = |at: &Library| {
-        at.library
-            .write(
-                WriteRequest {
-                    method: "test.legacy_unpaired_withdrawal",
-                    command: None,
-                    client: None,
-                }
-                .scoped(WriteScope::Arbitrary, InvalidationSet::NONE),
-                |write| {
-                    let cleared = write.connection().execute(
-                        "UPDATE history_delivery SET scrobble_observation_id = NULL \
-                         WHERE state = 'withdrawn' AND reason_code = 'already_scrobbled'",
-                        [],
-                    )?;
-                    assert_eq!(cleared, 1, "expected one already_scrobbled withdrawal");
-                    Ok(String::new())
-                },
-            )
-            .unwrap();
-    };
-
-    // Simulate migration 0002 leaving an ambiguous legacy `already_scrobbled`
-    // withdrawal unpaired (scrobble_observation_id IS NULL).
-    clear_legacy_pairing(&at);
-
-    at.clock.set(start + 8 * HOUR);
-    assert_eq!(recheck_now(&at, account, Some(0)), 0);
-    assert_eq!(
-        h.delivery_counts(account).unwrap(),
-        [("unknown".to_owned(), 1), ("withdrawn".to_owned(), 1)]
-    );
-    assert_eq!(unknown_lost(&at), 1);
-
-    // 2. Same legacy unpaired `already_scrobbled` withdrawal must also prevent
-    //    `release_hold` from reusing the contested import to mark a held
-    //    pending delivery on another play at the same second as `accepted`.
-    let at = library();
-    let h = at.library.history();
-    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
-    let start_s = (T0 + 20 * MINUTE) / 1000;
-    let start = start_s * 1000;
-
-    at.send(&at.listen(1, 0, start, 200_000), PlayRule::CURRENT);
-    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
-    scrobble_keyed(
-        &at,
-        account,
-        b"legacy-imp-2",
-        start_s,
-        "Moss Arcade",
-        "Paper Kites",
-    );
-    assert!(h.take_due_deliveries(account, 0, 50).unwrap().is_empty());
-    clear_legacy_pairing(&at);
-
-    hold(&at, start + MINUTE);
-    at.send(&at.listen(2, 0, start + 300, 200_000), PlayRule::CURRENT);
-    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
-    at.clock.set(start + 2 * MINUTE);
-    assert!(h.release_hold(account).unwrap());
-    assert_eq!(
-        h.delivery_counts(account).unwrap(),
-        [("pending".to_owned(), 1), ("withdrawn".to_owned(), 1)]
-    );
-}
-
-#[test]
 fn pre_release_continuation_restore_reconciles_without_requeueing() {
     // A pending delivery on a resumed listen was backed up, sent before a
     // restore (so its echo is on Last.fm), and its earlier predecessor arrives
@@ -7820,8 +7718,7 @@ fn pre_release_continuation_restore_reconciles_service_corrected_title_at_predec
     // Regression: when a resumed listen has a pending delivery and its earlier
     // predecessor arrives before `release_hold`, a service-corrected echo at
     // the predecessor's second must still match (whether or not `plan_deliveries`
-    // ran during the hold) instead of colliding in `match_corrected` and
-    // resending a duplicate.
+    // ran during the hold) and not be sent again.
     for plan_during_hold in [false, true] {
         let at = library();
         let h = at.library.history();
@@ -7871,4 +7768,59 @@ fn pre_release_continuation_restore_reconciles_service_corrected_title_at_predec
             "plan_during_hold={plan_during_hold}: superseded withdrawal stays quiet"
         );
     }
+}
+
+#[test]
+fn restored_play_with_two_waiting_deliveries_takes_one_import() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    let (previous, resumed) = continued_listens(&at, start, false);
+    at.send(&resumed, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    hold(&at, start + MINUTE);
+    at.send(&previous, PlayRule::CURRENT);
+    assert_eq!(h.plan_deliveries(account, 0).unwrap(), 1);
+    for (key, listen) in [(&b"previous"[..], &previous), (b"resumed", &resumed)] {
+        let second = listen.started_at_ms / 1000;
+        scrobble_keyed(&at, account, key, second, "Moss Arcade", "Lanternfish");
+    }
+    assert!(h.release_hold(account).unwrap());
+    assert_eq!(
+        h.delivery_counts(account).unwrap(),
+        [("accepted".to_owned(), 1), ("pending".to_owned(), 1)]
+    );
+    assert!(h.take_due_deliveries(account, 0, 50).unwrap().is_empty());
+}
+
+#[test]
+fn restored_wall_clock_listen_takes_closest_import_of_its_track() {
+    let at = library();
+    let h = at.library.history();
+    let account = h.ensure_service_account("lastfm", "someone", None).unwrap();
+    let start = (T0 + 10 * MINUTE) / 1000 * 1000;
+    let listen = at.listen(1, 0, start, 200_000);
+    at.clock.set(start + 5 * MINUTE);
+    // Sent after a reboot, so it is dated by the sender's wall clock.
+    let stamps = SendStamps {
+        sent_at_ms: start + 5 * MINUTE,
+        sent_mono_ms: 10_000,
+        sent_boot: Id::from_bytes([0xde; 16]),
+    };
+    ingest_listen_by(&h, &listen, stamps, PlayRule::CURRENT).unwrap();
+    hold(&at, start + 5 * MINUTE);
+    for (key, off, title) in [
+        (&b"far"[..], 4, "Paper Kites"),
+        (b"near", -2, "Paper Kites"),
+        (b"other", 1, "Lanternfish"),
+    ] {
+        let second = start / 1000 + off;
+        scrobble_keyed(&at, account, key, second, "Moss Arcade", title);
+    }
+    assert!(h.release_hold(account).unwrap());
+    assert_eq!(
+        at.count("SELECT sent_at_s FROM history_delivery WHERE state = 'accepted'"),
+        start / 1000 - 2
+    );
 }

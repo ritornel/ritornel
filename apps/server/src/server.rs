@@ -296,9 +296,24 @@ impl Server {
             }
             // A library put back from a backup: what Last.fm took after it
             // is not known until an import has run.
-            let active_account = store
-                .service_session("lastfm")?
-                .map(|session| session.account);
+            let session = store.service_session("lastfm")?;
+            // The backup's own `server.db` has scrobbling off. Where only
+            // `library.db` was put back, it is turned off here, so that
+            // plays from before the restore stay before the time it is next
+            // turned on. This comes before the library is stamped as opened:
+            // a start cut off between the two does it again.
+            if session
+                .as_ref()
+                .is_some_and(|session| session.scrobble_from_ms.is_some())
+                && library.history().newly_restored()?
+            {
+                store.set_scrobbling("lastfm", None)?;
+                warn!(
+                    "the library was put back from a backup: Last.fm scrobbling is off until \
+                     you turn it on again with `ritornelctl lastfm scrobbling on`"
+                );
+            }
+            let active_account = session.map(|session| session.account);
             if let Some(held) = library.history().opened_restored(active_account)? {
                 info!(
                     backup_taken_at = %crate::logs::utc(held.taken_at_ms),

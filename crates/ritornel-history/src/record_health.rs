@@ -310,8 +310,7 @@ impl crate::History<'_> {
                        )
                      )
                      -- Its echo, imported from the account it was sent to,
-                     -- joined its play and is neither paired to another play
-                     -- nor contested by an unpaired legacy withdrawal.
+                     -- joined its play and is not paired to another play.
                      AND NOT EXISTS (
                        SELECT 1 FROM play_event_observation mine
                        JOIN play_event_observation theirs
@@ -326,25 +325,6 @@ impl crate::History<'_> {
                                SELECT 1 FROM play_event_observation owner
                                WHERE owner.play_event_id = mine.play_event_id
                                  AND owner.observation_id = paired.observation_id
-                             )
-                         )
-                         -- Deliberately broader than `contested_by_legacy_withdrawal`:
-                         -- SQL lacks Unicode track normalization, so any nearby unpaired
-                         -- legacy `already_scrobbled` withdrawal on another play keeps
-                         -- this echo contested until a recheck, which compares track
-                         -- names, can tell them apart.
-                         AND NOT EXISTS (
-                           SELECT 1 FROM history_delivery legacy
-                           WHERE legacy.endpoint_id = d.endpoint_id
-                             AND legacy.state = 'withdrawn'
-                             AND legacy.reason_code = ?3
-                             AND legacy.scrobble_observation_id IS NULL
-                             AND echo.played_at_ms BETWEEN (legacy.sent_at_s - 1) * 1000
-                                                       AND (legacy.sent_at_s + 1) * 1000 + 999
-                             AND NOT EXISTS (
-                               SELECT 1 FROM play_event_observation owner
-                               WHERE owner.play_event_id = mine.play_event_id
-                                 AND owner.observation_id = legacy.observation_id
                              )
                          )
                      ))
