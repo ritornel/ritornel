@@ -2548,7 +2548,9 @@ impl Relay {
                                     sent[at..at + range.len()].copy_from_slice(b"\r\nother: ");
                                 }
                             }
-                            if to_hub.write_all(&chunk[..read]).await.is_err() {
+                            if to_hub.write_all(&chunk[..read]).await.is_err()
+                                || to_hub.flush().await.is_err()
+                            {
                                 break;
                             }
                         }
@@ -2571,10 +2573,13 @@ impl Relay {
                                 held.store(true, Ordering::SeqCst);
                             }
                         }
-                        if to_satellite.write_all(&chunk[..read]).await.is_err() {
-                            return;
+                        if to_satellite.write_all(&chunk[..read]).await.is_err()
+                            || to_satellite.flush().await.is_err()
+                        {
+                            break;
                         }
                     }
+                    let _ = to_satellite.shutdown().await;
                 });
             }
         });
