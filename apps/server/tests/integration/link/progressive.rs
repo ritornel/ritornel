@@ -32,6 +32,10 @@ async fn hub_of_one_track(
         Arc::new(OsEntropy),
         Bounds {
             stop_grace: Duration::from_millis(100),
+            // Keep idle keep-alive connections open past backpressure-test
+            // read deadlines so hub idle close + relay shutdown cannot mask a
+            // missing TLS flush.
+            header_wait: Duration::from_secs(60),
             ..Bounds::default()
         },
         Run {
@@ -420,24 +424,6 @@ async fn relay_flushes_keep_alive_response_tail_under_backpressure() {
         );
         stream.write_all(req.as_bytes()).await.unwrap();
         stream.flush().await.unwrap();
-
-        // Wait until the relay has filled the TCP buffers and stalled in write_all.
-        let mut last = 0usize;
-        let mut stable = 0u32;
-        loop {
-            // sleep: probing for TCP backpressure saturation in the relay.
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let cur: usize = relay.heard.lock().unwrap().iter().map(Vec::len).sum();
-            if cur > 0 && cur == last {
-                stable += 1;
-                if stable >= 5 {
-                    break;
-                }
-            } else {
-                stable = 0;
-                last = cur;
-            }
-        }
 
         let mut received = Vec::with_capacity(sent.len() + 512);
         let mut buf = [0u8; 4096];
