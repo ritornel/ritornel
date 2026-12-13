@@ -1,8 +1,11 @@
 use super::{Restore, hashes, output};
 use ritornel_contract::PermissionSet;
+use ritornel_store::{Id, jobs::RECEIPT_LIFE_MS};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::{fs, process::Command};
+
+const ISSUED: i64 = 200;
 
 fn fixture() -> Restore {
     let r = Restore::new();
@@ -26,16 +29,18 @@ fn fixture() -> Restore {
             )
             .unwrap();
         } else {
-            db.execute_batch(
-                "DELETE FROM server_setting WHERE key='lastfm.scrobbling_place';
-                UPDATE session SET revoked_at_ms=200",
+            db.execute(
+                "DELETE FROM server_setting WHERE key='lastfm.scrobbling_place'",
+                [],
             )
             .unwrap();
+            db.execute("UPDATE session SET revoked_at_ms=?1", [ISSUED])
+                .unwrap();
             db.execute(
                 insert,
                 (
                     serde_json::to_string(&PermissionSet::ALL.to_vec()).unwrap(),
-                    200,
+                    ISSUED,
                 ),
             )
             .unwrap();
@@ -101,6 +106,109 @@ fn first_backup_reports_allowed_rows_without_changing_inputs() {
     );
     assert!(run(&r, "text", true).contains("server.session: 2 allowed row differences"));
     assert_eq!([hashes(&r.source), hashes(&r.restored)], before);
+}
+
+fn receipt(db: &Connection, id: u8, method: &str, result: &str, created: i64) {
+    db.execute(
+        "INSERT INTO command_receipt
+         (id,command_uuid,request_fingerprint,method,result_json,created_at_ms)
+         VALUES(?1,?2,zeroblob(32),?3,?4,?5)",
+        (id, [id; 16], method, result, created),
+    )
+    .unwrap();
+}
+
+#[test]
+fn only_missing_receipts_count_as_pruned() {
+    let r = fixture();
+    let source = Connection::open(r.source.join("server.db")).unwrap();
+    let restored = Connection::open(r.restored.join("server.db")).unwrap();
+    let expiry = ISSUED - RECEIPT_LIFE_MS;
+    receipt(&source, 1, "scan.start", "null", expiry - 1);
+    // Still valid at owner rotation, but expired by the end of a slow library open.
+    receipt(&source, 2, "scan.start", "null", expiry + 30_000);
+    for db in [&source, &restored] {
+        receipt(db, 3, "scan.start", "null", expiry - 1);
+    }
+    let report = ritornel_diff::on_demand(&r.source, &r.restored).unwrap();
+    assert!(report.clean(), "{report}");
+    assert_eq!(report.allowed()["server.command_receipt"], 2);
+
+    restored
+        .execute("UPDATE command_receipt SET result_json='1'", [])
+        .unwrap();
+    let json: Value = serde_json::from_str(&run(&r, "json", false)).unwrap();
+    let diff = comparison(&json, "server.command_receipt");
+    assert_eq!(diff["mismatched_keys"], serde_json::json!([[3]]));
+    assert!(json["allowed"].get("server.command_receipt").is_none());
+}
+
+#[test]
+fn missing_receipts_must_expire_within_startup() {
+    let r = fixture();
+    let source = Connection::open(r.source.join("server.db")).unwrap();
+    let cutoff = ISSUED + 5 * 60_000 - RECEIPT_LIFE_MS;
+    receipt(&source, 1, "scan.start", "null", ISSUED - 100);
+    receipt(&source, 2, "scan.start", "null", cutoff);
+    receipt(&source, 3, "scan.start", "null", cutoff - 1);
+    let json: Value = serde_json::from_str(&run(&r, "json", false)).unwrap();
+    let diff = comparison(&json, "server.command_receipt");
+    assert_eq!(diff["mismatched_keys"], serde_json::json!([[1], [2]]));
+}
+
+#[test]
+fn protected_receipts_cannot_expire() {
+    let r = fixture();
+    let source = Connection::open(r.source.join("server.db")).unwrap();
+    let restored = Connection::open(r.restored.join("server.db")).unwrap();
+    let expired = ISSUED - RECEIPT_LIFE_MS - 1;
+    receipt(&source, 1, "link.renew", "null", expired);
+    let uuid = |id| Id::from_bytes([id; 16]).to_string();
+    for (id, key, value) in [
+        (
+            2,
+            "handoff.load.player".to_owned(),
+            serde_json::to_string(&uuid(2)).unwrap(),
+        ),
+        (3, format!("move.{}", uuid(3)), "null".to_owned()),
+        (
+            4,
+            format!("handoff.take.player.{}", uuid(4)),
+            "null".to_owned(),
+        ),
+    ] {
+        receipt(&source, id, "link.handoff.load", "null", expired);
+        for db in [&source, &restored] {
+            db.execute(
+                "INSERT INTO server_setting(id,key,value_json) VALUES(?1,?2,?3)",
+                (10 + id, &key, &value),
+            )
+            .unwrap();
+        }
+    }
+    for (id, state) in [
+        (5, "queued"),
+        (6, "running"),
+        (7, "canceling"),
+        (8, "succeeded"),
+    ] {
+        let job = id + 10;
+        receipt(&source, id, "scan.start", &uuid(job), expired);
+        for db in [&source, &restored] {
+            db.execute(
+                "INSERT INTO job(public_uuid,kind,params_json,state,created_at_ms)
+                 VALUES(?1,'scan','{}',?2,?3)",
+                ([job; 16], state, expired),
+            )
+            .unwrap();
+        }
+    }
+    let json: Value = serde_json::from_str(&run(&r, "json", false)).unwrap();
+    let diff = comparison(&json, "server.command_receipt");
+    assert_eq!(
+        diff["mismatched_keys"],
+        serde_json::json!([[1], [2], [3], [4], [5], [6], [7]])
+    );
 }
 
 #[test]

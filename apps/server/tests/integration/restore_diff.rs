@@ -187,7 +187,7 @@ async fn backup(client: &Client) -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn restored_on_demand_backup_differs_only_in_the_six_documented_tables() {
+async fn on_demand_restore_matches_documented_allowances() {
     bounded(async {
         let scratch = Scratch::new("ritornel-restore-diff-");
         let source_dir = scratch.0.join("source");
@@ -255,15 +255,28 @@ async fn restored_on_demand_backup_differs_only_in_the_six_documented_tables() {
         drop(client);
         server.stop().await.unwrap();
 
-        // A backup that failed after it, which the next one clears.
-        Connection::open(source_dir.join("server.db"))
-            .unwrap()
-            .execute(
-                "INSERT INTO server_setting (key, value_json) VALUES ('backup.failed',
-                 '{\"at_ms\":5000,\"message\":\"the disk was full\"}')",
-                [],
+        // One receipt survives the source's last start, but expires an hour
+        // before the restored server starts on the system clock.
+        let db = Connection::open(source_dir.join("server.db")).unwrap();
+        let created = SourceClock.now_ms() - ritornel_store::jobs::RECEIPT_LIFE_MS + 3_600_000;
+        assert_eq!(
+            db.execute(
+                "UPDATE command_receipt SET created_at_ms=?1
+                 WHERE id=(SELECT min(id) FROM command_receipt)",
+                [created],
             )
-            .unwrap();
+            .unwrap(),
+            1
+        );
+
+        // A backup that failed after it, which the next one clears.
+        db.execute(
+            "INSERT INTO server_setting (key, value_json) VALUES ('backup.failed',
+             '{\"at_ms\":5000,\"message\":\"the disk was full\"}')",
+            [],
+        )
+        .unwrap();
+        drop(db);
 
         // What an import and an earlier restore would have left.
         let library = Connection::open(&library_db).unwrap();
@@ -377,6 +390,7 @@ async fn restored_on_demand_backup_differs_only_in_the_six_documented_tables() {
             ("library.library_meta", 1),
             ("library.library_revision", 1),
             ("library.library_setting", 3),
+            ("server.command_receipt", 1),
             ("server.server_setting", 3),
             ("server.service_session", 1),
             ("server.session", 2),

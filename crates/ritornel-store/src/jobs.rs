@@ -382,14 +382,15 @@ pub fn receipt(connection: &Connection, command: &Command) -> Result<Option<Stri
 pub const RECEIPT_LIFE_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 const RECEIPT_SWEEP_INTERVAL: i64 = 256;
 
-fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
+/// Delete expired, unprotected receipts in the caller's transaction and return the row count.
+pub fn prune_receipts(transaction: &Transaction<'_>, now_ms: i64) -> Result<usize, Error> {
     // A hub persists move.<key> until it releases the source. The destination
     // may be offline when the hub probes a lost load reply. Only each player's
     // latest load needs this protection: the hub resolves it before it can
     // send another load to the same destination. An attempt to renew a link is
     // kept for good: it may be sent again for as long as the link session it
     // renewed, which no time ends.
-    let mut statement = connection
+    let mut statement = transaction
         .prepare_cached("SELECT value_json FROM server_setting WHERE key GLOB 'handoff.load.*'")?;
     let mut latest_loads = Vec::new();
     for row in statement.query_map([], sql_row::scalar::<String>)? {
@@ -415,7 +416,7 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
         latest_loads.push(command_id.to_string());
     }
     let latest_loads_json = serde_json::to_string(&latest_loads)?;
-    connection.execute(
+    let pruned = transaction.execute(
         "WITH handoff(command_uuid) AS (
              SELECT unhex(value, '-') FROM json_each(?2)
              UNION ALL SELECT unhex(substr(key, length('move.') + 1), '-')
@@ -432,7 +433,7 @@ fn prune_receipts(connection: &Connection, now_ms: i64) -> Result<(), Error> {
            )",
         (now_ms.saturating_sub(RECEIPT_LIFE_MS), latest_loads_json),
     )?;
-    Ok(())
+    Ok(pruned)
 }
 
 /// Records the receipt of a server-local command inside an open transaction.
@@ -459,7 +460,7 @@ pub fn record_receipt(
     // wedging every subsequent server-local command.
     if transaction.last_insert_rowid() % RECEIPT_SWEEP_INTERVAL == 0 {
         match prune_receipts(transaction, now_ms) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(Error::Corrupt(why)) => {
                 tracing::error!(
                     reason = why,
@@ -514,7 +515,7 @@ impl ServerStore {
 
     /// Removes expired server-local command receipts after startup migrations finish.
     pub fn prune_receipts(&self) -> Result<(), Error> {
-        self.transact(|tx, now_ms, _| prune_receipts(tx, now_ms))
+        self.transact(|tx, now_ms, _| prune_receipts(tx, now_ms).map(|_| ()))
     }
 
     /// Records where a named library root is on this machine. Naming the same path
