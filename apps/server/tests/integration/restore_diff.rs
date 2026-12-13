@@ -187,7 +187,7 @@ async fn backup(client: &Client) -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables() {
+async fn restored_on_demand_backup_differs_only_in_the_six_documented_tables() {
     bounded(async {
         let scratch = Scratch::new("ritornel-restore-diff-");
         let source_dir = scratch.0.join("source");
@@ -295,8 +295,8 @@ async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables()
             .unwrap();
         library
             .execute(
-                "UPDATE history_delivery SET state = 'unknown', detail = ?2,
-                 accepted_artist = NULL, accepted_title = NULL,
+                "UPDATE history_delivery SET state = 'unknown', reason_code = 'send_again',
+                 detail = ?2, accepted_artist = NULL, accepted_title = NULL,
                  next_attempt_at_ms = updated_at_ms WHERE id = ?1",
                 (marked, SEND_AGAIN),
             )
@@ -374,7 +374,6 @@ async fn restored_on_demand_backup_differs_only_in_the_seven_documented_tables()
         let report = ritornel_diff::on_demand(&source_dir, &restored_dir).unwrap();
         assert!(report.clean(), "{report}");
         let expected = [
-            ("library.history_delivery", 1),
             ("library.library_meta", 1),
             ("library.library_revision", 1),
             ("library.library_setting", 3),

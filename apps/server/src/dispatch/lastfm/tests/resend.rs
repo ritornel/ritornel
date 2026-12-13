@@ -5,19 +5,28 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use ritornel_contract::{AudioAssetId, Id, SourceItemId, TrackId};
-use ritornel_engine::{LISTEN_RECORD_VERSION, ListenRecord, Observations, SendStamps};
+use ritornel_engine::{
+    LISTEN_RECORD_VERSION, LibraryStore, ListenRecord, Observations, OsEntropy, SendStamps,
+    ServerStore,
+};
 use ritornel_lastfm::fake::FakeScrobble;
 use serde_json::json;
 
 use super::now_playing::Hub;
-use super::{MINUTE, SERVICE, T0, call, key, set_zone};
+use super::{DataDir, HOUR, MINUTE, SERVICE, T0, call, key, set_zone};
 use crate::lastfm::{CoreScrobbleStore, run_sync, scrobble_once};
+use crate::{HeldDir, Listen, Server};
 
 const BOOT: Id = Id::from_bytes([0xb0; 16]);
 
 /// Ingests a listen of the hub's first song, played whole from `start`.
 fn listen(hub: &Hub, start: i64) {
-    let appearance = hub.songs[0]["trackId"].clone();
+    listen_to(hub, 0, start);
+}
+
+/// Ingests the one listen of the hub's `song`, played whole from `start`.
+fn listen_to(hub: &Hub, song: u8, start: i64) {
+    let appearance = hub.songs[usize::from(song)]["trackId"].clone();
     let peer = hub.peer(0x70, false);
     let copies = call(
         &hub.core,
@@ -42,7 +51,7 @@ fn listen(hub: &Hub, start: i64) {
         .with_library(|_, library| {
             let record = ListenRecord {
                 record_version: LISTEN_RECORD_VERSION,
-                observation_id: Id::from_bytes([0x71; 16]).into(),
+                observation_id: Id::from_bytes([0x71 + song; 16]).into(),
                 listener_id: library
                     .history()
                     .default_listener()
@@ -296,4 +305,102 @@ async fn restore_hold_stays_while_import_lists_fewer_than_lastfm_counts() {
     scrobble(&hub).await;
     assert!(!held());
     assert_eq!(hub.fake.scrobbled().len(), 1);
+}
+
+/// Only `library.db` is put back, beside the `server.db` in use: plays the
+/// hub sent after the backup wait in it again, under names Last.fm's may no
+/// longer match.
+#[tokio::test]
+async fn library_restored_alone_never_sends_plays_from_before_the_restore() {
+    let hub = Hub::on_disk();
+    hub.sign_in().await;
+    hub.switch(0x60, true).await;
+    set_zone(&hub.core, &hub.cli);
+    let start = T0 + MINUTE;
+    for (song, at) in [(0, start), (1, start + 5 * MINUTE)] {
+        hub.clock.set(at + MINUTE);
+        listen_to(&hub, song, at);
+    }
+    let edited: TrackId = serde_json::from_value(hub.songs[1]["trackId"].clone()).unwrap();
+    hub.clock.set(start + 10 * MINUTE);
+
+    let Hub {
+        core,
+        cli,
+        dir,
+        clock,
+        ..
+    } = hub;
+    let root = dir.path().join("data");
+    let backup = dir.path().join("library-backup.db");
+    ritornel_engine::backup::copy_database(&root.join("library.db"), &backup).unwrap();
+    assert!(ritornel_engine::backup::hold_sending(&backup, start + 10 * MINUTE).unwrap());
+    drop((core, cli));
+    for log in ["library.db-wal", "library.db-shm"] {
+        let _ = std::fs::remove_file(root.join(log));
+    }
+    std::fs::rename(&backup, root.join("library.db")).unwrap();
+
+    let place = DataDir::prepare(root.clone()).unwrap().place().unwrap();
+    let store =
+        || ServerStore::open(&root.join("server.db"), clock.clone(), Arc::new(OsEntropy)).unwrap();
+    let session = || store().service_session(SERVICE).unwrap().unwrap();
+    let start_server = async || {
+        let dir = HeldDir::take(root.clone())
+            .unwrap()
+            .on_machine(|| Some("a test's machine".to_owned()));
+        Server::start(dir, Listen::on_port(0), clock.clone(), Arc::new(OsEntropy)).await
+    };
+    let before = session().scrobble_from_ms.unwrap();
+    assert!(before <= start);
+
+    // A start that fails as it stamps the library has turned scrobbling off
+    // already, and the next one finds the library as new as it did.
+    let sql = |statement: &str| {
+        let library = rusqlite::Connection::open(root.join("library.db")).unwrap();
+        library.execute_batch(statement).unwrap();
+    };
+    sql("CREATE TRIGGER cut_off BEFORE UPDATE ON library_setting
+         BEGIN SELECT RAISE(ABORT, 'cut off'); END");
+    assert!(start_server().await.is_err());
+    assert_eq!(session().scrobble_from_ms, None);
+    sql("DROP TRIGGER cut_off");
+    start_server().await.unwrap().stop().await.unwrap();
+
+    // Turned on again, it scrobbles from then on. A title edited since, or
+    // one Last.fm corrected, leaves nothing to tell a sent play by when the
+    // hold goes, and neither play is sent again.
+    let account = session().account;
+    clock.set(start + HOUR);
+    let on = store().set_scrobbling(SERVICE, Some(&place)).unwrap();
+    let from = on.unwrap().scrobble_from_ms.unwrap();
+    assert_eq!(from, start + HOUR);
+    let (identity, _) = store().ensure_identity("desk").unwrap();
+    let library = LibraryStore::open(
+        &root.join("library.db"),
+        identity.server_id,
+        clock.clone(),
+        Arc::new(OsEntropy),
+    )
+    .unwrap();
+    library
+        .set_metadata_edit(
+            ritornel_engine::WriteRequest {
+                method: "catalog.edit",
+                command: None,
+                client: None,
+            },
+            ritornel_engine::EntityKind::TrackAppearance,
+            edited.into(),
+            "title",
+            "Another Title",
+        )
+        .unwrap();
+    let history = library.history();
+    let held = history.held_for_import(account).unwrap().unwrap();
+    assert!(held.since_ms.is_some());
+    assert!(history.release_hold(account).unwrap());
+    assert_eq!(history.plan_deliveries(account, from).unwrap(), 0);
+    // From when it was turned on before the restore, both would be.
+    assert_eq!(history.plan_deliveries(account, before).unwrap(), 2);
 }

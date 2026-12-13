@@ -95,7 +95,7 @@ fn first_backup_reports_allowed_rows_without_changing_inputs() {
         json["allowed"],
         serde_json::json!({
             "server.service_session": 1, "server.server_setting": 2, "server.session": 2,
-            "library.history_delivery": 1, "library.library_setting": 2,
+            "library.library_setting": 2,
             "library.library_meta": 1, "library.library_revision": 1
         })
     );

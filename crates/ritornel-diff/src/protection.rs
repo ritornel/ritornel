@@ -20,14 +20,14 @@ struct Taken {
 
 pub(super) struct Protection {
     pub(super) db: Connection,
-    taken: Option<i64>,
+    has_holds: bool,
 }
 
 impl Protection {
     pub(super) fn new(kind: Database, source: &Input, backup: &Path) -> Result<Self> {
         let db = crate::database::scratch()?;
         source.attach(&db, "source")?;
-        let taken = match kind {
+        let has_holds = match kind {
             Database::Library => holds(&db, backup)?,
             Database::Server => {
                 db.execute_batch(
@@ -40,15 +40,15 @@ impl Protection {
                     WHERE scrobble_from_ms IS NOT NULL
                     ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json;",
                 )?;
-                None
+                false
             }
         };
         db.execute_batch("PRAGMA query_only=ON")?;
-        Ok(Self { db, taken })
+        Ok(Self { db, has_holds })
     }
 
     pub(super) fn select(&self, table: &str, layout: &Layout) -> String {
-        if table == "server_setting" || (table == "library_setting" && self.taken.is_some()) {
+        if table == "server_setting" || (table == "library_setting" && self.has_holds) {
             return layout.select(&format!("protected_{table}"));
         }
         let columns = layout
@@ -63,20 +63,7 @@ impl Protection {
         if table == "service_session" && column == "scrobble_from_ms" {
             return "NULL".into();
         }
-        let Some(taken) = self.taken.filter(|_| table == "history_delivery") else {
-            return column.into();
-        };
-        let after = match column {
-            "detail" => "'the library was restored before it was sent again'".into(),
-            "next_attempt_at_ms" => "NULL".into(),
-            "updated_at_ms" => taken.to_string(),
-            "rev" => "(SELECT coalesce(max(rev),0) FROM library_revision)".into(),
-            _ => return column.into(),
-        };
-        format!(
-            "iif(state='unknown' AND detail=
-            'an import found that the service does not have it', {after},{column})"
-        )
+        column.into()
     }
 }
 
@@ -104,10 +91,10 @@ pub(super) fn hold_time(db: &Connection, key: &str, taken: i64) -> Result<i64> {
     Ok(prior.map_or(taken, |hold| taken.min(hold.taken_at_ms)))
 }
 
-fn holds(db: &Connection, backup: &Path) -> Result<Option<i64>> {
+fn holds(db: &Connection, backup: &Path) -> Result<bool> {
     let keys = hold_keys(db)?;
     if keys.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
     let manifest = std::fs::File::open(backup.join("backup.json"))
         .map_err(|e| format!("reading backup.json for the hold timestamp: {e}"))?;
@@ -130,5 +117,5 @@ fn holds(db: &Connection, backup: &Path) -> Result<Option<i64>> {
         AND key<'scrobbling.restored/'",
         [],
     )?;
-    Ok(Some(taken))
+    Ok(true)
 }
