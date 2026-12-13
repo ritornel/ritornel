@@ -365,7 +365,6 @@ impl Core {
     /// `link.invite`: a one-time link for a satellite to join with.
     pub(super) fn link_invite(
         &self,
-        _stores: &Stores,
         session: &Session,
         params: &LinkInviteParams,
     ) -> Result<LinkInvite, RpcError> {
@@ -893,23 +892,21 @@ impl Core {
             // `uplink.end()` waits on active holders; `role_transition`
             // remains held across teardown so `library.create` cannot overtake.
             let mut state = lock(&self.topology);
-            let previous = std::mem::replace(&mut state.topology, Topology::Unassigned);
+            let Topology::Satellite(uplink) =
+                std::mem::replace(&mut state.topology, Topology::Unassigned)
+            else {
+                unreachable!("leave_hub runs only on a satellite under role_transition");
+            };
             state.generation += 1;
             self.changed(&mut state);
-            let uplink = match previous {
-                Topology::Satellite(uplink) => Some(uplink),
-                Topology::Unassigned | Topology::Hub(_) => None,
-            };
             Ok(Some(uplink))
         })?;
         let Some(uplink) = left else {
             return Ok(());
         };
         self.publish(&ritornel_contract::Event::Players);
-        if let Some(uplink) = uplink {
-            info!(hub = %uplink.hub(), "this server is no longer linked to its hub");
-            uplink.end();
-        }
+        info!(hub = %uplink.hub(), "this server is no longer linked to its hub");
+        uplink.end();
         #[cfg(feature = "media-session")]
         self.unfollow();
         self.forget_hub_library();
@@ -1493,7 +1490,7 @@ impl Core {
     pub(super) fn link_status(&self, stores: &Stores) -> Result<LinkStatus, RpcError> {
         let (role, uplink) = {
             let state = lock(&self.topology);
-            (state.role(), state.topology.uplink().cloned())
+            (state.topology.role(), state.topology.uplink().cloned())
         };
         let hub = uplink.map(|uplink| uplink.status());
         let mut listed = std::collections::HashSet::new();

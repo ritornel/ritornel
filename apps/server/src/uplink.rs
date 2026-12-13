@@ -765,6 +765,17 @@ impl Uplink {
         }
     }
 
+    /// Removes `session`'s hub connection if it is still `client`.
+    fn evict_session_client(&self, session: &Session, client: &Arc<Client>) {
+        let mut sessions = lock(&self.sessions);
+        if sessions
+            .get(&session.id())
+            .is_some_and(|held| Arc::ptr_eq(held, client))
+        {
+            sessions.remove(&session.id());
+        }
+    }
+
     /// Sends a client's library call to the hub, unchanged, on the
     /// session's own connection, and returns the hub's answer.
     pub(crate) async fn forward_async(
@@ -786,13 +797,7 @@ impl Uplink {
                 // Only the connection that was lost: another call may
                 // have opened a new one meanwhile. Its relay marks the
                 // session to be subscribed again.
-                let mut sessions = lock(&self.sessions);
-                if sessions
-                    .get(&session.id())
-                    .is_some_and(|held| Arc::ptr_eq(held, client))
-                {
-                    sessions.remove(&session.id());
-                }
+                self.evict_session_client(session, client);
             },
         )
         .await
@@ -919,15 +924,7 @@ impl Uplink {
                 // one, and the session is subscribed on another later.
                 (Err(error), _) => {
                     warn!(%error, "the hub's events could not be subscribed to");
-                    {
-                        let mut sessions = lock(&self.sessions);
-                        if sessions
-                            .get(&session.id())
-                            .is_some_and(|held| Arc::ptr_eq(held, &client))
-                        {
-                            sessions.remove(&session.id());
-                        }
-                    }
+                    self.evict_session_client(session, &client);
                     self.cut.mark(session);
                     return Err(self.unreachable());
                 }
@@ -1041,15 +1038,7 @@ impl Uplink {
         if let (Err(error), _) = self.ask_async(&client, "events.unsubscribe", params).await {
             warn!(%error, "the hub's events could not be unsubscribed from");
             if !matches!(error, ritornel_client::Error::Call(_)) {
-                {
-                    let mut sessions = lock(&self.sessions);
-                    if sessions
-                        .get(&session.id())
-                        .is_some_and(|held| Arc::ptr_eq(held, &client))
-                    {
-                        sessions.remove(&session.id());
-                    }
-                }
+                self.evict_session_client(session, &client);
                 self.cut.mark(session);
             }
         }
@@ -1060,6 +1049,11 @@ impl Uplink {
     /// opened or subscribed. A connection is opened where there is none.
     /// One the hub does not answer for yet waits for the next try.
     pub(crate) async fn restore_async(&self) {
+        // Draining before awaiting is safe while this future is only dropped
+        // when the server is stopping or this uplink has ended: after a
+        // re-join, `follow_hub` marks every open session again through
+        // `uplink.reconnect`. Any new `select!` arm that can drop this future
+        // must preserve that invariant.
         let cut: Vec<Weak<Session>> = lock(&self.cut.sessions)
             .drain()
             .map(|(_, held)| held)

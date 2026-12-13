@@ -340,7 +340,7 @@ impl Core {
             let state = lock(&self.topology);
             (
                 state.name.clone(),
-                state.role(),
+                state.topology.role(),
                 state.topology.uplink().cloned(),
             )
         };

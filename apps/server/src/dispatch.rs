@@ -198,7 +198,8 @@ impl OpenedStores {
 
 /// The server-local database and folder-registration lock kept open until
 /// [`Core::close_store`]. Holding `&Stores` proves `Core.stores` is read-locked
-/// so cloned [`LibraryStore`] handles cannot outlive shutdown checkpointing.
+/// when a [`LibraryStore`] handle is taken; shutdown separately waits for
+/// in-flight calls to finish before closing the stores.
 #[derive(Debug)]
 pub(crate) struct Stores {
     /// `server.db`.
@@ -332,10 +333,6 @@ struct TopologyState {
 }
 
 impl TopologyState {
-    fn role(&self) -> ServerRole {
-        self.topology.role()
-    }
-
     /// Synchronizes cached hub metadata with the active uplink snapshot,
     /// advancing `revision` if anything changed.
     fn sync_hub(&mut self) -> bool {
@@ -767,7 +764,7 @@ impl Core {
     }
 
     pub(crate) fn role(&self) -> ServerRole {
-        lock(&self.topology).role()
+        lock(&self.topology).topology.role()
     }
 
     #[cfg(feature = "upnp")]
@@ -891,7 +888,8 @@ impl Core {
     }
 
     /// Clones the hub's open library handle while `Core.stores` is read-locked
-    /// (proven by `_stores`) so shutdown waits for the cloned handle to drop.
+    /// (proven by `_stores`). Shutdown separately waits for in-flight calls
+    /// before closing the stores.
     pub(super) fn library_in(&self, _stores: &Stores) -> Option<Arc<LibraryStore>> {
         lock(&self.topology).topology.library().cloned()
     }
@@ -1066,7 +1064,7 @@ impl Core {
     /// The capability flags this server currently advertises for a consistent
     /// `TopologyState` snapshot.
     fn capabilities_for(&self, state: &TopologyState) -> Vec<String> {
-        let role = state.role();
+        let role = state.topology.role();
         let mut capabilities = vec![capability::LINK.to_owned()];
         // Every hub speaks players.list. A satellite also serves its local
         // fallback, including before the first connection after startup.
@@ -1104,7 +1102,7 @@ impl Core {
         PublicDescriptor {
             server_id: self.server_id.into(),
             name: state.name.clone(),
-            role: state.role(),
+            role: state.topology.role(),
             revision: state.revision,
             contract_version: CONTRACT_VERSION,
             min_contract_version: MIN_CONTRACT_VERSION,
@@ -1161,7 +1159,7 @@ impl Core {
         ServerInfo {
             server_id: self.server_id.into(),
             name: state.name.clone(),
-            role: state.role(),
+            role: state.topology.role(),
             is_this_server: true,
             // A client that reads this has just reached it.
             reachable: true,
@@ -2270,8 +2268,8 @@ impl Core {
                 })
             }
             MethodId::LinkInvite => {
-                self.run_stored::<methods::LinkInvite>(external, params, |stores, params| {
-                    self.link_invite(stores, session, &params)
+                self.run_stored::<methods::LinkInvite>(external, params, |_, params| {
+                    self.link_invite(session, &params)
                 })
             }
             MethodId::LinkManage => {
@@ -5869,76 +5867,96 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn dispatch_request_async_enforces_unified_admission_and_routing() {
-        let (core, _scratch) = core();
-        let _uplink = commit_join(&core);
-        let session = greeted(&core, SessionGrant::OWNER);
-        let ask = |session: &Arc<Session>, method: &str, params: Option<Value>| {
-            let core = Arc::clone(&core);
-            let session = Arc::clone(session);
-            let request = Request {
-                id: ritornel_contract::RequestId::Number(1),
-                method: method.to_owned(),
-                params,
-            };
-            async move {
-                let Frame::Response(response) =
-                    Core::dispatch_request_async(core, session, request).await
-                else {
-                    panic!("expected response frame");
-                };
-                response.outcome
-            }
-        };
-
-        // OnSatellite::Refused returns HubOnly without blocking.
-        let refused = ask(&session, "library.create", Some(key(0xe1)))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.kind(), ErrorCode::Unsupported);
-        assert_eq!(refused.data.details["reason"], "hub_only");
-
-        // Targeting another server on ops.runtime from a satellite returns HubOnly.
-        let other = Id::from_bytes([0xee; 16]);
-        let ops = ask(
-            &session,
-            "ops.runtime",
-            Some(json!({ "serverId": ritornel_contract::ServerId::from(other) })),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(ops.kind(), ErrorCode::Unsupported);
-        assert_eq!(ops.data.details["reason"], "hub_only");
-
-        // OnSatellite::Forward runs natively async on this current-thread runtime
-        // (calling runtime.block_on here would panic).
-        let forwarded = ask(&session, "library.stats", Some(json!({})))
-            .await
-            .unwrap_err();
-        assert_eq!(forwarded.kind(), ErrorCode::Unavailable);
-
-        // Foreign playerId on a satellite also routes through native async forward.
-        let player_fwd = ask(
-            &session,
-            "playback.pause",
-            Some(json!({
-                "commandId": ritornel_contract::CommandId::from(Id::from_bytes([0xe2; 16])),
-                "playerId": ritornel_contract::PlayerId::from(other),
-            })),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(player_fwd.kind(), ErrorCode::Unavailable);
-
-        // Linked peer sessions are still filtered by `from_a_link`.
-        let peer = core
-            .open_link(Id::from_bytes([0xef; 16]), SessionGrant::OWNER)
+    #[test]
+    fn dispatch_request_async_enforces_unified_admission_and_routing() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
             .unwrap();
-        let _ = ask(&peer, "server.hello", Some(hello())).await.unwrap();
-        let blocked = ask(&peer, "server.status", Some(json!({})))
+        runtime.block_on(async {
+            let (core, _scratch) = core();
+            let _uplink = commit_join(&core);
+            let session = greeted(&core, SessionGrant::OWNER);
+            let ask = |session: &Arc<Session>, method: &str, params: Option<Value>| {
+                let core = Arc::clone(&core);
+                let session = Arc::clone(session);
+                let request = Request {
+                    id: ritornel_contract::RequestId::Number(1),
+                    method: method.to_owned(),
+                    params,
+                };
+                async move {
+                    let Frame::Response(response) =
+                        Core::dispatch_request_async(core, session, request).await
+                    else {
+                        panic!("expected response frame");
+                    };
+                    response.outcome
+                }
+            };
+
+            // OnSatellite::Refused returns HubOnly without blocking.
+            let refused = ask(&session, "library.create", Some(key(0xe1)))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.kind(), ErrorCode::Unsupported);
+            assert_eq!(refused.data.details["reason"], "hub_only");
+
+            // Targeting another server on ops.runtime from a satellite returns HubOnly.
+            let other = Id::from_bytes([0xee; 16]);
+            let ops = ask(
+                &session,
+                "ops.runtime",
+                Some(json!({ "serverId": ritornel_contract::ServerId::from(other) })),
+            )
             .await
             .unwrap_err();
-        assert_eq!(blocked.kind(), ErrorCode::Forbidden);
+            assert_eq!(ops.kind(), ErrorCode::Unsupported);
+            assert_eq!(ops.data.details["reason"], "hub_only");
+
+            // Occupy the runtime's single blocking thread to prove forwarded calls
+            // run natively async without touching the blocking pool.
+            let (occupied_tx, occupied_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = occupied_tx.send(());
+                let _ = release_rx.recv();
+            });
+            occupied_rx.await.unwrap();
+
+            let forwarded = ask(&session, "library.stats", Some(json!({})))
+                .await
+                .unwrap_err();
+            assert_eq!(forwarded.kind(), ErrorCode::Unavailable);
+            assert_eq!(forwarded.data.details["reason"], "hub_unreachable");
+
+            // Foreign playerId on a satellite also routes through native async forward.
+            let player_fwd = ask(
+                &session,
+                "playback.pause",
+                Some(json!({
+                    "commandId": ritornel_contract::CommandId::from(Id::from_bytes([0xe2; 16])),
+                    "playerId": ritornel_contract::PlayerId::from(other),
+                })),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(player_fwd.kind(), ErrorCode::Unavailable);
+            assert_eq!(player_fwd.data.details["reason"], "hub_unreachable");
+
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+
+            // Linked peer sessions are still filtered by `from_a_link`.
+            let peer = core
+                .open_link(Id::from_bytes([0xef; 16]), SessionGrant::OWNER)
+                .unwrap();
+            let _ = ask(&peer, "server.hello", Some(hello())).await.unwrap();
+            let blocked = ask(&peer, "server.status", Some(json!({})))
+                .await
+                .unwrap_err();
+            assert_eq!(blocked.kind(), ErrorCode::Forbidden);
+        });
     }
 }
