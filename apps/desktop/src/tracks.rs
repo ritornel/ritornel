@@ -23,8 +23,7 @@ use crate::player::{Player, stars_of};
 use crate::theme;
 use crate::words;
 
-const HEADING: f32 = 30.;
-const ROW: f32 = 44.;
+const ROW: f32 = 40.;
 /// Between the columns of a list in several.
 const COLUMN_GAP: f32 = 56.;
 
@@ -36,8 +35,6 @@ pub(crate) struct Tracks {
     credit: Option<String>,
     /// Why the songs are played from here: the album, or the artist.
     context: Option<PlayContext>,
-    /// Whether the list has its header row.
-    heading: bool,
     /// How wide the list is, and in how many columns.
     pub width: f32,
     pub columns: usize,
@@ -58,7 +55,7 @@ pub(crate) struct Tracks {
 }
 
 impl Tracks {
-    pub(crate) fn new(player: Entity<Player>, heading: bool, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(player: Entity<Player>, cx: &mut Context<Self>) -> Self {
         // The song playing, and stars set anywhere, show here at once.
         let followed = cx.observe(&player, |_, _, cx| cx.notify());
         Self {
@@ -67,7 +64,6 @@ impl Tracks {
             revision: 0,
             credit: None,
             context: None,
-            heading,
             width: 0.,
             columns: 1,
             star: None,
@@ -402,7 +398,8 @@ impl Tracks {
             .group(group)
             .h(px(ROW))
             .flex_none()
-            .text_size(px(15.))
+            .text_size(px(14.))
+            .font_weight(FontWeight(500.))
             .border_b_1()
             .border_color(theme::mix(theme::line(), gpui::rgba(0xffffff00), 0.3))
             .hover(|style| {
@@ -532,26 +529,6 @@ impl Render for Tracks {
             .w(px(self.width))
             .flex()
             .flex_col();
-        if self.heading {
-            list = list.child(
-                div()
-                    .px(px(14.))
-                    .flex()
-                    .items_center()
-                    .gap(px(18.))
-                    .h(px(HEADING))
-                    .mb(px(2.))
-                    .text_size(px(12.))
-                    .text_color(theme::faint())
-                    .border_b_1()
-                    .border_color(theme::line())
-                    .child(div().w(px(26.)).flex().justify_end().child("#"))
-                    .child(div().flex_1().child("Title"))
-                    .child(div().w(px(80.)).child("Rating"))
-                    .child(div().w(px(52.)))
-                    .child(div().w(px(44.)).flex().justify_end().child("Time")),
-            );
-        }
         let songs = self.songs.clone();
         if self.columns > 1 {
             // In several columns, running down each in turn.
@@ -587,7 +564,7 @@ impl Render for Tracks {
                 if several {
                     list = list.child(
                         div()
-                            .mt(px(if index == 0 && self.heading { 18. } else { 30. }))
+                            .mt(px(if index == 0 { 14. } else { 30. }))
                             .mb(px(8.))
                             .pl(px(14.))
                             .child(crate::record::heading_sized(format!("Disc {disc}"), 15.)),
@@ -651,7 +628,7 @@ mod tests {
             "playCount": 0, "copies": [], "loved": false
         }))
         .unwrap_or_else(|e| unreachable!("row parses: {e}"));
-        let tracks = AppContext::new(cx, |cx| Tracks::new(player, false, cx));
+        let tracks = AppContext::new(cx, |cx| Tracks::new(player, cx));
         tracks.update(cx, |t, cx| {
             t.width = 500.;
             let ctx = PlayContext::of(ContextKind::Album, None);

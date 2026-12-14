@@ -1,14 +1,10 @@
 //! What the pages say and how they take their room: counts, lengths, the
-//! line of facts under a page's name, the picture of your years, the
-//! banner's sentence, and how an artist's page and an album's lay out their
-//! columns. Their tests come with them.
+//! line of facts beside the actions, the picture of your years, and the
+//! columns on artist and album pages. Their tests come with them.
 
 use ritornel_contract::{
-    AlbumPage, DominantColor, HistoryOf, Phrase, RecordType, Shelf, YearPlays, YearSpan,
+    AlbumPage, DominantColor, HistoryOf, RecordType, Shelf, YearPlays, YearSpan,
 };
-
-/// Fallback banner line shown for a library with no listening history yet.
-pub(crate) const NO_HISTORY: &str = "Nothing to remember yet. It starts with your first play.";
 
 /// A count with its thousands set apart: "1,200".
 pub(crate) fn thousands(count: u64) -> String {
@@ -150,30 +146,10 @@ pub(crate) fn pictured(history: Option<&HistoryOf>) -> Option<(&HistoryOf, YearS
     (!history.years.is_empty()).then_some((history, span))
 }
 
-/// The banner's sentence from the server. Before history is read, nothing;
-/// before there is any history at all, `NO_HISTORY` said quietly; with
-/// history but none of this item, nothing.
-pub(crate) fn said(history: Option<&HistoryOf>) -> (Vec<Phrase>, bool) {
-    let Some(history) = history else {
-        return (Vec::new(), false);
-    };
-    if history.span.is_none() && history.plays == 0 {
-        return (
-            vec![Phrase {
-                text: NO_HISTORY.to_owned(),
-                strong: false,
-            }],
-            true,
-        );
-    }
-    (history.sentence.clone(), false)
-}
-
 /// Where an album's cover goes, and how large it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AlbumColumns {
-    /// Whether the cover heads a column of its own at the right of the
-    /// tracks, hanging out of the banner.
+    /// Whether the cover stays beside the scrolling tracks.
     pub beside: bool,
     pub cover: u32,
 }

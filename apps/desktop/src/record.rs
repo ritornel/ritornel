@@ -337,6 +337,7 @@ pub(crate) fn years(
     years: &[YearPlays],
     span: YearSpan,
     color: Option<DominantColor>,
+    height: f32,
     window: &gpui::Window,
 ) -> Div {
     let accent = match tint(color) {
@@ -344,7 +345,7 @@ pub(crate) fn years(
         None => theme::acc(),
     };
     let quiet = gpui::Rgba { a: 0.46, ..accent };
-    let mut columns = div().h(px(132.)).flex().items_end().gap(px(3.));
+    let mut columns = div().h(px(height)).flex().items_end().gap(px(3.));
     for bar in bars(years, span) {
         columns = columns.child(if bar.height == 0. {
             // A year with no plays is a hairline, so the years still read across.

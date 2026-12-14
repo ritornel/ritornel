@@ -2,7 +2,7 @@
 //! one page leaves before the next arrives with a short hop; a cover that
 //! was clicked travels to its place on the page it opens, in a fifth of a
 //! second and without changing shape; between an artist and an album the
-//! banner holds still and only what it says changes; arriving at an artist,
+//! heading stays in place as the text changes; arriving at an artist,
 //! the banner makes a small entrance of its own; back among the walls, the
 //! artist you were with settles into place. With the system's Reduce motion
 //! on, nothing moves: pages change.
@@ -18,10 +18,9 @@ use gpui::{Bounds, Pixels};
 
 use crate::shell::bezier;
 
-/// Transition durations, in milliseconds.
-pub(crate) const LEAVE_MS: f32 = 100.;
+/// The outgoing page has the first 70 ms to itself.
+const LEAVE_MS: f32 = 70.;
 pub(crate) const ARRIVE_MS: f32 = 300.;
-pub(crate) const ARRIVE_DELAY_MS: f32 = 70.;
 pub(crate) const FLY_MS: f32 = 200.;
 pub(crate) const BANNER_MS: f32 = 200.;
 pub(crate) const COLOUR_MS: f32 = 500.;
@@ -102,7 +101,7 @@ pub(crate) struct Arrival {
     pub started: Instant,
     /// When it was ready and began to arrive.
     pub ready: Option<Instant>,
-    /// The banner holds still: from an artist to an album, or back.
+    /// Keep the heading in place between an artist and an album.
     pub hold: bool,
     /// The banner makes an entrance of its own: an artist's page, arrived
     /// at from anywhere but held.
@@ -122,21 +121,46 @@ impl Arrival {
         }
     }
 
+    /// Wait for both the page and the previous text to clear the way.
+    fn begins(&self) -> Option<Instant> {
+        let ready = self.ready?;
+        Some(if self.still {
+            ready
+        } else {
+            ready.max(self.started + Duration::from_millis(LEAVE_MS as u64))
+        })
+    }
+
+    /// The light palette needs a dark ground between the two header pictures,
+    /// even when the next page is still loading. The dark palette has its wash.
+    pub(crate) fn holds_ground(&self, now: Instant, dark: bool) -> bool {
+        self.hold
+            && !dark
+            && !self.still
+            && self
+                .begins()
+                .is_none_or(|start| since(start, now) < BANNER_MS)
+    }
+
+    /// An interrupted arrival leaves from its current opacity.
+    pub(crate) fn outgoing(&self, now: Instant, from: f32) -> Option<f32> {
+        let ms = since(self.started, now);
+        (!self.still && from > 0. && ms < LEAVE_MS).then(|| from * (1. - ease_in(ms / LEAVE_MS)))
+    }
+
     /// The page as it shows now: the whole of it (its opacity and hop),
     /// and the look of its parts.
     pub(crate) fn at(&self, now: Instant) -> (f32, f32, Look) {
-        let Some(ready) = self.ready else {
-            // Waiting, unseen, to be ready.
+        let Some(start) = self.begins().filter(|start| now >= *start) else {
             return (0., 0., Look::default());
         };
         if self.still {
             return (1., 0., Look::default());
         }
-        let ms = since(ready, now);
-        let hopped = arrive_curve(progress(ms - ARRIVE_DELAY_MS, ARRIVE_MS));
+        let ms = since(start, now);
+        let hopped = arrive_curve(progress(ms, ARRIVE_MS));
         let mut look = Look::default();
         let whole = if self.hold {
-            // The banner fades in alone over the one held; the body hops.
             look.banner = ease_out(progress(ms, BANNER_MS));
             look.body = hopped;
             look.hop = HOP * (1. - hopped);
@@ -154,15 +178,15 @@ impl Arrival {
 
     /// Whether it is still moving.
     pub(crate) fn moving(&self, now: Instant) -> bool {
-        match self.ready {
+        match self.begins() {
             None => true,
             Some(_) if self.still => false,
-            Some(ready) => {
-                let ms = since(ready, now);
+            Some(start) => {
+                let ms = since(start, now);
                 let longest = if self.entrance {
                     PICTURE_DELAY_MS + PICTURE_MS
                 } else {
-                    ARRIVE_DELAY_MS + ARRIVE_MS
+                    ARRIVE_MS
                 };
                 ms < longest
             }
@@ -171,30 +195,7 @@ impl Arrival {
 
     /// When nothing that carries a cover moves any more: the hop is done.
     pub(crate) fn settled_at(&self) -> Option<Instant> {
-        let ready = self.ready?;
-        Some(ready + Duration::from_millis((ARRIVE_DELAY_MS + ARRIVE_MS) as u64))
-    }
-}
-
-/// The page left, fading out under the one that arrives: all of it, or
-/// all but its banner when the banner holds still.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Leaving {
-    pub started: Instant,
-    pub hold: bool,
-}
-
-impl Leaving {
-    /// Its opacity now; `None` once it is gone. With the banner held, the
-    /// old banner stays under the new one while that fades in over it.
-    pub(crate) fn at(&self, now: Instant) -> Option<f32> {
-        let ms = since(self.started, now);
-        let gone = if self.hold {
-            ARRIVE_DELAY_MS + BANNER_MS + 20.
-        } else {
-            LEAVE_MS + 20.
-        };
-        (ms < gone).then(|| 1. - ease_in(progress(ms, LEAVE_MS)))
+        Some(self.begins()? + Duration::from_millis(ARRIVE_MS as u64))
     }
 }
 
@@ -282,8 +283,8 @@ mod tests {
         let start = arrival.started;
         assert_eq!(arrival.at(start).0, 0.);
         arrival.ready = Some(start);
-        // Still before the delay, in place after it and the hop.
-        let (opacity, hop, _) = arrival.at(start + Duration::from_millis(60));
+        assert_eq!(arrival.at(start + Duration::from_millis(60)).0, 0.);
+        let (opacity, hop, _) = arrival.at(start + Duration::from_millis(70));
         assert!(
             opacity.abs() < 1e-3 && (hop - HOP).abs() < 1e-3,
             "{opacity} {hop}"
@@ -302,7 +303,7 @@ mod tests {
         arrival.ready = Some(start);
         let (opacity, hop, look) = arrival.at(start + Duration::from_millis(100));
         assert_eq!((opacity, hop), (1., 0.));
-        assert!(look.banner > 0.3 && look.banner < 1.);
+        assert!(look.banner > 0. && look.banner < 1.);
         assert!(look.hop > 0.);
     }
 
@@ -311,9 +312,9 @@ mod tests {
         let mut arrival = Arrival::new(false, true, false);
         let start = arrival.started;
         arrival.ready = Some(start);
-        let (_, _, look) = arrival.at(start + Duration::from_millis(50));
+        let (_, _, look) = arrival.at(start + Duration::from_millis(120));
         assert!(look.picture < 0.5 && (look.scale - 1.05).abs() < 1e-3);
-        let (_, _, look) = arrival.at(start + Duration::from_millis(1000));
+        let (_, _, look) = arrival.at(start + Duration::from_millis(1100));
         assert!((look.picture - 1.).abs() < 1e-3 && (look.scale - 1.).abs() < 1e-3);
     }
 
@@ -323,22 +324,61 @@ mod tests {
         arrival.ready = Some(arrival.started);
         assert_eq!(arrival.at(arrival.started).0, 1.);
         assert!(!arrival.moving(arrival.started));
+        assert!(arrival.outgoing(arrival.started, 1.).is_none());
     }
 
     #[test]
-    fn the_page_left_fades_and_goes_later_when_the_banner_holds() {
-        let start = Instant::now();
-        let plain = Leaving {
-            started: start,
-            hold: false,
-        };
-        let held = Leaving {
-            started: start,
-            hold: true,
-        };
-        let at = |ms| start + Duration::from_millis(ms);
-        assert!(plain.at(at(130)).is_none());
-        assert!(held.at(at(130)).is_some());
-        assert!(held.at(at(300)).is_none());
+    fn the_light_header_keeps_its_ground_until_the_new_picture_is_opaque() {
+        for delay in [0, 35, 150, 250] {
+            let mut arrival = Arrival::new(true, false, false);
+            let start = arrival.started;
+            let at = |ms| start + Duration::from_millis(ms);
+            for ms in 0..=500 {
+                if ms == delay {
+                    arrival.ready = Some(at(ms));
+                }
+                let (whole, _, look) = arrival.at(at(ms));
+                assert!(arrival.holds_ground(at(ms), false) || whole * look.banner >= 0.999);
+                assert!(!arrival.holds_ground(at(ms), true));
+            }
+            assert!(!arrival.holds_ground(at(500), false));
+            assert_eq!(arrival.settled_at(), Some(at(delay.max(70) + 300)));
+        }
+    }
+
+    #[test]
+    fn going_back_does_not_flash_an_unseen_or_partly_visible_page() {
+        let mut page = Arrival::new(false, false, false);
+        let mut back = Arrival::new(false, false, false);
+        back.started = page.started + Duration::from_millis(120);
+        let leaving = |page: &Arrival| back.outgoing(back.started, page.at(back.started).0);
+        assert_eq!(leaving(&page), None);
+        page.ready = Some(page.started);
+        let partial = page.at(back.started).0;
+        assert!(partial > 0. && partial < 1.);
+        assert_eq!(leaving(&page), Some(partial));
+    }
+
+    #[test]
+    fn the_old_title_is_gone_before_the_new_one_appears() {
+        for hold in [false, true] {
+            for delay in [0, 25, 70, 250] {
+                let mut arrival = Arrival::new(hold, false, false);
+                let start = arrival.started;
+                let at = |ms| start + Duration::from_millis(ms);
+                assert_eq!(arrival.at(start).0, 0.);
+                assert_eq!(arrival.outgoing(start, 1.), Some(1.));
+                arrival.ready = Some(at(delay));
+                for ms in delay..=650 {
+                    let (whole, _, look) = arrival.at(at(ms));
+                    if arrival.outgoing(at(ms), 1.).is_some() {
+                        assert_eq!(whole * look.banner, 0., "hold {hold} at {ms} ms");
+                    }
+                }
+                let (whole, _, look) = arrival.at(at(650));
+                assert!((whole * look.banner - 1.).abs() < 1e-6);
+                assert!(arrival.outgoing(at(650), 1.).is_none());
+            }
+        }
     }
 }

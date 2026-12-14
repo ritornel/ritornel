@@ -1,29 +1,26 @@
-//! The banner an artist's page and an album's open on: one banner, the same
-//! to the point on both, from edge to edge under the title bar, made of the
-//! page's picture blurred, with the way back, the name set large, the facts,
-//! Play, Shuffle and one sentence. As the page scrolls it slides under the
-//! title bar until a strip of 52 points is left, with the way back, the
-//! face, the name and Play; the large words fade out and the strip fades in
-//! as it goes.
+//! The shared album and artist header. The album cover stays beside the songs.
+//! The title moves only far enough for Play. The secondary controls
+//! fade in place, and the player bar stays independent of the scroll.
 
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, BoxShadow, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, RenderImage, Rgba, Role as A11yRole, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, Window, div, img, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder, px, rgba,
+    AnyElement, BoxShadow, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, RenderImage, Rgba, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
+    rgba,
 };
 use image::RgbaImage;
-use ritornel_contract::Phrase;
 use ritornel_ui::InteractiveExt as _;
+use unicode_segmentation::UnicodeSegmentation;
 
+use crate::button::{Button, Role};
 use crate::frost;
 use crate::icons::icon;
 use crate::theme;
-use crate::tracked::tracked;
+use crate::tracked::{Tracked, tracked};
 
 /// The banner's height, and the strip that is left of it.
 pub(crate) const HEIGHT: f32 = 214.;
@@ -33,40 +30,22 @@ pub(crate) const SLIDE: f32 = HEIGHT - STRIP;
 /// Between the banner and what is under it.
 pub(crate) const BELOW: f32 = 36.;
 
-/// An album's cover, the part of it that hangs in the banner.
-pub(crate) struct Hung {
-    /// Where its column starts across the window, and its side.
-    pub x: f32,
-    pub side: f32,
-    /// The covers drawn, the large over the small, each with its opacity.
-    pub images: Vec<(Arc<RenderImage>, f32)>,
-    pub ground: (Hsla, Hsla),
-    /// Away while a cover travels to its place or from it: the banner's
-    /// words still stop short of it.
-    pub hidden: bool,
-}
-
 /// What a page's banner shows.
 pub(crate) struct Banner {
     pub title: SharedString,
     pub facts: String,
     /// The way out: to all the artists, or to the record's artist.
     pub up_label: SharedString,
-    pub sentence: Vec<Phrase>,
-    /// Said quietly: there is no history yet at all.
-    pub faint: bool,
     /// Whether there is anything to play yet.
     pub playable: bool,
-    /// An artist's face is round; a cover is not.
-    pub round: bool,
+    /// On artist pages the way back leads to the collection.
+    pub artist: bool,
     /// The picture blurred, or a record's soft colour blurred, and when it came.
     pub backdrop: Option<(Arc<RenderImage>, Instant)>,
     /// The deep colour under the picture while it comes.
     pub color: Option<Rgba>,
-    /// What the strip shows small beside the name.
-    pub face: Option<Arc<RenderImage>>,
-    /// An album's cover, when it heads a column beside the tracks.
-    pub hung: Option<Hung>,
+    /// Reserve the portrait column during a shared picture transition.
+    pub expects_portrait: bool,
     /// An artist's portrait, standing clear at the right, and when it came.
     pub portrait: Option<(Arc<RenderImage>, Instant)>,
     /// The picture's opacity and scale, for an artist's entrance.
@@ -85,12 +64,91 @@ pub(crate) struct Actions<V> {
     pub play: Play<V>,
 }
 
-/// How much the large words show, and the strip, `p` of the way to the strip.
-fn fades(p: f32) -> (f32, f32) {
-    (
-        (1. - (p - 0.2) * 3.3).clamp(0., 1.),
-        ((p - 0.45) * 3.3).clamp(0., 1.),
-    )
+/// Positions relative to the visible top of the header. No clock runs here:
+/// scrolling back to the same point always produces the same layout.
+struct Layout {
+    up: f32,
+    title: f32,
+    up_height: f32,
+    line: f32,
+    indent: f32,
+    buttons: f32,
+    collapse: f32,
+    detail: f32,
+    progress: f32,
+}
+
+impl Layout {
+    fn at(progress: f32, reduced: bool) -> Self {
+        // With reduced motion, change between two fixed arrangements as soon
+        // as the full header no longer fits. Keep the strip centred in the gap.
+        let (p, offset) = if !reduced {
+            (progress, 0.)
+        } else if progress * SLIDE <= 16. {
+            (0., 0.)
+        } else {
+            (1., (1. - progress) * SLIDE / 2.)
+        };
+        let between = |from: f32, to: f32| from + (to - from) * p;
+        let stage = |from: f32, to: f32| ((p - from) / (to - from)).clamp(0., 1.);
+        // The button gives up its label before it reaches the heading.
+        // The title shifts once, by the diameter of Play plus a 12 pt gap.
+        let aside = stage(0.10, 0.52);
+        Self {
+            up: offset + between(30., 8.),
+            title: offset + between(58., 25.5),
+            up_height: between(21., 17.),
+            progress: p,
+            line: between(62., 19.),
+            indent: 48. * aside * aside * (3. - 2. * aside),
+            buttons: offset + between(155., 8.),
+            collapse: stage(0.08, 0.34),
+            detail: 1. - stage(0.13, 0.33),
+        }
+    }
+
+    fn heading(
+        &self,
+        text: SharedString,
+        column: f32,
+        room: f32,
+        ink: Rgba,
+        window: &Window,
+    ) -> Tracked {
+        // Pick the opening size against the original column. Re-fitting
+        // against the changing width during collapse would jump between sizes.
+        let size = [60., 52., 46.]
+            .into_iter()
+            .find(|&size| {
+                tracked(text.clone(), size, 62., FontWeight::BOLD, ink, -0.034).width(window)
+                    <= column
+            })
+            .unwrap_or(40.);
+        let set = |name| {
+            tracked(name, size, self.line, FontWeight::BOLD, ink, -0.034).toward(
+                15.,
+                -0.02,
+                self.progress,
+            )
+        };
+        fit(&text, room, window, set)
+    }
+}
+
+fn fit(
+    text: &SharedString,
+    room: f32,
+    window: &Window,
+    set: impl Fn(SharedString) -> Tracked,
+) -> Tracked {
+    let full = set(text.clone());
+    if full.width(window) <= room {
+        return full;
+    }
+    let ends: Vec<usize> = text.grapheme_indices(true).map(|(at, _)| at).collect();
+    let shortened = |end: usize| set(format!("{}…", text[..end].trim_end()).into());
+    let fit = ends.partition_point(|&end| shortened(end).width(window) <= room);
+    shortened(ends.get(fit.saturating_sub(1)).copied().unwrap_or(0))
 }
 
 /// How far along `ms` from `at`, eased out; and whether it is still going.
@@ -99,13 +157,21 @@ fn came(at: Instant, ms: f32) -> (f32, bool) {
     (1. - (1. - t).powi(3), t < 1.)
 }
 
+/// The same dark backing for a header and the interval between two headers.
+pub(crate) fn on_dark(element: gpui::Div) -> gpui::Div {
+    let dark = gpui::rgb(0x17181b);
+    element
+        .bg(dark)
+        .children(frost::piece(frost::Fill::Solid(dark), 1.))
+}
+
 impl Banner {
     /// The banner drawn with the page scrolled `top` points (below zero
     /// while it stretches past its top): where it is, and its fades.
     /// Whether anything in it is still coming in. It runs `width` across,
     /// to the window's edge; what is written on it keeps to the page's
-    /// margins, `gutter` at the left and `right` at the right, which is
-    /// wider by the room Up next's card takes when it moves the page over.
+    /// margins, `gutter` at the left and `right` at the right,
+    /// including any room for the album cover and Up next.
     #[allow(clippy::too_many_arguments, reason = "the banner's place on the page")]
     pub(crate) fn render<V: 'static>(
         self,
@@ -119,15 +185,13 @@ impl Banner {
     ) -> (AnyElement, bool) {
         let mut animating = false;
         let p = (top / SLIDE).clamp(0., 1.);
-        let fade = |value: f32| value.clamp(0., 1.);
-        let (big_shown, strip_shown) = fades(p);
-        // Whichever of the two shows more takes the clicks and Tab.
-        let small = strip_shown > big_shown;
+        let layout = Layout::at(p, cx.reduce_motion());
+        // Counter the artwork's travel, leaving elastic overscroll alone.
+        let offset = p * SLIDE;
         // On the picture the words are light, whatever the palette.
         let ink = gpui::rgb(0xf5f5f6);
         let dim = rgba(0xffffffc7);
         let fill = rgba(0xffffff29);
-        let dark = gpui::rgb(0x17181b);
 
         let mut banner = div()
             .absolute()
@@ -135,76 +199,78 @@ impl Banner {
             .top(px(-top.min(SLIDE)))
             .w(px(width))
             .h(px(HEIGHT))
-            .overflow_hidden()
-            .bg(dark)
-            // What Up next's card frosts, noted as it is drawn (`frost.rs`).
-            .children(frost::piece(frost::Fill::Solid(dark), 1.));
-        if let Some(color) = self.color {
-            banner = banner
-                .child(div().absolute().size_full().bg(color))
-                .children(frost::piece(frost::Fill::Solid(color), 1.));
-        }
-        if let Some((picture, at)) = &self.backdrop {
-            // The blur's box runs 60 points past each edge; the picture
-            // covers it, at the centre across and 30% down. Arriving at an
-            // artist it comes up and eases into place from a little larger,
-            // about the banner's centre.
-            let (opacity, scale) = self.picture;
-            let side = (width + 120.).max(HEIGHT + 120.);
-            let left = -60. + (width + 120. - side) / 2.;
-            let top = -60. + 0.3 * (HEIGHT + 120. - side);
-            let grown = side * scale;
-            let (centre_x, centre_y) = (width / 2., HEIGHT / 2.);
-            let (shown, going) = came(*at, 300.);
-            animating |= going;
-            let (x, y) = (
-                centre_x + (left - centre_x) * scale,
-                centre_y + (top - centre_y) * scale,
-            );
-            banner = banner
-                .child(
-                    img(Arc::clone(picture))
-                        .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .size(px(grown))
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(shown * opacity),
-                )
-                .children(
-                    frost::piece(frost::Fill::Picture(Arc::clone(picture)), shown * opacity)
-                        .map(|piece| piece.left(px(x)).top(px(y)).size(px(grown))),
+            .overflow_hidden();
+        // Dark album pages carry the same wash through the header and rows.
+        // Portraits and the light appearance need a dark ground for the text.
+        if self.artist || !theme::dark() {
+            banner = on_dark(banner);
+            if let Some(color) = self.color {
+                banner = banner
+                    .child(div().absolute().size_full().bg(color))
+                    .children(frost::piece(frost::Fill::Solid(color), 1.));
+            }
+            if let Some((picture, at)) = &self.backdrop {
+                // The blur's box runs 60 points past each edge; the picture
+                // covers it, at the centre across and 30% down. Arriving at an
+                // artist it comes up and eases into place from a little larger,
+                // about the banner's centre.
+                let (opacity, scale) = self.picture;
+                let side = (width + 120.).max(HEIGHT + 120.);
+                let left = -60. + (width + 120. - side) / 2.;
+                let top = -60. + 0.3 * (HEIGHT + 120. - side);
+                let grown = side * scale;
+                let (centre_x, centre_y) = (width / 2., HEIGHT / 2.);
+                let (shown, going) = came(*at, 300.);
+                animating |= going;
+                let (x, y) = (
+                    centre_x + (left - centre_x) * scale,
+                    centre_y + (top - centre_y) * scale,
                 );
+                banner = banner
+                    .child(
+                        img(Arc::clone(picture))
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .size(px(grown))
+                            .object_fit(ObjectFit::Cover)
+                            .opacity(shown * opacity),
+                    )
+                    .children(
+                        frost::piece(frost::Fill::Picture(Arc::clone(picture)), shown * opacity)
+                            .map(|piece| piece.left(px(x)).top(px(y)).size(px(grown))),
+                    );
+            }
+            let gloom = |toward, from: u32, to: u32, end| {
+                frost::piece(
+                    frost::Fill::Gradient {
+                        toward,
+                        from: rgba(from),
+                        to: rgba(to),
+                        start: 0.,
+                        end,
+                    },
+                    1.,
+                )
+            };
+            banner = banner
+                .children(frost::piece(frost::Fill::Solid(rgba(0x00000066)), 1.))
+                .children(gloom(frost::Toward::Right, 0x0c0c_0e9e, 0x0c0c_0e0a, 0.8))
+                .children(gloom(frost::Toward::Up, 0x0c0c_0e73, 0x0c0c_0e00, 0.6))
+                // `brightness(0.6)`.
+                .child(div().absolute().size_full().bg(rgba(0x00000066)))
+                // Darker where the words are, so they read on any picture.
+                .child(div().absolute().size_full().bg(linear_gradient(
+                    90.,
+                    linear_color_stop(rgba(0x0c0c0e9e), 0.),
+                    linear_color_stop(rgba(0x0c0c0e0a), 0.8),
+                )))
+                .child(div().absolute().size_full().bg(linear_gradient(
+                    0.,
+                    linear_color_stop(rgba(0x0c0c0e73), 0.),
+                    linear_color_stop(rgba(0x0c0c0e00), 0.6),
+                )));
         }
-        let gloom = |toward, from: u32, to: u32, end| {
-            frost::piece(
-                frost::Fill::Gradient {
-                    toward,
-                    from: rgba(from),
-                    to: rgba(to),
-                    start: 0.,
-                    end,
-                },
-                1.,
-            )
-        };
-        banner = banner
-            .children(frost::piece(frost::Fill::Solid(rgba(0x00000066)), 1.))
-            .children(gloom(frost::Toward::Right, 0x0c0c_0e9e, 0x0c0c_0e0a, 0.8))
-            .children(gloom(frost::Toward::Up, 0x0c0c_0e73, 0x0c0c_0e00, 0.6))
-            // `brightness(0.6)`.
-            .child(div().absolute().size_full().bg(rgba(0x00000066)))
-            // Darker where the words are, so they read on any picture.
-            .child(div().absolute().size_full().bg(linear_gradient(
-                90.,
-                linear_color_stop(rgba(0x0c0c0e9e), 0.),
-                linear_color_stop(rgba(0x0c0c0e0a), 0.8),
-            )))
-            .child(div().absolute().size_full().bg(linear_gradient(
-                0.,
-                linear_color_stop(rgba(0x0c0c0e73), 0.),
-                linear_color_stop(rgba(0x0c0c0e00), 0.6),
-            )));
 
         // An artist's portrait stands clear at the right, its left edge
         // melting into the blur of itself (`melted`), and fades as the strip
@@ -212,7 +278,7 @@ impl Banner {
         if let Some((portrait, at)) = &self.portrait {
             let (shown, going) = came(*at, 300.);
             animating |= going;
-            let opacity = fade(1. - p * 1.25) * shown;
+            let opacity = (1. - p * 1.25).max(0.) * shown;
             if opacity > 0. {
                 banner = banner.child(
                     div()
@@ -235,304 +301,121 @@ impl Banner {
             }
         }
 
-        // An album's cover hangs out of the banner: this is the part of it
-        // in the banner, which fades as the banner becomes its strip.
-        let words_right = match &self.hung {
-            Some(hung) if hung.hidden => hung.x - 32.,
-            Some(hung) => {
-                let shown = fade(1. - (p - 0.72) * 3.6);
-                let mut cover = div()
-                    .absolute()
-                    .left(px(hung.x))
-                    .top(px(30.))
-                    .size(px(hung.side))
-                    .rounded(px(12.))
-                    .opacity(shown)
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(hung.ground.0, 0.),
-                        linear_color_stop(hung.ground.1, 1.),
-                    ))
-                    .shadow(cover_shadow())
-                    .children(frost::piece(frost::ground(hung.ground), shown));
-                for (image, opacity) in &hung.images {
-                    cover = cover.children(frost::piece(
-                        frost::Fill::Picture(Arc::clone(image)),
-                        shown * opacity,
-                    ));
-                    cover = cover.child(
-                        img(Arc::clone(image))
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size(px(hung.side))
-                            .rounded(px(12.))
-                            .object_fit(ObjectFit::Cover)
-                            .opacity(*opacity),
-                    );
-                }
-                banner = banner.child(cover);
-                hung.x - 32.
-            }
-            None => width - right,
-        };
-
-        let up = Rc::clone(&actions.up);
-        // Only what is shown takes a click: the large words until the
-        // strip shows more than they do, then the strip.
-        let up_button = |id: &'static str, live: bool| {
-            let up = Rc::clone(&up);
-            div()
-                .id(id)
-                .h(px(23.))
-                .pl(px(3.))
-                .pr(px(9.))
-                .rounded(px(7.))
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .text_size(px(12.5))
-                .font_weight(FontWeight(600.))
-                .text_color(dim)
-                .hover(|style| style.bg(fill).text_color(ink))
-                .child(icon("back", 14., dim))
-                .child(self.up_label.clone())
-                .when(live, |button| {
-                    button
-                        .keyboard_button(self.up_label.clone(), theme::focus_ring())
-                        .active(theme::pressed)
-                        .on_click(cx.listener(move |view, _, _, cx| up(view, cx)))
-                })
-        };
-        let play = Rc::clone(&actions.play);
-        let pill =
-            |label: &'static str, primary: bool, compact: bool, id: &'static str, live: bool| {
-                let play = Rc::clone(&play);
-                let mut pill = div()
-                    .id(id)
-                    .debug_selector(move || id.into())
-                    .h(px(if compact { 30. } else { 36. }))
-                    .px(px(if compact { 14. } else { 18. }))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(if compact { 13. } else { 14. }))
-                    .font_weight(FontWeight(600.));
-                pill = if primary {
-                    pill.bg(ink)
-                        .text_color(dark)
-                        .child(icon("play", 12., dark))
-                        .child(label)
-                } else {
-                    pill.bg(fill).text_color(ink).child(label)
-                };
-                if !self.playable {
-                    pill.role(A11yRole::Button)
-                        .aria_label(label)
-                        .opacity(theme::DISABLED)
-                } else if live {
-                    // The pills sit on the banner's own picture, so they
-                    // lighten as a solid control does rather than take a fill.
-                    pill.keyboard_button(label, theme::focus_ring())
-                        .hover(theme::hovered_solid)
-                        .active(theme::pressed)
-                        .on_click(cx.listener(move |view, _, _, cx| play(view, !primary, cx)))
-                } else {
-                    pill
-                }
-            };
-
-        // The large banner heading and its line height.
-        let long = self.title.chars().count() > 22;
-        let (size, line) = if long { (40., 42.) } else { (50., 52.) };
-        // Room for the heading: maximum width less 28 points of padding on
-        // each side so descenders and shadows stay uncut. Beside a hung
-        // cover that takes the full text column (ending 32 points short of
-        // the cover); otherwise 62% of it.
-        let title_room = if self.hung.is_some() {
-            words_right - gutter
+        // Only the artist portrait fades away to make more room for text.
+        let full = width - right;
+        let column = if self.expects_portrait {
+            full.min(width - portrait_wide(width) - 16.)
         } else {
-            (words_right - gutter) * 0.62 - 56.
+            full
         };
-        let heading = tracked(
-            self.title.clone(),
-            size,
-            line,
-            FontWeight::BOLD,
-            ink,
-            -0.034,
-        );
-        // Too long, it is cut short as WebKit's ellipsis cuts it: at the
-        // last letter that still leaves room for "…", the letters tracked
-        // as the whole name is.
-        let heading = if heading.width(window) <= title_room {
-            heading
-        } else {
-            let set = |text: String| tracked(text, size, line, FontWeight::BOLD, ink, -0.034);
-            let ends: Vec<usize> = self
-                .title
-                .char_indices()
-                .map(|(at, _)| at)
-                .skip(1)
-                .collect();
-            let fit = ends.partition_point(|&end| {
-                set(format!("{}…", self.title[..end].trim_end())).width(window) <= title_room
-            });
-            let kept = fit
-                .checked_sub(1)
-                .and_then(|at| ends.get(at))
-                .copied()
-                .unwrap_or(0);
-            set(format!("{}…", self.title[..kept].trim_end()))
-        };
-        let title = div()
-            .absolute()
-            .left(px(gutter))
-            .top(px(if long { 50. } else { 45. }))
-            .w(px(title_room))
-            .child(heading);
-        let sentence_color = if self.faint {
-            rgba(0xffffffa3)
-        } else {
-            rgba(0xffffffdb)
-        };
-        let mut sentence = div()
-            .min_w_0()
-            .truncate()
-            .text_size(px(15.5))
-            .line_height(gpui::relative(1.35))
-            .text_color(sentence_color);
-        // What the sentence turns on, a month or a count, is set apart.
-        let text: String = self
-            .sentence
-            .iter()
-            .map(|phrase| phrase.text.as_str())
-            .collect();
-        let mut highlights = Vec::new();
-        let mut at = 0;
-        for phrase in &self.sentence {
-            let end = at + phrase.text.len();
-            if phrase.strong {
-                highlights.push((
-                    at..end,
-                    gpui::HighlightStyle {
-                        color: Some(ink.into()),
-                        font_weight: Some(FontWeight(500.)),
-                        ..Default::default()
-                    },
-                ));
-            }
-            at = end;
-        }
-        sentence = sentence.child(gpui::StyledText::new(text).with_highlights(highlights));
-        let big = div()
-            .absolute()
-            .size_full()
-            .opacity(big_shown)
-            .child(
-                div()
-                    .absolute()
-                    .left(px(gutter - 5.))
-                    .top(px(16.))
-                    .child(up_button("banner-up", !small)),
-            )
-            .child(title)
-            .child(
+        let words_right = column + (full - column) * ((p - 0.8) / 0.2).max(0.);
+        if !self.artist {
+            banner = banner.child(
                 div()
                     .absolute()
                     .left(px(gutter))
-                    .top(px(105.))
-                    .text_size(px(14.))
-                    .text_color(dim)
-                    .font_features(crate::bar::tabular())
-                    .child(self.facts.clone()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(gutter + 12.))
-                    .top(px(147.))
-                    .w(px(words_right - gutter - 12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(22.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .gap(px(8.))
-                            .child(pill("Play", true, false, "banner-play", !small))
-                            .child(pill("Shuffle", false, false, "banner-shuffle", !small))
-                            .child(
-                                div()
-                                    .size(px(36.))
-                                    .rounded_full()
-                                    .bg(fill)
-                                    .opacity(theme::DISABLED)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon("dots", 14., ink)),
-                            ),
-                    )
-                    .child(sentence),
+                    .bottom_0()
+                    .w(px(full - gutter))
+                    .h(px(1.))
+                    .bg(rgba(0xffffff1f)),
             );
+        }
 
-        // The strip that is left: the way back, the face, the name and Play.
-        let face = div()
-            .size(px(28.))
-            .flex_none()
-            .overflow_hidden()
-            .when(self.round, |face| face.rounded_full())
-            .when(!self.round, |face| face.rounded(px(5.)))
-            .bg(fill)
-            .children(self.face.clone().map(|face| {
-                img(face)
-                    .size(px(28.))
-                    .object_fit(ObjectFit::Cover)
-                    .when(self.round, |face| face.rounded_full())
-                    .when(!self.round, |face| face.rounded(px(5.)))
-            }));
-        let strip = div()
+        let left = gutter + layout.indent;
+        let room = (words_right - left).max(0.);
+        let up = Rc::clone(&actions.up);
+        let credit = fit(&self.up_label, room - 28., window, |name| {
+            tracked(name, 16., layout.up_height, FontWeight(600.), ink, 0.).toward(
+                13.,
+                0.,
+                layout.progress,
+            )
+        });
+        let up_button = div()
+            .id("banner-up")
+            .debug_selector(|| "banner-up".into())
             .absolute()
-            .left(px(gutter))
-            .top(px(SLIDE))
-            .w(px(width - gutter - right))
-            .h(px(STRIP))
+            .left(px(left - if self.artist { 5. } else { 3. }))
+            .top(px(offset + layout.up))
+            .h(px(layout.up_height))
+            .px(px(3.))
+            .rounded(px(5.))
             .flex()
             .items_center()
-            .gap(px(10.))
-            .opacity(strip_shown)
-            .child(
-                div()
-                    .ml(px(-5.))
-                    .mr(px(6.))
-                    .child(up_button("strip-up", small)),
-            )
-            .child(face)
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight(650.))
-                    .text_color(ink)
-                    .child(self.title.clone()),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .ml(px(2.))
-                    .child(pill("Play", true, true, "strip-play", small)),
-            )
-            .child(
-                div()
-                    .ml(px(2.))
-                    .child(pill("Shuffle", false, true, "strip-shuffle", small)),
-            );
+            .gap(px(2.))
+            .hover(|style| style.bg(fill))
+            .when(self.artist, |link| link.child(icon("back", 14., dim)))
+            .keyboard_button(self.up_label, ink)
+            .child(credit)
+            .active(theme::pressed)
+            .on_click(cx.listener(move |view, _, _, cx| up(view, cx)));
+        let title = div()
+            .debug_selector(|| "banner-title".into())
+            .absolute()
+            .left(px(left))
+            .top(px(offset + layout.title))
+            .w(px(room))
+            .h(px(layout.line))
+            .child(layout.heading(self.title, column - gutter, room, ink, window));
 
-        (banner.child(big).child(strip).into_any_element(), animating)
+        let button = |label: &'static str, name: &'static str, role, shuffle| {
+            let play = Rc::clone(&actions.play);
+            Button::new(format!("banner-{name}"), label, role)
+                .icon(name)
+                .disabled(!self.playable)
+                .on_click(cx.listener(move |view, _, _, cx| play(view, shuffle, cx)))
+        };
+        let mut controls = div()
+            .absolute()
+            .left(px(gutter))
+            .top(px(offset + layout.buttons))
+            .w(px(words_right - gutter))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            // Keep the rest of the row in its original position as Play closes.
+            .child(div().flex().flex_none().w(px(94.)).child(
+                button("Play", "play", Role::MediaPrimary, false).collapse(layout.collapse),
+            ));
+        banner = banner.child(up_button).child(title);
+
+        if layout.detail > 0. {
+            let mut rest = div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(24.))
+                .opacity(layout.detail)
+                .child(button("Shuffle", "shuffle", Role::MediaSecondary, true));
+            let facts = div()
+                .debug_selector(|| "banner-facts".into())
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.))
+                .line_height(px(17.))
+                .text_color(dim)
+                .font_features(crate::bar::tabular())
+                .child(self.facts);
+            if words_right - gutter < 540. {
+                // In a narrow column, the counts have a line of their own.
+                let shown = (1. - layout.progress / 0.18).max(0.);
+                if shown > 0. {
+                    banner = banner.child(
+                        facts
+                            .absolute()
+                            .left(px(gutter))
+                            .top(px(offset + layout.title + layout.line + 3.))
+                            .w(px(words_right - gutter))
+                            .opacity(shown),
+                    );
+                }
+            } else {
+                rest = rest.child(facts);
+            }
+            controls = controls.child(rest);
+        }
+        (banner.child(controls).into_any_element(), animating)
     }
 }
 
@@ -615,25 +498,24 @@ mod tests {
     use super::*;
 
     /// A banner alone, scrolled `top` points, and what its pills played.
+    #[derive(Default)]
     struct Scrolled {
         top: f32,
         played: Vec<bool>,
+        disabled: bool,
     }
 
     impl gpui::Render for Scrolled {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let banner = Banner {
                 title: "Invented Album".into(),
-                facts: String::new(),
+                facts: "31 albums and 9 other records · 413 songs".into(),
                 up_label: "Invented Artist".into(),
-                sentence: Vec::new(),
-                faint: false,
-                playable: true,
-                round: false,
+                playable: !self.disabled,
+                artist: true,
                 backdrop: None,
                 color: None,
-                face: None,
-                hung: None,
+                expects_portrait: true,
                 portrait: None,
                 picture: (1., 1.),
             };
@@ -649,34 +531,179 @@ mod tests {
         }
     }
 
+    #[test]
+    fn controls_clear_the_heading_throughout_the_scroll() {
+        for reduced in [false, true] {
+            for tick in 0..=648 {
+                let progress = tick as f32 / 648.;
+                let layout = Layout::at(progress, reduced);
+                assert!(layout.buttons + 36. <= HEIGHT - progress * SLIDE);
+                assert!(layout.up + layout.up_height <= layout.title);
+                let bottom = layout.title + layout.line;
+                if layout.progress < 0.18 {
+                    assert!(bottom + 3. + 17. <= layout.buttons);
+                }
+                if reduced {
+                    assert!(matches!(layout.detail, 0. | 1.));
+                }
+                assert!((0.0..=48.0).contains(&layout.indent));
+                if layout.buttons < bottom {
+                    assert_eq!(layout.collapse, 1.);
+                    assert!(layout.indent >= 45.);
+                }
+            }
+        }
+    }
+
     #[gpui::test]
     fn mid_collapse_clicks_reach_only_the_pills_shown(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| Scrolled {
-            top: 0.,
-            played: Vec::new(),
-        });
-        // From where the strip first shows (about 73 points) to where it is
-        // nearly whole, a click plays from whichever Play shows more.
-        for top in (72..=140).step_by(4).map(|top| top as f32) {
+        let (view, cx) = cx.add_window_view(|_, _| Scrolled::default());
+        for top in (0..=162).step_by(3).chain([350, 128, 54, 0]) {
+            view.update(cx, |view, cx| {
+                view.top = top as f32;
+                cx.notify();
+            });
+            assert!(cx.refresh().is_ok());
+            for (id, shuffle) in [("banner-play", false), ("banner-shuffle", true)] {
+                if id == "banner-shuffle" && top as f32 >= SLIDE * 0.33 {
+                    assert!(cx.debug_bounds(id).is_none());
+                    continue;
+                }
+                let at = cx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| unreachable!("{id} missing at {top}"));
+                assert!(at.top() >= px(0.) && at.bottom() <= px(HEIGHT - (top as f32).min(SLIDE)));
+                view.update(cx, |view, _| view.played.clear());
+                cx.simulate_click(at.center(), gpui::Modifiers::none());
+                assert_eq!(
+                    view.read_with(cx, |v, _| v.played.clone()),
+                    [shuffle],
+                    "{id} at {top}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn narrow_artist_facts_fit_above_the_actions(cx: &mut gpui::TestAppContext) {
+        use gpui::VisualContext as _;
+        let (_, cx) = cx.add_window_view(|_, _| Scrolled::default());
+        cx.simulate_window_resize(cx.window_handle(), gpui::size(px(860.), px(560.)));
+        assert!(cx.refresh().is_ok());
+        let mut bounds = |id| {
+            cx.debug_bounds(id)
+                .unwrap_or_else(|| unreachable!("{id} missing"))
+        };
+        let facts = bounds("banner-facts");
+        assert_eq!(facts.size.width, px(460.));
+        assert!(facts.bottom() <= bounds("banner-play").top());
+    }
+
+    #[gpui::test]
+    fn facts_stay_beside_shuffle_as_the_window_widens(cx: &mut gpui::TestAppContext) {
+        use gpui::VisualContext as _;
+        let (view, cx) = cx.add_window_view(|_, _| Scrolled::default());
+        let mut start = None;
+        for width in [1160., 2000., 3400.] {
+            cx.simulate_window_resize(cx.window_handle(), gpui::size(px(width), px(700.)));
+            for top in [0., 24., 40.] {
+                view.update(cx, |view, cx| {
+                    view.top = top;
+                    cx.notify();
+                });
+                assert!(cx.refresh().is_ok());
+                let shuffle = cx
+                    .debug_bounds("banner-shuffle")
+                    .unwrap_or_else(|| unreachable!("Shuffle is visible"));
+                let facts = cx
+                    .debug_bounds("banner-facts")
+                    .unwrap_or_else(|| unreachable!("facts are visible"));
+                assert_eq!(facts.left() - shuffle.right(), px(24.));
+                assert_eq!(facts.left(), *start.get_or_insert(facts.left()));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn title_uses_the_portrait_column_as_it_clears(cx: &mut gpui::TestAppContext) {
+        use gpui::VisualContext as _;
+        let (view, cx) = cx.add_window_view(|_, _| Scrolled::default());
+        cx.simulate_window_resize(cx.window_handle(), gpui::size(px(900.), px(590.)));
+        let mut edge = |top: f32| {
             view.update(cx, |view, cx| {
                 view.top = top;
                 cx.notify();
             });
-            cx.run_until_parked();
-            let (big, strip) = fades(top / SLIDE);
-            for (pill, shown) in [("banner-play", big >= strip), ("strip-play", strip > big)] {
-                let at = cx.debug_bounds(pill);
-                assert!(at.is_some(), "{pill} was not drawn at {top}");
-                let at = at.unwrap_or_default();
-                view.update(cx, |view, _| view.played.clear());
-                cx.simulate_click(at.center(), gpui::Modifiers::none());
-                let played = view.read_with(cx, |view, _| view.played.clone());
-                let expected = if shown { vec![false] } else { Vec::new() };
-                assert_eq!(
-                    played, expected,
-                    "{pill} at {top} (big {big}, strip {strip})"
+            assert!(cx.refresh().is_ok());
+            cx.debug_bounds("banner-title")
+                .unwrap_or_else(|| unreachable!("title missing at {top}"))
+                .right()
+        };
+        assert_eq!(edge(125.), px(524.));
+        let partial = edge(156.);
+        assert!(partial > px(524.) && partial < px(860.));
+        assert_eq!(edge(SLIDE), px(860.));
+        assert_eq!(edge(156.), partial);
+    }
+
+    #[gpui::test]
+    fn play_keeps_focus_through_collapse(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Scrolled::default());
+        assert!(cx.refresh().is_ok());
+        let play = cx.update(|window, cx| {
+            window.focus_next(cx); // Up
+            window.focus_next(cx); // Play
+            window
+                .focused(cx)
+                .unwrap_or_else(|| unreachable!("Play has focus"))
+        });
+        for top in [80., SLIDE, 24., 0.] {
+            view.update(cx, |view, cx| {
+                view.top = top;
+                cx.notify();
+            });
+            assert!(cx.refresh().is_ok());
+            cx.update(|window, cx| {
+                assert!(play.is_focused(window));
+                let keystroke =
+                    gpui::Keystroke::parse("enter").unwrap_or_else(|e| unreachable!("{e}"));
+                window.dispatch_keystroke(keystroke.clone(), cx);
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                    cx,
                 );
+            });
+            assert_eq!(
+                view.update(cx, |view, _| std::mem::take(&mut view.played)),
+                [false]
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn unavailable_music_disables_both_actions(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Scrolled {
+            disabled: true,
+            ..Default::default()
+        });
+        for top in [0., 84., SLIDE] {
+            view.update(cx, |view, cx| {
+                view.top = top;
+                cx.notify();
+            });
+            assert!(cx.refresh().is_ok());
+            for id in ["banner-play", "banner-shuffle"] {
+                if id == "banner-shuffle" && top >= SLIDE * 0.33 {
+                    assert!(cx.debug_bounds(id).is_none());
+                    continue;
+                }
+                let at = cx
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| unreachable!("{id} missing at {top}"))
+                    .center();
+                cx.simulate_click(at, gpui::Modifiers::none());
             }
+            assert!(view.read_with(cx, |v, _| v.played.is_empty()));
         }
     }
 

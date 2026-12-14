@@ -51,7 +51,7 @@ use crate::words::artist::{
     CARD, FIRST_CARD, HISTORY_ACROSS, HISTORY_GAP, SHELF_GAP, artist_facts, has_history,
     history_beside, history_column, song_columns,
 };
-use crate::words::{pictured, plural, said};
+use crate::words::{pictured, plural};
 
 /// The page's measure: it centres once the window is wider than this.
 const MEASURE: f32 = 2000.;
@@ -172,7 +172,6 @@ struct Read {
 /// with it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Unread {
-    face: bool,
     portrait: bool,
     /// The banner's blur and the wash's, read together.
     blurs: bool,
@@ -181,7 +180,6 @@ struct Unread {
 /// One of the page's pictures, as `Unread` keeps them.
 #[derive(Debug, Clone, Copy)]
 enum Picture {
-    Face,
     Portrait,
     Blurs,
 }
@@ -189,7 +187,6 @@ enum Picture {
 impl Unread {
     fn of(&mut self, picture: Picture) -> &mut bool {
         match picture {
-            Picture::Face => &mut self.face,
             Picture::Portrait => &mut self.portrait,
             Picture::Blurs => &mut self.blurs,
         }
@@ -226,7 +223,6 @@ pub(crate) struct Artist {
     whole_wanted: bool,
     reading: Option<Task<()>>,
     problem: Option<Problem>,
-    face: Option<Arc<RenderImage>>,
     /// Their portrait as it came, at its own shape.
     portrait: Option<Arc<image::RgbaImage>>,
     /// The portrait made for the banner's box (`banner::melted`): the box's
@@ -248,12 +244,10 @@ pub(crate) struct Artist {
     /// their portrait: a portrait added or taken away can keep the picture's
     /// ID, when it is the same as a cover's.
     pictured_for: Option<(Option<Id>, bool)>,
-    /// The display's scale they were read for: on another display the face
-    /// and the portrait are read again, sharp there.
+    /// The scale at which the portrait was requested.
     pictured_scale: f32,
-    /// The last read of the face, the portrait and the blurs asked for: an earlier
+    /// The last read of the portrait and the blurs asked for: an earlier
     /// one coming late, for another display or picture, is let go.
-    face_read: u64,
     portrait_read: u64,
     blur_read: u64,
     /// The pictures that failed this time, and those to ask for again at
@@ -263,10 +257,9 @@ pub(crate) struct Artist {
     /// Counts the sessions begun and the hub's returns: a read begun before
     /// the last that fails after it is asked for again.
     returns: u64,
-    /// Whether the face and the blurs shown are another picture's, or
+    /// Whether the blurs shown are another picture's, or
     /// none: then one that cannot be read gives soft colour in its place,
     /// and otherwise what is shown stays.
-    stale_face: bool,
     stale_blurs: bool,
     /// How many reads of pictures are under way, for tests to wait on.
     #[cfg(test)]
@@ -362,7 +355,7 @@ impl Artist {
             menued: None,
             page: None,
             shelves: Vec::new(),
-            tracks: cx.new(|cx| Tracks::new(player, false, cx)),
+            tracks: cx.new(|cx| Tracks::new(player, cx)),
             history: None,
             covers: crate::covers::ImageCache::by_bytes(MAX_COVER_BYTES, 1),
             fetches: crate::covers::FetchBag::default(),
@@ -374,7 +367,6 @@ impl Artist {
             whole_wanted: false,
             reading: None,
             problem: None,
-            face: None,
             portrait: None,
             melted: None,
             melting: false,
@@ -385,13 +377,11 @@ impl Artist {
             banner_blur: None,
             pictured_for: None,
             pictured_scale: 0.,
-            face_read: 0,
             portrait_read: 0,
             blur_read: 0,
             unread: Unread::default(),
             read_unread: Unread::default(),
             returns: 0,
-            stale_face: true,
             stale_blurs: true,
             #[cfg(test)]
             pictures_in_flight: 0,
@@ -418,7 +408,6 @@ impl Artist {
         };
         let mut released = false;
         let images = [
-            self.face.take(),
             self.melted.take().map(|(_, image, _)| image),
             self.blur.take().map(|(image, _)| image),
             self.banner_blur.take().map(|(image, _)| image),
@@ -449,7 +438,6 @@ impl Artist {
         self.melting = false;
         self.pictured_for = None;
         self.pictured_scale = 0.;
-        self.stale_face = true;
         self.stale_blurs = true;
         self.picture_failed = false;
     }
@@ -463,7 +451,6 @@ impl Artist {
             self.covers.cancel();
             self.melting = false;
             let cancelled = std::mem::take(&mut self.in_flight_pictures);
-            self.read_unread.face |= cancelled.face;
             self.read_unread.portrait |= cancelled.portrait;
             self.read_unread.blurs |= cancelled.blurs;
         }
@@ -620,40 +607,6 @@ impl Artist {
         image
     }
 
-    fn fetch(
-        &mut self,
-        art: Id,
-        px: u32,
-        cx: &mut Context<Self>,
-        took: impl FnOnce(&mut Self, Option<Result<Arc<RenderImage>, NoArt>>, &mut Context<Self>)
-        + 'static,
-    ) {
-        let generation = self.fetch_gen;
-        let http = Arc::clone(&self.net.art);
-        let sizes = self.net.image_sizes.clone();
-        let read = self
-            .net
-            .rt()
-            .spawn(async move { crate::covers::fetch_square(&http, &sizes, art, px).await });
-        self.fetches.push(read.abort_handle());
-        cx.spawn(async move |this, cx| {
-            let image = read.await.ok();
-            this.update(cx, |page, cx| {
-                let result = if page.fetch_gen == generation {
-                    image.map(|res| res.map(|(image, _, _)| Arc::new(image)))
-                } else {
-                    None
-                };
-                took(page, result, cx);
-                if page.fetch_gen == generation {
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     /// Makes the portrait for its box, `size` device pixels, off the UI
     /// thread, one at a time. One made for a size the box no longer has, or
     /// from a portrait since replaced, is let go and the next is made for the
@@ -724,8 +677,8 @@ impl Artist {
         }
     }
 
-    /// Their picture: the face for the strip, the portrait, and the blurs
-    /// for the banner and the wash; with no picture, soft colour from their name.
+    /// The portrait and the blurs for the banner and wash. Without a
+    /// picture, the colours come from the artist name.
     fn pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(artist) = &self.page else { return };
         let (art, wants_portrait) = (artist.artist.image_id, artist.artist.portrait);
@@ -734,14 +687,11 @@ impl Artist {
             // On another display, read sharp there first, so that what is
             // asked for again below is asked for at its scale, and once.
             let sharpened = self.pictured_scale != scale;
-            let portrait_read = sharpened && self.sharpen(art.map(Into::into), scale, window, cx);
+            let portrait_read = sharpened && self.sharpen(art.map(Into::into), scale, cx);
             // Those that failed this time, and only those, are asked for
             // again, once.
             let again = std::mem::take(&mut self.read_unread);
             if let Some(art) = art {
-                if again.face && !sharpened {
-                    self.read_face(art.into(), scale, cx);
-                }
                 if again.portrait && !portrait_read {
                     self.read_portrait(art.into(), scale, cx);
                 }
@@ -756,17 +706,15 @@ impl Artist {
         self.unread = Unread::default();
         self.read_unread = Unread::default();
         self.in_flight_pictures = Unread::default();
-        self.stale_face = true;
         self.stale_blurs = true;
         // A portrait of another picture, or of none, is not kept meanwhile.
         self.forget_portrait(Some(window), cx);
         self.picture_failed = false;
         let Some(art) = art else {
             self.blur_read += 1;
-            self.soft_pictures(blur_radii(window), Some(window), cx);
+            self.soft_blurs(blur_radii(window), Some(window), cx);
             return;
         };
-        self.read_face(art.into(), scale, cx);
         self.read_portrait(art.into(), scale, cx);
         self.read_blurs(art.into(), window, cx);
     }
@@ -846,88 +794,17 @@ impl Artist {
         .detach();
     }
 
-    /// Moved to a display of another scale: the face read again for it, and
-    /// the portrait when the server has it larger. Each shown is kept until
-    /// its sharper one comes; the blurs do not depend on the scale. Returns
-    /// whether the portrait was asked for.
-    fn sharpen(
-        &mut self,
-        art: Option<Id>,
-        scale: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    /// Fetch a sharper portrait only when the scale needs a different image bucket.
+    fn sharpen(&mut self, art: Option<Id>, scale: f32, cx: &mut Context<Self>) -> bool {
         let before = self.pictured_scale;
         self.pictured_scale = scale;
-        // A soft face, as with no picture or one that cannot be read, is
-        // made again for it; a picture's is read again, and replaces it.
-        if self.face.as_ref().is_some_and(theme::soft_holds) {
-            self.soft_face(Some(window), cx);
-        }
         let Some(art) = art else { return false };
-        self.read_face(art, scale, cx);
         let portrait_px = |scale: f32| self.net.bucket((2. * 380. * scale).ceil() as u32);
         let sharper = !self.picture_failed && portrait_px(before) != portrait_px(scale);
         if sharper {
             self.read_portrait(art, scale, cx);
         }
         sharper
-    }
-
-    /// The face that stands in for a picture: soft colour from their name.
-    /// A read of a face still to come is let go.
-    fn soft_face(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        self.face_read += 1;
-        self.stale_face = false;
-        let face = theme::soft_cached(&self.name, (28. * self.pictured_scale).ceil() as u32);
-        if let Some(old) = self.face.replace(face) {
-            crate::covers::drop_unshared(old, window, cx);
-        }
-    }
-
-    /// The face for the strip, read for the display's `scale`. Where another
-    /// picture's face is shown, or none, one that cannot be read gives soft
-    /// colour from their name; otherwise what is shown stays.
-    fn read_face(&mut self, art: Id, scale: f32, cx: &mut Context<Self>) {
-        self.face_read += 1;
-        let read = self.face_read;
-        let since = self.returns;
-        self.in_flight_pictures.face = true;
-        #[cfg(test)]
-        {
-            self.pictures_in_flight += 1;
-        }
-        self.fetch(
-            art,
-            (28. * scale).ceil() as u32,
-            cx,
-            move |page, image, cx| {
-                #[cfg(test)]
-                {
-                    page.pictures_in_flight -= 1;
-                }
-                let Some(image) = image else {
-                    return;
-                };
-                // Asked for before the last: for a display the window has
-                // left since, or another picture.
-                if page.face_read != read {
-                    return;
-                }
-                page.in_flight_pictures.face = false;
-                page.came_back(Picture::Face, matches!(image, Err(NoArt::Failed)), since);
-                let Ok(image) = image else {
-                    if page.stale_face {
-                        page.soft_face(None, cx);
-                    }
-                    return;
-                };
-                page.stale_face = false;
-                if let Some(old) = page.face.replace(image) {
-                    crate::covers::drop_unshared(old, None, cx);
-                }
-            },
-        );
     }
 
     /// Their portrait, read for the display's `scale`. Read again sharper for
@@ -1005,20 +882,6 @@ impl Artist {
             .ok();
         })
         .detach();
-    }
-
-    /// With no picture, soft colour from their name: the face, and the
-    /// blurs for the banner and the wash.
-    /// While the window draws, it is handed `window`, to let go of the face
-    /// and the blurs this replaces.
-    fn soft_pictures(
-        &mut self,
-        radii: (usize, usize),
-        mut window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        self.soft_blurs(radii, window.as_deref_mut(), cx);
-        self.soft_face(window, cx);
     }
 
     /// Soft colour from their name for the banner's blur and the wash's.
@@ -1334,7 +1197,7 @@ impl Artist {
         let title = format!("You and {}", self.name);
         let color = self.page.as_ref().and_then(|page| page.dominant_color);
         let picture = pictured(Some(history)).map(|(history, span)| {
-            record::years(title.clone(), &history.years, span, color, window)
+            record::years(title.clone(), &history.years, span, color, 132., window)
         });
         let records =
             (!history.records.is_empty()).then(|| self.played(&history.records, window, cx));
@@ -1636,19 +1499,15 @@ impl Render for Artist {
                 .collect();
             artist_facts(&counts, artist.artist.track_count)
         });
-        let (sentence, faint) = said(history.as_ref());
         let banner = Banner {
             title: self.name.clone(),
             facts,
             up_label: "Artists".into(),
-            sentence,
-            faint,
             playable: artist.is_some_and(|artist| artist.artist.track_count > 0),
-            round: true,
             backdrop: self.banner_blur.clone(),
             color: theme::deep(artist.and_then(|artist| artist.dominant_color)),
-            face: self.face.clone(),
-            hung: None,
+            artist: true,
+            expects_portrait: self.expects_portrait(),
             portrait: self
                 .melted
                 .as_ref()
@@ -1674,7 +1533,7 @@ impl Render for Artist {
             self.scroll.clone(),
             width,
             theme::scrollbar(),
-            page_content,
+            ritornel_ui::tab_group(1, page_content),
         )
         .wheel_reader(crate::elastic::wheel)
         .aria_label("Artist")
@@ -1711,8 +1570,7 @@ mod tests {
     const PICTURE: Id = Id::from_bytes([2; 16]);
     /// A picture the pictures' server has none of.
     const NONE: Id = Id::from_bytes([3; 16]);
-    /// The sizes the pictures' server makes: the face is read at the
-    /// smallest, the portrait at the largest, and the blurs at theirs.
+    /// Portraits and blurs use separate buckets. No thumbnail is needed.
     const SIZES: [u32; 3] = [64, crate::blur::SIDE, 1024];
     const FACE: u32 = 64;
     const PORTRAIT: u32 = 1024;
@@ -1963,52 +1821,35 @@ mod tests {
         cx.update(|window, _| window.refresh());
     }
 
-    /// Whether the page shows their face as read, not soft colour.
-    fn face_read(page: &Artist) -> bool {
-        page.face
-            .as_ref()
-            .is_some_and(|face| !theme::soft_holds(face))
-    }
-
-    fn unread(face: bool, portrait: bool, blurs: bool) -> Unread {
-        Unread {
-            face,
-            portrait,
-            blurs,
-        }
-    }
-
     #[gpui::test]
     fn pictures_that_failed_while_the_hub_was_away_are_read_again_once(
         cx: &mut gpui::TestAppContext,
     ) {
         let (pictures, address) = Pictures::start();
-        // The hub is away: the portrait and the blurs fail, the face is read.
-        pictures.fail(&[PORTRAIT, BLURS]);
+        // Only the portrait fails. The blur must not be read again.
+        pictures.fail(&[PORTRAIT]);
         let (page, link, cx) = open(session(PICTURE, false, address), cx);
-        until(&page, cx, "asked for its pictures", |_| pictures.all() == 3);
+        until(&page, cx, "asked for its pictures", |_| pictures.all() == 2);
         settle(&page, &pictures, cx);
         assert_eq!(
             page.read_with(cx, |page, _| page.unread),
-            unread(false, true, true)
+            Unread {
+                portrait: true,
+                blurs: false
+            }
         );
         wait_a_minute(&page, &pictures, cx);
-        assert_eq!(pictures.all(), 3);
+        assert_eq!(pictures.all(), 2);
 
-        // Back: the two that failed are asked for again, once; the face,
-        // which was read, is not, and stays.
+        // On return, retry just the failed portrait.
         pictures.fail(&[]);
         say(&link, session(PICTURE, true, address), cx);
         wait_a_minute(&page, &pictures, cx);
-        assert_eq!(pictures.asked(PICTURE, FACE), 1);
+        assert_eq!(pictures.asked(PICTURE, FACE), 0);
         assert_eq!(pictures.asked(PICTURE, PORTRAIT), 2);
-        assert_eq!(pictures.asked(PICTURE, BLURS), 2);
+        assert_eq!(pictures.asked(PICTURE, BLURS), 1);
         let (shown, failed, left) = page.read_with(cx, |page, _| {
-            (
-                face_read(page) && page.portrait.is_some(),
-                page.picture_failed,
-                page.unread,
-            )
+            (page.portrait.is_some(), page.picture_failed, page.unread)
         });
         assert!(shown && !failed);
         assert_eq!(left, Unread::default());
@@ -2017,29 +1858,35 @@ mod tests {
         say(&link, session(PICTURE, false, address), cx);
         say(&link, session(PICTURE, true, address), cx);
         wait_a_minute(&page, &pictures, cx);
-        assert_eq!(pictures.all(), 5);
+        assert_eq!(pictures.all(), 3);
     }
 
     #[gpui::test]
     fn a_picture_that_fails_again_is_asked_for_once_each_return(cx: &mut gpui::TestAppContext) {
         let (pictures, address) = Pictures::start();
-        pictures.fail(&[FACE, PORTRAIT, BLURS]);
+        pictures.fail(&[PORTRAIT, BLURS]);
         let (page, link, cx) = open(session(PICTURE, false, address), cx);
-        until(&page, cx, "asked for its pictures", |_| pictures.all() == 3);
+        until(&page, cx, "asked for its pictures", |_| pictures.all() == 2);
         settle(&page, &pictures, cx);
         assert_eq!(
             page.read_with(cx, |page, _| page.unread),
-            unread(true, true, true)
+            Unread {
+                portrait: true,
+                blurs: true
+            }
         );
 
         // Back, but the pictures still fail: each is asked for once, and
         // not again however long the page waits.
         say(&link, session(PICTURE, true, address), cx);
         wait_a_minute(&page, &pictures, cx);
-        assert_eq!(pictures.all(), 6);
+        assert_eq!(pictures.all(), 4);
         assert_eq!(
             page.read_with(cx, |page, _| page.unread),
-            unread(true, true, true)
+            Unread {
+                portrait: true,
+                blurs: true
+            }
         );
 
         // Away and back once more, and they are read.
@@ -2047,10 +1894,10 @@ mod tests {
         say(&link, session(PICTURE, false, address), cx);
         say(&link, session(PICTURE, true, address), cx);
         wait_a_minute(&page, &pictures, cx);
-        for size in [FACE, PORTRAIT, BLURS] {
+        for size in [PORTRAIT, BLURS] {
             assert_eq!(pictures.asked(PICTURE, size), 3);
         }
-        let shown = page.read_with(cx, |page, _| face_read(page) && page.portrait.is_some());
+        let shown = page.read_with(cx, |page, _| page.portrait.is_some());
         assert!(shown);
     }
 
@@ -2063,7 +1910,7 @@ mod tests {
         pictures.hold(&[PORTRAIT]);
         let (page, link, cx) = open(session(PICTURE, false, address), cx);
         until(&page, cx, "asked for its pictures", |page| {
-            pictures.all() == 3 && page.pictures_in_flight == 1
+            pictures.all() == 2 && page.pictures_in_flight == 1
         });
         say(&link, session(PICTURE, true, address), cx);
         cx.run_until_parked();
@@ -2074,14 +1921,14 @@ mod tests {
         });
         settle(&page, &pictures, cx);
         assert_eq!(pictures.asked(PICTURE, PORTRAIT), 2);
-        assert_eq!(pictures.all(), 4);
+        assert_eq!(pictures.all(), 3);
     }
 
     #[gpui::test]
     fn a_picture_the_server_has_none_of_is_not_asked_for_again(cx: &mut gpui::TestAppContext) {
         let (pictures, address) = Pictures::start();
         let (page, link, cx) = open(session(NONE, true, address), cx);
-        until(&page, cx, "asked for its pictures", |_| pictures.all() == 3);
+        until(&page, cx, "asked for its pictures", |_| pictures.all() == 2);
         settle(&page, &pictures, cx);
         assert_eq!(page.read_with(cx, |page, _| page.unread), Unread::default());
         for _ in 0..3 {
@@ -2089,19 +1936,19 @@ mod tests {
             say(&link, session(NONE, true, address), cx);
             wait_a_minute(&page, &pictures, cx);
         }
-        assert_eq!(pictures.all(), 3);
+        assert_eq!(pictures.all(), 2);
     }
 
     #[gpui::test]
     fn leaving_during_initial_read_resumes_pictures_on_return(cx: &mut gpui::TestAppContext) {
         let (pictures, address) = Pictures::start();
-        pictures.hold(&[FACE, PORTRAIT, BLURS]);
+        pictures.hold(&[PORTRAIT, BLURS]);
         let (page, _link, cx) = open(session(PICTURE, true, address), cx);
         until(&page, cx, "asked for its pictures", |page| {
-            pictures.all() == 3 && page.pictures_in_flight == 3
+            pictures.all() == 2 && page.pictures_in_flight == 2
         });
 
-        // Navigate away while all three header picture reads are still in flight.
+        // Navigate away while both header picture reads are still in flight.
         page.update(cx, |page, cx| page.seen(false, cx));
         until(&page, cx, "cancelled reads settled", |page| {
             page.pictures_in_flight == 0
@@ -2109,17 +1956,17 @@ mod tests {
         assert_eq!(page.read_with(cx, |page, _| page.unread), Unread::default());
         assert!(!page.read_with(cx, |page, _| page.picture_failed));
 
-        // Return to the same artist at the same scale: all three reads resume.
+        // Return to the same artist at the same scale: both reads resume.
         pictures.hold(&[]);
         page.update(cx, |page, cx| {
             page.seen(true, cx);
             cx.notify();
         });
         until(&page, cx, "pictures loaded after returning", |page| {
-            face_read(page) && page.portrait.is_some() && !page.stale_blurs
+            page.portrait.is_some() && !page.stale_blurs
         });
         settle(&page, &pictures, cx);
-        assert_eq!(pictures.asked(PICTURE, FACE), 2);
+        assert_eq!(pictures.asked(PICTURE, FACE), 0);
         assert_eq!(pictures.asked(PICTURE, PORTRAIT), 2);
         assert_eq!(pictures.asked(PICTURE, BLURS), 2);
     }
