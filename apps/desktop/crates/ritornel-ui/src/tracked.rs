@@ -14,7 +14,8 @@ use gpui::{
     LayoutId, Pixels, ShapedLine, SharedString, Style, TextRun, Window, point, px, size,
 };
 
-pub(crate) struct Tracked {
+#[derive(Debug)]
+pub struct Tracked {
     text: SharedString,
     size: f32,
     line_height: f32,
@@ -26,7 +27,7 @@ pub(crate) struct Tracked {
 }
 
 /// `text` at `size` points, `tracking_em` of the size between letters.
-pub(crate) fn tracked(
+pub fn tracked(
     text: impl Into<SharedString>,
     size: f32,
     line_height: f32,
@@ -48,7 +49,7 @@ pub(crate) fn tracked(
 
 /// The same, in more than one colour: `runs` are each a colour for so many
 /// bytes of `text`, in order, and together cover all of it.
-pub(crate) fn tracked_runs(
+pub fn tracked_runs(
     text: impl Into<SharedString>,
     runs: Vec<(usize, Hsla)>,
     size: f32,
@@ -106,7 +107,7 @@ impl Tracked {
     }
 
     /// The width the line takes, tracked.
-    pub(crate) fn width(&self, window: &Window) -> f32 {
+    pub fn width(&self, window: &Window) -> f32 {
         let line = self.shape(window);
         f32::from(line.width) + self.tracking * Self::glyphs(&line).saturating_sub(1) as f32
     }
@@ -190,7 +191,7 @@ impl Element for Tracked {
 /// baseline at `baseline`: a name written on a picture, as SVG's
 /// `text-anchor="middle"` sets it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_centred(
+pub fn paint_centred(
     text: impl Into<SharedString>,
     size: f32,
     weight: FontWeight,

@@ -19,11 +19,11 @@ pub(crate) const CONTRAST: f32 = 4.5;
 
 /// The contrast a control's accent keeps with the white knob or mark drawn
 /// on it: WCAG 2's for what is not text.
-pub(crate) const CONTROL_CONTRAST: f32 = 3.;
+pub const CONTROL_CONTRAST: f32 = 3.;
 
 /// How an appearance wears an accent.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Look {
+pub struct Look {
     /// Oklab's lightness the accent starts from.
     pub lightness: f32,
     /// The most chroma it keeps.
@@ -43,7 +43,7 @@ pub(crate) struct Look {
 const STEPS: u16 = 64;
 
 /// The system's `accent` as `look` wears it.
-pub(crate) fn derive(accent: Rgba, look: &Look) -> Rgba {
+pub fn derive(accent: Rgba, look: &Look) -> Rgba {
     let [_, chroma, hue] = oklch(accent);
     let start = shown(look.lightness, chroma.min(look.chroma), hue);
     readable(start, look.toward, |color| {
@@ -57,7 +57,7 @@ pub(crate) fn derive(accent: Rgba, look: &Look) -> Rgba {
 
 /// The system's `accent` as a control drawn like the system's wears it:
 /// as it is, or darker where a white knob would not show on it.
-pub(crate) fn control(accent: Rgba) -> Rgba {
+pub fn control(accent: Rgba) -> Rgba {
     readable(Rgba { a: 1., ..accent }, 0., |color| {
         contrast(color, rgba(0xffffffff)) >= CONTROL_CONTRAST
     })
@@ -102,7 +102,7 @@ fn over(ground: Rgba, color: Rgba, share: f32) -> Rgba {
 }
 
 /// WCAG 2's contrast ratio between two opaque colours, 1 to 21.
-pub(crate) fn contrast(a: Rgba, b: Rgba) -> f32 {
+pub fn contrast(a: Rgba, b: Rgba) -> f32 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -184,13 +184,13 @@ fn shown(lightness: f32, chroma: f32, hue: f32) -> Rgba {
 }
 
 /// A colour as `0xrrggbbaa`, as the palette writes its tokens.
-pub(crate) fn hex(color: Rgba) -> u32 {
+pub fn hex(color: Rgba) -> u32 {
     let byte = |channel: f32| (channel.clamp(0., 1.) * 255.).round() as u32;
     byte(color.r) << 24 | byte(color.g) << 16 | byte(color.b) << 8 | byte(color.a)
 }
 
 /// An accent written `#rrggbb` or `rrggbb`, or `none` for the app's own.
-pub(crate) fn parse(text: &str) -> Option<Option<Rgba>> {
+pub fn parse(text: &str) -> Option<Option<Rgba>> {
     let text = text.trim();
     if text.eq_ignore_ascii_case("none") {
         return Some(None);
@@ -205,8 +205,7 @@ pub(crate) fn parse(text: &str) -> Option<Option<Rgba>> {
 
 /// An accent as the XDG desktop portal gives it: sRGB channels, 0 to 1,
 /// any other value saying the system has none.
-#[allow(dead_code, reason = "Linux reads its accent from the portal")]
-pub(crate) fn from_portal((r, g, b): (f64, f64, f64)) -> Option<Rgba> {
+pub fn from_portal((r, g, b): (f64, f64, f64)) -> Option<Rgba> {
     let channel = |value: f64| (0.0..=1.0).contains(&value).then_some(value as f32);
     Some(Rgba {
         r: channel(r)?,

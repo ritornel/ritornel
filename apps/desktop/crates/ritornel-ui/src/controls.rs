@@ -10,18 +10,18 @@ use gpui::{
     ParentElement, Role as A11yRole, Stateful, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
-use ritornel_ui::{InteractiveExt as _, step_focus};
 
 use crate::button::Button;
 use crate::marks::{Mark, SAID};
 use crate::theme::{self, Status};
 use crate::tracked::{Tracked, tracked};
+use crate::{InteractiveExt as _, step_focus};
 
 /// A segmented control: its choices side by side on `fill`, the one chosen
 /// raised on a card of its own. Each choice is named by its label within
 /// the control's `id`, and a click on one hands its place in `choices` to
 /// `on_choose`.
-pub(crate) fn segmented<V: 'static>(
+pub fn segmented<V: 'static>(
     id: impl Into<ElementId>,
     choices: &[(&'static str, bool)],
     cx: &Context<V>,
@@ -79,7 +79,7 @@ pub(crate) fn segmented<V: 'static>(
 /// A pop-up button: its choice on `fill`, `width` wide so that it does not
 /// change size with the choice, and the chevron at its right in the accent,
 /// as the system's pop-ups have theirs. The menu it opens is `on_click`'s.
-pub(crate) fn pop_up(
+pub fn pop_up(
     id: impl Into<ElementId>,
     label: impl Into<gpui::SharedString>,
     width: f32,
@@ -116,7 +116,7 @@ pub(crate) fn pop_up(
 
 /// A page's title, at its top left: 30 points on a line of 42, bold, drawn
 /// a little tighter (−0.022 em), as the system's large titles are.
-pub(crate) fn page_title(text: impl Into<gpui::SharedString>) -> Tracked {
+pub fn page_title(text: impl Into<gpui::SharedString>) -> Tracked {
     tracked(text, 30., 42., FontWeight::BOLD, theme::ink(), -0.022)
 }
 
@@ -129,7 +129,7 @@ const NOTICE: f32 = 680.;
 /// words keep the ink's colours and its mark takes the status's text form,
 /// since amber's own would not show on its tint. Any other status is said
 /// on a line (`marks::said`).
-pub(crate) fn notice(
+pub fn notice(
     status: Status,
     what: impl Into<gpui::SharedString>,
     then: impl Into<gpui::SharedString>,
@@ -139,7 +139,7 @@ pub(crate) fn notice(
 }
 
 /// The same with the several ways out of what it says, side by side.
-pub(crate) fn notice_with(
+pub fn notice_with(
     status: Status,
     what: impl Into<gpui::SharedString>,
     then: impl Into<gpui::SharedString>,
@@ -195,7 +195,7 @@ pub(crate) fn notice_with(
 /// A switch, with its label before it: a capsule 34 points by 20, in the
 /// accent while it is on, with a knob that stands at its side of it. A
 /// click anywhere on the two turns it. One that cannot be turned is faded.
-pub(crate) fn toggle(
+pub fn toggle(
     id: impl Into<ElementId>,
     label: impl Into<gpui::SharedString>,
     on: bool,
@@ -438,7 +438,7 @@ mod tests {
                     .track_focus(&self.focus)
                     .size_full()
                     .on_key_down(|event: &KeyDownEvent, window, cx| {
-                        if ritornel_ui::handle_tab_navigation(event, None, window, cx) {
+                        if crate::handle_tab_navigation(event, None, window, cx) {
                             cx.stop_propagation();
                         }
                     })
@@ -455,7 +455,7 @@ mod tests {
                     ))
                     .child(div().id("vol").size(px(100.)).keyboard_slider(
                         "Volume",
-                        ritornel_ui::Slider {
+                        crate::Slider {
                             value: self.slider.get(),
                             range: 0.0..=100.,
                             step: 5.,
