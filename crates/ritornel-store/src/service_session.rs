@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::sql_row;
@@ -95,37 +95,15 @@ impl ScrobblingPlace {
     }
 }
 
-/// The `server_setting` row that holds the [`ScrobblingPlace`] scrobbling to
-/// `service` was turned on in, or JSON `null` in a backup's copy, which is
-/// bound to none.
-fn place_key(service: &str) -> String {
-    format!("{service}.scrobbling_place")
-}
-
-fn forget_place(connection: &Connection, service: &str) -> Result<(), Error> {
-    connection.execute(
-        "DELETE FROM server_setting WHERE key = ?1",
-        [place_key(service)],
-    )?;
-    Ok(())
-}
-
-fn keep_place(
-    connection: &Connection,
-    service: &str,
-    place: Option<&ScrobblingPlace>,
-) -> Result<(), Error> {
-    connection.execute(
-        "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
-        (place_key(service), serde_json::to_string(&place)?),
-    )?;
-    Ok(())
+sql_row! {
+    struct ScrobblingPlaceRow {
+        scrobble_from_ms: Option<i64>,
+        scrobbling_place_json: Option<String>,
+    }
 }
 
 /// Forgets the session at `service`. Whether there was one.
 pub(crate) fn remove_session(connection: &Connection, service: &str) -> Result<bool, Error> {
-    forget_place(connection, service)?;
     Ok(connection.execute("DELETE FROM service_session WHERE service = ?1", [service])? > 0)
 }
 
@@ -152,7 +130,10 @@ fn save_session(
            signed_in_at_ms = excluded.signed_in_at_ms,
            scrobble_from_ms = CASE WHEN service_account_uuid = excluded.service_account_uuid
                                    THEN scrobble_from_ms END,
-           sign_in_again = 0",
+           scrobbling_place_json = CASE WHEN service_account_uuid = excluded.service_account_uuid
+                                        THEN scrobbling_place_json END,
+           sign_in_again = 0,
+           refused_at_ms = NULL",
         rusqlite::params![service, account.as_bytes(), name, key, subscriber, now_ms],
     )?;
     Ok(())
@@ -167,44 +148,60 @@ pub(crate) fn set_scrobbling(
     on_in: Option<&ScrobblingPlace>,
     now_ms: i64,
 ) -> Result<bool, Error> {
+    let place_json = on_in.map(serde_json::to_string).transpose()?;
     let found = connection.execute(
         "UPDATE service_session
-         SET scrobble_from_ms = CASE WHEN ?2 THEN coalesce(scrobble_from_ms, ?3) END
+         SET scrobble_from_ms = CASE WHEN ?2 IS NOT NULL THEN coalesce(scrobble_from_ms, ?3) END,
+             scrobbling_place_json = ?2
          WHERE service = ?1",
-        rusqlite::params![service, on_in.is_some(), now_ms],
+        rusqlite::params![service, place_json, now_ms],
     )? > 0;
-    if found && on_in.is_some() {
-        keep_place(connection, service, on_in)?;
-    } else {
-        forget_place(connection, service)?;
-    }
     Ok(found)
 }
 
 /// Turns scrobbling off for every session that scrobbles in `connection`,
 /// a backup's copy of `server.db`, and marks it as bound to no place,
-/// so that a server started on it sends nothing until the owner turns
-/// scrobbling on again, and says why ([`ServerStore::check_scrobbling_place`]). A file with no
+/// so that a server started on it sends nothing until scrobbling is turned
+/// on again, and says why ([`ServerStore::check_scrobbling_place`]). A file with no
 /// sessions table is left alone. Returns whether any session was marked.
 pub fn unbind_copy(connection: &Connection) -> Result<bool, Error> {
-    let is_server: bool = connection.query_row(
-        "SELECT count(*) = 2 FROM sqlite_schema
-         WHERE type = 'table' AND name IN ('service_session', 'server_setting')",
+    let mut columns =
+        connection.prepare("SELECT name FROM pragma_table_info('service_session')")?;
+    let names: Vec<String> = columns
+        .query_map([], sql_row::scalar)?
+        .collect::<Result<_, _>>()?;
+    if names.is_empty() {
+        return Ok(false);
+    }
+    if names.iter().any(|name| name == "scrobbling_place_json") {
+        let changed = connection.execute(
+            "UPDATE service_session
+             SET scrobble_from_ms = NULL, scrobbling_place_json = 'null'
+             WHERE scrobble_from_ms IS NOT NULL",
+            [],
+        )?;
+        return Ok(changed > 0);
+    }
+    // Pre-v2 server.db copy (such as a pre-migration snapshot).
+    let has_settings: bool = connection.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'server_setting'
+         )",
         [],
         sql_row::scalar,
     )?;
-    if !is_server {
+    if !has_settings {
         return Ok(false);
     }
-    let services: Vec<String> = connection
-        .prepare("SELECT service FROM service_session WHERE scrobble_from_ms IS NOT NULL")?
-        .query_map([], sql_row::scalar)?
-        .collect::<Result<_, _>>()?;
-    for service in &services {
-        keep_place(connection, service, None)?;
-    }
+    let changed = connection.execute(
+        "INSERT INTO server_setting (key, value_json)
+         SELECT service || '.scrobbling_place', 'null' FROM service_session
+         WHERE scrobble_from_ms IS NOT NULL
+         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+        [],
+    )?;
     connection.execute("UPDATE service_session SET scrobble_from_ms = NULL", [])?;
-    Ok(!services.is_empty())
+    Ok(changed > 0)
 }
 
 /// What a starting server found of where scrobbling to a service was turned
@@ -353,29 +350,23 @@ impl ServerStore {
     ) -> Result<PlaceCheck, Error> {
         let (service, place) = (service.to_owned(), place.cloned());
         self.transact(move |transaction, now_ms, _| {
-            let stored: Option<String> = transaction
-                .query_row(
-                    "SELECT value_json FROM server_setting WHERE key = ?1",
-                    [place_key(&service)],
-                    sql_row::scalar,
-                )
-                .optional()?;
-            let bound = stored
+            let Some(row) = ScrobblingPlaceRow::query_optional(
+                transaction,
+                "FROM service_session WHERE service = ?1",
+                [&service],
+            )?
+            else {
+                return Ok(PlaceCheck::Same);
+            };
+            let bound = row
+                .scrobbling_place_json
                 .as_deref()
                 .map(serde_json::from_str::<Option<ScrobblingPlace>>);
             if matches!(bound, Some(Ok(None))) {
                 set_scrobbling(transaction, &service, None, now_ms)?;
                 return Ok(PlaceCheck::Restored);
             }
-            let on: bool = transaction
-                .query_row(
-                    "SELECT scrobble_from_ms IS NOT NULL FROM service_session WHERE service = ?1",
-                    [&service],
-                    sql_row::scalar,
-                )
-                .optional()?
-                .unwrap_or(false);
-            if !on {
+            if row.scrobble_from_ms.is_none() {
                 return Ok(PlaceCheck::Same);
             }
             let found = match (bound, place) {
@@ -399,18 +390,11 @@ impl ServerStore {
     pub fn refuse_service_session(&self, service: &str, key: &str) -> Result<(), Error> {
         let (service, key) = (service.to_owned(), key.to_owned());
         self.transact(move |transaction, now_ms, _| {
-            let refused = transaction.execute(
-                "UPDATE service_session SET sign_in_again = 1
+            transaction.execute(
+                "UPDATE service_session SET sign_in_again = 1, refused_at_ms = ?3
                  WHERE service = ?1 AND secret_session_key = ?2 AND sign_in_again = 0",
-                [&service, &key],
+                (&service, &key, now_ms),
             )?;
-            if refused > 0 {
-                transaction.execute(
-                    "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)
-                     ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
-                    (format!("{service}.refused_at_ms"), now_ms.to_string()),
-                )?;
-            }
             Ok(())
         })
     }
@@ -566,13 +550,11 @@ mod tests {
             let (store, clock) = scrobbling_here();
             store
                 .transact(move |transaction, _, _| {
-                    forget_place(transaction, "lastfm")?;
-                    if let Some(recorded) = recorded {
-                        transaction.execute(
-                            "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
-                            (place_key("lastfm"), recorded),
-                        )?;
-                    }
+                    transaction.execute(
+                        "UPDATE service_session SET scrobbling_place_json = ?1
+                         WHERE service = 'lastfm'",
+                        [recorded],
+                    )?;
                     Ok(())
                 })
                 .unwrap();

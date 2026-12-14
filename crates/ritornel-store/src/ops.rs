@@ -257,7 +257,6 @@ fn is_hash_blob_column(column: &str) -> bool {
 
 fn path_carrying_setting_key(key: &str) -> bool {
     matches!(key, "backup_dir" | "backup.last" | "backup.failed")
-        || key.ends_with(".scrobbling_place")
 }
 
 /// Whether the stored receipt of a command can name a host path: that of
@@ -581,6 +580,7 @@ sql_row! {
         observation_uuid: Vec<u8>,
         attempts: i64,
         next_attempt_at_ms: i64,
+        quarantined_at_ms: Option<i64>,
         last_error: Option<String>,
         queued_at_ms: i64,
     }
@@ -633,7 +633,7 @@ impl ServerStore {
                 connection,
                 "FROM observation_outbox
                  WHERE next_attempt_at_ms IS NOT NULL
-                 ORDER BY next_attempt_at_ms ASC, id ASC
+                 ORDER BY quarantined_at_ms IS NOT NULL ASC, next_attempt_at_ms ASC, id ASC
                  LIMIT ?1 OFFSET ?2",
                 [limit_i64, offset_i64],
             )?
@@ -643,7 +643,11 @@ impl ServerStore {
                 kind: "history.ingest".to_owned(),
                 dedupe_key: format_key(&row.observation_uuid),
                 attempts: unsigned_u32(row.attempts),
-                next_attempt_at_ms: row.next_attempt_at_ms,
+                next_attempt_at_ms: if row.quarantined_at_ms.is_some() {
+                    i64::MAX
+                } else {
+                    row.next_attempt_at_ms
+                },
                 last_error: show_paths.then_some(row.last_error).flatten(),
                 created_at_ms: row.queued_at_ms,
             })
@@ -1381,7 +1385,7 @@ mod tests {
                 .ops_table(
                     &OpsTableParams {
                         db: OpsDb::Server,
-                        table: "server_setting".to_owned(),
+                        table: "service_session".to_owned(),
                         offset: 0,
                         limit: Some(20),
                         order: None,
@@ -1391,24 +1395,35 @@ mod tests {
                     false,
                 )
                 .unwrap();
-            let key_idx = hidden.columns.iter().position(|c| c.name == "key").unwrap();
-            let val_idx = hidden
+            let place_idx = hidden
                 .columns
                 .iter()
-                .position(|c| c.name == "value_json")
+                .position(|c| c.name == "scrobbling_place_json")
                 .unwrap();
-            let place_row = hidden
-                .rows
-                .iter()
-                .find(|row| row[key_idx].as_str() == Some("lastfm.scrobbling_place"))
-                .unwrap();
-            assert_eq!(place_row[val_idx], Value::Null);
+            assert_eq!(hidden.rows.len(), 1);
+            assert_eq!(hidden.rows[0][place_idx], Value::Null);
+
+            let filter_err = store
+                .ops_table(
+                    &OpsTableParams {
+                        db: OpsDb::Server,
+                        table: "service_session".to_owned(),
+                        offset: 0,
+                        limit: Some(20),
+                        order: None,
+                        column: Some("scrobbling_place_json".to_owned()),
+                        equals: Some("probe".to_owned()),
+                    },
+                    false,
+                )
+                .unwrap_err();
+            assert!(matches!(filter_err, OpsTableError::Forbidden(_)));
 
             let shown = store
                 .ops_table(
                     &OpsTableParams {
                         db: OpsDb::Server,
-                        table: "server_setting".to_owned(),
+                        table: "service_session".to_owned(),
                         offset: 0,
                         limit: Some(20),
                         order: None,
@@ -1418,13 +1433,8 @@ mod tests {
                     true,
                 )
                 .unwrap();
-            let shown_place = shown
-                .rows
-                .iter()
-                .find(|row| row[key_idx].as_str() == Some("lastfm.scrobbling_place"))
-                .unwrap();
             assert!(
-                shown_place[val_idx]
+                shown.rows[0][place_idx]
                     .as_str()
                     .is_some_and(|v| v.contains("/srv/private-data"))
             );
@@ -1568,6 +1578,85 @@ mod tests {
                     manifest.name
                 );
             }
+        }
+
+        #[test]
+        fn inspect_outbox_reports_no_retry_sentinel_for_quarantined_rows() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("server.db");
+            let clock = Arc::new(FixedClock::at(1_760_000_000_000));
+
+            // Seed a v1 database with a legacy i64::MAX quarantined row, then migrate to v2.
+            let mut conn = rusqlite::Connection::open(&path).unwrap();
+            crate::migrate::run(&mut conn, &crate::migrate::SERVER[..1], clock.as_ref()).unwrap();
+            conn.execute(
+                "INSERT INTO observation_outbox (
+                   observation_uuid, player_uuid, listener_uuid, played_on_server_uuid,
+                   track_uuid, audio_asset_uuid, copy_kind, source_item_uuid,
+                   source_revision_number, started_at_ms, started_mono_ms, boot_uuid,
+                   start_reason, start_position_ms, track_duration_ms, played_ms,
+                   heard_ranges_json, heard_ranges_approximate, max_position_ms, seek_count,
+                   pause_count, checkpoint_position_ms, checkpoint_at_ms, ended_at_ms,
+                   ended_mono_ms, end_position_ms, end_reason, context_kind, shuffle,
+                   queued_at_ms, attempts, next_attempt_at_ms, last_error
+                 ) VALUES (
+                   ?1, ?2, ?2, ?2, ?2, ?2, 'master', ?2, 1, 100, 10, ?2, 'user_pick', 0,
+                   1000, 1000, '[]', 0, 1000, 0, 0, 1000, 500, 500, 50, 1000, 'finished',
+                   'album', 0, 500, 1, ?3, 'migrated rejection'
+                 )",
+                ([0x11u8; 16], [0x01u8; 16], i64::MAX),
+            )
+            .unwrap();
+            drop(conn);
+
+            let store =
+                ServerStore::open(&path, clock, Arc::new(CountingEntropy::default())).unwrap();
+            store
+                .transact(|tx, _, _| {
+                    // Transient retry row (due at 1200) and newly quarantined v2 row.
+                    for (uuid, next, quarantined, err) in [
+                        ([0x22u8; 16], 1200, None, "hub unreachable"),
+                        ([0x33u8; 16], 700, Some(900), "permanent rejection"),
+                    ] {
+                        tx.execute(
+                            "INSERT INTO observation_outbox (
+                               observation_uuid, player_uuid, listener_uuid,
+                               played_on_server_uuid, track_uuid, audio_asset_uuid, copy_kind,
+                               source_item_uuid, source_revision_number, started_at_ms,
+                               started_mono_ms, boot_uuid, start_reason, start_position_ms,
+                               track_duration_ms, played_ms, heard_ranges_json,
+                               heard_ranges_approximate, max_position_ms, seek_count,
+                               pause_count, checkpoint_position_ms, checkpoint_at_ms,
+                               ended_at_ms, ended_mono_ms, end_position_ms, end_reason,
+                               context_kind, shuffle, queued_at_ms, attempts,
+                               next_attempt_at_ms, quarantined_at_ms, last_error
+                             ) VALUES (
+                               ?1, ?2, ?2, ?2, ?2, ?2, 'master', ?2, 1, 100, 10, ?2,
+                               'user_pick', 0, 1000, 1000, '[]', 0, 1000, 0, 0, 1000, 500,
+                               500, 50, 1000, 'finished', 'album', 0, 500, 1, ?3, ?4, ?5
+                             )",
+                            (uuid, [0x01u8; 16], next, quarantined, err),
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            let page = store.inspect_outbox(0, Some(10), true).unwrap();
+            assert_eq!(page.total, 3);
+            let got: Vec<(i64, Option<&str>)> = page
+                .items
+                .iter()
+                .map(|item| (item.next_attempt_at_ms, item.last_error.as_deref()))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    (1200, Some("hub unreachable")),
+                    (i64::MAX, Some("migrated rejection")),
+                    (i64::MAX, Some("permanent rejection")),
+                ]
+            );
         }
     }
 }

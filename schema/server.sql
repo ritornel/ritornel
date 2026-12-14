@@ -5,6 +5,7 @@
 -- Migrations, each with the SHA-256 recorded when it is applied. A checksum
 -- that changes here means a migration that has shipped was edited.
 --   0001_initial  53e3c3c9ff63344087fbf7b005326110661c290d26aac6bd5fb82335f4b2a96b
+--   0002_server_typed_columns  997f433c9e65f62f4d9334bf6cb106d9cbce3d6568bc77112c353197adb4b242
 
 CREATE TABLE schema_migration (
   version       INTEGER PRIMARY KEY,
@@ -61,7 +62,8 @@ CREATE TABLE session (
   peer_server_uuid        BLOB CHECK (peer_server_uuid IS NULL OR length(peer_server_uuid) = 16),
   peer_public_key         BLOB CHECK (peer_public_key IS NULL OR length(peer_public_key) = 32),
   created_at_ms           INTEGER NOT NULL,
-  revoked_at_ms           INTEGER,
+  revoked_at_ms           INTEGER, peer_has_player INTEGER NOT NULL DEFAULT 0
+  CHECK (peer_has_player IN (0, 1)),
   CHECK ((peer_server_uuid IS NULL) = (peer_public_key IS NULL)),
   CHECK (is_local_owner = 0 OR (actor_kind = 'person' AND peer_server_uuid IS NULL))
 ) STRICT;
@@ -84,7 +86,8 @@ CREATE TABLE service_session (
   signed_in_at_ms      INTEGER NOT NULL,
   scrobble_from_ms     INTEGER,
   sign_in_again        INTEGER NOT NULL DEFAULT 0 CHECK (sign_in_again IN (0, 1))
-) STRICT;
+, scrobbling_place_json TEXT
+  CHECK (scrobbling_place_json IS NULL OR json_valid(scrobbling_place_json)), refused_at_ms INTEGER) STRICT;
 
 CREATE TABLE hub_link (
   id              INTEGER PRIMARY KEY CHECK (id = 1),
@@ -125,7 +128,10 @@ CREATE TABLE command_receipt (
   method              TEXT NOT NULL,
   result_json         TEXT NOT NULL,
   created_at_ms       INTEGER NOT NULL
-) STRICT;
+, retained INTEGER NOT NULL DEFAULT 0
+  CHECK (retained IN (0, 1)), job_id INTEGER REFERENCES job(id) ON DELETE SET NULL, player_uuid BLOB
+  CHECK (player_uuid IS NULL OR length(player_uuid) = 16), pending_move_json TEXT
+  CHECK (pending_move_json IS NULL OR json_valid(pending_move_json))) STRICT;
 
 CREATE INDEX command_receipt_created ON command_receipt (created_at_ms);
 
@@ -237,7 +243,9 @@ CREATE TABLE observation_outbox (
   attempts                 INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   next_attempt_at_ms       INTEGER,
   last_error               TEXT,
-  queued_at_ms             INTEGER,
+  queued_at_ms             INTEGER, target_library_uuid BLOB
+  CHECK (target_library_uuid IS NULL OR length(target_library_uuid) = 16), quarantined_at_ms INTEGER, handoff_mono_ms INTEGER, resume_cleared INTEGER NOT NULL DEFAULT 0
+  CHECK (resume_cleared IN (0, 1)),
   CHECK (context_uuid IS NULL OR context_kind IN ('album', 'artist')),
   CHECK ((ended_at_ms IS NULL) = (end_reason IS NULL)),
   CHECK ((ended_at_ms IS NULL) = (end_position_ms IS NULL)),
@@ -249,10 +257,6 @@ CREATE TABLE observation_outbox (
 CREATE UNIQUE INDEX observation_outbox_open
   ON observation_outbox (player_uuid)
   WHERE ended_at_ms IS NULL;
-
-CREATE INDEX observation_outbox_due
-  ON observation_outbox (next_attempt_at_ms, id)
-  WHERE next_attempt_at_ms IS NOT NULL;
 
 CREATE TABLE queue_entry (
   id                  INTEGER PRIMARY KEY,
@@ -313,3 +317,15 @@ CREATE TABLE transcode_entry (
 CREATE INDEX transcode_entry_lru ON transcode_entry (last_used_at_ms, id) WHERE present = 1;
 
 CREATE INDEX transcode_entry_hint_lru ON transcode_entry (last_used_at_ms, id) WHERE present = 0;
+
+CREATE INDEX observation_outbox_due
+  ON observation_outbox (next_attempt_at_ms, id)
+  WHERE next_attempt_at_ms IS NOT NULL AND quarantined_at_ms IS NULL;
+
+CREATE INDEX command_receipt_retained
+  ON command_receipt (method, player_uuid)
+  WHERE retained = 1;
+
+CREATE INDEX command_receipt_pending_move
+  ON command_receipt (command_uuid)
+  WHERE pending_move_json IS NOT NULL;

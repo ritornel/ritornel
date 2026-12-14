@@ -391,7 +391,7 @@ async fn on_demand_restore_matches_documented_allowances() {
             ("library.library_revision", 1),
             ("library.library_setting", 3),
             ("server.command_receipt", 1),
-            ("server.server_setting", 3),
+            ("server.server_setting", 2),
             ("server.service_session", 1),
             ("server.session", 2),
         ];

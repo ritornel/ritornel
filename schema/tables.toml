@@ -39,7 +39,7 @@ layer = "bookkeeping"
 backup = true
 replica = false
 secret_columns = ["secret_token_hash", "secret_media_token_hash"]
-ops_public_columns = ["id", "public_uuid", "actor_kind", "label", "is_local_owner", "role", "permissions_json", "listener_uuid", "peer_server_uuid", "peer_public_key", "created_at_ms", "revoked_at_ms"]
+ops_public_columns = ["id", "public_uuid", "actor_kind", "label", "is_local_owner", "role", "permissions_json", "listener_uuid", "peer_server_uuid", "peer_public_key", "created_at_ms", "revoked_at_ms", "peer_has_player"]
 path_redacted_columns = []
 
 [server.service_session]
@@ -48,8 +48,8 @@ layer = "bookkeeping"
 backup = true
 replica = false
 secret_columns = ["secret_session_key"]
-ops_public_columns = ["id", "service", "service_account_uuid", "account_name", "subscriber", "signed_in_at_ms", "scrobble_from_ms", "sign_in_again"]
-path_redacted_columns = []
+ops_public_columns = ["id", "service", "service_account_uuid", "account_name", "subscriber", "signed_in_at_ms", "scrobble_from_ms", "sign_in_again", "scrobbling_place_json", "refused_at_ms"]
+path_redacted_columns = ["scrobbling_place_json"]
 
 [server.hub_link]
 role = "durable_mutable"
@@ -75,7 +75,7 @@ layer = "bookkeeping"
 backup = true
 replica = false
 secret_columns = []
-ops_public_columns = ["id", "command_uuid", "request_fingerprint", "method", "result_json", "created_at_ms"]
+ops_public_columns = ["id", "command_uuid", "request_fingerprint", "method", "result_json", "created_at_ms", "retained", "job_id", "player_uuid", "pending_move_json"]
 path_redacted_columns = ["request_fingerprint", "result_json"]
 
 [server.job]
@@ -102,7 +102,7 @@ layer = "evidence"
 backup = true
 replica = false
 secret_columns = []
-ops_public_columns = ["id", "observation_uuid", "queue_entry_uuid", "listener_uuid", "actor_session_id", "played_on_server_uuid", "player_uuid", "track_uuid", "audio_asset_uuid", "copy_kind", "output_name", "platform", "hardware_kind", "via", "source_item_uuid", "source_revision_number", "started_at_ms", "zone_name", "started_mono_ms", "boot_uuid", "start_reason", "continues_observation_uuid", "start_position_ms", "track_duration_ms", "played_ms", "heard_ranges_json", "heard_ranges_approximate", "max_position_ms", "seek_count", "pause_count", "context_kind", "context_uuid", "shuffle", "checkpoint_position_ms", "checkpoint_at_ms", "checkpoint_mono_ms", "end_position_ms", "end_reason", "ended_at_ms", "ended_mono_ms", "attempts", "next_attempt_at_ms", "last_error", "queued_at_ms"]
+ops_public_columns = ["id", "observation_uuid", "queue_entry_uuid", "listener_uuid", "actor_session_id", "played_on_server_uuid", "player_uuid", "track_uuid", "audio_asset_uuid", "copy_kind", "output_name", "platform", "hardware_kind", "via", "source_item_uuid", "source_revision_number", "started_at_ms", "zone_name", "started_mono_ms", "boot_uuid", "start_reason", "continues_observation_uuid", "start_position_ms", "track_duration_ms", "played_ms", "heard_ranges_json", "heard_ranges_approximate", "max_position_ms", "seek_count", "pause_count", "context_kind", "context_uuid", "shuffle", "checkpoint_position_ms", "checkpoint_at_ms", "checkpoint_mono_ms", "end_position_ms", "end_reason", "ended_at_ms", "ended_mono_ms", "attempts", "next_attempt_at_ms", "last_error", "queued_at_ms", "target_library_uuid", "quarantined_at_ms", "handoff_mono_ms", "resume_cleared"]
 path_redacted_columns = ["last_error"]
 
 [server.queue_entry]

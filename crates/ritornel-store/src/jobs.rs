@@ -384,56 +384,69 @@ const RECEIPT_SWEEP_INTERVAL: i64 = 256;
 
 /// Delete expired, unprotected receipts in the caller's transaction and return the row count.
 pub fn prune_receipts(transaction: &Transaction<'_>, now_ms: i64) -> Result<usize, Error> {
-    // A hub persists move.<key> until it releases the source. The destination
-    // may be offline when the hub probes a lost load reply. Only each player's
-    // latest load needs this protection: the hub resolves it before it can
-    // send another load to the same destination. An attempt to renew a link is
-    // kept for good: it may be sent again for as long as the link session it
-    // renewed, which no time ends.
-    let mut statement = transaction
-        .prepare_cached("SELECT value_json FROM server_setting WHERE key GLOB 'handoff.load.*'")?;
-    let mut latest_loads = Vec::new();
-    for row in statement.query_map([], sql_row::scalar::<String>)? {
-        let raw = match row {
-            Ok(raw) => raw,
-            Err(
-                rusqlite::Error::FromSqlConversionFailure(_, _, _)
-                | rusqlite::Error::InvalidColumnType(_, _, _)
-                | rusqlite::Error::Utf8Error(_, _),
-            ) => {
-                return Err(Error::Corrupt(
-                    "invalid handoff.load marker in server_setting",
-                ));
-            }
-            Err(err) => return Err(Error::from(err)),
-        };
-        let command_id = serde_json::from_str::<String>(&raw)
-            .ok()
-            .and_then(|text| text.parse::<Id>().ok())
-            .ok_or(Error::Corrupt(
-                "invalid handoff.load marker in server_setting",
-            ))?;
-        latest_loads.push(command_id.to_string());
-    }
-    let latest_loads_json = serde_json::to_string(&latest_loads)?;
+    // Retained receipts cover link.renew, pending moves, active handoff
+    // snapshots, and each player's latest handoff load; job receipts stay
+    // while their referenced job is still active.
     let pruned = transaction.execute(
-        "WITH handoff(command_uuid) AS (
-             SELECT unhex(value, '-') FROM json_each(?2)
-             UNION ALL SELECT unhex(substr(key, length('move.') + 1), '-')
-                 FROM server_setting WHERE key GLOB 'move.*'
-             UNION ALL SELECT unhex(substr(key, -36), '-')
-                 FROM server_setting WHERE key GLOB 'handoff.take.*'
-         )
-         DELETE FROM command_receipt WHERE created_at_ms < ?1
+        "DELETE FROM command_receipt
+         WHERE created_at_ms < ?1
+           AND retained = 0
            AND method != 'link.renew'
-           AND command_uuid NOT IN (SELECT command_uuid FROM handoff WHERE command_uuid IS NOT NULL)
-           AND NOT EXISTS (
-               SELECT 1 FROM job WHERE public_uuid = unhex(command_receipt.result_json, '-')
-                 AND state IN ('queued', 'running', 'canceling')
-           )",
-        (now_ms.saturating_sub(RECEIPT_LIFE_MS), latest_loads_json),
+           AND (job_id IS NULL OR NOT EXISTS (
+             SELECT 1 FROM job
+             WHERE id = command_receipt.job_id
+               AND state IN ('queued', 'running', 'canceling')
+           ))",
+        [now_ms.saturating_sub(RECEIPT_LIFE_MS)],
     )?;
     Ok(pruned)
+}
+
+/// Retention scope of a recorded server-local command receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptScope {
+    /// Expires after [`RECEIPT_LIFE_MS`] (`link.renew` is always retained).
+    Standard,
+    /// Retained until explicitly released, scoped to a player.
+    Retained(Id),
+    /// Retained while the referenced `job(id)` is active.
+    Job(i64),
+}
+
+/// Records a server-local command receipt with an explicit retention scope.
+pub fn record_receipt_scoped(
+    transaction: &Transaction<'_>,
+    command: &Command,
+    method: &str,
+    result: &str,
+    now_ms: i64,
+    scope: ReceiptScope,
+) -> Result<(), Error> {
+    let (retained, job_id, player_uuid) = match scope {
+        ReceiptScope::Standard => (method == "link.renew", None, None),
+        ReceiptScope::Retained(player) => (true, None, Some(player)),
+        ReceiptScope::Job(id) => (false, Some(id), None),
+    };
+    transaction.execute(
+        "INSERT INTO command_receipt
+           (command_uuid, request_fingerprint, method, result_json, created_at_ms,
+            retained, job_id, player_uuid)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        (
+            command.id.as_bytes(),
+            command.fingerprint.as_bytes(),
+            method,
+            result,
+            now_ms,
+            retained,
+            job_id,
+            player_uuid.as_ref().map(Id::as_bytes),
+        ),
+    )?;
+    if transaction.last_insert_rowid() % RECEIPT_SWEEP_INTERVAL == 0 {
+        prune_receipts(transaction, now_ms)?;
+    }
+    Ok(())
 }
 
 /// Records the receipt of a server-local command inside an open transaction.
@@ -444,33 +457,14 @@ pub fn record_receipt(
     result: &str,
     now_ms: i64,
 ) -> Result<(), Error> {
-    transaction.execute(
-        "INSERT INTO command_receipt (command_uuid, request_fingerprint, method, result_json, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        (
-            command.id.as_bytes(),
-            command.fingerprint.as_bytes(),
-            method,
-            result,
-            now_ms,
-        ),
-    )?;
-    // Amortize receipt pruning across new receipts. A corrupt handoff.load
-    // marker aborts before DELETE; skip the amortized sweep rather than
-    // wedging every subsequent server-local command.
-    if transaction.last_insert_rowid() % RECEIPT_SWEEP_INTERVAL == 0 {
-        match prune_receipts(transaction, now_ms) {
-            Ok(_) => {}
-            Err(Error::Corrupt(why)) => {
-                tracing::error!(
-                    reason = why,
-                    "skipping amortized receipt sweep after invalid handoff.load marker"
-                );
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
+    record_receipt_scoped(
+        transaction,
+        command,
+        method,
+        result,
+        now_ms,
+        ReceiptScope::Standard,
+    )
 }
 
 /// The command ID of one step of a job: 16 bytes derived from the job's ID
@@ -681,12 +675,13 @@ impl ServerStore {
                 }
             };
             let job = job_by_row(transaction, row)?;
-            record_receipt(
+            record_receipt_scoped(
                 transaction,
                 &command,
                 method,
                 &job.public_id.to_string(),
                 now_ms,
+                ReceiptScope::Job(row),
             )?;
             Ok((job, created))
         })
@@ -916,7 +911,14 @@ impl ServerStore {
                      WHERE id = ?1 AND state IN ('queued', 'running', 'canceling')",
                     (found.id, now_ms),
                 )?;
-                record_receipt(transaction, &command, method, &id.to_string(), now_ms)?;
+                record_receipt_scoped(
+                    transaction,
+                    &command,
+                    method,
+                    &id.to_string(),
+                    now_ms,
+                    ReceiptScope::Job(found.id),
+                )?;
             }
             Ok(Some(job_by_row(transaction, found.id)?))
         })?;
@@ -1669,77 +1671,111 @@ mod tests {
         use super::*;
 
         #[test]
-        fn invalid_handoff_load_fails_sweep_and_retains_receipt() {
-            for bad_value in ["{malformed", "null", r#""bad-id""#] {
-                let clock = Arc::new(FixedClock::at(T0));
-                let store = store(&clock);
-                let cmd = command(0x41, "link.handoff.load");
-                let bad_value_owned = bad_value.to_owned();
-                store
-                    .transact(move |tx, now_ms, _| {
-                        record_receipt(tx, &cmd, "link.handoff.load", "null", now_ms)?;
-                        tx.execute(
-                            "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
-                            ("handoff.load.player-1", bad_value_owned),
-                        )?;
-                        Ok(())
-                    })
-                    .unwrap();
-
-                clock.set(T0 + RECEIPT_LIFE_MS + 1);
-                let swept = store.prune_receipts();
-                assert!(
-                    matches!(swept, Err(Error::Corrupt(_))),
-                    "{bad_value}: {swept:?}"
-                );
-                assert!(store.stored_result(cmd).unwrap().is_some(), "{bad_value}");
-            }
-        }
-
-        #[test]
-        fn non_utf8_handoff_load_classifies_as_corrupt_and_retains_receipt() {
+        fn retained_receipt_survives_prune_until_released() {
             let clock = Arc::new(FixedClock::at(T0));
             let store = store(&clock);
-            let cmd = command(0x43, "link.handoff.load");
+            let retained = command(0x41, "link.handoff.load");
+            let ordinary = command(0x42, "queue.clear");
+            let player = id(0x90);
             store
                 .transact(move |tx, now_ms, _| {
-                    record_receipt(tx, &cmd, "link.handoff.load", "null", now_ms)?;
-                    tx.execute(
-                        "INSERT INTO server_setting (key, value_json)
-                         VALUES ('handoff.load.player-1', CAST(X'FF' AS TEXT))",
-                        [],
+                    record_receipt_scoped(
+                        tx,
+                        &retained,
+                        "link.handoff.load",
+                        "null",
+                        now_ms,
+                        ReceiptScope::Retained(player),
                     )?;
+                    record_receipt(tx, &ordinary, "queue.clear", "null", now_ms)?;
                     Ok(())
                 })
                 .unwrap();
 
             clock.set(T0 + RECEIPT_LIFE_MS + 1);
-            let swept = store.prune_receipts();
-            assert!(matches!(swept, Err(Error::Corrupt(_))), "{swept:?}");
-            assert!(store.stored_result(cmd).unwrap().is_some());
+            store.prune_receipts().unwrap();
+            assert!(store.stored_result(retained).unwrap().is_some());
+            assert!(store.stored_result(ordinary).unwrap().is_none());
+
+            store
+                .transact(move |tx, _, _| {
+                    tx.execute(
+                        "UPDATE command_receipt SET retained = 0 WHERE command_uuid = ?1",
+                        [retained.id.as_bytes()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            store.prune_receipts().unwrap();
+            assert!(store.stored_result(retained).unwrap().is_none());
         }
 
         #[test]
-        fn invalid_handoff_load_does_not_wedge_amortized_receipt_sweep() {
+        fn link_renew_receipt_is_always_retained() {
             let clock = Arc::new(FixedClock::at(T0));
             let store = store(&clock);
-            let expired = command(0x42, "link.handoff.load");
+            let renew = command(0x43, "link.renew");
             store
                 .transact(move |tx, now_ms, _| {
-                    record_receipt(tx, &expired, "link.handoff.load", "null", now_ms)?;
-                    tx.execute(
-                        "INSERT INTO server_setting (key, value_json) VALUES (?1, ?2)",
-                        ("handoff.load.player-1", "{malformed"),
-                    )?;
+                    record_receipt(tx, &renew, "link.renew", "true", now_ms)?;
                     Ok(())
                 })
                 .unwrap();
 
             clock.set(T0 + RECEIPT_LIFE_MS + 1);
-            // Reach receipt rowid 256 (amortized sweep boundary) without failing the caller.
+            store.prune_receipts().unwrap();
+            assert_eq!(store.stored_result(renew).unwrap().as_deref(), Some("true"));
+        }
+
+        #[test]
+        fn cancel_job_receipt_stays_while_job_cancels_and_prunes_after_end() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let (job, _) = store
+                .start_job(command(0x44, "scan"), "scan.start", scan("main"))
+                .unwrap();
+            store.claim_job(id(0xbb)).unwrap().unwrap();
+            let cancel_cmd = command(0x45, "jobs.cancel");
+            store
+                .cancel_job(cancel_cmd, "jobs.cancel", job.public_id)
+                .unwrap()
+                .unwrap();
+
+            clock.set(T0 + RECEIPT_LIFE_MS + 1);
+            store.prune_receipts().unwrap();
+            assert!(store.stored_result(cancel_cmd).unwrap().is_some());
+
+            store.finish_job(job.id, JobState::Canceled, None).unwrap();
+            store.prune_receipts().unwrap();
+            assert!(store.stored_result(cancel_cmd).unwrap().is_none());
+        }
+
+        #[test]
+        fn amortized_sweep_prunes_expired_unretained_receipts_and_keeps_retained() {
+            let clock = Arc::new(FixedClock::at(T0));
+            let store = store(&clock);
+            let retained = command(0x46, "link.handoff.load");
+            let expired = command(0x47, "queue.clear");
+            store
+                .transact(move |tx, now_ms, _| {
+                    record_receipt_scoped(
+                        tx,
+                        &retained,
+                        "link.handoff.load",
+                        "null",
+                        now_ms,
+                        ReceiptScope::Retained(id(0x91)),
+                    )?;
+                    record_receipt(tx, &expired, "queue.clear", "null", now_ms)?;
+                    Ok(())
+                })
+                .unwrap();
+
+            clock.set(T0 + RECEIPT_LIFE_MS + 1);
+            // Reach receipt rowid 256 (amortized sweep boundary).
             store
                 .transact(|tx, now_ms, _| {
-                    for index in 2u16..=256 {
+                    for index in 3u16..=256 {
                         let mut bytes = [0u8; 16];
                         bytes[..2].copy_from_slice(&index.to_be_bytes());
                         let cmd = Command {
@@ -1751,7 +1787,8 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            assert!(store.stored_result(expired).unwrap().is_some());
+            assert!(store.stored_result(retained).unwrap().is_some());
+            assert!(store.stored_result(expired).unwrap().is_none());
         }
     }
 

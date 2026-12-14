@@ -26,7 +26,8 @@ fn token(scratch: &Scratch) -> String {
 fn announced(scratch: &Scratch) -> i64 {
     server_db(scratch, "hub")
         .query_row(
-            "SELECT count(*) FROM server_setting WHERE key LIKE 'player.%'",
+            "SELECT count(*) FROM session
+             WHERE peer_server_uuid IS NOT NULL AND revoked_at_ms IS NULL AND peer_has_player = 1",
             [],
             |row| row.get(0),
         )
@@ -828,7 +829,7 @@ async fn listens_of_one_hubs_library_are_not_sent_to_another() {
         assert_eq!(
             server_db(&scratch, "desk")
                 .query_row(
-                    "SELECT count(*) FROM server_setting WHERE key LIKE 'outbox.%'",
+                    "SELECT count(*) FROM observation_outbox WHERE target_library_uuid IS NOT NULL",
                     [],
                     |row| row.get::<_, i64>(0)
                 )

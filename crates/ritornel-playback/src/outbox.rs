@@ -14,7 +14,8 @@ use crate::store::{
     Staged, delivered, delivery_failed, delivery_quarantined, due_deliveries, forget_resume,
     staged_in, staged_record, staged_resumes,
 };
-use crate::{Clock, Error, QUARANTINED_AT_MS, ServerStore};
+use crate::{Clock, Error, ServerStore};
+use ritornel_domain::history::EndReason;
 use ritornel_store::history_record::{ContextId, LISTEN_RECORD_VERSION, ListenRecord};
 use ritornel_store::sqlite::snapshot;
 
@@ -60,15 +61,14 @@ fn is_permanent(error: &Error) -> bool {
 }
 
 /// The record a staged listen is sent as.
-pub(crate) fn record(
-    staged: &Staged,
-    actor: Option<crate::Id>,
-    handoff_mono_ms: Option<i64>,
-) -> Result<ListenRecord, Error> {
+pub(crate) fn record(staged: &Staged, actor: Option<crate::Id>) -> Result<ListenRecord, Error> {
     let ended = staged
         .ended
         .as_ref()
         .ok_or(Error::Corrupt("a listen to deliver that is still open"))?;
+    let handoff_mono_ms = (ended.end_reason == EndReason::Shutdown)
+        .then_some(ended.handoff_mono_ms)
+        .flatten();
     let started = &staged.started;
     let kind = started.context_kind.as_str();
     // A context that names nothing never carries an ID: one that does is
@@ -248,7 +248,7 @@ pub fn deliver_listens_to(
         let Some(listen_id) = delivery.listen_id else {
             let reason =
                 Error::Corrupt("corrupt observation_uuid in observation_outbox").to_string();
-            delivery_quarantined(server, delivery.row, reason.clone())?;
+            delivery_quarantined(server, delivery.row, reason.clone(), now)?;
             done.quarantined.push((None, reason));
             continue;
         };
@@ -257,7 +257,7 @@ pub fn deliver_listens_to(
             // A staged listen that cannot be read here is never sent.
             Err(unreadable @ Error::Corrupt(_)) => {
                 let reason = unreadable.to_string();
-                delivery_quarantined(server, delivery.row, reason.clone())?;
+                delivery_quarantined(server, delivery.row, reason.clone(), now)?;
                 done.quarantined.push((Some(listen_id), reason));
                 continue;
             }
@@ -280,13 +280,12 @@ pub fn deliver_listens_to(
             }
             Err(error) if is_permanent(&error) => {
                 let reason = error.to_string();
-                delivery_quarantined(server, delivery.row, reason.clone())?;
+                delivery_quarantined(server, delivery.row, reason.clone(), now)?;
                 done.quarantined.push((Some(listen_id), reason));
             }
             Err(error) => {
                 let wait = (1000_i64 << delivery.attempts.clamp(0, 20)).min(max_backoff_ms);
-                // Held short of quarantine, as the row is.
-                let at = now.saturating_add(wait).min(QUARANTINED_AT_MS - 1);
+                let at = now.saturating_add(wait);
                 delivery_failed(server, delivery.row, error.to_string(), at)?;
                 next_due_ms = Some(next_due_ms.map_or(at, |next| next.min(at)));
                 done.failed.push((listen_id, error.to_string()));
@@ -481,6 +480,15 @@ mod tests {
 
     /// Queues a closed listen whose delivery is next tried at `next_at_ms`.
     fn queue(server: &ServerStore, listen: Id, next_at_ms: i64) {
+        queue_with_quarantine(server, listen, next_at_ms, None);
+    }
+
+    fn queue_with_quarantine(
+        server: &ServerStore,
+        listen: Id,
+        next_at_ms: i64,
+        quarantined_at_ms: Option<i64>,
+    ) {
         server
             .transact(move |tx, _, _| {
                 tx.execute(
@@ -491,12 +499,12 @@ mod tests {
                        start_reason, start_position_ms, track_duration_ms, context_kind,
                        shuffle, checkpoint_position_ms, checkpoint_at_ms,
                        end_position_ms, end_reason, ended_at_ms,
-                       next_attempt_at_ms, queued_at_ms)
+                       next_attempt_at_ms, queued_at_ms, quarantined_at_ms)
                      VALUES (?1, zeroblob(16), zeroblob(16), zeroblob(16), zeroblob(16),
                        zeroblob(16), 'master', zeroblob(16), 1, 1000, 0, zeroblob(16),
                        'user_pick', 0, 1000, 'manual', 0, 1000, 1000,
-                       1000, 'finished', 1000, ?2, 1000)",
-                    (listen.as_bytes(), next_at_ms),
+                       1000, 'finished', 1000, ?2, 1000, ?3)",
+                    (listen.as_bytes(), next_at_ms, quarantined_at_ms),
                 )?;
                 Ok(())
             })
@@ -563,7 +571,7 @@ mod tests {
             ServerStore::open_in_memory(clock.clone(), Arc::new(CountingEntropy::default()))
                 .unwrap();
         let library = Id::from_bytes([0x34; 16]);
-        queue(&server, Id::from_bytes([0x29; 16]), QUARANTINED_AT_MS);
+        queue_with_quarantine(&server, Id::from_bytes([0x29; 16]), NOW, Some(NOW));
         let (due, next) = crate::store::due_deliveries(&server, library, NOW, PER_PASS).unwrap();
         assert!(due.is_empty());
         assert_eq!(next, None);
@@ -573,7 +581,7 @@ mod tests {
             (0, 0, 1)
         );
 
-        // A transient failure there is put off short of quarantine.
+        // Even when backoff saturates at i64::MAX, the row remains pending (not quarantined).
         clock.set(i64::MAX - 1);
         queue(&server, Id::from_bytes([0x2a; 16]), i64::MAX - 2);
         let delivered = deliver_listens_to(
@@ -589,7 +597,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(delivered.failed.len(), 1);
-        assert_eq!(delivered.next_due_ms, Some(QUARANTINED_AT_MS - 1));
+        assert_eq!(delivered.next_due_ms, Some(i64::MAX));
         let depths = outbox_depths(&server, NOW).unwrap();
         assert_eq!((depths.pending, depths.quarantined), (1, 1));
     }
@@ -607,7 +615,7 @@ mod tests {
         // longest backoff from now, and one quarantined.
         queue(&server, ahead, T0 + 10 * 24 * 60 * 60 * 1000);
         queue(&server, waiting, T0 + MAX_BACKOFF_MS);
-        queue(&server, Id::from_bytes([0x2b; 16]), QUARANTINED_AT_MS);
+        queue_with_quarantine(&server, Id::from_bytes([0x2b; 16]), T0, Some(T0));
         let delivered = deliver_listens_to(
             &server,
             &Destination {

@@ -60,9 +60,14 @@ impl Restore {
             migrate::run(&mut db, migrations, &SystemClock).unwrap();
             if file == "server.db" {
                 db.execute_batch(
-                    "INSERT INTO server_setting VALUES (1,'test','1');
-                    INSERT INTO service_session VALUES
-                    (1,'lastfm',zeroblob(16),'listener','synthetic-key',0,10,20,0)",
+                    r#"INSERT INTO server_setting VALUES (1,'test','1');
+                    INSERT INTO service_session
+                      (id,service,service_account_uuid,account_name,secret_session_key,
+                       subscriber,signed_in_at_ms,scrobble_from_ms,sign_in_again,
+                       scrobbling_place_json)
+                    VALUES
+                      (1,'lastfm',zeroblob(16),'listener','synthetic-key',0,10,20,0,
+                       '{"machine":"m","data_dir":"/d"}')"#,
                 )
                 .unwrap();
             } else {

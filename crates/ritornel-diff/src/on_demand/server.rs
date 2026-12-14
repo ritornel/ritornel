@@ -35,16 +35,13 @@ pub(super) fn expect_restore(
     {
         return Err("server.server_setting: expected a successful on-demand backup".into());
     }
-    let mut settings = db.execute(
-        "DELETE FROM server_setting WHERE key IN (
-         SELECT service || '.scrobbling_place' FROM service_session
-         WHERE scrobble_from_ms IS NOT NULL)",
-        [],
-    )?;
+    let mut settings = 0;
     counts.insert(
         "service_session",
         db.execute(
-            "UPDATE service_session SET scrobble_from_ms=NULL WHERE scrobble_from_ms IS NOT NULL",
+            "UPDATE service_session
+             SET scrobble_from_ms = NULL, scrobbling_place_json = NULL
+             WHERE scrobble_from_ms IS NOT NULL OR scrobbling_place_json = 'null'",
             [],
         )?,
     );
