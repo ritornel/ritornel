@@ -7184,12 +7184,284 @@ fn close_crashed_keeps_cleared_listener_null() {
     assert_eq!(row, (None, 0, None));
 }
 
+#[test]
+fn skip_while_paused_buffering_clears_stale_fetch() {
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0]);
+    rig.play(0);
+    let fetch = rig.player.wanted().unwrap();
+    rig.pause();
+    assert_eq!(rig.player.status(), Status::Paused);
+    assert!(rig.player.awaits(fetch));
+    assert_eq!(rig.player.awaited(), vec![rig.tracks[0]]);
+
+    rig.skip(Direction::Next);
+    assert_eq!(rig.player.status(), Status::Paused);
+    assert!(!rig.player.awaits(fetch));
+    assert!(rig.player.awaited().is_empty());
+    assert_eq!(rig.player.wanted(), None);
+}
+
+#[test]
+fn held_track_seek_and_output_recovery_keep_position() {
+    let mut rig = Rig::new();
+    rig.paused_with_output_closed(10_000);
+    rig.seek(45_000);
+    assert_eq!(rig.player.state().position_ms, 45_000);
+    assert_eq!(rig.player.state().output_failing, None);
+
+    rig.fake.refuse_output(true);
+    rig.resume();
+    let failed = rig.player.state();
+    assert_eq!(
+        (failed.status, failed.position_ms),
+        (Status::Paused, 45_000)
+    );
+    assert!(failed.output_failing.is_some());
+
+    rig.fake.refuse_output(false);
+    rig.resume();
+    let playing = rig.player.state();
+    assert_eq!(
+        (playing.status, playing.position_ms),
+        (Status::Playing, 45_000)
+    );
+    assert_eq!(playing.output_failing, None);
+    assert_eq!(rig.fake.loads().last(), Some(&(file(0), 45_000)));
+}
+
+#[test]
+fn fetch_after_buffering_seek_preserves_saved_position() {
+    let mut rig = Rig::new();
+    rig.elsewhere(&[0]);
+    rig.play(0);
+    rig.seek(45_000);
+    let fetch = rig.player.wanted().unwrap();
+    rig.fetched(fetch, Ok(()));
+
+    let session = playback_session(&rig.server, rig.player.player_id()).unwrap();
+    assert_eq!(session.position_ms, 45_000);
+}
+
+#[test]
+fn stale_reopen_after_idle_close_still_emits_began() {
+    let mut rig = Rig::new();
+    rig.paused_with_output_closed(60_000);
+    rig.resume();
+    rig.fake.go_stale();
+    rig.fake.advance(1_000);
+    rig.between_ticks(1_000);
+    let mut all_events = rig.player.tick(&rig.server, Some(&rig.library)).unwrap();
+    // The first tick reopens the stale stream; render a second of audio so
+    // the reopened span emits Began and check that the notification fires.
+    rig.fake.advance(1_000);
+    rig.between_ticks(1_000);
+    all_events.extend(rig.player.tick(&rig.server, Some(&rig.library)).unwrap());
+    assert!(
+        all_events
+            .iter()
+            .any(|event| matches!(event, super::PlayerEvent::Began { .. })),
+        "stale reopen dropped pending Began notification: {all_events:?}"
+    );
+}
+
+#[test]
+fn recovered_output_idle_closes_after_missing_track() {
+    #[derive(Debug)]
+    struct FailFirstOpen {
+        inner: super::LocalAudioBackend,
+        fail_open: bool,
+    }
+    impl super::Renderer for FailFirstOpen {
+        fn load(
+            &mut self,
+            path: &std::path::Path,
+            facts: super::FileFacts,
+            meta: &super::TrackMeta,
+            start_ms: u64,
+            span: u64,
+        ) -> Result<super::Format, super::RenderError> {
+            if self.fail_open {
+                self.fail_open = false;
+                return Err(super::RenderError::new("output", "no output device"));
+            }
+            self.inner.load(path, facts, meta, start_ms, span)
+        }
+        fn play(&mut self) {
+            self.inner.play();
+        }
+        fn pause(&mut self) {
+            self.inner.pause();
+        }
+        fn seek(&mut self, of: u64, position_ms: u64, span: u64) -> Result<(), super::RenderError> {
+            self.inner.seek(of, position_ms, span)
+        }
+        fn unload(&mut self) {
+            self.inner.unload();
+        }
+        fn close(&mut self) -> bool {
+            self.inner.close()
+        }
+        fn check_unchanged(&self, of: u64) -> Result<(), super::RenderError> {
+            self.inner.check_unchanged(of)
+        }
+        fn drain(&mut self) -> Vec<super::Event> {
+            self.inner.drain()
+        }
+        fn progress(&self) -> super::Progress {
+            self.inner.progress()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn set_volume(&mut self, volume: f32) {
+            self.inner.set_volume(volume);
+        }
+        fn set_replay_gain(&mut self, gain: super::ReplayGain) {
+            self.inner.set_replay_gain(gain);
+        }
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn rate(&self) -> u32 {
+            self.inner.rate()
+        }
+        fn channels(&self) -> u32 {
+            self.inner.channels()
+        }
+        fn output_runtime(&self) -> Option<super::OutputRuntime> {
+            self.inner.output_runtime()
+        }
+    }
+
+    let mut rig = Rig::new();
+    let setup = PlayerSetup {
+        server_id: rig.identity.server_id,
+        player_id: rig.identity.server_id,
+        device: None,
+        platform: None,
+        run: id(0x22),
+        clock: Arc::clone(&rig.clock) as Arc<dyn Clock>,
+        timekeeper: Arc::clone(&rig.keeper) as Arc<dyn crate::Timekeeper>,
+        entropy: rig.entropy.clone(),
+        checkpoint_every_ms: super::CHECKPOINT_EVERY_MS,
+        close_output_after_ms: super::CLOSE_OUTPUT_AFTER_MS,
+    };
+    let (mut player, _) = Player::restore(
+        setup,
+        Box::new(FailFirstOpen {
+            inner: super::LocalAudioBackend::new(super::Output::Null { speed: 1 }),
+            fail_open: true,
+        }),
+        &rig.server,
+        Some(&rig.library),
+    )
+    .unwrap();
+
+    // First play fails to open the output; output stays closed with output_failing set.
+    let req = rig.request("playback.play");
+    player
+        .play(
+            req,
+            PlayTracks {
+                tracks: vec![rig.tracks[0]],
+                start: Some(0),
+                context: (ContextKind::Manual, None),
+                actor: None,
+                shuffle: None,
+                known: true,
+            },
+            &rig.server,
+            Some(&rig.library),
+        )
+        .unwrap();
+    assert!(player.state().output_failing.is_some());
+    assert!(player.output_runtime().0.is_none());
+    assert!(!player.needs_tick());
+
+    // Resume opens the real null output before hitting the missing file on disk.
+    let req = rig.request("playback.resume");
+    player.resume(req, &rig.server, Some(&rig.library)).unwrap();
+    assert_eq!(player.status(), Status::Stopped);
+    assert!(player.state().output_failing.is_some());
+    assert!(player.output_runtime().0.is_some());
+    assert!(player.needs_tick());
+
+    // After CLOSE_OUTPUT_AFTER_MS, ticking closes the recovered output cleanly.
+    rig.between_ticks(super::CLOSE_OUTPUT_AFTER_MS + 1_000);
+    player.tick(&rig.server, Some(&rig.library)).unwrap();
+    assert!(player.output_runtime().0.is_none());
+    assert!(!player.needs_tick());
+}
+
+#[test]
+fn idle_close_keeps_next_track_fetch_awaited() {
+    let mut rig = Rig::new();
+    rig.elsewhere(&[1]);
+    rig.play(0);
+    rig.pass(1_000);
+    let fetch = rig.player.wanted().unwrap();
+    assert!(fetch.next);
+
+    rig.pause();
+    let closes_before = rig.fake.closes();
+    rig.pass(super::CLOSE_OUTPUT_AFTER_MS + 1_000);
+    assert_eq!(rig.fake.closes(), closes_before + 1);
+    assert!(rig.player.awaits(fetch));
+    assert_eq!(rig.player.awaited(), vec![rig.tracks[1]]);
+
+    rig.resume();
+    assert!(rig.player.awaits(fetch));
+}
+
+#[test]
+fn failed_auto_advance_keeps_auto_advance_start_reason() {
+    let mut rig = Rig::new();
+    let req = rig.request("playback.play");
+    let catalog = failed_call_says::refusing(&rig.library, rig.tracks[1]);
+    rig.player
+        .play(
+            req,
+            PlayTracks {
+                tracks: vec![rig.tracks[0], rig.tracks[1]],
+                start: Some(0),
+                context: (ContextKind::Album, None),
+                actor: None,
+                shuffle: None,
+                known: true,
+            },
+            &rig.server,
+            Some(&catalog),
+        )
+        .unwrap();
+    rig.fake.advance(240_000);
+    rig.between_ticks(240_000);
+
+    let catalog = failed_call_says::refusing(&rig.library, rig.tracks[1]);
+    let _ = rig.player.tick(&rig.server, Some(&catalog));
+    assert_eq!(rig.player.status(), Status::Paused);
+    assert_eq!(rig.player.current_appearance(), Some(rig.tracks[1]));
+
+    rig.resume();
+    rig.pass(1_000);
+    rig.stop();
+    let second = rig
+        .staged()
+        .into_iter()
+        .find(|listen| listen.started.appearance == rig.tracks[1])
+        .unwrap();
+    assert_eq!(
+        second.started.start_reason,
+        ritornel_domain::history::StartReason::AutoAdvance
+    );
+}
+
 /// What a call said before it failed is said by settling the player.
 mod failed_call_says {
     use super::super::PlayerEvent;
     use super::*;
 
-    fn refusing(library: &LibraryStore, appearance: Id) -> FailSecondTrack<'_> {
+    pub(super) fn refusing(library: &LibraryStore, appearance: Id) -> FailSecondTrack<'_> {
         FailSecondTrack {
             inner: library,
             fail_appearance: appearance,

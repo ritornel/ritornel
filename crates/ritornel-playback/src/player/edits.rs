@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use ritornel_domain::history::{ContextKind, EndReason, StartReason};
 
-use super::{Done, Phase, Player, Request, Summary, no_library};
+use super::{Done, Player, Request, Summary, no_library};
 use crate::catalog::Catalog;
 use crate::queue::{Queue, QueueWrite, Random, Repeat, Where};
 use crate::renderer::VolumeAsked;
@@ -233,7 +233,7 @@ impl Player {
         match self.queue.first() {
             Some(first) => self.go_to(first, reason, server, library),
             None => {
-                self.phase = Phase::Stopped;
+                self.stop_phase(0);
                 Ok(())
             }
         }
@@ -392,7 +392,7 @@ impl Player {
         self.leave(server, EndReason::Jump);
         self.current = Some(index);
         self.user_pick();
-        self.start(server, library)?;
+        self.start(StartReason::UserPick, server, library)?;
         self.changed();
         self.receipt(server, request)
     }
@@ -466,14 +466,14 @@ impl Player {
             Err(done) => return Ok(done),
         };
         if waits {
-            self.position_ms = 0;
+            self.phase.set_unloaded_position(0);
             self.resume_listen = None;
             self.display = self.read_display(Some(library));
         }
         self.queue_changed();
         if plays {
             self.user_pick();
-            self.start(server, library)?;
+            self.start(StartReason::UserPick, server, library)?;
         }
         self.changed();
         Ok(Done {
@@ -546,7 +546,7 @@ impl Player {
             self.user_pick();
             match (self.current, library) {
                 (Some(_), Some(library)) if self.status().wants_sound() => {
-                    self.start(server, library)?;
+                    self.start(StartReason::UserPick, server, library)?;
                 }
                 // With no library to open it, it waits paused.
                 (Some(_), library) => {
@@ -554,7 +554,7 @@ impl Player {
                     self.display = self.read_display(library);
                 }
                 (None, _) => {
-                    self.phase = Phase::Stopped;
+                    self.stop_phase(0);
                     self.display = None;
                 }
             }
@@ -680,8 +680,7 @@ impl Player {
             Wrote::Done { answer, .. } => answer,
             Wrote::Replayed(answer) => return Ok((answer, true)),
         };
-        self.phase = Phase::Stopped;
-        self.position_ms = 0;
+        self.stop_phase(0);
         self.resume_listen = None;
         self.display = None;
         self.queue_changed();
