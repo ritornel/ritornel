@@ -19,7 +19,7 @@ use super::{
     Backend, Folder, Now, SIGNALS, Signal, Signals, Watch, WatchRun, heard, receive, tick,
 };
 use crate::data_dir::DataDir;
-use crate::dispatch::{Core, Stores};
+use crate::dispatch::{Core, OpenedStores};
 use crate::session::{Session, SessionGrant};
 use crate::testing::{PNG, Scratch, SetClock};
 
@@ -117,7 +117,7 @@ impl Rig {
             ..WatchRun::on()
         };
         let core = Core::new(
-            Stores::new(store, None),
+            OpenedStores::new(store, None),
             &identity,
             &dir,
             verifier,
@@ -1387,7 +1387,7 @@ fn a_server_that_is_not_the_hub_watches_nothing() {
     let (identity, issued) = store.ensure_identity("desk").unwrap();
     let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
     let core = Core::new(
-        Stores::new(store, None),
+        OpenedStores::new(store, None),
         &identity,
         &dir,
         verifier,

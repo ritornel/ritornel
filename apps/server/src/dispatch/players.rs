@@ -481,24 +481,9 @@ impl Core {
         }
     }
 
-    pub(super) fn players_list(&self) -> Result<PlayersList, RpcError> {
+    fn local_players_list(&self, include_peers: bool) -> PlayersList {
         let mut players = Vec::new();
-        if let Some(up) = self.uplink() {
-            if !up.away() {
-                match up.call("players.list", serde_json::json!({})) {
-                    Ok(answer) => {
-                        let mut list: PlayersList = serde_json::from_value(answer)
-                            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
-                        for p in &mut list.players {
-                            p.is_local = p.player_id == self.server_id.into();
-                        }
-                        return Ok(list);
-                    }
-                    Err(error) if error.known_kind() == ErrorCode::Unavailable => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        } else {
+        if include_peers {
             players.extend(
                 lock(&self.players.peers)
                     .iter()
@@ -529,7 +514,38 @@ impl Core {
             );
         }
         players.extend(self.external_rows());
-        Ok(PlayersList { players })
+        PlayersList { players }
+    }
+
+    pub(super) async fn players_list_async(&self) -> Result<PlayersList, RpcError> {
+        let Some(up) = self.uplink() else {
+            return Ok(self.local_players_list(true));
+        };
+        if !up.away() {
+            match up.call_async("players.list", serde_json::json!({})).await {
+                Ok(answer) => {
+                    let mut list: PlayersList = serde_json::from_value(answer)
+                        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+                    for p in &mut list.players {
+                        p.is_local = p.player_id == self.server_id.into();
+                    }
+                    return Ok(list);
+                }
+                Err(error) if error.known_kind() == ErrorCode::Unavailable => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self.local_players_list(false))
+    }
+
+    pub(super) fn players_list(&self) -> Result<PlayersList, RpcError> {
+        if self.uplink().is_some() {
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                "async RPC method requires dispatch_request_async",
+            ));
+        }
+        Ok(self.local_players_list(true))
     }
 
     pub(super) fn player_connected(

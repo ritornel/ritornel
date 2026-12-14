@@ -171,11 +171,7 @@ impl Core {
                 .map_err(text),
             false,
         );
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(library) = library.as_ref() {
+        if let Some(library) = self.library_in(stores) {
             let lost = record_dismissal(server)
                 .map_err(text)
                 .map(|dismissal| dismissal.map_or(i64::MIN, |held| held.through_revision))
@@ -253,11 +249,8 @@ impl Core {
     ) -> Result<Dismissed, RpcError> {
         // With no library there is no scrobble to set aside, and the
         // dismissal changes nothing.
-        let revision = stores
-            .library
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
+        let revision = self
+            .library_in(stores)
             .map(|library| library.meta().map(|meta| meta.revision))
             .transpose()
             .map_err(crate::Error::Library)

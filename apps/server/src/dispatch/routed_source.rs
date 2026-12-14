@@ -94,6 +94,12 @@ fn written_params(method: &str, params: &Value) -> Result<Box<str>, RpcError> {
     Ok(written)
 }
 
+/// Whether `prepare_player_call` may read `LibraryStore` or inspect parameters
+/// for `method` before forwarding a player call to a linked satellite.
+pub(super) fn needs_prepare(method: &str) -> bool {
+    matches!(method, PlaybackPlay::NAME | QueueEdit::NAME)
+}
+
 impl Core {
     pub(super) fn prepare_player_call(
         &self,
@@ -167,7 +173,7 @@ impl Core {
                     ));
                 }
                 let library = self
-                    .with_stores(|s| s.library_read().clone())
+                    .with_stores(|s| self.library_in(s))
                     .ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "the server is stopping"))?
                     .ok_or_else(|| list_error(ritornel_engine::Error::NoLibrary.into()))?;
                 let resolved = library.resolve_playback_query(

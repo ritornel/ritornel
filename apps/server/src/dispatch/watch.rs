@@ -13,7 +13,7 @@ use ritornel_engine::{Command, Fingerprint, JobState, NewJob, SettingChange, Wri
 use serde::Serialize;
 use tracing::{info, warn};
 
-use super::{Core, ServerRole, Stores, lock};
+use super::{Core, Stores};
 use crate::watch::{Folder, Rescan, Signal, WATCHER_PANIC_STATUS, Watching};
 
 const WATCHING_DISABLED: &str = "watching is turned off";
@@ -84,7 +84,7 @@ impl Core {
         if !self.watching().is_some_and(|watching| watching.run().on) {
             return Some("this run of the server does not watch".to_owned());
         }
-        if lock(&self.this).role != ServerRole::Hub {
+        if !self.is_hub() {
             return Some("this server is not the library's hub".to_owned());
         }
         match stores.server().watching() {

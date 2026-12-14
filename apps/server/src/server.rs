@@ -22,7 +22,7 @@ use crate::credential::{self, Credential};
 use crate::data_dir::HeldDir;
 #[cfg(feature = "transcode")]
 use crate::dispatch::Transcodes;
-use crate::dispatch::{Core, CoreServices, Stores};
+use crate::dispatch::{Core, CoreServices, OpenedStores};
 use crate::jobs::Worker;
 use crate::listener::{self, Listening};
 use crate::playback;
@@ -366,7 +366,7 @@ impl Server {
         let musicbrainz_url = run.musicbrainz_url.as_deref();
         #[cfg(not(any(test, feature = "test-hooks")))]
         let musicbrainz_url = None;
-        let stores = Stores::new(store, library);
+        let stores = OpenedStores::new(store, library);
         let core = Core::new(
             stores,
             &identity,

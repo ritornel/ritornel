@@ -53,7 +53,7 @@ impl Core {
             .with_reason(ErrorReason::ExportFolderMissing));
         }
         let at_ms = self.clock.now_ms();
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             let unwritten = |error: String| {
                 warn!(%error, "an export failed");
                 RpcError::new(ErrorCode::Unavailable, error).with_reason(ErrorReason::ExportFailed)

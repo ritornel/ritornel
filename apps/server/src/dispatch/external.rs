@@ -562,7 +562,7 @@ impl Core {
         }
         self.with_stores(|stores| {
             for id in other_players(&stores.server, self.server_id)? {
-                let named = match stores.library_read().as_ref() {
+                let named = match self.library_in(stores) {
                     Some(library) => library.history().player_name(id)?,
                     None => None,
                 };
@@ -601,7 +601,7 @@ impl Core {
             checkpoint_every_ms: CHECKPOINT_EVERY_MS,
             close_output_after_ms: CLOSE_OUTPUT_AFTER_MS,
         };
-        let library = stores.library_read();
+        let library = self.library_in(stores);
         let open = Arc::new(OpenCancel::default());
         let (mut player, _) = Player::restore(
             setup,
@@ -696,7 +696,7 @@ impl Core {
             RpcError::new(ErrorCode::Unsupported, "no such player is on the network")
                 .with_reason(ErrorReason::NoPlayer)
         })?);
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             library
                 .history()
                 .ensure_external_player(self.server_id, id, &seen.name)

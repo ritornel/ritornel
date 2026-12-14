@@ -147,14 +147,14 @@ impl Core {
         stores: &Stores,
         params: &DiscsParams,
     ) -> Result<DiscList, RpcError> {
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             library.discs(params).map_err(answer_refused)
         })
     }
 
     /// `curation.list`.
     pub(super) fn curation_list(&self, stores: &Stores) -> Result<CurationList, RpcError> {
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             library.curation_list().map_err(answer_refused)
         })
     }
@@ -182,7 +182,7 @@ impl Core {
         stores: &Stores,
         params: &ProposalGetParams,
     ) -> Result<ProposalGot, RpcError> {
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             let (revision, proposal) = library
                 .proposal(params.proposal_id.into())
                 .map_err(answer_refused)?;
@@ -211,10 +211,10 @@ impl Core {
                 ErrorCode::Invalid,
                 "preview choices or an undo, not both",
             )),
-            (false, true) => Self::library(stores, |library| {
+            (false, true) => self.library(stores, |library| {
                 library.preview(&params.choices).map_err(answer_refused)
             }),
-            (true, false) => Self::library(stores, |library| {
+            (true, false) => self.library(stores, |library| {
                 library
                     .preview_undo(
                         &params
@@ -242,7 +242,7 @@ impl Core {
         let key = params.command_id;
         let request = command_write::<CurationApply>(key, apply, session)?;
         let confirmations = params.answers.clone();
-        let written = Self::library(stores, |library| {
+        let written = self.library(stores, |library| {
             library
                 .confirm(request, confirmations, move |rev, answers, moved| {
                     answered(
@@ -279,7 +279,7 @@ impl Core {
             .iter()
             .map(|&id| id.into())
             .collect::<Vec<_>>();
-        let written = Self::library(stores, |library| {
+        let written = self.library(stores, |library| {
             library
                 .undo(request, answers, move |rev, undone, moved| {
                     answered(
@@ -310,7 +310,7 @@ impl Core {
         let key = params.command_id;
         let request = command_write::<CurationApply>(key, apply, session)?;
         let params = params.clone();
-        let written = Self::library(stores, |library| {
+        let written = self.library(stores, |library| {
             library
                 .decline(request, params, move |rev, said, moved| {
                     answered(
@@ -347,7 +347,7 @@ impl Core {
             .iter()
             .map(|&id| id.into())
             .collect::<Vec<_>>();
-        let written = Self::library(stores, |library| {
+        let written = self.library(stores, |library| {
             library
                 .keep_apart(request, releases, move |rev, answer, moved| {
                     answered(
@@ -372,7 +372,7 @@ impl Core {
         stores: &Stores,
         params: AnswersParams,
     ) -> Result<AnswerList, RpcError> {
-        Self::library(stores, |library| library.answers(params).map_err(refused))
+        self.library(stores, |library| library.answers(params).map_err(refused))
     }
 
     /// `curation.answer`: one answer, and what it rested on.
@@ -381,7 +381,7 @@ impl Core {
         stores: &Stores,
         params: &AnswerParams,
     ) -> Result<AnswerGot, RpcError> {
-        Self::library(stores, |library| {
+        self.library(stores, |library| {
             library.answer(params.decision_id.into()).map_err(refused)
         })
     }
@@ -389,7 +389,7 @@ impl Core {
     /// `library.settings`: whether the library may be asked about, and
     /// whether a call said so.
     pub(super) fn library_settings(&self, stores: &Stores) -> Result<LibrarySettings, RpcError> {
-        let set = Self::library(stores, |library| library.lookups_set().map_err(refused))?;
+        let set = self.library(stores, |library| library.lookups_set().map_err(refused))?;
         Ok(settings(set))
     }
 
@@ -409,7 +409,7 @@ impl Core {
         };
         let key = params.command_id;
         let request = command_write::<LibrarySetSettings>(key, params, session)?;
-        let written = Self::library(stores, |library| {
+        let written = self.library(stores, |library| {
             library
                 .set_lookups(request, enabled, move |rev| {
                     let set = LibrarySettingsSet {
@@ -444,7 +444,7 @@ impl Core {
         };
         let request = command_write::<LibraryEditMetadata>(params.command_id, params, session)?;
         let field = params.field.as_stored();
-        let projected = Self::library(stores, |library| {
+        let projected = self.library(stores, |library| {
             match &params.value {
                 Some(value) => library.set_metadata_edit(request, kind, entity, field, value),
                 None => library
@@ -473,7 +473,7 @@ impl Core {
             if super::lock(&core.sessions).closed {
                 return Err(stopping());
             }
-            core.with_stores(|stores| Self::library(stores, |library| work(library)))
+            core.with_stores(|stores| core.library(stores, |library| work(library)))
                 .ok_or_else(stopping)?
         })
         .await
@@ -654,9 +654,9 @@ mod tests {
     use ritornel_source::{BoxFuture, Catalogue, Error, Question, Reply};
     use serde_json::{Value, json};
 
-    use super::{Core, Stores};
+    use super::Core;
     use crate::data_dir::DataDir;
-    use crate::dispatch::CoreServices;
+    use crate::dispatch::{CoreServices, OpenedStores};
     use crate::session::{Session, SessionGrant};
     use crate::testing::{Scratch, SetClock};
 
@@ -861,7 +861,7 @@ mod tests {
         let (identity, issued) = store.ensure_identity("desk").unwrap();
         let (_, verifier) = crate::credential::ensure(&store, &dir.credential(), issued).unwrap();
         let core = Core::new(
-            Stores::new(store, None),
+            OpenedStores::new(store, None),
             &identity,
             &dir,
             verifier,

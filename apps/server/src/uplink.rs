@@ -288,20 +288,6 @@ impl Uplink {
         }
     }
 
-    /// Runs `work` on the server's runtime and waits for it: for at most
-    /// `wait`, if given, and never past the stop's deadline, though the
-    /// stop began after the wait did. `None` if the wait ran out first.
-    /// Past the deadline `work` is not begun, so no call is sent then.
-    fn wait_on<T>(
-        &self,
-        wait: Option<std::time::Duration>,
-        work: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        // The timers are made inside the runtime: a caller may be a thread
-        // of the server's own, outside it, such as the outbox's.
-        self.runtime.block_on(self.wait_async(wait, work))
-    }
-
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn renamed(&self, name: &str) {
         self.name.send_if_modified(|held| {
@@ -358,18 +344,23 @@ impl Uplink {
     /// connection becomes the server's own.
     pub(crate) fn confirm_token(&self) -> Result<(), RpcError> {
         use ritornel_contract::methods::{LinkConfirm, Method};
-        let client = Arc::new(
-            self.wait_on(None, self.connect(None, true))
-                .ok_or_else(|| self.stopping())?
-                .map_err(|_| self.unreachable())?,
-        );
-        let (confirmed, _) = self.ask(&client, LinkConfirm::NAME, serde_json::json!({}));
-        self.answer(confirmed)?;
-        let mut own = lock(&self.own);
-        if !self.ended() {
-            *own = Some(client);
-        }
-        Ok(())
+        self.runtime.block_on(async {
+            let client = Arc::new(
+                self.wait_async(None, self.connect(None, true))
+                    .await
+                    .ok_or_else(|| self.stopping())?
+                    .map_err(|_| self.unreachable())?,
+            );
+            let (confirmed, _) = self
+                .ask_async(&client, LinkConfirm::NAME, serde_json::json!({}))
+                .await;
+            self.answer(confirmed)?;
+            let mut own = lock(&self.own);
+            if !self.ended() {
+                *own = Some(client);
+            }
+            Ok(())
+        })
     }
 
     /// The hub this link is to.
@@ -739,41 +730,30 @@ impl Uplink {
         }
     }
 
-    /// Sends a client's library call to the hub, unchanged, on the
-    /// session's own connection, and returns the hub's answer. It waits,
-    /// so it runs where waiting is allowed.
-    pub(crate) fn forward(
+    async fn call_with_retry<Get, Fut, DropFn>(
         &self,
-        session: &Arc<Session>,
         method: &str,
-        params: Option<Value>,
-    ) -> Result<Value, RpcError> {
-        let params = params.unwrap_or(Value::Object(serde_json::Map::new()));
-        // A connection that was lost is found out by using it. The call
-        // is sent once more on a new one: a command carries its
-        // idempotency key, so the hub never carries it out twice, and a
-        // view that went with the old connection is reported expired.
+        params: Value,
+        mut get: Get,
+        mut on_lost: DropFn,
+    ) -> Result<Value, RpcError>
+    where
+        Get: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<Client>, RpcError>>,
+        DropFn: FnMut(&Arc<Client>),
+    {
         let mut result = None;
         for _ in 0..2 {
             if self.stopped() {
                 return Err(self.stopping());
             }
-            let client = self.session_client(session, Subscribe::OnConnect)?;
-            let (sent, again) = self.ask(&client, method, params.clone());
+            let client = get().await?;
+            let (sent, again) = self.ask_async(&client, method, params.clone()).await;
             let lost =
                 matches!(&sent, Err(error) if !matches!(error, ritornel_client::Error::Call(_)));
             result = Some(sent);
             if lost {
-                // Only the connection that was lost: another call may
-                // have opened a new one meanwhile. Its relay marks the
-                // session to be subscribed again.
-                let mut sessions = lock(&self.sessions);
-                if sessions
-                    .get(&session.id())
-                    .is_some_and(|held| Arc::ptr_eq(held, &client))
-                {
-                    sessions.remove(&session.id());
-                }
+                on_lost(&client);
             }
             if !(lost && again) {
                 break;
@@ -785,20 +765,73 @@ impl Uplink {
         }
     }
 
+    /// Removes `session`'s hub connection if it is still `client`.
+    fn evict_session_client(&self, session: &Session, client: &Arc<Client>) {
+        let mut sessions = lock(&self.sessions);
+        if sessions
+            .get(&session.id())
+            .is_some_and(|held| Arc::ptr_eq(held, client))
+        {
+            sessions.remove(&session.id());
+        }
+    }
+
+    /// Sends a client's library call to the hub, unchanged, on the
+    /// session's own connection, and returns the hub's answer.
+    pub(crate) async fn forward_async(
+        &self,
+        session: &Arc<Session>,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
+        let params = params.unwrap_or(Value::Object(serde_json::Map::new()));
+        // A connection that was lost is found out by using it. The call
+        // is sent once more on a new one: a command carries its
+        // idempotency key, so the hub never carries it out twice, and a
+        // view that went with the old connection is reported expired.
+        self.call_with_retry(
+            method,
+            params,
+            || self.session_client_async(session, Subscribe::OnConnect),
+            |client| {
+                // Only the connection that was lost: another call may
+                // have opened a new one meanwhile. Its relay marks the
+                // session to be subscribed again.
+                self.evict_session_client(session, client);
+            },
+        )
+        .await
+    }
+
+    /// Blocking wrapper over [`Self::forward_async`] for synchronous callers
+    /// running off async workers.
+    pub(crate) fn forward(
+        &self,
+        session: &Arc<Session>,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RpcError> {
+        self.runtime
+            .block_on(self.forward_async(session, method, params))
+    }
+
     /// Makes one call on a connection and waits for its answer, for at
     /// most [`call_wait`](Self::call_wait), and never past a stop's deadline. A connection
     /// whose hub has gone without closing it, as one does when the network
     /// drops, would otherwise be waited on for good. Also says whether the
     /// call may be sent again at once on a new connection: not after a
     /// wait that ran out, which would double it.
-    fn ask(
+    async fn ask_async(
         &self,
         client: &Client,
         method: &str,
         params: Value,
     ) -> (Result<Value, ritornel_client::Error>, bool) {
         let wait = wait_for(method, self.call_wait);
-        match self.wait_on(Some(wait), client.call_raw(method, params)) {
+        match self
+            .wait_async(Some(wait), client.call_raw(method, params))
+            .await
+        {
             Some(answer) => (answer, true),
             None => (
                 Err(ritornel_client::Error::Transport(if self.stopped() {
@@ -816,9 +849,10 @@ impl Uplink {
     /// hub's events, and need not call first. The hub not answering is
     /// not an error here: the next call says so, and the session is
     /// subscribed once the hub answers.
-    pub(crate) fn subscribe(&self, session: &Arc<Session>, player: Option<Id>) {
+    pub(crate) async fn subscribe_async(&self, session: &Arc<Session>, player: Option<Id>) {
         if self
-            .session_client(session, Subscribe::Player(player))
+            .session_client_async(session, Subscribe::Player(player))
+            .await
             .is_err()
         {
             self.cut.mark(session);
@@ -827,18 +861,19 @@ impl Uplink {
 
     /// The session's connection, opened if it is not. A new one, or one
     /// asked to, is subscribed to the hub's topics the session has.
-    fn session_client(
+    async fn session_client_async(
         &self,
         session: &Arc<Session>,
         subscribe: Subscribe,
     ) -> Result<Arc<Client>, RpcError> {
-        let _updating = lock(&session.upstream);
+        let _updating = session.upstream.lock().await;
         let held = lock(&self.sessions).get(&session.id()).cloned();
         let (client, subscribe) = match held {
             Some(client) => (client, subscribe),
             None => {
                 let mut client = self
-                    .wait_on(None, self.connect(None, true))
+                    .wait_async(None, self.connect(None, true))
+                    .await
                     .ok_or_else(|| self.stopping())?
                     .map_err(|_| self.unreachable())?;
                 let events = client.take_events();
@@ -879,7 +914,7 @@ impl Uplink {
                 continue;
             }
             let params = topics_params(player, topics);
-            match self.ask(&client, "events.subscribe", params) {
+            match self.ask_async(&client, "events.subscribe", params).await {
                 (Ok(_), _) => {}
                 // The hub refused: asking again would be refused again.
                 (Err(ritornel_client::Error::Call(error)), _) => {
@@ -889,14 +924,7 @@ impl Uplink {
                 // one, and the session is subscribed on another later.
                 (Err(error), _) => {
                     warn!(%error, "the hub's events could not be subscribed to");
-                    let mut sessions = lock(&self.sessions);
-                    if sessions
-                        .get(&session.id())
-                        .is_some_and(|held| Arc::ptr_eq(held, &client))
-                    {
-                        sessions.remove(&session.id());
-                    }
-                    drop(sessions);
+                    self.evict_session_client(session, &client);
                     self.cut.mark(session);
                     return Err(self.unreachable());
                 }
@@ -906,50 +934,44 @@ impl Uplink {
     }
 
     /// Calls the hub on the server's own connection, opening it if it is
-    /// not open. It waits, so it runs where waiting is allowed.
-    pub(crate) fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let mut result = None;
-        for _ in 0..2 {
-            if self.stopped() {
-                return Err(self.stopping());
-            }
-            let held = lock(&self.own).clone();
-            let client = match held {
-                Some(client) => client,
-                None => {
-                    let client = Arc::new(
-                        self.wait_on(None, self.connect(None, true))
-                            .ok_or_else(|| self.stopping())?
-                            .map_err(|_| self.unreachable())?,
-                    );
-                    let mut own = lock(&self.own);
-                    if self.ended() {
-                        return Err(self.stopping());
-                    }
-                    *own = Some(Arc::clone(&client));
-                    client
+    /// not open.
+    pub(crate) async fn call_async(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.call_with_retry(
+            method,
+            params,
+            || async {
+                if let Some(client) = lock(&self.own).clone() {
+                    return Ok(client);
                 }
-            };
-            let (sent, again) = self.ask(&client, method, params.clone());
-            let lost =
-                matches!(&sent, Err(error) if !matches!(error, ritornel_client::Error::Call(_)));
-            result = Some(sent);
-            if lost {
+                let client = Arc::new(
+                    self.wait_async(None, self.connect(None, true))
+                        .await
+                        .ok_or_else(|| self.stopping())?
+                        .map_err(|_| self.unreachable())?,
+                );
+                let mut own = lock(&self.own);
+                if self.ended() {
+                    return Err(self.stopping());
+                }
+                *own = Some(Arc::clone(&client));
+                Ok(client)
+            },
+            |client| {
                 // Only the connection that was lost: another thread may
                 // have opened a new one meanwhile.
                 let mut own = lock(&self.own);
-                if own.as_ref().is_some_and(|held| Arc::ptr_eq(held, &client)) {
+                if own.as_ref().is_some_and(|held| Arc::ptr_eq(held, client)) {
                     *own = None;
                 }
-            }
-            if !(lost && again) {
-                break;
-            }
-        }
-        match result {
-            Some(result) => self.answer(result),
-            None => Err(self.unreachable()),
-        }
+            },
+        )
+        .await
+    }
+
+    /// Blocking wrapper over [`Self::call_async`] for synchronous callers
+    /// running off async workers.
+    pub(crate) fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.runtime.block_on(self.call_async(method, params))
     }
 
     /// Converts a reply on the follower's dedicated hub connection without
@@ -976,7 +998,11 @@ impl Uplink {
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
-        self.follower_answer(self.ask(client, method, params).0)
+        self.follower_answer(
+            self.runtime
+                .block_on(self.ask_async(client, method, params))
+                .0,
+        )
     }
 
     /// Runs `work`, for what goes to the hub other than calls, such as a master
@@ -988,8 +1014,13 @@ impl Uplink {
     /// Tells the hub that the session no longer follows these topics, on
     /// its connection, if it has one: the hub stops sending what would
     /// only be dropped here.
-    pub(crate) fn unsubscribe(&self, session: &Arc<Session>, player: Option<Id>, topics: &[Topic]) {
-        let _updating = lock(&session.upstream);
+    pub(crate) async fn unsubscribe_async(
+        &self,
+        session: &Arc<Session>,
+        player: Option<Id>,
+        topics: &[Topic],
+    ) {
+        let _updating = session.upstream.lock().await;
         let topics: Vec<_> = topics
             .iter()
             .filter(|t| player.is_some() || HUB_TOPICS.contains(t))
@@ -1004,10 +1035,10 @@ impl Uplink {
             return;
         };
         let params = topics_params(player, topics.into_iter().cloned());
-        if let (Err(error), _) = self.ask(&client, "events.unsubscribe", params) {
+        if let (Err(error), _) = self.ask_async(&client, "events.unsubscribe", params).await {
             warn!(%error, "the hub's events could not be unsubscribed from");
             if !matches!(error, ritornel_client::Error::Call(_)) {
-                lock(&self.sessions).remove(&session.id());
+                self.evict_session_client(session, &client);
                 self.cut.mark(session);
             }
         }
@@ -1016,9 +1047,13 @@ impl Uplink {
     /// Subscribes each session that follows the hub's events but is not
     /// subscribed at the hub: its connection closed, or none could be
     /// opened or subscribed. A connection is opened where there is none.
-    /// One the hub does not answer for yet waits for the next try. It
-    /// waits, so it runs where waiting is allowed.
-    pub(crate) fn restore(&self) {
+    /// One the hub does not answer for yet waits for the next try.
+    pub(crate) async fn restore_async(&self) {
+        // Draining before awaiting is safe while this future is only dropped
+        // when the server is stopping or this uplink has ended: after a
+        // re-join, `follow_hub` marks every open session that follows the hub's
+        // events again through `uplink.reconnect`. Any new `select!` arm that
+        // can drop this future must preserve that invariant.
         let cut: Vec<Weak<Session>> = lock(&self.cut.sessions)
             .drain()
             .map(|(_, held)| held)
@@ -1028,10 +1063,20 @@ impl Uplink {
             if session.is_closed() || followed(&session).is_empty() {
                 continue;
             }
-            if self.session_client(&session, Subscribe::All).is_err() {
+            if self
+                .session_client_async(&session, Subscribe::All)
+                .await
+                .is_err()
+            {
                 self.cut.mark(&session);
             }
         }
+    }
+
+    /// Blocking wrapper over [`Self::restore_async`] for synchronous callers
+    /// running off async workers.
+    pub(crate) fn restore(&self) {
+        self.runtime.block_on(self.restore_async());
     }
 
     /// Opens a hub event stream for the internal media-target follower,
@@ -1055,18 +1100,9 @@ impl Uplink {
 
     #[cfg(feature = "media-session")]
     async fn subscribe_media_topics(&self, client: &Client, player: Id) -> bool {
-        let wait = wait_for("events.subscribe", self.call_wait);
         for (scope, topic) in [(Some(player), Topic::Playback), (None, Topic::Players)] {
             let params = topics_params(scope, [topic]);
-            let sent = self
-                .wait_async(Some(wait), client.call_raw("events.subscribe", params))
-                .await
-                .unwrap_or_else(|| {
-                    Err(ritornel_client::Error::Transport(format!(
-                        "no answer in {} seconds",
-                        wait.as_secs()
-                    )))
-                });
+            let (sent, _) = self.ask_async(client, "events.subscribe", params).await;
             if let Err(error) = self.follower_answer(sent) {
                 warn!(%error, "the hub refused to send its events");
                 return false;
@@ -1254,16 +1290,15 @@ pub(crate) async fn follow(core: std::sync::Arc<crate::dispatch::Core>) {
     }
 }
 
-/// Subscribes again, on a thread where waiting is allowed, the sessions
-/// whose connection the hub closed, if there are any and the hub answers
-/// as last found: a hub that does not is tried by the ping alone.
+/// Subscribes again the sessions whose connection the hub closed, if there are
+/// any and the hub answers as last found: a hub that does not is tried by the
+/// ping alone.
 async fn restore(uplink: &Arc<Uplink>) {
     let answers = lock(&uplink.reach).answers == Some(true);
     if !answers || lock(&uplink.cut.sessions).is_empty() || uplink.stopped() {
         return;
     }
-    let uplink = Arc::clone(uplink);
-    let _ = tokio::task::spawn_blocking(move || uplink.restore()).await;
+    uplink.restore_async().await;
 }
 
 /// Maximum concurrent read-only diagnostic calls (`ops.runtime`,
@@ -1869,22 +1904,16 @@ mod relay_tests {
     /// Subscribing and unsubscribing a session's topics of the hub's own
     /// player leaves `playerId` out, as the contract asks, rather than
     /// sending it as `null`.
-    #[test]
-    fn hub_topics_leave_player_id_out() {
+    #[tokio::test]
+    async fn hub_topics_leave_player_id_out() {
         use ritornel_contract::{Response, Topic};
 
         use crate::session::Session;
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let _entered = rt.enter();
         let (to_hub, mut from_client) = mpsc::channel::<String>(8);
         let (to_client, from_hub) = mpsc::channel::<String>(8);
         let (asked, heard) = std::sync::mpsc::channel();
-        rt.spawn(async move {
+        tokio::spawn(async move {
             while let Some(raw) = from_client.recv().await {
                 let Ok(Frame::Request(request)) = Frame::decode(&raw) else {
                     continue;
@@ -1903,8 +1932,10 @@ mod relay_tests {
         let client = Arc::new(Client::over_memory(to_hub, from_hub));
         super::lock(&uplink.sessions).insert(session.id(), client);
 
-        uplink.subscribe(&session, None);
-        uplink.unsubscribe(&session, None, &[Topic::Library]);
+        uplink.subscribe_async(&session, None).await;
+        uplink
+            .unsubscribe_async(&session, None, &[Topic::Library])
+            .await;
 
         for method in ["events.subscribe", "events.unsubscribe"] {
             let (sent, params) = heard.recv_timeout(Duration::from_secs(60)).unwrap();
@@ -1913,6 +1944,88 @@ mod relay_tests {
             assert_eq!(params["topics"], json!(["library"]));
             assert!(params.get("playerId").is_none(), "{method} sent {params}");
         }
+    }
+
+    #[tokio::test]
+    async fn forward_and_call_async_run_on_current_thread_runtime() {
+        use ritornel_contract::{Response, Topic};
+
+        use crate::session::Session;
+
+        let (to_session_hub, mut from_session_client) = mpsc::channel::<String>(8);
+        let (to_session_client, from_session_hub) = mpsc::channel::<String>(8);
+        let (to_own_hub, mut from_own_client) = mpsc::channel::<String>(8);
+        let (to_own_client, from_own_hub) = mpsc::channel::<String>(8);
+
+        let session_hub = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(raw) = from_session_client.recv().await {
+                let Ok(Frame::Request(request)) = Frame::decode(&raw) else {
+                    continue;
+                };
+                seen.push(request.method.clone());
+                let outcome = match request.method.as_str() {
+                    "library.stats" => Ok(json!({ "tracks": 42 })),
+                    "events.subscribe" | "events.unsubscribe" => Ok(json!({ "topics": [] })),
+                    other => panic!("unexpected session hub method {other}"),
+                };
+                let reply = Frame::Response(Response {
+                    id: Some(request.id),
+                    outcome,
+                });
+                to_session_client.send(reply.encode()).await.unwrap();
+            }
+            seen
+        });
+        let own_hub = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(raw) = from_own_client.recv().await {
+                let Ok(Frame::Request(request)) = Frame::decode(&raw) else {
+                    continue;
+                };
+                seen.push(request.method.clone());
+                let reply = Frame::Response(Response {
+                    id: Some(request.id),
+                    outcome: Ok(json!({ "players": [] })),
+                });
+                to_own_client.send(reply.encode()).await.unwrap();
+            }
+            seen
+        });
+
+        let uplink = super::wait_tests::uplink();
+        let session = Arc::new(Session::new(7, SessionGrant::OWNER));
+        session.subscribe(&[Topic::Library]);
+        super::lock(&uplink.sessions).insert(
+            session.id(),
+            Arc::new(Client::over_memory(to_session_hub, from_session_hub)),
+        );
+        *super::lock(&uplink.own) = Some(Arc::new(Client::over_memory(to_own_hub, from_own_hub)));
+
+        // Calling `runtime.block_on` inside this current-thread Tokio test
+        // would panic; every method here must complete natively async.
+        let stats = uplink
+            .forward_async(&session, "library.stats", Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(stats["tracks"], 42);
+
+        let players = uplink.call_async("players.list", json!({})).await.unwrap();
+        assert_eq!(players["players"], json!([]));
+
+        uplink.cut.mark(&session);
+        uplink.restore_async().await;
+        uplink
+            .unsubscribe_async(&session, None, &[Topic::Library])
+            .await;
+
+        super::lock(&uplink.sessions).clear();
+        *super::lock(&uplink.own) = None;
+        assert_eq!(
+            session_hub.await.unwrap(),
+            vec!["library.stats", "events.subscribe", "events.unsubscribe"]
+        );
+        assert_eq!(own_hub.await.unwrap(), vec!["players.list"]);
     }
 
     #[cfg(feature = "media-session")]

@@ -9,7 +9,7 @@ use ritornel_engine::{Id, OsEntropy, ServerStore, SystemClock};
 
 use crate::Bounds;
 use crate::data_dir::DataDir;
-use crate::dispatch::{Core, CoreServices, Stores};
+use crate::dispatch::{Core, CoreServices, OpenedStores};
 
 /// A PNG of one pixel.
 pub(crate) const PNG: [u8; 70] = [
@@ -77,7 +77,7 @@ pub(crate) fn core_with_clock(
         ..services.bounds
     };
     let core = Core::new(
-        Stores::new(store, None),
+        OpenedStores::new(store, None),
         &identity,
         &dir,
         verifier,

@@ -116,10 +116,11 @@ pub(super) fn list_error(error: ListError) -> RpcError {
 
 impl Core {
     pub(super) fn read_list<R>(
+        &self,
         stores: &Stores,
         read: impl FnOnce(&LibraryStore) -> Result<R, ListError>,
     ) -> Result<R, RpcError> {
-        Self::library(stores, |library| read(library).map_err(list_error))
+        self.library(stores, |library| read(library).map_err(list_error))
     }
 
     pub(super) fn media_token(&self, session: &Session) -> Result<MediaToken, RpcError> {
@@ -238,14 +239,10 @@ impl Core {
         let Some(stores) = stores.as_ref() else {
             return Err(CoverError::Failed("the server is stopping".to_owned()));
         };
-        let library = stores
-            .library
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(library) = library.as_ref() else {
+        let Some(library) = self.library_in(stores) else {
             return Err(CoverError::NotFound);
         };
-        let rendered = self.covers.render(library, &stores.server, art, size);
+        let rendered = self.covers.render(&library, &stores.server, art, size);
         match &rendered {
             Ok(rendered) => debug!(
                 art = %art,

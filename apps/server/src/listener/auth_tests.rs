@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use super::auth::{Authenticated, Transport};
 use super::{router, serve_http};
 use crate::data_dir::DataDir;
-use crate::dispatch::{Core, Stores};
+use crate::dispatch::{Core, OpenedStores};
 use crate::session::SessionGrant;
 use crate::ticket::Tickets;
 use crate::{Bounds, Listen};
@@ -77,7 +77,7 @@ impl Fixture {
             ..Bounds::default()
         };
         let core = Core::new(
-            Stores::new(store, None),
+            OpenedStores::new(store, None),
             &identity,
             &data,
             verifier,

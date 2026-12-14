@@ -228,7 +228,7 @@ impl Core {
                         RpcError::new(ErrorCode::Invalid, "nothing has been played there")
                     })?
                 };
-                Ok::<_, RpcError>((s.handles(), slot))
+                Ok::<_, RpcError>((self.store_handles_in(s), slot))
             })
             .ok_or_else(stopping)??;
         let held = slot.lock_player()?;
