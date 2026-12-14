@@ -187,18 +187,47 @@ impl Gallery {
             }
             table = table.child(row(label, buttons));
         }
-        table.child(row(
-            "Busy & disabled",
-            group()
-                .child(
-                    Button::new("sync", "Sync", Role::Primary)
-                        .icon("check")
-                        .busy(true),
-                )
-                .child(Button::new("loading", "Load more", Role::Secondary).busy(true))
-                .child(Button::new("disabled", "Add to", Role::Secondary).disabled(true))
-                .child(Button::new("delete", "Remove", Role::Destructive).disabled(true)),
-        ))
+        let mut artwork = group()
+            .bg(gpui::linear_gradient(
+                105.,
+                gpui::linear_color_stop(gpui::rgb(0x192f38), 0.),
+                gpui::linear_color_stop(gpui::rgb(0x603b35), 1.),
+            ))
+            .p(px(14.))
+            .rounded(px(12.))
+            .gap(px(24.));
+        for (state, closed) in [("open", 0.), ("closing", 0.6), ("closed", 1.)] {
+            let mut pair = group().gap(px(8.));
+            for (label, icon, role) in [
+                ("Play", "play", Role::MediaPrimary),
+                ("Shuffle", "shuffle", Role::MediaSecondary),
+            ] {
+                pair = pair.child(
+                    Button::new(format!("{state}-{icon}"), label, role)
+                        .icon(icon)
+                        .collapse(closed)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.last = format!("Artwork · {label}");
+                            cx.notify();
+                        })),
+                );
+            }
+            artwork = artwork.child(pair);
+        }
+        table
+            .child(row(
+                "Busy & disabled",
+                group()
+                    .child(
+                        Button::new("sync", "Sync", Role::Primary)
+                            .icon("check")
+                            .busy(true),
+                    )
+                    .child(Button::new("loading", "Load more", Role::Secondary).busy(true))
+                    .child(Button::new("disabled", "Add to", Role::Secondary).disabled(true))
+                    .child(Button::new("delete", "Remove", Role::Destructive).disabled(true)),
+            ))
+            .child(row("On artwork", artwork))
     }
 
     fn close_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
