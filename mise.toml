@@ -158,6 +158,10 @@ description = "Check, lint and test the desktop app"
 run = "scripts/desktop.sh check"
 run_windows = "pwsh -NoProfile -File scripts/desktop.ps1 check"
 
+[tasks."desktop:gallery"]
+description = "Run the desktop control gallery or capture it with --script"
+run = "cargo run --locked --manifest-path apps/desktop/Cargo.toml -p ritornel-ui-gallery --features capture --"
+
 [tasks."desktop:release"]
 description = "Build the desktop app in release"
 run = "scripts/desktop.sh release"

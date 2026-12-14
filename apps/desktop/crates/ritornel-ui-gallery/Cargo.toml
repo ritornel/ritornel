@@ -1,0 +1,37 @@
+# Standalone developer tool. The app never depends on this crate.
+[package]
+name = "ritornel-ui-gallery"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+ritornel-ui = { path = "../ritornel-ui" }
+gpui = { package = "gpui-pre", version = "=0.3.13" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.13", default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.13", default-features = false, features = ["wayland", "x11"] }
+
+[features]
+capture = ["gpui/test-support", "gpui_platform/test-support"]
+
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.13", features = ["test-support"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"

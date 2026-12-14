@@ -95,7 +95,7 @@ dev-tools = ["image/png"]
 gpui = { package = "gpui-pre", version = "=0.3.13", features = ["test-support", "bench-support"] }
 
 [workspace]
-members = [".", "crates/ritornel-ui"]
+members = [".", "crates/ritornel-ui", "crates/ritornel-ui-gallery"]
 
 # GPUI's Linux backend, patched so that a touchpad's scroll on Wayland has
 # phases and coasts when the fingers lift: Ritornel's copy of the published

@@ -139,6 +139,7 @@ case "${1:-}" in
         gpui fmt --all -- --check
         gpui clippy --locked --workspace --all-targets -- -D warnings
         gpui clippy --locked --package ritornel-desktop-gpui --features dev-tools --all-targets -- -D warnings
+        gpui clippy --locked --package ritornel-ui-gallery --features capture --all-targets -- -D warnings
         RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" gpui doc --locked --workspace --no-deps --document-private-items
         desktop=$(build_desktop)
         test_server=$(build_test_server)
