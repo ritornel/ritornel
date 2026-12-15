@@ -940,13 +940,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let id = event.row.id;
-        // Leaving its tile, the page it was to have, or has, is let go.
+        // Leaving its tile, a page not yet made is not made. One made stays,
+        // since a press reports the pointer leaving just before the click;
+        // it goes with the next made, or any change of page.
         if !event.over {
             if self.preview_wait.as_ref().is_some_and(|(on, _)| *on == id) {
                 self.preview_wait = None;
-            }
-            if self.previewed(id, cx) {
-                self.preview = None;
             }
             return;
         }
@@ -4164,14 +4163,15 @@ mod preload_tests {
         assert!(opened.is_some_and(|page| page.entity_id() != made.entity_id()));
     }
 
+    /// A press reports the pointer leaving the tile just before the click.
     #[gpui::test]
-    fn leaving_tile_lets_its_page_go(cx: &mut gpui::TestAppContext) {
+    fn page_made_beforehand_outlasts_the_press(cx: &mut gpui::TestAppContext) {
         let (rig, cx) = rig(cx);
         let artist = Id::from_bytes([5; 16]);
         let tile = artist_tile(artist);
         rig.shell
             .update_in(cx, |shell, window, cx| shell.preload(&tile, window, cx));
-        assert!(preloaded(&rig.shell, cx).is_some());
+        let made = made(&rig.shell, cx);
         let left = Pointed {
             row: Arc::clone(&tile),
             index: 0,
@@ -4180,8 +4180,10 @@ mod preload_tests {
         let wall = rig.wall.clone();
         rig.shell.update_in(cx, |shell, window, cx| {
             shell.on_pointed(&wall, &left, window, cx);
+            shell.open_artist(artist, tile.title.clone(), window, cx);
         });
-        assert!(preloaded(&rig.shell, cx).is_none());
+        let opened = rig.shell.read_with(cx, |shell, _| shell.artist_page());
+        assert_eq!(opened.map(|page| page.entity_id()), Some(made.entity_id()));
     }
 
     #[gpui::test]
