@@ -27,7 +27,7 @@ use crate::frame::{self, Back, Find, LeanBack, ToggleUpNext};
 use crate::frost;
 use crate::history::HistoryPage;
 use crate::link::Link;
-use crate::moves::{self, Arrival, Leaving, Phase};
+use crate::moves::{self, Arrival, Phase};
 use crate::notices::Notices;
 use crate::player::Player;
 use crate::record::{Landings, Lift};
@@ -279,8 +279,8 @@ pub(crate) struct Shell {
     connection_hovered: bool,
     /// How the page now open arrives.
     arrival: Arrival,
-    /// The page left, fading out under it.
-    leaving: Option<(Shown, Leaving)>,
+    /// The page fading out, and how visible it was when we left it.
+    leaving: Option<(Shown, f32)>,
     /// The colours borrowed, the last on top; and when they began to ebb.
     tints: Vec<Tint>,
     ebbing: Option<Instant>,
@@ -291,8 +291,9 @@ pub(crate) struct Shell {
     move_frames: Vec<Instant>,
     /// Lean back, while it is open, its events, and its modal focus guards.
     lean: Option<(Entity<crate::lean::LeanBack>, [Subscription; 4])>,
-    /// The window's width as last drawn.
+    /// The window's size as last drawn.
     width: f32,
+    height: f32,
     /// A devices page just left, whose field may have the keys still: it is
     /// not drawn any more where motion is reduced, and cannot give them back.
     left_devices: Option<Entity<DevicesPage>>,
@@ -460,6 +461,7 @@ impl Shell {
             move_frames: Vec::new(),
             lean: None,
             width: 0.,
+            height: 0.,
             left_devices: None,
             focus,
             _open: open,
@@ -771,9 +773,9 @@ impl Shell {
         Shown::of(self.pages.current())
     }
 
-    /// A page has replaced `left`: it fades out under the one that arrives,
+    /// A page has replaced `left`: it fades out before the next arrives,
     /// which waits to be ready; between an artist and an album, at their
-    /// tops, the banner holds still.
+    /// tops, the headings share a position.
     fn moved(&mut self, left: Shown, left_top: f32, cx: &mut Context<Self>) {
         self.move_frames = vec![Instant::now()];
         // Lying over the page, Up next's card closes when you go somewhere.
@@ -802,19 +804,10 @@ impl Shell {
         }
         let hold = left.bannered() && now.bannered() && left_top < 8. && now.top(cx) < 8. && !still;
         let entrance = matches!(now, Shown::Artist(_)) && !hold;
-        if let Some((gone, _)) = self.leaving.take() {
-            gone.look(moves::Look::default(), cx);
-        }
-        self.leaving = (!still).then(|| {
-            (
-                left,
-                Leaving {
-                    started: Instant::now(),
-                    hold,
-                },
-            )
-        });
-        self.arrival = Arrival::new(hold, entrance, still);
+        let arrival = Arrival::new(hold, entrance, still);
+        let opacity = self.arrival.at(arrival.started).0;
+        self.leaving = (!still && opacity > 0.).then_some((left, opacity));
+        self.arrival = arrival;
         // Leaving a page that borrowed its colour for one that has none,
         // the colour ebbs away as the page leaves.
         if !now.bannered() && !self.tints.is_empty() && self.ebbing.is_none() {
@@ -1295,7 +1288,7 @@ impl Shell {
             return None;
         }
         let page = album.read(cx);
-        let from = page.cover_bounds(self.width - upnext::rail(cx), TITLE_BAR, cx);
+        let from = page.cover_bounds(self.width - upnext::rail(cx), self.height, cx);
         if f32::from(from.origin.y + from.size.height) <= TITLE_BAR + 60. {
             return None;
         }
@@ -1527,7 +1520,7 @@ impl Shell {
         let to = match &carry.target {
             Target::Album(album) => Some(album.read(cx).cover_bounds(
                 width - upnext::rail(cx),
-                TITLE_BAR,
+                height,
                 cx,
             )),
             Target::Wall(index) => self.wall.read(cx).art_bounds(*index),
@@ -1919,6 +1912,7 @@ impl Render for Shell {
         let size_now = window.viewport_size();
         let (width, height) = (f32::from(size_now.width), f32::from(size_now.height));
         self.width = width;
+        self.height = height;
         // With room, Up next's card moves the page over: each page is laid
         // out in the window less the rail.
         let rail = if self.pushed(cx) { upnext::RAIL } else { 0. };
@@ -2022,42 +2016,30 @@ impl Render for Shell {
             layers.extend(veil(width, height, scale, bg));
         }
 
-        // The page left, fading out under the one that arrives: all of it,
-        // or with the banner held, its body alone.
         let mut pages: Vec<AnyElement> = Vec::new();
-        if let Some((left, leaving)) = self.leaving.clone() {
-            match leaving.at(now) {
-                Some(opacity) => {
-                    animating = true;
-                    let whole = if leaving.hold {
-                        left.look(
-                            moves::Look {
-                                body: opacity,
-                                ..moves::Look::default()
-                            },
-                            cx,
-                        );
-                        1.
-                    } else {
-                        opacity
-                    };
-                    pages.push(
-                        div()
-                            .absolute()
-                            .size_full()
-                            .opacity(whole)
-                            .child(frost::faded(whole, left.element(&self.wall, height)))
-                            .into_any_element(),
-                    );
-                }
-                None => {
-                    left.look(moves::Look::default(), cx);
-                    self.leaving = None;
-                }
+        if self.arrival.holds_ground(now, theme::dark()) {
+            let height = crate::banner::HEIGHT - shown.top(cx).min(crate::banner::SLIDE);
+            pages.push(
+                crate::banner::on_dark(div().absolute().top_0().w_full().h(px(height)))
+                    .into_any_element(),
+            );
+        }
+        if let Some((left, from)) = &self.leaving {
+            if let Some(opacity) = self.arrival.outgoing(now, *from) {
+                animating = true;
+                pages.push(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .opacity(opacity)
+                        .child(frost::faded(opacity, left.element(&self.wall, height)))
+                        .into_any_element(),
+                );
+            } else {
+                self.leaving = None;
             }
         }
-        // The page that arrives: unseen until it is ready, then a short hop
-        // up as it fades in, its banner holding still or making its entrance.
+        // Keep rendering the incoming page while hidden so it can load its pictures.
         let (opacity, hop, look) = self.arrival.at(now);
         animating |= self.arrival.moving(now);
         shown.look(look, cx);

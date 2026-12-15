@@ -1763,7 +1763,7 @@ mod tests {
         let link = cx.update(crate::link::unlinked);
         cx.update(|cx| cx.set_global(crate::marks::SceneClock(Instant::now())));
         let player = cx.new(|cx| Player::unheard(&link, cx));
-        let tracks = cx.new(|cx| Tracks::new(player.clone(), false, cx));
+        let tracks = cx.new(|cx| Tracks::new(player.clone(), cx));
         let row = serde_json::from_value(serde_json::json!({
             "trackId": TrackId::from(song), "recordingId": RecordingId::from(song), "playCount": 0,
             "copies": [], "loved": false

@@ -1,10 +1,8 @@
 //! An album's page: a reading page of 1,400 points, centred, that stays
 //! about the album. The banner is the artist's banner to the point
 //! (`banner.rs`), with the way back to the artist. The cover is large and
-//! hangs out of the banner at the head of the column at the right of the
-//! tracks: it is drawn twice, the part in the banner by the banner and the rest by the page, so that the banner can collapse to its
-//! strip and the cover scroll away under it. Under the cover, one picture
-//! of your years with it; the tracks are at the left, by disc when there is
+//! stays beside the tracks while they scroll. Under the cover, one picture
+//! of your years with it; at the left, tracks by disc when there is
 //! more than one, with the other versions of the record under them. Last,
 //! under a rule, one quiet row of the artist's other records.
 //!
@@ -35,7 +33,7 @@ use ritornel_contract::{
 };
 use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 
-use crate::banner::{self, Actions, Banner, Hung};
+use crate::banner::{self, Actions, Banner};
 use crate::link::{Link, LinkEvent};
 use crate::net::{Net, NoArt};
 use crate::player::Player;
@@ -43,10 +41,11 @@ use crate::problem::Problem;
 use crate::record::{self, Words};
 use crate::theme;
 use crate::tracks::Tracks;
-use crate::wall::{TileRow, viewport_of};
-use crate::words::{self, AlbumColumns, COLUMN_GAP, album_columns, pictured, said};
+use crate::wall::{PLAYER_BAR, TITLE_BAR, TileRow, viewport_of};
+use crate::words::{self, AlbumColumns, COLUMN_GAP, album_columns, pictured};
 
 const MEASURE: f32 = 1400.;
+const COVER_TOP: f32 = 30.;
 /// How many of the artist's other records are read for the row at the foot.
 const MORE: u64 = 40;
 /// The row at the foot: its covers, and the least gap between them.
@@ -138,13 +137,10 @@ pub(crate) struct Album {
     /// The wall's cover, drawn until the large one comes.
     pub small: Option<Arc<RenderImage>>,
     large: Option<(Arc<RenderImage>, Instant)>,
-    face: Option<Arc<RenderImage>>,
-    /// The display's scale the large cover and the face were read for: on
-    /// another display they are read again, sharp there.
+    /// The scale at which the large cover was requested.
     pictured_scale: f32,
     /// Each picture retries separately and ignores replies for old artwork or scales.
     large_read: PictureRead,
-    face_read: PictureRead,
     blur_read: PictureRead,
     /// The cover blurred for the wash, and for the banner.
     pub blur: crate::blur::Shown,
@@ -195,7 +191,6 @@ impl Album {
                     // Only those that failed: one read, or one the server
                     // has none of, is not asked for again.
                     page.large_read.retry_now();
-                    page.face_read.retry_now();
                     page.blur_read.retry_now();
                     page.more_covers.reset_retries();
                     false
@@ -221,7 +216,7 @@ impl Album {
             net,
             player: player.clone(),
             album,
-            tracks: cx.new(|cx| Tracks::new(player.clone(), true, cx)),
+            tracks: cx.new(|cx| Tracks::new(player.clone(), cx)),
             bring: false,
             menued: None,
             row,
@@ -238,10 +233,8 @@ impl Album {
             problem: None,
             small,
             large: None,
-            face: None,
             pictured_scale: 0.,
             large_read: Default::default(),
-            face_read: Default::default(),
             blur_read: Default::default(),
             blur: None,
             banner_blur: None,
@@ -261,7 +254,6 @@ impl Album {
 
     fn reset_picture_reads(&mut self) {
         self.large_read.reset();
-        self.face_read.reset();
         self.blur_read.reset();
     }
 
@@ -299,7 +291,6 @@ impl Album {
     fn release_cover(&mut self, cx: &mut gpui::App) -> bool {
         let images = [
             self.large.take().map(|pair| pair.0),
-            self.face.take(),
             self.blur.take().map(|pair| pair.0),
             self.banner_blur.take().map(|pair| pair.0),
         ];
@@ -462,17 +453,9 @@ impl Album {
         }
     }
 
-    /// Reads a hero/strip cover tracked by `slot` at `px` pixels and passes
-    /// successful arrivals to `apply`.
-    fn fetch_picture(
-        &mut self,
-        slot: fn(&mut Self) -> &mut PictureRead,
-        art: Id,
-        px: u32,
-        cx: &mut Context<Self>,
-        apply: impl FnOnce(&mut Self, Arc<RenderImage>, &mut Context<Self>) + 'static,
-    ) {
-        let Some(request) = slot(self).ask(art, Instant::now()) else {
+    /// Keep the previous cover until the new one is ready at this scale.
+    fn read_cover(&mut self, art: Id, px: u32, cx: &mut Context<Self>) {
+        let Some(request) = self.large_read.ask(art, Instant::now()) else {
             return;
         };
         let http = Arc::clone(&self.net.art);
@@ -488,7 +471,7 @@ impl Album {
                 .unwrap_or(Err(NoArt::Failed))
                 .map(|(image, _, _)| Arc::new(image));
             this.update(cx, |page, cx| {
-                let state = slot(page);
+                let state = &mut page.large_read;
                 if state.request != request {
                     return;
                 }
@@ -496,7 +479,10 @@ impl Album {
                     crate::covers::notify_after(wait, cx);
                 }
                 if let Ok(image) = image {
-                    apply(page, image, cx);
+                    let at = page.large.as_ref().map_or_else(Instant::now, |l| l.1);
+                    if let Some((old, _)) = page.large.replace((image, at)) {
+                        crate::covers::drop_unshared(old, None, cx);
+                    }
                 }
                 cx.notify();
             })
@@ -505,7 +491,7 @@ impl Album {
         .detach();
     }
 
-    /// The large cover, the face for the strip, and the blurs for the
+    /// The large cover and the blurs for the
     /// banner and the wash; for a record with no cover, its soft colours.
     fn pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scale = window.scale_factor();
@@ -516,21 +502,16 @@ impl Album {
         let Some(art) = self.row.art else {
             if self.blur.is_none() {
                 self.soft_pictures(radii, Some(window), cx);
-            } else if scale_changed {
-                self.soft_face(Some(window), cx);
             }
             return;
         };
         if scale_changed {
             self.large_read.reset();
-            self.face_read.reset();
-            if self.face.as_ref().is_some_and(theme::soft_holds) {
-                self.soft_face(Some(window), cx);
-            }
         }
         let room = width - crate::upnext::rail(cx);
+        // A short window can grow without another request at this display scale.
         let side = album_columns(content_width(room)).cover as f32;
-        self.sharp_pictures(art, side, scale, cx);
+        self.read_cover(art, (side * scale).ceil() as u32, cx);
         let Some(request) = self.blur_read.ask(art, Instant::now()) else {
             return;
         };
@@ -576,42 +557,6 @@ impl Album {
         .detach();
     }
 
-    /// The large cover and the face, read for the display's `scale`. Each
-    /// shown is kept until the one read for it comes, without fading in again.
-    fn sharp_pictures(&mut self, art: Id, side: f32, scale: f32, cx: &mut Context<Self>) {
-        self.fetch_picture(
-            |page| &mut page.large_read,
-            art,
-            (side * scale).ceil() as u32,
-            cx,
-            |page, image, cx| {
-                let at = page.large.as_ref().map_or_else(Instant::now, |l| l.1);
-                if let Some((old, _)) = page.large.replace((image, at)) {
-                    crate::covers::drop_unshared(old, None, cx);
-                }
-            },
-        );
-        self.fetch_picture(
-            |page| &mut page.face_read,
-            art,
-            (28. * scale).ceil() as u32,
-            cx,
-            |page, image, cx| {
-                if let Some(old) = page.face.replace(image) {
-                    crate::covers::drop_unshared(old, None, cx);
-                }
-            },
-        );
-    }
-
-    /// Shows the record's soft colours until a cover is available.
-    fn soft_face(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let face = theme::soft_cached(&self.soft_name(), (28. * self.pictured_scale).ceil() as u32);
-        if let Some(old) = self.face.replace(face) {
-            crate::covers::drop_unshared(old, window, cx);
-        }
-    }
-
     /// What a record with no cover takes its soft colours from.
     fn soft_name(&self) -> String {
         self.row
@@ -621,26 +566,15 @@ impl Album {
     }
 
     /// For a record with no cover, the soft colours made from its title and
-    /// artist: the face, and the blurs for the banner and the wash.
-    /// While the window draws, it is handed `window`, to let go of the face
-    /// and the blurs this replaces.
+    /// artist supply the banner and page wash.
     fn soft_pictures(
         &mut self,
         radii: (usize, usize),
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let images = crate::blur::soft_page(&self.soft_name(), radii, theme::dark());
-        crate::blur::replace_page(
-            &mut self.banner_blur,
-            &mut self.blur,
-            images,
-            window.as_deref_mut(),
-            cx,
-        );
-        if self.face.is_none() {
-            self.soft_face(window, cx);
-        }
+        crate::blur::replace_page(&mut self.banner_blur, &mut self.blur, images, window, cx);
     }
 
     /// A click on the `n`th record of the row at the foot, as a script asks.
@@ -760,18 +694,9 @@ impl Album {
     /// Where the large cover is in the page area, for the cover to travel
     /// to, with the page laid out `width` points across: the window's
     /// width, less Up next's rail when the card moves the page over.
-    pub(crate) fn cover_bounds(&self, width: f32, origin_y: f32, cx: &gpui::App) -> Bounds<Pixels> {
-        let gutter = gutter(width);
-        let content = content_width(width);
-        let AlbumColumns { beside, cover } = album_columns(content);
-        let side = cover as f32;
-        let top = self.scroll.read(cx).shown();
-        let (x, y) = if beside {
-            (gutter + content - side, 30. - top)
-        } else {
-            (gutter, banner::HEIGHT + banner::BELOW - top)
-        };
-        Bounds::new(point(px(x), px(origin_y + y)), size(px(side), px(side)))
+    pub(crate) fn cover_bounds(&self, width: f32, height: f32, cx: &gpui::App) -> Bounds<Pixels> {
+        let layout = Layout::new(width, height - TITLE_BAR - PLAYER_BAR);
+        layout.bounds(self.scroll.read(cx).shown())
     }
 
     /// The best cover there is now, for the journey back.
@@ -970,6 +895,62 @@ impl Album {
     }
 }
 
+/// One layout for the page and the shared picture transition.
+struct Layout {
+    gutter: f32,
+    content: f32,
+    beside: bool,
+    side: f32,
+    chart: f32,
+}
+
+impl Layout {
+    fn new(width: f32, viewport: f32) -> Self {
+        let AlbumColumns { beside, cover } = album_columns(content_width(width));
+        // Leave room for the chart and its labels even in a short window.
+        // Reserve it before the history arrives so the cover never jumps.
+        let side = if beside {
+            (cover as f32).min((viewport - 224.).floor().max(1.))
+        } else {
+            cover as f32
+        };
+        let gutter = gutter(width).max(((width - side - COLUMN_GAP - 900.) / 2.).round());
+        let content = width - 2. * gutter;
+        let chart = if beside {
+            (viewport - side - 152.).clamp(64., 132.)
+        } else {
+            132.
+        };
+        Self {
+            gutter,
+            content,
+            beside,
+            side,
+            chart,
+        }
+    }
+
+    fn tracks_width(&self) -> f32 {
+        if self.beside {
+            self.content - self.side - COLUMN_GAP
+        } else {
+            self.content
+        }
+    }
+
+    fn bounds(&self, top: f32) -> Bounds<Pixels> {
+        let (x, y) = if self.beside {
+            (self.gutter + self.content - self.side, COVER_TOP)
+        } else {
+            (self.gutter, banner::HEIGHT + banner::BELOW - top)
+        };
+        Bounds::new(
+            point(px(x), px(TITLE_BAR + y)),
+            size(px(self.side), px(self.side)),
+        )
+    }
+}
+
 fn gutter(width: f32) -> f32 {
     ((width - MEASURE) / 2.).round().max(40.)
 }
@@ -1039,10 +1020,16 @@ impl Render for Album {
         // With Up next moving the page over, the page keeps to the room left
         // of the card; the banner still runs to the window's edge.
         let rail = crate::upnext::rail(cx);
-        let gutter = gutter(width - rail);
-        let content = content_width(width - rail);
-        let AlbumColumns { beside, cover } = album_columns(content);
-        let side = cover as f32;
+        let layout = Layout::new(width - rail, viewport);
+        let Layout {
+            gutter,
+            beside,
+            side,
+            chart,
+            ..
+        } = layout;
+        let tracks_width = layout.tracks_width();
+        let right = width - gutter - tracks_width;
         self.pictures(window, cx);
         self.menued = crate::menu::marked(window, cx);
         let bring_dy = if self.bring
@@ -1069,7 +1056,7 @@ impl Render for Album {
         let top = frame.shown;
         let scale = window.scale_factor();
 
-        // The cover, the page's part of it.
+        // The cover is a single menu target, including the part beside the header.
         let (images, coming) = self.cover_images(side, scale);
         animating |= coming;
         let mut cover_box = div()
@@ -1136,31 +1123,53 @@ impl Render for Album {
 
         let mut body = div()
             .pl(px(gutter))
-            .pr(px(gutter + rail))
+            .pr(px(right))
             .w(px(width))
             .flex()
             .flex_col();
         let page = self.page.clone();
-        if let Some(page) = &page {
+        let years = page.as_ref().and_then(|page| {
             let kind = match page.record_type {
                 Some(ritornel_contract::RecordType::Single) => "single",
                 Some(ritornel_contract::RecordType::Ep) => "EP",
                 _ => "album",
             };
-            let years = pictured(self.history.as_ref()).map(|(history, span)| {
+            pictured(self.history.as_ref()).map(|(history, span)| {
                 record::years(
                     format!("You and this {kind}"),
                     &history.years,
                     span,
                     page.dominant_color,
+                    chart,
                     window,
                 )
-            });
-            let tracks_width = if beside {
-                content - side - COLUMN_GAP
-            } else {
-                content
-            };
+            })
+        });
+        let mut fixed = None;
+        if beside {
+            fixed = Some(
+                div()
+                    .absolute()
+                    .top(px(COVER_TOP))
+                    .left(layout.bounds(top).origin.x)
+                    .w(px(side))
+                    .flex()
+                    .flex_col()
+                    .child(cover_box)
+                    .children(years.map(|years| div().mt(px(30.)).child(years))),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .mb(px(30.))
+                    .flex()
+                    .items_end()
+                    .gap(px(32.))
+                    .child(cover_box)
+                    .children(years.map(|years| div().flex_1().min_w_0().child(years))),
+            );
+        }
+        if let Some(page) = &page {
             // A song carried to Up next shows the record's cover, if it has one.
             let art = self
                 .row
@@ -1173,46 +1182,13 @@ impl Render for Album {
             });
             let tracks = self.tracks.clone();
             let versions = self.versions(page, cx);
-            let left = div()
-                .w(px(tracks_width))
-                .flex()
-                .flex_col()
-                .child(tracks)
-                .children(versions);
-            if beside {
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(COLUMN_GAP))
-                        .child(left)
-                        .child(
-                            div()
-                                .w(px(side))
-                                .mt(px(-(banner::HEIGHT + banner::BELOW - 30.)))
-                                .flex()
-                                .flex_col()
-                                .child(cover_box)
-                                .children(years.map(|years| div().mt(px(30.)).child(years))),
-                        ),
-                );
-            } else {
-                // Without room, the cover goes under the banner, at the left,
-                // with the picture of your years beside it.
-                body = body
-                    .child(
-                        div()
-                            .mb(px(30.))
-                            .flex()
-                            .items_end()
-                            .gap(px(32.))
-                            .child(cover_box)
-                            .children(years.map(|years| div().flex_1().min_w_0().child(years))),
-                    )
-                    .child(left);
-            }
-            self.more_pictures(more_columns(content), window.scale_factor(), cx);
-            body = body.children(self.more(page, content, window, cx));
+            self.more_pictures(more_columns(tracks_width), window.scale_factor(), cx);
+            body = body.child(tracks).children(versions).children(self.more(
+                page,
+                tracks_width,
+                window,
+                cx,
+            ));
         } else {
             let notice = self.problem.as_ref().map(|problem| {
                 problem.notice(
@@ -1220,32 +1196,16 @@ impl Render for Album {
                     cx.listener(|page, _, _, cx| page.read(false, cx)),
                 )
             });
-            // Where its songs would be.
-            body = if beside {
-                body.child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(COLUMN_GAP))
-                        .child(div().flex_1().min_w_0().children(notice))
-                        .child(
-                            div()
-                                .w(px(side))
-                                .flex_none()
-                                .mt(px(-(banner::HEIGHT + banner::BELOW - 30.)))
-                                .child(cover_box),
-                        ),
-                )
-            } else {
-                body.child(cover_box)
-                    .children(notice.map(|notice| div().mt(px(30.)).child(notice)))
-            };
+            body = body.children(notice);
         }
-
         let page_content = div()
             .flex()
             .flex_col()
-            .child(div().h(px(banner::HEIGHT + banner::BELOW)).flex_none())
+            .child(
+                div()
+                    .h(px(banner::HEIGHT + if beside { 0. } else { banner::BELOW }))
+                    .flex_none(),
+            )
             .child(body)
             .child(div().h(px(48.)).flex_none());
 
@@ -1254,15 +1214,6 @@ impl Render for Album {
             .as_ref()
             .and_then(|page| page.tile.title.clone())
             .map_or_else(|| self.row.title.clone(), Into::into);
-        let (sentence, faint) = said(self.history.as_ref());
-        let hung = beside.then(|| Hung {
-            x: gutter + content - side,
-            side,
-            images: images.clone(),
-            ground: self.row.soft,
-            // Hidden while a cover flies to it or from it.
-            hidden: self.cover_away,
-        });
         let up_label: SharedString = page
             .as_ref()
             .and_then(|page| page.tile.artist_credit.as_ref())
@@ -1274,14 +1225,11 @@ impl Render for Album {
             title,
             facts: page.as_ref().map(words::album_facts).unwrap_or_default(),
             up_label,
-            sentence,
-            faint,
             playable: page.as_ref().is_some_and(|page| !page.tracks.is_empty()),
-            round: false,
             backdrop: self.banner_blur.clone(),
             color: theme::deep(page.as_ref().and_then(|page| page.dominant_color)),
-            face: self.face.clone(),
-            hung,
+            artist: false,
+            expects_portrait: false,
             portrait: None,
             picture: (1., 1.),
         };
@@ -1291,8 +1239,7 @@ impl Render for Album {
                 page.play_all(shuffle, cx);
             }),
         };
-        let (banner, coming) =
-            banner.render(top, width, gutter, gutter + rail, &actions, window, cx);
+        let (banner, coming) = banner.render(top, width, gutter, right, &actions, window, cx);
         animating |= coming;
 
         if animating {
@@ -1304,20 +1251,31 @@ impl Render for Album {
             self.scroll.clone(),
             width,
             theme::scrollbar(),
-            page_content,
+            ritornel_ui::tab_group(1, page_content),
         )
         .wheel_reader(crate::elastic::wheel)
         .aria_label("Album")
         .top_inset(crate::banner::STRIP)
         .transition(self.look.hop, body_opacity)
         .scrollbar_inset(crate::upnext::scrollbar_inset(cx))
-        .wrap_content(move |area| crate::frost::faded(body_opacity, area).into_any_element())
+        .wrap_content(move |area| {
+            // Only the part below the header can paint or answer input.
+            let mask = (banner::HEIGHT - top).max(banner::STRIP);
+            let content = div()
+                .absolute()
+                .inset_0()
+                .top(px(mask))
+                .overflow_hidden()
+                .child(div().absolute().inset_0().top(px(-mask)).child(area));
+            crate::frost::faded(body_opacity, content).into_any_element()
+        })
         .overlay(
             div()
                 .absolute()
                 .size_full()
                 .opacity(self.look.banner)
-                .child(crate::frost::faded(self.look.banner, banner)),
+                .child(crate::frost::faded(self.look.banner, banner))
+                .children(fixed.map(|column| crate::frost::faded(self.look.banner, column))),
         )
     }
 }
@@ -1325,6 +1283,7 @@ impl Render for Album {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::places::tests::{Answers, hub, until};
 
     fn tiny() -> Arc<RenderImage> {
         Arc::new(RenderImage::new(vec![image::Frame::new(
@@ -1472,19 +1431,20 @@ mod tests {
     #[test]
     fn more_columns_matches_visible_row_width() {
         assert_eq!(more_columns(100.), 1);
-        assert_eq!(more_columns(content_width(1400.)), 10);
-        assert_eq!(more_columns(content_width(3000.)), 10);
+        let columns = |width| more_columns(Layout::new(width, 772.).tracks_width());
+        assert_eq!(columns(860.), 6);
+        assert_eq!(columns(900.), 3);
+        assert_eq!(columns(1400.), 6);
+        assert_eq!(columns(3000.), 6);
     }
 
-    #[gpui::test]
-    fn an_album_that_could_not_be_read_says_so_and_tries_again(cx: &mut gpui::TestAppContext) {
-        use crate::places::tests::{Answers, hub, until};
-
+    fn open(
+        net: Net,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<Album>, &mut gpui::VisualTestContext) {
         cx.executor().allow_parking();
         let id = Id::from_bytes([7; 16]);
         let link = cx.update(crate::link::unlinked);
-        // Every answer is a receipt, which is no album.
-        let (net, asked) = hub(Vec::new(), Answers::default());
         let row = TileRow {
             subject: crate::wall::Subject::Album(AlbumRef::ReleaseGroup { id: id.into() }),
             id,
@@ -1499,12 +1459,75 @@ mod tests {
             artist_id: None,
             year: None,
         };
-        let (page, cx) = cx.add_window_view(|window, cx| {
+        cx.add_window_view(|window, cx| {
             let player = cx.new(|cx| Player::unheard(&link, cx));
             let album = AlbumRef::ReleaseGroup { id: id.into() };
             let row = Arc::new(row);
             Album::new(Arc::new(net), &link, player, album, row, None, window, cx)
+        })
+    }
+
+    #[test]
+    fn the_fixed_column_fits_above_the_player_and_outside_the_tracks() {
+        for width in [900., 1180., 1260., 1400., 3400.] {
+            for viewport in [432., 617., 772.] {
+                let layout = Layout::new(width, viewport);
+                let cover = layout.bounds(0.);
+                assert_eq!(cover, layout.bounds(banner::SLIDE + 200.));
+                assert_eq!(cover.right(), px(width - layout.gutter));
+                assert!(layout.tracks_width() >= 476.);
+                // The chart has a 30 pt gap, a heading and a labelled axis.
+                assert!(cover.bottom() + px(100. + layout.chart) < px(TITLE_BAR + viewport));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn the_whole_cover_opens_the_record_menu(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton, VisualContext as _};
+
+        let id = Id::from_bytes([7; 16]);
+        let group = ritornel_contract::ReleaseGroupId::from(id);
+        let answer = serde_json::json!({
+            "ref": AlbumRef::ReleaseGroup { id: group }, "title": "Invented Album",
+            "releaseId": ritornel_contract::ReleaseId::from(id), "releaseGroupId": group,
+            "trackCount": 0, "durationMs": 0, "versionCount": 1,
+            "shelf": "albums", "tracks": [], "versions": [],
+            "libraryRevision": 1, "catalogRevision": 1
         });
+        let answers = Answers::default();
+        answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(("albums.get".into(), Ok(answer)));
+        let (net, _) = hub(Vec::new(), answers);
+        let (page, cx) = open(net, cx);
+        cx.simulate_window_resize(cx.window_handle(), size(px(1260.), px(745.)));
+        until(cx, "album loaded", |cx| {
+            page.read_with(cx, |page, _| page.ready())
+        });
+        assert!(page.read_with(cx, |page, _| page.page.is_some()));
+        assert!(cx.refresh().is_ok());
+        // This window hosts the page directly, without the shell's title bar.
+        for y in [80., 300.] {
+            let at = point(px(1050.), px(y));
+            cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+            cx.update(|_, cx| {
+                assert!(
+                    cx.has_global::<crate::menu::Marked>(),
+                    "missed the cover at {y}"
+                );
+                cx.remove_global::<crate::menu::Marked>();
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn an_album_that_could_not_be_read_says_so_and_tries_again(cx: &mut gpui::TestAppContext) {
+        // Every answer is a receipt, which is no album.
+        let (net, asked) = hub(Vec::new(), Answers::default());
+        let (page, cx) = open(net, cx);
         let failed = |page: &Album| {
             page.problem
                 .as_ref()
