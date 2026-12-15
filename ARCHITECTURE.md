@@ -31,7 +31,7 @@ A **hub** is the single `ritornel-server` allowed to write a `library.db` (enfor
 
 ## Workspace and dependency direction
 
-The main Cargo workspace (`Cargo.toml`) holds 19 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 2 unshipped test-only crates (`ritornel-conformance-server`, `ritornel-playback-alloc-test`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 2 members (`ritornel-desktop-gpui` and `ritornel-ui`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
+The main Cargo workspace (`Cargo.toml`) holds 19 shipped library crates, 2 shipped binaries (`ritornel-server`, `ritornelctl`), 1 unshipped offline tool (`ritornel-diff`), and 2 unshipped test-only crates (`ritornel-conformance-server`, `ritornel-playback-alloc-test`). The desktop app (`apps/desktop`) is an excluded Cargo workspace of 3 members (`ritornel-desktop-gpui`, `ritornel-ui`, and the unshipped `ritornel-ui-gallery`) so the server and headless hub build without GPUI or any desktop library. Every crate across both workspaces is registered in [`budgets.toml`](budgets.toml).
 
 | Path | Role |
 |---|---|
@@ -61,6 +61,7 @@ The main Cargo workspace (`Cargo.toml`) holds 19 shipped library crates, 2 shipp
 | `apps/ritornelctl` | Command-line client over `ritornel-client`. Never opens SQLite directly. |
 | `apps/desktop` | GPUI desktop app (`ritornel-desktop-gpui`, binary `ritornel-gpui`), built on `ritornel-client`, `ritornel-contract`, and `ritornel-ui`. |
 | `apps/desktop/crates/ritornel-ui` | Shared GPUI palettes, text, icons, controls, accessibility, focus, and elastic scrolling. Free of client, contract, storage, and domain dependencies. |
+| `apps/desktop/crates/ritornel-ui-gallery` | Unshipped interactive gallery and scripted screenshots of `ritornel-ui` controls. Links only the UI crate and GPUI. |
 
 Dependencies point strictly one way, enforced by `scripts/check-deps.py` in CI:
 

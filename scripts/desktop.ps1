@@ -104,6 +104,8 @@ switch ($Command) {
         Assert-Exit
         cargo clippy --locked --package ritornel-desktop-gpui --manifest-path "$app\Cargo.toml" --features dev-tools --all-targets '--' -D warnings
         Assert-Exit
+        cargo clippy --locked --package ritornel-ui-gallery --manifest-path "$app\Cargo.toml" --features capture --all-targets '--' -D warnings
+        Assert-Exit
         $prevRustdocFlags = $env:RUSTDOCFLAGS
         try {
             $env:RUSTDOCFLAGS = '-D rustdoc::broken_intra_doc_links'

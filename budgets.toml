@@ -86,6 +86,9 @@ shipped = true
 # The shared controls take 1,750 lines of the desktop allowance.
 max_loc = 3050
 
+[crates."apps/desktop/crates/ritornel-ui-gallery"]
+shipped = false
+
 [crates."apps/ritornelctl"]
 baseline_loc = 8152
 shipped = true
