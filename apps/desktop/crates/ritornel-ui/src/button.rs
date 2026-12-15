@@ -5,8 +5,8 @@
 //! something away.
 //!
 //! An icon alone is an `icon_button`. The Settings window's push buttons are
-//! AppKit's (`settings/controls.rs`), and the banner's Play and Shuffle are
-//! drawn over its picture (`banner.rs`).
+//! AppKit's (`settings/controls.rs`), and the two media roles keep their own
+//! contrast over darkened artwork.
 
 use gpui::{
     App, ClickEvent, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -26,6 +26,10 @@ pub enum Role {
     Primary,
     /// Anything else, as Not now, Stop or Cancel: a neutral ground.
     Secondary,
+    /// The main action on darkened artwork.
+    MediaPrimary,
+    /// A supporting action on the same artwork.
+    MediaSecondary,
     /// More of the same thing, at a row's end or in a sentence: the
     /// accent's words alone.
     Quiet,
@@ -58,6 +62,18 @@ fn look(role: Role) -> Look {
             words: theme::ink(),
             edge: None,
             arc: theme::working(),
+        },
+        Role::MediaPrimary => Look {
+            ground: Some(gpui::rgb(0xf5f5f6)),
+            words: gpui::rgb(0x17181b),
+            edge: None,
+            arc: gpui::rgb(0x17181b),
+        },
+        Role::MediaSecondary => Look {
+            ground: Some(gpui::rgba(0xffffff29)),
+            words: gpui::rgb(0xf5f5f6),
+            edge: None,
+            arc: gpui::rgb(0xf5f5f6),
         },
         Role::Quiet => Look {
             ground: None,
@@ -92,6 +108,7 @@ pub struct Button {
     busy: bool,
     disabled: bool,
     compact: bool,
+    collapse: f32,
     on_click: Option<OnClick>,
 }
 
@@ -113,6 +130,7 @@ impl Button {
             busy: false,
             disabled: false,
             compact: false,
+            collapse: 0.,
             on_click: None,
         }
     }
@@ -120,6 +138,14 @@ impl Button {
     /// The icon before its label, by name (`icons.rs`).
     pub fn icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
+        self
+    }
+
+    /// Close a labelled button to its icon. At 1 the button is circular.
+    /// The same element keeps its accessible name and focus throughout.
+    /// Buttons without an icon keep their label at every position.
+    pub fn collapse(mut self, fraction: f32) -> Self {
+        self.collapse = fraction.clamp(0., 1.);
         self
     }
 
@@ -153,7 +179,7 @@ impl Button {
 }
 
 impl RenderOnce for Button {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let Self { id, role, busy, .. } = self;
         let Look {
             ground,
@@ -165,6 +191,37 @@ impl RenderOnce for Button {
             (28., 12., 13.)
         } else {
             (36., 18., 14.)
+        };
+        // Fade the whole word before taking any space from it. Scrolling can
+        // stop at any fraction, including halfway through a long label.
+        let collapse = if self.icon.is_some() {
+            self.collapse
+        } else {
+            0.
+        };
+        let shown = (1. - 4. * collapse).max(0.);
+        let closed = ((collapse - 0.25) / 0.75).max(0.);
+        let inset = (height - GLYPH) / 2. - if edge.is_some() { 1. } else { 0. };
+        let pad = pad + closed * (inset - pad);
+        // Close from the trailing edge. Centring the icon in the space
+        // left by its label would send it right, then back to the left.
+        let right = if closed > 0. && closed < 1. {
+            let width = crate::tracked::tracked(
+                self.label.clone(),
+                text,
+                text,
+                FontWeight(600.),
+                words,
+                0.,
+            )
+            .width(window);
+            pad + (width + 7.) * (1. - closed)
+        } else {
+            pad
+        };
+        let radius = match role {
+            Role::MediaPrimary | Role::MediaSecondary => 7. + (height / 2. - 7.) * collapse,
+            _ => height / 2.,
         };
         let selector = id.to_string();
         let part = |part: &'static str| {
@@ -203,8 +260,9 @@ impl RenderOnce for Button {
             .debug_selector(|| selector.clone())
             .relative()
             .h(px(height))
-            .px(px(pad))
-            .rounded_full()
+            .pl(px(pad))
+            .pr(px(right))
+            .rounded(px(radius))
             .flex()
             .flex_none()
             .items_center()
@@ -221,7 +279,7 @@ impl RenderOnce for Button {
             .when(!busy && !self.disabled, |button| {
                 button
                     .keyboard_focus(match role {
-                        Role::Primary => theme::on_accent(),
+                        Role::Primary | Role::MediaPrimary | Role::MediaSecondary => words,
                         _ => theme::focus_ring(),
                     })
                     .hover(move |style| match role {
@@ -229,6 +287,7 @@ impl RenderOnce for Button {
                         // from its words, rather than fading toward the page.
                         Role::Primary => style.bg(theme::primary_hover()),
                         Role::Secondary => theme::hovered_on_fill(style),
+                        Role::MediaPrimary | Role::MediaSecondary => theme::hovered_solid(style),
                         Role::Quiet => theme::hovered(style),
                         Role::Destructive => style.bg(theme::fail_hover()),
                     })
@@ -236,11 +295,14 @@ impl RenderOnce for Button {
                     .when_some(self.on_click, |button, on_click| button.on_click(on_click))
             })
             .children(glyph)
-            .child(
-                div()
-                    .when(over.is_some(), |label| label.invisible())
-                    .child(self.label),
-            )
+            .when(closed == 0., |button| {
+                button.child(
+                    div()
+                        .opacity(shown)
+                        .when(over.is_some(), |label| label.invisible())
+                        .child(self.label.clone()),
+                )
+            })
             .children(over)
     }
 }
@@ -458,6 +520,56 @@ mod tests {
             ..Host::default()
         };
         assert!(drawn(compact, cx).0.size.width < plain);
+    }
+
+    #[gpui::test]
+    fn media_buttons_close_without_losing_their_target(cx: &mut gpui::TestAppContext) {
+        struct Art {
+            closed: f32,
+            clicks: usize,
+        }
+        impl gpui::Render for Art {
+            fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                div().flex().child(
+                    Button::new("action", "Shuffle", Role::MediaSecondary)
+                        .icon("shuffle")
+                        .collapse(self.closed)
+                        .on_click(cx.listener(|view, _, _, _| view.clicks += 1)),
+                )
+            }
+        }
+        let (view, cx) = cx.add_window_view(|_, _| Art {
+            closed: 0.,
+            clicks: 0,
+        });
+        let mut widths = Vec::new();
+        let mut centres = Vec::new();
+        for tick in (0..=20).chain((0..20).rev()) {
+            view.update(cx, |view, cx| {
+                view.closed = tick as f32 / 20.;
+                cx.notify();
+            });
+            cx.refresh().unwrap();
+            let bounds = cx.debug_bounds("action").unwrap();
+            let width = f32::from(bounds.size.width);
+            widths.push(width);
+            assert_eq!(bounds.size.height, px(36.));
+            let glyph = cx.debug_bounds("action-icon").unwrap();
+            centres.push(glyph.center().x);
+            if tick == 20 {
+                assert!((glyph.center().x - bounds.center().x).abs() <= px(1.));
+            }
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        }
+        assert_eq!(widths[20], 36.);
+        assert!(centres[..=20].windows(2).all(|pair| pair[0] >= pair[1]));
+        assert!(centres.iter().eq(centres.iter().rev()));
+        assert!(
+            widths[..=20].windows(2).all(|pair| pair[0] >= pair[1]),
+            "{widths:?}"
+        );
+        assert!(widths.iter().eq(widths.iter().rev()));
+        assert_eq!(view.read_with(cx, |view, _| view.clicks), 41);
     }
 
     #[test]

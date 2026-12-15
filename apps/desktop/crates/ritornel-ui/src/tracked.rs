@@ -24,6 +24,20 @@ pub struct Tracked {
     runs: Vec<(usize, Hsla)>,
     /// Points between letters, added: negative tightens.
     tracking: f32,
+    end: Option<End>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct End {
+    size: f32,
+    tracking: f32,
+    fraction: f32,
+}
+
+impl End {
+    fn mix(self, from: f32, to: f32) -> f32 {
+        from + (to - from) * self.fraction
+    }
 }
 
 /// `text` at `size` points, `tracking_em` of the size between letters.
@@ -44,6 +58,7 @@ pub fn tracked(
         weight,
         runs,
         tracking: tracking_em * size,
+        end: None,
     }
 }
 
@@ -64,11 +79,30 @@ pub fn tracked_runs(
         weight,
         runs,
         tracking: tracking_em * size,
+        end: None,
     }
 }
 
 impl Tracked {
-    fn shape(&self, window: &Window) -> ShapedLine {
+    /// Move glyphs between the two end layouts. Only the raster size is
+    /// rounded, so a size change never reflows the whole word by a pixel.
+    pub fn toward(mut self, size: f32, tracking_em: f32, fraction: f32) -> Self {
+        let tracking = size * tracking_em;
+        self.end = None;
+        if fraction >= 1. {
+            self.size = size;
+            self.tracking = tracking;
+        } else if fraction > 0. {
+            self.end = Some(End {
+                size,
+                tracking,
+                fraction,
+            });
+        }
+        self
+    }
+
+    fn shape(&self, window: &Window, size: f32) -> ShapedLine {
         let mut font = window.text_style().font();
         font.weight = self.weight;
         let runs: Vec<TextRun> = self
@@ -85,7 +119,7 @@ impl Tracked {
             .collect();
         window
             .text_system()
-            .shape_line(self.text.clone(), px(self.size), &runs, None)
+            .shape_line(self.text.clone(), px(size), &runs, None)
     }
 
     /// The colour of the glyph from the byte at `index`.
@@ -106,15 +140,34 @@ impl Tracked {
         line.runs.iter().map(|run| run.glyphs.len()).sum()
     }
 
+    fn measured(&self, window: &Window) -> (f32, ShapedLine, Option<Box<ShapedLine>>) {
+        let width = |line: &ShapedLine, tracking| {
+            line.width.as_f32() + tracking * Self::glyphs(line).saturating_sub(1) as f32
+        };
+        let from = self.shape(window, self.size);
+        let start = width(&from, self.tracking);
+        let Some(end) = self.end else {
+            return (start, from, None);
+        };
+        let to = self.shape(window, end.size);
+        let current = end.mix(start, width(&to, end.tracking));
+        (current, from, Some(Box::new(to)))
+    }
+
     /// The width the line takes, tracked.
     pub fn width(&self, window: &Window) -> f32 {
-        let line = self.shape(window);
-        f32::from(line.width) + self.tracking * Self::glyphs(&line).saturating_sub(1) as f32
+        self.measured(window).0
     }
 }
 
+fn letters(line: &ShapedLine) -> impl Iterator<Item = (gpui::FontId, &gpui::ShapedGlyph)> {
+    line.runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|g| (run.font_id, g)))
+}
+
 impl Element for Tracked {
-    type RequestLayoutState = ShapedLine;
+    type RequestLayoutState = (ShapedLine, Option<Box<ShapedLine>>);
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -131,16 +184,14 @@ impl Element for Tracked {
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (LayoutId, ShapedLine) {
-        let line = self.shape(window);
-        let width =
-            f32::from(line.width) + self.tracking * Self::glyphs(&line).saturating_sub(1) as f32;
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let (width, line, end) = self.measured(window);
         let style = Style {
             size: size(px(width.max(0.)).into(), px(self.line_height).into()),
             flex_shrink: 0.,
             ..Style::default()
         };
-        (window.request_layout(style, [], cx), line)
+        (window.request_layout(style, [], cx), (line, end))
     }
 
     fn prepaint(
@@ -148,7 +199,7 @@ impl Element for Tracked {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
-        _line: &mut ShapedLine,
+        _line: &mut Self::RequestLayoutState,
         _window: &mut Window,
         _cx: &mut App,
     ) {
@@ -159,31 +210,66 @@ impl Element for Tracked {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        line: &mut ShapedLine,
+        (line, target): &mut Self::RequestLayoutState,
         _prepaint: &mut (),
         window: &mut Window,
         _cx: &mut App,
     ) {
-        // The baseline, as GPUI centres a line in its height.
-        let (ascent, descent) = (f32::from(line.ascent), f32::from(line.descent));
-        let baseline =
-            f32::from(bounds.origin.y) + (self.line_height - (ascent + descent)) / 2. + ascent;
-        let mut at = 0usize;
-        for run in &line.runs {
-            for glyph in &run.glyphs {
-                let x = f32::from(bounds.origin.x)
-                    + f32::from(glyph.position.x)
-                    + self.tracking * at as f32;
-                let _ = window.paint_glyph(
-                    point(px(x), px(baseline)),
-                    run.font_id,
-                    glyph.id,
-                    px(self.size),
-                    self.color_at(glyph.index),
-                );
-                at += 1;
+        let target = target.as_deref().unwrap_or(line);
+        let end = self.end.unwrap_or(End {
+            size: self.size,
+            tracking: self.tracking,
+            fraction: 0.,
+        });
+        let size = end.mix(self.size, end.size);
+        let snap = |n: f32| {
+            if self.end.is_some() {
+                (n * 2.).round() / 2.
+            } else {
+                n
             }
-        }
+        };
+        let baseline =
+            |l: &ShapedLine| (self.line_height + l.ascent.as_f32() - l.descent.as_f32()) / 2.;
+        let base = end.mix(baseline(line), baseline(target));
+        // Optical sizes may form different ligatures. In that case
+        // scale the nearer layout instead of pairing unrelated letters.
+        let paired = self.end.is_some()
+            && letters(line)
+                .map(|(_, g)| g.index)
+                .eq(letters(target).map(|(_, g)| g.index));
+        let (near, far, t, tracking, other) = if end.fraction < 0.5 {
+            (&*line, target, end.fraction, self.tracking, end.tracking)
+        } else {
+            (
+                target,
+                &*line,
+                1. - end.fraction,
+                end.tracking,
+                self.tracking,
+            )
+        };
+        let mut others = letters(far);
+        window.paint_layer(|window| {
+            for (i, (font, g)) in letters(near).enumerate() {
+                let pos = g.position + point(px(tracking * i as f32), px(0.));
+                let pos = if self.end.is_none() {
+                    pos
+                } else if let Some((_, dest)) = others.next().filter(|_| paired) {
+                    let to = dest.position + point(px(other * i as f32), px(0.));
+                    pos + (to - pos) * t
+                } else {
+                    pos * (size / near.font_size.as_f32())
+                };
+                let origin = bounds.origin + point(px(snap(pos.x.as_f32())), px(base) + pos.y);
+                let raster = px(snap(size));
+                if g.is_emoji {
+                    let _ = window.paint_emoji(origin, font, g.id, raster);
+                } else {
+                    let _ = window.paint_glyph(origin, font, g.id, raster, self.color_at(g.index));
+                }
+            }
+        });
     }
 }
 
@@ -204,7 +290,7 @@ pub fn paint_centred(
     // One colour: the line's runs are of it alone.
     let color: Hsla = color.into();
     let line = tracked(text, size, size, weight, color, tracking_em);
-    let shaped = line.shape(window);
+    let shaped = line.shape(window, size);
     let width =
         f32::from(shaped.width) + line.tracking * Tracked::glyphs(&shaped).saturating_sub(1) as f32;
     let left = centre - width / 2.;

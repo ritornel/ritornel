@@ -60,12 +60,14 @@ A status's colour says whether it is fine, being done, waiting on you, or wrong 
 
 ### Buttons
 
-`button::Button` draws a capsule 36 points tall, with its label at 14 points and weight 600, for each `button::Role`:
+`button::Button` draws a button 36 points tall, with its label at 14 points and weight 600, for each `button::Role`:
 
 | `Role` | Looks | For |
 |---|---|---|
 | `Primary` | `acc()` ground, `theme::on_accent` words (`bg` in the dark, white in the light) | What the page is for, at most one in view |
 | `Secondary` | `fill` ground, `ink` words | Everything else, such as a blank page's button |
+| `MediaPrimary` | Light ground, dark words | Main action over darkened artwork |
+| `MediaSecondary` | Translucent ground, light words | Supporting action over darkened artwork |
 | `Quiet` | `acc()` words, no ground | Opening more of the same thing, at a row's end or in a sentence |
 | `Destructive` | No ground, `fail_text` words, a `fail` edge | Taking something away |
 
@@ -74,11 +76,14 @@ Under the pointer, `Secondary` takes `fill2` and `Quiet` takes `fill`. `Primary`
 A button's other states are the builder's:
 
 - **`icon`:** An icon, 14 points, in the words' colour before the label.
-- **`busy`:** What it does is being done. The working arc stands in for the icon, or for a label with no icon, which stays laid out unseen, so the button keeps its width. The arc is `working`, but takes the words' colour on `Primary`, whose ground it would not show on. The button takes no click, hover or press.
+- **`collapse`:** An icon-bearing button fades the whole label in the first quarter of its travel, then contracts to a circle. The same element keeps its accessible name and keyboard focus. A media button starts with seven-point corners and closes from its trailing edge, rounding into a circle without reversing the icon’s direction.
+- **`busy`:** What it does is being done. The working arc stands in for the icon, or for a label with no icon, which stays laid out unseen, so the button keeps its width. The arc is `working`, but takes the words' colour on `Primary` and both media roles for contrast. The button takes no click, hover or press.
 - **`disabled`:** It drops to `theme::DISABLED`, and takes no click, hover or press.
 - **`compact`:** 28 points tall, its label at 13, for a button in a row or a box.
 
 `button::icon_button` is an icon alone, on a square of 28 points unless `size` says otherwise, the icon half that. It is `dim`, turns to the ink under the pointer, and while `lit` is the accent on `theme::lit()`. Where it is not `enabled` it drops to `theme::DISABLED` and answers nothing. A device's page and column use it; the player bar's buttons are drawn in `bar.rs`.
+
+`tracked::Tracked::toward` interpolates glyph positions and baselines between two shaped lines. It limits intermediate glyph rasters to half-point steps. When the two layouts have different clusters it scales the nearer layout instead of matching glyphs across clusters.
 
 ### Controls
 
