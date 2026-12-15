@@ -920,6 +920,11 @@ impl Wall {
         cx.notify();
     }
 
+    /// Whether tile `index` was in view when the wall was last drawn.
+    pub(crate) fn in_view(&self, index: usize) -> bool {
+        self.seen.contains(&index)
+    }
+
     /// Where a record's or an artist's tile is, among the rows read.
     pub(crate) fn index_of(&self, id: Id) -> Option<usize> {
         self.pages.iter().find_map(|(page, held)| match held {

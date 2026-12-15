@@ -949,6 +949,8 @@ impl Shell {
             }
             return;
         }
+        // A tile left without saying so, as when the wall jumps, waits no more.
+        self.preview_wait = None;
         if !matches!(self.pages.current(), Page::Library) || self.previewed(id, cx) {
             return;
         }
@@ -979,15 +981,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.preview_wait = None;
-        if !matches!(self.pages.current(), Page::Library) {
+        if !matches!(self.pages.current(), Page::Library) || self.lean.is_some() {
             return;
         }
-        // Not if the wall began to move meanwhile, or another record took
-        // the tile's place.
+        // Not if the wall moved meanwhile, by scrolling or by a jump that
+        // took the tile out of view, or another record took its place.
         let still = self.wall.update(cx, |wall, _| {
             !wall
                 .motion
                 .moving(Instant::now(), std::time::Duration::from_millis(150))
+                && wall.in_view(index)
                 && wall.row(index).is_some_and(|now| now.id == row.id)
         });
         if still {
@@ -1028,7 +1031,6 @@ impl Shell {
             }
         });
         crate::debug(format_args!("page: made beforehand for “{}”", row.title));
-        cx.notify();
     }
 
     /// Opens a record's page from wherever it was asked for. With a
@@ -1065,9 +1067,10 @@ impl Shell {
             Some(Preview::Album(album))
                 if album.read(cx).row.id == row.id && !album.read(cx).failed() =>
             {
-                // The wall may have had its picture since.
+                // The wall may have had its picture since, if it is still
+                // the record's picture.
                 album.update(cx, |album, _| {
-                    if album.small.is_none() {
+                    if album.small.is_none() && album.row.art == row.art {
                         album.small = small.clone();
                     }
                 });
@@ -4053,7 +4056,7 @@ mod scrub_isolation_tests {
 #[cfg(test)]
 mod preload_tests {
     use ritornel_client::Client;
-    use ritornel_contract::ServerRole;
+    use ritornel_contract::{ErrorCode, Frame, Response, RpcError, ServerRole};
     use tokio::sync::mpsc;
 
     use super::*;
@@ -4063,21 +4066,42 @@ mod preload_tests {
         _root: Entity<MainWindow>,
         shell: Entity<Shell>,
         wall: Entity<Wall>,
-        // Held, the session's calls wait unanswered.
-        _calls: mpsc::Receiver<String>,
         _peer: mpsc::Sender<String>,
     }
 
-    fn rig(cx: &mut gpui::TestAppContext) -> (Rig, &mut gpui::VisualTestContext) {
+    /// A shell on a hub that answers no call, but refuses those whose
+    /// method starts with one of `refused`.
+    fn rig<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        refused: &'static [&'static str],
+    ) -> (Rig, &'a mut gpui::VisualTestContext) {
         cx.executor().allow_parking();
         let link = cx.update(crate::link::unlinked);
-        let (net, events, calls, peer) = rt().block_on(async {
-            let (send, calls) = mpsc::channel(64);
+        let (net, events, peer) = rt().block_on(async {
+            let (send, mut calls) = mpsc::channel::<String>(64);
             let (peer, receive) = mpsc::channel(64);
             let mut client = Client::over_memory(send, receive);
             let events = client.take_events();
             let net = Arc::new(Net::test_session(Arc::new(client), ServerRole::Hub));
-            (net, events, calls, peer)
+            let answer = peer.clone();
+            tokio::spawn(async move {
+                while let Some(text) = calls.recv().await {
+                    let Ok(Frame::Request(request)) = Frame::decode(&text) else {
+                        continue;
+                    };
+                    if refused.iter().any(|on| request.method.starts_with(on)) {
+                        let refusal = Frame::Response(Response {
+                            id: Some(request.id),
+                            outcome: Err(RpcError::new(
+                                ErrorCode::Unavailable,
+                                "the invented hub refused it",
+                            )),
+                        });
+                        let _ = answer.send(refusal.encode()).await;
+                    }
+                }
+            });
+            (net, events, peer)
         });
         link.update(cx, |link, cx| link.connect(net, events, cx));
         let (root, cx) = cx.add_window_view(|window, cx| {
@@ -4093,7 +4117,6 @@ mod preload_tests {
             _root: root,
             shell,
             wall,
-            _calls: calls,
             _peer: peer,
         };
         (rig, cx)
@@ -4133,7 +4156,7 @@ mod preload_tests {
 
     #[gpui::test]
     fn clicked_tile_opens_page_made_beforehand(cx: &mut gpui::TestAppContext) {
-        let (rig, cx) = rig(cx);
+        let (rig, cx) = rig(cx, &[]);
         let artist = Id::from_bytes([3; 16]);
         let tile = artist_tile(artist);
         rig.shell
@@ -4149,13 +4172,19 @@ mod preload_tests {
 
     #[gpui::test]
     fn failed_page_made_beforehand_is_made_again(cx: &mut gpui::TestAppContext) {
-        let (rig, cx) = rig(cx);
+        // An artist's page reads these together.
+        let (rig, cx) = rig(cx, &["artists.", "albums.", "tracks.", "history."]);
         let artist = Id::from_bytes([4; 16]);
         let tile = artist_tile(artist);
         rig.shell
             .update_in(cx, |shell, window, cx| shell.preload(&tile, window, cx));
         let made = made(&rig.shell, cx);
-        made.update(cx, |page, _| page.fail("the hub did not answer"));
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        while !made.read_with(cx, |page, _| page.failed()) {
+            assert!(Instant::now() < deadline, "the read never failed");
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
         rig.shell.update_in(cx, |shell, window, cx| {
             shell.open_artist(artist, tile.title.clone(), window, cx);
         });
@@ -4166,7 +4195,7 @@ mod preload_tests {
     /// A press reports the pointer leaving the tile just before the click.
     #[gpui::test]
     fn page_made_beforehand_outlasts_the_press(cx: &mut gpui::TestAppContext) {
-        let (rig, cx) = rig(cx);
+        let (rig, cx) = rig(cx, &[]);
         let artist = Id::from_bytes([5; 16]);
         let tile = artist_tile(artist);
         rig.shell
@@ -4188,7 +4217,7 @@ mod preload_tests {
 
     #[gpui::test]
     fn pointer_leaving_before_the_wait_makes_no_page(cx: &mut gpui::TestAppContext) {
-        let (rig, cx) = rig(cx);
+        let (rig, cx) = rig(cx, &[]);
         let tile = artist_tile(Id::from_bytes([6; 16]));
         let wall = rig.wall.clone();
         for over in [true, false] {
@@ -4200,6 +4229,13 @@ mod preload_tests {
             rig.shell.update_in(cx, |shell, window, cx| {
                 shell.on_pointed(&wall, &event, window, cx);
             });
+            let waiting = rig
+                .shell
+                .read_with(cx, |shell, _| shell.preview_wait.is_some());
+            assert_eq!(
+                waiting, over,
+                "waiting once over the tile, and no more once left"
+            );
         }
         cx.executor().advance_clock(PREVIEW_AFTER * 2);
         cx.run_until_parked();

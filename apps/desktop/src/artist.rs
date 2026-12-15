@@ -909,11 +909,6 @@ impl Artist {
         self.problem.is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn fail(&mut self, detail: &str) {
-        self.unreadable(detail.to_owned());
-    }
-
     /// Whether it is ready to be seen: what it shows read, and its picture there.
     pub(crate) fn ready(&self) -> bool {
         self.page.as_ref().is_some_and(|page| {
