@@ -241,8 +241,6 @@ fn main() {
             display,
             width: args.width,
             height: args.height,
-            // A measure and a script run whether or not the window has focus.
-            unfocused_frames: args.measure.is_some() || scripted,
             measure: args.measure.map(|seconds| Measure {
                 seconds,
                 out: args.out.clone(),
@@ -272,7 +270,6 @@ fn main() {
                         display,
                         width: args.width,
                         height: args.height,
-                        unfocused_frames: false,
                         measure: None,
                     };
                     if open_main(again, reopening.clone(), cx).is_err() {
@@ -352,13 +349,23 @@ pub(crate) struct TestDisplay(pub Option<gpui::DisplayId>);
 #[cfg(any(test, feature = "dev-tools"))]
 impl gpui::Global for TestDisplay {}
 
+/// A window's options, drawing every frame the display offers whether or not
+/// the window has focus and in Low Power Mode too: GPUI's defaults hold both
+/// to 30 a second, and a visible window moves the same either way. GPUI's
+/// limit under serious thermal pressure stays.
+pub(crate) fn full_rate() -> WindowOptions {
+    WindowOptions {
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
+        ..Default::default()
+    }
+}
+
 /// How the main window opens.
 struct Opening {
     display: Option<gpui::DisplayId>,
     width: f32,
     height: f32,
-    /// Draw at full rate when the window does not have focus.
-    unfocused_frames: bool,
     /// The measure's fling, on the first window only.
     measure: Option<Measure>,
 }
@@ -382,7 +389,6 @@ fn open_main(
         display,
         width,
         height,
-        unfocused_frames,
         measure,
     } = opening;
     let bounds = Bounds::centered(display, size(px(width), px(height)), cx);
@@ -398,12 +404,7 @@ fn open_main(
             appears_transparent: true,
             traffic_light_position: Some(point(px(20.), px(19.))),
         }),
-        inactive_frame_interval: if unfocused_frames {
-            None
-        } else {
-            WindowOptions::default().inactive_frame_interval
-        },
-        ..Default::default()
+        ..full_rate()
     };
     cx.open_window(options, move |window, cx| {
         // Light and dark follow the system appearance.

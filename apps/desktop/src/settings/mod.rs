@@ -216,13 +216,7 @@ fn open_window(model: Entity<Model>, quiet: bool, cx: &mut App) {
         focus: !quiet,
         is_resizable: false,
         is_minimizable: false,
-        // A script poses it whether or not it has focus.
-        inactive_frame_interval: if quiet {
-            None
-        } else {
-            WindowOptions::default().inactive_frame_interval
-        },
-        ..Default::default()
+        ..crate::full_rate()
     };
     let opened = cx.open_window(options, |window, cx| {
         cx.new(|cx| Settings::new(model, section, quiet, window, cx))
