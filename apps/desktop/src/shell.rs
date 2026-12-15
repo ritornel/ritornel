@@ -1072,6 +1072,10 @@ impl Shell {
                         album.small = small.clone();
                     }
                 });
+                crate::debug(format_args!(
+                    "page: made beforehand, ready {}",
+                    album.read(cx).ready()
+                ));
                 Some(album)
             }
             _ => None,
@@ -1259,6 +1263,10 @@ impl Shell {
             Some(Preview::Artist { page, .. })
                 if page.read(cx).artist_id == artist && !page.read(cx).failed() =>
             {
+                crate::debug(format_args!(
+                    "page: made beforehand, ready {}",
+                    page.read(cx).ready()
+                ));
                 Some(page)
             }
             _ => None,
