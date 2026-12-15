@@ -296,6 +296,15 @@ pub(crate) struct OpenAlbum {
 
 impl EventEmitter<OpenAlbum> for Wall {}
 
+/// The pointer came to a tile, or left it, while the wall held still: its
+/// page can be made ready before it is clicked.
+pub(crate) struct Pointed {
+    pub row: Arc<TileRow>,
+    pub over: bool,
+}
+
+impl EventEmitter<Pointed> for Wall {}
+
 /// Go to Artist, from a record's menu.
 pub(crate) struct OpenArtist {
     pub artist: Id,
@@ -3001,6 +3010,7 @@ fn tile(
     }
     let open_row = Arc::clone(row);
     let menu_row = Arc::clone(row);
+    let pointed_row = Arc::clone(row);
     div()
         .id(("tile", index))
         .group(group)
@@ -3031,6 +3041,19 @@ fn tile(
                 .truncate()
                 .child(row.artist.clone()),
         )
+        // Tiles passing under a resting pointer as the wall scrolls are
+        // not pointed at.
+        .on_hover(cx.listener(move |wall, over: &bool, _window, cx| {
+            let scrolling = wall
+                .motion
+                .moving(Instant::now(), Duration::from_millis(150));
+            if !*over || !scrolling {
+                cx.emit(Pointed {
+                    row: Arc::clone(&pointed_row),
+                    over: *over,
+                });
+            }
+        }))
         .on_click(
             cx.listener(move |wall, event: &gpui::ClickEvent, _window, cx| {
                 if event.standard_click() {

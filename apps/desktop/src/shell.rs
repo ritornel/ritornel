@@ -16,7 +16,7 @@ use std::time::Instant;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Hsla, InteractiveElement,
     IntoElement, ObjectFit, ParentElement, Pixels, Render, RenderImage, SharedString, Styled,
-    StyledImage, Subscription, Window, div, img, linear_color_stop, linear_gradient, px,
+    StyledImage, Subscription, Task, Window, div, img, linear_color_stop, linear_gradient, px,
 };
 
 use crate::album::{Album, AlbumEvent};
@@ -35,7 +35,7 @@ use crate::search::{SearchBox, SearchEvent};
 use crate::stage::{History, Place, Tab};
 use crate::theme;
 use crate::upnext::{self, UpNextCard};
-use crate::wall::{OpenAlbum, PLAYER_BAR, TITLE_BAR, TileRow, Wall};
+use crate::wall::{OpenAlbum, PLAYER_BAR, Pointed, TITLE_BAR, TileRow, Wall};
 use ritornel_contract::{Id, SkipDirection};
 
 /// Where a cover is going, known once the page it goes to is ready.
@@ -246,6 +246,25 @@ impl Shown {
     }
 }
 
+/// How long the pointer rests on a tile before its page is made.
+const PREVIEW_AFTER: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// A page made while the pointer rests on its tile on the wall, so that it
+/// is read, and has its picture, by the time the tile is clicked.
+enum Preview {
+    Album(Entity<Album>),
+    Artist(Entity<Artist>),
+}
+
+impl Preview {
+    fn shown(&self) -> Shown {
+        match self {
+            Self::Album(album) => Shown::Album(album.clone()),
+            Self::Artist(artist) => Shown::Artist(artist.clone()),
+        }
+    }
+}
+
 /// Up next's card while it is shown: when it began to fly in, and when it
 /// began to fly out once it is closed.
 struct Card {
@@ -298,7 +317,12 @@ pub(crate) struct Shell {
     /// not drawn any more where motion is reduced, and cannot give them back.
     left_devices: Option<Entity<DevicesPage>>,
     focus: FocusHandle,
+    /// The page made for the tile the pointer rests on, and the wait
+    /// before one is made, for the tile it waits on.
+    preview: Option<Preview>,
+    preview_wait: Option<(Id, Task<()>)>,
     _open: Subscription,
+    _pointed: Subscription,
     _to_artist: Subscription,
     _from_bar: Subscription,
     _search: Subscription,
@@ -386,6 +410,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let open = cx.subscribe_in(&wall, window, Self::on_open);
+        let pointed = cx.subscribe_in(&wall, window, Self::on_pointed);
         let to_artist = cx.subscribe_in(
             &wall,
             window,
@@ -464,7 +489,10 @@ impl Shell {
             height: 0.,
             left_devices: None,
             focus,
+            preview: None,
+            preview_wait: None,
             _open: open,
+            _pointed: pointed,
             _to_artist: to_artist,
             _from_bar: from_bar,
             _search: from_search,
@@ -778,6 +806,9 @@ impl Shell {
     /// tops, the headings share a position.
     fn moved(&mut self, left: Shown, left_top: f32, cx: &mut Context<Self>) {
         self.move_frames = vec![Instant::now()];
+        // A page made beforehand and not opened is let go.
+        self.preview = None;
+        self.preview_wait = None;
         // Lying over the page, Up next's card closes when you go somewhere.
         if self.player.read(cx).open && !self.pushed(cx) {
             self.toggle_card(Some(false), cx);
@@ -872,15 +903,7 @@ impl Shell {
         if !matches!(self.pages.current(), Page::Library) {
             return;
         }
-        let tile_px = (crate::layout::TILE * window.scale_factor()).ceil() as u32;
-        let small = row
-            .art
-            .and_then(|art| self.wall.read(cx).covers.image(art))
-            .or_else(|| {
-                row.no_cover
-                    .as_ref()
-                    .map(|name| theme::soft_cached(name, tile_px))
-            });
+        let small = self.small_on_wall(&row, window, cx);
         let ground = row
             .art
             .and_then(|art| self.wall.read(cx).covers.colors.get(&art).copied())
@@ -891,6 +914,94 @@ impl Shell {
             ground,
         };
         self.open_album(row, small, Some(takeoff), window, cx);
+    }
+
+    /// A tile's picture as the wall has it, for its page to show until its
+    /// own comes.
+    fn small_on_wall(
+        &self,
+        row: &TileRow,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<Arc<RenderImage>> {
+        let tile_px = (crate::layout::TILE * window.scale_factor()).ceil() as u32;
+        row.art
+            .and_then(|art| self.wall.read(cx).covers.image(art))
+            .or_else(|| {
+                row.no_cover
+                    .as_ref()
+                    .map(|name| theme::soft_cached(name, tile_px))
+            })
+    }
+
+    /// The pointer came to a tile on the wall, or left it: resting there a
+    /// moment, the tile's page is made, to be ready when it is clicked.
+    fn on_pointed(
+        &mut self,
+        _wall: &Entity<Wall>,
+        event: &Pointed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = event.row.id;
+        if !event.over {
+            if self.preview_wait.as_ref().is_some_and(|(on, _)| *on == id) {
+                self.preview_wait = None;
+            }
+            return;
+        }
+        if !matches!(self.pages.current(), Page::Library) || self.previewed(id, cx) {
+            return;
+        }
+        let row = Arc::clone(&event.row);
+        let wait = cx.spawn_in(window, async move |shell, cx| {
+            cx.background_executor().timer(PREVIEW_AFTER).await;
+            let _ = shell.update_in(cx, |shell, window, cx| shell.make_preview(&row, window, cx));
+        });
+        self.preview_wait = Some((id, wait));
+    }
+
+    /// Whether the page made beforehand is the one for `id`.
+    fn previewed(&self, id: Id, cx: &gpui::App) -> bool {
+        match &self.preview {
+            Some(Preview::Album(album)) => album.read(cx).row.id == id,
+            Some(Preview::Artist(artist)) => artist.read(cx).artist_id == id,
+            None => false,
+        }
+    }
+
+    fn make_preview(&mut self, row: &Arc<TileRow>, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_wait = None;
+        if !matches!(self.pages.current(), Page::Library) {
+            return;
+        }
+        let Some(net) = self.link.read(cx).net() else {
+            return;
+        };
+        let player = self.player.clone();
+        let link = self.link.clone();
+        self.preview = Some(match row.subject {
+            crate::wall::Subject::Album(album_ref) => {
+                let small = self.small_on_wall(row, window, cx);
+                Preview::Album(cx.new(|cx| {
+                    Album::new(
+                        net,
+                        &link,
+                        player,
+                        album_ref,
+                        Arc::clone(row),
+                        small,
+                        window,
+                        cx,
+                    )
+                }))
+            }
+            crate::wall::Subject::Artist(artist) => Preview::Artist(
+                cx.new(|cx| Artist::new(net, &link, player, artist, row.title.clone(), cx)),
+            ),
+        });
+        crate::debug(format_args!("page: made beforehand for “{}”", row.title));
+        cx.notify();
     }
 
     /// Opens a record's page from wherever it was asked for. With a
@@ -922,17 +1033,23 @@ impl Shell {
         let still = crate::platform::reduce_motion();
         let player = self.player.clone();
         let link = self.link.clone();
-        let album = cx.new(|cx| {
-            Album::new(
-                net,
-                &link,
-                player,
-                album_ref,
-                Arc::clone(&row),
-                small.clone(),
-                window,
-                cx,
-            )
+        let made = match self.preview.take() {
+            Some(Preview::Album(album)) if album.read(cx).row.id == row.id => Some(album),
+            _ => None,
+        };
+        let album = made.unwrap_or_else(|| {
+            cx.new(|cx| {
+                Album::new(
+                    net,
+                    &link,
+                    player,
+                    album_ref,
+                    Arc::clone(&row),
+                    small.clone(),
+                    window,
+                    cx,
+                )
+            })
         });
         let events = cx.subscribe_in(&album, window, Self::on_album);
         let left = self.shown();
@@ -1099,7 +1216,12 @@ impl Shell {
         self.finish_carry(cx);
         let player = self.player.clone();
         let link = self.link.clone();
-        let page = cx.new(|cx| Artist::new(net, &link, player, artist, name, cx));
+        let made = match self.preview.take() {
+            Some(Preview::Artist(page)) if page.read(cx).artist_id == artist => Some(page),
+            _ => None,
+        };
+        let page =
+            made.unwrap_or_else(|| cx.new(|cx| Artist::new(net, &link, player, artist, name, cx)));
         let events = cx.subscribe_in(&page, window, Self::on_artist);
         let left = self.shown();
         let left_top = left.top(cx);
@@ -2017,6 +2139,25 @@ impl Render for Shell {
         }
 
         let mut pages: Vec<AnyElement> = Vec::new();
+        // A page made beforehand is drawn unseen, just past the window's
+        // right edge where the pointer never reaches it, until it is ready:
+        // drawn, it reads its pictures.
+        if let Some(preview) = &self.preview
+            && !preview.shown().ready(cx)
+        {
+            pages.push(
+                div()
+                    .absolute()
+                    .size_full()
+                    .left(px(width))
+                    .opacity(0.)
+                    .child(frost::faded(
+                        0.,
+                        preview.shown().element(&self.wall, height),
+                    ))
+                    .into_any_element(),
+            );
+        }
         if self.arrival.holds_ground(now, theme::dark()) {
             let height = crate::banner::HEIGHT - shown.top(cx).min(crate::banner::SLIDE);
             pages.push(
