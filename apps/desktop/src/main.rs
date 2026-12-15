@@ -349,10 +349,10 @@ pub(crate) struct TestDisplay(pub Option<gpui::DisplayId>);
 #[cfg(any(test, feature = "dev-tools"))]
 impl gpui::Global for TestDisplay {}
 
-/// A window's options, drawing every frame the display offers whether or not
-/// the window has focus and in Low Power Mode too: GPUI's defaults hold both
-/// to 30 a second, and a visible window moves the same either way. GPUI's
-/// limit under serious thermal pressure stays.
+/// A window's options without GPUI's default 30 fps limits for a window
+/// without focus and for Low Power Mode, so its motion can run at the
+/// display's rate: a visible window moves the same either way. GPUI's limit
+/// under serious thermal pressure stays.
 pub(crate) fn full_rate() -> WindowOptions {
     WindowOptions {
         inactive_frame_interval: None,
