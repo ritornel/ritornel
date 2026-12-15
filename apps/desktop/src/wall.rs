@@ -300,6 +300,7 @@ impl EventEmitter<OpenAlbum> for Wall {}
 /// page can be made ready before it is clicked.
 pub(crate) struct Pointed {
     pub row: Arc<TileRow>,
+    pub index: usize,
     pub over: bool,
 }
 
@@ -3050,6 +3051,7 @@ fn tile(
             if !*over || !scrolling {
                 cx.emit(Pointed {
                     row: Arc::clone(&pointed_row),
+                    index,
                     over: *over,
                 });
             }

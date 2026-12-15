@@ -896,6 +896,22 @@ impl Artist {
         crate::blur::replace_page(&mut self.banner_blur, &mut self.blur, images, window, cx);
     }
 
+    /// Made before it is opened, and not drawn: its pictures are read once
+    /// it knows them, as drawing it would.
+    pub(crate) fn preload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pictures(window, cx);
+    }
+
+    /// Whether its read failed.
+    pub(crate) fn failed(&self) -> bool {
+        self.problem.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail(&mut self, detail: &str) {
+        self.unreadable(detail.to_owned());
+    }
+
     /// Whether it is ready to be seen: what it shows read, and its picture there.
     pub(crate) fn ready(&self) -> bool {
         self.page.as_ref().is_some_and(|page| {

@@ -250,19 +250,15 @@ impl Shown {
 const PREVIEW_AFTER: std::time::Duration = std::time::Duration::from_millis(80);
 
 /// A page made while the pointer rests on its tile on the wall, so that it
-/// is read, and has its picture, by the time the tile is clicked.
+/// is read, and has its picture, by the time the tile is clicked. It is not
+/// drawn: an album's page is ready once read, and an artist's reads its
+/// pictures as its read comes in.
 enum Preview {
     Album(Entity<Album>),
-    Artist(Entity<Artist>),
-}
-
-impl Preview {
-    fn shown(&self) -> Shown {
-        match self {
-            Self::Album(album) => Shown::Album(album.clone()),
-            Self::Artist(artist) => Shown::Artist(artist.clone()),
-        }
-    }
+    Artist {
+        page: Entity<Artist>,
+        _read: Subscription,
+    },
 }
 
 /// Up next's card while it is shown: when it began to fly in, and when it
@@ -944,19 +940,25 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let id = event.row.id;
+        // Leaving its tile, the page it was to have, or has, is let go.
         if !event.over {
             if self.preview_wait.as_ref().is_some_and(|(on, _)| *on == id) {
                 self.preview_wait = None;
+            }
+            if self.previewed(id, cx) {
+                self.preview = None;
             }
             return;
         }
         if !matches!(self.pages.current(), Page::Library) || self.previewed(id, cx) {
             return;
         }
-        let row = Arc::clone(&event.row);
+        let (row, index) = (Arc::clone(&event.row), event.index);
         let wait = cx.spawn_in(window, async move |shell, cx| {
             cx.background_executor().timer(PREVIEW_AFTER).await;
-            let _ = shell.update_in(cx, |shell, window, cx| shell.make_preview(&row, window, cx));
+            let _ = shell.update_in(cx, |shell, window, cx| {
+                shell.make_preview(&row, index, window, cx);
+            });
         });
         self.preview_wait = Some((id, wait));
     }
@@ -965,16 +967,37 @@ impl Shell {
     fn previewed(&self, id: Id, cx: &gpui::App) -> bool {
         match &self.preview {
             Some(Preview::Album(album)) => album.read(cx).row.id == id,
-            Some(Preview::Artist(artist)) => artist.read(cx).artist_id == id,
+            Some(Preview::Artist { page, .. }) => page.read(cx).artist_id == id,
             None => false,
         }
     }
 
-    fn make_preview(&mut self, row: &Arc<TileRow>, window: &mut Window, cx: &mut Context<Self>) {
+    fn make_preview(
+        &mut self,
+        row: &Arc<TileRow>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.preview_wait = None;
         if !matches!(self.pages.current(), Page::Library) {
             return;
         }
+        // Not if the wall began to move meanwhile, or another record took
+        // the tile's place.
+        let still = self.wall.update(cx, |wall, _| {
+            !wall
+                .motion
+                .moving(Instant::now(), std::time::Duration::from_millis(150))
+                && wall.row(index).is_some_and(|now| now.id == row.id)
+        });
+        if still {
+            self.preload(row, window, cx);
+        }
+    }
+
+    /// Makes the page `row` opens, unseen, for a click to open.
+    fn preload(&mut self, row: &Arc<TileRow>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(net) = self.link.read(cx).net() else {
             return;
         };
@@ -996,9 +1019,14 @@ impl Shell {
                     )
                 }))
             }
-            crate::wall::Subject::Artist(artist) => Preview::Artist(
-                cx.new(|cx| Artist::new(net, &link, player, artist, row.title.clone(), cx)),
-            ),
+            crate::wall::Subject::Artist(artist) => {
+                let page =
+                    cx.new(|cx| Artist::new(net, &link, player, artist, row.title.clone(), cx));
+                let read = cx.observe_in(&page, window, |_, page, window, cx| {
+                    page.update(cx, |page, cx| page.preload(window, cx));
+                });
+                Preview::Artist { page, _read: read }
+            }
         });
         crate::debug(format_args!("page: made beforehand for “{}”", row.title));
         cx.notify();
@@ -1033,8 +1061,19 @@ impl Shell {
         let still = crate::platform::reduce_motion();
         let player = self.player.clone();
         let link = self.link.clone();
+        // A page made beforehand whose read failed is read again.
         let made = match self.preview.take() {
-            Some(Preview::Album(album)) if album.read(cx).row.id == row.id => Some(album),
+            Some(Preview::Album(album))
+                if album.read(cx).row.id == row.id && !album.read(cx).failed() =>
+            {
+                // The wall may have had its picture since.
+                album.update(cx, |album, _| {
+                    if album.small.is_none() {
+                        album.small = small.clone();
+                    }
+                });
+                Some(album)
+            }
             _ => None,
         };
         let album = made.unwrap_or_else(|| {
@@ -1217,7 +1256,11 @@ impl Shell {
         let player = self.player.clone();
         let link = self.link.clone();
         let made = match self.preview.take() {
-            Some(Preview::Artist(page)) if page.read(cx).artist_id == artist => Some(page),
+            Some(Preview::Artist { page, .. })
+                if page.read(cx).artist_id == artist && !page.read(cx).failed() =>
+            {
+                Some(page)
+            }
             _ => None,
         };
         let page =
@@ -2139,25 +2182,6 @@ impl Render for Shell {
         }
 
         let mut pages: Vec<AnyElement> = Vec::new();
-        // A page made beforehand is drawn unseen, just past the window's
-        // right edge where the pointer never reaches it, until it is ready:
-        // drawn, it reads its pictures.
-        if let Some(preview) = &self.preview
-            && !preview.shown().ready(cx)
-        {
-            pages.push(
-                div()
-                    .absolute()
-                    .size_full()
-                    .left(px(width))
-                    .opacity(0.)
-                    .child(frost::faded(
-                        0.,
-                        preview.shown().element(&self.wall, height),
-                    ))
-                    .into_any_element(),
-            );
-        }
         if self.arrival.holds_ground(now, theme::dark()) {
             let height = crate::banner::HEIGHT - shown.top(cx).min(crate::banner::SLIDE);
             pages.push(
@@ -4016,5 +4040,163 @@ mod scrub_isolation_tests {
             Some(root.clone()),
             "Escape leaves Search and returns focus to shell root"
         );
+    }
+}
+
+#[cfg(test)]
+mod preload_tests {
+    use ritornel_client::Client;
+    use ritornel_contract::ServerRole;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::net::{Net, rt};
+
+    struct Rig {
+        _root: Entity<MainWindow>,
+        shell: Entity<Shell>,
+        wall: Entity<Wall>,
+        // Held, the session's calls wait unanswered.
+        _calls: mpsc::Receiver<String>,
+        _peer: mpsc::Sender<String>,
+    }
+
+    fn rig(cx: &mut gpui::TestAppContext) -> (Rig, &mut gpui::VisualTestContext) {
+        cx.executor().allow_parking();
+        let link = cx.update(crate::link::unlinked);
+        let (net, events, calls, peer) = rt().block_on(async {
+            let (send, calls) = mpsc::channel(64);
+            let (peer, receive) = mpsc::channel(64);
+            let mut client = Client::over_memory(send, receive);
+            let events = client.take_events();
+            let net = Arc::new(Net::test_session(Arc::new(client), ServerRole::Hub));
+            (net, events, calls, peer)
+        });
+        link.update(cx, |link, cx| link.connect(net, events, cx));
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let notices = cx.new(|_| Notices::default());
+            let player = cx.new(|cx| Player::new(&link, notices.clone(), cx));
+            let wall = cx.new(|cx| Wall::new(link.clone(), player.clone(), 1., cx));
+            MainWindow::new(link, wall, player, notices, window, cx)
+        });
+        cx.run_until_parked();
+        let shell = root.read_with(cx, |root, _| root.shell.clone());
+        let wall = shell.read_with(cx, |shell, _| shell.wall.clone());
+        let rig = Rig {
+            _root: root,
+            shell,
+            wall,
+            _calls: calls,
+            _peer: peer,
+        };
+        (rig, cx)
+    }
+
+    fn artist_tile(artist: Id) -> Arc<TileRow> {
+        Arc::new(TileRow {
+            subject: crate::wall::Subject::Artist(artist),
+            id: artist,
+            title: "The Test Tones".into(),
+            artist: "1 album".into(),
+            names: (None, None),
+            initial: "T".into(),
+            round: true,
+            art: None,
+            soft: (gpui::Hsla::default(), gpui::Hsla::default()),
+            no_cover: None,
+            artist_id: None,
+            year: None,
+        })
+    }
+
+    fn preloaded(
+        shell: &Entity<Shell>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Option<Entity<Artist>> {
+        shell.read_with(cx, |shell, _| match &shell.preview {
+            Some(Preview::Artist { page, .. }) => Some(page.clone()),
+            _ => None,
+        })
+    }
+
+    #[allow(clippy::expect_used, reason = "test helper")]
+    fn made(shell: &Entity<Shell>, cx: &mut gpui::VisualTestContext) -> Entity<Artist> {
+        preloaded(shell, cx).expect("a page made beforehand")
+    }
+
+    #[gpui::test]
+    fn clicked_tile_opens_page_made_beforehand(cx: &mut gpui::TestAppContext) {
+        let (rig, cx) = rig(cx);
+        let artist = Id::from_bytes([3; 16]);
+        let tile = artist_tile(artist);
+        rig.shell
+            .update_in(cx, |shell, window, cx| shell.preload(&tile, window, cx));
+        let made = made(&rig.shell, cx);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_artist(artist, tile.title.clone(), window, cx);
+        });
+        let opened = rig.shell.read_with(cx, |shell, _| shell.artist_page());
+        assert_eq!(opened.map(|page| page.entity_id()), Some(made.entity_id()));
+        assert!(preloaded(&rig.shell, cx).is_none());
+    }
+
+    #[gpui::test]
+    fn failed_page_made_beforehand_is_made_again(cx: &mut gpui::TestAppContext) {
+        let (rig, cx) = rig(cx);
+        let artist = Id::from_bytes([4; 16]);
+        let tile = artist_tile(artist);
+        rig.shell
+            .update_in(cx, |shell, window, cx| shell.preload(&tile, window, cx));
+        let made = made(&rig.shell, cx);
+        made.update(cx, |page, _| page.fail("the hub did not answer"));
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_artist(artist, tile.title.clone(), window, cx);
+        });
+        let opened = rig.shell.read_with(cx, |shell, _| shell.artist_page());
+        assert!(opened.is_some_and(|page| page.entity_id() != made.entity_id()));
+    }
+
+    #[gpui::test]
+    fn leaving_tile_lets_its_page_go(cx: &mut gpui::TestAppContext) {
+        let (rig, cx) = rig(cx);
+        let artist = Id::from_bytes([5; 16]);
+        let tile = artist_tile(artist);
+        rig.shell
+            .update_in(cx, |shell, window, cx| shell.preload(&tile, window, cx));
+        assert!(preloaded(&rig.shell, cx).is_some());
+        let left = Pointed {
+            row: Arc::clone(&tile),
+            index: 0,
+            over: false,
+        };
+        let wall = rig.wall.clone();
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.on_pointed(&wall, &left, window, cx);
+        });
+        assert!(preloaded(&rig.shell, cx).is_none());
+    }
+
+    #[gpui::test]
+    fn pointer_leaving_before_the_wait_makes_no_page(cx: &mut gpui::TestAppContext) {
+        let (rig, cx) = rig(cx);
+        let tile = artist_tile(Id::from_bytes([6; 16]));
+        let wall = rig.wall.clone();
+        for over in [true, false] {
+            let event = Pointed {
+                row: Arc::clone(&tile),
+                index: 0,
+                over,
+            };
+            rig.shell.update_in(cx, |shell, window, cx| {
+                shell.on_pointed(&wall, &event, window, cx);
+            });
+        }
+        cx.executor().advance_clock(PREVIEW_AFTER * 2);
+        cx.run_until_parked();
+        let waiting = rig
+            .shell
+            .read_with(cx, |shell, _| shell.preview_wait.is_some());
+        assert!(!waiting);
+        assert!(preloaded(&rig.shell, cx).is_none());
     }
 }
