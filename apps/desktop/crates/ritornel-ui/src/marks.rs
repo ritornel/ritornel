@@ -9,16 +9,24 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled, canvas, div, point,
     prelude::FluentBuilder, px, size,
 };
-use ritornel_ui::InteractiveExt as _;
 
+use crate::InteractiveExt as _;
 use crate::theme::{self, Status};
+
+static REDUCE_MOTION: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Install the host's live motion preference before drawing the first mark.
+/// The first reader stays installed. Without a reader the working arc animates.
+pub fn follow_motion(read: fn() -> bool) {
+    let _ = REDUCE_MOTION.set(read);
+}
 
 /// A status's mark ("Status" in docs/internals/desktop.md). What is being
 /// done is an open arc that turns, whether or not it is here; anything else
 /// is a dot in its colour if it is here, or a ring if it is not, as a hub
 /// that does not answer is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Mark {
+pub struct Mark {
     pub status: Status,
     pub here: bool,
 }
@@ -41,11 +49,11 @@ impl From<Status> for Mark {
 const TURN: Duration = Duration::from_millis(1000);
 
 impl Mark {
-    pub(crate) fn here(status: Status) -> Self {
+    pub fn here(status: Status) -> Self {
         Self { status, here: true }
     }
 
-    pub(crate) fn away(status: Status) -> Self {
+    pub fn away(status: Status) -> Self {
         Self {
             status,
             here: false,
@@ -63,12 +71,12 @@ impl Mark {
     /// The mark, `side` points square. The arc is turned by the renderer,
     /// so nothing is laid out again while it turns, and holds still where
     /// motion is reduced.
-    pub(crate) fn draw(self, side: f32) -> gpui::AnyElement {
+    pub fn draw(self, side: f32) -> gpui::AnyElement {
         self.draw_in(side, self.status.mark())
     }
 
     /// The same in `color`, on a ground its own would not show on.
-    pub(crate) fn draw_in(self, side: f32, color: gpui::Rgba) -> gpui::AnyElement {
+    pub fn draw_in(self, side: f32, color: gpui::Rgba) -> gpui::AnyElement {
         let round = div().size(px(side)).flex_none().rounded_full();
         match self.shape() {
             Shape::Dot => round.bg(color).into_any_element(),
@@ -78,7 +86,7 @@ impl Mark {
                 .size(px(side))
                 .flex_none()
                 .text_color(color)
-                .when(!crate::platform::reduce_motion(), |arc| {
+                .when(!REDUCE_MOTION.get().is_some_and(|read| read()), |arc| {
                     arc.with_timed_transformation(
                         gpui::TimedTransformation::rotation(TURN, gpui::Transformation::default())
                             .with_max_fps(30.),
@@ -90,20 +98,20 @@ impl Mark {
 }
 
 /// How big a mark is before its words, in points.
-pub(crate) const SAID: f32 = 8.;
+pub const SAID: f32 = 8.;
 /// The gap between them.
 const SAID_GAP: f32 = 6.;
 
 /// A status said on one line: its mark, then its words, cut short where they
 /// do not fit. What waits on you or went wrong is said in its colour, and
 /// anything else plainly, in the caller's.
-pub(crate) fn said(mark: Mark, words: impl Into<SharedString>) -> Div {
+pub fn said(mark: Mark, words: impl Into<SharedString>) -> Div {
     let colored = matches!(mark.status, Status::Need | Status::Fail);
     said_after(mark.draw(SAID), words).when(colored, |line| line.text_color(mark.status.text()))
 }
 
 /// The same on the ink, where the words keep the caller's colour.
-pub(crate) fn said_on_ink(mark: Mark, words: impl Into<SharedString>) -> Div {
+pub fn said_on_ink(mark: Mark, words: impl Into<SharedString>) -> Div {
     said_after(mark.draw_in(SAID, mark.status.mark_on_ink()), words)
 }
 
@@ -121,9 +129,9 @@ fn said_after(mark: gpui::AnyElement, words: impl Into<SharedString>) -> Div {
 /// while keyboard/AccessKit slider adjustments resolve idempotently against
 /// live rating state.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum StarAction {
+pub enum StarAction {
     Click(u32),
-    Adjust(ritornel_ui::SliderChange),
+    Adjust(crate::SliderChange),
 }
 
 /// Five stars: in the accent when set, and while the pointer is on them,
@@ -134,7 +142,7 @@ pub(crate) enum StarAction {
 /// onto a star and leaving it are told apart, since leaving one star for the
 /// next may be heard after coming onto it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn stars<V: 'static>(
+pub fn stars<V: 'static>(
     key: SharedString,
     shown: u32,
     hovered: Option<u32>,
@@ -160,7 +168,7 @@ pub(crate) fn stars<V: 'static>(
         .line_height(px(size))
         .keyboard_slider(
             "Rating",
-            ritornel_ui::Slider {
+            crate::Slider {
                 value: f64::from(shown),
                 range: 0.0..=5.,
                 step: 1.,
@@ -210,7 +218,8 @@ pub(crate) fn stars<V: 'static>(
 
 /// Sampled just before GPUI constructs the application, as an approximation
 /// of the private epoch it uses to advance timed sprite transformations.
-pub(crate) struct SceneClock(pub Instant);
+#[derive(Debug)]
+pub struct SceneClock(pub Instant);
 impl gpui::Global for SceneClock {}
 
 const EQ_PERIOD: Duration = Duration::from_millis(1800);
@@ -227,14 +236,15 @@ const WAVE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="404" heig
 </svg>"#;
 
 /// Three staggered bars that follow playback and hold their height on pause.
-pub(crate) struct Equalizer {
+#[derive(Debug)]
+pub struct Equalizer {
     /// At rest, the held phase. In motion, the offset from GPUI's clock.
     phase: f32,
     moving: bool,
 }
 
 impl Equalizer {
-    pub(crate) fn playback(played: Duration, since: Option<Instant>, cx: &gpui::App) -> Self {
+    pub fn playback(played: Duration, since: Option<Instant>, cx: &gpui::App) -> Self {
         if cx.reduce_motion() {
             return Self {
                 phase: 0.,
@@ -253,11 +263,11 @@ impl Equalizer {
         }
     }
 
-    pub(crate) fn for_picker(opened: Option<Instant>, cx: &gpui::App) -> Self {
+    pub fn for_picker(opened: Option<Instant>, cx: &gpui::App) -> Self {
         Self::playback(Duration::ZERO, opened, cx)
     }
 
-    pub(crate) fn draw(self, color: gpui::Rgba) -> Div {
+    pub fn draw(self, color: gpui::Rgba) -> Div {
         let cycle = px(CYCLE_WIDTH * UNIT);
         let pan = gpui::TimedTransformation::new(EQ_PERIOD)
             .to(gpui::Transformation::translate(point(-cycle, px(0.))))

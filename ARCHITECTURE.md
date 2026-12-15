@@ -60,7 +60,7 @@ The main Cargo workspace (`Cargo.toml`) holds 19 shipped library crates, 2 shipp
 | `apps/server` | `ritornel-server`: HTTP/WS/TLS listener, auth/sessions, hub/satellite uplink, per-player async `PlayerActor` tasks, job runner, file watcher, UPnP/DLNA external player discovery/streaming, portable-device tending, media keys/Now Playing, and platform service integration. |
 | `apps/ritornelctl` | Command-line client over `ritornel-client`. Never opens SQLite directly. |
 | `apps/desktop` | GPUI desktop app (`ritornel-desktop-gpui`, binary `ritornel-gpui`), built on `ritornel-client`, `ritornel-contract`, and `ritornel-ui`. |
-| `apps/desktop/crates/ritornel-ui` | Reusable GPUI UI primitives (`ritornel-ui`: accessibility, focus, sliders, elastic scrolling) in the desktop workspace. Free of `ritornel-client`, storage, and domain code. |
+| `apps/desktop/crates/ritornel-ui` | Shared GPUI palettes, text, icons, controls, accessibility, focus, and elastic scrolling. Free of client, contract, storage, and domain dependencies. |
 
 Dependencies point strictly one way, enforced by `scripts/check-deps.py` in CI:
 

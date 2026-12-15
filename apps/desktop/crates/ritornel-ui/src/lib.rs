@@ -4,8 +4,15 @@
 //! stay focused and independently testable.
 
 pub mod a11y;
+pub mod accent;
+pub mod button;
+pub mod controls;
 pub mod elastic;
+pub mod icons;
+pub mod marks;
 pub mod scroll;
+pub mod theme;
+pub mod tracked;
 
 pub use a11y::{
     InteractiveExt, Slider, SliderChange, autoscroll_on_focus, focus_ring, handle_tab_navigation,

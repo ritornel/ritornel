@@ -78,12 +78,13 @@ max_ritornelctl_mib = 8
 [crates."apps/desktop"]
 baseline_loc = 41243
 shipped = true
-max_loc = 42750
+max_loc = 41000
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
 shipped = true
-max_loc = 1300
+# The shared controls take 1,750 lines of the desktop allowance.
+max_loc = 3050
 
 [crates."apps/ritornelctl"]
 baseline_loc = 8152

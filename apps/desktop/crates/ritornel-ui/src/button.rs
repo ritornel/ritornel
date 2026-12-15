@@ -13,15 +13,15 @@ use gpui::{
     RenderOnce, Rgba, Role as A11yRole, SharedString, StatefulInteractiveElement, Styled, Window,
     div, prelude::FluentBuilder, px,
 };
-use ritornel_ui::InteractiveExt as _;
 
+use crate::InteractiveExt as _;
 use crate::icons::icon;
 use crate::marks::Mark;
 use crate::theme::{self, Status};
 
 /// What a button is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Role {
+pub enum Role {
     /// What the page is for, at most one in view: the accent.
     Primary,
     /// Anything else, as Not now, Stop or Cancel: a neutral ground.
@@ -84,7 +84,7 @@ const GLYPH: f32 = 14.;
 
 /// A button for `role`, saying `label`.
 #[derive(IntoElement)]
-pub(crate) struct Button {
+pub struct Button {
     id: ElementId,
     label: SharedString,
     role: Role,
@@ -95,12 +95,16 @@ pub(crate) struct Button {
     on_click: Option<OnClick>,
 }
 
+impl std::fmt::Debug for Button {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Button")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Button {
-    pub(crate) fn new(
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-        role: Role,
-    ) -> Self {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, role: Role) -> Self {
         Self {
             id: id.into(),
             label: label.into(),
@@ -114,7 +118,7 @@ impl Button {
     }
 
     /// The icon before its label, by name (`icons.rs`).
-    pub(crate) fn icon(mut self, name: &'static str) -> Self {
+    pub fn icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
         self
     }
@@ -122,24 +126,24 @@ impl Button {
     /// Whether what it does is being done: it shows the working arc, in its
     /// icon's place or else its label's, at the width it has at rest, and
     /// cannot be clicked.
-    pub(crate) fn busy(mut self, busy: bool) -> Self {
+    pub fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
         self
     }
 
     /// Whether it cannot be used now.
-    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
+    pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
 
     /// Smaller, for a button in a row or a box.
-    pub(crate) fn compact(mut self) -> Self {
+    pub fn compact(mut self) -> Self {
         self.compact = true;
         self
     }
 
-    pub(crate) fn on_click(
+    pub fn on_click(
         mut self,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
@@ -243,7 +247,7 @@ impl RenderOnce for Button {
 
 /// A button that is an icon alone, by name (`icons.rs`): its icon turns to
 /// the ink under the pointer, and to the accent on its tint while lit.
-pub(crate) fn icon_button(
+pub fn icon_button(
     id: impl Into<ElementId>,
     name: &'static str,
     label: impl Into<SharedString>,
@@ -260,7 +264,7 @@ pub(crate) fn icon_button(
 }
 
 #[derive(IntoElement)]
-pub(crate) struct IconButton {
+pub struct IconButton {
     id: ElementId,
     name: &'static str,
     aria_label: SharedString,
@@ -270,26 +274,34 @@ pub(crate) struct IconButton {
     on_click: Option<OnClick>,
 }
 
+impl std::fmt::Debug for IconButton {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IconButton")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl IconButton {
     /// How big it is, in points square: 28 unless said. Its icon is half that.
-    pub(crate) fn size(mut self, size: f32) -> Self {
+    pub fn size(mut self, size: f32) -> Self {
         self.size = size;
         self
     }
 
     /// Whether what it turns on is on.
-    pub(crate) fn lit(mut self, lit: bool) -> Self {
+    pub fn lit(mut self, lit: bool) -> Self {
         self.lit = lit;
         self
     }
 
     /// Whether it can be used now.
-    pub(crate) fn enabled(mut self, enabled: bool) -> Self {
+    pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    pub(crate) fn on_click(
+    pub fn on_click(
         mut self,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {

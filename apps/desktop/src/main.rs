@@ -6,7 +6,6 @@
 // prints them only where its output is redirected.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod accent;
 mod album;
 mod artist;
 mod away;
@@ -14,9 +13,7 @@ mod banner;
 mod bar;
 mod blank;
 mod blur;
-mod button;
 mod carry;
-mod controls;
 mod covers;
 mod devices;
 mod drawn;
@@ -31,7 +28,6 @@ mod layout;
 mod lean;
 mod link;
 mod logs;
-mod marks;
 mod measure;
 mod menu;
 mod motion;
@@ -58,7 +54,6 @@ mod stream;
 mod swipe;
 mod theme;
 mod thisday;
-mod tracked;
 mod tracks;
 mod upnext;
 mod waits;
@@ -72,6 +67,7 @@ use std::rc::Rc;
 use gpui::{
     App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
 };
+use ritornel_ui::{accent, button, controls, marks, tracked};
 
 use crate::measure::Fling;
 use crate::shell::MainWindow;
@@ -179,6 +175,7 @@ fn main() {
         // touchpad's scroll says that GPUI does not pass on; on Linux,
         // following the desktop portal's reduced-motion preference.
         platform::start(cx);
+        marks::follow_motion(platform::reduce_motion);
         // The accent follows the system's: its first reading before the
         // first frame where the system gives one at once (and an accent
         // held for testing even where it gives none), and each change as it

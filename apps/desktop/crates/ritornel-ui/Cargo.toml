@@ -11,7 +11,7 @@ publish = false
 gpui = { package = "gpui-pre", version = "=0.3.13" }
 
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.13", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.13", features = ["test-support", "bench-support"] }
 
 [lints.rust]
 unsafe_code = "forbid"
