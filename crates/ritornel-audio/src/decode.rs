@@ -773,10 +773,6 @@ impl Convert {
     fn map(&mut self, frames: &[f32]) {
         let (from, to) = (self.from_channels, self.to.channels);
         self.mapped.clear();
-        if from == to {
-            self.mapped.extend_from_slice(frames);
-            return;
-        }
         for frame in frames.chunks_exact(from) {
             for channel in 0..to {
                 let sample = match (from, to) {
@@ -800,15 +796,18 @@ impl Convert {
         frames: &[f32],
         sink: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<bool, DecodeError> {
-        self.map(frames);
         let channels = self.to.channels;
-        self.taken += (self.mapped.len() / channels) as u64;
+        let source = if self.from_channels == channels {
+            frames
+        } else {
+            self.map(frames);
+            &self.mapped
+        };
+        self.taken += (source.len() / channels) as u64;
         if self.resampler.is_none() {
-            return Ok(sink(&self.mapped));
+            return Ok(sink(source));
         }
-        let mapped = std::mem::take(&mut self.mapped);
-        self.pending.extend_from_slice(&mapped);
-        self.mapped = mapped;
+        self.pending.extend_from_slice(source);
         loop {
             let needed = self
                 .resampler
@@ -1089,5 +1088,78 @@ mod channel_discovery_tests {
         assert!(source.next_frames().unwrap());
         assert_eq!(source.frames(), first);
         assert_eq!(source.packets, packets);
+    }
+
+    #[test]
+    fn convert_skips_channel_map_copy_when_channels_match() {
+        let mut pass = Convert::new(
+            48_000,
+            2,
+            OutputSpec {
+                rate: 48_000,
+                channels: 2,
+            },
+        )
+        .unwrap();
+        let input = [0.25_f32, -0.25, 0.5, -0.5, 0.75, -0.75];
+        let mut out = Vec::new();
+        assert!(
+            pass.push(&input, &mut |frames| {
+                out.extend_from_slice(frames);
+                true
+            })
+            .unwrap()
+        );
+        assert_eq!(out, input);
+        assert!(pass.mapped.is_empty());
+
+        let mut resamp = Convert::new(
+            96_000,
+            2,
+            OutputSpec {
+                rate: 48_000,
+                channels: 2,
+            },
+        )
+        .unwrap();
+        let block = vec![0.1_f32; 4096 * 2];
+        let mut resampled = Vec::new();
+        assert!(
+            resamp
+                .push(&block, &mut |frames| {
+                    resampled.extend_from_slice(frames);
+                    true
+                })
+                .unwrap()
+        );
+        resamp
+            .finish(&mut |frames| {
+                resampled.extend_from_slice(frames);
+                true
+            })
+            .unwrap();
+        assert_eq!(resampled.len(), 2048 * 2);
+        assert!(resamp.mapped.is_empty());
+
+        let mut upmix = Convert::new(
+            48_000,
+            1,
+            OutputSpec {
+                rate: 48_000,
+                channels: 2,
+            },
+        )
+        .unwrap();
+        let mut stereo = Vec::new();
+        assert!(
+            upmix
+                .push(&[0.2, -0.4], &mut |frames| {
+                    stereo.extend_from_slice(frames);
+                    true
+                })
+                .unwrap()
+        );
+        assert_eq!(stereo, [0.2, 0.2, -0.4, -0.4]);
+        assert!(!upmix.mapped.is_empty());
     }
 }

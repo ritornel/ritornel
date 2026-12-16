@@ -2655,3 +2655,24 @@ fn stepped_null_output_handles_paused_control_commands_without_advancing_frames(
     let mut buf = [0.0_f32; 64];
     assert_eq!(driver.render_into(&mut buf), 0);
 }
+
+#[test]
+fn stopping_a_decoder_parked_on_a_full_ring_wakes_and_exits() {
+    let first = Source::open(&fixture("a.flac"), 0).unwrap();
+    let second = Source::open(&fixture("a.flac"), 0).unwrap();
+    let (mut decoder, feed) = super::Decoder::new(1, first, AS_IS);
+    assert!(decoder.handoff.offer(2, second));
+    decoder.start();
+    let capacity = feed.ring.buffer().capacity();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while feed.ring.slots() < capacity {
+        assert!(
+            Instant::now() < deadline,
+            "decoder did not fill the ring buffer"
+        );
+        std::thread::yield_now();
+    }
+    decoder.stop();
+    assert!(decoder.thread.is_none());
+    assert!(decoder.failed.is_none());
+}

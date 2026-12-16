@@ -603,12 +603,12 @@ impl Callback {
         // at: read before it, so that one that fills the ring just after is
         // not taken to have left it dry.
         let mut waited = false;
-        for frame in out.chunks_exact_mut(channels) {
+        while written < requested {
             let at = self.time_of(now, written);
             waited = (self.feed.as_ref()).is_some_and(|feed| feed.starving.waits());
             // The frame before its marker: a decoder writes a marker before
             // the frames past it, so a frame seen here has its marker seen.
-            let ready = (self.feed.as_ref()).is_some_and(|feed| feed.ring.slots() >= channels);
+            let avail = (self.feed.as_ref()).map_or(0, |feed| feed.ring.slots() / channels);
             self.cross(at);
             #[cfg(test)]
             if let Some(meanwhile) = self.meanwhile.take() {
@@ -620,10 +620,51 @@ impl Callback {
                 self.gain = 0.0;
             }
             let silent = self.gain <= 0.0 && self.target <= 0.0;
-            let feed = match &mut self.feed {
-                Some(feed) if ready && !silent && !self.cut => feed,
-                _ => break,
+            let Some(feed) = self
+                .feed
+                .as_mut()
+                .filter(|_| avail > 0 && !silent && !self.cut)
+            else {
+                break;
             };
+            // Steady-state bulk fast path: read all available frames up to the
+            // next gapless marker in one lock-free ring chunk.
+            let steady = self.began
+                && !self.hard_start
+                && self.outgoing == 0
+                && self.gain == self.target
+                && self.volume == self.volume_target
+                && self.gain > 0.0;
+            if steady {
+                let until_marker = feed.markers.peek().map_or(usize::MAX, |marker| {
+                    usize::try_from(marker.at.saturating_sub(self.read)).unwrap_or(usize::MAX)
+                });
+                // A marker arriving after `self.cross(at)` is handled on the next loop iteration.
+                if until_marker == 0 {
+                    continue;
+                }
+                let bulk = (requested - written).min(avail).min(until_marker);
+                let Ok(chunk) = feed.ring.read_chunk(bulk * channels) else {
+                    break;
+                };
+                let scale = self.gain * self.volume;
+                let (first, second) = chunk.as_slices();
+                if let Some(dest) = out.get_mut(written * channels..(written + bulk) * channels) {
+                    let (into_first, into_second) = dest.split_at_mut(first.len());
+                    for (slot, &sample) in into_first.iter_mut().zip(first) {
+                        *slot = (sample * scale).clamp(-1.0, 1.0);
+                    }
+                    for (slot, &sample) in into_second.iter_mut().zip(second) {
+                        *slot = (sample * scale).clamp(-1.0, 1.0);
+                    }
+                }
+                chunk.commit_all();
+                written += bulk;
+                self.last = self.time_of(now, written);
+                self.read += bulk as u64;
+                self.consumed += bulk as u64;
+                continue;
+            }
             let Ok(chunk) = feed.ring.read_chunk(channels) else {
                 break;
             };
@@ -635,10 +676,10 @@ impl Callback {
             }
             let scale = self.gain * self.volume;
             let (first, second) = chunk.as_slices();
-            for (at, sample) in first.iter().chain(second).enumerate() {
-                // Nothing goes over full scale. A sample within it, as
-                // every decoded one is, passes unchanged.
-                if let Some(slot) = frame.get_mut(at) {
+            if let Some(frame) = out.get_mut(written * channels..(written + 1) * channels) {
+                for (slot, &sample) in frame.iter_mut().zip(first.iter().chain(second)) {
+                    // Nothing goes over full scale. A sample within it, as
+                    // every decoded one is, passes unchanged.
                     *slot = (sample * scale).clamp(-1.0, 1.0);
                 }
             }
@@ -1737,5 +1778,108 @@ mod tests {
             assert!(seen.values().all(|(_, ended)| *ended), "seed {seed}");
             assert_eq!(counted, handed, "seed {seed}");
         }
+    }
+
+    #[test]
+    fn steady_bulk_render_wraps_ring_clamps_samples_and_splits_at_gapless_marker() {
+        let mut rig = Rig::new(2);
+        // 8 stereo frames (16 samples) so writing after reading 5 frames wraps the ring.
+        let (mut producer, ring) = rtrb::RingBuffer::new(16);
+        let (mut marks, markers) = rtrb::RingBuffer::new(4);
+        let gate = Arc::new(Gate::default());
+        gate.open(2);
+        let feed = Feed {
+            ring,
+            markers,
+            gate,
+            starving: Arc::new(Starving::default()),
+        };
+        for sample in [0.25_f32; 10] {
+            producer.push(sample).unwrap();
+        }
+        rig.install(1, feed, false);
+        rig.send(Message::Play);
+        // Drain initial 5 frames so `began` is true, `gain == target`, and ring read index is 10.
+        assert_eq!(rig.render(&mut [0.0; 10]), 5);
+        assert_eq!(rig.said().len(), 1);
+
+        // Push 4 frames for span 1 (wrapping at index 16 -> 0), marker at frame 9, then 2 frames
+        // for span 2. Out-of-range samples sit on both sides of the ring wrap.
+        let span1 = [1.5_f32, -1.5, 0.4, -0.4, 0.2, -0.2, 2.0, -2.0];
+        let span2 = [0.6_f32, -0.6, -1.25, 1.25];
+        for sample in span1 {
+            producer.push(sample).unwrap();
+        }
+        marks.push(Marker { at: 9, span: 2 }).unwrap();
+        for sample in span2 {
+            producer.push(sample).unwrap();
+        }
+
+        let mut out = [0.0_f32; 12];
+        assert_eq!(rig.render(&mut out), 6);
+        assert_eq!(
+            out,
+            [
+                1.0, -1.0, 0.4, -0.4, 0.2, -0.2, 1.0, -1.0, // span 1 (wrapped + clamped)
+                0.6, -0.6, -1.0, 1.0, // span 2 after mid-buffer gapless cross
+            ]
+        );
+        let events = rig.said();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            Event::Ended {
+                span: 1,
+                played: Played::Frames { count: 9, .. },
+                end: End::Joined { next: 2 },
+                ..
+            }
+        ));
+        assert!(matches!(events[1], Event::Began { span: 2, .. }));
+    }
+
+    #[test]
+    fn steady_bulk_render_handles_marker_arriving_after_cross() {
+        let mut rig = Rig::new(1);
+        let (mut producer, ring) = rtrb::RingBuffer::new(16);
+        let (mut marks, markers) = rtrb::RingBuffer::new(4);
+        let gate = Arc::new(Gate::default());
+        gate.open(2);
+        let feed = Feed {
+            ring,
+            markers,
+            gate,
+            starving: Arc::new(Starving::default()),
+        };
+        for sample in [0.25_f32; 4] {
+            producer.push(sample).unwrap();
+        }
+        rig.install(1, feed, false);
+        rig.send(Message::Play);
+        assert_eq!(rig.render(&mut [0.0; 2]), 2);
+        let _ = rig.said();
+
+        // Simulate a marker at `self.read` (= 2) becoming visible after `cross(at)` runs.
+        rig.callback.meanwhile = Some(Box::new(move || {
+            marks.push(Marker { at: 2, span: 2 }).unwrap();
+        }));
+        let mut out = [0.0_f32; 2];
+        assert_eq!(rig.render(&mut out), 2);
+        assert_eq!(out, [0.25, 0.25]);
+        let events = rig.said();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Ended {
+                span: 1,
+                played: Played::Frames { count: 2, .. },
+                end: End::Joined { next: 2 },
+                ..
+            }
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Began { span: 2, .. }))
+        );
     }
 }
