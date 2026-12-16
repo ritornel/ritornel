@@ -144,8 +144,12 @@ impl Core {
         if !ritornel_contract::IMAGE_SIZES.contains(&size) {
             return Err(NoCover::NotFound);
         }
-        if let Ok(bytes) = tokio::fs::read(self.cover_path(art, size)).await {
-            return Ok(bytes);
+        let path = self.cover_path(art, size);
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            if ritornel_engine::covers::Covers::is_complete_jpeg(&bytes) {
+                return Ok(bytes);
+            }
+            let _ = tokio::fs::remove_file(&path).await;
         }
         if let Some(uplink) = self.uplink() {
             return self.cover_from_hub(&uplink, art, size).await;
@@ -199,30 +203,36 @@ impl Core {
             404 => return Err(NoCover::NotFound),
             _ => return Err(NoCover::Unavailable),
         }
-        let body = answer.body.clone();
+        let body = answer.body;
         let cached = self.cover_path(art, size);
         let uplink = Arc::clone(uplink);
         // Written beside it and moved into place, so a reader never finds
         // half a cover, and only while the link it came through holds:
         // unlinking lets go of every cover kept.
         let kept = tokio::task::spawn_blocking(move || {
-            uplink.while_linked(|| {
+            let result = uplink.while_linked(|| {
                 if let Some(folder) = cached.parent() {
                     std::fs::create_dir_all(folder)?;
                 }
                 let fetch = FETCH.fetch_add(1, Ordering::Relaxed);
                 let part = cached.with_extension(format!("{fetch}.part"));
-                std::fs::write(&part, body)?;
+                std::fs::write(&part, &body)?;
                 std::fs::rename(&part, &cached).inspect_err(|_| {
                     let _ = std::fs::remove_file(&part);
                 })
-            })
+            });
+            (result, body)
         })
         .await;
-        if !matches!(kept, Ok(Some(Ok(())))) {
-            debug!("a cover from the hub could not be kept");
+        match kept {
+            Ok((result, body)) => {
+                if !matches!(result, Some(Ok(()))) {
+                    debug!("a cover from the hub could not be kept");
+                }
+                Ok(body)
+            }
+            Err(_) => Err(NoCover::Unavailable),
         }
-        Ok(answer.body)
     }
 
     /// Makes the cover `art` at `size`. It reads the database, a file and
@@ -347,5 +357,16 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn truncated_cached_cover_is_removed_instead_of_served() {
+        let (core, _scratch) = crate::testing::core();
+        let art = Id::from_bytes([9; 16]);
+        let path = core.cover_path(art, 128);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"\xff\xd8truncated").unwrap();
+        assert!(matches!(core.cover(art, 128).await, Err(NoCover::NotFound)));
+        assert!(!path.exists(), "truncated cached cover must be deleted");
     }
 }

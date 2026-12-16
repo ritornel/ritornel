@@ -60,7 +60,7 @@ async fn stream_capabilities_check_the_peer_open_file_ranges_and_revocation() {
     let art = ritornel_contract::Id::from_bytes([7; 16]);
     let cached = core.cover_path(art, 768);
     std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
-    let jpeg = b"cached 768 px JPEG";
+    let jpeg = b"\xff\xd8cached 768 px JPEG\xff\xd9";
     std::fs::write(cached, jpeg).unwrap();
     let hits = Arc::new(AtomicU64::new(0));
     let issue = |ip: Ipv4Addr, art_id| {
@@ -221,7 +221,7 @@ async fn only_successful_renderer_track_gets_carry_the_write_exemption() {
     let art = ritornel_contract::Id::from_bytes([7; 16]);
     let cover = core.cover_path(art, 768);
     std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
-    std::fs::write(cover, b"cached JPEG").unwrap();
+    std::fs::write(cover, b"\xff\xd8cached JPEG\xff\xd9").unwrap();
     let lease = core.stream_tokens.reserve().unwrap();
     lease
         .publish(Arc::new(StreamFile {

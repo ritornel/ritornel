@@ -159,9 +159,23 @@ impl Covers {
         self.covers.join(format!("{art}-{size}.jpg"))
     }
 
-    /// The cover `art` at `size`, if the cache has it.
+    /// Whether `bytes` begins with a JPEG SOI marker (`FF D8`) and ends with
+    /// an EOI marker (`FF D9`). Guards the rebuildable cache against truncated
+    /// or empty files left after a crash.
+    pub fn is_complete_jpeg(bytes: &[u8]) -> bool {
+        bytes.len() >= 4 && bytes.starts_with(&[0xFF, 0xD8]) && bytes.ends_with(&[0xFF, 0xD9])
+    }
+
+    /// The cover `art` at `size`, if the cache has a complete JPEG for it.
+    /// Truncated or empty files are removed and treated as a miss.
     pub fn cached(&self, art: Id, size: u32) -> Option<Vec<u8>> {
-        std::fs::read(self.path(art, size)).ok()
+        let path = self.path(art, size);
+        let bytes = std::fs::read(&path).ok()?;
+        if Self::is_complete_jpeg(&bytes) {
+            return Some(bytes);
+        }
+        let _ = std::fs::remove_file(&path);
+        None
     }
 
     /// Where the colour of `art` is kept, whether or not it is there.
@@ -293,26 +307,30 @@ impl Covers {
             CoverError::Failed(format!("the picture could not be decoded: {error}"))
         })?;
         timings.decode_us = micros(started);
-        // The colour, from the picture decoded here, the first time.
-        if self.cached_color(art).is_none() {
-            self.store_color(art, color_of(&decoded));
-        }
         let started = std::time::Instant::now();
-        let bytes = scale(&decoded, size)?;
+        let scaled = ritornel_audio::cover::scale_image(std::borrow::Cow::Borrowed(&decoded), size);
+        let bytes = ritornel_audio::cover::encode_jpeg(&scaled).map_err(|error| {
+            CoverError::Failed(format!("the cover could not be written: {error}"))
+        })?;
         timings.resize_us = micros(started);
+        // The colour, from the scaled picture, the first time.
+        if self.cached_color(art).is_none() {
+            self.store_color(art, color_of(&scaled));
+        }
         let started = std::time::Instant::now();
         self.store(art, size, &bytes)?;
         timings.store_us = micros(started);
         Ok(Rendered { bytes, timings })
     }
 
-    /// Writes a cover in `tmp/`, syncs it, and renames it into place.
+    /// Writes a cover in `tmp/` and renames it into place.
     fn store(&self, art: Id, size: u32, bytes: &[u8]) -> Result<(), CoverError> {
         self.store_file(&self.path(art, size), bytes)
     }
 
-    /// Writes a file of the cache in `tmp/`, syncs it, and renames it to
-    /// `path`.
+    /// Writes a rebuildable cache file in `tmp/` and renames it to `path`.
+    /// Skips `sync_all`: readers validate JPEG SOI/EOI markers (and `.color`
+    /// syntax) and discard truncated files on read.
     fn store_file(&self, path: &Path, bytes: &[u8]) -> Result<(), CoverError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = path
@@ -328,7 +346,6 @@ impl Covers {
             |error: std::io::Error| CoverError::Failed(format!("the cover cache: {error}"));
         let mut file = std::fs::File::create(&tmp).map_err(failed)?;
         file.write_all(bytes).map_err(failed)?;
-        file.sync_all().map_err(failed)?;
         drop(file);
         std::fs::rename(&tmp, path).map_err(|error| {
             let _ = std::fs::remove_file(&tmp);
@@ -537,7 +554,7 @@ impl Catalog {
     pub fn picture_sources(&self, art: Id) -> Result<Vec<Source>, Error> {
         self.read(move |connection: &Connection| {
             let mut sources = Vec::new();
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare_cached(
                 "SELECT f.name, ap.path, p.content_hash
                  FROM image p
                  JOIN artist_image ap ON ap.image_id = p.id
@@ -555,7 +572,7 @@ impl Catalog {
                     hash: row.get(2)?,
                 });
             }
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare_cached(
                 "SELECT lr.name, si.provider_key, rp.file_name, p.content_hash
                  FROM image p
                  JOIN revision_image rp ON rp.image_id = p.id
