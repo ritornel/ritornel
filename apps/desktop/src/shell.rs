@@ -872,15 +872,10 @@ impl Shell {
         if !matches!(self.pages.current(), Page::Library) {
             return;
         }
-        let tile_px = (crate::layout::TILE * window.scale_factor()).ceil() as u32;
         let small = row
             .art
             .and_then(|art| self.wall.read(cx).covers.image(art))
-            .or_else(|| {
-                row.no_cover
-                    .as_ref()
-                    .map(|name| theme::soft_cached(name, tile_px))
-            });
+            .or_else(|| row.no_cover.as_deref().map(theme::soft_cached));
         let ground = row
             .art
             .and_then(|art| self.wall.read(cx).covers.colors.get(&art).copied())
@@ -2169,7 +2164,7 @@ impl Render for Shell {
                                 linear_color_stop(carry.ground.0, 0.),
                                 linear_color_stop(carry.ground.1, 1.),
                             ))
-                            .children(image.map(|image| img(image).size(px(d)).rounded_full()))
+                            .children(image.map(|image| theme::art_image(image, d, d / 2., 1.)))
                     } else {
                         // At its own shape, as tall as the box and centred
                         // across it, as the round one is.
@@ -2263,14 +2258,7 @@ impl Render for Shell {
                         linear_color_stop(carry.ground.1, 1.),
                     ));
                 if let Some(image) = &carry.image {
-                    cover = cover.child(
-                        img(Arc::clone(image))
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size(px(side))
-                            .rounded(px(radius)),
-                    );
+                    cover = cover.child(theme::art_image(Arc::clone(image), side, radius, 1.));
                 }
                 flying = Some(
                     div()
@@ -2797,15 +2785,15 @@ mod scrub_isolation_tests {
             "PlayerBar must not re-render on progress ticks"
         );
         assert!(
-            after.2 >= before.2 + 6,
-            "ScrubBar should re-render on 4 Hz ticks and progress events: {} -> {}",
+            after.2 >= before.2 + 3 && after.2 < before.2 + 6,
+            "ScrubBar should re-render on quantized ticks without 4 Hz churn: {} -> {}",
             before.2,
             after.2
         );
         let player = shell.read_with(cx, |shell, _| shell.player.clone());
         assert!(player.read_with(cx, |player, _| player.position()) >= 16_000);
 
-        // Pausing stops the 4 Hz ticker completely.
+        // Pausing stops the ticker completely.
         link.update(cx, |_, cx| {
             cx.emit(LinkEvent::Server(Event::Playback(Box::new(
                 PlaybackEvent {
@@ -2816,10 +2804,8 @@ mod scrub_isolation_tests {
         });
         cx.run_until_parked();
         let paused_scrub = scrub.read_with(cx, |scrub, _| scrub.renders);
-        for _ in 0..4 {
-            cx.executor().advance_clock(Duration::from_millis(250));
-            cx.run_until_parked();
-        }
+        cx.executor().advance_clock(Duration::from_millis(1_100));
+        cx.run_until_parked();
         assert_eq!(
             scrub.read_with(cx, |scrub, _| scrub.renders),
             paused_scrub,
@@ -3039,11 +3025,55 @@ mod scrub_isolation_tests {
             bar.read_with(cx, |bar, _| bar.renders),
             scrub.read_with(cx, |scrub, _| scrub.renders),
         );
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.executor().advance_clock(Duration::from_millis(1_010));
         cx.run_until_parked();
         assert_eq!(shell.read_with(cx, |shell, _| shell.renders), settled.0);
         assert_eq!(bar.read_with(cx, |bar, _| bar.renders), settled.1);
         assert!(scrub.read_with(cx, |scrub, _| scrub.renders) > settled.2);
+    }
+
+    #[gpui::test]
+    fn progress_tick_rearms_ticker_even_when_visual_is_unchanged(cx: &mut gpui::TestAppContext) {
+        let (Mounted { link, scrub, .. }, cx) = mount_main(cx);
+        let entry = Id::from_bytes([12; 16]);
+        let mut long = playback_state(1, "playing", entry, 10_000);
+        long.duration_ms = Some(600_000);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state: long,
+                },
+            ))));
+        });
+        cx.run_until_parked();
+
+        let before = scrub.read_with(cx, |scrub, _| scrub.renders);
+        // Jump +450 ms inside the same rounded second and snapped fill pixel:
+        // ScrubBar should skip the redundant immediate redraw, yet re-arm its
+        // ticker so the 10.5 s clock boundary still fires after ~55 ms rather
+        // than waiting out the stale 500 ms timer.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Progress(ProgressEvent {
+                player_id: None,
+                entry_id: QueueEntryId::from(entry),
+                position_ms: 10_450,
+                playing: true,
+            })));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+            before,
+            "unchanged visual progress tick should skip immediate ScrubBar redraw"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        assert!(
+            scrub.read_with(cx, |scrub, _| scrub.renders) > before,
+            "re-armed ticker should fire right after the new 10.5 s clock boundary"
+        );
     }
 
     #[gpui::test]
@@ -3399,7 +3429,7 @@ mod scrub_isolation_tests {
             bar.read_with(cx, |bar, _| bar.renders),
             scrub.read_with(cx, |scrub, _| scrub.renders),
         );
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.executor().advance_clock(Duration::from_millis(1_010));
         cx.run_until_parked();
         assert_eq!(shell.read_with(cx, |shell, _| shell.renders), settled.0);
         assert_eq!(bar.read_with(cx, |bar, _| bar.renders), settled.1);

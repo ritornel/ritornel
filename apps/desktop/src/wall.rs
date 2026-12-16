@@ -16,7 +16,7 @@ use futures::StreamExt;
 use gpui::{
     AnyElement, Bounds, Context, EventEmitter, FontWeight, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, Render, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, TouchPhase, Window, canvas, div, img, linear_color_stop,
+    StatefulInteractiveElement, Styled, TouchPhase, Window, canvas, div, linear_color_stop,
     linear_gradient, point, prelude::FluentBuilder, px, size,
 };
 use ritornel_contract::ErrorReason;
@@ -463,6 +463,8 @@ pub(crate) struct Wall {
     /// The wall's left margin last frame.
     gutter: f32,
     trim_wake: Option<gpui::Task<()>>,
+    scroll_wake: Option<gpui::Task<()>>,
+    here_wake: Option<gpui::Task<()>>,
     /// The tile whose cover is travelling back to it.
     pub away: Option<usize>,
     /// Where the index of letters is open, under the letter that opened it.
@@ -596,6 +598,8 @@ impl Wall {
             asked: 0,
             gutter: 40.,
             trim_wake: None,
+            scroll_wake: None,
+            here_wake: None,
             away: None,
             index_at: None,
             viewport: 600.,
@@ -907,6 +911,7 @@ impl Wall {
             return;
         }
         self.here = Some((artist, Instant::now()));
+        self.here_wake = None;
         cx.notify();
     }
 
@@ -2240,17 +2245,9 @@ impl Wall {
             let frame = self.frame;
             self.covers.trim(frame, keep, window, cx);
             theme::trim_soft(window, cx);
-        } else if self.trim_wake.is_none() {
+        } else {
             // A frame once the rest has begun, to trim then.
-            self.trim_wake = Some(cx.spawn(async move |wall, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(3100))
-                    .await;
-                let _ = wall.update(cx, |wall, cx| {
-                    wall.trim_wake = None;
-                    cx.notify();
-                });
-            }));
+            self.wake_in(|w| &mut w.trim_wake, Duration::from_millis(3100), cx);
         }
 
         let mut children: Vec<AnyElement> = Vec::new();
@@ -2273,11 +2270,65 @@ impl Wall {
         if let Some(layout) = self.layout.clone() {
             let wall_top = top - HEADER;
             let lines = layout.lines_between(wall_top - layout.pitch * 0.5, wall_top + viewport);
-            let moving = self.motion.moving(started, Duration::from_millis(450));
-            let ink = letter_ink(&self.motion, started);
-            if ink.1 {
-                window.request_animation_frame();
-            }
+            let moving = self.motion.moving(started, SCROLL_HOLD);
+            let ink = match letter_ink(&self.motion, started, layout.shape) {
+                Hold::Idle => 0.,
+                Hold::Holding(remaining) => {
+                    if self.fling.is_none() {
+                        self.wake_in(
+                            |w| &mut w.scroll_wake,
+                            remaining + Duration::from_millis(1),
+                            cx,
+                        );
+                    }
+                    1.
+                }
+                Hold::Fading(level) => {
+                    window.request_animation_frame();
+                    level
+                }
+            };
+            let here_ring = match self.here {
+                Some((id, at)) => {
+                    let elapsed = started.saturating_duration_since(at);
+                    if elapsed >= HERE_TOTAL {
+                        self.here = None;
+                        self.here_wake = None;
+                        None
+                    } else if elapsed < HERE_HOLD {
+                        self.wake_in(
+                            |w| &mut w.here_wake,
+                            HERE_HOLD - elapsed + Duration::from_millis(1),
+                            cx,
+                        );
+                        Some((id, 1.))
+                    } else {
+                        let fade = ((elapsed.as_secs_f32() / 2.2 - 0.55) / 0.45).min(1.);
+                        let alpha = 1. - crate::shell::bezier(0., 0., 0.58, 1., fade);
+                        if alpha > 0. {
+                            window.request_animation_frame();
+                        }
+                        Some((id, alpha))
+                    }
+                }
+                None => None,
+            };
+            let settling = match self.settling {
+                Some((id, at)) => {
+                    let t = (started.saturating_duration_since(at).as_secs_f32() / 0.6).min(1.);
+                    if t >= 1. {
+                        self.settling = None;
+                        None
+                    } else {
+                        let grow = 1.06 - 0.06 * crate::shell::bezier(0.2, 0.7, 0.2, 1., t);
+                        if grow > 1. {
+                            window.request_animation_frame();
+                        }
+                        Some((id, grow))
+                    }
+                }
+                None => None,
+            };
             // What stands over each group: in the lettered shape the large
             // letter in its lane, held 30 points under the top while its
             // tiles pass; otherwise a heading over its tiles, a small
@@ -2301,7 +2352,7 @@ impl Wall {
                         let color = theme::mix(
                             theme::mix(theme::ink(), theme::bg(), 0.62),
                             theme::ink(),
-                            ink.0,
+                            ink,
                         );
                         let at = gpui::point(px(gutter), px(y + 46. + 6.));
                         children.push(
@@ -2432,35 +2483,14 @@ impl Wall {
                                     .as_ref()
                                     .is_some_and(|selected| selected.id == row.id);
                             let away = self.away == Some(index);
-                            // The ring of the tile you came back from: held,
-                            // then gone by 2.2 seconds.
-                            let here =
-                                self.here
-                                    .filter(|(id, _)| *id == row.id)
-                                    .map_or(0., |(_, at)| {
-                                        let t = at.elapsed().as_secs_f32() / 2.2;
-                                        if t <= 0.55 {
-                                            1.
-                                        } else {
-                                            let fade = ((t - 0.55) / 0.45).min(1.);
-                                            // `ease-out`.
-                                            1. - crate::shell::bezier(0., 0., 0.58, 1., fade)
-                                        }
-                                    });
-                            let grow = self.settling.filter(|(id, _)| *id == row.id).map_or(
-                                1.,
-                                |(_, at)| {
-                                    let t = (at.elapsed().as_secs_f32() / 0.6).min(1.);
-                                    1.06 - 0.06 * crate::shell::bezier(0.2, 0.7, 0.2, 1., t)
-                                },
-                            );
-                            if here > 0. || grow > 1. {
-                                window.request_animation_frame();
-                            }
-                            tile(
-                                index, row, ground, cover, selected, here, grow, away, px_size, cx,
-                            )
-                            .into_any_element()
+                            let here = here_ring
+                                .filter(|(id, _)| *id == row.id)
+                                .map_or(0., |(_, alpha)| alpha);
+                            let grow = settling
+                                .filter(|(id, _)| *id == row.id)
+                                .map_or(1., |(_, scale)| scale);
+                            tile(index, row, ground, cover, selected, here, grow, away, cx)
+                                .into_any_element()
                         }
                     };
                     if visible && shown {
@@ -2558,6 +2588,25 @@ impl Wall {
 }
 
 impl Wall {
+    /// Schedules one wake after `after` in `slot` if none is already pending.
+    fn wake_in(
+        &mut self,
+        slot: fn(&mut Self) -> &mut Option<gpui::Task<()>>,
+        after: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        if slot(self).is_some() {
+            return;
+        }
+        *slot(self) = Some(cx.spawn(async move |wall, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = wall.update(cx, |wall, cx| {
+                *slot(wall) = None;
+                cx.notify();
+            });
+        }));
+    }
+
     fn finish(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(fling) = self.fling.take() {
             self.stats.flicks = fling.speeds();
@@ -2600,19 +2649,35 @@ fn hub_unreachable<T>(
     )
 }
 
-/// The letter's ink: faint at rest, full while the wall moves, fading back
-/// over 0.7 s a moment after it stops. The second is whether it is changing.
-fn letter_ink(motion: &Motion, now: Instant) -> (f32, bool) {
+/// How long the overlay scrollbar and full letter ink hold after scrolling.
+const SCROLL_HOLD: Duration = Duration::from_millis(450);
+/// When the letter ink fade completes after scrolling stops.
+const LETTER_FADE_END: Duration = Duration::from_millis(1150);
+/// Static hold and total lifetime of the back-navigation accent ring (`here`).
+const HERE_HOLD: Duration = Duration::from_millis(1210);
+const HERE_TOTAL: Duration = Duration::from_millis(2200);
+
+/// State of a hold-then-fade post-scroll transition.
+enum Hold {
+    Idle,
+    Holding(Duration),
+    Fading(f32),
+}
+
+/// The letter's ink: faint at rest, full while the wall moves (held statically
+/// via a one-shot timer instead of spinning animation frames), fading back over
+/// 0.7 s on `Shape::Lettered` once the hold ends.
+fn letter_ink(motion: &Motion, now: Instant, shape: Shape) -> Hold {
     let Some(at) = motion.moved_at else {
-        return (0., false);
+        return Hold::Idle;
     };
-    let since = now.duration_since(at).as_secs_f32();
-    if since < 0.45 {
-        (1., true)
-    } else if since < 1.15 {
-        (1. - (since - 0.45) / 0.7, true)
+    let since = now.saturating_duration_since(at);
+    if since < SCROLL_HOLD {
+        Hold::Holding(SCROLL_HOLD - since)
+    } else if shape == Shape::Lettered && since < LETTER_FADE_END {
+        Hold::Fading(1. - (since.as_secs_f32() - 0.45) / 0.7)
     } else {
-        (0., false)
+        Hold::Idle
     }
 }
 
@@ -2892,7 +2957,6 @@ fn tile(
     here: f32,
     grow: f32,
     away: bool,
-    px_size: u32,
     cx: &mut Context<Wall>,
 ) -> impl IntoElement {
     // An artist is drawn round, a record with corners of 10.
@@ -2922,22 +2986,14 @@ fn tile(
     let cover = cover.or_else(|| {
         row.no_cover
             .as_ref()
-            .map(|name| (theme::soft_cached(name, px_size), 1.))
+            .map(|name| (theme::soft_cached(name), 1.))
     });
     if let Some((image, opacity)) = cover.filter(|_| !away) {
         art = art.children(crate::frost::piece(
             crate::frost::Fill::Picture(Arc::clone(&image)),
             opacity,
         ));
-        art = art.child(
-            img(image)
-                .absolute()
-                .top_0()
-                .left_0()
-                .size(px(side))
-                .rounded(px(radius))
-                .opacity(opacity),
-        );
+        art = art.child(theme::art_image(image, side, radius, opacity));
     }
     // An artist with no picture: the first letter of their name, large and
     // white over their soft colour.
@@ -4493,5 +4549,91 @@ mod tests {
             wall.revision == 4 && wall.replacing.is_none()
         });
         wall.read_with(cx, |wall, _| assert!(wall.selected.is_none()));
+    }
+
+    #[test]
+    fn letter_ink_holds_without_spinning_and_skips_fade_on_headed_and_dated() {
+        let start = Instant::now();
+        let mut motion = Motion::default();
+        assert!(matches!(
+            letter_ink(&motion, start, Shape::Lettered),
+            Hold::Idle
+        ));
+
+        motion.moved_at = Some(start);
+        for shape in [Shape::Lettered, Shape::Headed, Shape::Dated] {
+            assert!(matches!(
+                letter_ink(&motion, start + Duration::from_millis(200), shape),
+                Hold::Holding(rem) if rem == Duration::from_millis(250)
+            ));
+        }
+
+        // At 600 ms (past the 450 ms scrollbar hold): only Lettered fades;
+        // Headed and Dated go straight to Idle with zero letter-fade frames.
+        let mid = start + Duration::from_millis(600);
+        assert!(matches!(
+            letter_ink(&motion, mid, Shape::Lettered),
+            Hold::Fading(level) if level > 0. && level < 1.
+        ));
+        assert!(matches!(
+            letter_ink(&motion, mid, Shape::Headed),
+            Hold::Idle
+        ));
+        assert!(matches!(letter_ink(&motion, mid, Shape::Dated), Hold::Idle));
+
+        let done = start + Duration::from_millis(1200);
+        assert!(matches!(
+            letter_ink(&motion, done, Shape::Lettered),
+            Hold::Idle
+        ));
+    }
+
+    #[gpui::test]
+    fn wall_static_holds_arm_one_shot_wakes_and_clear_on_expiry(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |wall| read(wall) == PAGES);
+        draw(&wall, &fake, 1, cx);
+
+        // Scroll sets moved_at and arms one-shot scroll_wake during the 450 ms hold.
+        wall.update(cx, |wall, cx| {
+            wall.motion.moved_at = Some(Instant::now());
+            cx.notify();
+        });
+        draw(&wall, &fake, 1, cx);
+        assert!(wall.read_with(cx, |w, _| w.scroll_wake.is_some()));
+
+        // Firing scroll_wake past SCROLL_HOLD clears the wake and ends moving().
+        wall.update(cx, |wall, _| {
+            wall.motion.moved_at = Some(Instant::now() - SCROLL_HOLD - Duration::from_millis(10));
+        });
+        cx.executor()
+            .advance_clock(SCROLL_HOLD + Duration::from_millis(2));
+        cx.run_until_parked();
+        assert!(wall.read_with(cx, |w, _| w.scroll_wake.is_none()));
+        draw(&wall, &fake, 1, cx);
+        assert!(wall.read_with(cx, |w, _| {
+            !w.motion.moving(Instant::now(), SCROLL_HOLD) && w.scroll_wake.is_none()
+        }));
+
+        // An active highlight ring arms one-shot here_wake during its 1.21 s hold.
+        // Set `here` directly so the test does not depend on the host OS's
+        // Reduce Motion setting (e.g. headless Windows CI runners).
+        let id = Id::from_bytes([1; 16]);
+        wall.update(cx, |wall, cx| {
+            wall.here = Some((id, Instant::now()));
+            wall.here_wake = None;
+            cx.notify();
+        });
+        draw(&wall, &fake, 1, cx);
+        assert!(wall.read_with(cx, |w, _| w.here.is_some() && w.here_wake.is_some()));
+
+        // Past HERE_TOTAL, rendering clears both here and here_wake cleanly.
+        wall.update(cx, |wall, cx| {
+            wall.here = Some((id, Instant::now() - HERE_TOTAL - Duration::from_millis(10)));
+            cx.notify();
+        });
+        draw(&wall, &fake, 1, cx);
+        assert!(wall.read_with(cx, |w, _| w.here.is_none() && w.here_wake.is_none()));
     }
 }

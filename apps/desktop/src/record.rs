@@ -13,9 +13,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    Bounds, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    Pixels, RenderImage, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Window, canvas, div, img, prelude::FluentBuilder, px,
+    Bounds, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
+    RenderImage, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, canvas, div,
+    prelude::FluentBuilder, px,
 };
 use ritornel_contract::{DominantColor, Id, YearPlays, YearSpan};
 use ritornel_ui::InteractiveExt as _;
@@ -188,15 +188,7 @@ pub(crate) fn card(id: impl Into<ElementId>, card: Card, window: &Window) -> Sta
                 .children(picture.as_ref().and_then(|picture| {
                     crate::frost::piece(crate::frost::Fill::Picture(Arc::clone(picture)), 1.)
                 }))
-                .children(picture.map(|picture| {
-                    img(picture)
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size(px(side))
-                        .rounded(px(10.))
-                        .object_fit(ObjectFit::Cover)
-                }))
+                .children(picture.map(|picture| theme::art_image(picture, side, 10., 1.)))
                 .children(landing.map(|(landings, record)| landings.mark(record)))
                 // A hairline inside the edge, so a dark cover meets a dark page cleanly.
                 .when(!away, |art| {
