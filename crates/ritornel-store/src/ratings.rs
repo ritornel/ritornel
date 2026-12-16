@@ -17,11 +17,27 @@ pub struct Said {
 /// What stands for each of `recordings`, by their canonical keys. One
 /// nothing is said of is left out.
 pub fn said(connection: &Connection, recordings: &[i64]) -> Result<HashMap<i64, Said>, Error> {
-    let wanted: HashSet<i64> = recordings.iter().copied().collect();
-    if wanted.is_empty() {
+    if recordings.is_empty() {
         return Ok(HashMap::new());
     }
-    said_where(connection, |recording| wanted.contains(&recording))
+    let Some(listener) = connection
+        .prepare_cached("SELECT min(id) FROM listener")?
+        .query_row([], crate::sql_row::scalar::<Option<i64>>)?
+    else {
+        return Ok(HashMap::new());
+    };
+    Ok(said_totals(connection, listener, Some(recordings))?
+        .into_iter()
+        .map(|(rec, (rating, loved_sources))| {
+            (
+                rec,
+                Said {
+                    rating,
+                    loved: loved_sources > 0,
+                },
+            )
+        })
+        .collect())
 }
 
 crate::sql_row! {
@@ -84,32 +100,6 @@ pub fn said_totals(
     fold_rating_rows(rows, |rec| wanted.as_ref().is_none_or(|w| w.contains(&rec)))
 }
 
-/// What stands for each recording that is wanted.
-fn said_where(
-    connection: &Connection,
-    wanted: impl Fn(i64) -> bool,
-) -> Result<HashMap<i64, Said>, Error> {
-    let Some(listener) = connection
-        .prepare_cached("SELECT min(id) FROM listener")?
-        .query_row([], crate::sql_row::scalar::<Option<i64>>)?
-    else {
-        return Ok(HashMap::new());
-    };
-    Ok(said_totals(connection, listener, None)?
-        .into_iter()
-        .filter(|(rec, _)| wanted(*rec))
-        .map(|(rec, (rating, loved_sources))| {
-            (
-                rec,
-                Said {
-                    rating,
-                    loved: loved_sources > 0,
-                },
-            )
-        })
-        .collect())
-}
-
 fn fold_rating_rows(
     mut rows: rusqlite::Rows<'_>,
     wanted: impl Fn(i64) -> bool,
@@ -142,4 +132,70 @@ fn fold_rating_rows(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::FixedClock;
+
+    #[test]
+    fn said_scopes_to_requested_recordings_across_direct_successor_and_placement_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate::run(&mut conn, crate::migrate::LIBRARY, &FixedClock::at(0)).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO listener (id, public_uuid, name, rev)
+             VALUES (1, randomblob(16), 'L', 1);
+             INSERT INTO entity_successor (entity_id, kind, successor_id, rev)
+             VALUES (20, 'recording', 2, 1),
+                    (30, 'recording', 3, 1);
+             INSERT INTO placement
+               (source_item_id, recording_id, track_id, release_id, release_group_id,
+                method, needs_review, across_albums, rev)
+             VALUES (103, 30, 1, 1, 1, 'tags_duration', 0, 0, 1),
+                    (104, 4, 1, 1, 1, 'tags_duration', 0, 0, 1);
+             INSERT INTO listener_rating
+               (listener_id, endpoint_id, actor_kind, recording_id, source_item_id, kind, value,
+                cleared, rated_at_ms, rev)
+             VALUES
+               -- Direct recording_id rating on recording 1
+               (1, NULL, 'person', 1, NULL, 'rating', 80, 0, 100, 1),
+               -- Rating and love on merged recording 20 -> canonical 2
+               (1, NULL, 'person', 20, NULL, 'rating', 60, 0, 100, 1),
+               (1, NULL, 'person', 20, NULL, 'love', NULL, 0, 100, 1),
+               -- External source_item_id love via placement -> merged 30 -> canonical 3
+               (1, 5, NULL, NULL, 103, 'love', NULL, 0, 100, 1),
+               -- Unrequested recording 4 must not leak into results
+               (1, NULL, 'person', 4, NULL, 'rating', 100, 0, 100, 1),
+               (1, 5, NULL, NULL, 104, 'love', NULL, 0, 100, 1);",
+        )
+        .unwrap();
+
+        let got = said(&conn, &[1, 2, 3]).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            got[&1],
+            Said {
+                rating: Some(80),
+                loved: false
+            }
+        );
+        assert_eq!(
+            got[&2],
+            Said {
+                rating: Some(60),
+                loved: true
+            }
+        );
+        assert_eq!(
+            got[&3],
+            Said {
+                rating: None,
+                loved: true
+            }
+        );
+        assert!(!got.contains_key(&4));
+        assert!(said(&conn, &[]).unwrap().is_empty());
+    }
 }

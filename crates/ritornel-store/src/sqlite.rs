@@ -33,6 +33,9 @@ const READER_MMAP_BYTES: i64 = 268_435_456;
 /// Soft WAL size limit after checkpoints (64 MiB).
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
 
+/// Per-connection prepared statement cache capacity (`rusqlite` defaults to 16).
+const STATEMENT_CACHE_CAPACITY: usize = 256;
+
 /// Bounded queue depth for the dedicated writer thread.
 const WRITER_QUEUE_BOUND: usize = 1024;
 
@@ -87,6 +90,7 @@ impl Location {
         connection.pragma_update(None, "recursive_triggers", true)?;
         connection.pragma_update(None, "temp_store", "MEMORY")?;
         connection.pragma_update(None, "cache_size", CACHE_SIZE_KIB)?;
+        connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         Ok(connection)
     }
 
@@ -126,6 +130,17 @@ impl Location {
         connection.pragma_update(None, "synchronous", "FULL")?;
         Ok(connection)
     }
+}
+
+/// Refreshes `sqlite_stat1` on startup for unanalyzed or grown tables using
+/// SQLite's bounded analysis limit (`0x10000` check all tables | `0x10`
+/// default analysis limit | `0x02` run `ANALYZE`), capping the writer's page
+/// cache during the startup sweep so one-time scan pages are not retained in
+/// idle memory.
+pub(crate) fn optimize_on_open(connection: &Connection) {
+    let _ = connection.pragma_update(None, "cache_size", -512_i64);
+    let _ = connection.execute_batch("PRAGMA optimize = 0x10012; PRAGMA shrink_memory;");
+    let _ = connection.pragma_update(None, "cache_size", CACHE_SIZE_KIB);
 }
 
 /// A `file:` URI that opens the database at `path` read-only, every byte

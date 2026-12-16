@@ -311,11 +311,10 @@ fn sync_listener_with(
 }
 
 fn all_listeners(connection: &Connection) -> Result<Vec<i64>, Error> {
-    let sql = "SELECT id FROM listener UNION SELECT DISTINCT listener_id FROM play_event
-               UNION SELECT DISTINCT listener_id FROM listener_recording_state
-               UNION SELECT DISTINCT listener_id FROM album_play_totals ORDER BY 1";
+    // `play_event`, `listener_recording_state`, and `album_play_totals` all
+    // enforce `REFERENCES listener(id)` with `foreign_keys = ON`.
     Ok(connection
-        .prepare_cached(sql)?
+        .prepare_cached("SELECT id FROM listener ORDER BY id")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?)
 }

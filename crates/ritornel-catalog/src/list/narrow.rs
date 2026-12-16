@@ -170,7 +170,8 @@ pub(super) fn members(
         Predicate::AddedWithin { days } => keys(
             connection,
             if albums {
-                "SELECT tile_key FROM release WHERE listed = 1 AND added_at_ms BETWEEN ?1 AND ?2"
+                "SELECT tile_key FROM release
+                 WHERE listed = 1 AND (added_at_ms IS NULL) = 0 AND added_at_ms BETWEEN ?1 AND ?2"
             } else {
                 "SELECT id FROM track WHERE display_added_at_ms BETWEEN ?1 AND ?2"
             },

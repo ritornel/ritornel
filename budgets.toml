@@ -21,7 +21,9 @@
 
 [workspace]
 # Temporary 500-line cushion above the measured 181,783 until the per-PR net-line check (#726) lands.
-max_shipped_loc = 182283
+# Raised from 182,283 to 182,328 (+45) on 2026-12-16 to the exact measured total
+# after #849 (+87), #850 (+41), and SQLite startup/query optimizations (+52).
+max_shipped_loc = 182328
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
