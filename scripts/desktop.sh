@@ -91,6 +91,22 @@ build_desktop() {
     python3 "$root/scripts/build-bin.py" apps/desktop/Cargo.toml ritornel-gpui "$@"
 }
 
+# On macOS, precompile GPUI's Metal shaders when the Metal toolchain is
+# installed so release bundles skip runtime shader compilation at launch.
+build_desktop_release() {
+    if [[ $system == Darwin ]]; then
+        local sdk=${SDKROOT:-macosx}
+        if xcrun -sdk "$sdk" metal --version >/dev/null 2>&1 \
+            && xcrun -sdk "$sdk" metallib --version >/dev/null 2>&1; then
+            echo "Building desktop with precompiled Metal shaders." >&2
+            build_desktop --release --no-default-features "$@"
+            return
+        fi
+        echo "Metal toolchain unavailable; building desktop with runtime-shaders." >&2
+    fi
+    build_desktop --release "$@"
+}
+
 # On Linux the desktop tests can run a headless server without ALSA dev files.
 build_test_server() {
     if [[ $system == Linux ]] && ! pkg-config --exists alsa 2>/dev/null; then
@@ -106,9 +122,9 @@ build_run() {
         [[ $arg != --script ]] || dev_tools=1
     done
     if [[ -n $dev_tools ]]; then
-        build_desktop --release --features dev-tools
+        build_desktop_release --features dev-tools
     else
-        build_desktop --release
+        build_desktop_release
     fi
 }
 
@@ -157,7 +173,7 @@ case "${1:-}" in
         fi
         ;;
     release)
-        desktop=$(build_desktop --release)
+        desktop=$(build_desktop_release)
         python3 "$root/scripts/check-shipped-server.py" --desktop "$desktop"
         ;;
     run)
@@ -201,7 +217,7 @@ case "${1:-}" in
         trap 'rm -rf "$saved"' EXIT
         server=$(build_server --release)
         cp "$server" "$saved/ritornel-server"
-        desktop=$(build_desktop --release)
+        desktop=$(build_desktop_release)
         bundles=$app/target/release/bundle
         mkdir -p "$bundles"
         stage=$(mktemp -d "$bundles/.ritornel.XXXXXX")

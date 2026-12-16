@@ -99,3 +99,11 @@ opt-level = 1
 
 [profile.dev.package.image]
 opt-level = 3
+
+# Match apps/desktop's release profile for cross-crate inlining and stripped
+# binary footprint. Keep unwinding panics (the default): `ritornel-store`
+# catches writer-thread panics to roll back active transactions.
+[profile.release]
+codegen-units = 1
+lto = "thin"
+debug = "line-tables-only"
