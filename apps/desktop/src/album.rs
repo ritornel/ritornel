@@ -675,6 +675,11 @@ impl Album {
         }
     }
 
+    /// Whether its read failed.
+    pub(crate) fn failed(&self) -> bool {
+        self.problem.is_some()
+    }
+
     /// Whether it is ready to be seen: what it shows read, and its picture
     /// there (`stage.ready`), or known not to be readable.
     pub(crate) fn ready(&self) -> bool {

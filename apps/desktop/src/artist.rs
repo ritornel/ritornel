@@ -896,6 +896,19 @@ impl Artist {
         crate::blur::replace_page(&mut self.banner_blur, &mut self.blur, images, window, cx);
     }
 
+    /// Made before it is opened, and not drawn: its pictures are read once
+    /// it knows them, and its portrait made for the banner, as drawing it
+    /// would.
+    pub(crate) fn preload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pictures(window, cx);
+        self.melt(portrait_size(window), cx);
+    }
+
+    /// Whether its read failed.
+    pub(crate) fn failed(&self) -> bool {
+        self.problem.is_some()
+    }
+
     /// Whether it is ready to be seen: what it shows read, and its picture there.
     pub(crate) fn ready(&self) -> bool {
         self.page.as_ref().is_some_and(|page| {
@@ -1339,6 +1352,16 @@ fn card_id(shelf: Option<&Shelf>, at: usize, index: usize) -> ElementId {
     }
 }
 
+/// The portrait's box in the banner, in pixels.
+fn portrait_size(window: &Window) -> (u32, u32) {
+    let pixels = window.scale_factor();
+    let (width, _) = viewport_of(window);
+    (
+        (banner::portrait_wide(width) * pixels).round() as u32,
+        (banner::HEIGHT * pixels).round() as u32,
+    )
+}
+
 fn gutter(width: f32) -> f32 {
     ((width - MEASURE) / 2.).round().max(40.)
 }
@@ -1354,13 +1377,7 @@ impl Render for Artist {
         self.menued = crate::menu::marked(window, cx);
         let (width, viewport) = viewport_of(window);
         // The portrait for its box in the banner, made again when that changes.
-        self.melt(
-            (
-                (banner::portrait_wide(width) * pixels).round() as u32,
-                (banner::HEIGHT * pixels).round() as u32,
-            ),
-            cx,
-        );
+        self.melt(portrait_size(window), cx);
         // With Up next moving the page over, the page keeps to the room left
         // of the card; the banner still runs to the window's edge.
         let rail = crate::upnext::rail(cx);
