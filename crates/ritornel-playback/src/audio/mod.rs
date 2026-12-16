@@ -92,6 +92,10 @@ fn wait_audio_step(duration: Duration) {
 
 /// How much audio the ring between the decode thread and the output holds.
 const RING_MS: u32 = 500;
+/// How long the decode thread parks when the ring buffer is full (10x fewer
+/// wakeups than 5 ms polling while keeping 90% of the 500 ms ring buffered;
+/// `Decoder::stop` unparks it immediately on stop/seek).
+const FILL_WAIT: Duration = Duration::from_millis(50);
 
 /// How long a change waits for the output to take it.
 const OUTPUT_WAIT: Duration = Duration::from_secs(2);
@@ -399,6 +403,9 @@ impl Decoder {
         self.stop.store(true, Ordering::SeqCst);
         self.unstarted = None;
         self.handoff.close();
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
         self.join();
     }
 
@@ -1095,7 +1102,7 @@ impl RingStream {
             let room = self.producer.slots().min(rest.len());
             let room = room - room % self.channels.max(1);
             if room == 0 {
-                wait_audio_step(Duration::from_millis(5));
+                std::thread::park_timeout(FILL_WAIT);
                 continue;
             }
             let Ok(mut chunk) = self.producer.write_chunk(room) else {
