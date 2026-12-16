@@ -99,3 +99,10 @@ opt-level = 1
 
 [profile.dev.package.image]
 opt-level = 3
+
+# Cross-crate inlining and smaller release binaries. Keep unwinding panics
+# (the default): `ritornel-store` catches writer-thread panics to roll back
+# active transactions. Leave `debug` off so unstripped Linux binaries stay small.
+[profile.release]
+codegen-units = 1
+lto = "thin"
