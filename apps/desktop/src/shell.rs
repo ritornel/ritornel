@@ -3033,6 +3033,50 @@ mod scrub_isolation_tests {
     }
 
     #[gpui::test]
+    fn progress_tick_rearms_ticker_even_when_visual_is_unchanged(cx: &mut gpui::TestAppContext) {
+        let (Mounted { link, scrub, .. }, cx) = mount_main(cx);
+        let entry = Id::from_bytes([12; 16]);
+        let mut long = playback_state(1, "playing", entry, 10_000);
+        long.duration_ms = Some(600_000);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state: long,
+                },
+            ))));
+        });
+        cx.run_until_parked();
+
+        let before = scrub.read_with(cx, |scrub, _| scrub.renders);
+        // Jump +450 ms inside the same rounded second and snapped fill pixel:
+        // ScrubBar should skip the redundant immediate redraw, yet re-arm its
+        // ticker so the 10.5 s clock boundary still fires after ~55 ms rather
+        // than waiting out the stale 500 ms timer.
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Progress(ProgressEvent {
+                player_id: None,
+                entry_id: QueueEntryId::from(entry),
+                position_ms: 10_450,
+                playing: true,
+            })));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            scrub.read_with(cx, |scrub, _| scrub.renders),
+            before,
+            "unchanged visual progress tick should skip immediate ScrubBar redraw"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        assert!(
+            scrub.read_with(cx, |scrub, _| scrub.renders) > before,
+            "re-armed ticker should fire right after the new 10.5 s clock boundary"
+        );
+    }
+
+    #[gpui::test]
     fn lean_back_keeps_presses_off_the_hidden_seek_bar_and_volume(cx: &mut gpui::TestAppContext) {
         let (
             Mounted {

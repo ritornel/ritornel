@@ -4603,9 +4603,28 @@ mod tests {
         draw(&wall, &fake, 1, cx);
         assert!(wall.read_with(cx, |w, _| w.scroll_wake.is_some()));
 
-        // Marking a tile arms one-shot here_wake during the 1.21 s static hold.
+        // Firing scroll_wake past SCROLL_HOLD clears the wake and ends moving().
+        wall.update(cx, |wall, _| {
+            wall.motion.moved_at = Some(Instant::now() - SCROLL_HOLD - Duration::from_millis(10));
+        });
+        cx.executor()
+            .advance_clock(SCROLL_HOLD + Duration::from_millis(2));
+        cx.run_until_parked();
+        assert!(wall.read_with(cx, |w, _| w.scroll_wake.is_none()));
+        draw(&wall, &fake, 1, cx);
+        assert!(wall.read_with(cx, |w, _| {
+            !w.motion.moving(Instant::now(), SCROLL_HOLD) && w.scroll_wake.is_none()
+        }));
+
+        // An active highlight ring arms one-shot here_wake during its 1.21 s hold.
+        // Set `here` directly so the test does not depend on the host OS's
+        // Reduce Motion setting (e.g. headless Windows CI runners).
         let id = Id::from_bytes([1; 16]);
-        wall.update(cx, |wall, cx| wall.mark(id, cx));
+        wall.update(cx, |wall, cx| {
+            wall.here = Some((id, Instant::now()));
+            wall.here_wake = None;
+            cx.notify();
+        });
         draw(&wall, &fake, 1, cx);
         assert!(wall.read_with(cx, |w, _| w.here.is_some() && w.here_wake.is_some()));
 

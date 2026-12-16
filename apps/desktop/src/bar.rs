@@ -253,7 +253,7 @@ impl ScrubBar {
             cx.notify();
             return;
         }
-        if progress_only && self.ticker.is_some() && player.buffering().is_none() {
+        let unchanged = progress_only && player.buffering().is_none() && {
             let state = player.state.as_ref();
             let visual = scrub_visual(
                 state.and_then(|s| s.entry_id).map(Into::into),
@@ -261,10 +261,8 @@ impl ScrubBar {
                 state.and_then(|s| s.duration_ms).unwrap_or(0),
                 self.track_px(),
             );
-            if Some(visual) == self.last_visual {
-                return;
-            }
-        }
+            Some(visual) == self.last_visual
+        };
         self.ticker = Some(cx.spawn(async move |this, cx| {
             loop {
                 let Ok(delay) = this.read_with(cx, |bar, cx| {
@@ -284,7 +282,9 @@ impl ScrubBar {
                 }
             }
         }));
-        cx.notify();
+        if !unchanged {
+            cx.notify();
+        }
     }
 
     fn fraction_at(&self, x: Pixels) -> Option<f32> {

@@ -184,23 +184,14 @@ pub(crate) fn art_image(
         },
     )
     .size_full();
-    if opacity < 1. {
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size(px(side))
-            .opacity(opacity)
-            .child(layer)
-            .into_any_element()
-    } else {
-        layer
-            .absolute()
-            .top_0()
-            .left_0()
-            .size(px(side))
-            .into_any_element()
-    }
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size(px(side))
+        .opacity(opacity)
+        .child(layer)
+        .into_any_element()
 }
 
 /// Advances the soft-cache frame clock and drops any evicted soft-colour
