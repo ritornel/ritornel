@@ -1178,6 +1178,87 @@ fn recent_history_pages_through_plays_that_share_an_instant() {
     assert_eq!(ids(&paged), ids(&all));
 }
 
+#[test]
+fn recent_history_pages_across_dated_to_undated_boundary() {
+    let at = library();
+    at.send(&at.listen(1, 0, T0, 200_000), PlayRule::CURRENT);
+    at.send(&at.listen(2, 1, T0, 200_000), PlayRule::CURRENT);
+    at.send(
+        &at.listen(3, 2, T0 - 10 * MINUTE, 200_000),
+        PlayRule::CURRENT,
+    );
+    // Insert three undated plays directly into play_event so we can page across
+    // the dated -> undated boundary and within the undated tail.
+    let listener = at.listener;
+    at.library
+        .write(
+            WriteRequest {
+                method: "test.undated",
+                command: None,
+                client: None,
+            }
+            .scoped(WriteScope::NonCatalog, InvalidationSet::STATS),
+            move |write| {
+                let conn = write.connection();
+                let listener_row: i64 = conn.query_row(
+                    "SELECT id FROM listener WHERE public_uuid = ?1",
+                    [listener.as_bytes()],
+                    |row| row.get(0),
+                )?;
+                for b in [0x10_u8, 0x20, 0x30] {
+                    conn.execute(
+                        "INSERT INTO play_event
+                           (public_uuid, listener_id, event_at_ms, time_anchor, clock_basis,
+                            zone_basis, calendar_basis, evidence_class, outcome, counts,
+                            count_basis, play_rule_version, grouper_version, excluded, is_ours,
+                            rev)
+                         VALUES (?1, ?2, NULL, 'none', 'none', 'none', 'none', 'observed',
+                                 'listened', 1, 'source_verdict', 1, 6, 0, 0, ?3)",
+                        ([b; 16].as_slice(), listener_row, write.rev()),
+                    )?;
+                }
+                Ok("{}".to_owned())
+            },
+        )
+        .unwrap();
+
+    assert!(
+        at.library
+            .history()
+            .recent_plays(at.listener, 0, None)
+            .unwrap()
+            .is_empty()
+    );
+    let all = at
+        .library
+        .history()
+        .recent_plays(at.listener, 20, None)
+        .unwrap();
+    assert_eq!(all.len(), 6);
+    assert!(all[..3].iter().all(|p| p.at_ms.is_some()));
+    assert!(all[3..].iter().all(|p| p.at_ms.is_none()));
+
+    // Page size 2 forces page 2 to span the last dated play and first undated
+    // play (top-up branch), and page 3 to use the undated-only cursor branch.
+    let mut paged = Vec::new();
+    let mut before = None;
+    loop {
+        let page = at
+            .library
+            .history()
+            .recent_plays(at.listener, 2, before)
+            .unwrap();
+        let Some(last) = page.last() else {
+            break;
+        };
+        before = Some(last.cursor());
+        paged.extend(page);
+        assert!(paged.len() <= 6, "a page came round again");
+    }
+    let ids = |plays: &[crate::PlayRow]| plays.iter().map(|play| play.play_id).collect::<Vec<_>>();
+    assert_eq!(ids(&paged), ids(&all));
+}
+
 /// Listens a build that kept no monotonic clock at a checkpoint or an end
 /// staged, as a database from then still holds them: a crash it left open,
 /// with no clock reading at its last checkpoint, its resume in the next

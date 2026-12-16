@@ -170,7 +170,7 @@ pub(super) fn members(
         Predicate::AddedWithin { days } => keys(
             connection,
             if albums {
-                "SELECT tile_key FROM release WHERE listed = 1 AND added_at_ms BETWEEN ?1 AND ?2"
+                ALBUM_ADDED_WITHIN
             } else {
                 "SELECT id FROM track WHERE display_added_at_ms BETWEEN ?1 AND ?2"
             },
@@ -286,4 +286,58 @@ pub(super) fn text_members(
         }
     }
     Ok(found)
+}
+
+// `(added_at_ms IS NULL) = 0` matches the leading expression column of covering
+// index `album_added` so SQLite range-seeks `added_at_ms` instead of scanning
+// every listed release.
+const ALBUM_ADDED_WITHIN: &str = "SELECT tile_key FROM release
+    WHERE listed = 1 AND (added_at_ms IS NULL) = 0 AND added_at_ms BETWEEN ?1 AND ?2";
+
+#[cfg(test)]
+mod tests {
+    use super::ALBUM_ADDED_WITHIN;
+    use rusqlite::{Connection, types::Value};
+
+    #[test]
+    fn album_added_within_uses_covering_index() {
+        #[derive(Debug)]
+        struct ZeroClock;
+        impl ritornel_store::Clock for ZeroClock {
+            fn now_ms(&self) -> i64 {
+                0
+            }
+        }
+        let mut conn = Connection::open_in_memory().unwrap();
+        ritornel_store::migrate::run(&mut conn, ritornel_store::migrate::LIBRARY, &ZeroClock)
+            .unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO release
+               (id, public_uuid, release_group_id, tile_key, listed, added_at_ms, rev)
+             SELECT 30000 + n, randomblob(16), 20000 + n, 20000 + n, 1, 1000 + n, 1 FROM seq;",
+        )
+        .unwrap();
+        for analyzed in [false, true] {
+            if analyzed {
+                conn.execute_batch("ANALYZE").unwrap();
+            }
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {ALBUM_ADDED_WITHIN}"))
+                .unwrap();
+            let params = vec![Value::Null; stmt.parameter_count()];
+            let steps: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(params), |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s.contains("COVERING INDEX album_added")),
+                "album_added covering index unused (analyzed={analyzed}): {steps:?}"
+            );
+        }
+    }
 }

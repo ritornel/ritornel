@@ -247,9 +247,16 @@ impl ServerStore {
         sqlite::assert_version()?;
         location.ensure_owner_only(true)?;
         let writer = Writer::start(&location, "server.db writer", migrate::SERVER)?;
+        let file_backed = matches!(location, Location::File(_));
         let migrated = {
             let clock = Arc::clone(&clock);
-            writer.call(move |connection| migrate::run(connection, migrate::SERVER, &*clock))?
+            writer.call(move |connection| {
+                let migrated = migrate::run(connection, migrate::SERVER, &*clock)?;
+                if file_backed {
+                    sqlite::optimize_on_open(connection);
+                }
+                Ok(migrated)
+            })?
         };
         location.ensure_owner_only(false)?;
         let reader = Reader::open(&location);

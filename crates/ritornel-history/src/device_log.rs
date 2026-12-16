@@ -912,7 +912,7 @@ fn sql_int(number: u64) -> i64 {
 /// counter-derived plays), with what is known of sending each to the endpoint
 /// `?2`. A track that was skipped, by the position it reached, is no play and
 /// is left out.
-const PLAYS: &str = "FROM device t
+pub(crate) const PLAYS: &str = "FROM device t
     JOIN history_observation o
       ON o.endpoint_id = t.endpoint_id AND o.kind IN ('device_log', 'device_counter')
     LEFT JOIN device_read r ON r.id = o.device_read_id AND r.kind = 'device_log'
@@ -938,13 +938,11 @@ const PLAYS: &str = "FROM device t
     LEFT JOIN history_delivery del ON del.id = (
       SELECT sent.id FROM history_delivery sent
       WHERE sent.endpoint_id = ?2
-        AND (
-          sent.observation_id = o.id
-          OR (pe.id IS NOT NULL AND EXISTS (
-            SELECT 1 FROM play_event_observation mine
-            WHERE mine.play_event_id = pe.id
-              AND mine.observation_id = sent.observation_id
-          ))
+        AND sent.observation_id IN (
+          SELECT o.id
+          UNION ALL
+          SELECT mine.observation_id FROM play_event_observation mine
+          WHERE mine.play_event_id = pe.id
         )
       ORDER BY sent.state = 'withdrawn', sent.id LIMIT 1)
     WHERE t.public_uuid = ?1";

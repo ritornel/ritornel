@@ -2278,7 +2278,7 @@ fn play_rows(
 ) -> Result<Vec<PlayRow>, Error> {
     // A play that is not bound shows the appearance its first listen
     // queued, and one another service reported shows what it named.
-    let mut statement = connection.prepare(&format!(
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT pe.id, pe.public_uuid, pe.event_at_ms, pe.local_date_ymd, pe.local_hour,
                 pe.zone_name, pe.utc_offset_minutes, pe.clock_basis, ta.public_uuid, r.public_uuid,
                 coalesce(shown.display_title, r.display_title), ac.display_text,
@@ -2389,6 +2389,25 @@ fn play_rows(
     }
     Ok(plays)
 }
+
+pub(crate) const RECENT_FIRST: &str =
+    "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
+     ORDER BY pe.event_at_ms DESC, pe.public_uuid DESC LIMIT ?2";
+
+pub(crate) const RECENT_AFTER_DATED: &str =
+    "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
+       AND (pe.event_at_ms, pe.public_uuid) < (?2, ?3)
+     ORDER BY pe.event_at_ms DESC, pe.public_uuid DESC LIMIT ?4";
+
+pub(crate) const RECENT_UNDATED_FIRST: &str =
+    "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
+       AND pe.event_at_ms IS NULL
+     ORDER BY pe.public_uuid DESC LIMIT ?2";
+
+pub(crate) const RECENT_AFTER_UNDATED: &str =
+    "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
+       AND pe.event_at_ms IS NULL AND pe.public_uuid < ?2
+     ORDER BY pe.public_uuid DESC LIMIT ?3";
 
 impl crate::History<'_> {
     /// The one ingest path, for every observation that comes from outside
@@ -2784,21 +2803,49 @@ impl crate::History<'_> {
         limit: u32,
         after: Option<PlayCursor>,
     ) -> Result<Vec<PlayRow>, Error> {
-        let at = after.and_then(|cursor| cursor.at_ms);
-        let id = after.map(|cursor| cursor.play_id.as_bytes().to_vec());
-        self.read_snapshot(|connection| {
-            play_rows(
+        let listener_bytes = listener.as_bytes();
+        self.read_snapshot(|connection| match after {
+            None => play_rows(
                 connection,
-                "WHERE pe.listener_id = (SELECT id FROM listener WHERE public_uuid = ?1)
-                   AND (?2 IS NULL
-                        OR (?3 IS NOT NULL
-                            AND (pe.event_at_ms < ?3
-                                 OR (pe.event_at_ms = ?3 AND pe.public_uuid < ?2)
-                                 OR pe.event_at_ms IS NULL))
-                        OR (?3 IS NULL AND pe.event_at_ms IS NULL AND pe.public_uuid < ?2))
-                 ORDER BY pe.event_at_ms DESC, pe.public_uuid DESC LIMIT ?4",
-                &[&listener.as_bytes().as_slice(), &id, &at, &limit],
-            )
+                RECENT_FIRST,
+                &[&listener_bytes.as_slice(), &limit],
+            ),
+            Some(PlayCursor {
+                at_ms: None,
+                play_id,
+            }) => play_rows(
+                connection,
+                RECENT_AFTER_UNDATED,
+                &[
+                    &listener_bytes.as_slice(),
+                    &play_id.as_bytes().as_slice(),
+                    &limit,
+                ],
+            ),
+            Some(PlayCursor {
+                at_ms: Some(at),
+                play_id,
+            }) => {
+                let mut rows = play_rows(
+                    connection,
+                    RECENT_AFTER_DATED,
+                    &[
+                        &listener_bytes.as_slice(),
+                        &at,
+                        &play_id.as_bytes().as_slice(),
+                        &limit,
+                    ],
+                )?;
+                let remaining = limit.saturating_sub(u32::try_from(rows.len()).unwrap_or(limit));
+                if remaining > 0 {
+                    rows.extend(play_rows(
+                        connection,
+                        RECENT_UNDATED_FIRST,
+                        &[&listener_bytes.as_slice(), &remaining],
+                    )?);
+                }
+                Ok(rows)
+            }
         })
     }
 

@@ -12,6 +12,7 @@
 //! none of it.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -827,6 +828,7 @@ impl LibraryStore {
                 }
                 check_runtime_versions(&meta)?;
                 let migrated = migrate::run(connection, migrate::LIBRARY, &*clock)?;
+                sqlite::optimize_on_open(connection);
                 Ok((migrated, meta.library_id))
             })?
         };
@@ -1640,56 +1642,59 @@ fn apply_catalog_durable_delta(
     connection: &Connection,
     rev: i64,
     delta: &CatalogDurableDelta,
-) -> Result<Vec<i64>, Error> {
-    let mut moved_recordings = Vec::new();
-    for (artist_id, old_value) in &delta.stale_artist_key_deletes {
-        connection
-            .prepare_cached(
-                "DELETE FROM artist_key
-                 WHERE key_kind = 'name' AND artist_id = ?1 AND key_value = ?2",
-            )?
-            .execute((artist_id, old_value))?;
-    }
-    for (kind, value, artist_id, normalizer_version) in &delta.artist_key_inserts {
-        connection
-            .prepare_cached(
-                "INSERT INTO artist_key
-                   (key_kind, key_value, artist_id, normalizer_version, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?
-            .execute((kind, value, artist_id, normalizer_version, rev))?;
-    }
-    for binding in &delta.bindings {
-        if let Some(old_rec) = connection
-            .prepare_cached(
-                "SELECT coalesce(s.successor_id, a.recording_id)
-                 FROM placement a
-                 LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
-                 WHERE a.source_item_id = ?1",
-            )?
-            .query_row([binding.source_item_id], sql_row::scalar::<i64>)
-            .optional()?
-            && old_rec != binding.effective_recording_id
-        {
-            moved_recordings.push(old_rec);
-            moved_recordings.push(binding.effective_recording_id);
-        } else if !moved_recordings.contains(&binding.effective_recording_id) {
-            moved_recordings.push(binding.effective_recording_id);
+) -> Result<BTreeSet<i64>, Error> {
+    let mut moved_recordings = BTreeSet::new();
+    if !delta.stale_artist_key_deletes.is_empty() {
+        let mut del = connection.prepare_cached(
+            "DELETE FROM artist_key
+             WHERE key_kind = 'name' AND artist_id = ?1 AND key_value = ?2",
+        )?;
+        for (artist_id, old_value) in &delta.stale_artist_key_deletes {
+            del.execute((artist_id, old_value))?;
         }
-        connection
-            .prepare_cached(
-                "INSERT INTO placement
-                   (source_item_id, recording_id, track_id, release_id, release_group_id,
-                    method, needs_review, across_albums, rev)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(source_item_id) DO UPDATE SET
-                   recording_id = excluded.recording_id, track_id = excluded.track_id,
-                   release_id = excluded.release_id,
-                   release_group_id = excluded.release_group_id,
-                   method = excluded.method, by_user = 0, needs_review = excluded.needs_review,
-                   across_albums = excluded.across_albums, rev = excluded.rev",
-            )?
-            .execute((
+    }
+    if !delta.artist_key_inserts.is_empty() {
+        let mut ins = connection.prepare_cached(
+            "INSERT INTO artist_key
+               (key_kind, key_value, artist_id, normalizer_version, rev)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (kind, value, artist_id, normalizer_version) in &delta.artist_key_inserts {
+            ins.execute((kind, value, artist_id, normalizer_version, rev))?;
+        }
+    }
+    if !delta.bindings.is_empty() {
+        let mut prev_rec = connection.prepare_cached(
+            "SELECT coalesce(s.successor_id, a.recording_id)
+             FROM placement a
+             LEFT JOIN entity_successor s ON s.entity_id = a.recording_id
+             WHERE a.source_item_id = ?1",
+        )?;
+        let mut upsert_placement = connection.prepare_cached(
+            "INSERT INTO placement
+               (source_item_id, recording_id, track_id, release_id, release_group_id,
+                method, needs_review, across_albums, rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(source_item_id) DO UPDATE SET
+               recording_id = excluded.recording_id, track_id = excluded.track_id,
+               release_id = excluded.release_id,
+               release_group_id = excluded.release_group_id,
+               method = excluded.method, by_user = 0, needs_review = excluded.needs_review,
+               across_albums = excluded.across_albums, rev = excluded.rev",
+        )?;
+        let mut update_source = connection.prepare_cached(
+            "UPDATE source_item SET current_recording_id = ?2, rev = ?3 WHERE id = ?1",
+        )?;
+        for binding in &delta.bindings {
+            if let Some(old_rec) = prev_rec
+                .query_row([binding.source_item_id], sql_row::scalar::<i64>)
+                .optional()?
+                && old_rec != binding.effective_recording_id
+            {
+                moved_recordings.insert(old_rec);
+            }
+            moved_recordings.insert(binding.effective_recording_id);
+            upsert_placement.execute((
                 binding.source_item_id,
                 binding.recording_id,
                 binding.appearance_id,
@@ -1700,19 +1705,17 @@ fn apply_catalog_durable_delta(
                 binding.across_albums,
                 rev,
             ))?;
-        connection
-            .prepare_cached(
-                "UPDATE source_item SET current_recording_id = ?2, rev = ?3 WHERE id = ?1",
-            )?
-            .execute((binding.source_item_id, binding.effective_recording_id, rev))?;
+            update_source.execute((binding.source_item_id, binding.effective_recording_id, rev))?;
+        }
     }
-    for &(r, g) in &delta.release_group_updates {
-        connection
-            .prepare_cached(
-                "UPDATE placement SET release_group_id = ?2, rev = ?3
-                 WHERE release_id = ?1 AND release_group_id IS NOT ?2",
-            )?
-            .execute((r, g, rev))?;
+    if !delta.release_group_updates.is_empty() {
+        let mut update_group = connection.prepare_cached(
+            "UPDATE placement SET release_group_id = ?2, rev = ?3
+             WHERE release_id = ?1 AND release_group_id IS NOT ?2",
+        )?;
+        for &(r, g) in &delta.release_group_updates {
+            update_group.execute((r, g, rev))?;
+        }
     }
     if delta.align_source_items {
         connection.execute(
@@ -3909,6 +3912,40 @@ mod tests {
                 })
                 .unwrap();
             assert!(!pending);
+        }
+
+        #[test]
+        fn opening_a_library_on_disk_populates_sqlite_stat1() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("library.db");
+            let (store, _) = create_on_disk(&path).unwrap();
+            store.close().unwrap();
+
+            // Clear any sqlite_stat1 entries written on close so we prove
+            // `LibraryStore::open` itself populates planner statistics.
+            let raw = Connection::open(&path).unwrap();
+            let _ = raw.execute("DELETE FROM sqlite_stat1", []);
+            drop(raw);
+
+            let reopened = open_on_disk(&path, id(0x11)).unwrap();
+            let stat_rows: i64 = reopened
+                .read(|conn| {
+                    Ok(conn.query_row("SELECT count(*) FROM sqlite_stat1", [], sql_row::scalar)?)
+                })
+                .unwrap();
+            assert!(
+                stat_rows > 0,
+                "LibraryStore::open should populate sqlite_stat1 via PRAGMA optimize = 0x10012"
+            );
+            let writer_cache_size: i64 = reopened
+                .writer
+                .call(|conn| Ok(conn.pragma_query_value(None, "cache_size", sql_row::scalar)?))
+                .unwrap();
+            assert_eq!(
+                writer_cache_size, -65_536,
+                "writer cache_size should be restored after startup optimize"
+            );
+            reopened.close().unwrap();
         }
     }
 }

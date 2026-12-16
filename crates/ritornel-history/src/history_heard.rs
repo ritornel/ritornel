@@ -1119,7 +1119,7 @@ fn albums(
     today: Today,
 ) -> Result<HeardAlbums, Error> {
     let tallies = tallies(connection, listener, "play_event", "heard_album_id", today)?;
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT h.id, coalesce(h.release_group_id, h.library_group_id), h.name_key, h.name,
                 ha.name_key, ha.name, ca.display_name
          FROM heard_album h
@@ -1160,50 +1160,51 @@ fn albums(
     }
     // The library's records, named as the Albums wall names them, under
     // the first artist of their credit.
-    let mut record = connection.prepare_cached(
-        "SELECT rg.public_uuid, shown.display_title, credit.display_text, first.display_name
-         FROM release_group rg
-         LEFT JOIN release shown ON shown.id = coalesce(rg.display_release_id,
-           (SELECT r.id FROM release r WHERE r.release_group_id = rg.id
-              AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
-            ORDER BY r.id LIMIT 1))
-         LEFT JOIN artist_credit credit ON credit.id = shown.display_artist_credit_id
-         LEFT JOIN artist first ON first.id = (
-           SELECT coalesce(sa.successor_id, acn.artist_id) FROM artist_credit_name acn
-           LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
-           WHERE acn.artist_credit_id = shown.display_artist_credit_id
-           ORDER BY acn.position LIMIT 1)
-         WHERE rg.id = ?1",
-    )?;
-    for (group, tally) in records {
-        let Some((id, name, artist_name, first)) = record
-            .query_row([group], |row| {
-                Ok((
-                    Id::from_bytes(row.get(0)?),
-                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })
-            .optional()?
-        else {
-            continue;
-        };
-        let artist_key = artist_key(first.as_deref().unwrap_or(&artist_name));
-        let key = album_key(&name);
-        listed.push(Listed {
-            key: format!("{key}\u{0}{artist_key}"),
-            item: HeardAlbum {
-                artist_key,
-                key,
-                artist_name,
-                name,
-                release_group_id: Some(id.into()),
-                heard: Heard::default(),
-            },
-            tie: group,
-            tally,
-        });
+    if !records.is_empty() {
+        let mut record = connection.prepare_cached(
+            "SELECT rg.id, rg.public_uuid, shown.display_title, credit.display_text,
+                    first.display_name
+             FROM release_group rg
+             LEFT JOIN release shown ON shown.id = coalesce(rg.display_release_id,
+               (SELECT r.id FROM release r WHERE r.release_group_id = rg.id
+                  AND NOT EXISTS (SELECT 1 FROM entity_successor WHERE entity_id = r.id)
+                ORDER BY r.id LIMIT 1))
+             LEFT JOIN artist_credit credit ON credit.id = shown.display_artist_credit_id
+             LEFT JOIN artist first ON first.id = (
+               SELECT coalesce(sa.successor_id, acn.artist_id) FROM artist_credit_name acn
+               LEFT JOIN entity_successor sa ON sa.entity_id = acn.artist_id
+               WHERE acn.artist_credit_id = shown.display_artist_credit_id
+               ORDER BY acn.position LIMIT 1)
+             WHERE rg.id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let ids: Vec<i64> = records.keys().copied().collect();
+        let json = serde_json::to_string(&ids)?;
+        let mut rows = record.query([json])?;
+        while let Some(row) = rows.next()? {
+            let group: i64 = row.get(0)?;
+            let Some(&tally) = records.get(&group) else {
+                continue;
+            };
+            let id = Id::from_bytes(row.get(1)?);
+            let name = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let artist_name = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+            let first: Option<String> = row.get(4)?;
+            let artist_key = artist_key(first.as_deref().unwrap_or(&artist_name));
+            let key = album_key(&name);
+            listed.push(Listed {
+                key: format!("{key}\u{0}{artist_key}"),
+                item: HeardAlbum {
+                    artist_key,
+                    key,
+                    artist_name,
+                    name,
+                    release_group_id: Some(id.into()),
+                    heard: Heard::default(),
+                },
+                tie: group,
+                tally,
+            });
+        }
     }
     let (listed, total) = page(listed, params);
     Ok(HeardAlbums {
