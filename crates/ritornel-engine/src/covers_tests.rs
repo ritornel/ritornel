@@ -524,7 +524,7 @@ fn a_quick_colour_comes_from_the_cache_or_a_cover_made_and_never_from_the_source
 }
 
 #[test]
-fn truncated_cached_cover_is_removed_and_rendered_again() {
+fn truncated_cached_cover_is_missed_and_replaced_on_render() {
     let library = library(5);
     let covers = covers(&library);
     let art = arts(&library)[0];
@@ -537,7 +537,7 @@ fn truncated_cached_cover_is_removed_and_rendered_again() {
     ] {
         std::fs::write(&path, corrupt).unwrap();
         assert_eq!(covers.cached(art, 64), None);
-        assert!(!path.exists(), "corrupt cached file must be deleted");
+        assert_eq!(covers.cached_path(art, 64), None);
     }
 
     let rendered = covers
@@ -545,6 +545,54 @@ fn truncated_cached_cover_is_removed_and_rendered_again() {
         .unwrap();
     assert!(Covers::is_complete_jpeg(&rendered.bytes));
     assert_eq!(covers.cached(art, 64), Some(rendered.bytes));
+    assert_eq!(covers.cached_path(art, 64), Some(path));
+}
+
+#[test]
+fn truncated_color_file_is_rejected_and_never_persisted_to_library() {
+    let library = library(5);
+    let covers = covers(&library);
+    let art = arts(&library)[0];
+    let color_path = library
+        .scratch
+        .path()
+        .join("cache/covers")
+        .join(format!("{art}.color"));
+
+    // Every truncated prefix (including a valid numeric prefix like "212 8"
+    // from "212 80\n") or out-of-range value must miss the cache.
+    for bad in [
+        "",
+        "212 8",
+        "212 80",
+        "none",
+        "212 80 extra\n",
+        "360 50\n",
+        "212 101\n",
+        "\0\0\0\n",
+    ] {
+        std::fs::write(&color_path, bad).unwrap();
+        assert_eq!(
+            covers.cached_color(art),
+            None,
+            "accepted bad color: {bad:?}"
+        );
+    }
+
+    // With a truncated "212 8" on disk, Covers::color must recompute from the
+    // source instead of persisting saturation 8 into library.db.
+    std::fs::write(&color_path, "212 8").unwrap();
+    let real = covers.color(&library.store, &library.servers, art).unwrap();
+    assert!(real.is_some());
+    assert_ne!(
+        real,
+        Some(ritornel_contract::DominantColor {
+            hue: 212,
+            saturation: 8,
+        })
+    );
+    assert_eq!(library.store.image_color(art).unwrap(), real);
+    assert_eq!(covers.cached_color(art), Some(real));
 }
 
 #[test]

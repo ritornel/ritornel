@@ -144,12 +144,10 @@ impl Core {
         if !ritornel_contract::IMAGE_SIZES.contains(&size) {
             return Err(NoCover::NotFound);
         }
-        let path = self.cover_path(art, size);
-        if let Ok(bytes) = tokio::fs::read(&path).await {
-            if ritornel_engine::covers::Covers::is_complete_jpeg(&bytes) {
-                return Ok(bytes);
-            }
-            let _ = tokio::fs::remove_file(&path).await;
+        if let Ok(bytes) = tokio::fs::read(self.cover_path(art, size)).await
+            && ritornel_engine::covers::Covers::is_complete_jpeg(&bytes)
+        {
+            return Ok(bytes);
         }
         if let Some(uplink) = self.uplink() {
             return self.cover_from_hub(&uplink, art, size).await;
@@ -360,13 +358,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncated_cached_cover_is_removed_instead_of_served() {
+    async fn truncated_cached_cover_is_treated_as_a_miss() {
         let (core, _scratch) = crate::testing::core();
         let art = Id::from_bytes([9; 16]);
         let path = core.cover_path(art, 128);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"\xff\xd8truncated").unwrap();
         assert!(matches!(core.cover(art, 128).await, Err(NoCover::NotFound)));
-        assert!(!path.exists(), "truncated cached cover must be deleted");
     }
 }

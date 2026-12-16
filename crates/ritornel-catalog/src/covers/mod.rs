@@ -7,7 +7,7 @@
 //! picture folder (an artist's portrait). The bytes stay there, and are
 //! read with the scan's own reader. [`Covers::render`] finds a source that still has
 //! them, decodes them, scales them to fit the size asked for, writes the
-//! result as a JPEG in `cache/tmp/`, syncs it and renames it into
+//! result as a JPEG in `cache/tmp/` and renames it into
 //! `cache/covers/`, where [`Covers::cached`] finds it next time. A cover
 //! whose files are all gone is gone too.
 //!
@@ -167,15 +167,19 @@ impl Covers {
     }
 
     /// The cover `art` at `size`, if the cache has a complete JPEG for it.
-    /// Truncated or empty files are removed and treated as a miss.
+    /// Truncated or empty files are treated as a miss so callers re-render and
+    /// replace them atomically without racing a concurrent repair.
     pub fn cached(&self, art: Id, size: u32) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.path(art, size)).ok()?;
+        Self::is_complete_jpeg(&bytes).then_some(bytes)
+    }
+
+    /// Where the cover `art` at `size` is kept, if the cache holds a complete
+    /// JPEG for it. Truncated or empty files are treated as a miss.
+    pub fn cached_path(&self, art: Id, size: u32) -> Option<PathBuf> {
         let path = self.path(art, size);
         let bytes = std::fs::read(&path).ok()?;
-        if Self::is_complete_jpeg(&bytes) {
-            return Some(bytes);
-        }
-        let _ = std::fs::remove_file(&path);
-        None
+        Self::is_complete_jpeg(&bytes).then_some(path)
     }
 
     /// Where the colour of `art` is kept, whether or not it is there.
@@ -184,16 +188,20 @@ impl Covers {
     }
 
     /// The colour of `art`, if the cache has worked it out: `Some(None)`
-    /// for a picture that is close to grey.
+    /// for a picture that is close to grey. Requires the trailing newline
+    /// written by [`Self::store_color`] so a truncated prefix (such as
+    /// `"212 8"` from `"212 80\n"`) is never mistaken for a valid colour.
     pub fn cached_color(&self, art: Id) -> Option<Option<DominantColor>> {
         let text = std::fs::read_to_string(self.color_path(art)).ok()?;
-        let mut parts = text.split_whitespace();
-        match (parts.next(), parts.next()) {
-            (Some("none"), None) => Some(None),
-            (Some(hue), Some(saturation)) => Some(Some(DominantColor {
-                hue: hue.parse().ok()?,
-                saturation: saturation.parse().ok()?,
-            })),
+        let line = text.strip_suffix('\n')?;
+        let mut parts = line.split(' ');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("none"), None, None) => Some(None),
+            (Some(hue), Some(saturation), None) => {
+                let hue: u16 = hue.parse().ok()?;
+                let saturation: u8 = saturation.parse().ok()?;
+                (hue < 360 && saturation <= 100).then_some(Some(DominantColor { hue, saturation }))
+            }
             _ => None,
         }
     }
@@ -268,8 +276,8 @@ impl Covers {
     /// nothing: the colour is worked out again next time.
     fn store_color(&self, art: Id, color: Option<DominantColor>) {
         let text = match color {
-            Some(color) => format!("{} {}", color.hue, color.saturation),
-            None => "none".to_owned(),
+            Some(color) => format!("{} {}\n", color.hue, color.saturation),
+            None => "none\n".to_owned(),
         };
         let _ = self.store_file(&self.color_path(art), text.as_bytes());
     }
@@ -329,8 +337,8 @@ impl Covers {
     }
 
     /// Writes a rebuildable cache file in `tmp/` and renames it to `path`.
-    /// Skips `sync_all`: readers validate JPEG SOI/EOI markers (and `.color`
-    /// syntax) and discard truncated files on read.
+    /// Skips `sync_all`: readers validate JPEG SOI/EOI markers (and the
+    /// trailing newline on `.color` files) and treat truncated files as a miss.
     fn store_file(&self, path: &Path, bytes: &[u8]) -> Result<(), CoverError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = path
@@ -641,5 +649,25 @@ mod tests {
             None
         );
         assert_eq!(color_of_pixels(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn scaled_cover_keeps_dominant_hue_on_multicolor_artwork() {
+        let mut img = image::RgbImage::new(512, 512);
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            *pixel = if y < 320 {
+                image::Rgb([35, 95, 205])
+            } else if x < 256 {
+                image::Rgb([130, 130, 132])
+            } else {
+                image::Rgb([225, 140, 45])
+            };
+        }
+        let decoded = image::DynamicImage::ImageRgb8(img);
+        let direct = super::color_of(&decoded).expect("direct colour");
+        let scaled = ritornel_audio::cover::scale_image(std::borrow::Cow::Borrowed(&decoded), 256);
+        let after_scale = super::color_of(&scaled).expect("scaled colour");
+        assert_eq!(after_scale.hue, direct.hue);
+        assert!(after_scale.saturation.abs_diff(direct.saturation) <= 2);
     }
 }

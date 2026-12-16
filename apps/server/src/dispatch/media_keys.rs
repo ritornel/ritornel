@@ -141,25 +141,126 @@ impl Core {
     pub(crate) fn now_playing_cover(&self, track: &TrackDisplay) -> Option<PathBuf> {
         let made = self.with_library(|server, library| {
             let art = track_art(library, track.appearance).ok()??;
-            let path = self.covers.path(art, COVER_SIZE);
-            if !path.exists() {
-                self.covers
-                    .render(library, server, art, COVER_SIZE)
-                    .map_err(|error| warn!(%error, "no cover for Now Playing"))
-                    .ok()?;
+            if let Some(path) = self.covers.cached_path(art, COVER_SIZE) {
+                return Some(path);
             }
-            Some(path)
+            self.covers
+                .render(library, server, art, COVER_SIZE)
+                .map_err(|error| warn!(%error, "no cover for Now Playing"))
+                .ok()?;
+            self.covers.cached_path(art, COVER_SIZE)
         });
-        made.unwrap_or_else(|| {
-            let path = self.covers.path(track.art?, COVER_SIZE);
-            path.exists().then_some(path)
-        })
+        made.unwrap_or_else(|| self.covers.cached_path(track.art?, COVER_SIZE))
     }
 
     /// On a satellite, has the hub send a cover for Now Playing. Says
     /// whether it is there.
     pub(crate) async fn now_playing_cover_from_hub(&self, uplink: &Arc<Uplink>, art: Id) -> bool {
-        self.cover_from_hub(uplink, art, COVER_SIZE).await.is_ok()
-            && self.covers.path(art, COVER_SIZE).exists()
+        let Ok(_) = self.cover_from_hub(uplink, art, COVER_SIZE).await else {
+            return false;
+        };
+        tokio::fs::read(self.covers.path(art, COVER_SIZE))
+            .await
+            .is_ok_and(|bytes| ritornel_engine::covers::Covers::is_complete_jpeg(&bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_playing_cover_rejects_truncated_cached_file_without_library() {
+        let (core, _scratch) = crate::testing::core();
+        let art = Id::from_bytes([7; 16]);
+        let path = core.covers.path(art, COVER_SIZE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut track = TrackDisplay::new(Id::from_bytes([1; 16]));
+        track.art = Some(art);
+
+        std::fs::write(&path, b"\xff\xd8truncated").unwrap();
+        assert_eq!(core.now_playing_cover(&track), None);
+
+        std::fs::write(&path, b"\xff\xd8complete\xff\xd9").unwrap();
+        assert_eq!(core.now_playing_cover(&track), Some(path));
+    }
+
+    #[test]
+    fn now_playing_cover_rerenders_truncated_cached_file_with_library() {
+        use ritornel_engine::{
+            LibraryStore, OsEntropy, ServerStore, SystemClock, WriteRequest,
+            invent::{self, Plan},
+        };
+        let scratch = crate::testing::Scratch::new();
+        let dir = crate::data_dir::DataDir::prepare(scratch.path().join("data")).unwrap();
+        let clock: Arc<dyn ritornel_engine::Clock> = Arc::new(SystemClock);
+        let entropy: Arc<dyn ritornel_engine::Entropy> = Arc::new(OsEntropy);
+        let servers =
+            ServerStore::open_in_memory(Arc::clone(&clock), Arc::clone(&entropy)).unwrap();
+        let (identity, issued) = servers.ensure_identity("hub").unwrap();
+        let (_, verifier) = crate::credential::ensure(&servers, &dir.credential(), issued).unwrap();
+        let request = WriteRequest {
+            method: "library.create",
+            command: None,
+            client: None,
+        };
+        let (library, _) = LibraryStore::create(
+            &dir.private_library_db().unwrap(),
+            &identity,
+            request,
+            |_| String::new(),
+            Arc::clone(&clock),
+            Arc::clone(&entropy),
+        )
+        .unwrap();
+        servers.claim_library(library.library_id()).unwrap();
+        let identity = servers.identity().unwrap().unwrap();
+        let plan = Plan {
+            albums: 2,
+            seed: 1,
+            root: scratch.path().join("invented"),
+            now_ms: clock.now_ms(),
+            cover_sides: (128, 128),
+        };
+        invent::seed(&library, &servers, &plan, |_, _| {}).unwrap();
+        let core = crate::dispatch::Core::new(
+            crate::dispatch::OpenedStores::new(servers, Some(library)),
+            &identity,
+            &dir,
+            verifier,
+            clock,
+            entropy,
+            crate::dispatch::CoreServices::default(),
+        )
+        .unwrap();
+
+        let (appearance, art) = core
+            .with_library(|_, library| {
+                library
+                    .read(|conn| {
+                        let (app, img): ([u8; 16], [u8; 16]) = conn.query_row(
+                            "SELECT ta.public_uuid, p.public_uuid
+                             FROM track ta
+                             JOIN release r ON r.id = ta.release_id
+                             JOIN image p ON p.id = r.display_image_id
+                             LIMIT 1",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?;
+                        Ok((Id::from_bytes(app), Id::from_bytes(img)))
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+
+        let path = core.covers.path(art, COVER_SIZE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"\xff\xd8truncated").unwrap();
+
+        let track = TrackDisplay::new(appearance);
+        let returned = core.now_playing_cover(&track).expect("re-rendered cover");
+        assert_eq!(returned, path);
+        let bytes = std::fs::read(&returned).unwrap();
+        assert!(ritornel_engine::covers::Covers::is_complete_jpeg(&bytes));
     }
 }
