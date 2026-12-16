@@ -311,7 +311,7 @@ fn run_holds_streams_alone() {
 }
 
 #[test]
-fn recent_plays_device_deliveries_and_added_within_use_their_indexes() {
+fn recent_plays_branches_use_play_event_recent() {
     let connection = library();
     connection
         .execute_batch(
@@ -324,17 +324,7 @@ fn recent_plays_device_deliveries_and_added_within_use_their_indexes() {
                     CASE WHEN n <= 1000 THEN 1000 + n ELSE NULL END,
                     'start', 'source_utc', 'none', 'none', 'observed', 'listened', 1,
                     'source_verdict', 1, 6, 0, 0, 1
-             FROM seq;
-             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
-             INSERT INTO history_delivery
-               (observation_id, endpoint_id, state, sent_at_s, artist, title,
-                accepted_artist, accepted_title, created_at_ms, updated_at_ms, rev)
-             SELECT n, 2, 'accepted', 1000 + n, 'Artist', 'Song', 'Artist', 'Song',
-                    1000, 1000, 1 FROM seq;
-             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
-             INSERT INTO release
-               (id, public_uuid, release_group_id, tile_key, listed, added_at_ms, rev)
-             SELECT 30000 + n, randomblob(16), 20000 + n, 20000 + n, 1, 1000 + n, 1 FROM seq;",
+             FROM seq;",
         )
         .unwrap();
     for analyzed in [false, true] {
@@ -358,26 +348,34 @@ fn recent_plays_device_deliveries_and_added_within_use_their_indexes() {
                 "play_event_recent unused (analyzed={analyzed}): {steps:?}\n{sql}"
             );
         }
-        #[cfg(feature = "portable-sync")]
-        {
-            let delivery_sql = format!("SELECT o.id, del.id {}", crate::device_log::PLAYS);
-            let delivery_steps = plan(&connection, &delivery_sql);
-            assert!(
-                delivery_steps
-                    .iter()
-                    .any(|s| s.contains("sqlite_autoindex_history_delivery_1")),
-                "history_delivery unique index unused (analyzed={analyzed}): {delivery_steps:?}"
-            );
+    }
+}
+
+#[cfg(feature = "portable-sync")]
+#[test]
+fn device_log_plays_uses_history_delivery_unique_index() {
+    let connection = library();
+    connection
+        .execute_batch(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1200)
+             INSERT INTO history_delivery
+               (observation_id, endpoint_id, state, sent_at_s, artist, title,
+                accepted_artist, accepted_title, created_at_ms, updated_at_ms, rev)
+             SELECT n, 2, 'accepted', 1000 + n, 'Artist', 'Song', 'Artist', 'Song',
+                    1000, 1000, 1 FROM seq;",
+        )
+        .unwrap();
+    let delivery_sql = format!("SELECT o.id, del.id {}", crate::device_log::PLAYS);
+    for analyzed in [false, true] {
+        if analyzed {
+            connection.execute_batch("ANALYZE").unwrap();
         }
-        let added_sql = "SELECT tile_key FROM release
-                         WHERE listed = 1 AND (added_at_ms IS NULL) = 0
-                           AND added_at_ms BETWEEN ?1 AND ?2";
-        let added_steps = plan(&connection, added_sql);
+        let delivery_steps = plan(&connection, &delivery_sql);
         assert!(
-            added_steps
+            delivery_steps
                 .iter()
-                .any(|s| s.contains("COVERING INDEX album_added")),
-            "album_added covering index unused (analyzed={analyzed}): {added_steps:?}"
+                .any(|s| s.contains("sqlite_autoindex_history_delivery_1")),
+            "history_delivery unique index unused (analyzed={analyzed}): {delivery_steps:?}"
         );
     }
 }

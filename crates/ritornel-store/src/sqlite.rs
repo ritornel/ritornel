@@ -140,7 +140,9 @@ impl Location {
 pub(crate) fn optimize_on_open(connection: &Connection) {
     let _ = connection.pragma_update(None, "cache_size", -512_i64);
     let _ = connection.execute_batch("PRAGMA optimize = 0x10012; PRAGMA shrink_memory;");
-    let _ = connection.pragma_update(None, "cache_size", CACHE_SIZE_KIB);
+    if let Err(err) = connection.pragma_update(None, "cache_size", CACHE_SIZE_KIB) {
+        tracing::warn!(%err, "failed to restore SQLite writer cache_size after startup optimize");
+    }
 }
 
 /// A `file:` URI that opens the database at `path` read-only, every byte

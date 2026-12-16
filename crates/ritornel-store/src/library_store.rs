@@ -3937,6 +3937,14 @@ mod tests {
                 stat_rows > 0,
                 "LibraryStore::open should populate sqlite_stat1 via PRAGMA optimize = 0x10012"
             );
+            let writer_cache_size: i64 = reopened
+                .writer
+                .call(|conn| Ok(conn.pragma_query_value(None, "cache_size", sql_row::scalar)?))
+                .unwrap();
+            assert_eq!(
+                writer_cache_size, -65_536,
+                "writer cache_size should be restored after startup optimize"
+            );
             reopened.close().unwrap();
         }
     }

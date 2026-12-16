@@ -2803,9 +2803,6 @@ impl crate::History<'_> {
         limit: u32,
         after: Option<PlayCursor>,
     ) -> Result<Vec<PlayRow>, Error> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
         let listener_bytes = listener.as_bytes();
         self.read_snapshot(|connection| match after {
             None => play_rows(
