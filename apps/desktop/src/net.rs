@@ -142,13 +142,13 @@ impl Net {
         // A folder is this server's own: the link has nothing to do with it.
         let manages_folders = descriptor.permissions.contains(&Permission::FoldersManage);
         client.subscribe(&topics).await?;
-        let token = client
-            .call::<MediaTokenCall>(&NoParams {})
-            .await?
-            .token
-            .into_inner();
         // A session of the local owner is `full`, and may read the status.
-        let status = client.call::<ServerStatusCall>(&NoParams {}).await.ok();
+        let (token, status) = tokio::join!(
+            client.call::<MediaTokenCall>(&NoParams {}),
+            client.call::<ServerStatusCall>(&NoParams {}),
+        );
+        let token = token?.token.into_inner();
+        let status = status.ok();
         let art = Arc::new(ArtHttp::new(server.endpoint, token));
         Ok((
             Self {

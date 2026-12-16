@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext, Bounds, Context, Entity, FontWeight, HitboxBehavior, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    Task, Window, canvas, div, img, prelude::FluentBuilder, px,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Render, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div,
+    prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, OutputProblem, Repeat, SkipDirection};
 use ritornel_ui::InteractiveExt as _;
@@ -37,8 +37,64 @@ const SIDE: f32 = 240.;
 /// How wide the transport is when there is room: narrower windows take
 /// from it, down to its buttons' width.
 const TRANSPORT: f32 = 440.;
-/// Playback progress redraw cadence inside `ScrubBar`.
+/// Minimum fill-step redraw interval inside `ScrubBar`.
 const SCRUB_TICK: Duration = Duration::from_millis(250);
+/// Small slack added to quantized wake delays so timer jitter does not wake
+/// just before a clock or fill-pixel boundary.
+const SCRUB_SLACK_MS: u64 = 5;
+
+/// Delay until the next visible change of the seek bar (clock second or
+/// snapped fill pixel), never faster than `SCRUB_TICK` for pixel steps and
+/// coalescing pixel steps within `SCRUB_TICK` of the next clock tick.
+fn next_scrub_delay(position_ms: u64, duration_ms: u64, track_px: Option<f32>) -> Duration {
+    if duration_ms > 0 && position_ms >= duration_ms {
+        return Duration::from_secs(1);
+    }
+    let tick_ms = SCRUB_TICK.as_millis() as u64;
+    let next_clock = ((position_ms + 500) / 1000 + 1) * 1000 - 500;
+    let clock_wait = if duration_ms > 0 && next_clock > duration_ms {
+        duration_ms.saturating_sub(position_ms).max(tick_ms)
+    } else {
+        next_clock.saturating_sub(position_ms).max(1)
+    };
+    let wait_ms = match track_px.filter(|&px| px >= 1. && duration_ms > 0) {
+        None => clock_wait.min(tick_ms),
+        Some(px) => {
+            let px = f64::from(px);
+            let dur = duration_ms as f64;
+            let cur = (position_ms as f64 / dur).min(1.) * px;
+            let next_px_at = (((cur.round() + 0.5) / px) * dur).ceil() as u64;
+            let pixel_wait = next_px_at.saturating_sub(position_ms).max(tick_ms);
+            if pixel_wait < clock_wait && clock_wait - pixel_wait >= tick_ms {
+                pixel_wait
+            } else {
+                clock_wait
+            }
+        }
+    };
+    Duration::from_millis(wait_ms.saturating_add(SCRUB_SLACK_MS))
+}
+
+/// Last drawn seek-track bounds and display scale factor.
+type SeekBounds = Rc<Cell<Option<(Bounds<Pixels>, f32)>>>;
+
+/// Snapped visible state of `ScrubBar` for change detection across steady
+/// 1 Hz `PlayerProgress` ticks: `(entry, rounded_clock_seconds, snapped_fill_px)`.
+fn scrub_visual(
+    entry: Option<Id>,
+    position_ms: u64,
+    duration_ms: u64,
+    track_px: Option<f32>,
+) -> (Option<Id>, u64, i32) {
+    let seconds = (position_ms + 500) / 1000;
+    let fill_px = match track_px.filter(|&px| px >= 1. && duration_ms > 0) {
+        Some(px) => {
+            ((position_ms as f64 / duration_ms as f64).min(1.) * f64::from(px)).round() as i32
+        }
+        None => -1,
+    };
+    (entry, seconds, fill_px)
+}
 
 pub(crate) fn tabular() -> gpui::FontFeatures {
     gpui::FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]))
@@ -134,15 +190,17 @@ pub(crate) fn scrub_overlay(scrub: Entity<ScrubBar>, slot: ScrubSlot) -> impl In
 }
 
 /// The seek track and its elapsed/duration clocks, isolated in its own entity
-/// so the 4 Hz playback ticker re-renders only this row.
+/// so quantized playback ticks re-render only this row.
 pub(crate) struct ScrubBar {
     player: Entity<Player>,
     places: Entity<Places>,
     /// The entry and position held by the pointer.
     held: Option<SeekDrag>,
-    /// Where the seek bar is, as last drawn.
-    seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Moves the position on while playing, four times a second.
+    /// Where the seek bar is, and its display scale factor, as last drawn.
+    seek_bounds: SeekBounds,
+    /// Last rendered `(entry, clock_seconds, fill_px)` to skip no-op progress ticks.
+    last_visual: Option<(Option<Id>, u64, i32)>,
+    /// Wakes on the next clock second or fill-pixel boundary while playing.
     ticker: Option<Task<()>>,
     _subs: [Subscription; 3],
     #[cfg(test)]
@@ -161,45 +219,76 @@ impl ScrubBar {
     ) -> Self {
         let mut bar = Self {
             _subs: [
-                cx.observe(&player, |bar: &mut Self, _, cx| bar.sync(cx)),
+                cx.observe(&player, |bar: &mut Self, _, cx| bar.sync(false, cx)),
                 cx.subscribe(&player, |bar: &mut Self, _, _: &PlayerProgress, cx| {
-                    bar.sync(cx);
+                    bar.sync(true, cx);
                 }),
-                cx.observe(&places, |bar: &mut Self, _, cx| bar.sync(cx)),
+                cx.observe(&places, |bar: &mut Self, _, cx| bar.sync(false, cx)),
             ],
             player,
             places,
             held: None,
             seek_bounds: Rc::default(),
+            last_visual: None,
             ticker: None,
             #[cfg(test)]
             renders: 0,
         };
-        bar.sync(cx);
+        bar.sync(false, cx);
         bar
     }
 
-    fn sync(&mut self, cx: &mut Context<Self>) {
+    fn track_px(&self) -> Option<f32> {
+        let (bounds, scale) = self.seek_bounds.get()?;
+        let width = f32::from(bounds.size.width) * scale;
+        (width >= 1.).then_some(width)
+    }
+
+    fn sync(&mut self, progress_only: bool, cx: &mut Context<Self>) {
         let player = self.player.read(cx);
         let ticking =
             player.advancing() && !player.out_of_reach && place_reachable(&self.places, cx);
         if !ticking {
             self.ticker = None;
-        } else if self.ticker.is_none() {
-            self.ticker = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(SCRUB_TICK).await;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                }
-            }));
+            cx.notify();
+            return;
         }
+        if progress_only && self.ticker.is_some() && player.buffering().is_none() {
+            let state = player.state.as_ref();
+            let visual = scrub_visual(
+                state.and_then(|s| s.entry_id).map(Into::into),
+                player.position(),
+                state.and_then(|s| s.duration_ms).unwrap_or(0),
+                self.track_px(),
+            );
+            if Some(visual) == self.last_visual {
+                return;
+            }
+        }
+        self.ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(delay) = this.read_with(cx, |bar, cx| {
+                    let player = bar.player.read(cx);
+                    let duration = player
+                        .state
+                        .as_ref()
+                        .and_then(|s| s.duration_ms)
+                        .unwrap_or(0);
+                    next_scrub_delay(player.position(), duration, bar.track_px())
+                }) else {
+                    break;
+                };
+                cx.background_executor().timer(delay).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
         cx.notify();
     }
 
     fn fraction_at(&self, x: Pixels) -> Option<f32> {
-        let bounds = self.seek_bounds.get()?;
+        let (bounds, _) = self.seek_bounds.get()?;
         let width = f32::from(bounds.size.width);
         (width > 0.).then(|| (f32::from(x - bounds.origin.x) / width).clamp(0., 1.))
     }
@@ -211,7 +300,7 @@ impl ScrubBar {
 
     #[cfg(test)]
     pub(crate) fn track_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.seek_bounds.get()
+        self.seek_bounds.get().map(|(bounds, _)| bounds)
     }
 }
 
@@ -229,6 +318,12 @@ impl Render for ScrubBar {
             .held
             .filter(|drag| drag.for_entry(entry.map(Into::into)));
         let shown_ms = self.held.map_or(player.position(), SeekDrag::position);
+        self.last_visual = Some(scrub_visual(
+            entry.map(Into::into),
+            shown_ms,
+            duration,
+            self.track_px(),
+        ));
         let fraction = if duration > 0 {
             (shown_ms as f32 / duration as f32).min(1.)
         } else {
@@ -309,7 +404,7 @@ impl Render for ScrubBar {
             .child(
                 canvas(
                     move |bounds, window, _| {
-                        seek_bounds.set(Some(bounds));
+                        seek_bounds.set(Some((bounds, window.scale_factor())));
                         window.insert_hitbox(bounds, HitboxBehavior::Normal)
                     },
                     move |_, hitbox, window, _| {
@@ -668,25 +763,14 @@ impl Render for PlayerBar {
                 // The cover, or for a song with none its album's soft colours.
                 let image = match track.image_id {
                     Some(wanted) => self.covers.get_any(wanted.into()),
-                    None => Some(theme::soft_cached(
-                        &format!(
-                            "{}{}",
-                            track.album.as_deref().unwrap_or(&title),
-                            track.artist.as_deref().unwrap_or("")
-                        ),
-                        (50. * window.scale_factor()).ceil() as u32,
-                    )),
+                    None => Some(theme::soft_cached(&format!(
+                        "{}{}",
+                        track.album.as_deref().unwrap_or(&title),
+                        track.artist.as_deref().unwrap_or("")
+                    ))),
                 };
                 if let Some(image) = image {
-                    cover = cover.child(
-                        img(image)
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size(px(side))
-                            .rounded(px(8.))
-                            .object_fit(ObjectFit::Cover),
-                    );
+                    cover = cover.child(theme::art_image(image, side, 8., 1.));
                 }
                 // The artist, and the album, which opens its page, as the
                 // cover does.
@@ -1402,5 +1486,62 @@ mod tests {
         let marked = drawn(Some(Status::Fail.into()));
         assert_eq!(plain.height, marked.height);
         assert!(marked.width > plain.width + px(crate::marks::SAID));
+    }
+
+    #[test]
+    fn next_scrub_delay_quantizes_wakes_and_hits_every_clock_second() {
+        let simulate = |duration_ms: u64, track_px: f32, window_ms: u64| -> (usize, usize) {
+            let mut pos = 0_u64;
+            let mut ticks = 0_usize;
+            let mut last_clock = clock(0);
+            let mut transitions = 0_usize;
+            while pos < window_ms {
+                let wait = next_scrub_delay(pos, duration_ms, Some(track_px));
+                let next_pos = pos + wait.as_millis() as u64;
+                if next_pos > window_ms {
+                    break;
+                }
+                pos = next_pos.min(duration_ms);
+                ticks += 1;
+                let now_clock = clock(pos);
+                if now_clock != last_clock {
+                    transitions += 1;
+                    last_clock = now_clock;
+                }
+            }
+            (ticks, transitions)
+        };
+
+        // 4 min track at 1x (364 px, ~659 ms/px): ~129 wakes/min vs 240 at 4 Hz (-46%).
+        let (ticks_1x, secs_1x) = simulate(240_000, 364., 60_000);
+        assert!(ticks_1x <= 135, "1x ticks in 60s: {ticks_1x}");
+        assert_eq!(secs_1x, 60);
+
+        // 4 min track at 2x (728 px, ~330 ms/px): still reduces wakes while hitting every second.
+        let (ticks_2x, secs_2x) = simulate(240_000, 728., 60_000);
+        assert!(ticks_2x <= 210, "2x ticks in 60s: {ticks_2x}");
+        assert_eq!(secs_2x, 60);
+
+        // 10 min track at 2x (728 px, ~824 ms/px): ~115 wakes/min vs 240 (-52%).
+        let (ticks_10m, secs_10m) = simulate(600_000, 728., 60_000);
+        assert!(ticks_10m <= 125, "10m 2x ticks in 60s: {ticks_10m}");
+        assert_eq!(secs_10m, 60);
+
+        // 30 min track at 2x (728 px, ~2473 ms/px): ~75 wakes/min vs 240 (-69%).
+        let (ticks_long, secs_long) = simulate(1_800_000, 728., 60_000);
+        assert!(ticks_long <= 85, "30m 2x ticks in 60s: {ticks_long}");
+        assert_eq!(secs_long, 60);
+
+        // Short track never wakes faster than SCRUB_TICK for pixel steps.
+        assert!(next_scrub_delay(0, 20_000, Some(728.)) >= SCRUB_TICK);
+
+        // Clamped at a duration ending just before a 500 ms clock edge never spins.
+        assert_eq!(
+            next_scrub_delay(10_499, 10_499, Some(728.)),
+            Duration::from_secs(1)
+        );
+
+        // Before layout (`track_px = None`), falls back cleanly.
+        assert!(next_scrub_delay(0, 240_000, None) <= SCRUB_TICK + Duration::from_millis(10));
     }
 }

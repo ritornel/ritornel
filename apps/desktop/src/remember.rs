@@ -122,7 +122,6 @@ fn replace(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::
     std::fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     write(temp.as_file_mut())?;
-    temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
 }

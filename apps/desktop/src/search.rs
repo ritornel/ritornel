@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, AppContext, Bounds, BoxShadow, Context, Entity, EventEmitter, FocusHandle,
-    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    Pixels, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Task, Window, canvas, deferred, div, img, prelude::FluentBuilder, px,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render,
+    RenderImage, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    canvas, deferred, div, prelude::FluentBuilder, px,
 };
 use ritornel_contract::methods::LibrarySearch;
 use ritornel_contract::{
@@ -595,7 +595,7 @@ impl SearchBox {
         &mut self,
         index: usize,
         hit: &Hit,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (title, sub, art, key, round) = Self::shown(hit);
@@ -603,9 +603,7 @@ impl SearchBox {
         let settled = self.view.settled;
         let lit = settled && index == self.view.selected;
         let picture = art.and_then(|art| self.pictures.get(art, THUMB_PX));
-        let scale = window.scale_factor();
-        let soft = (art.is_none())
-            .then(|| theme::soft_cached(&format!("{title}{sub}"), (36. * scale).ceil() as u32));
+        let soft = (art.is_none()).then(|| theme::soft_cached(&format!("{title}{sub}")));
         let song = matches!(hit, Hit::Song(_));
         let playing = settled && self.hovered_song == Some(index) && song;
         let arts = Rc::clone(&self.arts);
@@ -619,15 +617,11 @@ impl SearchBox {
             .flex()
             .items_center()
             .justify_center()
-            .children(picture.or(soft).map(|picture| {
-                img(picture)
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size(px(36.))
-                    .rounded(px(radius))
-                    .object_fit(ObjectFit::Cover)
-            }))
+            .children(
+                picture
+                    .or(soft)
+                    .map(|picture| theme::art_image(picture, 36., radius, 1.)),
+            )
             .child(
                 canvas(
                     move |at, _, _| {

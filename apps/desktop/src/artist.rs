@@ -25,8 +25,8 @@ use std::time::Instant;
 
 use gpui::{
     AppContext, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ObjectFit, ParentElement, Render, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, canvas, div, img,
+    IntoElement, MouseButton, ParentElement, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div,
     prelude::FluentBuilder, px,
 };
 use ritornel_client::{Client, WholeList};
@@ -1007,12 +1007,9 @@ impl Artist {
                 self.want(art.into(), px, cx)
             }
             Some(_) => None,
-            None => fetch.then(|| {
-                theme::soft_cached(
-                    &format!("{title}{}", credit.unwrap_or_default()),
-                    (side * scale).ceil() as u32,
-                )
-            }),
+            None => {
+                fetch.then(|| theme::soft_cached(&format!("{title}{}", credit.unwrap_or_default())))
+            }
         };
         let row = Arc::new(TileRow::of_album(tile.clone()));
         let landings = Rc::clone(&self.landings);
@@ -1245,15 +1242,12 @@ impl Artist {
             let title = tile.title.clone().unwrap_or_else(|| "Untitled".to_owned());
             let picture = match tile.image_id {
                 Some(art) => self.want(art.into(), (SMALL_COVER * scale).ceil() as u32, cx),
-                None => Some(theme::soft_cached(
-                    &format!(
-                        "{title}{}",
-                        tile.artist_credit
-                            .as_ref()
-                            .map_or("", |credit| credit.text.as_str())
-                    ),
-                    (SMALL_COVER * scale).ceil() as u32,
-                )),
+                None => Some(theme::soft_cached(&format!(
+                    "{title}{}",
+                    tile.artist_credit
+                        .as_ref()
+                        .map_or("", |credit| credit.text.as_str())
+                ))),
             };
             let row = Arc::new(TileRow::of_album(tile.clone()));
             let row_id = row.id;
@@ -1296,12 +1290,7 @@ impl Artist {
                             .flex_none()
                             .rounded(px(5.))
                             .bg(theme::fill())
-                            .children(picture.map(|picture| {
-                                img(picture)
-                                    .size(px(30.))
-                                    .rounded(px(5.))
-                                    .object_fit(ObjectFit::Cover)
-                            }))
+                            .children(picture.map(|picture| theme::art_image(picture, 30., 5., 1.)))
                             .child(self.landings.mark_elsewhere(row_id)),
                     )
                     .child(

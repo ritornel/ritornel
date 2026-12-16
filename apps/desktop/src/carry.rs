@@ -13,8 +13,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext, Context, Entity, FontWeight, Global, IntoElement, ObjectFit, ParentElement,
-    Pixels, Point, Render, RenderImage, SharedString, Styled, StyledImage, Window, div, img, px,
+    App, AppContext, Context, Entity, FontWeight, Global, IntoElement, ParentElement, Pixels,
+    Point, Render, RenderImage, SharedString, Styled, Window, div, px,
 };
 use ritornel_contract::{AlbumRef, Id, PlayContext, PlaySource, QueuePlace};
 
@@ -231,16 +231,12 @@ impl Render for Chip {
             .whitespace_nowrap()
             .child(
                 div()
+                    .relative()
                     .size(px(30.))
                     .flex_none()
                     .rounded(px(6.))
                     .bg(theme::fill2())
-                    .children(art.map(|art| {
-                        img(art)
-                            .size(px(30.))
-                            .rounded(px(6.))
-                            .object_fit(ObjectFit::Cover)
-                    })),
+                    .children(art.map(|art| crate::theme::art_image(art, 30., 6., 1.))),
             )
             .child(
                 div()

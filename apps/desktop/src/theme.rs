@@ -1,9 +1,12 @@
 //! Desktop artwork, its cache and the native-style Settings accent.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use gpui::{Rgba, rgba};
+use gpui::{
+    AnyElement, Bounds, Corners, IntoElement, ObjectFit, ParentElement, Rgba, Styled, StyledImage,
+    canvas, div, img, point, px, rgba, size,
+};
 pub(crate) use ritornel_ui::theme::*;
 
 use crate::accent;
@@ -45,29 +48,29 @@ pub(crate) fn follow_accent(system: Option<Rgba>) -> bool {
     set_accent(system) || changed
 }
 
+/// Interior pixels of a cached soft-colour tile; a 1-texel repeated border
+/// surrounds it (`SOFT_SIDE`) so GPU linear filtering never samples outside
+/// the tile in GPUI's unpadded sprite atlas.
+const SOFT_INNER: u32 = 32;
+const SOFT_SIDE: u32 = SOFT_INNER + 2;
 /// Most soft-colour pictures kept while scrolling (never evicting entries
-/// drawn in the current or previous frame).
+/// drawn in the current or previous frame). At `SOFT_SIDE`² RGBA (~4.5 KiB),
+/// 64 entries occupy under 300 KiB.
 const SOFT_CAPACITY: usize = 64;
-/// Byte budget for soft-colour pictures kept while scrolling.
-const SOFT_BUDGET: usize = 16 * 1024 * 1024;
 /// Soft-colour pictures kept at rest beyond what is still on screen.
 const SOFT_REST_KEEP: usize = 16;
-/// Byte budget for soft-colour pictures kept at rest.
-const SOFT_REST_BUDGET: usize = 4 * 1024 * 1024;
 /// Number of frame ticks an entry is protected after its last use, so calling
 /// `flush_soft` from both the wall and the player bar in the same frame still
 /// shields every visible tile across repaints.
 const SOFT_FRAME_GUARD: u64 = 3;
 
-/// Painted soft colours, by name and side, least recently used first out, and
-/// evicted pictures waiting to be dropped from the sprite atlas.
+/// Painted soft colours, by name, least recently used first out, and evicted
+/// pictures waiting to be dropped from the sprite atlas.
 #[derive(Default)]
 struct SoftCache {
-    entries:
-        std::collections::HashMap<(String, u32), (std::sync::Arc<gpui::RenderImage>, usize, u64)>,
-    bytes: usize,
+    entries: std::collections::HashMap<String, (Arc<gpui::RenderImage>, u64)>,
     frame: u64,
-    evicted: Vec<std::sync::Arc<gpui::RenderImage>>,
+    evicted: Vec<Arc<gpui::RenderImage>>,
 }
 
 impl SoftCache {
@@ -75,44 +78,38 @@ impl SoftCache {
         self.frame += 1;
     }
 
-    fn get_or_insert(&mut self, name: &str, side: u32) -> std::sync::Arc<gpui::RenderImage> {
-        let key = (name.to_owned(), side);
-        if let Some((image, _, used)) = self.entries.get_mut(&key) {
+    fn get_or_insert(&mut self, name: &str) -> Arc<gpui::RenderImage> {
+        if let Some((image, used)) = self.entries.get_mut(name) {
             *used = self.frame;
-            return std::sync::Arc::clone(image);
+            return Arc::clone(image);
         }
-        let image = std::sync::Arc::new(soft_image(name, side));
-        let bytes = (side as usize)
-            .saturating_mul(side as usize)
-            .saturating_mul(4);
-        self.bytes += bytes;
+        let image = Arc::new(soft_image(name));
         self.entries
-            .insert(key, (std::sync::Arc::clone(&image), bytes, self.frame));
-        self.shrink(SOFT_CAPACITY, SOFT_BUDGET);
+            .insert(name.to_owned(), (Arc::clone(&image), self.frame));
+        self.shrink(SOFT_CAPACITY);
         image
     }
 
     /// Evicts the oldest entries that have not been drawn in recent frames
-    /// until at most `keep` entries and `keep_bytes` remain (or only recently
-    /// drawn entries are left).
-    fn shrink(&mut self, keep: usize, keep_bytes: usize) -> usize {
-        if self.entries.len() <= keep && self.bytes <= keep_bytes {
+    /// until at most `keep` entries remain (or only recently drawn entries
+    /// are left).
+    fn shrink(&mut self, keep: usize) -> usize {
+        if self.entries.len() <= keep {
             return 0;
         }
-        let mut order: Vec<(u64, (String, u32))> = self
+        let mut order: Vec<(u64, String)> = self
             .entries
             .iter()
-            .filter(|(_, (_, _, used))| used.saturating_add(SOFT_FRAME_GUARD) < self.frame)
-            .map(|(key, (_, _, used))| (*used, key.clone()))
+            .filter(|(_, (_, used))| used.saturating_add(SOFT_FRAME_GUARD) < self.frame)
+            .map(|(key, (_, used))| (*used, key.clone()))
             .collect();
         order.sort_unstable_by_key(|(used, _)| *used);
         let mut removed = 0;
         for (_, key) in order {
-            if self.entries.len() <= keep && self.bytes <= keep_bytes {
+            if self.entries.len() <= keep {
                 break;
             }
-            if let Some((image, bytes, _)) = self.entries.remove(&key) {
-                self.bytes = self.bytes.saturating_sub(bytes);
+            if let Some((image, _)) = self.entries.remove(&key) {
                 self.evicted.push(image);
                 removed += 1;
             }
@@ -122,7 +119,7 @@ impl SoftCache {
 
     /// Takes evicted pictures that nothing else still holds, so they can be
     /// removed from the sprite atlas without disturbing a copy still in flight.
-    fn take_unshared_evicted(&mut self) -> Vec<std::sync::Arc<gpui::RenderImage>> {
+    fn take_unshared_evicted(&mut self) -> Vec<Arc<gpui::RenderImage>> {
         crate::covers::take_unshared(&mut self.evicted)
     }
 }
@@ -133,24 +130,77 @@ thread_local! {
 
 /// `soft_image`, kept for the most recently used tiles and dropped from the
 /// sprite atlas when evicted (`flush_soft`).
-pub(crate) fn soft_cached(name: &str, side: u32) -> std::sync::Arc<gpui::RenderImage> {
-    SOFT.with(|soft| soft.borrow_mut().get_or_insert(name, side))
+pub(crate) fn soft_cached(name: &str) -> Arc<gpui::RenderImage> {
+    SOFT.with(|soft| soft.borrow_mut().get_or_insert(name))
 }
 
 /// Whether `image` is one of the soft-colour cache's, kept or evicted: the
 /// cache drops it from the sprite atlas itself.
-pub(crate) fn soft_holds(image: &std::sync::Arc<gpui::RenderImage>) -> bool {
+pub(crate) fn soft_holds(image: &Arc<gpui::RenderImage>) -> bool {
     SOFT.with(|soft| {
         let cache = soft.borrow();
         cache
             .entries
             .values()
-            .any(|(held, _, _)| std::sync::Arc::ptr_eq(held, image))
-            || cache
-                .evicted
-                .iter()
-                .any(|held| std::sync::Arc::ptr_eq(held, image))
+            .any(|(held, _)| Arc::ptr_eq(held, image))
+            || cache.evicted.iter().any(|held| Arc::ptr_eq(held, image))
     })
+}
+
+/// Paints a square cover or soft placeholder at `side` with `radius` corners
+/// and `opacity`. Cached soft placeholders carry a 1-texel repeated border
+/// painted via `window.paint_image` so linear filtering samples only the
+/// `SOFT_INNER` interior and never bleeds neighbouring atlas tiles.
+pub(crate) fn art_image(
+    image: Arc<gpui::RenderImage>,
+    side: f32,
+    radius: f32,
+    opacity: f32,
+) -> AnyElement {
+    if !soft_holds(&image) {
+        return img(image)
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(side))
+            .rounded(px(radius))
+            .object_fit(ObjectFit::Cover)
+            .opacity(opacity)
+            .into_any_element();
+    }
+    let layer = canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let pad_x = bounds.size.width / SOFT_INNER as f32;
+            let pad_y = bounds.size.height / SOFT_INNER as f32;
+            let outer = Bounds::new(
+                point(bounds.origin.x - pad_x, bounds.origin.y - pad_y),
+                size(
+                    bounds.size.width + pad_x * 2.,
+                    bounds.size.height + pad_y * 2.,
+                ),
+            );
+            let _ = window.paint_image(bounds, outer, Corners::all(px(radius)), image, 0, false);
+        },
+    )
+    .size_full();
+    if opacity < 1. {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(side))
+            .opacity(opacity)
+            .child(layer)
+            .into_any_element()
+    } else {
+        layer
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(side))
+            .into_any_element()
+    }
 }
 
 /// Advances the soft-cache frame clock and drops any evicted soft-colour
@@ -174,7 +224,7 @@ pub(crate) fn flush_soft(window: &mut gpui::Window, cx: &mut gpui::App) {
 pub(crate) fn trim_soft(window: &mut gpui::Window, cx: &mut gpui::App) {
     let (removed, gone) = SOFT.with(|soft| {
         let mut cache = soft.borrow_mut();
-        let removed = cache.shrink(SOFT_REST_KEEP, SOFT_REST_BUDGET);
+        let removed = cache.shrink(SOFT_REST_KEEP);
         let gone = cache.take_unshared_evicted();
         (removed, gone)
     });
@@ -187,18 +237,21 @@ pub(crate) fn trim_soft(window: &mut gpui::Window, cx: &mut gpui::App) {
     }
 }
 
-/// Soft placeholder artwork for a record with no cover: two glows of
-/// related hues over a dark ground, approximating two radial gradient
-/// layers. GPUI has only linear gradients, so it is painted here, `side`
-/// pixels square—the exact pixels it is drawn at, since GPUI's atlas has no
-/// padding and an image drawn larger than its pixels bleeds its neighbours.
-pub(crate) fn soft_image(name: &str, side: u32) -> gpui::RenderImage {
-    let mut pixels = soft_pixels(name, side);
-    // BGRA for GPUI.
-    for pixel in pixels.pixels_mut() {
-        pixel.0.swap(0, 2);
+/// Soft placeholder artwork for a record with no cover: two glows of related
+/// hues over a dark ground, approximating two radial gradient layers. Rendered
+/// at `SOFT_INNER`² surrounded by a 1-texel repeated edge (`SOFT_SIDE`²) so
+/// [`art_image`] can stretch it to any cover size without atlas bleed.
+fn soft_image(name: &str) -> gpui::RenderImage {
+    let inner = soft_pixels(name, SOFT_INNER);
+    let mut padded = image::RgbaImage::new(SOFT_SIDE, SOFT_SIDE);
+    for (x, y, out) in padded.enumerate_pixels_mut() {
+        let sx = x.saturating_sub(1).min(SOFT_INNER - 1);
+        let sy = y.saturating_sub(1).min(SOFT_INNER - 1);
+        let [r, g, b, a] = inner.get_pixel(sx, sy).0;
+        // BGRA for GPUI.
+        *out = image::Rgba([b, g, r, a]);
     }
-    gpui::RenderImage::new(vec![image::Frame::new(pixels)])
+    gpui::RenderImage::new(vec![image::Frame::new(padded)])
 }
 
 /// The same soft colour, as RGBA pixels, for blurring as a picture is.
@@ -281,15 +334,50 @@ mod tests {
     }
 
     #[test]
+    fn soft_image_repeats_its_outer_edges_for_atlas_clamping() {
+        let image = soft_image("BrushesBram Kowal Trio");
+        let sz = image.size(0);
+        assert_eq!(
+            (sz.width.0 as u32, sz.height.0 as u32),
+            (SOFT_SIDE, SOFT_SIDE)
+        );
+        let bytes = image.as_bytes(0);
+        assert!(bytes.is_some(), "soft image missing frame 0");
+        let Some(bytes) = bytes else {
+            return;
+        };
+        let pixel = |x: u32, y: u32| -> Option<&[u8]> {
+            let at = ((y * SOFT_SIDE + x) * 4) as usize;
+            bytes.get(at..at + 4)
+        };
+        for x in 0..SOFT_SIDE {
+            assert_eq!(pixel(x, 0), pixel(x, 1), "top border at x={x}");
+            assert_eq!(
+                pixel(x, SOFT_SIDE - 1),
+                pixel(x, SOFT_SIDE - 2),
+                "bottom border at x={x}"
+            );
+        }
+        for y in 0..SOFT_SIDE {
+            assert_eq!(pixel(0, y), pixel(1, y), "left border at y={y}");
+            assert_eq!(
+                pixel(SOFT_SIDE - 1, y),
+                pixel(SOFT_SIDE - 2, y),
+                "right border at y={y}"
+            );
+        }
+    }
+
+    #[test]
     fn soft_cache_queues_evicted_images_until_unshared() {
         let mut cache = SoftCache::default();
-        let held = cache.get_or_insert("held", 8);
+        let held = cache.get_or_insert("held");
         // Move past the frame guard so `held` becomes eligible for eviction.
         for _ in 0..=SOFT_FRAME_GUARD {
             cache.advance_frame();
         }
         for i in 0..SOFT_CAPACITY {
-            let _ = cache.get_or_insert(&format!("item-{i}"), 8);
+            let _ = cache.get_or_insert(&format!("item-{i}"));
         }
         assert_eq!(cache.entries.len(), SOFT_CAPACITY);
         assert_eq!(cache.evicted.len(), 1);
@@ -302,36 +390,18 @@ mod tests {
 
     #[test]
     fn a_soft_picture_is_known_as_the_caches_kept_or_evicted() {
-        let kept = soft_cached("known-kept", 8);
+        let kept = soft_cached("known-kept");
         assert!(soft_holds(&kept));
-        let own = std::sync::Arc::new(soft_image("known-kept", 8));
+        let own = Arc::new(soft_image("known-kept"));
         assert!(!soft_holds(&own));
         // Evicted, it is still the cache's to let go.
         SOFT.with(|soft| {
             let mut cache = soft.borrow_mut();
-            let key = ("known-kept".to_owned(), 8);
-            if let Some((image, bytes, _)) = cache.entries.remove(&key) {
-                cache.bytes = cache.bytes.saturating_sub(bytes);
+            if let Some((image, _)) = cache.entries.remove("known-kept") {
                 cache.evicted.push(image);
             }
         });
         assert!(soft_holds(&kept));
-    }
-
-    #[test]
-    fn soft_cache_evicts_by_byte_budget() {
-        let mut cache = SoftCache::default();
-        // 512x512 RGBA = 1 MiB each; inserting 20 across aged frames must trim
-        // down to SOFT_BUDGET (16 MiB) even though count < SOFT_CAPACITY (64).
-        for i in 0..20 {
-            let _ = cache.get_or_insert(&format!("big-{i}"), 512);
-            for _ in 0..=SOFT_FRAME_GUARD {
-                cache.advance_frame();
-            }
-        }
-        assert!(cache.bytes <= SOFT_BUDGET);
-        assert!(cache.entries.len() <= 16);
-        assert!(!cache.evicted.is_empty());
     }
 
     #[test]
@@ -341,7 +411,7 @@ mod tests {
         // without thrashing within the frame.
         let wide_count = SOFT_CAPACITY + 10;
         let ids: Vec<_> = (0..wide_count)
-            .map(|i| cache.get_or_insert(&format!("visible-{i}"), 8).id)
+            .map(|i| cache.get_or_insert(&format!("visible-{i}")).id)
             .collect();
         assert_eq!(cache.entries.len(), wide_count);
         assert!(cache.evicted.is_empty());
@@ -351,9 +421,9 @@ mod tests {
         // wall looks up its tiles must not evict or regenerate any of them.
         for _ in 0..3 {
             cache.advance_frame(); // wall flush
-            let _ = cache.shrink(SOFT_REST_KEEP, SOFT_REST_BUDGET);
+            let _ = cache.shrink(SOFT_REST_KEEP);
             for (i, expected_id) in ids.iter().enumerate().take(30) {
-                let got = cache.get_or_insert(&format!("visible-{i}"), 8);
+                let got = cache.get_or_insert(&format!("visible-{i}"));
                 assert_eq!(got.id, *expected_id);
             }
             cache.advance_frame(); // player bar flush
@@ -366,11 +436,11 @@ mod tests {
         }
         // Touch the 30 visible tiles on the current frame, then trim.
         for (i, expected_id) in ids.iter().enumerate().take(30) {
-            let got = cache.get_or_insert(&format!("visible-{i}"), 8);
+            let got = cache.get_or_insert(&format!("visible-{i}"));
             assert_eq!(got.id, *expected_id);
         }
         cache.advance_frame();
-        let _ = cache.shrink(SOFT_REST_KEEP, SOFT_REST_BUDGET);
+        let _ = cache.shrink(SOFT_REST_KEEP);
         assert_eq!(cache.entries.len(), 30);
         assert_eq!(cache.take_unshared_evicted().len(), wide_count - 30);
     }
@@ -379,18 +449,18 @@ mod tests {
     fn soft_cache_keeps_recently_used_entries_when_trimmed() {
         let mut cache = SoftCache::default();
         for i in 0..32 {
-            let _ = cache.get_or_insert(&format!("item-{i}"), 8);
+            let _ = cache.get_or_insert(&format!("item-{i}"));
         }
         cache.advance_frame();
         // Touch item-0 on a later frame so it is newer than item-1..31.
-        let kept = cache.get_or_insert("item-0", 8);
+        let kept = cache.get_or_insert("item-0");
         for _ in 0..=SOFT_FRAME_GUARD {
             cache.advance_frame();
         }
-        let removed = cache.shrink(SOFT_REST_KEEP, SOFT_REST_BUDGET);
+        let removed = cache.shrink(SOFT_REST_KEEP);
         assert_eq!(removed, 32 - SOFT_REST_KEEP);
         assert_eq!(cache.entries.len(), SOFT_REST_KEEP);
-        assert!(cache.entries.contains_key(&("item-0".to_owned(), 8)));
+        assert!(cache.entries.contains_key("item-0"));
         drop(kept);
         assert_eq!(cache.take_unshared_evicted().len(), removed);
     }

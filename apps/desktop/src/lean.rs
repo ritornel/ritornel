@@ -906,7 +906,7 @@ impl LeanBack {
                 since: None,
             });
         }
-        let large = self.read_large(track.image_id.map(Into::into), &name, window);
+        let large = self.read_large(track.image_id.map(Into::into), window);
         let ground = self.read_ground(
             track.image_id.map(Into::into),
             &name,
@@ -916,7 +916,8 @@ impl LeanBack {
         );
         let read_key = key.clone();
         let read = cx.spawn(async move |this, cx| {
-            let ((large, fill), ground) = (large.await, ground.await);
+            let (large, ground) = (large.await, ground.await);
+            let fill = large.is_none().then(|| theme::soft_cached(&name));
             this.update(cx, |lean, cx| {
                 lean.took_picture(&read_key, soft, fill, large, ground, dark, cx);
                 cx.notify();
@@ -943,7 +944,7 @@ impl LeanBack {
         &mut self,
         key: &str,
         soft: (Hsla, Hsla),
-        fill: Option<RenderImage>,
+        fill: Option<Arc<RenderImage>>,
         large: Option<RenderImage>,
         ground: Option<RenderImage>,
         dark: bool,
@@ -951,7 +952,7 @@ impl LeanBack {
     ) {
         if let Some(shown) = self.pictures.iter_mut().find(|each| each.key == key) {
             if let Some(fill) = fill
-                && let Some(old) = shown.fill.replace(Arc::new(fill))
+                && let Some(old) = shown.fill.replace(fill)
             {
                 crate::covers::drop_unshared(old, None, cx);
             }
@@ -970,7 +971,7 @@ impl LeanBack {
         self.pictures.push(Picture {
             key: key.to_owned(),
             soft,
-            fill: fill.map(Arc::new),
+            fill,
             large: large.map(Arc::new),
             ground: ground.map(|ground| (Arc::new(ground), dark)),
             since: Some(Instant::now()),
@@ -980,30 +981,23 @@ impl LeanBack {
     fn read_large(
         &self,
         art: Option<Id>,
-        name: &str,
         window: &Window,
-    ) -> impl std::future::Future<Output = (Option<RenderImage>, Option<RenderImage>)> + 'static
-    {
+    ) -> impl std::future::Future<Output = Option<RenderImage>> + 'static {
         let px = (COVER * window.scale_factor()).ceil() as u32;
-        let name = name.to_owned();
-        let read = self.net.clone().map(|net| {
+        let read = art.zip(self.net.clone()).map(|(art, net)| {
             let sizes = net.image_sizes.clone();
             let http = Arc::clone(&net.art);
             crate::covers::AbortOnDrop::new(net.rt().spawn(async move {
-                if let Some(art) = art
-                    && let Ok((image, _, _)) =
-                        crate::covers::fetch_square(&http, &sizes, art, px).await
-                {
-                    return (Some(image), None);
-                }
-                let fill = crate::covers::decode(move || Some(theme::soft_image(&name, px))).await;
-                (None, fill)
+                crate::covers::fetch_square(&http, &sizes, art, px)
+                    .await
+                    .ok()
+                    .map(|(image, _, _)| image)
             }))
         });
         async move {
             match read {
-                Some(read) => read.await.unwrap_or((None, None)),
-                None => (None, None),
+                Some(read) => read.await.ok().flatten(),
+                None => None,
             }
         }
     }
@@ -1239,15 +1233,7 @@ fn face(
         ))
         .opacity(opacity)
         .when_some(fill, |face, fill| {
-            face.child(
-                img(Arc::clone(fill))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size(px(side))
-                    .rounded(px(radius))
-                    .object_fit(ObjectFit::Cover),
-            )
+            face.child(theme::art_image(Arc::clone(fill), side, radius, 1.))
         })
         .when_some(large, |face, large| {
             face.child(

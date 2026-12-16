@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext, Bounds, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Pixels, Render, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div, img,
-    linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, size,
+    ParentElement, Pixels, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder, px, size,
 };
 use ritornel_contract::methods::{AlbumsGet, AlbumsList, HistoryAlbum};
 use ritornel_contract::{
@@ -708,11 +708,11 @@ impl Album {
     }
 
     /// The cover's images as drawn, the large coming up over the small.
-    fn cover_images(&self, side: f32, scale: f32) -> (Vec<(Arc<RenderImage>, f32)>, bool) {
+    fn cover_images(&self) -> (Vec<(Arc<RenderImage>, f32)>, bool) {
         let mut images = Vec::new();
         let mut animating = false;
         if let Some(name) = &self.row.no_cover {
-            images.push((theme::soft_cached(name, (side * scale).ceil() as u32), 1.));
+            images.push((theme::soft_cached(name), 1.));
             return (images, false);
         }
         if let Some(small) = &self.small {
@@ -819,7 +819,6 @@ impl Album {
         } else {
             MORE_GAP
         };
-        let scale = window.scale_factor();
         let mut row = div().flex().gap(px(gap));
         for (at, tile) in self.more.iter().take(columns).enumerate() {
             let title = tile.title.clone().unwrap_or_else(|| "Untitled".to_owned());
@@ -832,7 +831,7 @@ impl Album {
             let opened = Arc::new(TileRow::of_album(tile.clone()));
             let picture = match tile.image_id {
                 Some(art) => self.more_covers.get_any(art.into()),
-                None => Some(theme::soft_cached(&name, (MORE_CARD * scale).ceil() as u32)),
+                None => Some(theme::soft_cached(&name)),
             };
             let landings = Rc::clone(&self.landings);
             let lifted = picture.clone();
@@ -1054,10 +1053,9 @@ impl Render for Album {
         });
         let mut animating = frame.animating;
         let top = frame.shown;
-        let scale = window.scale_factor();
 
         // The cover is a single menu target, including the part beside the header.
-        let (images, coming) = self.cover_images(side, scale);
+        let (images, coming) = self.cover_images();
         animating |= coming;
         let mut cover_box = div()
             .relative()
@@ -1106,16 +1104,7 @@ impl Render for Album {
             ));
         }
         for (image, opacity) in &images {
-            cover_box = cover_box.child(
-                img(Arc::clone(image))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size(px(side))
-                    .rounded(px(12.))
-                    .object_fit(ObjectFit::Cover)
-                    .opacity(*opacity),
-            );
+            cover_box = cover_box.child(theme::art_image(Arc::clone(image), side, 12., *opacity));
         }
         if ringed > 0. {
             cover_box = cover_box.child(crate::menu::ring(side, 12., ringed));

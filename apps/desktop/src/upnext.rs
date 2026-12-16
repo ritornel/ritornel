@@ -20,9 +20,9 @@ use std::time::Instant;
 
 use gpui::{
     Bounds, BoxShadow, Context, DragMoveEvent, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    Window, canvas, div, img, prelude::FluentBuilder, px,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, canvas, div,
+    prelude::FluentBuilder, px,
 };
 use ritornel_contract::{Id, QueueEntry, QueuePlace, Repeat, TrackSummary};
 use ritornel_ui::InteractiveExt as _;
@@ -404,7 +404,7 @@ impl UpNextCard {
     }
 
     /// A cover, or its soft colours for a song with none, `side` points square.
-    fn art(&self, track: &TrackSummary, side: f32, radius: f32, window: &Window) -> gpui::Div {
+    fn art(&self, track: &TrackSummary, side: f32, radius: f32) -> gpui::Div {
         let picture = match track.image_id {
             Some(art) => self.covers.peek(art.into(), 88),
             None => Some(theme::soft_cached(
@@ -413,21 +413,16 @@ impl UpNextCard {
                     .as_deref()
                     .or(track.title.as_deref())
                     .unwrap_or(""),
-                (side * window.scale_factor()).ceil() as u32,
             )),
         };
         div()
+            .relative()
             .size(px(side))
             .flex_none()
             .rounded(px(radius))
             .overflow_hidden()
             .bg(theme::fill())
-            .children(picture.map(|picture| {
-                img(picture)
-                    .size(px(side))
-                    .rounded(px(radius))
-                    .object_fit(ObjectFit::Cover)
-            }))
+            .children(picture.map(|picture| theme::art_image(picture, side, radius, 1.)))
     }
 
     /// The song on, at the card's head: its menu is the player bar's.
@@ -471,7 +466,7 @@ impl UpNextCard {
                 .absolute()
                 .size_full(),
             )
-            .child(self.art(track, 44., 7., window))
+            .child(self.art(track, 44., 7.))
             .child(words(track, FontWeight(650.)))
             .child(
                 div()
@@ -636,7 +631,7 @@ impl UpNextCard {
                     ..theme::acc()
                 }))
             })
-            .child(self.art(&track, 36., 6., window))
+            .child(self.art(&track, 36., 6.))
             .child(
                 words(&track, FontWeight(500.))
                     .when(entry.failed_reason.is_some(), |words| words.opacity(0.5)),
