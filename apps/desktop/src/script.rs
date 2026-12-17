@@ -11,6 +11,7 @@
 //! - `type <text>`: each character a key; `key <name>`: one key, as `down` or `cmd-down`
 //! - `wall artists`, `wall albums <artist|title|year|added>` or
 //!   `wall songs <title|album|plays>`: as the controls choose
+//! - `display <grid|compact grid|list|compact list>`: choose the collection layout
 //! - `tab <name>`: go to a tab, as clicking it does
 //! - `back`; `up`: the banner's way back, on an album's page or an artist's;
 //!   `record <n>`: a click on the nth record of the page open
@@ -222,6 +223,22 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                         let _ = window
                             .update(cx, |_, window, cx| window.dispatch_keystroke(keystroke, cx));
                     }
+                }
+                "display" => {
+                    let _ = window.update(cx, |root, _, cx| {
+                        if let Some(shell) = shell_of(root, cx) {
+                            let wall = shell.read(cx).wall.clone();
+                            wall.update(cx, |wall, cx| {
+                                let styles = wall.kind.styles();
+                                let label = rest.trim();
+                                if let Some(style) = styles.iter().find(|s| {
+                                    s.label().eq_ignore_ascii_case(label)
+                                }) {
+                                    cx.emit(crate::wall::Choice::Display(*style));
+                                }
+                            });
+                        }
+                    });
                 }
                 "wall" => {
                     // `wall artists` or `wall albums year`: as the controls choose.

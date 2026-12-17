@@ -25,7 +25,10 @@ pub(crate) struct Remembered {
     pub wall: String,
     /// The Albums wall's order: "artist", "title", "year" or "added".
     pub albums_sort: String,
+    /// Songs keep a separate order by title, album or play count.
     pub songs_sort: String,
+    /// Layout IDs keyed by collection, independent of menu labels.
+    pub layouts: std::collections::BTreeMap<String, String>,
     /// Whether the large letters stand in their lane beside the walls.
     pub letters: bool,
     /// The section Settings was last left on: "library", "appearance",
@@ -46,6 +49,7 @@ impl Default for Remembered {
             wall: "artists".to_owned(),
             albums_sort: "artist".to_owned(),
             songs_sort: "title".to_owned(),
+            layouts: Default::default(),
             letters: true,
             settings_section: "library".to_owned(),
             play_on: None,
@@ -93,6 +97,13 @@ fn read_from(read: &Value) -> Remembered {
     {
         remembered.songs_sort = sort.to_owned();
     }
+    if let Some(layouts) = read.get("layouts").and_then(Value::as_object) {
+        for (kind, style) in layouts {
+            if let Some(label) = style.as_str() {
+                remembered.layouts.insert(kind.clone(), label.into());
+            }
+        }
+    }
     if let Some(letters) = read.get("letters").and_then(Value::as_bool) {
         remembered.letters = letters;
     }
@@ -139,6 +150,7 @@ fn written(remembered: &Remembered) -> Value {
         "wall": remembered.wall,
         "albumsSort": remembered.albums_sort,
         "songsSort": remembered.songs_sort,
+        "layouts": remembered.layouts,
         "letters": remembered.letters,
         "settingsSection": remembered.settings_section,
         "playOn": remembered.play_on,
@@ -273,6 +285,16 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, old);
         assert_eq!(std::fs::read_dir(scratch.path())?.count(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn collection_layouts_survive_restart() {
+        let mut remembered = Remembered::default();
+        remembered
+            .layouts
+            .insert("artists".into(), "compactGrid".into());
+        remembered.layouts.insert("albums".into(), "list".into());
+        assert_eq!(read_from(&written(&remembered)), remembered);
     }
 
     #[test]

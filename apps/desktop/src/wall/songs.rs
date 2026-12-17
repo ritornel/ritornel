@@ -126,9 +126,11 @@ impl Wall {
         index: usize,
         width: f32,
         y: f32,
+        marked: Option<&(String, f32)>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let track = song.track_id;
+        let strength = menu::strength(marked, &format!("song:{track}"));
         let current = self.player.read(cx).appearance() == Some(track.into());
         let selected = self
             .selected
@@ -139,7 +141,7 @@ impl Wall {
             .artist_credit
             .as_ref()
             .map(|c| c.text.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| "Unknown artist".into());
         let album = song.album_title.clone().unwrap_or_else(|| "—".into());
         let time = song
             .duration_ms
@@ -161,7 +163,7 @@ impl Wall {
             .left(px(self.gutter))
             .top(px(y))
             .w(px(width))
-            .h(px(layout::SONG_HEIGHT))
+            .h(px(self.style.row_height()))
             .flex()
             .gap(px(GAP))
             .items_center()
@@ -171,10 +173,16 @@ impl Wall {
             .hover(theme::hovered)
             .when(current, |r| r.bg(theme::fill()))
             .when(selected, |r| {
-                r.bg(theme::fill2())
-                    .border_2()
-                    .border_color(theme::focus_ring())
+                r.bg(theme::fill2()).child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_2()
+                        .rounded(px(7.))
+                        .border_color(theme::focus_ring()),
+                )
             })
+            .when(strength > 0., |row| row.bg(menu::fill(strength)))
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 actions(&context, event.position, window, cx)
             })
@@ -254,4 +262,22 @@ impl Wall {
             );
         row.into_any_element()
     }
+}
+
+pub(super) fn unread(index: usize, width: f32, style: Style) -> AnyElement {
+    div()
+        .w(px(width))
+        .h(px(style.row_height()))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(div().size(px(28.)).rounded(px(6.)).bg(theme::fill()))
+        .child(
+            div()
+                .w(px(110. + (index % 5) as f32 * 22.))
+                .h(px(10.))
+                .rounded(px(5.))
+                .bg(theme::fill()),
+        )
+        .into_any_element()
 }

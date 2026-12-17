@@ -5,6 +5,54 @@
 //! heading of 52 points over each stretch's tiles. The room left over goes
 //! between the columns.
 
+/// A display choice belongs to a collection and is restored with each visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Style {
+    #[default]
+    Grid,
+    CompactGrid,
+    List,
+    CompactList,
+}
+
+impl Style {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Grid => "grid",
+            Self::CompactGrid => "compactGrid",
+            Self::List => "list",
+            Self::CompactList => "compactList",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Grid => "Grid",
+            Self::CompactGrid => "Compact grid",
+            Self::List => "List",
+            Self::CompactList => "Compact list",
+        }
+    }
+    pub(crate) fn list(self) -> bool {
+        matches!(self, Self::List | Self::CompactList)
+    }
+    pub(crate) fn side(self) -> f32 {
+        match self {
+            Self::Grid => TILE,
+            Self::CompactGrid => 108.,
+            Self::List => 44.,
+            Self::CompactList => 32.,
+        }
+    }
+    pub(crate) fn row_height(self) -> f32 {
+        if self.list() {
+            self.side() + 12.
+        } else {
+            self.side() + TEXT_HEIGHT
+        }
+    }
+}
+
 /// How a wall is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shape {
@@ -17,7 +65,6 @@ pub(crate) enum Shape {
     List,
 }
 
-pub(crate) const SONG_HEIGHT: f32 = 56.;
 pub(crate) const LANE: f32 = 96.;
 pub(crate) const GAP_X: f32 = 18.;
 pub(crate) const GAP_Y: f32 = 22.;
@@ -72,6 +119,7 @@ pub(crate) struct Group {
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
     pub shape: Shape,
+    pub style: Style,
     pub width: f32,
     pub columns: usize,
     pub row_height: f32,
@@ -86,9 +134,9 @@ pub(crate) struct Layout {
 }
 
 /// How many tiles fit across `width`.
-pub(crate) fn columns_for(width: f32, shape: Shape) -> usize {
+fn columns_for(width: f32, shape: Shape, side: f32) -> usize {
     let room = width - if shape == Shape::Lettered { LANE } else { 0. };
-    let fit = ((room + GAP_X) / (TILE + GAP_X)).floor().max(0.) as usize;
+    let fit = ((room + GAP_X) / (side + GAP_X)).floor().max(0.) as usize;
     fit.clamp(MIN_COLUMNS, MAX_COLUMNS)
 }
 
@@ -99,19 +147,22 @@ pub(crate) fn layout(
     total: usize,
     sections: &[(String, usize)],
     shape: Shape,
+    style: Style,
 ) -> Layout {
+    let side = style.side();
     let list = shape == Shape::List;
-    let columns = if list { 1 } else { columns_for(width, shape) };
-    let left = if shape == Shape::Lettered { LANE } else { 0. };
-    let row_height = if list {
-        SONG_HEIGHT
+    let columns = if list {
+        1
     } else {
-        TILE + TEXT_HEIGHT
+        columns_for(width, shape, side)
     };
+    let left = if shape == Shape::Lettered { LANE } else { 0. };
+    let row_height = style.row_height();
+    let sections = if list { &[][..] } else { sections };
     let pitch = if list { row_height } else { row_height + GAP_Y };
     let room = width - left;
     let gap = if columns > 1 {
-        ((room - columns as f32 * TILE) / (columns - 1) as f32).max(GAP_X)
+        ((room - columns as f32 * side) / (columns - 1) as f32).max(GAP_X)
     } else {
         GAP_X
     };
@@ -150,6 +201,7 @@ pub(crate) fn layout(
     }
     Layout {
         shape,
+        style,
         width,
         columns,
         row_height,
@@ -210,7 +262,10 @@ impl Layout {
     /// Where a tile is on the wall: its left, from the wall's left edge, and its top.
     pub(crate) fn tile_origin(&self, line: &Line, index: usize) -> (f32, f32) {
         let column = index - line.first;
-        (self.left + column as f32 * (TILE + self.gap), line.y)
+        (
+            self.left + column as f32 * (self.style.side() + self.gap),
+            line.y,
+        )
     }
 
     pub(crate) fn group_of(&self, index: usize) -> Option<&Group> {
@@ -234,7 +289,7 @@ impl Layout {
         let group = self.group_of(index)?;
         let column = (index - group.start) % self.columns;
         Some((
-            self.left + column as f32 * (TILE + self.gap),
+            self.left + column as f32 * (self.style.side() + self.gap),
             self.y_of(index),
         ))
     }
@@ -354,17 +409,17 @@ mod tests {
 
     #[test]
     fn as_many_tiles_as_fit_and_the_lane_is_left_for_the_letter() {
-        assert_eq!(columns_for(1100. - 80., Shape::Lettered), 5);
-        assert_eq!(columns_for(1100. - 80., Shape::Dated), 6);
-        assert_eq!(columns_for(2000., Shape::Lettered), 11);
-        assert_eq!(columns_for(2000., Shape::Dated), 12);
-        assert_eq!(columns_for(300., Shape::Lettered), 3);
-        assert_eq!(columns_for(9000., Shape::Dated), 16);
+        assert_eq!(columns_for(1100. - 80., Shape::Lettered, TILE), 5);
+        assert_eq!(columns_for(1100. - 80., Shape::Dated, TILE), 6);
+        assert_eq!(columns_for(2000., Shape::Lettered, TILE), 11);
+        assert_eq!(columns_for(2000., Shape::Dated, TILE), 12);
+        assert_eq!(columns_for(300., Shape::Lettered, TILE), 3);
+        assert_eq!(columns_for(9000., Shape::Dated, TILE), 16);
     }
 
     #[test]
     fn groups_stack_with_their_gaps_and_rows_are_found_by_place() {
-        let wall = layout(1020., 25, &letters(), Shape::Lettered);
+        let wall = layout(1020., 25, &letters(), Shape::Lettered, Style::Grid);
         assert_eq!(wall.columns, 5);
         let (a, b, c) = (&wall.groups[0], &wall.groups[1], &wall.groups[2]);
         assert_eq!((a.start, a.count, a.lines), (0, 7, 2));
@@ -387,22 +442,26 @@ mod tests {
 
     #[test]
     fn headed_and_dated_walls_put_a_heading_over_each_group() {
-        let headed = layout(1020., 25, &letters(), Shape::Headed);
+        let headed = layout(1020., 25, &letters(), Shape::Headed, Style::Grid);
         assert_eq!(headed.left, 0.);
         assert_eq!(headed.columns, 6);
         assert_eq!(headed.groups[0].body_top, LETTER_HEADING);
         assert_eq!(headed.groups[1].top, headed.groups[0].height + LETTER_GAP);
         assert_eq!(headed.y_of(7), headed.groups[1].top + LETTER_HEADING);
-        let dated = layout(1020., 25, &letters(), Shape::Dated);
+        let dated = layout(1020., 25, &letters(), Shape::Dated, Style::Grid);
         assert_eq!(dated.groups[0].body_top, HEADING + HEADING_GAP);
         assert_eq!(dated.groups[1].top, dated.groups[0].height + PERIOD_GAP);
-        assert!(layout(1020., 0, &[], Shape::Lettered).groups.is_empty());
+        assert!(
+            layout(1020., 0, &[], Shape::Lettered, Style::Grid)
+                .groups
+                .is_empty()
+        );
     }
 
     #[test]
     fn the_arrow_keys_move_as_the_real_wall_does() {
         // Five to a line: A is 0–4 and 5–6, B is 7–11, 12–16 and 17–19, C is 20–24.
-        let wall = layout(1020., 25, &letters(), Shape::Lettered);
+        let wall = layout(1020., 25, &letters(), Shape::Lettered, Style::Grid);
         let go = |from: usize, steps: &[Step]| {
             steps
                 .iter()
@@ -451,7 +510,7 @@ mod tests {
             ],
             [0, 2, 24, 22, 23]
         );
-        let one = layout(1020., 12, &[], Shape::Lettered);
+        let one = layout(1020., 12, &[], Shape::Lettered, Style::Grid);
         assert_eq!(
             [
                 one.step_from(9, Down),
@@ -465,7 +524,7 @@ mod tests {
 
     #[test]
     fn with_nothing_selected_the_first_tile_wholly_in_view_is() {
-        let wall = layout(1020., 25, &letters(), Shape::Lettered);
+        let wall = layout(1020., 25, &letters(), Shape::Lettered, Style::Grid);
         assert_eq!(wall.first_in_view(-120., 600.), Some(0));
         assert_eq!(wall.first_in_view(1., 600.), Some(5));
         assert_eq!(wall.first_in_view(wall.groups[1].top - 10., 900.), Some(7));
@@ -474,14 +533,14 @@ mod tests {
             Some(20)
         );
         assert_eq!(
-            layout(1020., 0, &[], Shape::Lettered).first_in_view(0., 600.),
+            layout(1020., 0, &[], Shape::Lettered, Style::Grid).first_in_view(0., 600.),
             None
         );
     }
 
     #[test]
     fn scrolls_only_as_far_as_keeps_the_line_in_view() {
-        let wall = layout(1020., 25, &letters(), Shape::Lettered);
+        let wall = layout(1020., 25, &letters(), Shape::Lettered, Style::Grid);
         let margin = GAP_Y;
         assert_eq!(wall.scroll_to_show(8, -100., 900., 0., margin), None);
         let top = wall.y_of(7) + 50.;

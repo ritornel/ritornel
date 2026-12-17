@@ -875,7 +875,7 @@ impl Shell {
             });
             if !*detour {
                 self.library = visit.clone();
-                if matches!(choice, Choice::Order(_)) {
+                if matches!(choice, Choice::Order(_) | Choice::Display(_)) {
                     wall.read(cx).remember();
                 }
             }
