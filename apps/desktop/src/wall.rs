@@ -249,7 +249,6 @@ pub(crate) struct Order {
     pub id: &'static str,
 }
 
-/// Each wall's sort orders, the first being the default it opens in.
 /// Artists opens by name for type-to-find. A visit keeps its chosen order.
 const BY_NAME: Order = Order {
     key: SortKey::Name,
@@ -315,31 +314,20 @@ pub(crate) fn order_named(id: &str) -> Option<Order> {
 }
 
 fn remembered_order(kind: WallKind, remembered: &crate::remember::Remembered) -> Order {
-    saved_order(
-        kind,
-        if kind == WallKind::Songs {
-            &remembered.songs_sort
-        } else {
-            &remembered.albums_sort
-        },
-    )
+    let sort = match kind {
+        WallKind::Artists => return BY_NAME,
+        WallKind::Albums => &remembered.albums_sort,
+        WallKind::Songs => &remembered.songs_sort,
+    };
+    saved_order(kind, sort)
 }
 
-/// Switching collections leaves each last explicit order intact.
 fn saved_order(kind: WallKind, sort: &str) -> Order {
-    match kind {
-        WallKind::Artists => BY_NAME,
-        WallKind::Songs => SONG_ORDERS
-            .iter()
-            .find(|order| order.id == sort)
-            .cloned()
-            .unwrap_or(BY_TITLE),
-        WallKind::Albums => ALBUM_ORDERS
-            .iter()
-            .find(|order| order.id == sort)
-            .cloned()
-            .unwrap_or(BY_ARTIST),
-    }
+    kind.orders()
+        .iter()
+        .find(|order| order.id == sort)
+        .cloned()
+        .unwrap_or_else(|| kind.default_order())
 }
 
 pub(crate) struct TileRow {
@@ -1221,11 +1209,9 @@ impl Wall {
     }
 
     pub(crate) fn by_release(&mut self, release: RecordType, cx: &mut Context<Self>) -> Rc<Visit> {
-        self.reset(
-            WallKind::Albums,
-            saved_order(WallKind::Albums, &crate::remember::load().albums_sort),
-        );
-        self.style = self.kind.saved_style(&crate::remember::load());
+        let prefs = crate::remember::load();
+        self.reset(WallKind::Albums, remembered_order(WallKind::Albums, &prefs));
+        self.style = self.kind.saved_style(&prefs);
         self.panel_time = crate::away::now_ms();
         self.rules = self.rules.toggle(Rule::Type(release), self.panel_time);
         self.filters_open = true;
