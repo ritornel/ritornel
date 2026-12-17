@@ -288,8 +288,8 @@ pub(crate) fn run(script: String, window: AnyWindowHandle, cx: &mut AsyncApp) ->
                                 .unwrap_or(0)
                         };
                         album.update(cx, |album, cx| match words.first().copied() {
-                            Some("play") => album.play_all(false, cx),
-                            Some("shuffle") => album.play_all(true, cx),
+                            Some("play") => album.play_all(crate::player::Doing::Play, cx),
+                            Some("shuffle") => album.play_all(crate::player::Doing::Shuffle, cx),
                             Some("row") => album.play_from(number(1), cx),
                             Some("next") => album.play_next(number(1), cx),
                             Some("rate") => album.rate(number(1), number(2) as u32, cx),

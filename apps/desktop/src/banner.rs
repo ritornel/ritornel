@@ -19,12 +19,13 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::button::{Button, Role};
 use crate::frost;
 use crate::icons::icon;
+use crate::player::Doing;
 use crate::theme;
 use crate::tracked::{Tracked, tracked};
 
 /// The banner's height, and the strip that is left of it.
 pub(crate) const HEIGHT: f32 = 214.;
-pub(crate) const STRIP: f32 = 52.;
+pub(crate) use crate::library_header::STRIP;
 /// How far it slides before only the strip is left.
 pub(crate) const SLIDE: f32 = HEIGHT - STRIP;
 /// Between the banner and what is under it.
@@ -34,6 +35,7 @@ pub(crate) const BELOW: f32 = 36.;
 pub(crate) struct Banner {
     pub title: SharedString,
     pub facts: String,
+    pub year: Option<i64>,
     pub release: Option<AnyElement>,
     /// The way out: to all the artists, or to the record's artist.
     pub up_label: SharedString,
@@ -55,13 +57,13 @@ pub(crate) struct Banner {
 
 /// What the way out does.
 pub(crate) type Up<V> = Rc<dyn Fn(&mut V, &mut Context<V>)>;
-/// What Play does, and Shuffle with `true`.
-pub(crate) type Play<V> = Rc<dyn Fn(&mut V, bool, &mut Context<V>)>;
+/// Play and the adjacent queue and shuffle choices.
+pub(crate) type Play<V> = Rc<dyn Fn(&mut V, Doing, &mut Context<V>)>;
 
 /// What the banner's controls do.
 pub(crate) struct Actions<V> {
     pub up: Up<V>,
-    /// Plays the page's songs, shuffled or not.
+    /// Plays or queues the songs shown by the page.
     pub play: Play<V>,
 }
 
@@ -76,6 +78,7 @@ struct Layout {
     buttons: f32,
     collapse: f32,
     detail: f32,
+    year_space: f32,
     progress: f32,
 }
 
@@ -94,17 +97,18 @@ impl Layout {
         let stage = |from: f32, to: f32| ((p - from) / (to - from)).clamp(0., 1.);
         // The button gives up its label before it reaches the heading.
         // The title shifts once, by the diameter of Play plus a 12 pt gap.
-        let aside = stage(0.10, 0.52);
+        let aside = stage(0.06, 0.39);
         Self {
-            up: offset + between(30., 8.),
-            title: offset + between(58., 25.5),
-            up_height: between(21., 17.),
+            up: offset + between(96., 30.),
+            title: offset + between(28., 8.),
+            up_height: between(24., 17.),
             progress: p,
             line: between(62., 19.),
             indent: 48. * aside * aside * (3. - 2. * aside),
-            buttons: offset + between(155., 8.),
+            buttons: offset + between(148., 10.),
             collapse: stage(0.08, 0.34),
             detail: 1. - stage(0.13, 0.33),
+            year_space: 56. * (1. - stage(0.33, 0.75)),
         }
     }
 
@@ -325,13 +329,25 @@ impl Banner {
         let left = gutter + layout.indent;
         let room = (words_right - left).max(0.);
         let up = Rc::clone(&actions.up);
-        let credit = fit(&self.up_label, room - 28., window, |name| {
-            tracked(name, 16., layout.up_height, FontWeight(600.), ink, 0.).toward(
-                13.,
-                0.,
-                layout.progress,
+        let year = self.year.filter(|_| layout.detail > 0.);
+        let reserve = 28.
+            + if self.year.is_some() {
+                layout.year_space
+            } else {
+                0.
+            };
+        let credit = fit(&self.up_label, room - reserve, window, |name| {
+            tracked(
+                name,
+                if self.artist { 16. } else { 20. },
+                layout.up_height,
+                FontWeight(550.),
+                ink,
+                -0.015,
             )
+            .toward(13., 0., layout.progress)
         });
+        let after_credit = left + credit.width(window) + 14.;
         let up_button = div()
             .id("banner-up")
             .debug_selector(|| "banner-up".into())
@@ -359,13 +375,21 @@ impl Banner {
             .h(px(layout.line))
             .child(layout.heading(self.title, column - gutter, room, ink, window));
 
-        let button = |label: &'static str, name: &'static str, role, shuffle| {
-            let play = Rc::clone(&actions.play);
-            Button::new(format!("banner-{name}"), label, role)
-                .icon(name)
-                .disabled(!self.playable)
-                .on_click(cx.listener(move |view, _, _, cx| play(view, shuffle, cx)))
-        };
+        banner = banner.child(title).child(up_button);
+        if let Some(year) = year {
+            banner = banner.child(
+                div()
+                    .absolute()
+                    .left(px(after_credit))
+                    .top(px(offset + layout.up))
+                    .text_size(px(17.))
+                    .line_height(px(layout.up_height))
+                    .text_color(dim)
+                    .opacity(layout.detail)
+                    .child(format!("·  {year}")),
+            );
+        }
+        let play = Rc::clone(&actions.play);
         let mut controls = div()
             .absolute()
             .left(px(gutter))
@@ -373,22 +397,30 @@ impl Banner {
             .w(px(words_right - gutter))
             .flex()
             .items_center()
-            .gap(px(8.))
-            // Keep the rest of the row in its original position as Play closes.
-            .child(div().flex().flex_none().w(px(94.)).child(
-                button("Play", "play", Role::MediaPrimary, false).collapse(layout.collapse),
-            ));
-        banner = banner.child(up_button).child(title);
-
+            .child(
+                Button::new("banner-play", "Play", Role::MediaPrimary)
+                    .icon("play")
+                    .disabled(!self.playable)
+                    .collapse(layout.collapse)
+                    .joined(layout.detail)
+                    .on_click(cx.listener(move |view, _, _, cx| play(view, Doing::Play, cx))),
+            );
         if layout.detail > 0. {
-            let mut rest = div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(px(24.))
-                .opacity(layout.detail)
-                .child(button("Shuffle", "shuffle", Role::MediaSecondary, true));
+            let run = Rc::clone(&actions.play);
+            let options = Button::new("banner-options", "Playback options", Role::MediaOptions)
+                .icon("chevron")
+                .menu_open(crate::menu::is_open("playback-options", cx))
+                .disabled(!self.playable)
+                .on_click(cx.listener(move |_, event: &gpui::ClickEvent, window, cx| {
+                    let entries = playback_entries(cx.entity().downgrade(), Rc::clone(&run));
+                    crate::menu::popup(
+                        "playback-options".into(),
+                        entries,
+                        event.position(),
+                        window,
+                        cx,
+                    );
+                }));
             let facts = div()
                 .debug_selector(|| "banner-facts".into())
                 .min_w_0()
@@ -401,26 +433,39 @@ impl Banner {
                 .items_center()
                 .children(self.release)
                 .child(div().min_w_0().truncate().child(self.facts));
-            if words_right - gutter < 540. {
-                // In a narrow column, the counts have a line of their own.
-                let shown = (1. - layout.progress / 0.18).max(0.);
-                if shown > 0. {
-                    banner = banner.child(
-                        facts
-                            .absolute()
-                            .left(px(gutter))
-                            .top(px(offset + layout.title + layout.line + 3.))
-                            .w(px(words_right - gutter))
-                            .opacity(shown),
-                    );
-                }
-            } else {
-                rest = rest.child(facts);
-            }
-            controls = controls.child(rest);
+            controls = controls.child(
+                div()
+                    .opacity(layout.detail)
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .child(options)
+                    .child(div().flex_1().min_w(px(16.)))
+                    .child(facts),
+            );
         }
         (banner.child(controls).into_any_element(), animating)
     }
+}
+
+fn playback_entries<V: 'static>(
+    view: gpui::WeakEntity<V>,
+    run: Play<V>,
+) -> Vec<Option<crate::menu::Entry>> {
+    let item = |label, action| {
+        let run = Rc::clone(&run);
+        let view = view.clone();
+        crate::menu::item(label, move |_, cx| {
+            let _ = view.update(cx, |view, cx| run(view, action, cx));
+        })
+    };
+    vec![
+        item("Play Next", Doing::Next),
+        item("Play Last", Doing::Last),
+        crate::menu::SEPARATOR,
+        item("Shuffle", Doing::Shuffle),
+    ]
 }
 
 /// How much of the portrait's width, from its left edge, melts into the
@@ -505,7 +550,7 @@ mod tests {
     #[derive(Default)]
     struct Scrolled {
         top: f32,
-        played: Vec<bool>,
+        played: Vec<Doing>,
         disabled: bool,
     }
 
@@ -514,6 +559,7 @@ mod tests {
             let banner = Banner {
                 title: "Invented Album".into(),
                 release: None,
+                year: None,
                 facts: "31 albums and 9 other records · 413 songs".into(),
                 up_label: "Invented Artist".into(),
                 playable: !self.disabled,
@@ -526,8 +572,8 @@ mod tests {
             };
             let actions = Actions {
                 up: Rc::new(|_: &mut Self, _: &mut Context<Self>| {}),
-                play: Rc::new(|view: &mut Self, shuffle, _: &mut Context<Self>| {
-                    view.played.push(shuffle);
+                play: Rc::new(|view: &mut Self, action, _: &mut Context<Self>| {
+                    view.played.push(action);
                 }),
             };
             let width = f32::from(window.viewport_size().width);
@@ -543,10 +589,11 @@ mod tests {
                 let progress = tick as f32 / 648.;
                 let layout = Layout::at(progress, reduced);
                 assert!(layout.buttons + 36. <= HEIGHT - progress * SLIDE);
-                assert!(layout.up + layout.up_height <= layout.title);
-                let bottom = layout.title + layout.line;
-                if layout.progress < 0.18 {
-                    assert!(bottom + 3. + 17. <= layout.buttons);
+                assert!(layout.title + layout.line <= layout.up);
+                let bottom = layout.up + layout.up_height;
+                if layout.detail > 0. {
+                    assert_eq!(layout.year_space, 56.);
+                    assert!(bottom <= layout.buttons);
                 }
                 if reduced {
                     assert!(matches!(layout.detail, 0. | 1.));
@@ -569,8 +616,8 @@ mod tests {
                 cx.notify();
             });
             assert!(cx.refresh().is_ok());
-            for (id, shuffle) in [("banner-play", false), ("banner-shuffle", true)] {
-                if id == "banner-shuffle" && top as f32 >= SLIDE * 0.33 {
+            for id in ["banner-play", "banner-options"] {
+                if id == "banner-options" && top as f32 >= SLIDE * 0.33 {
                     assert!(cx.debug_bounds(id).is_none());
                     continue;
                 }
@@ -578,11 +625,17 @@ mod tests {
                     .debug_bounds(id)
                     .unwrap_or_else(|| unreachable!("{id} missing at {top}"));
                 assert!(at.top() >= px(0.) && at.bottom() <= px(HEIGHT - (top as f32).min(SLIDE)));
+                if id == "banner-options" {
+                    assert!(
+                        at.left() >= cx.debug_bounds("banner-play").unwrap_or_default().right()
+                    );
+                    continue;
+                }
                 view.update(cx, |view, _| view.played.clear());
                 cx.simulate_click(at.center(), gpui::Modifiers::none());
                 assert_eq!(
                     view.read_with(cx, |v, _| v.played.clone()),
-                    [shuffle],
+                    [Doing::Play],
                     "{id} at {top}"
                 );
             }
@@ -590,43 +643,52 @@ mod tests {
     }
 
     #[gpui::test]
-    fn narrow_artist_facts_fit_above_the_actions(cx: &mut gpui::TestAppContext) {
-        use gpui::VisualContext as _;
-        let (_, cx) = cx.add_window_view(|_, _| Scrolled::default());
-        cx.simulate_window_resize(cx.window_handle(), gpui::size(px(860.), px(560.)));
-        assert!(cx.refresh().is_ok());
-        let mut bounds = |id| {
-            cx.debug_bounds(id)
-                .unwrap_or_else(|| unreachable!("{id} missing"))
-        };
-        let facts = bounds("banner-facts");
-        assert_eq!(facts.size.width, px(460.));
-        assert!(facts.bottom() <= bounds("banner-play").top());
-    }
-
-    #[gpui::test]
-    fn facts_stay_beside_shuffle_as_the_window_widens(cx: &mut gpui::TestAppContext) {
+    fn facts_clear_both_controls_at_every_width(cx: &mut gpui::TestAppContext) {
         use gpui::VisualContext as _;
         let (view, cx) = cx.add_window_view(|_, _| Scrolled::default());
-        let mut start = None;
-        for width in [1160., 2000., 3400.] {
-            cx.simulate_window_resize(cx.window_handle(), gpui::size(px(width), px(700.)));
+        for width in [860., 1160., 2000., 3400.] {
+            cx.simulate_window_resize(cx.window_handle(), gpui::size(px(width), px(560.)));
             for top in [0., 24., 40.] {
                 view.update(cx, |view, cx| {
                     view.top = top;
                     cx.notify();
                 });
                 assert!(cx.refresh().is_ok());
-                let shuffle = cx
-                    .debug_bounds("banner-shuffle")
-                    .unwrap_or_else(|| unreachable!("Shuffle is visible"));
-                let facts = cx
-                    .debug_bounds("banner-facts")
-                    .unwrap_or_else(|| unreachable!("facts are visible"));
-                assert_eq!(facts.left() - shuffle.right(), px(24.));
-                assert_eq!(facts.left(), *start.get_or_insert(facts.left()));
+                let mut bounds = |id| {
+                    cx.debug_bounds(id)
+                        .unwrap_or_else(|| unreachable!("missing {id}"))
+                };
+                let facts = bounds("banner-facts");
+                assert!(facts.size.width >= px(180.), "room for the counts");
+                assert!(facts.left() >= bounds("banner-options").right() + px(15.));
+                assert!(facts.top() >= bounds("banner-up").bottom());
+                assert!(facts.right() <= px(width - 40.));
             }
         }
+    }
+
+    #[gpui::test]
+    fn options_dispatch_the_chosen_action(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Scrolled::default());
+        let actions = playback_entries(view.downgrade(), Rc::new(|v, a, _| v.played.push(a)));
+        let mut seen = Vec::new();
+        for action in actions.into_iter().flatten() {
+            if let crate::menu::Entry::Action { text, run, .. } = action {
+                cx.update(|window, cx| run(window, cx));
+                let played = view
+                    .update(cx, |view, _| view.played.pop())
+                    .unwrap_or_else(|| unreachable!("action did not run"));
+                seen.push((text, played));
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                ("Play Next".into(), Doing::Next),
+                ("Play Last".into(), Doing::Last),
+                ("Shuffle".into(), Doing::Shuffle)
+            ]
+        );
     }
 
     #[gpui::test]
@@ -644,7 +706,7 @@ mod tests {
                 .unwrap_or_else(|| unreachable!("title missing at {top}"))
                 .right()
         };
-        assert_eq!(edge(125.), px(524.));
+        assert_eq!(edge(120.), px(524.));
         let partial = edge(156.);
         assert!(partial > px(524.) && partial < px(860.));
         assert_eq!(edge(SLIDE), px(860.));
@@ -680,7 +742,7 @@ mod tests {
             });
             assert_eq!(
                 view.update(cx, |view, _| std::mem::take(&mut view.played)),
-                [false]
+                [Doing::Play]
             );
         }
     }
@@ -697,8 +759,8 @@ mod tests {
                 cx.notify();
             });
             assert!(cx.refresh().is_ok());
-            for id in ["banner-play", "banner-shuffle"] {
-                if id == "banner-shuffle" && top >= SLIDE * 0.33 {
+            for id in ["banner-play", "banner-options"] {
+                if id == "banner-options" && top >= SLIDE * 0.33 {
                     assert!(cx.debug_bounds(id).is_none());
                     continue;
                 }

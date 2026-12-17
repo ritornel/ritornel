@@ -37,6 +37,9 @@ pub(crate) fn clock(ms: u64) -> String {
 
 /// A record's length: "48 min", "1 h 12 min", "2 h".
 pub(crate) fn length(ms: u64) -> String {
+    if ms < 60_000 {
+        return clock(ms);
+    }
     let minutes = (ms + 30_000) / 60_000;
     if minutes < 60 {
         return format!("{minutes} min");
@@ -60,15 +63,12 @@ pub(crate) fn release_type(kind: RecordType) -> &'static str {
     }
 }
 
-/// The facts under an album's name, after its type link: its year, its
+/// The facts under an album's name, after its type link: its
 /// tracks and its length.
 pub(crate) fn album_facts(page: &AlbumPage) -> String {
     let mut parts: Vec<String> = Vec::new();
     if page.shelf == Shelf::Live {
         parts.push("Live".to_owned());
-    }
-    if let Some(year) = page.tile.year {
-        parts.push(year.to_string());
     }
     parts.push(plural(page.tile.track_count, "track"));
     if page.tile.duration_ms > 0 {
@@ -279,6 +279,7 @@ mod tests {
         assert_eq!(plural(1200, "song"), "1,200 songs");
         assert_eq!(clock(245_000), "4:05");
         assert_eq!(clock(59_600), "1:00");
+        assert_eq!(length(20_000), "0:20");
         assert_eq!(length(48 * 60_000), "48 min");
         assert_eq!(length(72 * 60_000), "1 h 12 min");
         assert_eq!(length(120 * 60_000), "2 h");
