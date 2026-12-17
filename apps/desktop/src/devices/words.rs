@@ -938,6 +938,9 @@ fn predicate(is: &Predicate, name: Option<&str>) -> String {
         }
         Predicate::AddedWithin { days } => format!("Added in the last {}", days_said(*days)),
         Predicate::PlayedWithin { days } => format!("Played in the last {}", days_said(*days)),
+        Predicate::Plays { .. } | Predicate::PlayedDuring { .. } | Predicate::Released { .. } => {
+            "Library filter unavailable for devices".to_owned()
+        }
         Predicate::OfKind { kind } => kind_name(*kind).to_owned(),
         Predicate::Artists { artist_ids } => named(artist_ids.len(), "artist", name),
         Predicate::Albums { albums } => named(albums.len(), "album", name),

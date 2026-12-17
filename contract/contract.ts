@@ -10,7 +10,7 @@
 // Every integer fits in 53 bits, so each is a `number`.
 
 /** The version of the contract these types are. */
-export const CONTRACT_VERSION = 18;
+export const CONTRACT_VERSION = 19;
 
 /** The oldest contract version this build accepts from a peer. */
 export const MIN_CONTRACT_VERSION = 18;
@@ -537,6 +537,11 @@ export type AlbumPage = {
    */
   artistCredit?: Credit,
   /**
+   * Counted plays when the list asks for a play count or a listening period.
+   * A period counts only plays dated in that year or month.
+   */
+  playCount?: number,
+  /**
    * The year it first came out, for a group shown as one tile, or the
    * release's own year.
    */
@@ -628,6 +633,11 @@ export type AlbumTile = {
    * Who it is by.
    */
   artistCredit?: Credit,
+  /**
+   * Counted plays when the list asks for a play count or a listening period.
+   * A period counts only plays dated in that year or month.
+   */
+  playCount?: number,
   /**
    * The year it first came out, for a group shown as one tile, or the
    * release's own year.
@@ -8466,7 +8476,35 @@ export type Predicate = { "type": "by_artist",
   /**
    * How many days, at least 1.
    */
-  days: number, } | { "type": "of_kind",
+  days: number, } | { "type": "plays",
+  /**
+   * Inclusive lower bound. Supply at least one bound.
+   */
+  atLeast?: number,
+  /**
+   * Inclusive upper bound.
+   */
+  atMost?: number, } | { "type": "played_during",
+  /**
+   * Calendar year, 1 through 9999.
+   */
+  year: number,
+  /**
+   * Calendar month, 1 through 12. Omit for the whole year.
+   */
+  month?: number,
+  /**
+   * Minimum counted plays in the period, at least one. Defaults to one.
+   */
+  atLeast?: number, } | { "type": "released",
+  /**
+   * First year, 1 through 9999.
+   */
+  fromYear: number,
+  /**
+   * Last year, 1 through 9999.
+   */
+  throughYear: number, } | { "type": "of_kind",
   /**
    * The kind.
    */
@@ -8492,7 +8530,7 @@ export type Predicate = { "type": "by_artist",
 /**
  * The name of a predicate, as the descriptor lists what a list supports.
  */
-export type PredicateName = "by_artist" | "with_artist" | "no_record" | "rated_at_least" | "added_within" | "played_within" | "of_kind" | "artists" | "albums" | "tracks" | "all" | (string & {});
+export type PredicateName = "by_artist" | "with_artist" | "no_record" | "rated_at_least" | "added_within" | "played_within" | "plays" | "played_during" | "released" | "of_kind" | "artists" | "albums" | "tracks" | "all" | (string & {});
 
 /**
  * What a satellite announces on its own connection.
@@ -9255,6 +9293,11 @@ export type RecordPlayed = {
    * Who it is by.
    */
   artistCredit?: Credit,
+  /**
+   * Counted plays when the list asks for a play count or a listening period.
+   * A period counts only plays dated in that year or month.
+   */
+  playCount?: number,
   /**
    * The year it first came out, for a group shown as one tile, or the
    * release's own year.
@@ -11359,7 +11402,8 @@ export type TrackFound = {
    */
   track?: number,
   /**
-   * The year of its release.
+   * The year of this edition. A grouped album's release filter uses the
+   * first release year of the group, which can differ from this value.
    */
   year?: number,
   /**
@@ -11367,7 +11411,7 @@ export type TrackFound = {
    */
   durationMs?: number,
   /**
-   * How many times its recording has been played, by the current rule.
+   * Counted plays of the recording, within the requested period when one is set.
    */
   playCount: number,
   /**
@@ -11469,7 +11513,8 @@ export type TrackRow = {
    */
   track?: number,
   /**
-   * The year of its release.
+   * The year of this edition. A grouped album's release filter uses the
+   * first release year of the group, which can differ from this value.
    */
   year?: number,
   /**
@@ -11477,7 +11522,7 @@ export type TrackRow = {
    */
   durationMs?: number,
   /**
-   * How many times its recording has been played, by the current rule.
+   * Counted plays of the recording, within the requested period when one is set.
    */
   playCount: number,
   /**
@@ -11897,6 +11942,8 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
+const listPredicates: Record<string, [PredicateName, number][]> = {"albums":[["by_artist",18],["with_artist",18],["rated_at_least",18],["added_within",18],["played_within",18],["plays",19],["played_during",19],["released",19],["of_kind",18],["artists",18],["albums",18],["all",18]],"artists":[],"tracks":[["by_artist",18],["no_record",18],["rated_at_least",18],["added_within",18],["played_within",18],["plays",19],["played_during",19],["released",19],["of_kind",18],["artists",18],["albums",18],["tracks",18],["all",18]]};
+
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 
 function isValidContractVersion(value: number): boolean {
@@ -12068,5 +12115,16 @@ export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): 
   }
   if (event.hubCapabilities !== undefined) next.hubCapabilities = event.hubCapabilities;
   else delete next.hubCapabilities;
+  if (next.contractVersion <= CONTRACT_VERSION &&
+      (next.role !== descriptor.role || next.hubContractVersion !== descriptor.hubContractVersion)) {
+    const version = next.role === "satellite"
+      ? Math.min(next.contractVersion, next.hubContractVersion ?? MIN_CONTRACT_VERSION)
+      : next.contractVersion;
+    next.lists = next.lists.map(list => ({
+      ...list,
+      predicates: listPredicates[list.kind]?.filter(([, since]) => since <= version)
+        .map(([name]) => name) ?? list.predicates,
+    }));
+  }
   return next;
 }

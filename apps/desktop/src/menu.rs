@@ -338,6 +338,7 @@ pub(crate) fn release_row(
     art: Option<Id>,
 ) -> Arc<TileRow> {
     Arc::new(TileRow::of_album(ritornel_contract::AlbumTile {
+        play_count: None,
         album: AlbumRef::Release { id: release.into() },
         title,
         artist_credit: credit,

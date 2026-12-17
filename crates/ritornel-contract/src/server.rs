@@ -426,6 +426,8 @@ impl Descriptor {
         {
             return;
         }
+        let previous = self.server.role;
+        let old_hub = self.hub_contract_version;
         self.server.revision = event.server.revision;
         self.server.name.clone_from(&event.server.name);
         self.server.role = event.server.role;
@@ -434,6 +436,15 @@ impl Descriptor {
         self.hub_contract_version = event.hub_contract_version;
         self.hub_min_contract_version = event.hub_min_contract_version;
         self.hub_capabilities.clone_from(&event.hub_capabilities);
+        if self.server.contract_version <= crate::CONTRACT_VERSION
+            && (previous != self.server.role || old_hub != self.hub_contract_version)
+        {
+            self.server.lists = ListSupport::for_server(
+                self.server.role,
+                self.server.contract_version,
+                self.hub_contract_version,
+            );
+        }
     }
 }
 
@@ -1197,6 +1208,45 @@ mod tests {
             base,
             descriptor_proof(server_id.into(), 14, 14, &[0x23; 16])
         );
+    }
+
+    #[test]
+    fn list_predicates_follow_the_linked_hub() {
+        let mut descriptor = Descriptor {
+            server: PublicDescriptor {
+                contract_version: 19,
+                min_contract_version: 18,
+                lists: ListSupport::all(),
+                ..public()
+            },
+            permissions: vec![],
+            token_role: None,
+            hub_permissions: None,
+            hub_contract_version: None,
+            hub_min_contract_version: None,
+            hub_capabilities: None,
+        };
+        for version in [None, Some(18), Some(19), None] {
+            descriptor.apply_servers_event(&ServersEvent {
+                server: ServerInfo {
+                    server_id: descriptor.server.server_id,
+                    name: "Player".to_owned(),
+                    role: ServerRole::Satellite,
+                    is_this_server: true,
+                    reachable: true,
+                    revision: descriptor.server.revision + 1,
+                },
+                capabilities: vec![],
+                hub_permissions: None,
+                hub_contract_version: version,
+                hub_min_contract_version: version.map(|_| 18),
+                hub_capabilities: None,
+            });
+            assert_eq!(
+                descriptor.server.lists,
+                ListSupport::for_version(version.unwrap_or(18))
+            );
+        }
     }
 
     #[test]

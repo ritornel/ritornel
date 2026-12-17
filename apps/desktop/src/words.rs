@@ -476,6 +476,7 @@ mod tests {
             records: (0..records)
                 .map(|at| RecordPlayed {
                     tile: AlbumTile {
+                        play_count: None,
                         album: AlbumRef::ReleaseGroup {
                             id: (Id::from_bytes([at as u8; 16])).into(),
                         },

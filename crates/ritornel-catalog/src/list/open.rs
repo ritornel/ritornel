@@ -1,6 +1,6 @@
 //! Resolving a query into the rows of a list, in order, with its sections.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ritornel_contract::{
     FILTER_VERSION, Filter, Id, ListKind, Predicate, Query, Section, Shelf, SortKey,
@@ -51,6 +51,14 @@ impl Plan {
             Predicate::All { of } => of.iter().try_for_each(|each| self.gather(each))?,
             _ => {
                 narrow::check(predicate)?;
+                if matches!(predicate, Predicate::PlayedDuring { .. })
+                    && self
+                        .narrow
+                        .iter()
+                        .any(|p| matches!(p, Predicate::PlayedDuring { .. }))
+                {
+                    return Err(ListError::Invalid("a list has one listening period".into()));
+                }
                 self.narrow.push(predicate.clone());
             }
         }
@@ -113,14 +121,7 @@ impl Plan {
 }
 
 fn ensure_history_snapshot(connection: &Connection, plan: &Plan) -> Result<(), Error> {
-    if plan.sort == SortKey::Plays
-        || plan.narrow.iter().any(|p| {
-            matches!(
-                p,
-                Predicate::PlayedWithin { .. } | Predicate::RatedAtLeast { .. }
-            )
-        })
-    {
+    if plan.sort == SortKey::Plays || plan.narrow.iter().any(Predicate::reads_mutable_state) {
         ritornel_store::HistorySnapshotToken::take(connection)?;
     }
     Ok(())
@@ -132,6 +133,7 @@ struct Ordered {
     sql: String,
     count_sql: String,
     params: Vec<Value>,
+    counts: Option<HashMap<i64, u64>>,
 }
 
 pub(super) fn list_sql(
@@ -255,11 +257,57 @@ impl Ordered {
                 plan.appears,
             )?);
         }
+        let mut counts = None;
         for predicate in &plan.narrow {
-            intersect(narrow::members(connection, &plan.kind, predicate, now_ms)?);
+            if let Predicate::PlayedDuring {
+                year,
+                month,
+                at_least,
+            } = predicate
+            {
+                let plays = narrow::period_plays(
+                    connection,
+                    plan.kind == ListKind::Albums,
+                    *year,
+                    *month,
+                    at_least.unwrap_or(1),
+                )?;
+                intersect(plays.keys().copied().collect());
+                counts = Some(plays);
+            } else {
+                intersect(narrow::members(connection, &plan.kind, predicate, now_ms)?);
+            }
         }
         if let Some(needle) = &plan.text {
             intersect(narrow::text_members(connection, &plan.kind, needle)?);
+        }
+        // A period orders by its own counts. Resolve and locate share the
+        // same ordering, including the usual deterministic tie-breakers.
+        if plan.sort == SortKey::Plays
+            && let Some(plays) = &mut counts
+        {
+            if let Some(keys) = members {
+                plays.retain(|key, _| keys.contains(key));
+            }
+            let (table, key, ties) = if plan.kind == ListKind::Albums {
+                (
+                    "release",
+                    "tile_key",
+                    "filed_artist,(sort_year IS NULL),sort_year,plain_title,tile_key",
+                )
+            } else {
+                ("track", "id", "filed_title,id")
+            };
+            let source = format!(
+                "FROM (SELECT CAST(key AS INTEGER) AS member,value AS n FROM json_each(?)) p
+                JOIN {table} ON {key}=p.member WHERE listed=1"
+            );
+            return Ok(Self {
+                sql: format!("SELECT {key},n {source} ORDER BY n DESC,{ties}"),
+                count_sql: format!("SELECT count(*) {source}"),
+                params: vec![serde_json::to_string(&plays)?.into()],
+                counts,
+            });
         }
         let (sql, count_sql) = list_sql(&plan.kind, &plan.sort, plan.appears, members.is_some());
         let mut params = Vec::new();
@@ -273,6 +321,7 @@ impl Ordered {
             sql,
             count_sql,
             params,
+            counts,
         })
     }
 
@@ -387,6 +436,27 @@ pub(super) fn resolve(
             Ok(())
         })?
     };
+    let mut counts = ordered.counts;
+    if plan.kind == ListKind::Albums
+        && counts.is_none()
+        && !ids.is_empty()
+        && (plan.sort == SortKey::Plays
+            || plan
+                .narrow
+                .iter()
+                .any(|p| matches!(p, Predicate::Plays { .. })))
+    {
+        let mut stmt = connection.prepare_cached(
+            "SELECT tile_key,plays FROM release WHERE listed=1 AND tile_key IN
+             (SELECT value FROM json_each(?1))",
+        )?;
+        counts = Some(
+            stmt.query_map([serde_json::to_string(&ids)?], |r| {
+                Ok((r.get("tile_key")?, r.get::<_, i64>("plays")? as u64))
+            })?
+            .collect::<Result<_, _>>()?,
+        );
+    }
     Ok(Resolved {
         catalog_revision,
         library_revision,
@@ -394,6 +464,7 @@ pub(super) fn resolve(
         offset: total.min(offset as u64),
         ids,
         sections,
+        counts,
     })
 }
 

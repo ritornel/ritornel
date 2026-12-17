@@ -46,6 +46,7 @@ pub(super) struct Resolved {
     pub(super) total: u64,
     pub(super) offset: u64,
     pub(super) ids: Vec<i64>,
+    pub(super) counts: Option<HashMap<i64, u64>>,
     pub(super) sections: Vec<Section>,
 }
 
@@ -96,6 +97,7 @@ impl Catalog {
         kind: ListKind,
         params: &ListParams,
         read_rows: impl FnOnce(&Connection, &[i64]) -> Result<Vec<Option<T>>, Error> + Send,
+        set_count: impl Fn(&mut T, u64) + Send,
     ) -> Result<Page<T>, ListError> {
         let limit = params.limit.unwrap_or(DEFAULT_PAGE_ROWS);
         if limit > MAX_PAGE_ROWS {
@@ -126,7 +128,15 @@ impl Catalog {
             } else {
                 read_rows(connection, &resolved.ids)?
                     .into_iter()
-                    .flatten()
+                    .zip(&resolved.ids)
+                    .filter_map(|(item, id)| {
+                        let mut item = item?;
+                        if let Some(n) = resolved.counts.as_ref().and_then(|counts| counts.get(id))
+                        {
+                            set_count(&mut item, *n);
+                        }
+                        Some(item)
+                    })
                     .collect()
             };
             Ok(Page {
@@ -143,17 +153,21 @@ impl Catalog {
 
     /// Reads one stateless page of artists matching `params`.
     pub fn list_artists(&self, params: &ListParams) -> Result<Page<ArtistRow>, ListError> {
-        self.list_page(ListKind::Artists, params, rows::artists)
+        self.list_page(ListKind::Artists, params, rows::artists, |_, _| {})
     }
 
     /// Reads one stateless page of albums matching `params`.
     pub fn list_albums(&self, params: &ListParams) -> Result<Page<AlbumTile>, ListError> {
-        self.list_page(ListKind::Albums, params, rows::albums)
+        self.list_page(ListKind::Albums, params, rows::albums, |tile, n| {
+            tile.play_count = Some(n)
+        })
     }
 
     /// Reads one stateless page of track appearances matching `params`.
     pub fn list_tracks(&self, params: &ListParams) -> Result<Page<TrackRow>, ListError> {
-        self.list_page(ListKind::Tracks, params, rows::songs)
+        self.list_page(ListKind::Tracks, params, rows::songs, |track, n| {
+            track.play_count = n
+        })
     }
 
     fn locate_in(

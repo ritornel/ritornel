@@ -353,6 +353,7 @@ pub(super) fn albums(
             };
             let (track_count, duration_ms) = tracks.get(release_key).copied().unwrap_or((0, 0));
             Some(AlbumTile {
+                play_count: None,
                 album,
                 title: release.title.clone(),
                 artist_credit: release

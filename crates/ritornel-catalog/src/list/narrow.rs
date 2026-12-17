@@ -2,7 +2,7 @@
 //! records: their ratings, their plays, when they came, what kind they are,
 //! and sets of them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ritornel_contract::{AlbumRef, Id, ListKind, MAX_FILTER_IDS, Predicate, RecordType};
 use rusqlite::{Connection, ToSql};
@@ -15,6 +15,37 @@ const DAY_MS: i64 = 86_400_000;
 /// Refuses a figure or a set no list takes.
 pub(super) fn check(predicate: &Predicate) -> Result<(), ListError> {
     let refused = match predicate {
+        Predicate::Plays { at_least, at_most }
+            if (at_least.is_none() && at_most.is_none())
+                || at_least.zip(*at_most).is_some_and(|(lo, hi)| lo > hi) =>
+        {
+            return Err(ListError::Invalid(
+                "give a play count bound or an ordered pair of bounds".into(),
+            ));
+        }
+        Predicate::Released {
+            from_year,
+            through_year,
+        } if !(1..=9999).contains(from_year)
+            || through_year < from_year
+            || *through_year > 9999 =>
+        {
+            return Err(ListError::Invalid(
+                "release years must run forwards within 1 to 9999".into(),
+            ));
+        }
+        Predicate::PlayedDuring {
+            year,
+            month,
+            at_least,
+        } if !(1..=9999).contains(year)
+            || month.is_some_and(|m| !(1..=12).contains(&m))
+            || *at_least == Some(0) =>
+        {
+            return Err(ListError::Invalid(
+                "give a calendar year, an optional month and a positive play count".into(),
+            ));
+        }
         Predicate::RatedAtLeast { rating } => !(1..=100).contains(rating),
         Predicate::AddedWithin { days } | Predicate::PlayedWithin { days } => *days == 0,
         Predicate::Artists { artist_ids } => artist_ids.len() > MAX_FILTER_IDS,
@@ -150,6 +181,46 @@ fn history_members(
     keys(connection, &sql, params)
 }
 
+/// Count each recording first. As in the lifetime album totals, a recording
+/// contributes only once per tile even when it appears on several editions.
+pub(super) fn period_plays(
+    connection: &Connection,
+    albums: bool,
+    year: u16,
+    month: Option<u8>,
+    minimum: u32,
+) -> Result<HashMap<i64, u64>, Error> {
+    let base = i64::from(year) * 10000;
+    let first = base + i64::from(month.unwrap_or(1)) * 100 + 1;
+    let last = base + i64::from(month.unwrap_or(12)) * 100 + 31;
+    let members = if albums {
+        "SELECT DISTINCT r.tile_key AS member, coalesce(s.successor_id,t.recording_id) AS recording
+         FROM track t JOIN release r ON r.id=t.release_id
+         LEFT JOIN entity_successor s ON s.entity_id=t.recording_id AND s.kind='recording'
+         WHERE t.filed_title IS NOT NULL AND r.tile_key IS NOT NULL"
+    } else {
+        "SELECT t.id AS member, coalesce(s.successor_id,t.recording_id) AS recording
+         FROM track t LEFT JOIN entity_successor s ON s.entity_id=t.recording_id
+         AND s.kind='recording' WHERE t.listed=1"
+    };
+    let sql = format!(
+        "WITH heard AS (
+           SELECT recording_id,count(*) AS n FROM play_event
+           WHERE listener_id=(SELECT min(id) FROM listener) AND counts=1 AND excluded=0
+             AND local_date_ymd BETWEEN ?1 AND ?2 AND recording_id IS NOT NULL
+           GROUP BY recording_id
+         ), members AS ({members})
+         SELECT member,sum(n) AS plays FROM members JOIN heard ON recording=recording_id
+         GROUP BY member HAVING sum(n)>=?3"
+    );
+    Ok(connection
+        .prepare_cached(&sql)?
+        .query_map((first, last, minimum), |r| {
+            Ok((r.get("member")?, r.get::<_, i64>("plays")? as u64))
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
 pub(super) fn members(
     connection: &Connection,
     kind: &ListKind,
@@ -158,6 +229,27 @@ pub(super) fn members(
 ) -> Result<HashSet<i64>, Error> {
     let albums = *kind == ListKind::Albums;
     match predicate {
+        Predicate::Released {
+            from_year,
+            through_year,
+        } => keys(
+            connection,
+            if albums {
+                "SELECT tile_key FROM release WHERE listed=1 AND sort_year BETWEEN ?1 AND ?2"
+            } else {
+                "SELECT id FROM track WHERE listed=1 AND album_year BETWEEN ?1 AND ?2"
+            },
+            &[from_year, through_year],
+        ),
+        Predicate::Plays { at_least, at_most } => keys(
+            connection,
+            if albums {
+                "SELECT tile_key FROM release WHERE listed=1 AND plays BETWEEN ?1 AND ?2"
+            } else {
+                "SELECT id FROM track WHERE listed=1 AND coalesce(plays,0) BETWEEN ?1 AND ?2"
+            },
+            &[&at_least.unwrap_or(0), &at_most.map_or(i64::MAX, i64::from)],
+        ),
         Predicate::RatedAtLeast { rating } => {
             history_members(connection, albums, "rating >= ?1", &[&i64::from(*rating)])
         }
@@ -298,6 +390,68 @@ const ALBUM_ADDED_WITHIN: &str = "SELECT tile_key FROM release
 mod tests {
     use super::ALBUM_ADDED_WITHIN;
     use rusqlite::{Connection, types::Value};
+
+    #[test]
+    fn period_counts_each_recording_once_per_tile() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE listener(id);
+             CREATE TABLE entity_successor(entity_id,successor_id,kind);
+             CREATE TABLE release(id,tile_key,listed,display_year,sort_year);
+             CREATE TABLE track(id,release_id,recording_id,filed_title,listed,album_year);
+             CREATE TABLE play_event(recording_id,listener_id,counts,excluded,local_date_ymd);
+             INSERT INTO listener VALUES(1);
+             INSERT INTO release VALUES (1,10,0,1975,1975),(2,10,1,2011,1975),(3,-3,1,2020,2020);
+             INSERT INTO entity_successor VALUES (11,12,'recording');
+             INSERT INTO track VALUES (1,1,11,'first',0,1975),(2,2,12,'next',1,1975),
+                (3,3,12,'also',1,2020),(4,3,13,'another',1,2020);
+             INSERT INTO play_event VALUES (12,1,1,0,20241101),(12,1,1,0,20241130),
+                 (12,1,1,0,20241201),(12,1,1,0,NULL),(12,1,1,1,20241102),
+                 (12,1,0,0,20241105),(12,2,1,0,20241105),(13,1,1,0,20241115);",
+        )
+        .unwrap();
+        let counts = super::period_plays(&conn, true, 2024, Some(11), 1).unwrap();
+        assert_eq!(counts, [(10, 2), (-3, 3)].into());
+        assert_eq!(
+            super::period_plays(&conn, false, 2024, Some(11), 2).unwrap(),
+            [(2, 2), (3, 2)].into()
+        );
+    }
+
+    #[test]
+    fn release_filter_follows_the_tile_when_editions_are_expanded() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE release(tile_key,listed,display_year,sort_year);
+             CREATE TABLE track(id,listed,album_year);
+             INSERT INTO release VALUES (10,1,2011,1975);
+             INSERT INTO track VALUES (2,1,1975);",
+        )
+        .unwrap();
+        let released = |kind, year| {
+            super::members(
+                &conn,
+                &kind,
+                &super::Predicate::Released {
+                    from_year: year,
+                    through_year: year,
+                },
+                0,
+            )
+            .unwrap()
+        };
+        assert_eq!(released(super::ListKind::Albums, 1975), [10].into());
+        assert_eq!(released(super::ListKind::Tracks, 1975), [2].into());
+        assert!(released(super::ListKind::Tracks, 2011).is_empty());
+        conn.execute_batch(
+            "UPDATE release SET tile_key=-2, sort_year=display_year;
+             UPDATE track SET album_year=2011;",
+        )
+        .unwrap();
+        assert_eq!(released(super::ListKind::Albums, 2011), [-2].into());
+        assert_eq!(released(super::ListKind::Tracks, 2011), [2].into());
+        assert!(released(super::ListKind::Tracks, 1975).is_empty());
+    }
 
     #[test]
     fn album_added_within_uses_covering_index() {

@@ -382,6 +382,7 @@ impl SearchBox {
                 None => SearchEvent::Play(found.track.track_id.into()),
                 Some(release) => SearchEvent::OpenAlbum {
                     row: Arc::new(TileRow::of_album(AlbumTile {
+                        play_count: None,
                         album: ritornel_contract::AlbumRef::Release { id: release },
                         title: found.track.album_title.clone(),
                         artist_credit: found.track.artist_credit.clone(),

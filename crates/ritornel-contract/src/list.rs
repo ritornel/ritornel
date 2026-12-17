@@ -56,6 +56,9 @@ impl ListKind {
                 PredicateName::RatedAtLeast,
                 PredicateName::AddedWithin,
                 PredicateName::PlayedWithin,
+                PredicateName::Plays,
+                PredicateName::PlayedDuring,
+                PredicateName::Released,
                 PredicateName::OfKind,
                 PredicateName::Artists,
                 PredicateName::Albums,
@@ -67,6 +70,9 @@ impl ListKind {
                 PredicateName::RatedAtLeast,
                 PredicateName::AddedWithin,
                 PredicateName::PlayedWithin,
+                PredicateName::Plays,
+                PredicateName::PlayedDuring,
+                PredicateName::Released,
                 PredicateName::OfKind,
                 PredicateName::Artists,
                 PredicateName::Albums,
@@ -189,6 +195,46 @@ pub enum Predicate {
         /// How many days, at least 1.
         days: u32,
     },
+    /// Lifetime counted plays, including those with no date. Zero means never played.
+    /// On records, count a play once per tile containing its recording.
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 19)))]
+    Plays {
+        /// Inclusive lower bound. Supply at least one bound.
+        #[serde(rename = "atLeast", default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        at_least: Option<u32>,
+        /// Inclusive upper bound.
+        #[serde(rename = "atMost", default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        at_most: Option<u32>,
+    },
+    /// At least one counted play in this local calendar year or month. The
+    /// period also scopes the displayed play counts and play order.
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 19)))]
+    PlayedDuring {
+        /// Calendar year, 1 through 9999.
+        year: u16,
+        /// Calendar month, 1 through 12. Omit for the whole year.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        month: Option<u8>,
+        /// Minimum counted plays in the period, at least one. Defaults to one.
+        #[serde(rename = "atLeast", default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        at_least: Option<u32>,
+    },
+    /// The album tile's year in an inclusive range, for albums and their tracks.
+    /// A group uses its first year. Editions shown separately use their own.
+    /// Unknown years do not match.
+    #[cfg_attr(test, schemars(extend("x-ritornel-since" = 19)))]
+    Released {
+        /// First year, 1 through 9999.
+        #[serde(rename = "fromYear")]
+        from_year: u16,
+        /// Last year, 1 through 9999.
+        #[serde(rename = "throughYear")]
+        through_year: u16,
+    },
     /// Records of this kind, or the tracks on them. A record whose kind is
     /// not known is of none.
     OfKind {
@@ -270,6 +316,9 @@ fn check_strict_predicate<E: serde::de::Error>(val: &serde_json::Value) -> Resul
             ("rated_at_least", &["type", "rating"]),
             ("added_within", &["type", "days"]),
             ("played_within", &["type", "days"]),
+            ("plays", &["type", "atLeast", "atMost"]),
+            ("played_during", &["type", "year", "month", "atLeast"]),
+            ("released", &["type", "fromYear", "throughYear"]),
             ("of_kind", &["type", "kind"]),
             ("artists", &["type", "artistIds"]),
             ("tracks", &["type", "trackIds"]),
@@ -335,11 +384,35 @@ pub(crate) fn strict_filter_opt<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Predicate {
+    /// Minimum server version needed to parse the entire expression.
+    pub fn min_contract_version(&self) -> u32 {
+        let since = self.name().since();
+        match self {
+            Self::All { of } => of
+                .iter()
+                .map(Self::min_contract_version)
+                .fold(since, u32::max),
+            _ => since,
+        }
+    }
+
+    /// New list conditions are read-only. Do not put them in persisted device rules.
+    pub fn list_only(&self) -> bool {
+        match self {
+            Self::All { of } => of.iter().any(Self::list_only),
+            Self::Plays { .. } | Self::PlayedDuring { .. } | Self::Released { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Whether this predicate reads listener state (`rating` or play history)
     /// that can change while `catalogRevision` stays constant.
     pub fn reads_mutable_state(&self) -> bool {
         match self {
-            Self::RatedAtLeast { .. } | Self::PlayedWithin { .. } => true,
+            Self::RatedAtLeast { .. }
+            | Self::PlayedWithin { .. }
+            | Self::Plays { .. }
+            | Self::PlayedDuring { .. } => true,
             Self::All { of } => of.iter().any(Self::reads_mutable_state),
             _ => false,
         }
@@ -364,6 +437,9 @@ impl Predicate {
             Self::RatedAtLeast { .. } => PredicateName::RatedAtLeast,
             Self::AddedWithin { .. } => PredicateName::AddedWithin,
             Self::PlayedWithin { .. } => PredicateName::PlayedWithin,
+            Self::Plays { .. } => PredicateName::Plays,
+            Self::PlayedDuring { .. } => PredicateName::PlayedDuring,
+            Self::Released { .. } => PredicateName::Released,
             Self::OfKind { .. } => PredicateName::OfKind,
             Self::Artists { .. } => PredicateName::Artists,
             Self::Albums { .. } => PredicateName::Albums,
@@ -388,6 +464,12 @@ open_enum! {
         AddedWithin = "added_within",
         /// [`Predicate::PlayedWithin`].
         PlayedWithin = "played_within",
+        /// [`Predicate::Plays`].
+        Plays = "plays",
+        /// [`Predicate::PlayedDuring`].
+        PlayedDuring = "played_during",
+        /// [`Predicate::Released`].
+        Released = "released",
         /// [`Predicate::OfKind`].
         OfKind = "of_kind",
         /// [`Predicate::Artists`].
@@ -398,6 +480,17 @@ open_enum! {
         Tracks = "tracks",
         /// [`Predicate::All`].
         All = "all",
+    }
+}
+
+impl PredicateName {
+    /// The first contract that accepts this condition in a list.
+    pub const fn since(&self) -> u32 {
+        match self {
+            Self::PlayedDuring | Self::Plays | Self::Released => 19,
+            Self::Unrecognized(_) => u32::MAX,
+            _ => 18,
+        }
     }
 }
 
@@ -897,6 +990,10 @@ pub struct AlbumTile {
     /// Who it is by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artist_credit: Option<Credit>,
+    /// Counted plays when the list asks for a play count or a listening period.
+    /// A period counts only plays dated in that year or month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_count: Option<u64>,
     /// The year it first came out, for a group shown as one tile, or the
     /// release's own year.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -970,13 +1067,14 @@ pub struct TrackRow {
     /// Its track number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<i64>,
-    /// The year of its release.
+    /// The year of this edition. A grouped album's release filter uses the
+    /// first release year of the group, which can differ from this value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<i64>,
     /// How long it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
-    /// How many times its recording has been played, by the current rule.
+    /// Counted plays of the recording, within the requested period when one is set.
     pub play_count: u64,
     /// When its recording was last played. Omitted when no dated play
     /// exists.
@@ -1014,12 +1112,32 @@ pub struct ListSupport {
 impl ListSupport {
     /// What this build supports for every kind.
     pub fn all() -> Vec<Self> {
+        Self::for_version(crate::CONTRACT_VERSION)
+    }
+
+    /// A satellite forwards list requests. Until its hub answers, advertise
+    /// only the conditions every compatible hub understands.
+    pub fn for_server(role: crate::ServerRole, version: u32, hub: Option<u32>) -> Vec<Self> {
+        Self::for_version(if role == crate::ServerRole::Satellite {
+            version.min(hub.unwrap_or(crate::MIN_CONTRACT_VERSION))
+        } else {
+            version
+        })
+    }
+
+    /// Advertise only predicates the server answering a list understands.
+    pub fn for_version(version: u32) -> Vec<Self> {
         ListKind::ALL
             .iter()
             .map(|kind| Self {
                 kind: kind.clone(),
                 sorts: kind.sorts().to_vec(),
-                predicates: kind.predicates().to_vec(),
+                predicates: kind
+                    .predicates()
+                    .iter()
+                    .filter(|p| p.since() <= version)
+                    .cloned()
+                    .collect(),
             })
             .collect()
     }
@@ -1033,6 +1151,19 @@ mod tests {
 
     fn id(byte: u8) -> Id {
         Id::from_bytes([byte; 16])
+    }
+
+    #[test]
+    fn nested_conditions_raise_the_minimum_player_version() {
+        let condition = Predicate::All {
+            of: vec![Predicate::All {
+                of: vec![Predicate::Plays {
+                    at_least: None,
+                    at_most: Some(0),
+                }],
+            }],
+        };
+        assert_eq!(condition.min_contract_version(), 19);
     }
 
     #[test]
@@ -1064,6 +1195,7 @@ mod tests {
 
         let page = Page {
             items: vec![AlbumTile {
+                play_count: None,
                 album: AlbumRef::ReleaseGroup { id: id(1).into() },
                 title: Some("Night".to_owned()),
                 artist_credit: None,
@@ -1132,6 +1264,9 @@ mod tests {
                 PredicateName::RatedAtLeast,
                 PredicateName::AddedWithin,
                 PredicateName::PlayedWithin,
+                PredicateName::Plays,
+                PredicateName::PlayedDuring,
+                PredicateName::Released,
                 PredicateName::OfKind,
                 PredicateName::Artists,
                 PredicateName::Albums,
@@ -1148,6 +1283,28 @@ mod tests {
             (
                 Predicate::RatedAtLeast { rating: 80 },
                 json!({ "type": "rated_at_least", "rating": 80 }),
+            ),
+            (
+                Predicate::Plays {
+                    at_least: None,
+                    at_most: Some(0),
+                },
+                json!({"type":"plays","atMost":0}),
+            ),
+            (
+                Predicate::PlayedDuring {
+                    year: 2022,
+                    month: Some(3),
+                    at_least: Some(10),
+                },
+                json!({"type":"played_during","year":2022,"month":3,"atLeast":10}),
+            ),
+            (
+                Predicate::Released {
+                    from_year: 1980,
+                    through_year: 1989,
+                },
+                json!({"type":"released","fromYear":1980,"throughYear":1989}),
             ),
             (
                 Predicate::PlayedWithin { days: 30 },

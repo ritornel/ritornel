@@ -166,6 +166,7 @@ mod tests {
         let id = |byte: u8| Id::from_bytes([byte; 16]);
         let page = AlbumPage {
             tile: AlbumTile {
+                play_count: None,
                 album: AlbumRef::ReleaseGroup { id: id(1).into() },
                 title: Some("Night".to_owned()),
                 artist_credit: None,

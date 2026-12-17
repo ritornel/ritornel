@@ -2582,6 +2582,17 @@ fn check_rules(library: &LibraryStore, rules: &[SyncRuleSpec]) -> Result<(), Rpc
         if rule.limit == Some(0) {
             return Err(invalid("rules", "a limit is at least one row"));
         }
+        if rule
+            .query
+            .filter
+            .as_ref()
+            .is_some_and(|f| f.predicate.list_only())
+        {
+            return Err(invalid(
+                "rules",
+                "this filter is available only when browsing the library",
+            ));
+        }
         library
             .validate_query(rule.list.clone(), &rule.query)
             .map_err(|error| match error {
@@ -2740,6 +2751,32 @@ mod tests {
                 )
             }
         }
+    }
+
+    #[test]
+    fn devices_set_refuses_calendar_filters_before_saving() {
+        use ritornel_contract::{CommandId, ErrorCode, Id, SyncRuleId};
+        use serde_json::json;
+        let folder = rig::Folder::new();
+        let result = folder.outcome(
+            "devices.set",
+            json!({
+                "deviceId":folder.device,
+                "commandId":CommandId::from(Id::from_bytes([0x68;16])),
+                "rules":[{
+                    "syncRuleId":SyncRuleId::from(Id::from_bytes([0x53;16])),
+                    "role":"in_order","list":"albums","unit":"albums",
+                    "query":{"filter":{"version":1,"where":{"type":"all","of":[
+                        {"type":"played_during","year":2023}
+                    ]}}}
+                }]
+            }),
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), ErrorCode::Invalid);
+        assert_eq!(error.data.details["field"], "rules");
+        let detail = folder.call("devices.get", json!({"deviceId":folder.device}));
+        assert_eq!(detail["rules"], json!([]));
     }
 
     /// `devices.set`'s `folderPurpose`, on a folder added as a plain copy.

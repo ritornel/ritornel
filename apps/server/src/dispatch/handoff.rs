@@ -275,7 +275,7 @@ impl Core {
         } else {
             let wire = serde_json::to_value(p).map_err(|_| unexpected())?;
             let answer =
-                rt.block_on(self.call_player_within(id, "link.handoff", Some(wire), within))?;
+                rt.block_on(self.call_player_within(id, "link.handoff", Some(wire), within, None))?;
             serde_json::from_value(answer).map_err(|_| unexpected())
         }
     }

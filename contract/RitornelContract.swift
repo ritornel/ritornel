@@ -259,7 +259,7 @@ extension ErrorData {
     }
 }
 
-public let CONTRACT_VERSION = 18
+public let CONTRACT_VERSION = 19
 public let MIN_CONTRACT_VERSION = 18
 public let TICKET_PARAM = "ticket"
 public let NONCE_PARAM = "nonce"
@@ -2473,6 +2473,35 @@ public enum Predicate: Codable, Hashable, Sendable {
         }
     }
     case playedWithin(PlayedWithin)
+    public struct Plays: Codable, Hashable, Sendable {
+        public var atLeast: Int64?
+        public var atMost: Int64?
+        public init(atLeast: Int64? = nil, atMost: Int64? = nil) {
+            self.atLeast = atLeast
+            self.atMost = atMost
+        }
+    }
+    case plays(Plays)
+    public struct PlayedDuring: Codable, Hashable, Sendable {
+        public var atLeast: Int64?
+        public var month: Int64?
+        public var year: Int64
+        public init(atLeast: Int64? = nil, month: Int64? = nil, year: Int64) {
+            self.atLeast = atLeast
+            self.month = month
+            self.year = year
+        }
+    }
+    case playedDuring(PlayedDuring)
+    public struct Released: Codable, Hashable, Sendable {
+        public var fromYear: Int64
+        public var throughYear: Int64
+        public init(fromYear: Int64, throughYear: Int64) {
+            self.fromYear = fromYear
+            self.throughYear = throughYear
+        }
+    }
+    case released(Released)
     public struct OfKind: Codable, Hashable, Sendable {
         public var kind: RecordType
         public init(kind: RecordType) {
@@ -2518,6 +2547,9 @@ public enum Predicate: Codable, Hashable, Sendable {
         case "rated_at_least": self = .ratedAtLeast(try RatedAtLeast(from: decoder))
         case "added_within": self = .addedWithin(try AddedWithin(from: decoder))
         case "played_within": self = .playedWithin(try PlayedWithin(from: decoder))
+        case "plays": self = .plays(try Plays(from: decoder))
+        case "played_during": self = .playedDuring(try PlayedDuring(from: decoder))
+        case "released": self = .released(try Released(from: decoder))
         case "of_kind": self = .ofKind(try OfKind(from: decoder))
         case "artists": self = .artists(try Artists(from: decoder))
         case "albums": self = .albums(try Albums(from: decoder))
@@ -2551,6 +2583,18 @@ public enum Predicate: Codable, Hashable, Sendable {
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
             try c.encode("played_within", forKey: .tag)
+        case let .plays(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("plays", forKey: .tag)
+        case let .playedDuring(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("played_during", forKey: .tag)
+        case let .released(payload):
+            try payload.encode(to: encoder)
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode("released", forKey: .tag)
         case let .ofKind(payload):
             try payload.encode(to: encoder)
             var c = encoder.container(keyedBy: Keys.self)
@@ -3444,6 +3488,7 @@ public struct AlbumPage: Codable, Hashable, Sendable {
     public var durationMs: Int64
     public var imageId: RitornelID<IDKinds.image>?
     public var libraryRevision: Int64
+    public var playCount: Int64?
     public var quality: Quality?
     public var recordType: RecordType?
     public var ref: AlbumRef
@@ -3456,13 +3501,14 @@ public struct AlbumPage: Codable, Hashable, Sendable {
     public var versionCount: Int64
     public var versions: [AlbumVersion]
     public var year: Int64?
-    public init(artistCredit: Credit? = nil, catalogRevision: Int64, dominantColor: DominantColor? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, quality: Quality? = nil, recordType: RecordType? = nil, ref: AlbumRef, releaseGroupId: RitornelID<IDKinds.releasegroup>, releaseId: RitornelID<IDKinds.release>, shelf: Shelf, title: String? = nil, trackCount: Int64, tracks: [TrackRow], versionCount: Int64, versions: [AlbumVersion], year: Int64? = nil) {
+    public init(artistCredit: Credit? = nil, catalogRevision: Int64, dominantColor: DominantColor? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, libraryRevision: Int64, playCount: Int64? = nil, quality: Quality? = nil, recordType: RecordType? = nil, ref: AlbumRef, releaseGroupId: RitornelID<IDKinds.releasegroup>, releaseId: RitornelID<IDKinds.release>, shelf: Shelf, title: String? = nil, trackCount: Int64, tracks: [TrackRow], versionCount: Int64, versions: [AlbumVersion], year: Int64? = nil) {
         self.artistCredit = artistCredit
         self.catalogRevision = catalogRevision
         self.dominantColor = dominantColor
         self.durationMs = durationMs
         self.imageId = imageId
         self.libraryRevision = libraryRevision
+        self.playCount = playCount
         self.quality = quality
         self.recordType = recordType
         self.ref = ref
@@ -3501,16 +3547,18 @@ public struct AlbumTile: Codable, Hashable, Sendable {
     public var artistCredit: Credit?
     public var durationMs: Int64
     public var imageId: RitornelID<IDKinds.image>?
+    public var playCount: Int64?
     public var quality: Quality?
     public var ref: AlbumRef
     public var title: String?
     public var trackCount: Int64
     public var versionCount: Int64
     public var year: Int64?
-    public init(artistCredit: Credit? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, quality: Quality? = nil, ref: AlbumRef, title: String? = nil, trackCount: Int64, versionCount: Int64, year: Int64? = nil) {
+    public init(artistCredit: Credit? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, playCount: Int64? = nil, quality: Quality? = nil, ref: AlbumRef, title: String? = nil, trackCount: Int64, versionCount: Int64, year: Int64? = nil) {
         self.artistCredit = artistCredit
         self.durationMs = durationMs
         self.imageId = imageId
+        self.playCount = playCount
         self.quality = quality
         self.ref = ref
         self.title = title
@@ -7288,6 +7336,9 @@ public enum PredicateName: RawRepresentable, Codable, Hashable, Sendable {
     case ratedAtLeast
     case addedWithin
     case playedWithin
+    case plays
+    case playedDuring
+    case released
     case ofKind
     case artists
     case albums
@@ -7302,6 +7353,9 @@ public enum PredicateName: RawRepresentable, Codable, Hashable, Sendable {
         case "rated_at_least": self = .ratedAtLeast
         case "added_within": self = .addedWithin
         case "played_within": self = .playedWithin
+        case "plays": self = .plays
+        case "played_during": self = .playedDuring
+        case "released": self = .released
         case "of_kind": self = .ofKind
         case "artists": self = .artists
         case "albums": self = .albums
@@ -7318,6 +7372,9 @@ public enum PredicateName: RawRepresentable, Codable, Hashable, Sendable {
         case .ratedAtLeast: return "rated_at_least"
         case .addedWithin: return "added_within"
         case .playedWithin: return "played_within"
+        case .plays: return "plays"
+        case .playedDuring: return "played_during"
+        case .released: return "released"
         case .ofKind: return "of_kind"
         case .artists: return "artists"
         case .albums: return "albums"
@@ -7553,6 +7610,7 @@ public struct RecordPlayed: Codable, Hashable, Sendable {
     public var durationMs: Int64
     public var imageId: RitornelID<IDKinds.image>?
     public var peakYear: Int64?
+    public var playCount: Int64?
     public var plays: Int64
     public var quality: Quality?
     public var ref: AlbumRef
@@ -7560,11 +7618,12 @@ public struct RecordPlayed: Codable, Hashable, Sendable {
     public var trackCount: Int64
     public var versionCount: Int64
     public var year: Int64?
-    public init(artistCredit: Credit? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, peakYear: Int64? = nil, plays: Int64, quality: Quality? = nil, ref: AlbumRef, title: String? = nil, trackCount: Int64, versionCount: Int64, year: Int64? = nil) {
+    public init(artistCredit: Credit? = nil, durationMs: Int64, imageId: RitornelID<IDKinds.image>? = nil, peakYear: Int64? = nil, playCount: Int64? = nil, plays: Int64, quality: Quality? = nil, ref: AlbumRef, title: String? = nil, trackCount: Int64, versionCount: Int64, year: Int64? = nil) {
         self.artistCredit = artistCredit
         self.durationMs = durationMs
         self.imageId = imageId
         self.peakYear = peakYear
+        self.playCount = playCount
         self.plays = plays
         self.quality = quality
         self.ref = ref
