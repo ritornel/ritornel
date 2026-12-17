@@ -61,5 +61,20 @@
       matchUpdateTypes: ["major", "minor"],
       dependencyDashboardApproval: true,
     },
+    // So that a held minor does not take the place of a patch: Renovate
+    // otherwise offers only the highest of the two.
+    {
+      matchPackageNames: [
+        "sha1",
+        "tokio-tungstenite",
+        "if-addrs",
+        "ashpd",
+        "windows",
+        "windows-sys",
+        "rusqlite",
+        "lofty",
+      ],
+      separateMinorPatch: true,
+    },
   ],
 }
