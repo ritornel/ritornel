@@ -30,9 +30,9 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.13", default-fe
 
 # The connection runs on Tokio, as ritornel-client's does; covers come over
 # HTTP from the server on the same runtime.
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
-hyper = { version = "=1.12.0", features = ["client", "http1"] }
-hyper-util = { version = "=0.1.21", features = ["tokio"] }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+hyper = { version = "=1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
 http-body-util = "=0.1.5"
 futures = "=0.3.34"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
@@ -40,12 +40,12 @@ serde_json = "=1.0.157"
 # Same-directory temporary files for atomic preference updates.
 tempfile = "=3.27.0"
 # Folding names as the server does, for type-to-find's lozenge (`find.rs`).
-unicode-normalization = "=0.1.25"
+unicode-normalization = "=0.1.26"
 # Word and character boundaries in the search field (`input.rs`).
-unicode-segmentation = "=1.13.3"
+unicode-segmentation = "=1.14.0"
 # Dates and times in the system's zone, and the zones a person may choose,
 # for Settings (`settings/words.rs`), as the engine reads them.
-jiff = "=0.2.43"
+jiff = "=0.2.46"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The system's own context menu: an NSMenu popped up over GPUI's view.

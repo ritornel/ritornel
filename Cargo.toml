@@ -46,7 +46,7 @@ publish = false
 [workspace.dependencies]
 # Scheme 1 hashes the packets and codec headers delivered by these demuxers.
 symphonia = { version = "=0.6.1", default-features = false }
-blake3 = "=1.8.7"
+blake3 = "=1.8.9"
 ritornel-audio = { path = "crates/ritornel-audio" }
 ritornel-build = { path = "crates/ritornel-build" }
 ritornel-contract = { path = "crates/ritornel-contract" }
@@ -71,7 +71,7 @@ mtp-rs = "0.43.1"
 # The Last.fm crate that `ritornel-lastfm` stands on: sign-in, a
 # history read with every page checked, loved tracks and scrobbling. Pinned
 # exactly. Before 1.0 a minor release may add or break, and a patch fixes.
-scrobl = "=0.3.0"
+scrobl = "=0.3.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
