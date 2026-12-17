@@ -43,6 +43,7 @@ pub(crate) const KEYS: Keys = Keys {
     hide_others: &["alt-cmd-h"],
     minimize: &["cmd-m"],
     back: &["cmd-[", "cmd-left"],
+    forward: &["cmd-]", "cmd-right"],
     skip: held(false, true),
     word_left: &["alt-left"],
     word_right: &["alt-right"],
@@ -400,15 +401,16 @@ thread_local! {
 
 thread_local! {
     /// The swipe across under way, and whether the scroll being handled now
-    /// asks to go back.
+    /// asks to navigate.
     static SWIPE: std::cell::RefCell<crate::swipe::Gesture> = std::cell::RefCell::default();
-    static SWIPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SWIPED: std::cell::Cell<Option<gpui::NavigationDirection>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn reset_scroll_state() {
     LAST_SCROLL.with(|last| last.set(None));
     SWIPE.with(|swipe| *swipe.borrow_mut() = crate::swipe::Gesture::default());
-    SWIPED.with(|swiped| swiped.set(false));
+    SWIPED.with(|swiped| swiped.set(None));
 }
 
 /// Registers the main window's AppKit window number and clears any prior
@@ -425,12 +427,12 @@ pub(crate) fn forget_main_window() {
     reset_scroll_state();
 }
 
-/// Whether the scroll being handled asks to go back. The monitor sees every
+/// Whether the scroll being handled asks to navigate. The monitor sees every
 /// window's scrolls, and the main window hears only its own, so the answer
 /// holds for that one scroll: a swipe in Settings, or over something that
 /// keeps its scroll, does not wait to send the main window back on the next.
-pub(crate) fn swiped_back() -> bool {
-    SWIPED.with(|swiped| swiped.replace(false))
+pub(crate) fn swiped() -> Option<gpui::NavigationDirection> {
+    SWIPED.with(std::cell::Cell::take)
 }
 
 /// From `NSEventPhase`'s bits.
@@ -477,7 +479,7 @@ fn watch_scrolls() {
                 timestamp: ns.timestamp(),
             }));
         });
-        // A swipe across, for Back (`swipe.rs`): with natural scrolling the
+        // A swipe across, for navigation (`swipe.rs`): with natural scrolling the
         // delta is the way the fingers went; without it, the other way.
         let gesture = if !ns.momentumPhase().is_empty() {
             crate::swipe::Phase::Other
@@ -494,12 +496,12 @@ fn watch_scrolls() {
         } else {
             -across
         };
-        let back = SWIPE.with(|swipe| {
+        let direction = SWIPE.with(|swipe| {
             swipe
                 .borrow_mut()
                 .scroll(gesture, right, ns.scrollingDeltaY())
         });
-        SWIPED.with(|swiped| swiped.set(back));
+        SWIPED.with(|swiped| swiped.set(direction));
         event.as_ptr()
     });
     // SAFETY: the block returns the event it was given, a valid pointer.

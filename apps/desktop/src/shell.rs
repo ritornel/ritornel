@@ -19,11 +19,13 @@ use gpui::{
     StyledImage, Subscription, Window, div, img, linear_color_stop, linear_gradient, px,
 };
 
+use gpui::NavigationDirection::{self, Back as Previous, Forward as Next};
+
 use crate::album::{Album, AlbumEvent};
 use crate::artist::{Artist, ArtistEvent};
 use crate::bar::{PlayerBar, ScrubBar, ScrubSlot, scrub_overlay};
 use crate::devices::{Devices, DevicesPage};
-use crate::frame::{self, Back, Find, LeanBack, ToggleUpNext};
+use crate::frame::{self, Back, Find, Forward, LeanBack, ToggleUpNext};
 use crate::frost;
 use crate::history::HistoryPage;
 use crate::link::Link;
@@ -35,15 +37,15 @@ use crate::search::{SearchBox, SearchEvent};
 use crate::stage::{History, Place, Tab};
 use crate::theme;
 use crate::upnext::{self, UpNextCard};
-use crate::wall::{OpenAlbum, PLAYER_BAR, TITLE_BAR, TileRow, Wall};
+use crate::wall::{OpenAlbum, PLAYER_BAR, Subject, TITLE_BAR, TileRow, Visit, Wall, WallKind};
 use ritornel_contract::{Id, SkipDirection};
 
 /// Where a cover is going, known once the page it goes to is ready.
 enum Target {
     /// The large cover of an album page.
     Album(Entity<Album>),
-    /// A tile of the wall, by its row.
-    Wall(usize),
+    /// A tile tracked through layout and catalog changes.
+    Wall(Subject),
     /// A record on a page, as its landings know it.
     Landing(Rc<Landings>, Id),
     /// An artist's portrait at the right end of their banner.
@@ -88,8 +90,8 @@ struct Carry {
 /// Where an album's cover came from, for it to travel back to on Back.
 #[derive(Clone)]
 pub(crate) enum Came {
-    /// A tile of the wall, by its row.
-    Wall(usize),
+    /// A tile of the wall.
+    Wall,
     /// A record on another page: its landings know where.
     Page(Rc<Landings>),
 }
@@ -104,11 +106,10 @@ pub(crate) struct Takeoff {
 /// A page of the window, kept whole in the way back.
 pub(crate) enum Page {
     /// The Library: its wall is one entity for the app's life.
-    Library,
-    /// An album's page, and where its cover came from, to travel back to.
+    Library { visit: Visit, detour: bool },
+    /// An album's page.
     Album {
         album: Entity<Album>,
-        from: Option<Came>,
         _events: Subscription,
     },
     /// An artist's page, and whether it was opened from their tile on the
@@ -129,7 +130,7 @@ pub(crate) enum Page {
 impl Place for Page {
     fn tab(&self) -> Tab {
         match self {
-            Self::Library | Self::Album { .. } | Self::Artist { .. } => Tab::Library,
+            Self::Library { .. } | Self::Album { .. } | Self::Artist { .. } => Tab::Library,
             Self::History(_) => Tab::History,
             Self::Devices(_) => Tab::Devices,
             Self::NotBuilt(tab) => *tab,
@@ -138,7 +139,13 @@ impl Place for Page {
 
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Library, Self::Library) => true,
+            (
+                Self::Library { visit, detour },
+                Self::Library {
+                    visit: other,
+                    detour: linked,
+                },
+            ) => visit.kind == other.kind && detour == linked,
             (Self::Album { album, .. }, Self::Album { album: other, .. }) => album == other,
             (Self::Artist { artist, .. }, Self::Artist { artist: other, .. }) => artist == other,
             (Self::History(_), Self::History(_)) | (Self::Devices(_), Self::Devices(_)) => true,
@@ -162,7 +169,7 @@ enum Shown {
 impl Shown {
     fn of(page: &Page) -> Self {
         match page {
-            Page::Library => Self::Wall,
+            Page::Library { .. } => Self::Wall,
             Page::Album { album, .. } => Self::Album(album.clone()),
             Page::Artist { artist, .. } => Self::Artist(artist.clone()),
             Page::History(history) => Self::History(history.clone()),
@@ -274,6 +281,9 @@ pub(crate) struct Shell {
     bar: Entity<PlayerBar>,
     search: Entity<SearchBox>,
     pages: History<Page>,
+    /// Last explicit Library choice, independent of links and history traversal.
+    library: Visit,
+    _choice: Subscription,
     /// Whether the pointer is on the title bar's connection, which then
     /// says how the library is reached.
     connection_hovered: bool,
@@ -347,6 +357,9 @@ impl Render for MainWindow {
             .track_focus(&focus)
             .key_context("Ritornel")
             .on_action(window.listener_for(&self.shell, |s, _: &Back, w, cx| s.back(w, cx)))
+            .on_action(
+                window.listener_for(&self.shell, |s, _: &Forward, w, cx| s.travel(Next, w, cx)),
+            )
             // Disabled while Lean back is open or closing.
             .on_action(
                 window.listener_for(&self.shell, |s, _: &ToggleUpNext, _, cx| {
@@ -386,6 +399,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let open = cx.subscribe_in(&wall, window, Self::on_open);
+        let library = wall.update(cx, |wall, _| wall.visit());
+        let choice = cx.subscribe(&wall, Self::chosen);
         let to_artist = cx.subscribe_in(
             &wall,
             window,
@@ -450,7 +465,12 @@ impl Shell {
             devices,
             bar,
             search,
-            pages: History::new(Page::Library),
+            pages: History::new(Page::Library {
+                visit: library.clone(),
+                detour: false,
+            }),
+            library,
+            _choice: choice,
             connection_hovered: false,
             arrival,
             leaving: None,
@@ -567,7 +587,9 @@ impl Shell {
             };
             let handled = match self.pages.current() {
                 Page::Devices(d) => d.update(cx, |d, cx| d.key(keys, cx)),
-                Page::Library if at_root => self.wall.update(cx, |w, cx| w.key(event, window, cx)),
+                Page::Library { .. } if at_root => {
+                    self.wall.update(cx, |w, cx| w.key(event, window, cx))
+                }
                 Page::Album { album, .. } if at_root => scroll(&album.read(cx).scroll.clone(), cx),
                 Page::Artist { artist, .. } if at_root => {
                     scroll(&artist.read(cx).scroll.clone(), cx)
@@ -698,14 +720,6 @@ impl Shell {
         true
     }
 
-    /// The album page open, if one is, and where its cover came from.
-    fn album(&self) -> Option<(&Entity<Album>, Option<&Came>)> {
-        match self.pages.current() {
-            Page::Album { album, from, .. } => Some((album, from.as_ref())),
-            _ => None,
-        }
-    }
-
     /// The artist whose page is open, if one is.
     pub(crate) fn artist_here(&self, cx: &gpui::App) -> Option<Id> {
         match self.pages.current() {
@@ -721,7 +735,10 @@ impl Shell {
 
     /// The album page open, if one is.
     pub(crate) fn album_page(&self) -> Option<Entity<Album>> {
-        self.album().map(|(album, _)| album.clone())
+        match self.pages.current() {
+            Page::Album { album, .. } => Some(album.clone()),
+            _ => None,
+        }
     }
 
     /// The devices page open, if it is.
@@ -734,6 +751,7 @@ impl Shell {
     }
 
     /// The artist page open, if one is.
+    #[cfg(feature = "dev-tools")]
     pub(crate) fn artist_page(&self) -> Option<Entity<Artist>> {
         match self.pages.current() {
             Page::Artist { artist, .. } => Some(artist.clone()),
@@ -789,13 +807,7 @@ impl Shell {
         if let Shown::Devices(devices) = &left {
             self.left_devices = Some(devices.clone());
         }
-        // Keep the nearest pages in back history warm for instant Back; drop
-        // cached pictures on deeper pages so deep navigation chains do not pin VRAM.
-        const BEHIND_KEEP: usize = 2;
-        let behind = self.pages.behind();
-        let trim_count = behind.len().saturating_sub(BEHIND_KEEP);
-        let deep: Vec<Shown> = behind.iter().take(trim_count).map(Shown::of).collect();
-        for page in deep {
+        for page in self.pages.distant().map(Shown::of) {
             match page {
                 Shown::Album(album) => album.update(cx, |album, cx| album.trim_behind(cx)),
                 Shown::Artist(artist) => artist.update(cx, |artist, cx| artist.trim_behind(cx)),
@@ -804,9 +816,11 @@ impl Shell {
         }
         let hold = left.bannered() && now.bannered() && left_top < 8. && now.top(cx) < 8. && !still;
         let entrance = matches!(now, Shown::Artist(_)) && !hold;
-        let arrival = Arrival::new(hold, entrance, still);
+        let same_wall = matches!((&left, &now), (Shown::Wall, Shown::Wall));
+        let arrival = Arrival::new(hold, entrance, still || same_wall);
         let opacity = self.arrival.at(arrival.started).0;
-        self.leaving = (!still && opacity > 0.).then_some((left, opacity));
+        // Two visits draw through the same wall. Never render it twice.
+        self.leaving = (!still && !same_wall && opacity > 0.).then_some((left, opacity));
         self.arrival = arrival;
         // Leaving a page that borrowed its colour for one that has none,
         // the colour ebbs away as the page leaves.
@@ -817,10 +831,45 @@ impl Shell {
         cx.notify();
     }
 
+    fn chosen(&mut self, wall: Entity<Wall>, choice: &crate::wall::Choice, cx: &mut Context<Self>) {
+        let Page::Library { visit, .. } = self.pages.current_mut() else {
+            return;
+        };
+        *visit = choice.0.clone();
+        self.library = wall.update(cx, |wall, _| wall.visit());
+        // A collection opens a visit. Sorting edits the current visit.
+        if visit.kind == self.library.kind {
+            *visit = self.library.clone();
+            return;
+        }
+        self.finish_carry(cx);
+        self.pages.go(Page::Library {
+            visit: self.library.clone(),
+            detour: false,
+        });
+        self.moved(Shown::Wall, 0., cx);
+    }
+
+    fn leave(&mut self, cx: &mut Context<Self>) -> Shown {
+        if let Page::Library { visit, detour } = self.pages.current_mut() {
+            *visit = self.wall.update(cx, |wall, _| wall.leave());
+            if !*detour && self.library.same_view(visit) {
+                self.library = visit.clone();
+            }
+        }
+        self.shown()
+    }
+
+    fn restore_wall(&self, cx: &mut Context<Self>) {
+        if let Page::Library { visit, .. } = self.pages.current() {
+            self.wall.update(cx, |wall, cx| wall.restore(visit, cx));
+        }
+    }
+
     /// Goes to a tab, as clicking it does. The lit tab's own page opens nothing.
     pub(crate) fn go(&mut self, tab: Tab, cx: &mut Context<Self>) {
         let open = match (tab, self.pages.current()) {
-            (Tab::Library, Page::Library)
+            (Tab::Library, Page::Library { detour: false, .. })
             | (Tab::History, Page::History(_))
             | (Tab::Devices, Page::Devices(_)) => true,
             (_, Page::NotBuilt(open)) => *open == tab,
@@ -830,7 +879,10 @@ impl Shell {
             return;
         }
         let page = match tab {
-            Tab::Library => Page::Library,
+            Tab::Library => Page::Library {
+                visit: self.library.clone(),
+                detour: false,
+            },
             Tab::History => {
                 let link = self.link.clone();
                 Page::History(cx.new(|cx| HistoryPage::new(&link, cx)))
@@ -843,10 +895,11 @@ impl Shell {
             _ => Page::NotBuilt(tab),
         };
         self.finish_carry(cx);
-        let left = self.shown();
+        let left = self.leave(cx);
         let left_top = left.top(cx);
         let carried = self.carry_cover_from(&left, cx);
         self.pages.go(page);
+        self.restore_wall(cx);
         self.aim_carried(carried, &left, cx);
         self.moved(left, left_top, cx);
     }
@@ -858,18 +911,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open(Arc::clone(&event.row), event.index, event.art, window, cx);
+        self.open(Arc::clone(&event.row), event.art, window, cx);
     }
 
     pub(crate) fn open(
         &mut self,
         row: Arc<TileRow>,
-        index: usize,
         from: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.pages.current(), Page::Library) {
+        if !matches!(self.pages.current(), Page::Library { .. }) {
             return;
         }
         let small = row
@@ -881,7 +933,7 @@ impl Shell {
             .and_then(|art| self.wall.read(cx).covers.colors.get(&art).copied())
             .map_or(row.soft, theme::ground);
         let takeoff = Takeoff {
-            came: Came::Wall(index),
+            came: Came::Wall,
             from,
             ground,
         };
@@ -930,51 +982,47 @@ impl Shell {
             )
         });
         let events = cx.subscribe_in(&album, window, Self::on_album);
-        let left = self.shown();
+        let left = self.leave(cx);
         let left_top = left.top(cx);
         let carried = if flight.is_none() {
             self.carry_cover_from(&left, cx)
         } else {
             None
         };
-        let came = flight.map(|takeoff| {
-            if !still {
-                // The cover clicked is hidden where it was, and its place
-                // on the page, until it lands.
-                let mut hidden = vec![Hidden::Album(album.clone())];
-                match &takeoff.came {
-                    Came::Wall(index) => {
-                        let index = *index;
-                        self.wall.update(cx, |wall, _| wall.away = Some(index));
-                        hidden.push(Hidden::Wall);
-                    }
-                    Came::Page(landings) => {
-                        landings.away.set(Some(row.id));
-                        hidden.push(Hidden::Landing(Rc::clone(landings)));
-                    }
+        if let Some(takeoff) = flight.filter(|_| !still) {
+            // The cover clicked is hidden where it was, and its place
+            // on the page, until it lands.
+            let mut hidden = vec![Hidden::Album(album.clone())];
+            match &takeoff.came {
+                Came::Wall => {
+                    self.wall
+                        .update(cx, |wall, _| wall.away = Some(row.subject));
+                    hidden.push(Hidden::Wall);
                 }
-                album.update(cx, |album, _| album.cover_away = true);
-                self.carry = Some(Carry {
-                    image: small.clone(),
-                    ground: takeoff.ground,
-                    from: takeoff.from,
-                    radius: (10., 12.),
-                    round: (false, false),
-                    shadow: (0., 1.),
-                    to_image: None,
-                    target: Target::Album(album.clone()),
-                    phase: Phase::Waiting,
-                    back: false,
-                    hidden,
-                    started: Instant::now(),
-                    frames: Vec::new(),
-                });
+                Came::Page(landings) => {
+                    landings.away.set(Some(row.id));
+                    hidden.push(Hidden::Landing(Rc::clone(landings)));
+                }
             }
-            takeoff.came
-        });
+            album.update(cx, |album, _| album.cover_away = true);
+            self.carry = Some(Carry {
+                image: small.clone(),
+                ground: takeoff.ground,
+                from: takeoff.from,
+                radius: (10., 12.),
+                round: (false, false),
+                shadow: (0., 1.),
+                to_image: None,
+                target: Target::Album(album.clone()),
+                phase: Phase::Waiting,
+                back: false,
+                hidden,
+                started: Instant::now(),
+                frames: Vec::new(),
+            });
+        }
         self.pages.go(Page::Album {
             album,
-            from: came,
             _events: events,
         });
         self.aim_carried(carried, &left, cx);
@@ -1096,23 +1144,24 @@ impl Shell {
         let link = self.link.clone();
         let page = cx.new(|cx| Artist::new(net, &link, player, artist, name, cx));
         let events = cx.subscribe_in(&page, window, Self::on_artist);
-        let left = self.shown();
+        let left = self.leave(cx);
         let left_top = left.top(cx);
         let carried = self.carry_cover_from(&left, cx);
         let from_wall = matches!(
             &takeoff,
             Some(Takeoff {
-                came: Came::Wall(_),
+                came: Came::Wall,
                 ..
             })
         );
         let flies = match takeoff {
             Some(Takeoff {
-                came: Came::Wall(index),
+                came: Came::Wall,
                 from,
                 ground,
             }) if !crate::platform::reduce_motion() => {
-                self.wall.update(cx, |wall, _| wall.away = Some(index));
+                self.wall
+                    .update(cx, |wall, _| wall.away = Some(Subject::Artist(artist)));
                 page.update(cx, |page, _| page.portrait_away = true);
                 self.carry = Some(Carry {
                     image: small,
@@ -1169,14 +1218,7 @@ impl Shell {
         let Shown::Artist(page) = left else {
             return false;
         };
-        let from_wall = matches!(
-            self.pages.current(),
-            Page::Artist {
-                from_wall: true,
-                ..
-            }
-        );
-        if crate::platform::reduce_motion() || !from_wall {
+        if crate::platform::reduce_motion() {
             return false;
         }
         let (artist, top, portrait) = {
@@ -1189,7 +1231,7 @@ impl Shell {
         // Only to a tile that can be seen where the wall was left.
         let bottom = f32::from(window.viewport_size().height) - PLAYER_BAR;
         let found = self.wall.update(cx, |wall, _| {
-            let index = wall.index_of(artist)?;
+            let index = wall.index_of(Subject::Artist(artist))?;
             let tile = wall.art_bounds(index)?;
             if !moves::seen(tile, TITLE_BAR, bottom) {
                 return None;
@@ -1200,10 +1242,10 @@ impl Shell {
                 .art
                 .and_then(|art| wall.covers.colors.get(&art).copied())
                 .map_or(row.soft, theme::ground);
-            wall.away = Some(index);
-            Some((index, image, ground))
+            wall.away = Some(Subject::Artist(artist));
+            Some((image, ground))
         });
-        let Some((index, image, ground)) = found else {
+        let Some((image, ground)) = found else {
             return false;
         };
         page.update(cx, |page, _| page.portrait_away = true);
@@ -1215,7 +1257,7 @@ impl Shell {
             round: (false, true),
             shadow: (0., 0.),
             to_image: image,
-            target: Target::Wall(index),
+            target: Target::Wall(Subject::Artist(artist)),
             phase: Phase::Waiting,
             back: true,
             hidden: vec![Hidden::Wall, Hidden::Portrait(page.clone())],
@@ -1257,15 +1299,23 @@ impl Shell {
             // Up to all the artists: back, when the wall is the page before,
             // the artist marked there; otherwise the Artists wall at them.
             ArtistEvent::Up(artist) => {
-                if matches!(self.pages.previous(), Some(Page::Library)) {
+                if matches!(
+                    self.pages.previous(),
+                    Some(Page::Library { visit, .. }) if visit.kind == WallKind::Artists
+                ) {
                     self.back(window, cx);
                 } else {
                     self.finish_carry(cx);
-                    let left = self.shown();
+                    let left = self.leave(cx);
                     let left_top = left.top(cx);
-                    self.pages.go(Page::Library);
-                    let artist = *artist;
-                    self.wall.update(cx, |wall, cx| wall.reveal(artist, cx));
+                    let visit = self.wall.update(cx, |wall, cx| {
+                        wall.reveal(*artist, cx);
+                        wall.visit()
+                    });
+                    self.pages.go(Page::Library {
+                        visit,
+                        detour: true,
+                    });
                     self.moved(left, left_top, cx);
                 }
             }
@@ -1314,14 +1364,12 @@ impl Shell {
         let Shown::Album(album) = left else { return };
         let record = album.read(cx).row.id;
         carry.target = match self.pages.current() {
-            Page::Library => match self.wall.read(cx).index_of(record) {
-                Some(index) => {
-                    self.wall.update(cx, |wall, _| wall.away = Some(index));
-                    carry.hidden.push(Hidden::Wall);
-                    Target::Wall(index)
-                }
-                None => Target::Nowhere,
-            },
+            Page::Library { .. } => {
+                let subject = album.read(cx).row.subject;
+                self.wall.update(cx, |wall, _| wall.away = Some(subject));
+                carry.hidden.push(Hidden::Wall);
+                Target::Wall(subject)
+            }
             Page::Artist { artist, .. } => {
                 let landings = Rc::clone(&artist.read(cx).landings);
                 landings.away.set(Some(record));
@@ -1435,7 +1483,7 @@ impl Shell {
 
     fn traced(&self, how: &str, cx: &gpui::App) {
         let page = match self.pages.current() {
-            Page::Library => format!("the {} wall", self.wall.read(cx).kind.name()),
+            Page::Library { .. } => format!("the {} wall", self.wall.read(cx).kind.name()),
             Page::Album { album, .. } => format!("album “{}”", album.read(cx).row.title),
             Page::Artist { artist, .. } => format!("artist {}", artist.read(cx).artist_id),
             Page::History(_) => "History".to_owned(),
@@ -1458,57 +1506,65 @@ impl Shell {
             Some((wall.row(index)?, wall.art_bounds(index)?))
         });
         if let Some((row, art)) = found {
-            self.open(row, index, art, window, cx);
+            self.open(row, art, window, cx);
         }
     }
 
-    /// Back: the page before, exactly as it was left. From an album, its
-    /// cover travels home: to its tile on the wall, or its record on the
-    /// page before.
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Out of Lean back, while it is open.
-        if self.close_lean(cx) {
+        self.travel(Previous, window, cx);
+    }
+
+    fn travel(
+        &mut self,
+        direction: NavigationDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lean.is_some() {
+            if direction == Previous {
+                self.close_lean(cx);
+            }
             return;
         }
-        if !self.pages.can_go_back() {
+        if !self.pages.can_move(direction) {
             return;
         }
+        self.search
+            .update(cx, |search, cx| search.close(window, cx));
+        window.focus(&self.focus, cx);
         self.finish_carry(cx);
-        let left = self.shown();
+        let left = self.leave(cx);
         let left_top = left.top(cx);
-        let came = self.album().and_then(|(_, from)| from.cloned());
-        let leaving_artist = self.artist_page().map(|page| page.read(cx).artist_id);
-        let back_to_wall = matches!(self.pages.previous(), Some(Page::Library));
-        let mut carried = self.carry_cover_from(&left, cx);
-        let flies_home = back_to_wall && self.carry_portrait_home(&left, window, cx);
-        self.pages.back();
-        // Back on the wall from an artist's page, theirs settles into place,
-        // unless their picture flies home to it.
-        if back_to_wall
-            && !flies_home
-            && let Some(artist) = leaving_artist
+        let carried = self.carry_cover_from(&left, cx);
+        let portrait = matches!(
+            self.pages.travel(direction),
+            Some(Page::Artist {
+                from_wall: true,
+                ..
+            })
+        );
+        self.restore_wall(cx);
+        if direction == Previous
+            && matches!(self.pages.current(), Page::Library { .. })
+            && let Shown::Artist(artist) = &left
+            && !(portrait && self.carry_portrait_home(&left, window, cx))
         {
+            let artist = artist.read(cx).artist_id;
             self.wall.update(cx, |wall, cx| wall.settle(artist, cx));
-        }
-        // Home to the tile it came from, which may not be the one the wall
-        // would find first.
-        if let (Some(carry), Some(Came::Wall(index))) = (carried.as_mut(), &came)
-            && back_to_wall
-        {
-            let index = *index;
-            self.wall.update(cx, |wall, _| wall.away = Some(index));
-            carry.hidden.push(Hidden::Wall);
-            carry.target = Target::Wall(index);
-            self.carry = carried.take();
         }
         self.aim_carried(carried, &left, cx);
         self.moved(left, left_top, cx);
     }
 
+    fn tile_bounds(&self, subject: Subject, cx: &gpui::App) -> Option<Bounds<Pixels>> {
+        let wall = self.wall.read(cx);
+        wall.art_bounds(wall.index_of(subject)?)
+    }
+
     /// The page is ready: a cover waiting for it is aimed at where its
     /// target rests now, before the page hops (`stage.ready`).
     fn aim(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
-        let Some(carry) = &mut self.carry else { return };
+        let Some(carry) = &self.carry else { return };
         if !matches!(carry.phase, Phase::Waiting) {
             return;
         }
@@ -1518,7 +1574,7 @@ impl Shell {
                 height,
                 cx,
             )),
-            Target::Wall(index) => self.wall.read(cx).art_bounds(*index),
+            Target::Wall(subject) => self.tile_bounds(*subject, cx),
             Target::Landing(landings, record) => landings.bounds(*record),
             Target::Portrait(artist) => artist
                 .read(cx)
@@ -1527,6 +1583,7 @@ impl Shell {
             Target::Nowhere => None,
         };
         let now = Instant::now();
+        let Some(carry) = &mut self.carry else { return };
         carry.phase = match to.filter(|to| moves::seen(*to, TITLE_BAR, height - PLAYER_BAR)) {
             Some(to) => {
                 carry.radius.1 = match carry.target {
@@ -1931,13 +1988,17 @@ impl Render for Shell {
 
         // The page that arrives is shown once it is ready, or after a
         // quarter of a second as it is; a cover waiting for it is aimed then.
+        let ready = || match shown {
+            Shown::Wall => self.wall.read(cx).ready(),
+            _ => shown.ready(cx),
+        };
         if self.arrival.ready.is_none()
-            && (shown.ready(cx) || now.duration_since(self.arrival.started) >= moves::READY_WITHIN)
+            && (ready() || now.duration_since(self.arrival.started) >= moves::READY_WITHIN)
         {
             crate::debug(format_args!(
                 "page: shown after {:.0} ms{}",
                 moves::since(self.arrival.started, now),
-                if shown.ready(cx) { "" } else { ", not ready" }
+                if ready() { "" } else { ", not ready" }
             ));
             self.arrival.ready = Some(now);
             self.aim(width, height, cx);
@@ -2108,11 +2169,19 @@ impl Render for Shell {
         // again on the frame it comes back, after the cover was aimed, and
         // a window resized meanwhile moves the banner's picture.
         let retarget = match self.carry.as_ref().map(|carry| &carry.target) {
-            Some(Target::Wall(index)) => self.wall.read(cx).art_bounds(*index),
+            Some(Target::Wall(subject)) => self.tile_bounds(*subject, cx),
             Some(Target::Portrait(_)) => Some(Self::portrait_bounds(width, 0.)),
             _ => None,
         };
         if let Some(carry) = &mut self.carry {
+            if retarget.is_none()
+                && matches!(carry.target, Target::Wall(_))
+                && matches!(carry.phase, Phase::Flying { .. } | Phase::Holding { .. })
+            {
+                // The catalog changed mid-flight. Fade at the current position.
+                carry.from = moves::flight_at(carry.phase, carry.from, now).0;
+                carry.phase = Phase::Dropping { start: now };
+            }
             if let (Some(bounds), Phase::Flying { to, .. } | Phase::Holding { to }) =
                 (retarget, &mut carry.phase)
             {
@@ -2303,16 +2372,19 @@ impl Render for Shell {
             .map(|notice| crate::bar::toast(notice, width, still, window));
 
         div()
-            // A two-finger swipe to the right is Back (`swipe.rs`).
+            // Two-finger swipes and mouse navigation buttons.
             .on_scroll(cx.listener(|shell, _: &gpui::ScrollEvent, window, cx| {
-                if crate::platform::swiped_back() {
-                    shell.back(window, cx);
+                if let Some(direction) = crate::platform::swiped() {
+                    shell.travel(direction, window, cx);
                 }
             }))
-            // The mouse's back button.
             .on_mouse_down(
-                gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
+                gpui::MouseButton::Navigate(Previous),
                 cx.listener(|shell, _, window, cx| shell.back(window, cx)),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(Next),
+                cx.listener(|shell, _, window, cx| shell.travel(Next, window, cx)),
             )
             .relative()
             .size_full()
@@ -2332,7 +2404,8 @@ impl Render for Shell {
                     .flex()
                     .flex_col()
                     .child(frame::title_bar(
-                        self.pages.can_go_back(),
+                        self.pages.can_move(Previous),
+                        self.pages.can_move(Next),
                         self.pages.current().tab(),
                         Shown::of(self.pages.current()).bannered(),
                         server,
@@ -2343,6 +2416,7 @@ impl Render for Shell {
                             badge: self.devices.read(cx).badge(),
                         },
                         cx.listener(|shell, _, window, cx| shell.back(window, cx)),
+                        cx.listener(|shell, _, window, cx| shell.travel(Next, window, cx)),
                         on_tab,
                     ))
                     .child(div().flex_1().min_h_0().child(content))
@@ -2724,6 +2798,56 @@ mod scrub_isolation_tests {
             },
             cx,
         )
+    }
+
+    #[gpui::test]
+    fn library_visits_survive_search_and_playback(cx: &mut gpui::TestAppContext) {
+        let (Mounted { shell, link, .. }, cx) = mount_main(cx);
+        let wall = shell.read_with(cx, |s, _| s.wall.clone());
+        let player = shell.read_with(cx, |s, _| s.player.clone());
+        wall.update(cx, |w, cx| w.choose(WallKind::Albums, None, cx));
+        wall.update(cx, |w, _| w.top = 320.);
+        shell.update(cx, |s, cx| s.go(Tab::History, cx));
+        shell.update(cx, |s, cx| s.go(Tab::Library, cx));
+        wall.update(cx, |w, _| w.top = 800.);
+        wall.update(cx, |w, cx| w.choose(WallKind::Artists, None, cx));
+        let travel = |cx: &mut gpui::VisualTestContext, direction| {
+            shell.update_in(cx, |s, window, cx| s.travel(direction, window, cx));
+            wall.read_with(cx, |w, _| (w.kind, w.top))
+        };
+        assert_eq!(travel(cx, Previous), (WallKind::Albums, 800.));
+        travel(cx, Previous);
+        assert_eq!(travel(cx, Previous), (WallKind::Albums, 320.));
+        let entry = Id::from_bytes([29; 16]);
+        link.update(cx, |_, cx| {
+            cx.emit(LinkEvent::Server(Event::Playback(Box::new(
+                PlaybackEvent {
+                    player_id: None,
+                    state: playback_state(2, "playing", entry, 5_000),
+                },
+            ))));
+        });
+        shell.update(cx, |s, cx| s.toggle_card(Some(true), cx));
+        cx.dispatch_action(crate::frame::Find);
+        assert!(cx.update(|window, cx| shell.read(cx).search.read(cx).focused(window, cx)));
+        cx.dispatch_action(crate::frame::Forward);
+        assert!(shell.read_with(cx, |s, _| matches!(s.pages.current(), Page::History(_))));
+        assert_eq!(travel(cx, Next), (WallKind::Albums, 800.));
+        assert_eq!(travel(cx, Next).0, WallKind::Artists);
+        assert!(cx.update(|window, cx| shell.read(cx).focus.is_focused(window)));
+        player.read_with(cx, |player, _| {
+            let state = player
+                .state
+                .as_ref()
+                .unwrap_or_else(|| unreachable!("playing"));
+            assert_eq!(state.entry_id, Some(entry.into()));
+            assert_eq!((state.queue_revision, state.queue_length), (1, 2));
+        });
+        travel(cx, Previous);
+        shell.update(cx, |s, cx| s.go(Tab::Playlists, cx));
+        assert!(!shell.read_with(cx, |s, _| s.pages.can_move(Next)));
+        shell.update(cx, |s, cx| s.go(Tab::Library, cx));
+        assert_eq!(wall.read_with(cx, |w, _| w.kind), WallKind::Artists);
     }
 
     #[gpui::test]
@@ -3664,23 +3788,19 @@ mod scrub_isolation_tests {
         cx.dispatch_action(crate::frame::ToggleUpNext);
         assert!(cx.refresh().is_ok());
         assert!(player.read_with(cx, |p, _| p.open));
-        let mut closed_via_key = false;
-        if !crate::platform::CHROME.menu_bar {
-            // Skip the non-macOS title-bar Menu button so Enter doesn't open app menus.
-            press(cx, "tab");
-        }
-        for _ in 0..20 {
-            press(cx, "tab");
-            if cx.update(|window, cx| window.focused(cx)) != Some(root.clone()) {
-                let was_open = player.read_with(cx, |p, _| p.open);
-                press(cx, "enter");
-                if was_open && !player.read_with(cx, |p, _| p.open) {
-                    closed_via_key = true;
-                    break;
-                }
-            }
-        }
-        assert!(closed_via_key, "Tab+Enter closed Up next via Close button");
+        // Search ends the title bar's tab order. This empty Library has no
+        // stops before the card. Activating every stop would retrace history.
+        cx.dispatch_action(crate::frame::Find);
+        press(cx, "tab");
+        assert_ne!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root.clone())
+        );
+        press(cx, "enter");
+        assert!(
+            !player.read_with(cx, |p, _| p.open),
+            "Tab+Enter closed Up next via Close button"
+        );
         // Finish Up next's slide-out animation so its Close button unmounts.
         shell.update(cx, |s, cx| {
             if let Some(card) = &mut s.card {

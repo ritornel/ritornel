@@ -85,7 +85,7 @@ const TYPING: Duration = Duration::from_millis(1000);
 /// last installed, what it is of, and how far below the wall's top it was.
 /// Unsettled, its index is from before the refresh: it is not drawn, only
 /// looked for again by the next.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Anchor {
     index: usize,
     subject: Subject,
@@ -102,6 +102,30 @@ enum Relocated {
     /// Found in another revision than the list's: looked for again.
     Unsettled,
 }
+
+/// The wall shares a loader and a cache across visits. Keep only enough
+/// to reproduce the view, even when its rows have moved since this visit.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Visit {
+    pub kind: WallKind,
+    order: Order,
+    top: f32,
+    anchor: Option<Anchor>,
+    selected: Option<Selected>,
+    reveal: Option<Id>,
+    pending_jump: bool,
+    epoch: u64,
+}
+
+impl Visit {
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.order == other.order
+    }
+}
+
+/// An explicit collection or sort change, with the visit it replaced.
+pub(crate) struct Choice(pub Visit);
+impl EventEmitter<Choice> for Wall {}
 
 /// What a tile is of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,7 +314,6 @@ enum Page {
 /// A tile was clicked: the record, and where its art is in the window.
 pub(crate) struct OpenAlbum {
     pub row: Arc<TileRow>,
-    pub index: usize,
     pub art: Bounds<Pixels>,
 }
 
@@ -466,7 +489,7 @@ pub(crate) struct Wall {
     scroll_wake: Option<gpui::Task<()>>,
     here_wake: Option<gpui::Task<()>>,
     /// The tile whose cover is travelling back to it.
-    pub away: Option<usize>,
+    pub away: Option<Subject>,
     /// Where the index of letters is open, under the letter that opened it.
     index_at: Option<gpui::Point<Pixels>>,
     /// The page area's height last frame.
@@ -845,14 +868,26 @@ impl Wall {
         if kind == self.kind && order == self.order {
             return;
         }
+        let previous = self.leave();
+        let id = order.id;
+        self.reset(kind, order);
+        cx.emit(Choice(previous));
+        let mut remembered = crate::remember::load();
+        remembered.wall = kind.name().to_owned();
+        if kind == WallKind::Albums {
+            remembered.albums_sort = id.to_owned();
+        }
+        crate::remember::save(&remembered);
+        self.open(cx);
+        cx.notify();
+    }
+
+    fn reset(&mut self, kind: WallKind, order: Order) {
         self.open = false;
         self.epoch += 1;
-        if kind != WallKind::Artists {
-            self.reveal = None;
-        }
+        self.reveal = None;
         self.forget_asks();
         self.kind = kind;
-        let id = order.id;
         self.order = order;
         self.pages.clear();
         self.pages_in_flight = 0;
@@ -862,13 +897,87 @@ impl Wall {
         self.top = 0.;
         self.elastic.reset();
         self.failed = false;
-        let mut remembered = crate::remember::load();
-        remembered.wall = kind.name().to_owned();
-        if kind == WallKind::Albums {
-            remembered.albums_sort = id.to_owned();
+    }
+
+    fn anchor(&mut self) -> Option<Anchor> {
+        if let Some(anchor) = self.pending_anchor {
+            return Some(anchor);
         }
-        crate::remember::save(&remembered);
-        self.open(cx);
+        let layout = self.layout.as_ref()?;
+        if self.top <= HEADER {
+            return None;
+        }
+        let top = self.top - HEADER;
+        let index = layout.index_at(top);
+        let screen = layout.y_of(index) - top;
+        Some(Anchor {
+            index,
+            subject: self.row(index)?.subject,
+            screen,
+            settled: true,
+        })
+    }
+
+    pub(crate) fn visit(&mut self) -> Visit {
+        Visit {
+            kind: self.kind,
+            order: self.order.clone(),
+            top: self.top,
+            anchor: self.anchor(),
+            selected: self.selected.clone(),
+            reveal: self.reveal,
+            pending_jump: self.pending_jump,
+            epoch: self.epoch,
+        }
+    }
+
+    pub(crate) fn leave(&mut self) -> Visit {
+        self.clear_typed();
+        self.index_at = None;
+        self.menu_open = None;
+        self.here = None;
+        self.settling = None;
+        self.elastic.reset();
+        self.visit()
+    }
+
+    /// Replaying a visit never changes the saved collection or sort.
+    pub(crate) fn restore(&mut self, visit: &Visit, cx: &mut Context<Self>) {
+        // The common case is an unchanged wall behind an album. In particular
+        // do not supersede a catalog refresh already relocating this visit.
+        if self.visit() == *visit {
+            return;
+        }
+        if self.open && self.epoch == visit.epoch && self.replacing.is_none() {
+            self.locating = None;
+            self.reveal = None;
+            self.reveal_at = None;
+            if let Some(artist) = visit.reveal {
+                self.locate(artist, cx);
+            }
+            self.note_move();
+            self.top = visit.top;
+            self.selected = visit.selected.clone();
+            self.pending_jump = visit.pending_jump;
+            self.pending_anchor = visit.anchor;
+            if let Some(anchor) = visit.anchor.filter(|a| a.settled)
+                && let Some(layout) = &self.layout
+            {
+                self.top = (HEADER + layout.y_of(anchor.index) - anchor.screen).max(0.);
+                self.pending_anchor = None;
+            }
+        } else {
+            self.reset(visit.kind, visit.order.clone());
+            self.top = visit.top;
+            self.pending_anchor = visit.anchor.map(|a| Anchor {
+                settled: false,
+                ..a
+            });
+            self.selected = visit.selected.clone();
+            self.pending_jump = visit.pending_jump;
+            self.reveal = visit.reveal;
+            self.open(cx);
+        }
         cx.notify();
     }
 
@@ -895,9 +1004,13 @@ impl Wall {
     /// Up from an artist's page: returns to the Artists wall at that artist,
     /// highlighting their tile briefly.
     pub(crate) fn reveal(&mut self, artist: Id, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.pending_jump = false;
         if self.kind != WallKind::Artists {
+            self.reset(WallKind::Artists, BY_NAME);
             self.reveal = Some(artist);
-            self.choose(WallKind::Artists, None, cx);
+            self.open(cx);
+            cx.notify();
         } else {
             self.locate(artist, cx);
         }
@@ -916,11 +1029,11 @@ impl Wall {
     }
 
     /// Where a record's or an artist's tile is, among the rows read.
-    pub(crate) fn index_of(&self, id: Id) -> Option<usize> {
+    pub(crate) fn index_of(&self, subject: Subject) -> Option<usize> {
         self.pages.iter().find_map(|(page, held)| match held {
             Page::Ready { rows, .. } => rows
                 .iter()
-                .position(|row| row.as_ref().is_some_and(|row| row.id == id))
+                .position(|row| row.as_ref().is_some_and(|row| row.subject == subject))
                 .map(|at| page * PAGE + at),
             Page::Loading | Page::Failed => None,
         })
@@ -1411,8 +1524,8 @@ impl Wall {
     /// Opens the selection, as a click on it does, its cover travelling.
     fn open_selected(&mut self, cx: &mut Context<Self>) {
         let viewport = self.viewport;
-        if let Some((row, index, art)) = self.reach(viewport) {
-            cx.emit(OpenAlbum { row, index, art });
+        if let Some((row, _, art)) = self.reach(viewport) {
+            cx.emit(OpenAlbum { row, art });
         }
     }
 
@@ -1472,37 +1585,28 @@ impl Wall {
             self.replace_failed = true;
             return;
         }
-        // Not laid out yet (empty or never drawn): open afresh unless a selection,
-        // reveal, or anchor is queued across a hidden-wall refresh.
-        let pending =
-            self.selected.is_some() || self.reveal.is_some() || self.pending_anchor.is_some();
-        let (index, anchor, screen) = match (&self.layout, self.pending_anchor) {
-            // Not settled by the last refresh: looked for again, wherever the wall is.
-            (_, Some(anchor)) if !anchor.settled => {
-                (anchor.index, Some(anchor.subject), anchor.screen)
-            }
-            // With the header in view, as a resize does, the page's top stays put.
-            (Some(_), _) if self.top <= HEADER => (0, None, 0.),
-            (Some(layout), _) => {
-                let wall_top = self.top - HEADER;
-                let index = layout.index_at(wall_top);
-                let screen = layout.y_of(index) - wall_top;
-                (index, self.row(index).map(|row| row.subject), screen)
-            }
-            (None, _) if !pending => {
-                self.forget_asks();
-                self.open = false;
-                self.epoch += 1;
-                self.pages.clear();
-                self.pages_in_flight = 0;
-                self.open(cx);
-                return;
-            }
-            // Refreshed again before a draw: the anchor queued is found anew.
-            (None, _) => self.pending_anchor.map_or((0, None, 0.), |anchor| {
-                (anchor.index, Some(anchor.subject), anchor.screen)
-            }),
-        };
+        if self.layout.is_none()
+            && self.selected.is_none()
+            && self.reveal.is_none()
+            && self.pending_anchor.is_none()
+        {
+            self.forget_asks();
+            self.open = false;
+            self.epoch += 1;
+            self.pages.clear();
+            self.pages_in_flight = 0;
+            self.open(cx);
+            return;
+        }
+        self.read_position(net, cx);
+    }
+
+    /// Both refreshes and cold visits locate the anchor and keyboard target
+    /// against the same revision as the list.
+    fn read_position(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
+        let (index, anchor, screen) = self
+            .anchor()
+            .map_or((0, None, 0.), |a| (a.index, Some(a.subject), a.screen));
         let client = Arc::clone(&net.client);
         let kind = self.kind;
         let key = self.order.key.clone();
@@ -1668,6 +1772,11 @@ impl Wall {
                         wall.locate(artist, cx);
                     }
                 } else {
+                    if !wall.open {
+                        wall.failed = true;
+                        cx.notify();
+                        return;
+                    }
                     // Not opened or not read: asked again after a wait.
                     wall.replace_again = false;
                     wall.replace_failed = true;
@@ -1713,6 +1822,10 @@ impl Wall {
             self.failed = true;
             self.failed_for_hub = true;
             cx.notify();
+            return;
+        }
+        if self.pending_anchor.is_some() || self.selected.is_some() {
+            self.read_position(net, cx);
             return;
         }
         let client = Arc::clone(&net.client);
@@ -2008,6 +2121,10 @@ impl Wall {
                 }
             }
         }
+        // Return and the arrow keys still address a selection scrolled out of view.
+        if let Some(selected) = &self.selected {
+            pages.push(selected.index / PAGE);
+        }
         // Then every other page, while there is nothing nearer to read:
         // rows are small (8,600 are about 2 MB), and a tile whose row is
         // read can show its colour the moment it is in view.
@@ -2234,7 +2351,9 @@ impl Wall {
             self.note_move();
         }
         let max = (self.content_height() - viewport).max(0.);
-        self.top = self.top.clamp(0., max);
+        if self.open {
+            self.top = self.top.clamp(0., max);
+        }
 
         self.plan(viewport, px_size, started, cx);
         theme::flush_soft(window, cx);
@@ -2482,7 +2601,7 @@ impl Wall {
                                     .selected
                                     .as_ref()
                                     .is_some_and(|selected| selected.id == row.id);
-                            let away = self.away == Some(index);
+                            let away = self.away == Some(row.subject);
                             let here = here_ring
                                 .filter(|(id, _)| *id == row.id)
                                 .map_or(0., |(_, alpha)| alpha);
@@ -3096,7 +3215,6 @@ fn tile(
                     if let Some(art) = art {
                         cx.emit(OpenAlbum {
                             row: Arc::clone(&open_row),
-                            index,
                             art,
                         });
                     }
@@ -3117,6 +3235,11 @@ fn tile(
 }
 
 impl Wall {
+    /// A returning cover needs the restored layout before it can take aim.
+    pub(crate) fn ready(&self) -> bool {
+        self.layout.is_some() || self.failed || (self.open && self.total == 0)
+    }
+
     /// Where row `index`'s art is in the window now.
     pub(crate) fn art_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
         let (x, y) = self.layout.as_ref()?.origin_of(index)?;
@@ -3215,6 +3338,7 @@ mod tests {
         drift_locate: Arc<std::sync::atomic::AtomicBool>,
         fail_locate: Arc<std::sync::atomic::AtomicBool>,
         album_year: Arc<std::sync::atomic::AtomicI64>,
+        rotate_albums: Arc<std::sync::atomic::AtomicBool>,
     }
 
     const ROWS: u64 = 1_000;
@@ -3376,6 +3500,12 @@ mod tests {
                         })
                     } else {
                         let mut items = albums(offset, limit);
+                        if self.rotate_albums.load(Ordering::SeqCst) {
+                            for (i, item) in items.iter_mut().enumerate() {
+                                let original = (offset + i as u64 + ROWS - 300) % ROWS;
+                                *item = albums(original, 1).remove(0);
+                            }
+                        }
                         let year = self.album_year.load(Ordering::SeqCst);
                         if year != 0 {
                             for item in &mut items {
@@ -3958,6 +4088,68 @@ mod tests {
                 Some((500, 1))
             );
             assert!(wall.top > 0.);
+        });
+    }
+
+    #[gpui::test]
+    fn visit_follows_both_rows_after_reordering(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        let year = ALBUM_ORDERS
+            .iter()
+            .find(|o| o.key == SortKey::Year)
+            .cloned();
+        wall.update(cx, |w, cx| w.choose(WallKind::Albums, year, cx));
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let visit = wall.update_in(cx, |w, window, cx| {
+            w.jump(200);
+            w.step(layout::Step::Right, window, cx);
+            w.step(layout::Step::Right, window, cx);
+            let visit = w.leave();
+            w.choose(WallKind::Artists, None, cx);
+            visit
+        });
+        let anchor = visit
+            .anchor
+            .unwrap_or_else(|| unreachable!("saved top row"));
+        let selected = visit
+            .selected
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("arrow target"));
+        assert_ne!(anchor.index, selected.index);
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        assert!(wall.read_with(cx, |w, _| w.index_of(selected.subject).is_none()));
+
+        fake.rotate_albums.store(true, Ordering::SeqCst);
+        fake.catalog_revision.store(2, Ordering::SeqCst);
+        for (subject, index) in [
+            (anchor.subject, anchor.index),
+            (selected.subject, selected.index),
+        ] {
+            let Subject::Album(AlbumRef::ReleaseGroup { id }) = subject else {
+                unreachable!("album tile");
+            };
+            fake.locate_for
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.to_string(), Some(index as u64 + 300));
+        }
+        wall.update(cx, |w, cx| w.restore(&visit, cx));
+        until(&wall, &fake, cx, |w| {
+            w.open && w.revision == 2 && read(w) == PAGES
+        });
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, _| {
+            assert_eq!(w.order.key, SortKey::Year);
+            let layout = w.layout.as_ref().unwrap_or_else(|| unreachable!("layout"));
+            let screen = HEADER + layout.y_of(anchor.index + 300) - w.top;
+            assert!((screen - anchor.screen).abs() < 0.5);
+            assert_eq!(w.index_of(selected.subject), Some(selected.index + 300));
+            assert_eq!(
+                w.reach(w.viewport).map(|(row, i, _)| (row.subject, i)),
+                Some((selected.subject, selected.index + 300))
+            );
         });
     }
 
