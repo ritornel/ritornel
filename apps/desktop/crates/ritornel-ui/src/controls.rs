@@ -1,9 +1,5 @@
-//! Controls the main window's pages share ("Controls" in
-//! docs/internals/desktop.md): a segmented control, a pop-up button, a
-//! page's title and a notice box, drawn the same wherever a page has them.
-//! The app's buttons
-//! are in `button.rs`, and the Settings window's controls, drawn as
-//! AppKit's, are in `settings/controls.rs`.
+//! Desktop controls shared with the gallery ("Controls" in docs/internals/desktop.md).
+//! The gallery also exercises the segmented control. Buttons live in `button.rs`.
 
 use gpui::{
     App, ClickEvent, Context, ElementId, FontWeight, InteractiveElement, KeyDownEvent,
