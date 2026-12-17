@@ -3555,6 +3555,23 @@ fn ring_opacity(
         .map_or(0., |(_, opacity)| opacity * 0.5)
 }
 
+/// Whether an album title can break across two lines: titles with spaces, or
+/// scripts written without spaces (CJK, Thai, Lao, Tibetan, Myanmar, Khmer).
+fn wraps_title(title: &str) -> bool {
+    title.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{0E00}'..='\u{109F}'
+                    | '\u{1780}'..='\u{17FF}'
+                    | '\u{2E80}'..='\u{9FFF}'
+                    | '\u{F900}'..='\u{FAFF}'
+                    | '\u{FF65}'..='\u{FF9F}'
+                    | '\u{20000}'..='\u{3FFFF}'
+            )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tile(
     layout: &Layout,
@@ -3646,9 +3663,7 @@ fn tile(
     }
     // Keep a single unbroken word from leaving its last letter on a line
     // of its own. Scripts without spaces still use their own line breaks.
-    let wrap = !style.list()
-        && !row.round
-        && (!row.title.is_ascii() || row.title.contains(char::is_whitespace));
+    let wrap = !style.list() && !row.round && wraps_title(&row.title);
     let title = if wrap {
         crate::record::balanced(
             &row.title,
@@ -3661,7 +3676,7 @@ fn tile(
     } else {
         None
     }
-    .map_or_else(|| row.title.clone(), Into::into);
+    .unwrap_or_else(|| row.title.clone());
     let open_row = Arc::clone(row);
     let menu_row = Arc::clone(row);
     div()
@@ -5474,6 +5489,251 @@ mod tests {
         draw(&wall, &fake, 1, cx);
         assert_eq!(position(cx), start);
         assert!(cx.debug_bounds("library-count").is_none());
+    }
+
+    #[test]
+    fn wraps_title_skips_unbroken_words_and_wraps_spaceless_scripts() {
+        assert!(!wraps_title("Supercalifragilistic"));
+        assert!(!wraps_title("Fräuleinwunderüberraschung"));
+        assert!(wraps_title("Night Trains"));
+        assert!(wraps_title("夜の電車"));
+        assert!(wraps_title("カタカナ"));
+        assert!(wraps_title("เพลงกลางคืน"));
+    }
+
+    #[gpui::test]
+    fn disconnect_restores_large_header_and_reconnect_recollapses_in_place(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| {
+            cx.set_reduce_motion(true);
+            w.collection(WallKind::Albums, cx);
+            w.panel.lists = ritornel_contract::ListSupport::all();
+        });
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let header = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("library-header-row")
+                .unwrap_or_else(|| unreachable!())
+        };
+        let expanded = header(cx);
+
+        wall.update(cx, |w, cx| w.toggle_filters(cx));
+        draw(&wall, &fake, 1, cx);
+        let compact = header(cx);
+        assert!(compact.size.height < expanded.size.height);
+        assert!(cx.debug_bounds("filter-done").is_some());
+        let first_offset = wall.read_with(cx, |w, _| {
+            w.art_bounds(0).unwrap_or_else(|| unreachable!()).origin.y - px(w.strip())
+        });
+
+        // Disconnecting at the top restores the large title and hides the panel.
+        wall.update(cx, |w, cx| w.end(cx));
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(header(cx), expanded);
+        assert!(cx.debug_bounds("filter-done").is_none());
+
+        // Reconnecting with Filters still open collapses again at the top.
+        wall.update(cx, |w, cx| {
+            w.start(Arc::new(Net::satellite(fake.client(), true)), cx);
+        });
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(header(cx), compact);
+        assert!(cx.debug_bounds("filter-done").is_some());
+        let reconnected_first = wall.read_with(cx, |w, _| {
+            w.art_bounds(0).unwrap_or_else(|| unreachable!()).origin.y - px(w.strip())
+        });
+        assert_eq!(reconnected_first, first_offset);
+
+        // Scrolled down, disconnecting restores the large title and reconnecting keeps the row.
+        wall.update(cx, |w, _| {
+            w.jump(50);
+            w.top += 30.;
+        });
+        draw(&wall, &fake, 1, cx);
+        let position = |cx: &mut gpui::VisualTestContext| {
+            wall.update(cx, |w, _| {
+                let anchor = w.anchor().unwrap_or_else(|| unreachable!("scrolled"));
+                let art = w.art_bounds(anchor.index).unwrap_or_else(|| unreachable!());
+                (anchor.subject, art.origin.y - px(w.strip()))
+            })
+        };
+        let scrolled = position(cx);
+        wall.update(cx, |w, cx| w.end(cx));
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(header(cx), expanded);
+        assert!(cx.debug_bounds("filter-done").is_none());
+
+        wall.update(cx, |w, cx| {
+            w.start(Arc::new(Net::satellite(fake.client(), true)), cx);
+        });
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(header(cx), compact);
+        assert!(cx.debug_bounds("filter-done").is_some());
+        assert_eq!(position(cx), scrolled);
+    }
+
+    #[gpui::test]
+    fn first_row_jump_and_reach_respect_open_filter_scroll_start(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| {
+            cx.set_reduce_motion(true);
+            w.collection(WallKind::Albums, cx);
+            w.panel.lists = ritornel_contract::ListSupport::all();
+        });
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        wall.update(cx, |w, cx| w.toggle_filters(cx));
+        draw(&wall, &fake, 1, cx);
+        let rendered = wall.read_with(cx, |w, _| {
+            w.art_bounds(0).unwrap_or_else(|| unreachable!("first row"))
+        });
+
+        // keep_in_view through reach must land at scroll_start immediately, before the next draw.
+        wall.update(cx, |w, _| {
+            let row = w.row(0).unwrap_or_else(|| unreachable!("row 0"));
+            w.selected = Some(Selected {
+                id: row.id,
+                subject: row.subject,
+                index: 0,
+                epoch: w.epoch,
+                revision: w.revision,
+            });
+            w.jump(50);
+        });
+        draw(&wall, &fake, 1, cx);
+        let reached = wall.update(cx, |w, _| {
+            w.reach(w.viewport)
+                .unwrap_or_else(|| unreachable!("reach"))
+                .2
+        });
+        assert_eq!(reached, rendered);
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(wall.read_with(cx, |w, _| w.art_bounds(0)), Some(reached));
+
+        // jump(0) followed immediately by reach (as type-to-find then Return does) must match too.
+        wall.update(cx, |w, _| w.jump(50));
+        draw(&wall, &fake, 1, cx);
+        let jumped = wall.update(cx, |w, _| {
+            w.jump(0);
+            w.reach(w.viewport)
+                .unwrap_or_else(|| unreachable!("reach"))
+                .2
+        });
+        assert_eq!(jumped, rendered);
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(wall.read_with(cx, |w, _| w.art_bounds(0)), Some(jumped));
+    }
+
+    #[gpui::test]
+    fn artists_reserve_one_title_line_and_albums_reserve_two(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| w.collection(WallKind::Artists, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let artists = wall.read_with(cx, |w, _| {
+            w.layout.clone().unwrap_or_else(|| unreachable!("artists"))
+        });
+
+        wall.update(cx, |w, cx| w.collection(WallKind::Albums, cx));
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let albums = wall.read_with(cx, |w, _| {
+            w.layout.clone().unwrap_or_else(|| unreachable!("albums"))
+        });
+
+        assert_eq!(artists.style, Style::Grid);
+        assert_eq!(albums.style, Style::Grid);
+        assert!(!artists.plays && !albums.plays);
+        assert_eq!(artists.side, albums.side);
+        assert_eq!(artists.row_height - artists.side, 9. + 20. + 2. + 18.);
+        assert_eq!(albums.row_height - albums.side, 9. + 2. * 20. + 2. + 18.);
+    }
+
+    #[gpui::test]
+    fn overscroll_at_top_with_filters_open_holds_header_still(cx: &mut gpui::TestAppContext) {
+        use ritornel_ui::elastic::{ScrollPhase, Wheel};
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        wall.update(cx, |w, cx| {
+            cx.set_reduce_motion(true);
+            w.collection(WallKind::Albums, cx);
+            w.panel.lists = ritornel_contract::ListSupport::all();
+        });
+        until(&wall, &fake, cx, |w| w.open);
+        draw(&wall, &fake, 1, cx);
+        let title = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("library-collection")
+                .unwrap_or_else(|| unreachable!())
+        };
+        wall.update(cx, |w, cx| w.toggle_filters(cx));
+        draw(&wall, &fake, 1, cx);
+        let compact = title(cx);
+        let count = cx.debug_bounds("library-count");
+        let panel = cx.debug_bounds("filter-done");
+        let rest_y = wall.read_with(cx, |w, _| {
+            w.art_bounds(0).unwrap_or_else(|| unreachable!()).origin.y
+        });
+
+        let now = Instant::now();
+        wall.update(cx, |w, cx| {
+            // Start downward so the touchpad gesture latches, then pull back past the top.
+            w.scroll_by(
+                Wheel {
+                    dy: 20.,
+                    unaccelerated_dy: 20.,
+                    phase: ScrollPhase::Began,
+                    momentum: ScrollPhase::None,
+                    precise: true,
+                    time: 1.,
+                },
+                TouchPhase::Started,
+                w.viewport,
+                now,
+            );
+            w.scroll_by(
+                Wheel {
+                    dy: -20.,
+                    unaccelerated_dy: -20.,
+                    phase: ScrollPhase::Changed,
+                    momentum: ScrollPhase::None,
+                    precise: true,
+                    time: 1.02,
+                },
+                TouchPhase::Moved,
+                w.viewport,
+                now + Duration::from_millis(20),
+            );
+            w.scroll_by(
+                Wheel {
+                    dy: -200.,
+                    unaccelerated_dy: -200.,
+                    phase: ScrollPhase::Changed,
+                    momentum: ScrollPhase::None,
+                    precise: true,
+                    time: 1.04,
+                },
+                TouchPhase::Moved,
+                w.viewport,
+                now + Duration::from_millis(40),
+            );
+            cx.notify();
+        });
+        draw(&wall, &fake, 1, cx);
+        assert!(wall.read_with(cx, |w, _| w.elastic.shown() < 0.));
+        let stretched_y = wall.read_with(cx, |w, _| {
+            w.art_bounds(0).unwrap_or_else(|| unreachable!()).origin.y
+        });
+        assert!(stretched_y > rest_y);
+        assert_eq!(title(cx), compact);
+        assert_eq!(cx.debug_bounds("library-count"), count);
+        assert_eq!(cx.debug_bounds("filter-done"), panel);
     }
 
     #[gpui::test]

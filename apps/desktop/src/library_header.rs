@@ -93,6 +93,7 @@ impl Header {
         let enabled = self.enabled;
         let line = theme::line();
         let row = div()
+            .debug_selector(|| "library-header-row".into())
             .h(px(header_height(top)))
             .flex()
             .items_center()

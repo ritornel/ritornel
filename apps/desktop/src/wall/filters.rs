@@ -329,10 +329,15 @@ impl Wall {
             .advance(if terms { TERMS } else { 0. }, now, instant);
         let body_moving = self.panel.body.advance(target, now, instant);
         let at_start = self.top <= self.scroll_start();
-        let collapsing =
-            self.panel
-                .scroll_start
-                .advance(if target > 0. { COLLAPSE } else { 0. }, now, instant);
+        let collapsing = self.panel.scroll_start.advance(
+            if self.available() && target > 0. {
+                COLLAPSE
+            } else {
+                0.
+            },
+            now,
+            instant,
+        );
         if at_start && !snap {
             self.top = self.scroll_start();
         }

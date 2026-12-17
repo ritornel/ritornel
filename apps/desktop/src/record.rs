@@ -162,7 +162,7 @@ pub(crate) fn card(id: impl Into<ElementId>, card: Card, window: &Window) -> Sta
         crate::platform::UI_FONT,
         window,
     )
-    .map_or(title, Into::into);
+    .unwrap_or(title);
     let id = id.into();
     let group: SharedString = format!("record-{id}").into();
     div()
@@ -247,9 +247,10 @@ pub(crate) fn card(id: impl Into<ElementId>, card: Card, window: &Window) -> Sta
         )
 }
 
-/// A title broken already, by its text, and the bits of its width, size and weight.
-type BreakKey = (String, u32, u32, u32, &'static str);
-type Broken = HashMap<BreakKey, Option<String>>;
+/// A title broken already, by its text, the bits of its width, size and weight, and its font
+/// family.
+type BreakKey = (SharedString, u32, u32, u32, &'static str);
+type Broken = HashMap<BreakKey, Option<SharedString>>;
 
 /// Cap on cached wrapped titles so long browsing sessions stay bounded.
 const MAX_BROKEN: usize = 2048;
@@ -258,7 +259,7 @@ thread_local! {
     static BROKEN: RefCell<Broken> = RefCell::new(HashMap::new());
 }
 
-fn cache_broken(cache: &mut Broken, key: BreakKey, value: Option<String>) {
+fn cache_broken(cache: &mut Broken, key: BreakKey, value: Option<SharedString>) {
     if cache.len() >= MAX_BROKEN && !cache.contains_key(&key) {
         cache.clear();
     }
@@ -270,15 +271,15 @@ fn cache_broken(cache: &mut Broken, key: BreakKey, value: Option<String>) {
 /// shortest, so that the lines balance rather than leave one word alone.
 /// `None` when it fits on one line, or needs more than two.
 pub(crate) fn balanced(
-    title: &str,
+    title: &SharedString,
     width: f32,
     size: f32,
     weight: f32,
     family: &'static str,
     window: &Window,
-) -> Option<String> {
+) -> Option<SharedString> {
     let key = (
-        title.to_owned(),
+        title.clone(),
         width.to_bits(),
         size.to_bits(),
         weight.to_bits(),
@@ -318,7 +319,7 @@ pub(crate) fn balanced(
                 (longer <= width).then_some((longer, first, last))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, first, last)| format!("{first}\n{last}"))
+            .map(|(_, first, last)| SharedString::from(format!("{first}\n{last}")))
     };
     BROKEN.with(|cache| cache_broken(&mut cache.borrow_mut(), key, broken.clone()));
     broken
@@ -403,7 +404,11 @@ mod tests {
     fn wrapped_title_cache_stays_bounded() {
         let mut cache = Broken::new();
         for i in 0..(MAX_BROKEN + 25) {
-            cache_broken(&mut cache, (format!("title-{i}"), 0, 0, 0, "Test"), None);
+            cache_broken(
+                &mut cache,
+                (format!("title-{i}").into(), 0, 0, 0, "Test"),
+                None,
+            );
         }
         assert!(cache.len() <= MAX_BROKEN);
     }
