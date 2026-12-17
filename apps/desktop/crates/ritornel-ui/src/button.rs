@@ -28,8 +28,8 @@ pub enum Role {
     Secondary,
     /// The main action on darkened artwork.
     MediaPrimary,
-    /// A supporting action on the same artwork.
-    MediaSecondary,
+    /// The icon-only menu next to Play on darkened artwork.
+    MediaOptions,
     /// More of the same thing, at a row's end or in a sentence: the
     /// accent's words alone.
     Quiet,
@@ -63,17 +63,11 @@ fn look(role: Role) -> Look {
             edge: None,
             arc: theme::working(),
         },
-        Role::MediaPrimary => Look {
+        Role::MediaPrimary | Role::MediaOptions => Look {
             ground: Some(gpui::rgb(0xf5f5f6)),
             words: gpui::rgb(0x17181b),
             edge: None,
             arc: gpui::rgb(0x17181b),
-        },
-        Role::MediaSecondary => Look {
-            ground: Some(gpui::rgba(0xffffff29)),
-            words: gpui::rgb(0xf5f5f6),
-            edge: None,
-            arc: gpui::rgb(0xf5f5f6),
         },
         Role::Quiet => Look {
             ground: None,
@@ -194,7 +188,9 @@ impl RenderOnce for Button {
         };
         // Fade the whole word before taking any space from it. Scrolling can
         // stop at any fraction, including halfway through a long label.
-        let collapse = if self.icon.is_some() {
+        let collapse = if role == Role::MediaOptions {
+            1.
+        } else if self.icon.is_some() {
             self.collapse
         } else {
             0.
@@ -219,10 +215,7 @@ impl RenderOnce for Button {
         } else {
             pad
         };
-        let radius = match role {
-            Role::MediaPrimary | Role::MediaSecondary => 7. + (height / 2. - 7.) * collapse,
-            _ => height / 2.,
-        };
+        let radius = height / 2.;
         let selector = id.to_string();
         let part = |part: &'static str| {
             let selector = selector.clone();
@@ -263,6 +256,14 @@ impl RenderOnce for Button {
             .pl(px(pad))
             .pr(px(right))
             .rounded(px(radius))
+            .when(role == Role::MediaPrimary, |b| {
+                b.rounded_r(px(radius * closed))
+            })
+            .when(role == Role::MediaOptions, |b| {
+                b.rounded_l(px(0.))
+                    .border_l_1()
+                    .border_color(gpui::rgba(0x17181b30))
+            })
             .flex()
             .flex_none()
             .items_center()
@@ -279,7 +280,7 @@ impl RenderOnce for Button {
             .when(!busy && !self.disabled, |button| {
                 button
                     .keyboard_focus(match role {
-                        Role::Primary | Role::MediaPrimary | Role::MediaSecondary => words,
+                        Role::Primary | Role::MediaPrimary | Role::MediaOptions => words,
                         _ => theme::focus_ring(),
                     })
                     .hover(move |style| match role {
@@ -287,7 +288,7 @@ impl RenderOnce for Button {
                         // from its words, rather than fading toward the page.
                         Role::Primary => style.bg(theme::primary_hover()),
                         Role::Secondary => theme::hovered_on_fill(style),
-                        Role::MediaPrimary | Role::MediaSecondary => theme::hovered_solid(style),
+                        Role::MediaPrimary | Role::MediaOptions => theme::hovered_solid(style),
                         Role::Quiet => theme::hovered(style),
                         Role::Destructive => style.bg(theme::fail_hover()),
                     })
@@ -531,8 +532,8 @@ mod tests {
         impl gpui::Render for Art {
             fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
                 div().flex().child(
-                    Button::new("action", "Shuffle", Role::MediaSecondary)
-                        .icon("shuffle")
+                    Button::new("action", "Play", Role::MediaPrimary)
+                        .icon("play")
                         .collapse(self.closed)
                         .on_click(cx.listener(|view, _, _, _| view.clicks += 1)),
                 )

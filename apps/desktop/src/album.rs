@@ -36,7 +36,7 @@ use ritornel_ui::{InteractiveExt as _, ScrollState, ScrollView};
 use crate::banner::{self, Actions, Banner};
 use crate::link::{Link, LinkEvent};
 use crate::net::{Net, NoArt};
-use crate::player::Player;
+use crate::player::{Doing, Player};
 use crate::problem::Problem;
 use crate::record::{self, Words};
 use crate::theme;
@@ -607,36 +607,38 @@ impl Album {
         ))
     }
 
-    /// Every track in the order shown: what a double-click plays.
-    fn shown(&self) -> Vec<Id> {
-        (self.page.as_ref().map_or_else(Vec::new, |page| {
-            page.tracks.iter().map(|track| track.track_id).collect()
-        }))
-        .into_iter()
-        .map(Into::into)
-        .collect::<Vec<_>>()
-    }
-
-    /// Plays the album from its first track, or shuffled.
-    pub(crate) fn play_all(&mut self, shuffle: bool, cx: &mut Context<Self>) {
-        let ids = self.shown();
-        if ids.is_empty() {
+    /// Every action uses the version on screen, in the order shown.
+    pub(crate) fn play_all(&mut self, doing: Doing, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else { return };
+        if page.tracks.is_empty() {
             return;
         }
+        let source = PlaySource::Tracks {
+            track_ids: page.tracks.iter().map(|t| t.track_id).collect(),
+        };
+        let name = format!("“{}”", self.row.title);
         let context = self.context();
-        self.player.update(cx, |player, cx| {
-            player
-                .play(
-                    PlaySource::Tracks {
-                        track_ids: ids.into_iter().map(Into::into).collect::<Vec<_>>(),
-                    },
-                    None,
+        self.player
+            .update(cx, |player, cx| match doing {
+                Doing::Play | Doing::Shuffle => {
+                    player.play(source, None, context, doing == Doing::Shuffle, cx)
+                }
+                Doing::Next => player.add(
+                    source,
+                    ritornel_contract::QueuePlace::Next,
+                    name,
                     context,
-                    shuffle,
                     cx,
-                )
-                .detach();
-        });
+                ),
+                Doing::Last => player.add(
+                    source,
+                    ritornel_contract::QueuePlace::End,
+                    name,
+                    context,
+                    cx,
+                ),
+            })
+            .detach();
     }
 
     /// Plays from the track at `at`, and the rest of the list follows.
@@ -1213,6 +1215,7 @@ impl Render for Album {
             );
         let banner = Banner {
             title,
+            year: page.as_ref().and_then(|p| p.tile.year),
             facts: page.as_ref().map(words::album_facts).unwrap_or_default(),
             release: page.as_ref().and_then(|p| p.record_type).map(|kind| {
                 let label = words::release_type(kind);
@@ -1248,9 +1251,7 @@ impl Render for Album {
         };
         let actions = Actions {
             up: Rc::new(|page: &mut Self, cx: &mut Context<Self>| page.up_to_artist(cx)),
-            play: Rc::new(|page: &mut Self, shuffle, cx: &mut Context<Self>| {
-                page.play_all(shuffle, cx);
-            }),
+            play: Rc::new(Self::play_all),
         };
         let (banner, coming) = banner.render(top, width, gutter, right, &actions, window, cx);
         animating |= coming;

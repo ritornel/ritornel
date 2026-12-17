@@ -195,11 +195,14 @@ impl Gallery {
             .rounded(px(12.))
             .gap(px(24.));
         for (state, closed) in [("open", 0.), ("closing", 0.6), ("closed", 1.)] {
-            let mut pair = group().gap(px(8.));
+            let mut pair = group().gap(px(0.));
             for (label, icon, role) in [
                 ("Play", "play", Role::MediaPrimary),
-                ("Shuffle", "shuffle", Role::MediaSecondary),
+                ("Playback options", "chevron", Role::MediaOptions),
             ] {
+                if role == Role::MediaOptions && closed >= 1. {
+                    continue;
+                }
                 pair = pair.child(
                     Button::new(format!("{state}-{icon}"), label, role)
                         .icon(icon)

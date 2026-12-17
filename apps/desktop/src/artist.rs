@@ -945,13 +945,12 @@ impl Artist {
         cx.emit(ArtistEvent::Up(self.artist_id));
     }
 
-    /// Plays every song of theirs, record by record, or shuffled.
-    pub(crate) fn play_all(&mut self, shuffle: bool, cx: &mut Context<Self>) {
+    /// Play or queue the artist’s songs in album order, or shuffle them.
+    fn play_all(&mut self, doing: Doing, cx: &mut Context<Self>) {
         let many = Many::Artist {
             id: self.artist_id,
             name: self.name.to_string(),
         };
-        let doing = if shuffle { Doing::Shuffle } else { Doing::Play };
         self.player
             .update(cx, |player, cx| player.many(many, doing, cx));
     }
@@ -1492,6 +1491,7 @@ impl Render for Artist {
             title: self.name.clone(),
             facts,
             release: None,
+            year: None,
             up_label: "Artists".into(),
             playable: artist.is_some_and(|artist| artist.artist.track_count > 0),
             backdrop: self.banner_blur.clone(),
@@ -1507,9 +1507,7 @@ impl Render for Artist {
         };
         let actions = Actions {
             up: Rc::new(|page: &mut Self, cx: &mut Context<Self>| page.up(cx)),
-            play: Rc::new(|page: &mut Self, shuffle, cx: &mut Context<Self>| {
-                page.play_all(shuffle, cx);
-            }),
+            play: Rc::new(Self::play_all),
         };
         let (banner, coming) =
             banner.render(top, width, gutter, gutter + rail, &actions, window, cx);
