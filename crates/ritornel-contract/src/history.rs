@@ -647,11 +647,10 @@ pub struct StreamLayer {
 /// each artist was first heard ("History tab and Lean back" in
 /// docs/internals/desktop.md).
 ///
-/// It counts every dated play that counts and is not excluded, bound to the
-/// library or not: History is the record of all of it. A play is the
-/// artist's its source named, and an artist is known by their name,
-/// whatever its case. A day of more than 300 plays is a device catching up,
-/// not listening, and is left out.
+/// Includes every counted, non-excluded play with a local date. A bound
+/// play uses the recording credit. An unbound listen uses the queued
+/// track credit when available, and an import uses its reported artist.
+/// Artist names are compared without regard to case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -668,7 +667,8 @@ pub struct HistoryStream {
     pub layers: Vec<StreamLayer>,
     /// The artists the layers name.
     pub artists: Vec<String>,
-    /// The days left out, as devices catching up.
+    /// Always zero because no day is omitted for its play count.
+    /// Retained for clients that require this field.
     pub days_left_out: u64,
     /// The library revision this was read at.
     pub library_revision: u64,

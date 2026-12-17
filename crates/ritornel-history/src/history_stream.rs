@@ -5,8 +5,7 @@
 //! It counts every dated play that counts and is not excluded, bound or
 //! not, as History is the record of all of it. A play is its artist's as
 //! the library credits the song, or, unbound, as its source named them; an
-//! artist is known by their name whatever its case. A day of more than 300
-//! plays is treated as a device catching up and left out.
+//! artist is known by their name whatever its case.
 //!
 //! It reads every counted play once, so it is the heaviest read of
 //! history: about a fifth of a second at 250,000 plays (`history_size.rs`).
@@ -17,13 +16,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use ritornel_contract::{HistoryStream, StreamLayer};
+use ritornel_contract::{HistoryStream, StreamLayer, TrackId};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Error, Id, Today};
 
-/// More plays than this in one day is a device catching up.
-const SYNC_DAY: u64 = 300;
 /// How many artists a layer names for each month.
 const NAMED: usize = 3;
 
@@ -43,7 +40,8 @@ WHERE pe.listener_id = ?1 AND pe.counts = 1 AND pe.excluded = 0 AND pe.local_dat
 #[derive(serde::Deserialize)]
 struct Named {
     /// A listen's: the track it queued.
-    appearance: Option<Id>,
+    #[serde(rename = "trackId")]
+    track_id: Option<TrackId>,
     /// An import's: the artist it named.
     artist: Option<String>,
 }
@@ -70,7 +68,7 @@ fn by_day(connection: &Connection, listener: i64) -> Result<HashMap<(i64, Credit
     let mut statement = connection.prepare(PLAYS)?;
     let mut queued = connection
         .prepare_cached("SELECT display_artist_credit_id FROM track WHERE public_uuid = ?1")?;
-    let mut credits: HashMap<Id, Option<i64>> = HashMap::new();
+    let mut credits: HashMap<TrackId, Option<i64>> = HashMap::new();
     let mut rows = statement.query([listener])?;
     let mut counted: HashMap<(i64, Credit), u64> = HashMap::new();
     while let Some(row) = rows.next()? {
@@ -80,20 +78,20 @@ fn by_day(connection: &Connection, listener: i64) -> Result<HashMap<(i64, Credit
                 crate::history_store::record_of::<Named>(row, 3)?
             }
             _ => Named {
-                appearance: None,
+                track_id: None,
                 artist: None,
             },
         };
-        let library = match (row.get::<_, Option<i64>>(1)?, named.appearance) {
+        let library = match (row.get::<_, Option<i64>>(1)?, named.track_id) {
             (Some(credit), _) => Some(credit),
-            (None, Some(appearance)) => match credits.get(&appearance) {
+            (None, Some(track)) => match credits.get(&track) {
                 Some(credit) => *credit,
                 None => {
                     let credit = queued
-                        .query_row([appearance.as_bytes()], |row| row.get(0))
+                        .query_row([track.as_bytes()], |row| row.get(0))
                         .optional()?
                         .flatten();
-                    *credits.entry(appearance).or_insert(credit)
+                    *credits.entry(track).or_insert(credit)
                 }
             },
             (None, None) => None,
@@ -141,11 +139,6 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
         .optional()?;
     let listener = listener.ok_or(Error::NotFound("no such listener"))?;
     let counted = by_day(connection, listener)?;
-    let mut per_day: HashMap<i64, u64> = HashMap::new();
-    for ((day, _), plays) in &counted {
-        *per_day.entry(*day).or_default() += plays;
-    }
-    let days_left_out = per_day.values().filter(|&&plays| plays > SYNC_DAY).count() as u64;
     let credits = credit_names(
         connection,
         counted.keys().filter_map(|(_, credit)| match credit {
@@ -159,14 +152,11 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
     let mut names: Vec<String> = Vec::new();
     let mut played: HashMap<(usize, i64), u64> = HashMap::new();
     let mut first: Vec<i64> = Vec::new();
-    let mut kept: Vec<((i64, Credit), u64)> = counted
-        .into_iter()
-        .filter(|((day, _), _)| per_day.get(day).is_none_or(|&plays| plays <= SYNC_DAY))
-        .collect();
+    let mut days: Vec<_> = counted.into_iter().collect();
     // In order, so that who is seen first, and so how a name is spelled,
     // is the same at every reading.
-    kept.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for ((day, credit), plays) in kept {
+    days.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for ((day, credit), plays) in days {
         let month = month_of(day);
         let name = match credit {
             Credit::Library(credit) => credits.get(&credit).cloned().unwrap_or_default(),
@@ -190,7 +180,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
             total: Vec::new(),
             layers: Vec::new(),
             artists: Vec::new(),
-            days_left_out,
+            days_left_out: 0,
             library_revision,
         });
     };
@@ -257,7 +247,7 @@ fn stream(connection: &Connection, listener: Id, today: Today) -> Result<History
         total,
         layers,
         artists,
-        days_left_out,
+        days_left_out: 0,
         library_revision,
     })
 }

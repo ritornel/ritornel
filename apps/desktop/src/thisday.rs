@@ -1,15 +1,11 @@
 //! "On this day", under History's picture ("History tab and Lean back" in
 //! docs/internals/desktop.md): who you spent this day with in years gone
-//! by. A few lines and no more; a day that was a device catching up says
-//! nothing. Its tests come with it.
+//! by. Each year is considered against all the counted plays on that date.
 
 use ritornel_contract::{OnThisDay, Phrase, Play};
 
 use crate::words::plural;
 
-/// More plays than this in one day is a device catching up, as History's
-/// picture has it.
-const SYNC_DAY: usize = 300;
 /// How many years are remembered at most.
 const AT_MOST: usize = 3;
 
@@ -104,9 +100,6 @@ pub(crate) fn remember(day: &OnThisDay, this_year: i32) -> Vec<Remembered> {
     }
     let mut found: Vec<(Remembered, u64)> = Vec::new();
     for (year, plays) in by_year {
-        if plays.len() > SYNC_DAY {
-            continue;
-        }
         let artists = plays
             .iter()
             .filter_map(|play| play.track.artist.as_deref())
@@ -272,11 +265,24 @@ mod tests {
     }
 
     #[test]
-    fn forgets_a_day_that_was_a_device_catching_up() {
-        let day = OnThisDay {
+    fn busy_days_use_the_same_artist_share_threshold() {
+        let mut day = OnThisDay {
             day: "11-16".to_owned(),
-            plays: times(301, 2020, "Ada", 11, "Night"),
+            plays: times(90, 2020, "Ada", 11, "Night"),
         };
-        assert_eq!(remember(&day, 2026), []);
+        for name in ["Bo", "Cy", "Dee"] {
+            day.plays.extend(times(70, 2020, name, 12, "Day"));
+        }
+        assert_eq!(
+            remember(&day, 2026).first().map(|memory| memory.plays),
+            Some(90)
+        );
+        day.plays.push(play(2020, "Bo", 12, "Day"));
+        assert!(remember(&day, 2026).is_empty());
+        day.plays.push(play(2020, "Ada", 12, "Night"));
+        assert_eq!(
+            remember(&day, 2026).first().map(|memory| memory.plays),
+            Some(91)
+        );
     }
 }
