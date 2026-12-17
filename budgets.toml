@@ -36,7 +36,8 @@
 # List support and player version checks add 15 lines. Reusing the album filing year saves one.
 # Listening filters, artist search and transitions add 1,002 desktop lines and 58 icon lines.
 # Filter transitions, linked hub support and count layout add 16 desktop lines and 7 icon lines.
-max_shipped_loc = 185546
+# Size-specific artwork misses and the grid fallback add 24 desktop lines.
+max_shipped_loc = 185570
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -103,7 +104,8 @@ shipped = true
 # Library listening and release queries add 277 lines, including 7 in the desktop.
 # Listening filters, artist search and transitions add 1,002 desktop lines and 58 icon lines.
 # Filter transitions, linked hub support and count layout add 16 desktop lines and 7 icon lines.
-max_loc = 43065
+# Size-specific artwork misses and the grid fallback add 24 desktop lines.
+max_loc = 43089
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
