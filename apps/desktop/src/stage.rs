@@ -41,7 +41,7 @@ pub(crate) trait Place {
     fn same(&self, other: &Self) -> bool;
 }
 
-/// The most pages kept to go back to. Older ones are forgotten.
+/// Maximum number of visits kept in addition to the current one.
 pub(crate) const DEPTH: usize = 100;
 
 /// The current page and up to DEPTH other pages split between both directions.
@@ -65,6 +65,7 @@ impl<P: Place> History<P> {
         &self.current
     }
 
+    /// Update the current visit before leaving it.
     pub(crate) fn current_mut(&mut self) -> &mut P {
         &mut self.current
     }
@@ -105,6 +106,7 @@ impl<P: Place> History<P> {
         true
     }
 
+    /// Move one step and return the page just left, if there was a step.
     pub(crate) fn travel(&mut self, direction: NavigationDirection) -> Option<&P> {
         let (from, to) = match direction {
             NavigationDirection::Back => (&mut self.behind, &mut self.ahead),

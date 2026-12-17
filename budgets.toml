@@ -20,8 +20,8 @@
 # comparison.
 
 [workspace]
-# Desktop Back and Forward with per-visit Library state (#860) add 236 shipped
-# lines to 182,328. The cap matches the measured total.
+# Desktop Back and Forward with per-visit Library state (#860) raised the cap
+# from 182,328. Sharing the wall read path brought the net change to +178.
 max_shipped_loc = 182564
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".

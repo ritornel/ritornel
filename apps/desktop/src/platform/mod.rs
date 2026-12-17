@@ -144,6 +144,7 @@ pub(crate) struct Keys {
     pub minimize: &'static [&'static str],
     /// Back, besides the mouse's back button.
     pub back: &'static [&'static str],
+    /// Forward, besides the mouse's forward button.
     pub forward: &'static [&'static str],
     /// What is held with ← or → to go to the previous or next song.
     pub skip: gpui::Modifiers,
@@ -296,7 +297,7 @@ mod fallback {
         None
     }
 
-    /// Navigation gestures are handled by the platform.
+    /// Only macOS supplies swipe gestures.
     pub(crate) fn swiped() -> Option<gpui::NavigationDirection> {
         None
     }

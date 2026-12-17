@@ -430,7 +430,7 @@ pub(crate) fn forget_main_window() {
 /// Whether the scroll being handled asks to navigate. The monitor sees every
 /// window's scrolls, and the main window hears only its own, so the answer
 /// holds for that one scroll: a swipe in Settings, or over something that
-/// keeps its scroll, does not wait to send the main window back on the next.
+/// keeps its scroll, does not wait to navigate the main window on the next.
 pub(crate) fn swiped() -> Option<gpui::NavigationDirection> {
     SWIPED.with(std::cell::Cell::take)
 }

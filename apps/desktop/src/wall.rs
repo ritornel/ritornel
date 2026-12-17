@@ -85,7 +85,7 @@ const TYPING: Duration = Duration::from_millis(1000);
 /// last installed, what it is of, and how far below the wall's top it was.
 /// Unsettled, its index is from before the refresh: it is not drawn, only
 /// looked for again by the next.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 struct Anchor {
     index: usize,
     subject: Subject,
@@ -105,8 +105,9 @@ enum Relocated {
 
 /// The wall shares a loader and a cache across visits. Keep only enough
 /// to reproduce the view, even when its rows have moved since this visit.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Visit {
+    serial: u64,
     pub kind: WallKind,
     order: Order,
     top: f32,
@@ -445,6 +446,9 @@ pub(crate) struct Wall {
     /// Bumped on every wall/session change or full refresh so stale page
     /// or locate replies are ignored.
     epoch: u64,
+    /// Identifies the last snapshot. A refresh can replace every row while
+    /// the wall is hidden without changing which visit it represents.
+    visit_serial: u64,
     total: usize,
     /// How many songs the library has, read when the wall opens empty:
     /// whether the library is empty, or only the wall.
@@ -596,6 +600,7 @@ impl Wall {
             failed_for_hub: false,
             open: false,
             epoch: 0,
+            visit_serial: 0,
             total: 0,
             songs: None,
             sections: Vec::new(),
@@ -707,6 +712,7 @@ impl Wall {
         self.net = Some(net);
         // Revisions are the server's: another may count from elsewhere.
         self.heard_revision = 0;
+        self.visit_serial += 1;
         self.forget_asks();
         self.open = false;
         self.epoch += 1;
@@ -883,6 +889,7 @@ impl Wall {
     }
 
     fn reset(&mut self, kind: WallKind, order: Order) {
+        self.visit_serial += 1;
         self.open = false;
         self.epoch += 1;
         self.reveal = None;
@@ -919,7 +926,9 @@ impl Wall {
     }
 
     pub(crate) fn visit(&mut self) -> Visit {
+        self.visit_serial += 1;
         Visit {
+            serial: self.visit_serial,
             kind: self.kind,
             order: self.order.clone(),
             top: self.top,
@@ -943,9 +952,8 @@ impl Wall {
 
     /// Replaying a visit never changes the saved collection or sort.
     pub(crate) fn restore(&mut self, visit: &Visit, cx: &mut Context<Self>) {
-        // The common case is an unchanged wall behind an album. In particular
-        // do not supersede a catalog refresh already relocating this visit.
-        if self.visit() == *visit {
+        // The wall behind this page already follows catalog changes.
+        if self.visit_serial == visit.serial {
             return;
         }
         if self.open && self.epoch == visit.epoch && self.replacing.is_none() {
@@ -1601,7 +1609,7 @@ impl Wall {
         self.read_position(net, cx);
     }
 
-    /// Both refreshes and cold visits locate the anchor and keyboard target
+    /// Initial reads, refreshes and restored visits locate the anchor and keyboard target
     /// against the same revision as the list.
     fn read_position(&mut self, net: Arc<Net>, cx: &mut Context<Self>) {
         let (index, anchor, screen) = self
@@ -1678,6 +1686,7 @@ impl Wall {
         });
         cx.spawn(async move |wall, cx| {
             let answer = replaced.await;
+            let for_hub = hub_unreachable(&answer);
             let _ = wall.update(cx, |wall, cx| {
                 // Asked for a wall, an order or a session since left.
                 if wall.opening != asked {
@@ -1771,13 +1780,15 @@ impl Wall {
                     {
                         wall.locate(artist, cx);
                     }
-                } else {
-                    if !wall.open {
-                        wall.failed = true;
-                        cx.notify();
-                        return;
+                } else if !wall.open {
+                    wall.failed = true;
+                    wall.failed_for_hub = for_hub;
+                    // If the hub returned before its error arrived, there
+                    // will be no further notification to resume the read.
+                    if for_hub && !wall.hub_away() {
+                        wall.try_again_soon(cx);
                     }
-                    // Not opened or not read: asked again after a wait.
+                } else {
                     wall.replace_again = false;
                     wall.replace_failed = true;
                     wall.wait_to_retry(cx);
@@ -1824,80 +1835,7 @@ impl Wall {
             cx.notify();
             return;
         }
-        if self.pending_anchor.is_some() || self.selected.is_some() {
-            self.read_position(net, cx);
-            return;
-        }
-        let client = Arc::clone(&net.client);
-        let kind = self.kind;
-        let key = self.order.key.clone();
-        self.opening += 1;
-        let asked = self.opening;
-        let heard_at_start = self.heard_revision;
-        let opened = net.rt().spawn(async move {
-            let page = list_wall(&client, kind, &key, 0, PAGE as u64, true).await?;
-            let songs = songs_if_empty(&client, page.total).await;
-            Ok::<_, ritornel_client::Error>((page, songs))
-        });
-        cx.spawn(async move |this, cx| {
-            let answer = opened.await;
-            let for_hub = hub_unreachable(&answer);
-            this.update(cx, |wall, cx| {
-                // Opened for a wall, an order or a session since left, or
-                // overtaken by another open.
-                if wall.opening != asked {
-                    return;
-                }
-                match answer {
-                    Ok(Ok((page, songs))) => {
-                        wall.epoch += 1;
-                        wall.total = page.total as usize;
-                        wall.songs = songs;
-                        wall.sections = page.sections;
-                        wall.pages.insert(
-                            0,
-                            Page::Ready {
-                                rows: page.rows,
-                                used: 0,
-                            },
-                        );
-                        wall.accept_revision(page.catalog_revision);
-                        wall.reveal_at = None;
-                        wall.open = true;
-                        wall.retrying = None;
-                        wall.failures = 0;
-                        wall.layout = None;
-                        // The library changed while it was opening.
-                        if wall.heard_revision > wall.revision
-                            && wall.heard_revision > heard_at_start
-                        {
-                            wall.schedule_replace(cx);
-                        }
-                        if let Some(artist) = wall.reveal.take() {
-                            wall.locate(artist, cx);
-                        }
-                    }
-                    Ok(Err(_)) | Err(_) => {
-                        wall.failed = true;
-                        wall.failed_for_hub = for_hub;
-                        // The hub came back before this answer did: no
-                        // word of it is coming, so the wall asks again in
-                        // a moment.
-                        if for_hub
-                            && wall
-                                .net
-                                .as_deref()
-                                .is_some_and(|net| crate::away::away(net).is_none())
-                        {
-                            wall.try_again_soon(cx);
-                        }
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.read_position(net, cx);
     }
 
     pub(crate) fn row(&mut self, index: usize) -> Option<Arc<TileRow>> {
@@ -3745,6 +3683,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn restored_visit_retries_a_late_hub_failure(cx: &mut gpui::TestAppContext) {
+        let fake = Fake::default();
+        let (wall, cx) = wall(Net::satellite(fake.client(), true), cx);
+        until(&wall, &fake, cx, |w| read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        let visit = wall.update(cx, |w, cx| {
+            w.jump(500);
+            let visit = w.leave();
+            w.choose(WallKind::Albums, None, cx);
+            visit
+        });
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        let anchor = visit.anchor.unwrap_or_else(|| unreachable!("saved anchor"));
+        *fake
+            .locate_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(anchor.index as u64);
+        // The first read at the saved offset reports the hub unreachable,
+        // although its status already says it is back.
+        fake.failing.store(true, Ordering::SeqCst);
+        wall.update(cx, |w, cx| w.restore(&visit, cx));
+        until(&wall, &fake, cx, |w| w.failed);
+        assert!(wall.read_with(cx, |w, _| w.failed_for_hub));
+        fake.failing.store(false, Ordering::SeqCst);
+        cx.executor().advance_clock(RETRY_MOST);
+        until(&wall, &fake, cx, |w| w.open && read(w) == PAGES);
+        draw(&wall, &fake, 1, cx);
+        assert_eq!(wall.read_with(cx, |w, _| w.top), visit.top);
+    }
+
+    #[gpui::test]
     fn another_wall_chosen_after_failures_is_read_at_once(cx: &mut gpui::TestAppContext) {
         let fake = Fake::default();
         fake.failing.store(true, Ordering::SeqCst);
@@ -4364,6 +4333,7 @@ mod tests {
         let mut id = [0; 16];
         id[..8].copy_from_slice(&200u64.to_be_bytes());
         let anchor = ritornel_contract::ArtistId::from(Id::from_bytes(id)).to_string();
+        let visit = wall.update(cx, |w, _| w.leave());
         host.update(cx, |host, cx| {
             host.1 = false;
             cx.notify();
@@ -4403,6 +4373,12 @@ mod tests {
                 );
             });
         }
+        wall.update(cx, |w, cx| {
+            let reads = w.opening;
+            w.restore(&visit, cx);
+            assert!(w.open, "the hidden wall has already refreshed");
+            assert_eq!(w.opening, reads, "Back must reuse the refreshed list");
+        });
         host.update(cx, |host, cx| {
             host.1 = true;
             cx.notify();

@@ -835,13 +835,13 @@ impl Shell {
         let Page::Library { visit, .. } = self.pages.current_mut() else {
             return;
         };
-        *visit = choice.0.clone();
         self.library = wall.update(cx, |wall, _| wall.visit());
         // A collection opens a visit. Sorting edits the current visit.
-        if visit.kind == self.library.kind {
+        if choice.0.kind == self.library.kind {
             *visit = self.library.clone();
             return;
         }
+        *visit = choice.0.clone();
         self.finish_carry(cx);
         self.pages.go(Page::Library {
             visit: self.library.clone(),
