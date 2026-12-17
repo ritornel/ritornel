@@ -164,7 +164,7 @@ impl Wall {
     }
 
     pub(crate) fn close_filters(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.filters_open {
+        if !self.available() || !self.filters_open {
             return false;
         }
         self.toggle_filters(cx);
@@ -462,18 +462,20 @@ impl Wall {
             div()
                 .w(px(210.))
                 .h(px(28.))
-                .px(px(8.))
+                .pl(px(8.))
+                .pr(px(3.))
                 .bg(theme::fill())
                 .rounded(px(6.))
                 .flex()
                 .items_center()
-                .child(div().flex_1().min_w_0().child(field.clone()))
+                .child(div().flex_1().min_w_0().h_full().child(field.clone()))
                 .child(
                     crate::button::icon_button(
                         "clear-filter-search",
                         "close",
                         "Close filter search",
                     )
+                    .size(22.)
                     .on_click(cx.listener(|wall, _, _, cx| {
                         wall.filter_search = None;
                         cx.emit(Choice::Focus);

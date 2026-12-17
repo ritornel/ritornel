@@ -185,7 +185,7 @@ impl WallKind {
                 preferences
                     .layouts
                     .get(self.name())
-                    .is_some_and(|label| label == s.id())
+                    .is_some_and(|id| id == s.id())
             })
             .unwrap_or(if self == Self::Songs {
                 Style::List
@@ -3369,12 +3369,15 @@ impl Wall {
                     let handle = window.window_handle();
                     let at = event.position();
                     cx.spawn(async move |wall, cx| {
-                        let checked = items.iter().position(|item| {
-                            matches!(
-                                item,
-                                crate::platform::MenuItem::Action { checked: true, .. }
-                            )
-                        });
+                        let checked = items
+                            .iter()
+                            .filter(|item| matches!(item, crate::platform::MenuItem::Action { .. }))
+                            .position(|item| {
+                                matches!(
+                                    item,
+                                    crate::platform::MenuItem::Action { checked: true, .. }
+                                )
+                            });
                         let index =
                             crate::platform::pop_up_menu(handle, items, checked, at, cx).await;
                         let _ = wall.update(cx, |wall, cx| {
@@ -4711,6 +4714,7 @@ mod tests {
             let (field, _) = w.filter_search.as_ref().unwrap_or_else(|| unreachable!());
             assert_eq!(field.read(cx).text().as_ref(), "30");
             w.end(cx);
+            assert!(!w.close_filters(cx));
             assert_eq!(w.panel_height(), 0.);
         });
         draw(&wall, &fake, 1, cx);
