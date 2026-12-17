@@ -24,7 +24,8 @@
 # from 182,328. Sharing the wall read path brought the net change to +178.
 # Release type filters, counts and per-collection visits use the remaining
 # 49 lines and add 257 to the cap.
-max_shipped_loc = 182821
+# Songs adds 528 lines for a paged list, song actions and collection counts.
+max_shipped_loc = 183349
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -81,7 +82,8 @@ max_ritornelctl_mib = 8
 [crates."apps/desktop"]
 baseline_loc = 41243
 shipped = true
-max_loc = 41000
+# Songs adds 528 lines for a paged list, song actions and collection counts.
+max_loc = 41277
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
