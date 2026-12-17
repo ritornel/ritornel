@@ -620,8 +620,6 @@ pub(crate) struct Wall {
     /// the wall is hidden without changing which visit it represents.
     visit_serial: u64,
     total: usize,
-    /// How many songs the library has, read when the wall opens empty:
-    /// whether the library is empty, or only the wall.
     sections: Vec<(String, usize)>,
     pages: HashMap<usize, Page>,
     pages_in_flight: usize,
@@ -2217,6 +2215,7 @@ impl Wall {
         }
         if !self.listening_supported()
             && self.rules.needs_listening()
+            && !self.panel.lists.is_empty()
         {
             self.failed = true;
             self.failed_for_hub = false;
