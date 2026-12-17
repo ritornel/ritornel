@@ -33,7 +33,8 @@
 # The split button and its menu add 24 shared UI lines and 10 desktop lines.
 # Library listening and release queries add 277 lines, including 7 in the desktop.
 # Version-aware playback routing and filter validation add 35 lines.
-max_shipped_loc = 184449
+# Version checks for list support and player requests add 15 lines.
+max_shipped_loc = 184464
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
