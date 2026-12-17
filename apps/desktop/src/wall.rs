@@ -3556,14 +3556,13 @@ fn ring_opacity(
 }
 
 /// Whether an album title can break across two lines: titles with spaces, or
-/// scripts written without spaces (CJK, Thai, Lao, Tibetan, Myanmar, Khmer).
+/// scripts without spaces that GPUI's line breaker can split (CJK and Tibetan).
 fn wraps_title(title: &str) -> bool {
     title.chars().any(|c| {
-        c.is_whitespace()
+        c == ' '
             || matches!(
                 c,
-                '\u{0E00}'..='\u{109F}'
-                    | '\u{1780}'..='\u{17FF}'
+                '\u{0F00}'..='\u{0FFF}'
                     | '\u{2E80}'..='\u{9FFF}'
                     | '\u{F900}'..='\u{FAFF}'
                     | '\u{FF65}'..='\u{FF9F}'
@@ -3661,8 +3660,8 @@ fn tile(
     if ring > 0. && !away {
         art = art.child(crate::marks::artwork_ring(radius, ring));
     }
-    // Keep a single unbroken word from leaving its last letter on a line
-    // of its own. Scripts without spaces still use their own line breaks.
+    // Keep a single unbroken word from breaking mid-word. Scripts without
+    // spaces that GPUI's line breaker can split still wrap across two lines.
     let wrap = !style.list() && !row.round && wraps_title(&row.title);
     let title = if wrap {
         crate::record::balanced(
@@ -5495,10 +5494,12 @@ mod tests {
     fn wraps_title_skips_unbroken_words_and_wraps_spaceless_scripts() {
         assert!(!wraps_title("Supercalifragilistic"));
         assert!(!wraps_title("Fräuleinwunderüberraschung"));
+        assert!(!wraps_title("Night\u{00A0}Trains"));
+        // GPUI's line breaker has no dictionary for Thai, so wrapping splits mid-word.
+        assert!(!wraps_title("เพลงกลางคืน"));
         assert!(wraps_title("Night Trains"));
         assert!(wraps_title("夜の電車"));
         assert!(wraps_title("カタカナ"));
-        assert!(wraps_title("เพลงกลางคืน"));
     }
 
     #[gpui::test]
@@ -5616,7 +5617,7 @@ mod tests {
         draw(&wall, &fake, 1, cx);
         assert_eq!(wall.read_with(cx, |w, _| w.art_bounds(0)), Some(reached));
 
-        // jump(0) followed immediately by reach (as type-to-find then Return does) must match too.
+        // jump(0) followed by reach before the next draw must land at scroll_start too.
         wall.update(cx, |w, _| w.jump(50));
         draw(&wall, &fake, 1, cx);
         let jumped = wall.update(cx, |w, _| {
