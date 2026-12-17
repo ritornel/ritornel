@@ -1,42 +1,12 @@
 //! Shortcuts and the searchable filter index share choices, counts and visit state.
 use super::*;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Group {
-    #[default]
-    Listening,
-    Count,
-    Period,
-    Year,
-    Performer,
-    Kind,
-    AddedOn,
-    Rating,
-}
-use Group::*;
-const GROUPS: [Group; 8] = [
-    Listening, Count, Period, Year, Performer, Kind, AddedOn, Rating,
-];
-const LEGACY: [Group; 4] = [Listening, AddedOn, Kind, Rating];
-
 impl Group {
-    fn of(rule: Rule) -> Self {
-        match rule {
-            Heard(_) | Played(_) => Listening,
-            Plays(_) => Count,
-            During(..) => Period,
-            Released(..) => Year,
-            Type(_) | Loose => Kind,
-            Artist(_) => Performer,
-            Stars(_) => Rating,
-            Added(_) => AddedOn,
-        }
-    }
     fn name(self, wall: &Wall) -> &'static str {
         match self {
             Listening if !wall.panel.listening => "Recently played",
             Listening => "Listening",
-            Count if wall.rules.period.is_some() => "Plays in period",
+            Count if wall.rules.choice(Period).is_some() => "Plays in period",
             Count => "Total plays",
             Period => "Played in",
             Year => "Released",
@@ -80,7 +50,7 @@ impl Group {
             Count
                 if quick
                     && (wall.kind == WallKind::Songs
-                        || matches!(wall.rules.period, Some((_, Some(_))))) =>
+                        || matches!(wall.rules.choice(Period), Some(During(_, Some(_))))) =>
             {
                 vec![Plays(2), Plays(5), Plays(10)]
             }
@@ -131,7 +101,7 @@ impl Group {
         };
         if quick {
             choices.truncate(3);
-            if let Some(active) = wall.rules.active().find(|r| Self::of(*r) == self)
+            if let Some(active) = wall.rules.choice(self)
                 && !choices.contains(&active)
             {
                 choices.pop();
@@ -145,8 +115,15 @@ impl Group {
 impl Wall {
     pub(in crate::wall) fn prepare_filters(&mut self) {
         let now = jiff::Zoned::now().year() as u16;
-        self.panel.year = self.rules.period.map_or(now, |p| p.0);
-        self.panel.decade = self.rules.released.map_or(now, |p| p.0) / 10 * 10;
+        self.panel.year = match self.rules.choice(Period) {
+            Some(During(y, _)) => y,
+            _ => now,
+        };
+        self.panel.decade = match self.rules.choice(Year) {
+            Some(Released(y, _)) => y,
+            _ => now,
+        } / 10
+            * 10;
     }
 
     fn groups(&self) -> impl Iterator<Item = Group> + '_ {
@@ -582,7 +559,7 @@ impl Wall {
                     .child(icon(group.symbol(), 14., ink))
                     .child(name)
                     .child(div().flex_1())
-                    .when(self.rules.active().any(|r| Group::of(r) == group), |b| {
+                    .when(self.rules.choice(group).is_some(), |b| {
                         b.child(icon("check", 12., tinted_text()))
                     })
                     .on_click(cx.listener(move |wall, _, window, cx| {

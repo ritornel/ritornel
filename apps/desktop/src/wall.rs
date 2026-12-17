@@ -1232,7 +1232,7 @@ impl Wall {
         );
         self.style = self.kind.saved_style(&crate::remember::load());
         self.panel_time = crate::away::now_ms();
-        self.rules.release = Some(release);
+        self.rules = self.rules.toggle(Rule::Type(release), self.panel_time);
         self.filters_open = true;
         self.prepare_filters();
         self.open(cx);

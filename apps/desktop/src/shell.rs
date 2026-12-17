@@ -2905,7 +2905,11 @@ mod scrub_isolation_tests {
                 let Page::Library { visit, detour } = s.pages.current() else {
                     unreachable!("in Library")
                 };
-                (visit.kind, visit.rules.release, *detour)
+                let release = visit.rules.active().find_map(|r| match r {
+                    crate::wall::Rule::Type(kind) => Some(kind),
+                    _ => None,
+                });
+                (visit.kind, release, *detour)
             })
         };
         let albums = Choice::Collection(WallKind::Albums);

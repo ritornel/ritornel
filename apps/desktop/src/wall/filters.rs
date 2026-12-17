@@ -5,7 +5,6 @@ use crate::library_header::{tint, tinted_text};
 use ritornel_contract::ArtistId;
 mod motion;
 mod panel;
-use self::panel::Group;
 use crate::input::{Field, FieldEvent};
 use gpui::AppContext as _;
 
@@ -110,18 +109,42 @@ impl Rule {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Group {
+    #[default]
+    Listening,
+    Count,
+    Period,
+    Year,
+    Kind,
+    Performer,
+    Rating,
+    AddedOn,
+}
+use Group::*;
+const GROUPS: [Group; 8] = [
+    Listening, Count, Period, Year, Performer, Kind, AddedOn, Rating,
+];
+const LEGACY: [Group; 4] = [Listening, AddedOn, Kind, Rating];
+
+impl Group {
+    fn of(rule: Rule) -> Self {
+        match rule {
+            Heard(_) | Played(_) => Listening,
+            Plays(_) => Count,
+            During(..) => Period,
+            Released(..) => Year,
+            Type(_) | Loose => Kind,
+            Artist(_) => Performer,
+            Stars(_) => Rating,
+            Added(_) => AddedOn,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Rules {
-    heard: Option<bool>,
-    plays: Option<u32>,
-    period: Option<(u16, Option<u8>)>,
-    released: Option<(u16, u16)>,
-    pub release: Option<RecordType>,
-    loose: bool,
-    artist: Option<ArtistId>,
-    stars: Option<u8>,
-    added: Option<u32>,
-    played: Option<u32>,
+    choices: [Option<Rule>; GROUPS.len()],
     at: Option<i64>,
 }
 
@@ -136,81 +159,52 @@ impl Rules {
     pub(super) fn instant(self) -> Option<i64> {
         self.at
     }
-    pub(super) fn active(self) -> impl Iterator<Item = Rule> {
-        [
-            self.heard.map(Heard),
-            self.played.map(Played),
-            self.plays.map(Plays),
-            self.period.map(|(year, month)| During(year, month)),
-            self.released.map(|(from, to)| Released(from, to)),
-            self.release.map(Type),
-            self.loose.then_some(Loose),
-            self.artist.map(Artist),
-            self.stars.map(Stars),
-            self.added.map(Added),
-        ]
-        .into_iter()
-        .flatten()
+    pub(crate) fn active(self) -> impl Iterator<Item = Rule> {
+        self.choices.into_iter().flatten()
+    }
+    fn choice(&self, group: Group) -> Option<Rule> {
+        self.choices.get(group as usize).copied().flatten()
     }
     pub(super) fn shows_plays(self) -> bool {
-        self.plays.is_some() || self.period.is_some() || self.heard.is_some()
+        self.active()
+            .any(|r| matches!(r, Plays(_) | During(..) | Heard(_)))
     }
     pub(super) fn needs_v19(self) -> bool {
-        self.shows_plays() || self.released.is_some()
+        self.shows_plays() || self.choice(Year).is_some()
     }
     pub(super) fn live(self) -> bool {
-        self.stars.is_some() || self.played.is_some() || self.shows_plays()
+        self.shows_plays() || self.active().any(|r| matches!(r, Played(_) | Stars(_)))
     }
     fn conflicts(self, rule: Rule) -> bool {
         match rule {
-            Heard(false) => self.plays.is_some() || self.period.is_some(),
-            Plays(_) | During(..) => self.heard == Some(false),
+            Heard(false) => self.choice(Count).is_some() || self.choice(Period).is_some(),
+            Plays(_) | During(..) => self.choice(Listening) == Some(Heard(false)),
             _ => false,
         }
     }
     fn change(mut self, rule: Rule, on: bool, now: i64) -> Self {
-        match rule {
-            Heard(yes) => {
-                self.heard = on.then_some(yes);
-                self.played = None;
-            }
-            Plays(n) => self.plays = on.then_some(n),
-            During(y, m) => self.period = on.then_some((y, m)),
-            Released(a, b) => self.released = on.then_some((a, b)),
-            Type(kind) => {
-                self.loose = false;
-                self.release = on.then_some(kind);
-            }
-            Loose => {
-                self.release = None;
-                self.loose = on;
-            }
-            Artist(id) => self.artist = on.then_some(id),
-            Stars(n) => self.stars = on.then_some(n),
-            Added(n) => self.added = on.then_some(n),
-            Played(n) => {
-                self.heard = None;
-                self.played = on.then_some(n);
-            }
+        if let Some(choice) = self.choices.get_mut(Group::of(rule) as usize) {
+            *choice = on.then_some(rule);
         }
-        self.at = if self.added.is_some() || self.played.is_some() {
-            Some(self.at.unwrap_or(now))
-        } else {
-            None
-        };
+        let relative = self.active().any(|r| matches!(r, Added(_) | Played(_)));
+        self.at = relative.then_some(self.at.unwrap_or(now));
         self
     }
     pub(super) fn toggle(self, rule: Rule, now: i64) -> Self {
         if self.conflicts(rule) {
             return self;
         }
-        self.change(rule, !self.active().any(|r| r == rule), now)
+        self.change(rule, self.choice(Group::of(rule)) != Some(rule), now)
     }
     pub(super) fn filter(self) -> Option<Filter> {
+        let threshold = match self.choice(Count) {
+            Some(Plays(n)) => Some(n),
+            _ => None,
+        };
         let mut of: Vec<_> = self
             .active()
-            .filter(|r| !matches!(r, Plays(_) if self.period.is_some()))
-            .map(|r| r.predicate(self.plays))
+            .filter(|r| !matches!(r, Plays(_) if self.choice(Period).is_some()))
+            .map(|r| r.predicate(threshold))
             .collect();
         let predicate = match of.len() {
             0 => return None,
@@ -610,7 +604,10 @@ mod tests {
             rules.filter().map(|f| f.predicate),
             Some(Predicate::NoRecord)
         );
-        assert!(!rules.toggle(Type(RecordType::Album), 2).loose);
+        assert_eq!(
+            rules.toggle(Type(RecordType::Album), 2).choice(Kind),
+            Some(Type(RecordType::Album))
+        );
     }
 
     #[test]
