@@ -2400,7 +2400,7 @@ impl Wall {
         regions
     }
 
-    fn plan(&mut self, viewport: f32, px: u32, now: Instant, cx: &mut Context<Self>) {
+    fn plan(&mut self, viewport: f32, px: u32, scale: f32, now: Instant, cx: &mut Context<Self>) {
         let Some(layout) = self.layout.clone() else {
             return;
         };
@@ -2429,7 +2429,7 @@ impl Wall {
                     }
                     let Some(row) = self.row(index) else { continue };
                     let Some(art) = row.art else { continue };
-                    if self.covers.missing.contains(&art) || !wanted.insert(art) {
+                    if self.covers.missing.contains(&(art, px)) || !wanted.insert(art) {
                         continue;
                     }
                     let cached = if moving {
@@ -2468,6 +2468,7 @@ impl Wall {
             }
         }
         let wants = Wants {
+            grid_px: (Style::Grid.side() * scale).ceil() as u32,
             ids,
             px,
             missing_epoch: self.covers.missing_epoch,
@@ -2686,7 +2687,7 @@ impl Wall {
         }
 
         if self.open {
-            self.plan(viewport, px_size, started, cx);
+            self.plan(viewport, px_size, scale, started, cx);
         }
         theme::flush_soft(window, cx);
         // Three seconds at rest, the covers held come down to about two screens.
@@ -4511,7 +4512,7 @@ mod tests {
 
         let session = || Net::satellite(fake.client(), true).with_art(endpoint, vec![256]);
         let (wall, cx) = wall(session(), cx);
-        let missing = |wall: &Wall| wall.covers.missing.contains(&art);
+        let missing = |wall: &Wall| wall.covers.missing.iter().any(|(id, _)| *id == art);
         until(&wall, &fake, cx, missing);
         draw(&wall, &fake, 3, cx);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
