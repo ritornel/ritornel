@@ -104,7 +104,7 @@ pub(super) fn needs_prepare(method: &str) -> bool {
 #[derive(Debug)]
 pub(super) struct Fallback {
     pub error: RpcError,
-    pub needs_v19: bool,
+    pub min_version: u32,
 }
 
 impl Core {
@@ -192,7 +192,11 @@ impl Core {
                 );
                 let fallback = |error| Fallback {
                     error,
-                    needs_v19: filter.as_ref().is_some_and(|f| f.predicate.list_only()),
+                    min_version: filter
+                        .as_ref()
+                        .map_or(ritornel_contract::MIN_CONTRACT_VERSION, |f| {
+                            f.predicate.min_contract_version()
+                        }),
                 };
                 match resolved {
                     Ok((tracks, _)) if tracks.len() > MAX_QUERY_FROM_HUB => {

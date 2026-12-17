@@ -11940,6 +11940,8 @@ export const OPEN_TAGS = {
 
 // The helpers a client runs, on the wire above. They are not the wire.
 
+const listPredicates: Record<string, [PredicateName, number][]> = {"albums":[["by_artist",18],["with_artist",18],["rated_at_least",18],["added_within",18],["played_within",18],["plays",19],["played_during",19],["released",19],["of_kind",18],["artists",18],["albums",18],["all",18]],"artists":[],"tracks":[["by_artist",18],["no_record",18],["rated_at_least",18],["added_within",18],["played_within",18],["plays",19],["played_during",19],["released",19],["of_kind",18],["artists",18],["albums",18],["tracks",18],["all",18]]};
+
 const MAX_CONTRACT_VERSION = 0xffff_ffff;
 
 function isValidContractVersion(value: number): boolean {
@@ -12111,5 +12113,16 @@ export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): 
   }
   if (event.hubCapabilities !== undefined) next.hubCapabilities = event.hubCapabilities;
   else delete next.hubCapabilities;
+  if (next.contractVersion <= CONTRACT_VERSION &&
+      (next.role !== descriptor.role || next.hubContractVersion !== descriptor.hubContractVersion)) {
+    const version = next.role === "satellite"
+      ? Math.min(next.contractVersion, next.hubContractVersion ?? MIN_CONTRACT_VERSION)
+      : next.contractVersion;
+    next.lists = next.lists.map(list => ({
+      ...list,
+      predicates: listPredicates[list.kind]?.filter(([, since]) => since <= version)
+        .map(([name]) => name) ?? list.predicates,
+    }));
+  }
   return next;
 }

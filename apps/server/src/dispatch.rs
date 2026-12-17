@@ -1111,14 +1111,11 @@ impl Core {
                 max_message_bytes: MAX_MESSAGE_BYTES as u64,
                 max_page_rows: MAX_PAGE_ROWS as u32,
             },
-            lists: ListSupport::for_version(if state.topology.role() == ServerRole::Satellite {
-                state
-                    .hub_info
-                    .as_ref()
-                    .map_or(0, |hub| hub.contract_version)
-            } else {
-                CONTRACT_VERSION
-            }),
+            lists: ListSupport::for_server(
+                state.topology.role(),
+                CONTRACT_VERSION,
+                state.hub_info.as_ref().map(|hub| hub.contract_version),
+            ),
             image_sizes: IMAGE_SIZES.to_vec(),
             public_key: Some(self.public_key()),
             proof: nonce.map(|nonce| {

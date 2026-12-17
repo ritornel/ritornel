@@ -327,15 +327,11 @@ impl Core {
         let (name, call) = {
             let peers = lock(&self.players.peers);
             let (name, session, version) = online_player(&peers, target)?;
-            // A v18 player cannot parse the original request to check its receipt.
-            // Check the actual session being sent to, including after a reconnect.
-            if version < 19
-                && let Some(Fallback {
-                    error,
-                    needs_v19: true,
-                }) = fallback
+            // Only send the original query for receipt lookup if this session can parse it.
+            if let Some(Fallback { error, min_version }) = &fallback
+                && version < *min_version
             {
-                return Err(error);
+                return Err(error.clone());
             }
             let call = session
                 .queue_player_call(method, params)
@@ -1215,7 +1211,7 @@ mod tests {
             .unwrap();
         let fallback = Fallback {
             error: RpcError::new(ErrorCode::NotFound, "missing track"),
-            needs_v19: true,
+            min_version: 19,
         };
         let error = core
             .call_player(peer, "playback.play", None, Some(fallback))

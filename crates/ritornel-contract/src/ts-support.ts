@@ -169,5 +169,16 @@ export function applyServersEvent(descriptor: Descriptor, event: ServersEvent): 
   }
   if (event.hubCapabilities !== undefined) next.hubCapabilities = event.hubCapabilities;
   else delete next.hubCapabilities;
+  if (next.contractVersion <= CONTRACT_VERSION &&
+      (next.role !== descriptor.role || next.hubContractVersion !== descriptor.hubContractVersion)) {
+    const version = next.role === "satellite"
+      ? Math.min(next.contractVersion, next.hubContractVersion ?? MIN_CONTRACT_VERSION)
+      : next.contractVersion;
+    next.lists = next.lists.map(list => ({
+      ...list,
+      predicates: listPredicates[list.kind]?.filter(([, since]) => since <= version)
+        .map(([name]) => name) ?? list.predicates,
+    }));
+  }
   return next;
 }

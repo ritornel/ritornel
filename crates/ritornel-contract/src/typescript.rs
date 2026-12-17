@@ -456,6 +456,19 @@ export type EventMap = {{
     text.push('\n');
     text.push_str(HELPERS);
     text.push('\n');
+    let predicates: BTreeMap<_, _> = crate::ListSupport::all()
+        .into_iter()
+        .map(|list| {
+            let conditions: Vec<_> = list.predicates.iter().map(|p| (p, p.since())).collect();
+            (
+                list.kind.as_str().to_owned(),
+                serde_json::to_value(conditions).unwrap(),
+            )
+        })
+        .collect();
+    text.push_str("const listPredicates: Record<string, [PredicateName, number][]> = ");
+    text.push_str(&serde_json::to_string(&predicates).unwrap());
+    text.push_str(";\n\n");
     text.push_str(&lf(SUPPORT));
     text
 }

@@ -382,11 +382,24 @@ pub(crate) fn strict_filter_opt<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Predicate {
+    /// Minimum server version needed to parse the entire expression.
+    pub fn min_contract_version(&self) -> u32 {
+        let since = self.name().since();
+        match self {
+            Self::All { of } => of
+                .iter()
+                .map(Self::min_contract_version)
+                .fold(since, u32::max),
+            _ => since,
+        }
+    }
+
     /// New list conditions are read-only. Do not put them in persisted device rules.
     pub fn list_only(&self) -> bool {
         match self {
             Self::All { of } => of.iter().any(Self::list_only),
-            _ => self.name().since() >= 19,
+            Self::Plays { .. } | Self::PlayedDuring { .. } | Self::Released { .. } => true,
+            _ => false,
         }
     }
 
@@ -1097,6 +1110,16 @@ impl ListSupport {
     /// What this build supports for every kind.
     pub fn all() -> Vec<Self> {
         Self::for_version(crate::CONTRACT_VERSION)
+    }
+
+    /// A satellite forwards list requests. Until its hub answers, advertise
+    /// only the conditions every compatible hub understands.
+    pub fn for_server(role: crate::ServerRole, version: u32, hub: Option<u32>) -> Vec<Self> {
+        Self::for_version(if role == crate::ServerRole::Satellite {
+            version.min(hub.unwrap_or(crate::MIN_CONTRACT_VERSION))
+        } else {
+            version
+        })
     }
 
     /// Advertise only predicates the server answering a list understands.
