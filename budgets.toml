@@ -40,7 +40,8 @@
 # Filter strip spacing and responsive artwork add 27 desktop lines.
 # Artist listening queries and version-aware list support add 72 lines.
 # Artist filters, navigation and list alignment add 47 desktop lines.
-max_shipped_loc = 185707
+# Sharing collection queries, rules and release links saves 75 desktop lines.
+max_shipped_loc = 185632
 # Individual non-test lint exemptions across #[allow]/#[expect], non-test
 # #[cfg_attr(..., allow|expect(...))], and Cargo.toml [lints] = "allow".
 # v0.1 measures 57 and v0.2 measures 54 at 364be5b6; #502 takes this to 0.
@@ -110,7 +111,8 @@ shipped = true
 # Size-specific artwork misses and the grid fallback add 24 desktop lines.
 # Filter strip spacing and responsive artwork add 27 desktop lines.
 # Artist filters, navigation and list alignment add 47 desktop lines.
-max_loc = 43163
+# Sharing collection queries, rules and release links saves 75 desktop lines.
+max_loc = 43088
 
 [crates."apps/desktop/crates/ritornel-ui"]
 baseline_loc = 0
